@@ -24,6 +24,7 @@ mod navigation;
 mod registry;
 mod source;
 mod views;
+mod watch;
 pub use registry::ProjectRegistry;
 use views::{OutputView, ProblemsView, TreeView};
 #[cfg(test)]

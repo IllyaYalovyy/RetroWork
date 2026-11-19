@@ -29,6 +29,31 @@ pub enum FileError {
     HardLinks,
 }
 
+/// What one bounded read found at a document's path.
+#[derive(Debug)]
+pub enum Disk {
+    /// The file loaded as a new baseline.
+    Present(DocumentFile),
+    /// Nothing exists at the path any more.
+    Missing,
+    /// Something exists that cannot be a document: the reason is for display.
+    Unreadable(String),
+}
+
+impl Disk {
+    /// Reads `path` as [`DocumentFile::open`] does and classifies the result.
+    /// Performs filesystem I/O; call it on a worker thread.
+    pub fn read(path: &Path, limit: u64) -> Self {
+        match DocumentFile::open(path, limit) {
+            Ok(file) => Self::Present(file),
+            Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::Missing
+            }
+            Err(error) => Self::Unreadable(error.to_string()),
+        }
+    }
+}
+
 /// The last loaded or successfully saved contents of an existing file.
 ///
 /// Share its immutable text with background tasks; keep edits and undo in the

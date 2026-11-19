@@ -60,6 +60,16 @@ the menu and discard controls while the fixture changes on disk. The native
 editing workflow cancels and confirms Reload from Disk and checks that Undo
 cannot restore the discarded buffer.
 
+External-change tests cover the watch registry (modification, deletion, atomic
+replacement, unrelated files, directory sharing and release on drop), the
+session rules (clean refresh, retained edits with a visible conflict, deletion,
+own-save echo and stale observations) and the Projects plugin through real
+files. A headless test shows the conflict state in the editor while the buffer
+keeps its text. The native `external-changes-to-open-source` scenario edits,
+replaces and deletes the open file from outside the application while XTEST input
+drives the editor, menu and discard dialog. Its negative controls drop keyboard
+and pointer input and must fail.
+
 The disposable file-finder experiment has nine correctness/lifecycle tests and
 a separate native test using the same XTEST driver. Run the latter with
 `cargo test -p retrowork-file-finder-prototype --test native -- --ignored`.
@@ -169,7 +179,10 @@ step with an assertion on what it visibly does.
 A screenshot is accepted only when its pixels contain the painted binary marker
 of the snapshot requested immediately before capture. A later repaint does not
 invalidate that matched image; waiting for two snapshots to agree can starve
-capture while an input caret blinks.
+capture while an input caret blinks. For the same reason an application served
+for automation keeps the caret steady: a blinking caret renders a new frame twice
+a second, and the display then trails the newest frame number by several frames
+and never matches.
 The marker includes an inverted row to reject incomplete/mixed markers.
 The checkpoint trace ends at the captured frame's observation sequence.
 Polling is bounded by a deadline; elapsed time alone never accepts an image.

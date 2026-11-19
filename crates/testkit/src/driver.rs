@@ -50,6 +50,13 @@ pub trait UiDriver {
         Err("system save input is unavailable in this driver".into())
     }
 
+    /// Changes a file inside the application's private working directory without
+    /// involving the application, as another program would.
+    fn change_file(&mut self, path: &str, change: FileChange<'_>) -> Outcome {
+        let _ = (path, change);
+        Err("external file changes are unavailable in this driver".into())
+    }
+
     /// Lets the application make progress before the next observation.
     fn pause(&mut self);
 
@@ -61,6 +68,17 @@ pub trait UiDriver {
         let _ = name;
         Ok(())
     }
+}
+
+/// How another program changes a file that the application has open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileChange<'a> {
+    /// Overwrites the contents in place.
+    Write(&'a str),
+    /// Writes a temporary file and renames it over the original, as many editors save.
+    Replace(&'a str),
+    /// Deletes the file.
+    Remove,
 }
 
 /// Scenario vocabulary over a [`UiDriver`].
@@ -87,6 +105,11 @@ impl<'a> Ui<'a> {
     /// Completes the system Save As dialog without calling an application command.
     pub fn choose_save_path(&mut self, path: Option<&str>) -> Outcome {
         self.driver.choose_save_path(path)
+    }
+
+    /// Changes a file as another program would, bypassing the application.
+    pub fn change_file(&mut self, path: &str, change: FileChange<'_>) -> Outcome {
+        self.driver.change_file(path, change)
     }
 
     /// Runs `steps` with waits that may last up to `limit`, for work that

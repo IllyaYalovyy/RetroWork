@@ -1,12 +1,16 @@
 //! Editable snapshots with one outstanding save and an independently tracked baseline.
 
-use crate::document_file::DocumentFile;
+use crate::document_file::{Disk, DocumentFile};
 use ropey::Rope;
 use std::{
     cell::RefCell,
+    fmt,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// Typed interactions shared by source providers and their editor views.
@@ -30,6 +34,45 @@ pub struct SaveStatus {
     pub dirty: bool,
     pub saving: bool,
     pub error: Option<String>,
+    /// How the file on disk disagrees with this document, until it is resolved.
+    pub external: Option<ExternalChange>,
+}
+
+/// A difference between the file on disk and the document's saved baseline
+/// that the document could not absorb by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalChange {
+    /// Another program changed the contents while this document has unsaved edits.
+    Modified,
+    /// The file no longer exists.
+    Removed,
+    /// The file exists but cannot replace the baseline; the reason is for display.
+    Unreadable(String),
+}
+
+impl fmt::Display for ExternalChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Modified => f.write_str("Conflict: file changed on disk"),
+            Self::Removed => f.write_str("Conflict: file deleted on disk"),
+            Self::Unreadable(reason) => write!(f, "Conflict: cannot read file on disk ({reason})"),
+        }
+    }
+}
+
+/// The effect of applying what a worker saw on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Observed {
+    /// Nothing the user needs to know; includes the echo of this document's own saves.
+    Unchanged,
+    /// A clean document adopted the new contents, which are returned.
+    Refreshed(Arc<str>),
+    /// A disagreement the document keeps until reload or save resolves it.
+    Flagged(ExternalChange),
+    /// The disk now agrees with the document again, ending a reported disagreement.
+    Resolved,
+    /// The observation predates the document's current state. Observe the file again.
+    Stale,
 }
 
 /// Shared document text and save state, independent of editor views and undo engines.
@@ -53,8 +96,10 @@ struct State {
     file: Option<DocumentFile>,
     delivery: Arc<Mutex<Option<Saved>>>,
     error: Option<String>,
+    external: Option<ExternalChange>,
     dirty: bool,
     revision: u64,
+    baseline: Arc<AtomicU64>,
 }
 
 /// Returns file ownership and the exact snapshot whose save was attempted.
@@ -106,9 +151,56 @@ impl DocumentSession {
             file: Some(file),
             delivery: Arc::new(Mutex::new(None)),
             error: None,
+            external: None,
             dirty: false,
             revision: 0,
+            baseline: Arc::new(AtomicU64::new(0)),
         })))
+    }
+
+    /// Counts replacements of the saved baseline. A worker reads it before looking at
+    /// the disk so [`Self::observe`] can reject a look that a save or reload overtook.
+    pub fn baseline(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.0.borrow().baseline)
+    }
+
+    /// Applies a worker's look at the file. `baseline` is the counter value read
+    /// before that look. A clean document adopts changed contents; one with unsaved
+    /// edits keeps them and records the disagreement.
+    pub fn observe(&self, disk: Disk, baseline: u64) -> Observed {
+        let status = self.status();
+        if status.saving || self.0.borrow().baseline.load(Ordering::Acquire) != baseline {
+            return Observed::Stale;
+        }
+        let change = match disk {
+            Disk::Present(file) => {
+                if self.0.borrow().saved == *file.text() {
+                    return self.set_external(None);
+                }
+                if status.dirty {
+                    ExternalChange::Modified
+                } else {
+                    let text = file.text();
+                    match self.reload(file, self.revision()) {
+                        Ok(()) => return Observed::Refreshed(text),
+                        Err(reason) => ExternalChange::Unreadable(reason),
+                    }
+                }
+            }
+            Disk::Missing => ExternalChange::Removed,
+            Disk::Unreadable(reason) => ExternalChange::Unreadable(reason),
+        };
+        self.set_external(Some(change))
+    }
+
+    /// Records the disagreement, reporting it only when it differs from the last one.
+    fn set_external(&self, change: Option<ExternalChange>) -> Observed {
+        let mut state = self.0.borrow_mut();
+        if state.external == change {
+            return Observed::Unchanged;
+        }
+        state.external = change.clone();
+        change.map_or(Observed::Resolved, Observed::Flagged)
     }
 
     /// Returns an immutable snapshot of the current edits.
@@ -147,7 +239,9 @@ impl DocumentSession {
         state.saved = text;
         state.file = Some(file);
         state.error = None;
+        state.external = None;
         state.dirty = false;
+        state.baseline.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -177,6 +271,8 @@ impl DocumentSession {
                 state.path = completed.file.path().to_owned();
                 state.saved = completed.text;
                 state.dirty = state.current != state.saved;
+                state.external = None;
+                state.baseline.fetch_add(1, Ordering::Release);
             }
             state.error = completed.result.err();
             state.file = Some(completed.file);
@@ -185,6 +281,7 @@ impl DocumentSession {
             dirty: state.dirty,
             saving: state.file.is_none(),
             error: state.error.clone(),
+            external: state.external.clone(),
         }
     }
 

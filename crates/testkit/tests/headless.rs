@@ -825,10 +825,12 @@ fn document_filter_submission_keeps_workbench_shortcuts_working(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn editing_preserves_undo_and_prevents_dirty_close(cx: &mut TestAppContext) {
+fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_conflicts(
+    cx: &mut TestAppContext,
+) {
     use retrowork_platform::{
         DocumentFactory, DocumentKind, OpenedDocument, SourceModel, ViewEvent,
-        document_file::DocumentFile,
+        document_file::{Disk, DocumentFile},
         document_session::{DocumentSession, SourceEvent},
     };
     #[derive(Clone)]
@@ -963,6 +965,49 @@ fn editing_preserves_undo_and_prevents_dirty_close(cx: &mut TestAppContext) {
             original
         );
     }
+
+    // Another program changes the file while the buffer holds unsaved edits.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.txt");
+    std::fs::write(&path, "original").unwrap();
+    let file = DocumentFile::open(&path, 128).unwrap();
+    let session = DocumentSession::new(file);
+    let model = SourceModel {
+        text: "original".into(),
+        editing: Some(session.clone()),
+        reveal_line: Some(1),
+        message: String::new(),
+    };
+    let mut driver = Headless::launch(
+        cx,
+        Platform::builder().module(Plugin(Source(model))).build(),
+    );
+    let mut ui = Ui::new(&mut driver);
+    ui.press("ctrl-o").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("mine").unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+    std::fs::write(&path, "theirs").unwrap();
+    let baseline = session
+        .baseline()
+        .load(std::sync::atomic::Ordering::Acquire);
+    session.observe(Disk::read(&path, 128), baseline);
+    ui.expect_text("doc.save-state", "Conflict: file changed on disk")
+        .unwrap();
+    ui.expect_text("doc.source", "mine").unwrap();
+    ui.press("ctrl-w").unwrap();
+    ui.expect_present("dialog.discard.cancel").unwrap();
+    ui.press("escape").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let baseline = session
+        .baseline()
+        .load(std::sync::atomic::Ordering::Acquire);
+    session.observe(Disk::read(&path, 128), baseline);
+    ui.expect_text("doc.save-state", "Conflict: file deleted on disk")
+        .unwrap();
+    ui.expect_text("doc.source", "mine").unwrap();
+    ui.checkpoint("conflict-keeps-edits").unwrap();
 }
 
 #[gpui::test]

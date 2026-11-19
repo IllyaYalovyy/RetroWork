@@ -113,8 +113,17 @@ Crash recovery and confirmed overwrite through Save As are not implemented yet.
 **File → Reload from Disk** rereads an editable source without closing its tab.
 Unsaved edits require explicit discard confirmation. A successful reload clears
 undo history and adopts the disk contents as the saved baseline. Failed reads
-or edits made while reading preserve the buffer. This is a manual action;
-automatic external-change detection is not implemented yet.
+or edits made while reading preserve the buffer.
+
+Open files are watched for changes made by other programs, including deletion
+and atomic replacement (write a temporary file, then rename it). A document
+without unsaved edits shows the new contents, noted in the status bar and
+Output; undo history starts again, as for Reload from Disk. A document with
+unsaved edits keeps its text and shows *Conflict: file changed on disk* (or
+*deleted on disk*) until you reload from disk or save. Saving over a conflict is
+refused. Your own saves are not reported as changes. Read-only files follow the
+disk too. Watching ends when the tab closes. If the system cannot watch a file,
+Output says so and that file is not monitored.
 
 ## Check
 

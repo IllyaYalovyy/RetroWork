@@ -58,9 +58,9 @@ replacement must still match the session's path and edit revision; reads that
 fail or arrive after newer edits leave the buffer intact. Completion applies
 even when another tab is active.
 
-This is manual recovery, not an external-change watcher or conflict merge UI.
-Read-only viewers cannot reload yet, and a file becoming read-only is reported
-without replacing the editable buffer. General alias reconciliation remains
+Reload is manual recovery; there is no conflict merge UI. Read-only viewers
+cannot reload manually, and a file becoming read-only is reported without
+replacing the editable buffer. General alias reconciliation remains
 outside this increment.
 
 Manual clarity review covers reuse of the modal, editor reset and file worker,
@@ -221,8 +221,8 @@ transport, avoiding additions to the central view-event enum. The save action
 remains in Projects alongside its source factory; extracting the editor plugin
 is follow-up work once document ownership and recovery are established.
 
-Limits: there is no crash recovery, autosave, Save As, external-change watcher,
-versioned multi-file editing, independent split-view undo integration or alias
+Limits: there is no crash recovery, autosave, Save As over existing files, merge of
+external changes, versioned multi-file editing, independent split-view undo integration or alias
 reconciliation yet. The 4 MiB file limit still applies to reading and saving;
 oversized edits remain in memory and report a save error. Performance acceptance
 is suspended. Normal close protection is not crash-recovery evidence.
@@ -384,3 +384,53 @@ prove semantic clarity.
 
 See [refactoring review](refactoring-review.md) for the disposition of each finding
 and the Cargo adapter decision.
+
+## External file changes
+
+One `notify` watcher (the library the file-finder experiment already uses) serves
+all source documents in the Projects plugin. It watches each open file's parent
+directory without recursion, so modification, deletion and atomic replacement by
+rename are all seen. Events only set a flag on the affected document; the single
+source worker rereads flagged files before its next job. Event handling is
+therefore bounded by the number of open documents, not by the number of events,
+and a lost-event error flags every document. A watch ends when its document is
+dropped and the directory watch ends with its last file. A new watch starts
+flagged, so a change made between loading and watching is noticed.
+
+The worker records the document's baseline counter before it reads. The counter
+advances when a save is delivered or a reload is installed. The UI applies the
+result through `DocumentSession::observe`, which:
+
+- ignores a result whose counter no longer matches (a save or reload overtook
+  it) or that arrives while a save runs, and asks for a fresh read, so a stale
+  look never replaces newer state;
+- treats contents equal to the saved baseline as no change, which is how the
+  echo of the document's own save is ignored;
+- lets a clean document adopt different contents through the same path as
+  Reload from Disk;
+- keeps a document with unsaved edits and records `ExternalChange::Modified`,
+  `Removed` or `Unreadable`, shown by the workbench as *Conflict: …* in the
+  save state; a successful reload or save, or the file matching the baseline
+  again, clears it.
+
+A queue overflow or watcher error flags every document and marks every watched
+directory stale, since a removal event may have been lost. A removed or renamed
+watched directory is marked stale too. The worker tries once a second to watch
+stale directories again and, once it succeeds, rereads their files. Opening,
+closing and recovering a directory watch all run under one lock, and each
+directory counts its invalidations, so a recovery that raced with a second
+removal leaves the directory stale and one that raced with the last close
+registers nothing.
+When Undo returns a conflicted document to its saved text, the document asks for
+a fresh look, so the disk copy it had ignored is adopted. A conflict that ends
+without a reload (the disk matches again) replaces its warning in the status bar.
+The worker reads a batch of changed files and notifies the UI once per batch.
+
+A pending manual reload or Save As defers the observation until it completes.
+Read-only documents have no baseline: they show the file's current text and
+report deletion or unreadable contents in their message.
+
+Limits: a writer that truncates before writing can be seen empty first, and a
+clean buffer then shows the empty text briefly before the final contents arrive.
+Observations apply to background tabs as well as the active one. Unwatchable files (for example when the
+system's inotify limit is reached) are reported in Output and not monitored.

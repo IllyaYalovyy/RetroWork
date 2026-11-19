@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use retrowork_workbench::semantics::UiSnapshot;
 
-use crate::driver::{Outcome, Ui};
+use crate::driver::{FileChange, Outcome, Ui};
 
 /// One user workflow.
 pub struct Scenario {
@@ -50,6 +50,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "source-edit-save-and-close",
         proves: "typing, undo, save and redo preserve text; dirty tabs block close and exit",
         run: source_edit_save_and_close,
+        native_only: true,
+    },
+    Scenario {
+        name: "external-changes-to-open-source",
+        proves: "another program's edits refresh clean buffers, keep unsaved edits with a visible conflict, and deletion is flagged",
+        run: external_changes_to_open_source,
         native_only: true,
     },
     Scenario {
@@ -440,6 +446,8 @@ fn source_edit_save_and_close(ui: &mut Ui<'_>) -> Outcome {
     ui.click("menu.file")?;
     ui.click("menu.file.reload")?;
     ui.click("dialog.discard.cancel")?;
+    // A closing dialog keeps its controls until it has gone; wait before opening another.
+    ui.expect_absent("dialog.discard.cancel")?;
     ui.expect_text("doc.source", "discard on reload")?;
     ui.click("menu.file")?;
     ui.click("menu.file.reload")?;
@@ -452,6 +460,69 @@ fn source_edit_save_and_close(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.source", "second saved together!")?;
     ui.expect_text("doc.save-state", "Saved")?;
     ui.checkpoint("reloaded-without-stale-undo")
+}
+
+/// Changes the open file from outside the application and checks what the window shows.
+fn external_changes_to_open_source(ui: &mut Ui<'_>) -> Outcome {
+    const FILE: &str = "fixtures/workspace/app/src/main.rs";
+    ui.expect_present(PROJECTS_TAB)?;
+    ui.press("ctrl-o")?;
+    type_project(ui, "workspace", "app")?;
+    ui.double_click(&project_node("target:app:bin:app"))?;
+    ui.expect_text_contains("doc.source", "fn main() {")?;
+
+    ui.change_file(FILE, FileChange::Write("fn from_another_program() {}\n"))?;
+    ui.expect_text_contains("doc.source", "fn from_another_program")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_text_contains("status.message", "changed on disk")?;
+    ui.checkpoint("clean-buffer-refreshed")?;
+
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("mine")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.change_file(FILE, FileChange::Replace("replaced atomically\n"))?;
+    ui.expect_text("doc.save-state", "Conflict: file changed on disk")?;
+    ui.expect_text("doc.source", "mine")?;
+    ui.expect_text_contains("status.message", "Conflict")?;
+    ui.checkpoint("conflict-keeps-edits")?;
+
+    ui.press("ctrl-s")?;
+    ui.expect_text_contains("doc.save-state", "changed on disk; reload")?;
+    ui.expect_text("doc.source", "mine")?;
+    ui.click("menu.file")?;
+    ui.click("menu.file.reload")?;
+    ui.click("dialog.discard.confirm")?;
+    ui.expect_text("doc.source", "replaced atomically")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+
+    ui.change_file(FILE, FileChange::Remove)?;
+    ui.expect_text("doc.save-state", "Conflict: file deleted on disk")?;
+    ui.expect_text("doc.source", "replaced atomically")?;
+    ui.checkpoint("deleted-file-flagged")?;
+    ui.change_file(FILE, FileChange::Write("replaced atomically\n"))?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_text_contains("status.message", "matches again")?;
+
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("own save")?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_text("doc.source", "own save")?;
+    ui.checkpoint("own-save-not-reported")?;
+
+    // Undo returns the buffer to its saved text, so the ignored disk copy is adopted.
+    ui.click("doc.source")?;
+    ui.press("end")?;
+    ui.type_text("!")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.change_file(FILE, FileChange::Replace("written meanwhile\n"))?;
+    ui.expect_text("doc.save-state", "Conflict: file changed on disk")?;
+    ui.press("ctrl-z")?;
+    ui.expect_text("doc.source", "written meanwhile")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.checkpoint("undo-adopts-disk-copy")
 }
 
 fn project_build_and_run(ui: &mut Ui<'_>) -> Outcome {

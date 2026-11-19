@@ -104,13 +104,15 @@ impl Workbench {
             .take(4096)
             .collect::<String>();
         let save = model.editing.as_ref().map(|session| session.status());
-        let save_label = save.as_ref().map_or("Read-only", |status| {
+        let save_label = save.as_ref().map_or("Read-only".to_owned(), |status| {
             if status.saving {
-                "Saving…"
+                "Saving…".to_owned()
+            } else if let Some(change) = &status.external {
+                change.to_string()
             } else if status.dirty {
-                "Modified"
+                "Modified".to_owned()
             } else {
-                "Saved"
+                "Saved".to_owned()
             }
         });
         let status = format!(
@@ -161,7 +163,7 @@ impl Workbench {
                             if model.message.is_empty() {
                                 save.as_ref()
                                     .and_then(|status| status.error.as_deref())
-                                    .unwrap_or(save_label)
+                                    .unwrap_or(&save_label)
                             } else {
                                 &model.message
                             },

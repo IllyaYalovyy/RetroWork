@@ -1,8 +1,11 @@
 //! Editing and save lifetimes against real files, without an editor toolkit.
 
-use retrowork_platform::{document_file::DocumentFile, document_session::DocumentSession};
+use retrowork_platform::{
+    document_file::{Disk, DocumentFile},
+    document_session::{DocumentSession, ExternalChange, Observed},
+};
 use ropey::Rope;
-use std::fs;
+use std::{fs, sync::atomic::Ordering};
 
 fn session() -> (tempfile::TempDir, DocumentSession) {
     let directory = tempfile::tempdir().unwrap();
@@ -189,4 +192,141 @@ fn reload_advances_the_baseline_but_rejects_stale_reads_and_overlapping_writes()
     session.save().unwrap().run();
     assert_eq!(session.status().error, None);
     assert_eq!(fs::read_to_string(path).unwrap(), "after reload");
+}
+
+/// Looks at the file as a worker would, with the baseline counter read first.
+fn look(session: &DocumentSession) -> (Disk, u64) {
+    let baseline = session.baseline().load(Ordering::Acquire);
+    let path = session.path();
+    (Disk::read(&path, 128), baseline)
+}
+
+fn observe(session: &DocumentSession) -> Observed {
+    let (disk, baseline) = look(session);
+    session.observe(disk, baseline)
+}
+
+#[test]
+fn clean_documents_adopt_external_changes_and_ignore_their_own_echo() {
+    let (directory, session) = session();
+    let path = directory.path().join("source.rs");
+    assert_eq!(observe(&session), Observed::Unchanged);
+    fs::write(&path, "external").unwrap();
+    let revision = session.revision();
+    let Observed::Refreshed(text) = observe(&session) else {
+        panic!("a clean document refreshes")
+    };
+    assert_eq!(&*text, "external");
+    assert_eq!(session.text(), "external");
+    assert!(session.revision() > revision);
+    assert!(!session.status().dirty);
+    assert_eq!(observe(&session), Observed::Unchanged);
+    session.edit("mine".into());
+    session.save().unwrap().run();
+    // The first look predates collecting the save; looking again finds nothing new.
+    assert_eq!(observe(&session), Observed::Stale);
+    assert_eq!(observe(&session), Observed::Unchanged);
+    assert_eq!(session.text(), "mine");
+    assert_eq!(session.status().external, None);
+}
+
+#[test]
+fn unsaved_edits_survive_external_changes_and_the_conflict_is_reported_once() {
+    let (directory, session) = session();
+    let path = directory.path().join("source.rs");
+    session.edit("mine".into());
+    fs::write(&path, "external").unwrap();
+    assert_eq!(
+        observe(&session),
+        Observed::Flagged(ExternalChange::Modified)
+    );
+    assert_eq!(observe(&session), Observed::Unchanged);
+    let status = session.status();
+    assert_eq!(status.external, Some(ExternalChange::Modified));
+    assert!(status.dirty);
+    assert_eq!(session.text(), "mine");
+    session.save().unwrap().run();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+    fs::write(&path, "original\r\n🦀").unwrap();
+    assert_eq!(observe(&session), Observed::Resolved);
+    assert_eq!(session.status().external, None);
+    assert_eq!(session.text(), "mine");
+}
+
+#[test]
+fn deleted_and_unreadable_files_are_flagged_and_a_returning_file_resolves_them() {
+    let (directory, session) = session();
+    let path = directory.path().join("source.rs");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        observe(&session),
+        Observed::Flagged(ExternalChange::Removed)
+    );
+    assert_eq!(session.text(), "original\r\n🦀");
+    assert!(!session.status().dirty);
+    fs::write(&path, vec![b'x'; 200]).unwrap();
+    let Observed::Flagged(ExternalChange::Unreadable(reason)) = observe(&session) else {
+        panic!("an oversized file cannot be loaded")
+    };
+    assert!(reason.contains("byte limit"));
+    assert!(
+        session
+            .status()
+            .external
+            .unwrap()
+            .to_string()
+            .contains("cannot read")
+    );
+    fs::write(&path, "returned").unwrap();
+    assert!(matches!(observe(&session), Observed::Refreshed(_)));
+    assert_eq!(session.status().external, None);
+    assert_eq!(
+        ExternalChange::Removed.to_string(),
+        "Conflict: file deleted on disk"
+    );
+    assert_eq!(
+        ExternalChange::Modified.to_string(),
+        "Conflict: file changed on disk"
+    );
+}
+
+#[test]
+fn a_file_that_cannot_replace_the_baseline_is_flagged_instead() {
+    let (directory, session) = session();
+    let path = directory.path().join("source.rs");
+    fs::write(&path, "readonly now").unwrap();
+    let writable = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+    let Observed::Flagged(ExternalChange::Unreadable(reason)) = observe(&session) else {
+        panic!("a read-only replacement is refused")
+    };
+    assert!(reason.contains("read-only"));
+    assert_eq!(session.text(), "original\r\n🦀");
+    fs::set_permissions(&path, writable).unwrap();
+}
+
+#[test]
+fn observations_that_a_save_or_reload_overtook_are_stale() {
+    let (directory, session) = session();
+    let path = directory.path().join("source.rs");
+    let (before, baseline) = look(&session);
+    session.edit("saved".into());
+    session.save().unwrap().run();
+    assert_eq!(session.observe(before, baseline), Observed::Stale);
+    assert_eq!(observe(&session), Observed::Unchanged);
+    session.edit("pending".into());
+    let task = session.save().unwrap();
+    let (during, baseline) = look(&session);
+    assert_eq!(session.observe(during, baseline), Observed::Stale);
+    drop(task);
+    fs::write(&path, "reloaded").unwrap();
+    let (old, baseline) = look(&session);
+    let revision = session.revision();
+    session
+        .reload(DocumentFile::open(&path, 128).unwrap(), revision)
+        .unwrap();
+    assert_eq!(session.observe(old, baseline), Observed::Stale);
+    assert_eq!(session.text(), "reloaded");
 }

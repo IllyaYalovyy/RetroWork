@@ -166,7 +166,8 @@ runs only when executing an action and validates the scope again.
 Source loading uses the platform's `DocumentFile` for bounded UTF-8 reads and
 shares immutable `Arc<str>` text with the UI. `DocumentFile` also offers
 conflict-checked atomic replacement through `tempfile`; it does not own editor
-undo or recovery. The Projects plugin submits saves to its file worker.
+undo or recovery. The Projects plugin submits saves to its file worker, and a shared `notify`
+watcher tells that worker which open files changed outside the application.
 All its filesystem operations must run on a worker. Full-file snapshots are a
 bounded I/O boundary, not the proposed representation for per-keystroke edits.
 

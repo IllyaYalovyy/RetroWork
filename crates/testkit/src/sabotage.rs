@@ -9,7 +9,7 @@ use std::time::Duration;
 use retrowork_platform::TraceEvent;
 use retrowork_workbench::semantics::UiSnapshot;
 
-use crate::driver::{Outcome, UiDriver};
+use crate::driver::{FileChange, Outcome, UiDriver};
 
 /// The one thing a [`Sabotage`] driver breaks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,6 +89,10 @@ impl UiDriver for Sabotage<'_> {
             Fault::DropKeyboard => Ok(()),
             _ => self.inner.choose_save_path(path),
         }
+    }
+
+    fn change_file(&mut self, path: &str, change: FileChange<'_>) -> Outcome {
+        self.inner.change_file(path, change)
     }
 
     fn pause(&mut self) {

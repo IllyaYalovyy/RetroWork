@@ -6047,6 +6047,7 @@ dependencies = [
 name = "retrowork-projects"
 version = "0.1.0"
 dependencies = [
+ "notify",
  "retrowork-platform",
  "semver",
  "serde",

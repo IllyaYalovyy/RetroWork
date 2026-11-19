@@ -141,6 +141,11 @@ pub fn serve(
     workbench: Entity<Workbench>,
     cx: &mut App,
 ) -> io::Result<()> {
+    // A blinking caret renders frames forever, and the screen never catches up
+    // with the newest frame number while a test waits to compare them.
+    gpui::component::Theme::update(cx, |theme| {
+        theme.cursor_blink = gpui::component::input::CursorBlink::steady();
+    });
     workbench.update(cx, |workbench, cx| {
         workbench.automation_enabled = true;
         cx.notify();

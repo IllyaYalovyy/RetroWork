@@ -14,6 +14,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, Module,
     ModuleManifest, Platform, TableModel, TextModel, Tone, TreeModel, ViewContent, ViewEvent,
     ViewId, ViewLocation, ViewTarget,
+    document_session::DocumentSession,
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
@@ -1464,4 +1465,304 @@ fn reload_requires_current_consent_and_keeps_edits_after_failed_or_stale_reads()
     });
     assert_eq!(session.status().error, None);
     assert_eq!(fs::read_to_string(path).unwrap(), "saved after reload");
+}
+
+/// Opens `path` as a source document and waits until it has loaded.
+fn open_source(platform: &mut Platform, path: &Path) -> retrowork_platform::DocumentId {
+    use retrowork_platform::DocumentKind;
+    platform.shell_mut().open_document(
+        DocumentKind::literal(retrowork_projects::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    // Running any command lets the platform process the open request.
+    execute(platform, retrowork_platform::core::COMMAND_CLEAR_OUTPUT).unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    settle(
+        platform,
+        "source loaded",
+        |p| matches!(p.document_content(id), Some(ViewContent::Source(ref m)) if m.message != "Loading source…"),
+    );
+    id
+}
+
+fn session_of(platform: &Platform, id: retrowork_platform::DocumentId) -> DocumentSession {
+    let Some(ViewContent::Source(model)) = platform.document_content(id) else {
+        panic!("source")
+    };
+    model.editing.expect("editable source")
+}
+
+fn output_mentions(platform: &Platform, text: &str) -> bool {
+    platform
+        .shell()
+        .output()
+        .lines()
+        .iter()
+        .any(|line| line.text.contains(text))
+}
+
+#[test]
+fn clean_documents_follow_modification_and_atomic_replacement() {
+    let directory = project("echo ready");
+    let path = directory.path().join("tool.src");
+    let mut platform = platform();
+    let id = open_source(&mut platform, &path);
+    let session = session_of(&platform, id);
+    fs::write(&path, "changed in place").unwrap();
+    settle(&mut platform, "modification shown", |_| {
+        session.text() == "changed in place"
+    });
+    assert!(platform.shell().status().contains("changed on disk"));
+    assert!(output_mentions(&platform, "Reloaded"));
+    let temporary = directory.path().join("tool.tmp");
+    fs::write(&temporary, "replaced atomically").unwrap();
+    fs::rename(&temporary, &path).unwrap();
+    settle(&mut platform, "replacement shown", |_| {
+        session.text() == "replaced atomically"
+    });
+    let Some(ViewContent::Source(model)) = platform.document_content(id) else {
+        panic!("source")
+    };
+    assert_eq!(&*model.text, "replaced atomically");
+    let status = session.status();
+    assert!(!status.dirty && status.external.is_none());
+}
+
+#[test]
+fn edited_documents_keep_their_text_and_show_a_conflict_until_resolved() {
+    use retrowork_platform::document_session::{ExternalChange, SourceEvent};
+    use retrowork_projects::{COMMAND_RELOAD, COMMAND_SAVE};
+    let directory = project("echo ready");
+    let path = directory.path().join("tool.src");
+    let mut platform = platform();
+    let id = open_source(&mut platform, &path);
+    let session = session_of(&platform, id);
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::Edited("mine".into()).into(),
+        )
+        .unwrap();
+    fs::write(&path, "theirs").unwrap();
+    settle(&mut platform, "conflict shown", |_| {
+        session.status().external == Some(ExternalChange::Modified)
+    });
+    assert_eq!(session.text(), "mine");
+    assert!(session.status().dirty);
+    assert!(platform.shell().status().contains("Conflict"));
+    assert!(output_mentions(&platform, "file changed on disk"));
+    execute(&mut platform, COMMAND_SAVE).unwrap();
+    settle(&mut platform, "save refused", |_| !session.status().saving);
+    assert!(session.status().error.unwrap().contains("changed on disk"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
+    execute(&mut platform, COMMAND_RELOAD).unwrap();
+    let request = platform.shell_mut().take_discard_request().unwrap();
+    platform.answer_discard(request, true);
+    settle(&mut platform, "conflict resolved by reload", |p| {
+        p.document_content(id);
+        session.text() == "theirs"
+    });
+    let status = session.status();
+    assert!(status.external.is_none() && !status.dirty && status.error.is_none());
+}
+
+#[test]
+fn deleted_files_are_flagged_and_a_returning_file_clears_the_flag() {
+    use retrowork_platform::document_session::ExternalChange;
+    let directory = project("echo ready");
+    let path = directory.path().join("tool.src");
+    let mut platform = platform();
+    let id = open_source(&mut platform, &path);
+    let session = session_of(&platform, id);
+    fs::remove_file(&path).unwrap();
+    settle(&mut platform, "deletion flagged", |_| {
+        session.status().external == Some(ExternalChange::Removed)
+    });
+    assert_eq!(session.text(), "tool source\n");
+    assert!(!session.status().dirty);
+    assert!(output_mentions(&platform, "deleted on disk"));
+    fs::write(&path, "tool source\n").unwrap();
+    // A writer that truncates first may be seen empty before it finishes.
+    settle(&mut platform, "file restored", |_| {
+        session.text() == "tool source\n" && session.status().external.is_none()
+    });
+}
+
+#[test]
+fn saving_does_not_report_a_change_and_closing_releases_the_watch() {
+    use retrowork_platform::document_session::SourceEvent;
+    use retrowork_projects::COMMAND_SAVE;
+    let directory = project("echo ready");
+    let path = directory.path().join("tool.src");
+    let mut platform = platform();
+    let id = open_source(&mut platform, &path);
+    let session = session_of(&platform, id);
+    let token = session.baseline();
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::Edited("saved by me".into()).into(),
+        )
+        .unwrap();
+    execute(&mut platform, COMMAND_SAVE).unwrap();
+    settle(&mut platform, "saved", |_| {
+        let status = session.status();
+        !status.saving && !status.dirty
+    });
+    let quiet = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < quiet {
+        platform.wait(Duration::from_millis(50));
+        platform.pump();
+    }
+    assert_eq!(session.text(), "saved by me");
+    assert!(session.status().external.is_none());
+    assert!(!output_mentions(&platform, "Reloaded"));
+    platform.close_document(id);
+    // Only the session and this test keep the counter once the watch is gone.
+    settle(&mut platform, "watch released", |_| {
+        Arc::strong_count(&token) == 2
+    });
+    fs::write(&path, "after close").unwrap();
+    platform.wait(Duration::from_millis(100));
+    platform.pump();
+    assert_eq!(session.text(), "saved by me");
+}
+
+#[test]
+fn read_only_documents_follow_the_file_too() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = project("echo ready");
+    let path = directory.path().join("tool.src");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut platform = platform();
+    let id = open_source(&mut platform, &path);
+    let text = |platform: &Platform| match platform.document_content(id) {
+        Some(ViewContent::Source(model)) => (model.text.to_string(), model.message),
+        _ => panic!("source"),
+    };
+    assert_eq!(
+        text(&platform),
+        ("tool source\n".into(), "Read-only file".into())
+    );
+    let temporary = directory.path().join("tool.tmp");
+    fs::write(&temporary, "newer").unwrap();
+    fs::rename(&temporary, &path).unwrap();
+    settle(&mut platform, "read-only text refreshed", |p| {
+        text(p).0 == "newer"
+    });
+    fs::remove_file(&path).unwrap();
+    settle(&mut platform, "read-only deletion shown", |p| {
+        text(p).1 == "Conflict: file deleted on disk"
+    });
+    assert_eq!(text(&platform).0, "newer");
+    fs::write(&path, "back").unwrap();
+    settle(&mut platform, "read-only file back", |p| {
+        text(p) == ("back".into(), "Read-only file".into())
+    });
+}
+
+#[test]
+fn undoing_to_the_saved_text_adopts_the_disk_copy_that_was_ignored() {
+    use retrowork_platform::document_session::{ExternalChange, SourceEvent};
+    let directory = project("echo ready");
+    let path = directory.path().join("tool.src");
+    let mut platform = platform();
+    let id = open_source(&mut platform, &path);
+    let session = session_of(&platform, id);
+    let edit = |platform: &mut Platform, text: &str| {
+        platform
+            .view_event(
+                &ViewTarget::Document(id),
+                SourceEvent::Edited(text.into()).into(),
+            )
+            .unwrap()
+    };
+    edit(&mut platform, "B");
+    fs::write(&path, "C").unwrap();
+    settle(&mut platform, "conflict shown", |_| {
+        session.status().external == Some(ExternalChange::Modified)
+    });
+    assert_eq!(session.text(), "B");
+    // Undo returns the editor to the saved text without touching the disk again.
+    edit(&mut platform, "tool source\n");
+    settle(&mut platform, "disk copy adopted", |_| {
+        session.text() == "C"
+    });
+    let status = session.status();
+    assert!(!status.dirty && status.external.is_none());
+}
+
+#[test]
+fn a_resolved_conflict_replaces_its_warning_in_the_status_bar() {
+    use retrowork_platform::document_session::{ExternalChange, SourceEvent};
+    let directory = project("echo ready");
+    let path = directory.path().join("tool.src");
+    let mut platform = platform();
+    let id = open_source(&mut platform, &path);
+    let session = session_of(&platform, id);
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::Edited("mine".into()).into(),
+        )
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    settle(&mut platform, "deletion shown", |p| {
+        session.status().external == Some(ExternalChange::Removed)
+            && p.shell().status().contains("Conflict")
+    });
+    fs::write(&path, "tool source\n").unwrap();
+    settle(&mut platform, "conflict resolved", |_| {
+        session.status().external.is_none()
+    });
+    assert_eq!(session.text(), "mine");
+    assert!(platform.shell().status().contains("matches again"));
+    assert!(!platform.shell().status().contains("Conflict"));
+}
+
+#[test]
+fn a_recreated_directory_is_watched_again_while_its_document_stays_open() {
+    let directory = project("echo ready");
+    let folder = directory.path().join("nested");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("deep.src");
+    fs::write(&path, "first").unwrap();
+    let mut platform = platform();
+    let id = open_source(&mut platform, &path);
+    let session = session_of(&platform, id);
+    fs::remove_dir_all(&folder).unwrap();
+    settle(&mut platform, "removal flagged", |_| {
+        session.status().external.is_some()
+    });
+    fs::create_dir(&folder).unwrap();
+    fs::write(&path, "restored").unwrap();
+    settle(&mut platform, "restored file shown", |_| {
+        session.text() == "restored" && session.status().external.is_none()
+    });
+    fs::write(&path, "edited afterwards").unwrap();
+    settle(&mut platform, "later edit shown", |_| {
+        session.text() == "edited afterwards"
+    });
+}
+
+#[test]
+fn a_batch_of_changed_files_reaches_each_open_document_with_its_own_contents() {
+    let directory = project("echo ready");
+    let names = ["tool.src", "main.src"];
+    let mut platform = platform();
+    let sessions: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let id = open_source(&mut platform, &directory.path().join(name));
+            (name, session_of(&platform, id))
+        })
+        .collect();
+    for (name, _) in &sessions {
+        fs::write(directory.path().join(name), format!("new {name}")).unwrap();
+    }
+    settle(&mut platform, "every file shown", |_| {
+        sessions
+            .iter()
+            .all(|(name, session)| session.text() == format!("new {name}"))
+    });
 }

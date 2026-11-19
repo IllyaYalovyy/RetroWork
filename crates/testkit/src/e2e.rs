@@ -56,7 +56,7 @@ use x11rb::{
     rust_connection::{DefaultStream, RustConnection},
 };
 
-use crate::driver::{Outcome, UiDriver};
+use crate::driver::{FileChange, Outcome, UiDriver};
 
 const STARTUP_PATIENCE: Duration = Duration::from_secs(30);
 const WINDOW_SIZE: (u16, u16) = (1200, 780);
@@ -1011,6 +1011,19 @@ impl UiDriver for App<'_> {
     fn choose_save_path(&mut self, path: Option<&str>) -> Outcome {
         let prompt = self.prepare_picker(path, "save-file")?;
         self.finish_picker(prompt)
+    }
+
+    fn change_file(&mut self, path: &str, change: FileChange<'_>) -> Outcome {
+        let path = self.evidence.join(path);
+        match change {
+            FileChange::Write(contents) => text(std::fs::write(&path, contents)),
+            FileChange::Replace(contents) => {
+                let temporary = path.with_extension("replacement");
+                text(std::fs::write(&temporary, contents))?;
+                text(std::fs::rename(&temporary, &path))
+            }
+            FileChange::Remove => text(std::fs::remove_file(&path)),
+        }
     }
 
     fn key(&mut self, chord: &str) -> Outcome {

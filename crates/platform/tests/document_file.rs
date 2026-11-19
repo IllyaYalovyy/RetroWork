@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path, sync::Arc};
 
-use retrowork_platform::document_file::{DocumentFile, FileError};
+use retrowork_platform::document_file::{Disk, DocumentFile, FileError};
 
 #[cfg(target_os = "linux")]
 fn acl(path: &Path, rule: &str) {
@@ -309,4 +309,26 @@ fn save_as_refuses_existing_entries_and_failed_creation_preserves_the_baseline()
         assert!(file.save_as(&link, std::sync::Arc::from("mine")).is_err());
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
     }
+}
+
+#[test]
+fn disk_reads_classify_what_the_path_holds() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = write(directory.path(), "source.rs", "text");
+    let Disk::Present(file) = Disk::read(&path, 16) else {
+        panic!("a regular file is present")
+    };
+    assert_eq!(&*file.text(), "text");
+    assert!(matches!(
+        Disk::read(&directory.path().join("gone.rs"), 16),
+        Disk::Missing
+    ));
+    let Disk::Unreadable(reason) = Disk::read(&path, 3) else {
+        panic!("a file over the limit is unreadable")
+    };
+    assert!(reason.contains("byte limit"));
+    assert!(matches!(
+        Disk::read(directory.path(), 16),
+        Disk::Unreadable(_)
+    ));
 }
