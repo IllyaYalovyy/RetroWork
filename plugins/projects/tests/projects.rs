@@ -1766,3 +1766,233 @@ fn a_batch_of_changed_files_reaches_each_open_document_with_its_own_contents() {
             .all(|(name, session)| session.text() == format!("new {name}"))
     });
 }
+
+/// A platform that keeps unsaved text in recovery files in `state`.
+fn recovering_platform(state: &Path) -> Platform {
+    Platform::builder()
+        .module(ProjectsModule)
+        .module(FakeModule)
+        .recovery_directory(state)
+        .build()
+}
+
+/// Ends a session whose unsaved text was flushed. Its recovery file is what a
+/// killed process leaves; dropping releases the file's lock for the next
+/// session in this test process.
+fn end_session(platform: Platform) {
+    platform
+        .persistence()
+        .unwrap()
+        .flush(Duration::from_secs(5))
+        .unwrap();
+    drop(platform);
+}
+
+/// Replaces the text of the open source document `id`.
+fn replace_text(platform: &mut Platform, id: retrowork_platform::DocumentId, text: &str) {
+    use retrowork_platform::document_session::SourceEvent;
+    let mut edited = session_of(platform, id).text();
+    edited.remove(0..edited.len());
+    edited.insert(0, text);
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::Edited(edited).into(),
+        )
+        .unwrap();
+}
+
+/// Asks every document for its content, as views do when they draw it, and
+/// returns the editing sessions that exist.
+fn shown_sessions(platform: &Platform) -> Vec<DocumentSession> {
+    let documents = platform.shell().documents().iter();
+    documents
+        .filter_map(|document| match platform.document_content(document.id) {
+            Some(ViewContent::Source(model)) => model.editing,
+            _ => None,
+        })
+        .collect()
+}
+
+/// Edits each file in a recovering session and ends it.
+fn interrupted_session(state: &Path, edits: &[(&Path, &str)]) {
+    let mut platform = recovering_platform(state);
+    for (path, text) in edits {
+        let id = open_source(&mut platform, path);
+        replace_text(&mut platform, id, text);
+    }
+    end_session(platform);
+}
+
+#[test]
+fn recovered_text_reaches_documents_before_and_after_they_load() {
+    let directory = project("echo ready");
+    let state = directory.path().join("state");
+    let main = directory.path().join("main.src");
+    let tool = directory.path().join("tool.src");
+    interrupted_session(
+        &state,
+        &[(&main, "main recovered"), (&tool, "tool recovered")],
+    );
+    assert_eq!(
+        fs::read_to_string(&main).unwrap(),
+        "first\nsecond\nthird\nfourth\n"
+    );
+
+    let mut platform = recovering_platform(&state);
+    let offer = platform.take_recovery_offer().unwrap();
+    assert_eq!(offer.documents.len(), 2);
+    let loaded = open_source(&mut platform, &tool);
+    platform.answer_recovery(true);
+    settle(&mut platform, "both documents restored", |p| {
+        let sessions = shown_sessions(p);
+        sessions.len() == 2 && sessions.iter().all(|session| session.status().dirty)
+    });
+    for (path, text) in [(&main, "main recovered"), (&tool, "tool recovered")] {
+        let document = platform
+            .shell()
+            .documents()
+            .iter()
+            .find(|document| document.resource == path.to_str().unwrap())
+            .unwrap();
+        let Some(ViewContent::Source(model)) = platform.document_content(document.id) else {
+            panic!("source")
+        };
+        assert_eq!(&*model.text, text, "editors see the recovered text");
+        let session = model.editing.unwrap();
+        assert_eq!(session.text(), text);
+        assert_eq!(session.path(), path.canonicalize().unwrap());
+        assert!(output_mentions(
+            &platform,
+            &format!("Restored unsaved changes to {}", session.path().display())
+        ));
+    }
+    platform.activate_document(loaded);
+    execute(&mut platform, retrowork_projects::COMMAND_SAVE).unwrap();
+    settle(&mut platform, "saved", |p| {
+        !session_of(p, loaded).status().dirty
+    });
+    assert_eq!(fs::read_to_string(&tool).unwrap(), "tool recovered");
+    assert_eq!(
+        fs::read_to_string(&main).unwrap(),
+        "first\nsecond\nthird\nfourth\n"
+    );
+}
+
+#[test]
+fn changed_unwritable_or_missing_files_never_lose_recovered_text() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = project("echo ready");
+    let state = directory.path().join("state");
+    let main = directory.path().join("main.src");
+    let tool = directory.path().join("tool.src");
+    let gone = directory.path().join("gone.src");
+    fs::write(&gone, "soon gone").unwrap();
+    interrupted_session(
+        &state,
+        &[
+            (&main, "main recovered"),
+            (&tool, "tool recovered"),
+            (&gone, "orphan"),
+        ],
+    );
+    fs::write(&main, "changed meanwhile").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::remove_file(&gone).unwrap();
+
+    let mut platform = recovering_platform(&state);
+    platform.answer_recovery(true);
+    settle(&mut platform, "every restore reported", |p| {
+        shown_sessions(p);
+        p.shell()
+            .output()
+            .lines()
+            .iter()
+            .filter(|line| line.text.contains("unsaved changes"))
+            .count()
+            == 3
+    });
+    let stale = platform.shell().documents()[0].id;
+    let session = session_of(&platform, stale);
+    assert_eq!(session.text(), "main recovered");
+    assert_eq!(
+        session.status().external,
+        Some(retrowork_platform::document_session::ExternalChange::Modified)
+    );
+    assert!(output_mentions(
+        &platform,
+        "changed on disk after they were made"
+    ));
+    assert!(output_mentions(
+        &platform,
+        "is read-only. They are kept for the next start."
+    ));
+    assert!(output_mentions(&platform, "cannot open"));
+    platform.activate_document(stale);
+    let error = execute(&mut platform, retrowork_projects::COMMAND_SAVE).unwrap_err();
+    assert!(error.to_string().contains("Save As or Reload"), "{error}");
+    assert_eq!(fs::read_to_string(&main).unwrap(), "changed meanwhile");
+
+    end_session(platform);
+    let mut platform = recovering_platform(&state);
+    let offer = platform.take_recovery_offer().unwrap();
+    let kept: Vec<_> = offer
+        .documents
+        .iter()
+        .map(|resource| Path::new(resource).file_name().unwrap().to_owned())
+        .collect();
+    assert_eq!(kept, ["tool.src", "gone.src", "main.src"]);
+}
+
+#[test]
+fn text_a_source_with_newer_edits_rejects_stays_recoverable() {
+    let directory = project("echo ready");
+    let state = directory.path().join("state");
+    let tool = directory.path().join("tool.src");
+    interrupted_session(&state, &[(&tool, "older recovered text")]);
+
+    let mut platform = recovering_platform(&state);
+    assert!(platform.take_recovery_offer().is_some());
+    let id = open_source(&mut platform, &tool);
+    replace_text(&mut platform, id, "newer edits");
+    platform.answer_recovery(true);
+    settle(&mut platform, "the rejection reported", |p| {
+        output_mentions(
+            p,
+            "already has unsaved edits. They are kept for the next start.",
+        )
+    });
+    assert_eq!(session_of(&platform, id).text(), "newer edits");
+    end_session(platform);
+
+    let mut platform = recovering_platform(&state);
+    assert_eq!(platform.take_recovery_offer().unwrap().documents.len(), 2);
+    let stored = recovered_texts(&state);
+    assert_eq!(stored, ["older recovered text", "newer edits"]);
+    assert_eq!(fs::read_to_string(&tool).unwrap(), "tool source\n");
+}
+
+/// The texts in every recovery file in `state`, in file name order.
+fn recovered_texts(state: &Path) -> Vec<String> {
+    let mut files: Vec<_> = fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with("recovery") && name.ends_with(".json")
+        })
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|path| {
+            let file: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            file["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|document| document["text"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}

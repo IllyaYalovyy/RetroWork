@@ -462,6 +462,84 @@ fn source_edit_save_and_close(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("reloaded-without-stale-undo")
 }
 
+/// Opens the workspace fixture and the `main.rs` of its `app` binary, and
+/// returns the resource of that document.
+pub fn open_workspace_main(ui: &mut Ui<'_>) -> Outcome<String> {
+    ui.expect_present(PROJECTS_TAB)?;
+    ui.press("ctrl-o")?;
+    type_project(ui, "workspace", "app")?;
+    ui.double_click(&project_node("target:app:bin:app"))?;
+    ui.expect_text_contains("doc.source", "fn main() {")?;
+    let (tab, _) = selected_document(ui, "projects.source")?;
+    Ok(tab["doc.tab.projects.source:".len()..].to_owned())
+}
+
+/// Replaces the text of the active source document by typing `text`.
+pub fn replace_source_text(ui: &mut Ui<'_>, text: &str) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text(text)?;
+    ui.expect_text("doc.source", text)?;
+    ui.expect_text("doc.save-state", "Modified")
+}
+
+/// Element id of the recovery dialog's Restore button.
+pub const RECOVERY_RESTORE: &str = "dialog.recovery.restore";
+/// Element id of the recovery dialog's Discard button.
+pub const RECOVERY_DISCARD: &str = "dialog.recovery.discard";
+
+/// Answers the recovery dialog after checking that it lists only `resource`.
+/// A `dialog.` id is clicked; anything else is pressed as a key chord. The
+/// trace must show that input reaching the dialog and the platform's answer.
+fn answer_recovery(ui: &mut Ui<'_>, resource: &str, control: &str, restore: bool) -> Outcome {
+    ui.expect_count("dialog.recovery.document.", 1)?;
+    ui.expect_text("dialog.recovery.document.0", resource)?;
+    ui.checkpoint("recovery-offered")?;
+    let mark = ui.trace_mark()?;
+    let input = if control.starts_with("dialog.") {
+        ui.click(control)?;
+        ("ui.mouse_down", "")
+    } else {
+        ui.press(control)?;
+        ("ui.key_down", control)
+    };
+    ui.expect_absent(RECOVERY_RESTORE)?;
+    let (closed, answered) = if restore {
+        ("recovery.restore", "recovery.restored")
+    } else {
+        ("recovery.discard", "recovery.discarded")
+    };
+    ui.expect_trace(
+        mark,
+        &[input, ("dialog.closed", closed), (answered, "1 documents")],
+    )
+}
+
+/// Restores the changes an interrupted session left for the source file
+/// `resource` through `control`, then checks that the file's own tab shows
+/// `text` with the save state `state`.
+pub fn restore_recovered_source(
+    ui: &mut Ui<'_>,
+    resource: &str,
+    control: &str,
+    text: &str,
+    state: &str,
+) -> Outcome {
+    answer_recovery(ui, resource, control, true)?;
+    ui.expect_selected(&format!("doc.tab.projects.source:{resource}"), true)?;
+    ui.expect_text("doc.source", text)?;
+    ui.expect_text("doc.save-state", state)?;
+    ui.checkpoint("recovery-restored")
+}
+
+/// Discards the changes an interrupted session left for `resource` with the
+/// dialog's Discard button.
+pub fn discard_recovered_source(ui: &mut Ui<'_>, resource: &str) -> Outcome {
+    answer_recovery(ui, resource, RECOVERY_DISCARD, false)?;
+    ui.expect_text("status.message", "Discarded unsaved changes to 1 documents")?;
+    ui.checkpoint("recovery-discarded")
+}
+
 /// Changes the open file from outside the application and checks what the window shows.
 fn external_changes_to_open_source(ui: &mut Ui<'_>) -> Outcome {
     const FILE: &str = "fixtures/workspace/app/src/main.rs";

@@ -252,6 +252,59 @@ cannot be forcibly cancelled, so a timed-out write may finish afterward.
 Startup state loading remains synchronous. One live application owns a state
 directory; cross-process locking is not implemented.
 
+### Crash recovery
+
+While documents have unsaved edits, a second background writer keeps their
+text in a recovery file of this session, `recovery-<pid>-<time>.json` in the
+state directory. Documents expose their editing session through
+`ViewProvider::session`; after each change the UI thread hands the writer
+rope snapshots, which share storage with the editor's text. Copying, hashing
+and writing happen on the writer thread, at most once per 500 ms while edits
+keep arriving, and an explicit flush skips that wait. The file is replaced
+atomically like the state file, created readable only by its owner, and
+never touches the documents' own files. It holds at most 32 MiB, counting
+each document's text, names and a fixed allowance; a document beyond that is
+left out and reported once. The reader accepts six times that limit, because
+JSON writes a control character in six bytes, and sets aside a file whose
+documents together exceed the limit. Nothing is written until some text
+needs protecting, and saving or discarding the last edits writes an empty
+file. The ordinary state file has no size limit.
+
+Each session holds an exclusive `flock` on its file's `.lock` companion, which
+the operating system releases when the process ends. Only the legacy
+`recovery.json` and generated `recovery-<pid>-<nanoseconds>.json` names count
+as recovery files; anything else in the directory is never opened, moved or
+deleted. At start the platform first takes the lock of every such file, or of
+a lock whose file is missing, and only then looks: a file still locked by a
+live session is not opened; a file it can lock was left by an interrupted
+session and is taken over; a lock with no file is removed alone. An adopted
+file keeps its own text until each document is resolved. Every snapshot says
+for each adopted document whether to keep it, whether this snapshot's live
+edits replace it, or whether the user saved or discarded it; the writer
+rewrites the adopted file without a document only after writing the snapshot
+that replaces or resolves it, so a pending, superseded or failed snapshot
+never removes a copy. A restored document that leaves the workbench was
+saved or explicitly discarded, because documents close only when clean or
+after confirmed discard, so its copy goes; a rejected version stays. This
+session's file holds only its own documents' edits, so adopting never pushes
+a file past the limit. A stored baseline must have the writer's form of 64
+lowercase hex digits; otherwise the file is set aside like a damaged one. Several instances can therefore share a state directory without
+offering or replacing each other's text.
+
+Each stored document records its kind, resource, text and the SHA-256 of the
+saved text its edits started from. The workbench shows Restore and Discard in
+a modal dialog, and Enter or Escape restores. Restore opens each document with
+a `SourceEvent::Recover`; the source document installs the text as unsaved
+edits once its file has loaded, and the session records that it accepted the
+text. A file that already contains the text needs nothing. A file whose saved
+text no longer matches the digest is restored as a disk conflict, and Save
+refuses until Reload or Save As; later snapshots keep the original digest, so
+the conflict survives another interruption. Stored text stays in the file
+until its document's session accepts it, so a document that rejects it, or
+cannot open or edit, is offered again at the next start. A damaged recovery
+file is moved aside; a newer one, or one that cannot be read, is left
+untouched beside this session's own file.
+
 ## Process plugins
 
 The host never blocks the UI thread on a plugin. One worker thread per plugin

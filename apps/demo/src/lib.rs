@@ -27,9 +27,9 @@ Options:
   --samples                  Enable the optional log and native-view demonstrations
   --packages <DIR>            Directory of packages to load
                               [default: $RETROWORK_PACKAGES, otherwise none]
-  --state-dir <DIR>           Directory for persisted state
+  --state-dir <DIR>           Directory for persisted state and crash recovery
                               [default: $XDG_STATE_HOME/retrowork-demo]
-  --no-state                  Do not restore or save state
+  --no-state                  Do not restore or save state or unsaved changes
   --window-size <W>x<H>       Initial window size in logical pixels [default: 1200x780]
   --automation-socket <PATH>  Serve the UI automation channel on this Unix socket.
                               For tests: lets a local process observe the window
@@ -169,7 +169,9 @@ pub fn build_platform(options: &Options) -> Platform {
         }
     }
     if let Some(directory) = &options.state_dir {
-        builder = builder.state_store(StateStore::new(directory.join("state.json")));
+        builder = builder
+            .state_store(StateStore::new(directory.join("state.json")))
+            .recovery_directory(directory);
     }
     let platform = builder.build();
     for problem in problems {

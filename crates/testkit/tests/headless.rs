@@ -1202,3 +1202,181 @@ fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mu
     ui.expect_text("doc.source", "recovered").unwrap();
     ui.expect_text("doc.save-state", "Saved").unwrap();
 }
+
+/// A Projects platform that keeps unsaved text in recovery files in `state`.
+fn recovering_platform(state: &Path) -> Platform {
+    Platform::builder()
+        .module(retrowork_projects::ProjectsModule)
+        .recovery_directory(state)
+        .build()
+}
+
+/// Leaves unsaved `text` for `path` in `state`, as a session that was
+/// terminated would, without running any shutdown code.
+fn interrupted_session(path: &Path, state: &Path, text: &str) {
+    use retrowork_platform::document_session::SourceEvent;
+    let mut platform = recovering_platform(state);
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_projects::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    let session = loop {
+        if let Some(ViewContent::Source(model)) = platform.document_content(id)
+            && let Some(session) = model.editing
+        {
+            break session;
+        }
+        platform.wait(Duration::from_millis(50));
+        platform.pump();
+    };
+    let mut edited = session.text();
+    edited.remove(0..edited.len());
+    edited.insert(0, text);
+    platform
+        .view_event(
+            &retrowork_platform::ViewTarget::Document(id),
+            SourceEvent::Edited(edited).into(),
+        )
+        .unwrap();
+    platform
+        .persistence()
+        .unwrap()
+        .flush(Duration::from_secs(5))
+        .unwrap();
+    // Its recovery file is now what a killed process leaves; dropping it
+    // releases the file's lock for the next session in this test process.
+    drop(platform);
+}
+
+/// A source file with unsaved text from an interrupted session.
+struct Interrupted {
+    _directory: tempfile::TempDir,
+    path: std::path::PathBuf,
+    state: std::path::PathBuf,
+}
+
+impl Interrupted {
+    fn new(text: &str) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("source.rs");
+        fs::write(&path, "original").unwrap();
+        let state = directory.path().join("state");
+        interrupted_session(&path, &state, text);
+        Self {
+            _directory: directory,
+            path,
+            state,
+        }
+    }
+
+    fn resource(&self) -> &str {
+        self.path.to_str().unwrap()
+    }
+
+    /// The texts the recovery files hold now.
+    fn stored(&self, driver: &Headless) -> Vec<String> {
+        let workbench = driver.workbench.clone();
+        let persistence = driver
+            .cx
+            .read(|cx| workbench.read(cx).platform().persistence().unwrap());
+        persistence.flush(Duration::from_secs(5)).unwrap();
+        retrowork_testkit::e2e::recovered_texts(&self.state).unwrap()
+    }
+}
+
+#[gpui::test]
+fn restore_button_reopens_the_file_with_its_unsaved_text(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let interrupted = Interrupted::new("recovered text");
+    let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_present(scenarios::RECOVERY_DISCARD).unwrap();
+    // The modal owns input: shortcuts behind it do nothing.
+    let mark = ui.trace_mark().unwrap();
+    ui.press("ctrl-q").unwrap();
+    ui.expect_no_trace(mark, "command.executed").unwrap();
+    scenarios::restore_recovered_source(
+        &mut ui,
+        interrupted.resource(),
+        scenarios::RECOVERY_RESTORE,
+        "recovered text",
+        "Modified",
+    )
+    .unwrap();
+    ui.expect_count("dialog.recovery.", 0).unwrap();
+    assert_eq!(fs::read_to_string(&interrupted.path).unwrap(), "original");
+    assert_eq!(interrupted.stored(&driver), ["recovered text"]);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-s").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    assert_eq!(
+        fs::read_to_string(&interrupted.path).unwrap(),
+        "recovered text"
+    );
+    assert!(interrupted.stored(&driver).is_empty());
+}
+
+#[gpui::test]
+fn escape_restores_and_discard_deletes_only_the_recovered_text(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let interrupted = Interrupted::new("kept by escape");
+    let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+    scenarios::restore_recovered_source(
+        &mut Ui::new(&mut driver),
+        interrupted.resource(),
+        "escape",
+        "kept by escape",
+        "Modified",
+    )
+    .unwrap();
+
+    let discarded = Interrupted::new("unwanted");
+    let mut driver = Headless::launch(cx, recovering_platform(&discarded.state));
+    scenarios::discard_recovered_source(&mut Ui::new(&mut driver), discarded.resource()).unwrap();
+    Ui::new(&mut driver).expect_absent("doc.source").unwrap();
+    assert!(discarded.stored(&driver).is_empty());
+    assert_eq!(fs::read_to_string(&discarded.path).unwrap(), "original");
+}
+
+#[gpui::test]
+fn broken_input_fails_the_recovery_steps(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let patience = Duration::from_millis(20);
+    for (fault, control) in [
+        (Fault::DropPointer, scenarios::RECOVERY_RESTORE),
+        // 40 px lower misses the button row.
+        (
+            Fault::MisaimPointer { dx: 0., dy: 40. },
+            scenarios::RECOVERY_RESTORE,
+        ),
+        (Fault::DropKeyboard, "escape"),
+    ] {
+        let interrupted = Interrupted::new("recovered text");
+        let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+        let mut broken = Sabotage::new(&mut driver, fault, patience);
+        expect_failure(
+            scenarios::restore_recovered_source(
+                &mut Ui::new(&mut broken),
+                interrupted.resource(),
+                control,
+                "recovered text",
+                "Modified",
+            ),
+            "`dialog.recovery.restore` to be absent",
+        );
+        assert_eq!(fs::read_to_string(&interrupted.path).unwrap(), "original");
+    }
+    let interrupted = Interrupted::new("recovered text");
+    let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, patience);
+    expect_failure(
+        scenarios::discard_recovered_source(&mut Ui::new(&mut broken), interrupted.resource()),
+        "`dialog.recovery.restore` to be absent",
+    );
+    assert_eq!(interrupted.stored(&driver), ["recovered text"]);
+}

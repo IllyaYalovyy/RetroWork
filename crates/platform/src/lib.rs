@@ -12,7 +12,8 @@
 //!   ([`model`]).
 //! - **Shell state**: open documents, active views, status, output, event
 //!   trace ([`shell`]).
-//! - **Persistence**: crash-safe state storage ([`state`]).
+//! - **Persistence**: crash-safe state storage ([`state`]) and recovery of
+//!   unsaved document text after an interrupted session ([`recovery`]).
 //! - **Packages**: declarative and process packages loaded from disk
 //!   ([`package`], [`external`]).
 //!
@@ -45,6 +46,7 @@ pub mod module;
 mod native;
 pub mod package;
 mod persistence;
+pub mod recovery;
 pub use native::{NativeModel, NativeProvider, NativeValue};
 mod platform;
 mod registry;
@@ -71,7 +73,7 @@ pub use module::{
     ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
 };
 pub use package::{Package, PackageError, load_packages};
-pub use platform::{Platform, PlatformBuilder, ViewTarget};
+pub use platform::{Platform, PlatformBuilder, RecoveryOffer, ViewTarget};
 pub use services::{
     Completion, INBOX_CAPACITY, Inbox, ModuleResource, PostError, RejectedCompletion,
     ServiceAccess, Services,

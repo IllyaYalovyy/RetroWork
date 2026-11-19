@@ -70,6 +70,43 @@ replaces and deletes the open file from outside the application while XTEST inpu
 drives the editor, menu and discard dialog. Its negative controls drop keyboard
 and pointer input and must fail.
 
+Crash-recovery tests cover the writer interval, bounded reads, session
+recovery outcomes (restored, already saved, stale conflict, rejected while
+edited or saving), and the platform contract against real files: termination
+without shutdown, a single offer, restore with the same document kind,
+resource and path, discard, unrestorable entries kept for the next start,
+corrupt, newer and unreadable files, the 32 MiB limit and write failures.
+A regression restores 12 MiB of U+0001 in two documents, about 72 MiB once
+escaped, with their identities and unchanged files; a stored file over the
+limit is set aside unread. A stale restore stays a conflict after a second
+interruption. Child processes of the test binary check that a live session
+in another process is never offered while a killed one is, with each
+session keeping its own text, and that recovery files and locks are created
+and replaced with mode 0600 under umask 022. Two interrupted sessions of
+20 MiB each stay recoverable through another interruption and a restore,
+with every file within the reader's limit. Discovery that sees a lock before
+its session publishes still takes the published file over, only an orphan
+lock is removed, and files that merely resemble recovery names keep their
+names and bytes. The 20 MiB regression also closes the over-budget
+document with a confirmed Discard and keeps a rejected version of the same
+file. A restored copy survives when the snapshot that would replace it is
+never written, because a directory occupies its file name and an
+over-budget edit supersedes it; that obstacle fails the rename whatever the
+process's privileges. A writer test transfers one of two documents from an
+adopted file across several writes and checks that the transferred entry is
+released once, the file keeps only the other, and both stay recoverable. A baseline that is not a digest sets its file aside, and new
+edits stay recoverable. State files above 16 MiB round trip. Projects tests restore through the real asynchronous loader before and
+after load, keep text for read-only and missing files, and keep text that a
+source with newer edits rejects. Headless tests operate
+the dialog's Restore and Discard buttons and Escape, check that shortcuts
+behind the modal do nothing, and require dropped, misaimed and keyboard
+faults to fail. The native `recovery-after-forced-termination` workflow ends
+the demo with `SIGKILL` four times: it discards, restores with the button
+and saves, restores a file changed meanwhile with Escape and checks that Save
+refuses, edits and crashes again and checks that the restored conflict still
+refuses Save, and then sets a damaged recovery file aside. Two native negative
+controls drop the pointer and the keyboard while restoring and must fail.
+
 The disposable file-finder experiment has nine correctness/lifecycle tests and
 a separate native test using the same XTEST driver. Run the latter with
 `cargo test -p retrowork-file-finder-prototype --test native -- --ignored`.

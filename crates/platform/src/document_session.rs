@@ -1,6 +1,9 @@
 //! Editable snapshots with one outstanding save and an independently tracked baseline.
 
-use crate::document_file::{Disk, DocumentFile};
+use crate::{
+    document_file::{Disk, DocumentFile},
+    recovery::RecoveredText,
+};
 use ropey::Rope;
 use std::{
     cell::RefCell,
@@ -20,6 +23,8 @@ pub enum SourceEvent {
     Edited(Rope),
     /// Save the current edits through the provider's worker.
     Save,
+    /// Install text from an interrupted session as unsaved edits once the file is loaded.
+    Recover(RecoveredText),
 }
 
 impl From<SourceEvent> for crate::ViewEvent {
@@ -98,8 +103,40 @@ struct State {
     error: Option<String>,
     external: Option<ExternalChange>,
     dirty: bool,
+    /// The digest of the saved text recovered edits started from, while the
+    /// file has other text. Kept until reload or a successful save resolves it.
+    stale_baseline: Option<String>,
+    /// The recovered text this session installed or found already saved.
+    accepted: Option<RecoveredText>,
     revision: u64,
     baseline: Arc<AtomicU64>,
+}
+
+/// Unsaved edits and the saved text they started from.
+#[derive(Clone, Debug)]
+pub struct Unsaved {
+    /// Changes whenever the edited text changes.
+    pub revision: u64,
+    /// Changes whenever the saved text changes.
+    pub baseline: u64,
+    pub text: Rope,
+    pub saved: Rope,
+    /// The digest of the saved text recovered edits started from, when the
+    /// file no longer has that text. Storing it keeps the conflict across
+    /// another interruption.
+    pub stale_baseline: Option<String>,
+}
+
+/// What [`DocumentSession::recover`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    /// The recovered text became the document's unsaved edits.
+    Restored,
+    /// Restored, but the file changed after the edits were recorded. Save is
+    /// refused until the document is reloaded or saved under a new name.
+    Stale,
+    /// The file already contains the recovered text; nothing changed.
+    AlreadySaved,
 }
 
 /// Returns file ownership and the exact snapshot whose save was attempted.
@@ -153,9 +190,59 @@ impl DocumentSession {
             error: None,
             external: None,
             dirty: false,
+            stale_baseline: None,
+            accepted: None,
             revision: 0,
             baseline: Arc::new(AtomicU64::new(0)),
         })))
+    }
+
+    /// The current edits and their baseline, or `None` when nothing is unsaved.
+    pub fn unsaved(&self) -> Option<Unsaved> {
+        if !self.status().dirty {
+            return None;
+        }
+        let state = self.0.borrow();
+        Some(Unsaved {
+            revision: state.revision,
+            baseline: state.baseline.load(Ordering::Acquire),
+            text: state.current.clone(),
+            saved: state.saved.clone(),
+            stale_baseline: state.stale_baseline.clone(),
+        })
+    }
+
+    /// Whether [`Self::recover`] installed `recovered` or found it already saved.
+    pub fn accepted(&self, recovered: &RecoveredText) -> bool {
+        self.0.borrow().accepted.as_ref() == Some(recovered)
+    }
+
+    /// Installs text from an interrupted session as unsaved edits. Rejects busy
+    /// or edited documents so newer work is never replaced. When the saved text
+    /// differs from the recovered edits' baseline, the document reports a disk
+    /// conflict and refuses Save until it is reloaded or saved under a new name.
+    pub fn recover(&self, recovered: &RecoveredText) -> Result<RecoveryOutcome, String> {
+        let status = self.status();
+        if status.saving {
+            return Err("A save is still running".into());
+        }
+        if status.dirty {
+            return Err("The document already has unsaved edits".into());
+        }
+        let saved = self.0.borrow().saved.clone();
+        let outcome = if saved == recovered.text {
+            RecoveryOutcome::AlreadySaved
+        } else {
+            self.edit(recovered.text.clone());
+            if recovered.is_based_on(&saved) {
+                RecoveryOutcome::Restored
+            } else {
+                self.0.borrow_mut().stale_baseline = Some(recovered.baseline.clone());
+                RecoveryOutcome::Stale
+            }
+        };
+        self.0.borrow_mut().accepted = Some(recovered.clone());
+        Ok(outcome)
     }
 
     /// Counts replacements of the saved baseline. A worker reads it before looking at
@@ -241,6 +328,7 @@ impl DocumentSession {
         state.error = None;
         state.external = None;
         state.dirty = false;
+        state.stale_baseline = None;
         state.baseline.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -259,6 +347,9 @@ impl DocumentSession {
             .checked_add(1)
             .expect("document revision exhausted");
         state.dirty = text != state.saved;
+        if !state.dirty {
+            state.stale_baseline = None;
+        }
         state.current = text;
     }
 
@@ -272,6 +363,7 @@ impl DocumentSession {
                 state.saved = completed.text;
                 state.dirty = state.current != state.saved;
                 state.external = None;
+                state.stale_baseline = None;
                 state.baseline.fetch_add(1, Ordering::Release);
             }
             state.error = completed.result.err();
@@ -281,7 +373,10 @@ impl DocumentSession {
             dirty: state.dirty,
             saving: state.file.is_none(),
             error: state.error.clone(),
-            external: state.external.clone(),
+            external: state.external.clone().or(state
+                .stale_baseline
+                .as_ref()
+                .map(|_| ExternalChange::Modified)),
         }
     }
 
@@ -304,6 +399,11 @@ impl DocumentSession {
         }
         if !status.dirty && destination.is_none() {
             return Err("No changes to save".into());
+        }
+        if self.0.borrow().stale_baseline.is_some() && destination.is_none() {
+            return Err(
+                "The file changed after these edits were recovered; use Save As or Reload".into(),
+            );
         }
         let mut state = self.0.borrow_mut();
         let file = state.file.take().expect("idle sessions own their file");

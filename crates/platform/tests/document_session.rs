@@ -2,7 +2,8 @@
 
 use retrowork_platform::{
     document_file::{Disk, DocumentFile},
-    document_session::{DocumentSession, ExternalChange, Observed},
+    document_session::{DocumentSession, ExternalChange, Observed, RecoveryOutcome},
+    recovery::RecoveredText,
 };
 use ropey::Rope;
 use std::{fs, sync::atomic::Ordering};
@@ -329,4 +330,82 @@ fn observations_that_a_save_or_reload_overtook_are_stale() {
         .unwrap();
     assert_eq!(session.observe(old, baseline), Observed::Stale);
     assert_eq!(session.text(), "reloaded");
+}
+
+#[test]
+fn unsaved_reports_edits_with_counters_that_follow_text_and_baseline() {
+    let (_directory, session) = session();
+    assert!(session.unsaved().is_none());
+    session.edit(Rope::from("edited"));
+    let first = session.unsaved().unwrap();
+    assert_eq!(
+        (first.text.to_string(), first.saved.to_string()),
+        ("edited".to_owned(), "original\r\n🦀".to_owned())
+    );
+    session.edit(Rope::from("edited again"));
+    let second = session.unsaved().unwrap();
+    assert!(second.revision > first.revision);
+    assert_eq!(second.baseline, first.baseline);
+    let task = session.save().unwrap();
+    session.edit(Rope::from("edited during save"));
+    drop(task.run());
+    let third = session.unsaved().unwrap();
+    assert!(third.baseline > second.baseline);
+    assert_eq!(third.saved, "edited again");
+}
+
+#[test]
+fn recovery_installs_edits_and_never_replaces_newer_work() {
+    let (_directory, session) = session();
+    let saved = session.text();
+    let recovered = |text: &str| RecoveredText::new(Rope::from(text), &saved);
+    assert_eq!(
+        session.recover(&recovered("original\r\n🦀")),
+        Ok(RecoveryOutcome::AlreadySaved)
+    );
+    assert!(!session.status().dirty);
+    assert_eq!(
+        session.recover(&recovered("recovered")),
+        Ok(RecoveryOutcome::Restored)
+    );
+    assert_eq!(session.text(), "recovered");
+    assert!(session.status().dirty);
+    assert_eq!(session.status().external, None);
+    assert!(
+        session
+            .recover(&recovered("older"))
+            .unwrap_err()
+            .contains("already has unsaved edits")
+    );
+    let task = session.save().unwrap();
+    assert!(
+        session
+            .recover(&recovered("during save"))
+            .unwrap_err()
+            .contains("save is still running")
+    );
+    drop(task.run());
+    assert_eq!(session.text(), "recovered");
+}
+
+#[test]
+fn stale_recovery_is_a_conflict_until_reload_or_a_clean_buffer() {
+    let (directory, session) = session();
+    let stale = RecoveredText::new(Rope::from("mine"), &Rope::from("an older file"));
+    assert!(!stale.is_based_on(&session.text()));
+    assert_eq!(session.recover(&stale), Ok(RecoveryOutcome::Stale));
+    assert_eq!(session.status().external, Some(ExternalChange::Modified));
+    assert!(session.save().err().unwrap().contains("Save As or Reload"));
+    // The disk agrees with the baseline, which must not end the conflict.
+    assert_eq!(observe(&session), Observed::Unchanged);
+    assert_eq!(session.status().external, Some(ExternalChange::Modified));
+    session.edit(Rope::from("original\r\n🦀"));
+    assert_eq!(session.status().external, None);
+
+    assert_eq!(session.recover(&stale), Ok(RecoveryOutcome::Stale));
+    let path = directory.path().join("source.rs");
+    let file = DocumentFile::open(&path, 128).unwrap();
+    session.reload(file, session.revision()).unwrap();
+    assert_eq!(session.status().external, None);
+    assert_eq!(session.text(), "original\r\n🦀");
 }

@@ -633,6 +633,22 @@ impl<'a> App<'a> {
         text(serde_json::from_slice(&bytes))
     }
 
+    /// Ends the application with `SIGKILL`, so none of its shutdown code runs.
+    /// Fails if it had already exited or ended some other way.
+    pub fn kill(&mut self) -> Outcome<ExitStatus> {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(status) = text(self.child.try_wait())? {
+            return Err(format!("the application had already exited with {status}"));
+        }
+        text(self.child.kill())?;
+        let status = text(self.child.wait())?;
+        // POSIX fixes SIGKILL at 9.
+        if status.signal() != Some(9) {
+            return Err(format!("the application ended with {status}, not SIGKILL"));
+        }
+        Ok(status)
+    }
+
     /// Waits for the application to exit by itself and returns its status.
     pub fn wait_for_exit(&mut self, patience: Duration) -> Outcome<ExitStatus> {
         let child = &mut self.child;
@@ -1165,4 +1181,37 @@ pub fn pixels_match_frame(rgba: &[u8], width: u16, height: u16, snapshot: &UiSna
         }
     }
     true
+}
+
+/// The unsaved texts every recovery file in `state` holds, in file name
+/// order; none when there are no such files.
+pub fn recovered_texts(state: &Path) -> Outcome<Vec<String>> {
+    let mut files: Vec<PathBuf> = match fs::read_dir(state) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("recovery") && name.ends_with(".json"))
+            })
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("cannot list {}: {error}", state.display())),
+    };
+    files.sort();
+    let mut texts = Vec::new();
+    for path in files {
+        let bytes = text(fs::read(&path))?;
+        let file: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("{} is not JSON: {error}", path.display()))?;
+        let documents = file["documents"]
+            .as_array()
+            .ok_or_else(|| format!("{} has no documents", path.display()))?;
+        texts.extend(
+            documents
+                .iter()
+                .filter_map(|document| document["text"].as_str().map(str::to_owned)),
+        );
+    }
+    Ok(texts)
 }

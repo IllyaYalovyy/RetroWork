@@ -50,6 +50,8 @@ ropey = "=2.0.0-beta.1"
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.144"
+# Digests that recognize the saved text recovered edits were based on.
+sha2 = "0.10.9"
 # Rust parser for the source-rule tests.
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
 tempfile = "3.27"

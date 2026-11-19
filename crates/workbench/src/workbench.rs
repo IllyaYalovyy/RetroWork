@@ -7,6 +7,7 @@
 
 mod discard;
 mod paths;
+mod recovery;
 mod render;
 mod sources;
 
@@ -157,7 +158,8 @@ pub struct Workbench {
     /// Protects newly requested focus until layout has registered its control.
     focus_requested_frame: Option<u64>,
     path_prompt: Option<Task<()>>,
-    discard_prompt: bool,
+    /// A modal dialog owns input until it has finished closing.
+    dialog_open: bool,
     open_menu: Option<MenuId>,
     filter_input: Entity<InputState>,
     pub(crate) frame: SharedFrame,
@@ -299,7 +301,7 @@ impl Workbench {
         window.on_window_should_close(cx, move |window, cx| {
             owner
                 .update(cx, |this, cx| {
-                    if !this.discard_prompt && this.path_prompt.is_none() {
+                    if !this.dialog_open && this.path_prompt.is_none() {
                         this.platform.shell_mut().request_quit();
                         this.after_change(window, cx);
                     }
@@ -320,7 +322,7 @@ impl Workbench {
             focus,
             focus_requested_frame: None,
             path_prompt: None,
-            discard_prompt: false,
+            dialog_open: false,
             open_menu: None,
             filter_input,
             frame: SharedFrame::default(),
@@ -334,6 +336,8 @@ impl Workbench {
             native_focus: HashMap::new(),
         };
         workbench.sync_filter_input(window, cx);
+        // Offers recovered changes once the window can show a dialog.
+        cx.defer_in(window, |this, window, cx| this.after_change(window, cx));
         workbench
     }
 
@@ -396,7 +400,7 @@ impl Workbench {
     }
 
     fn on_run_command(&mut self, action: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
-        if self.path_prompt.is_some() || self.discard_prompt {
+        if self.path_prompt.is_some() || self.dialog_open {
             return;
         }
         let shortcut = self
@@ -498,7 +502,7 @@ impl Workbench {
 
     /// Applies what the platform asked of the front end after any change.
     pub(crate) fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.discard_prompt {
+        if self.dialog_open {
             cx.notify();
             return;
         }
@@ -551,6 +555,8 @@ impl Workbench {
         }
         if let Some(request) = self.platform.shell_mut().take_discard_request() {
             self.confirm_discard(request, window, cx);
+        } else if let Some(offer) = self.platform.take_recovery_offer() {
+            self.offer_recovery(offer, window, cx);
         }
         cx.notify();
     }

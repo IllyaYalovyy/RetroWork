@@ -19,7 +19,8 @@ use retrowork_testkit::{
     e2e::{App, InputBackend, Setup, XServer},
     sabotage::{Fault, Sabotage},
     scenarios::{
-        self, BOTTOM_STATISTICS, SCENARIOS, SOURCE_API, SOURCE_AUTH, Scenario, TAB_API, TAB_AUTH,
+        self, BOTTOM_OUTPUT, BOTTOM_STATISTICS, SCENARIOS, SOURCE_API, SOURCE_AUTH, Scenario,
+        TAB_API, TAB_AUTH,
     },
 };
 use serde::Serialize;
@@ -138,6 +139,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                     println!("{:<44} {}", scenario.name, scenario.proves);
                 }
                 println!("{:<44} {}", PERSISTENCE, PERSISTENCE_PROVES);
+                println!("{:<44} {}", RECOVERY, RECOVERY_PROVES);
                 return Ok(None);
             }
             "--input" => {
@@ -158,6 +160,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     if let Some(only) = &args.only
         && scenarios::find(only).is_none()
         && only != PERSISTENCE
+        && only != RECOVERY
     {
         return Err(format!("no scenario `{only}`; see --list"));
     }
@@ -251,6 +254,12 @@ fn run(args: Args) -> Outcome<bool> {
     if wanted(PERSISTENCE) {
         let mut seen = Coverage::default();
         let report = run_persistence(&server, &setup, &artifacts, &mut seen);
+        coverage.merge(seen, report.status == "passed");
+        reports.push(report);
+    }
+    if wanted(RECOVERY) {
+        let mut seen = Coverage::default();
+        let report = run_recovery(&server, &setup, &artifacts, &mut seen);
         coverage.merge(seen, report.status == "passed");
         reports.push(report);
     }
@@ -412,7 +421,7 @@ fn finish(
         "first.exit-report.json",
         "second.exit-report.json",
     ] {
-        if directory.join(log).is_file() {
+        if directory.join(log).is_file() && !evidence.iter().any(|kept| kept == log) {
             evidence.push(log.to_owned());
         }
     }
@@ -557,6 +566,294 @@ fn run_persistence(
     )
 }
 
+const RECOVERY: &str = "recovery-after-forced-termination";
+const RECOVERY_PROVES: &str = "after SIGKILL the next start offers the unsaved source text; Discard keeps the file, Restore and Escape bring the text back into the same tab, Save writes it, a file changed meanwhile restores as a conflict that Save refuses, also after another crash, and a corrupt recovery file is set aside";
+
+/// Text typed before each forced termination.
+const BEFORE_FIRST_CRASH: &str = "typed before the first crash";
+const BEFORE_SECOND_CRASH: &str = "typed before the second crash";
+const BEFORE_THIRD_CRASH: &str = "typed before the third crash";
+const CHANGED_AFTER_CRASH: &str = "changed by another program after the crash\n";
+/// Typed after restoring stale text, before the fourth forced termination.
+const AFTER_STALE_RESTORE: &str = "edited again after the stale restore";
+
+/// Waits until the application's recovery writer has stored exactly `texts`.
+fn expect_recovered(state: &Path, texts: &[&str]) -> Outcome {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stored = retrowork_testkit::e2e::recovered_texts(state)?;
+        if stored == texts {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the recovery file holds {stored:?}, not {texts:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Checks that `path` holds `expected`, so no recovery step wrote the file.
+fn expect_file(path: &Path, expected: &str) -> Outcome {
+    let found = io(
+        fs::read_to_string(path),
+        &format!("cannot read {}", path.display()),
+    )?;
+    if found != expected {
+        return Err(format!(
+            "{} holds {found:?}, not {expected:?}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Runs `steps` against one application instance tagged `tag` and keeps its
+/// evidence: screenshots get the tag as prefix so later instances keep them.
+fn instance<T>(
+    app: &mut App<'_>,
+    directory: &Path,
+    tag: &str,
+    evidence: &mut Vec<String>,
+    coverage: &mut Coverage,
+    steps: impl FnOnce(&mut Ui<'_>) -> Outcome<T>,
+) -> Outcome<T> {
+    let result = steps(&mut Ui::new(app));
+    if result.is_err() {
+        let _ = app.screenshot("failure");
+    }
+    save_state(app, directory, tag, evidence, coverage);
+    for file in app.screenshots() {
+        let stem = file.trim_end_matches(".png");
+        for extension in [".png", ".snapshot.json", ".trace.json"] {
+            let renamed = format!("{tag}-{stem}{extension}");
+            if fs::rename(
+                directory.join(format!("{stem}{extension}")),
+                directory.join(&renamed),
+            )
+            .is_ok()
+            {
+                evidence.push(renamed);
+            }
+        }
+    }
+    evidence.extend(
+        [".stderr.log", ".stdout.log", ".exit-report.json"]
+            .iter()
+            .map(|suffix| format!("{tag}{suffix}"))
+            .filter(|log| directory.join(log).is_file()),
+    );
+    result
+}
+
+/// Ends `app` with SIGKILL and records the status it reported.
+fn crash(app: &mut App<'_>, directory: &Path, tag: &str, evidence: &mut Vec<String>) -> Outcome {
+    let status = app.kill()?;
+    let file = format!("{tag}.killed.txt");
+    io(
+        fs::write(directory.join(&file), format!("{status}\n")),
+        "cannot record the termination",
+    )?;
+    evidence.push(file);
+    Ok(())
+}
+
+fn run_recovery(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    coverage: &mut Coverage,
+) -> ScenarioReport {
+    let started = Instant::now();
+    let directory = artifacts.join(RECOVERY);
+    let state = directory.join("state");
+    let source = directory.join("fixtures/workspace/app/src/main.rs");
+    let mut evidence = Vec::new();
+    let outcome = (|| {
+        let launch = |tag| App::launch(server, setup, &state, &directory, tag);
+        let mut app = launch("first")?;
+        let original = io(fs::read_to_string(&source), "cannot read the fixture")?;
+        let resource = instance(
+            &mut app,
+            &directory,
+            "first",
+            &mut evidence,
+            coverage,
+            |ui| {
+                let resource = scenarios::open_workspace_main(ui)?;
+                scenarios::replace_source_text(ui, BEFORE_FIRST_CRASH)?;
+                expect_recovered(&state, &[BEFORE_FIRST_CRASH])?;
+                ui.checkpoint("edited-before-crash")?;
+                Ok(resource)
+            },
+        )?;
+        crash(&mut app, &directory, "first", &mut evidence)?;
+        expect_file(&source, &original)?;
+
+        let mut app = launch("second")?;
+        instance(
+            &mut app,
+            &directory,
+            "second",
+            &mut evidence,
+            coverage,
+            |ui| {
+                scenarios::discard_recovered_source(ui, &resource)?;
+                expect_recovered(&state, &[])?;
+                ui.expect_text_contains("doc.source", "fn main() {")?;
+                ui.expect_text("doc.save-state", "Saved")?;
+                scenarios::replace_source_text(ui, BEFORE_SECOND_CRASH)?;
+                expect_recovered(&state, &[BEFORE_SECOND_CRASH])
+            },
+        )?;
+        crash(&mut app, &directory, "second", &mut evidence)?;
+        expect_file(&source, &original)?;
+
+        let mut app = launch("third")?;
+        instance(
+            &mut app,
+            &directory,
+            "third",
+            &mut evidence,
+            coverage,
+            |ui| {
+                scenarios::restore_recovered_source(
+                    ui,
+                    &resource,
+                    scenarios::RECOVERY_RESTORE,
+                    BEFORE_SECOND_CRASH,
+                    "Modified",
+                )?;
+                expect_file(&source, &original)?;
+                ui.click("doc.source")?;
+                ui.press("ctrl-s")?;
+                ui.expect_text("doc.save-state", "Saved")?;
+                expect_file(&source, BEFORE_SECOND_CRASH)?;
+                expect_recovered(&state, &[])?;
+                scenarios::replace_source_text(ui, BEFORE_THIRD_CRASH)?;
+                expect_recovered(&state, &[BEFORE_THIRD_CRASH])
+            },
+        )?;
+        crash(&mut app, &directory, "third", &mut evidence)?;
+        io(
+            fs::write(&source, CHANGED_AFTER_CRASH),
+            "cannot change the fixture",
+        )?;
+
+        let mut app = launch("fourth")?;
+        instance(
+            &mut app,
+            &directory,
+            "fourth",
+            &mut evidence,
+            coverage,
+            |ui| {
+                scenarios::restore_recovered_source(
+                    ui,
+                    &resource,
+                    "escape",
+                    BEFORE_THIRD_CRASH,
+                    "Conflict: file changed on disk",
+                )?;
+                ui.click("doc.source")?;
+                ui.press("ctrl-s")?;
+                ui.expect_text_contains("status.message", "Save As or Reload")?;
+                ui.checkpoint("stale-save-refused")?;
+                expect_file(&source, CHANGED_AFTER_CRASH)?;
+                ui.click("doc.source")?;
+                ui.press("ctrl-a")?;
+                ui.type_text(AFTER_STALE_RESTORE)?;
+                ui.expect_text("doc.source", AFTER_STALE_RESTORE)?;
+                ui.expect_text("doc.save-state", "Conflict: file changed on disk")?;
+                expect_recovered(&state, &[AFTER_STALE_RESTORE])
+            },
+        )?;
+        crash(&mut app, &directory, "fourth", &mut evidence)?;
+        expect_file(&source, CHANGED_AFTER_CRASH)?;
+
+        // The second interruption must not turn the conflict into a plain edit.
+        let mut app = launch("fifth")?;
+        instance(
+            &mut app,
+            &directory,
+            "fifth",
+            &mut evidence,
+            coverage,
+            |ui| {
+                scenarios::restore_recovered_source(
+                    ui,
+                    &resource,
+                    scenarios::RECOVERY_RESTORE,
+                    AFTER_STALE_RESTORE,
+                    "Conflict: file changed on disk",
+                )?;
+                ui.click("doc.source")?;
+                ui.press("ctrl-s")?;
+                ui.expect_text_contains("status.message", "Save As or Reload")?;
+                ui.checkpoint("stale-save-refused-after-second-crash")?;
+                expect_file(&source, CHANGED_AFTER_CRASH)?;
+                ui.press("ctrl-q")?;
+                ui.click("dialog.discard.confirm")
+            },
+        )?;
+        confirm_exit(
+            &mut app,
+            &[
+                ("ui.key_down", "ctrl-q"),
+                ("dialog.closed", "discard.confirm"),
+                ("document.discarded", ""),
+            ],
+            coverage,
+        )?;
+        expect_recovered(&state, &[])?;
+        expect_file(&source, CHANGED_AFTER_CRASH)?;
+
+        let corrupt = b"{ \"schema\": 1, \"documents\": [ truncated";
+        io(
+            fs::write(state.join("recovery.json"), corrupt),
+            "cannot damage the recovery file",
+        )?;
+        let mut app = launch("sixth")?;
+        instance(
+            &mut app,
+            &directory,
+            "sixth",
+            &mut evidence,
+            coverage,
+            |ui| {
+                ui.click(BOTTOM_OUTPUT)?;
+                ui.expect_output_contains("could not be read")?;
+                ui.expect_absent(scenarios::RECOVERY_RESTORE)?;
+                ui.checkpoint("corrupt-recovery-set-aside")?;
+                ui.press("ctrl-q")
+            },
+        )?;
+        confirm_exit(
+            &mut app,
+            &[
+                ("ui.key_down", "ctrl-q"),
+                ("command.executed", "workbench.exit"),
+            ],
+            coverage,
+        )?;
+        let moved = state.join("recovery.json.corrupt-1");
+        if io(fs::read(&moved), "cannot read the quarantined file")? != corrupt {
+            return Err(format!(
+                "{} does not hold the damaged bytes",
+                moved.display()
+            ));
+        }
+        Ok(())
+    })();
+    finish(
+        RECOVERY,
+        RECOVERY_PROVES,
+        started,
+        outcome,
+        evidence,
+        &directory,
+    )
+}
+
 /// Waits for the application to quit by itself after the user asked it to,
 /// then checks its exit report: the process must exit with success, and the
 /// trace it wrote on the way out must show `expected` in order. The controls
@@ -666,7 +963,77 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
         })
         .collect();
     reports.push(stale_frame_control(server, setup, artifacts));
+    for (name, fault, control) in [
+        (
+            "dropped-pointer-restoring-recovered-text",
+            Fault::DropPointer,
+            scenarios::RECOVERY_RESTORE,
+        ),
+        (
+            "dropped-keyboard-restoring-recovered-text",
+            Fault::DropKeyboard,
+            "escape",
+        ),
+    ] {
+        reports.push(recovery_control(
+            server, setup, artifacts, name, fault, control,
+        ));
+    }
     reports
+}
+
+/// Leaves recovered text behind with a forced termination, then answers the
+/// next start's recovery dialog through broken input. The restore must fail.
+fn recovery_control(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    name: &'static str,
+    fault: Fault,
+    control: &str,
+) -> ControlReport {
+    let directory = artifacts.join("negative-controls").join(name);
+    let state = directory.join("state");
+    let result = (|| {
+        let mut app = App::launch(server, setup, &state, &directory, "first")?;
+        let resource = {
+            let mut ui = Ui::new(&mut app);
+            let resource = scenarios::open_workspace_main(&mut ui)?;
+            scenarios::replace_source_text(&mut ui, BEFORE_FIRST_CRASH)?;
+            resource
+        };
+        expect_recovered(&state, &[BEFORE_FIRST_CRASH])?;
+        app.kill()?;
+        let mut app = App::launch(server, setup, &state, &directory, "second")?;
+        let outcome = {
+            let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
+            scenarios::restore_recovered_source(
+                &mut Ui::new(&mut broken),
+                &resource,
+                control,
+                BEFORE_FIRST_CRASH,
+                "Modified",
+            )
+        };
+        let _ = app.screenshot("after");
+        Ok::<_, String>(outcome)
+    })();
+    let (detected, failure) = match result {
+        Ok(Err(failure)) => (true, Some(failure)),
+        Ok(Ok(())) => (false, None),
+        Err(error) => (false, Some(format!("could not run: {error}"))),
+    };
+    println!(
+        "  {} negative control {name} ({fault:?} in {RECOVERY})",
+        if detected { "PASS" } else { "FAIL" }
+    );
+    ControlReport {
+        name,
+        fault: format!("{fault:?}"),
+        scenario: RECOVERY,
+        detected,
+        failure: failure.map(|text| text.lines().next().unwrap_or_default().to_owned()),
+    }
 }
 
 /// Holds old pixels across real input and requires the frame check to reject them.

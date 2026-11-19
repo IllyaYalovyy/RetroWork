@@ -16,7 +16,7 @@ impl Workbench {
             return;
         };
         let title = format!("Discard changes to {}?", document.title);
-        self.discard_prompt = true;
+        self.dialog_open = true;
         self.open_menu = None;
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
@@ -79,7 +79,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.discard_prompt {
+        if !self.dialog_open {
             return;
         }
         self.platform.shell_mut().trace_mut().record(
@@ -94,7 +94,7 @@ impl Workbench {
         let owner = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
             let _ = owner.update(cx, |this, cx| {
-                this.discard_prompt = false;
+                this.dialog_open = false;
                 this.after_change(window, cx);
             });
         });

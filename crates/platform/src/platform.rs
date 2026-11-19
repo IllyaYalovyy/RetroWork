@@ -2,8 +2,10 @@
 
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -18,6 +20,10 @@ use crate::{
     model::{Tone, ViewContent, ViewEvent},
     module::{
         Module, ModuleDirectory, ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
+    },
+    persistence::{Writer, wake},
+    recovery::{
+        self, MAX_RECOVERY_BYTES, RECOVERY_INTERVAL, RecoveredText, Snapshot, StoredDocument,
     },
     resolve::resolve,
     services::Services,
@@ -42,6 +48,7 @@ pub enum ViewTarget {
 pub struct PlatformBuilder {
     modules: Vec<Box<dyn Module>>,
     store: Option<StateStore>,
+    recovery: Option<PathBuf>,
 }
 
 impl PlatformBuilder {
@@ -67,6 +74,14 @@ impl PlatformBuilder {
     /// every change.
     pub fn state_store(mut self, store: StateStore) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Keeps the unsaved text of documents in a file of this session in
+    /// `directory` while they are edited, and offers what interrupted
+    /// sessions left there. Several live sessions may share the directory.
+    pub fn recovery_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.recovery = Some(directory.into());
         self
     }
 
@@ -183,8 +198,9 @@ impl PlatformBuilder {
             services,
             shell,
             store: self.store,
-            persistence: None,
+            state_writer: None,
             last_save_error: None,
+            recovery: Recovery::default(),
             shutting_down: Cell::new(false),
         };
         platform.report_modules();
@@ -198,16 +214,79 @@ impl PlatformBuilder {
         if let Some(store) = platform.store.take()
             && !store.is_read_only()
         {
-            match crate::Persistence::start(store, platform.services.inbox().clone()) {
-                Ok(writer) => platform.persistence = Some(writer),
+            match Writer::state(store, platform.services.inbox().clone()) {
+                Ok(writer) => platform.state_writer = Some(writer),
                 Err(error) => platform
                     .shell
                     .output()
                     .append(format!("Cannot start state writer: {error}"), Tone::Error),
             }
         }
+        if let Some(directory) = self.recovery {
+            platform.start_recovery(&directory);
+        }
         platform
     }
+}
+
+/// Unsaved text kept for crash recovery, and the user's choice about the text
+/// an interrupted session left behind.
+#[derive(Default)]
+struct Recovery {
+    writer: Option<Writer<Snapshot>>,
+    /// The locked files, shared with the writer. Emptied once shutdown has
+    /// flushed, so the locks are released before the platform is gone.
+    files: Option<Arc<Mutex<Option<recovery::Files>>>>,
+    /// Every document of the adopted files, in file order.
+    stored: Vec<Stored>,
+    /// How many files were adopted.
+    adopted: usize,
+    /// The user has not yet chosen between restore and discard.
+    undecided: bool,
+    /// The offer was handed to the front end.
+    offered: bool,
+    /// Documents already reported as too large to protect.
+    too_large: BTreeSet<DocumentId>,
+    /// A snapshot was submitted, so later ones must be written even if empty.
+    written: bool,
+    last_error: Option<String>,
+}
+
+/// One document an interrupted session left, and what happened to it here.
+struct Stored {
+    /// The position of the adopted file that holds it.
+    file: usize,
+    document: Arc<StoredDocument>,
+    progress: Progress,
+}
+
+/// How far one stored document has come in this session.
+enum Progress {
+    /// Offered, or the user has not answered yet.
+    Offered,
+    /// Sent to its document, which has not accepted it.
+    Sent(RecoveredText),
+    /// Installed in, or found already saved by, this open document.
+    Accepted(DocumentId),
+    /// Saved or discarded by the user; its copy can go.
+    Resolved,
+}
+
+/// What reading an interrupted session's recovery file found.
+enum Adoption {
+    /// Text this session now offers; the file keeps it until it is resolved.
+    Text(Vec<StoredDocument>),
+    /// Nothing to keep; the file can go now.
+    Empty,
+    /// A file that cannot be read safely; it stays as it is.
+    Untouched,
+}
+
+/// Documents whose unsaved text survived an interrupted session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryOffer {
+    /// The resources of the documents, in the order they were open.
+    pub documents: Vec<String>,
 }
 
 /// A running application: active modules, their contributions and services,
@@ -218,8 +297,9 @@ pub struct Platform {
     services: Services,
     shell: Shell,
     store: Option<StateStore>,
-    persistence: Option<crate::Persistence>,
+    state_writer: Option<Writer<PersistedState>>,
     last_save_error: Option<String>,
+    recovery: Recovery,
     shutting_down: Cell<bool>,
 }
 
@@ -620,7 +700,12 @@ impl Platform {
 
     /// A handle for explicit background flushes, including application shutdown.
     pub fn persistence(&self) -> Option<crate::Persistence> {
-        self.persistence.clone()
+        (self.state_writer.is_some() || self.recovery.writer.is_some()).then(|| {
+            crate::Persistence {
+                state: self.state_writer.clone(),
+                recovery: self.recovery.writer.clone(),
+            }
+        })
     }
 
     /// Closes the completion inbox and returns the handle for a final state flush.
@@ -634,19 +719,260 @@ impl Platform {
     }
 
     fn save_if_changed(&mut self) {
-        let Some(writer) = &self.persistence else {
+        if let Some(writer) = &self.state_writer {
+            writer.submit(self.persisted_state());
+            let error = writer.error();
+            report_write_error(
+                &mut self.shell,
+                &mut self.last_save_error,
+                error,
+                "state.save_failed",
+                "Could not save state",
+            );
+        }
+        self.submit_recovery();
+    }
+
+    /// Hands the writer the text to keep: unsaved edits of open documents
+    /// within the limit for this session's file, and what each adopted file
+    /// must still hold.
+    fn submit_recovery(&mut self) {
+        let Some(writer) = self.recovery.writer.clone() else {
             return;
         };
-        let state = self.persisted_state();
-        writer.submit(state);
-        let error = writer.error();
-        if error != self.last_save_error {
-            if let Some(error) = &error {
-                let message = format!("Could not save state: {error}");
-                self.shell.trace_mut().record("state.save_failed", &message);
-                self.shell.output().append(message, Tone::Error);
+        let mut budget = MAX_RECOVERY_BYTES;
+        let mut live = Vec::new();
+        for document in self.shell.documents() {
+            let Some(unsaved) = (document.provider.session()).and_then(|session| session.unsaved())
+            else {
+                continue;
+            };
+            let kind = document.kind.as_str();
+            let cost = recovery::live_cost(kind, &document.resource, unsaved.text.len());
+            if cost > budget {
+                if self.recovery.too_large.insert(document.id) {
+                    self.shell.output().append(
+                        format!(
+                            "Unsaved changes to {} exceed the {} MiB crash-recovery limit and are not protected",
+                            document.title,
+                            MAX_RECOVERY_BYTES >> 20
+                        ),
+                        Tone::Warning,
+                    );
+                }
+                continue;
             }
-            self.last_save_error = error;
+            budget -= cost;
+            live.push(recovery::Live {
+                document: document.id,
+                kind: kind.to_owned(),
+                resource: document.resource.clone(),
+                unsaved,
+            });
+        }
+        let mut adopted = vec![Vec::new(); self.recovery.adopted];
+        for stored in &mut self.recovery.stored {
+            let fate = advance(stored, &self.shell, &live);
+            adopted[stored.file].push((Arc::clone(&stored.document), fate));
+        }
+        let changed = !live.is_empty()
+            || (adopted.iter().flatten()).any(|(_, fate)| *fate != recovery::Fate::Keep);
+        if !changed && !self.recovery.written {
+            return;
+        }
+        self.recovery.written = true;
+        writer.submit(Snapshot { live, adopted });
+        report_write_error(
+            &mut self.shell,
+            &mut self.recovery.last_error,
+            writer.error(),
+            "recovery.save_failed",
+            "Could not keep unsaved changes for crash recovery",
+        );
+    }
+
+    /// Takes over the recovery files of interrupted sessions in `directory`
+    /// and starts writing this session's own file. A file that cannot be read
+    /// safely is left untouched; a live session's file is never opened.
+    fn start_recovery(&mut self, directory: &Path) {
+        let sessions = match recovery::open(directory) {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                self.shell.output().append(
+                    format!(
+                        "Cannot keep unsaved changes for crash recovery in {}: {error}",
+                        directory.display()
+                    ),
+                    Tone::Error,
+                );
+                return;
+            }
+        };
+        for problem in sessions.problems {
+            self.shell.output().append(problem, Tone::Warning);
+        }
+        let mut adopted = Vec::new();
+        for mut session in sessions.abandoned {
+            match self.adopt(&mut session) {
+                Adoption::Text(documents) => {
+                    let file = adopted.len();
+                    let documents: Vec<_> = documents.into_iter().map(Arc::new).collect();
+                    (self.recovery.stored).extend(documents.iter().map(|document| Stored {
+                        file,
+                        document: Arc::clone(document),
+                        progress: Progress::Offered,
+                    }));
+                    adopted.push((session, documents));
+                }
+                Adoption::Empty => {
+                    if let Err(error) = session.retire() {
+                        self.shell.output().append(
+                            format!("Cannot remove {}: {error}", session.store.path().display()),
+                            Tone::Warning,
+                        );
+                    }
+                }
+                Adoption::Untouched => {}
+            }
+        }
+        self.recovery.adopted = adopted.len();
+        self.recovery.undecided = !self.recovery.stored.is_empty();
+        if self.recovery.undecided {
+            self.shell.trace_mut().record(
+                "recovery.found",
+                format!("{} documents", self.recovery.stored.len()),
+            );
+        }
+        let files = Arc::new(Mutex::new(Some(recovery::Files::new(
+            sessions.own,
+            adopted,
+        ))));
+        self.recovery.files = Some(Arc::clone(&files));
+        let inbox = self.services.inbox().clone();
+        match Writer::start(
+            "recovery-writer",
+            RECOVERY_INTERVAL,
+            move |snapshot| match files.lock().unwrap().as_mut() {
+                Some(files) => files.save(snapshot),
+                None => Err(std::io::Error::other("recovery files were released")),
+            },
+            wake(inbox),
+        ) {
+            Ok(writer) => self.recovery.writer = Some(writer),
+            Err(error) => self.shell.output().append(
+                format!("Cannot start recovery writer: {error}"),
+                Tone::Error,
+            ),
+        }
+    }
+
+    /// Reads one interrupted session's file and takes over its text.
+    fn adopt(&mut self, session: &mut recovery::Owned) -> Adoption {
+        let path = session.store.path().display().to_string();
+        match recovery::load(&mut session.store) {
+            Ok(LoadOutcome::Fresh) => Adoption::Empty,
+            Ok(LoadOutcome::Loaded(file)) if file.documents.is_empty() => Adoption::Empty,
+            Ok(LoadOutcome::Loaded(file)) => Adoption::Text(file.documents),
+            Ok(LoadOutcome::Quarantined { moved_to, reason }) => {
+                self.shell.output().append(
+                    format!(
+                        "Unsaved changes at {path} could not be read ({reason}). They were kept as {} and nothing was restored.",
+                        moved_to.display()
+                    ),
+                    Tone::Warning,
+                );
+                self.shell
+                    .trace_mut()
+                    .record("recovery.quarantined", reason);
+                Adoption::Empty
+            }
+            Ok(LoadOutcome::NewerSchema { found }) => {
+                self.shell.output().append(
+                    format!(
+                        "Unsaved changes at {path} were written by a newer version (schema {found}). They were left untouched."
+                    ),
+                    Tone::Warning,
+                );
+                Adoption::Untouched
+            }
+            Err(error) => {
+                self.shell.output().append(
+                    format!("Could not read unsaved changes at {path}: {error}. They were left untouched."),
+                    Tone::Error,
+                );
+                Adoption::Untouched
+            }
+        }
+    }
+
+    /// The documents whose unsaved text an interrupted session left, once,
+    /// while the user has not chosen what to do with it.
+    pub fn take_recovery_offer(&mut self) -> Option<RecoveryOffer> {
+        if !self.recovery.undecided || self.recovery.offered {
+            return None;
+        }
+        self.recovery.offered = true;
+        Some(RecoveryOffer {
+            documents: (self.recovery.stored.iter())
+                .map(|stored| stored.document.resource.clone())
+                .collect(),
+        })
+    }
+
+    /// Restores or discards the text an interrupted session left. Restoring
+    /// opens each document and hands it the text; the text stays stored until
+    /// the document's session accepts it, so a rejected or failed restore is
+    /// offered again at the next start. Has no effect once answered.
+    pub fn answer_recovery(&mut self, restore: bool) {
+        if self.shutting_down.get() || !self.recovery.undecided {
+            return;
+        }
+        self.recovery.undecided = false;
+        let count = self.recovery.stored.len();
+        if restore {
+            self.shell
+                .trace_mut()
+                .record("recovery.restored", format!("{count} documents"));
+            for index in 0..count {
+                let document = Arc::clone(&self.recovery.stored[index].document);
+                let sent = document.recovered();
+                self.restore_document(&document, sent.clone());
+                self.recovery.stored[index].progress = Progress::Sent(sent);
+            }
+            self.shell
+                .set_status(format!("Restoring unsaved changes to {count} documents"));
+        } else {
+            for stored in &mut self.recovery.stored {
+                stored.progress = Progress::Resolved;
+            }
+            self.shell
+                .trace_mut()
+                .record("recovery.discarded", format!("{count} documents"));
+            self.shell
+                .set_status(format!("Discarded unsaved changes to {count} documents"));
+        }
+        self.save_if_changed();
+    }
+
+    /// Opens one document and hands it `text`, reporting a failure.
+    fn restore_document(&mut self, stored: &StoredDocument, text: RecoveredText) {
+        let event = crate::document_session::SourceEvent::Recover(text).into();
+        let result = DocumentKind::new(&stored.kind)
+            .map_err(|error| CommandError::Failed(error.to_string()))
+            .and_then(|kind| {
+                self.shell
+                    .open_document_with_event(kind, stored.resource.clone(), event);
+                self.drain_requests()
+            });
+        if let Err(error) = &result {
+            self.shell.requests.clear();
+            self.shell.output().append(
+                format!(
+                    "Could not restore unsaved changes to {}: {error}. They are kept for the next start.",
+                    stored.resource
+                ),
+                Tone::Warning,
+            );
         }
     }
 
@@ -742,13 +1068,74 @@ impl Platform {
     }
 }
 
+/// Moves `stored` forward from what its document shows now and says what the
+/// next snapshot should do with its adopted copy. A document leaves the shell
+/// only once it is clean or the user confirmed discarding its edits, so an
+/// accepted document that is gone, or clean, resolves its copy. A copy whose
+/// edits this snapshot keeps is replaced; the writer drops it only once that
+/// snapshot is written.
+fn advance(stored: &mut Stored, shell: &Shell, live: &[recovery::Live]) -> recovery::Fate {
+    use recovery::Fate;
+    if let Progress::Sent(sent) = &stored.progress {
+        let accepting = shell.documents().iter().find(|document| {
+            document.kind.as_str() == stored.document.kind
+                && document.resource == stored.document.resource
+                && (document.provider.session()).is_some_and(|session| session.accepted(sent))
+        });
+        if let Some(document) = accepting {
+            stored.progress = Progress::Accepted(document.id);
+        }
+    }
+    let Progress::Accepted(id) = stored.progress else {
+        return match stored.progress {
+            Progress::Resolved => Fate::Resolved,
+            _ => Fate::Keep,
+        };
+    };
+    let Some(document) = shell.document(id) else {
+        stored.progress = Progress::Resolved;
+        return Fate::Resolved;
+    };
+    match document.provider.session() {
+        Some(session) if session.unsaved().is_none() => {
+            stored.progress = Progress::Resolved;
+            Fate::Resolved
+        }
+        Some(_) if live.iter().any(|live| live.document == id) => Fate::Replaced,
+        _ => Fate::Keep,
+    }
+}
+
+/// Reports a writer's error once when it first appears or changes.
+fn report_write_error(
+    shell: &mut Shell,
+    last: &mut Option<String>,
+    error: Option<String>,
+    kind: &str,
+    what: &str,
+) {
+    if error != *last {
+        if let Some(error) = &error {
+            let message = format!("{what}: {error}");
+            shell.trace_mut().record(kind, &message);
+            shell.output().append(message, Tone::Error);
+        }
+        *last = error;
+    }
+}
+
 impl Drop for Platform {
     fn drop(&mut self) {
-        self.begin_shutdown();
-        if let Some(writer) = &self.persistence
+        if let Some(writer) = self.begin_shutdown()
             && let Err(error) = writer.shutdown(Duration::from_secs(2))
         {
             eprintln!("State flush failed: {error}");
+        }
+        // A write that outlived the flush keeps its locks until it returns.
+        if let Some(files) = &self.recovery.files
+            && let Ok(mut files) = files.try_lock()
+        {
+            files.take();
         }
     }
 }

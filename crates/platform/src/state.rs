@@ -1,4 +1,5 @@
-//! Crash-safe persistence of workbench state.
+//! Crash-safe storage of versioned JSON files: workbench state and
+//! crash-recovery snapshots.
 //!
 //! Rules this module enforces:
 //! - Readers never see a partly written file: a save writes a uniquely named
@@ -14,16 +15,17 @@
 //!   moved aside under a new name and reported, and the session starts fresh.
 //! - A file written by a newer schema is left exactly as it is, and the
 //!   session does not save over it.
+//! - New files are readable and writable only by their owner on Unix.
 
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 /// Version of [`PersistedState`]'s layout. Bump on incompatible change and
@@ -54,10 +56,10 @@ pub struct PersistedState {
 
 /// What [`StateStore::load`] found.
 #[derive(Debug, PartialEq)]
-pub enum LoadOutcome {
+pub enum LoadOutcome<T = PersistedState> {
     /// No state file exists yet.
     Fresh,
-    Loaded(PersistedState),
+    Loaded(T),
     /// The file was unreadable as state; it now lives at `moved_to`.
     Quarantined {
         moved_to: PathBuf,
@@ -70,7 +72,7 @@ pub enum LoadOutcome {
     },
 }
 
-/// Reads and atomically replaces one state file.
+/// Reads and atomically replaces one versioned JSON file.
 pub struct StateStore {
     path: PathBuf,
     read_only: bool,
@@ -99,37 +101,53 @@ impl StateStore {
     /// and reported; a file from a newer schema makes this store read-only.
     /// Errors are I/O failures other than a missing file.
     pub fn load(&mut self) -> io::Result<LoadOutcome> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
+        self.load_versioned(STATE_SCHEMA_VERSION, u64::MAX)
+    }
+
+    /// Reads a file of layout `T` whose numeric `schema` field must equal
+    /// `version`, following the same rules as [`Self::load`]. Reads at most
+    /// `limit` bytes; a larger file is quarantined.
+    pub(crate) fn load_versioned<T: DeserializeOwned>(
+        &mut self,
+        version: u32,
+        limit: u64,
+    ) -> io::Result<LoadOutcome<T>> {
+        let mut bytes = Vec::new();
+        match File::open(&self.path) {
+            Ok(file) => file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(LoadOutcome::Fresh);
             }
             Err(error) => return Err(error),
         };
+        if bytes.len() as u64 > limit {
+            return self.quarantine(format!("larger than the {limit} byte limit"));
+        }
         // Read the schema number first: a newer file may not deserialize as
         // today's layout, and that must not be mistaken for corruption.
         let schema = serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|value| value.get("schema").and_then(Value::as_u64));
         match schema {
-            Some(found) if found > u64::from(STATE_SCHEMA_VERSION) => {
+            Some(found) if found > u64::from(version) => {
                 self.read_only = true;
                 Ok(LoadOutcome::NewerSchema {
                     found: u32::try_from(found).unwrap_or(u32::MAX),
                 })
             }
-            Some(found) if found == u64::from(STATE_SCHEMA_VERSION) => {
-                match serde_json::from_slice::<PersistedState>(&bytes) {
+            Some(found) if found == u64::from(version) => {
+                match serde_json::from_slice::<T>(&bytes) {
                     Ok(state) => Ok(LoadOutcome::Loaded(state)),
                     Err(error) => self.quarantine(error.to_string()),
                 }
             }
             Some(found) => self.quarantine(format!("unsupported schema version {found}")),
-            None => self.quarantine("not a state file: no numeric `schema` field".to_owned()),
+            None => self.quarantine("no numeric `schema` field".to_owned()),
         }
     }
 
-    fn quarantine(&self, reason: String) -> io::Result<LoadOutcome> {
+    /// Moves the file aside under an unused `.corrupt-<n>` name.
+    pub(crate) fn quarantine<T>(&self, reason: String) -> io::Result<LoadOutcome<T>> {
         let moved_to = (1u32..)
             .map(|n| {
                 let mut name = self.path.as_os_str().to_owned();
@@ -142,14 +160,14 @@ impl StateStore {
         Ok(LoadOutcome::Quarantined { moved_to, reason })
     }
 
-    /// Atomically replaces the stored state. Returns `Ok(false)` without
+    /// Atomically replaces the stored file. Returns `Ok(false)` without
     /// writing when the store is read-only.
     ///
     /// On `Err` the outcome depends on where it failed, and the error message
     /// says which: a failure before the rename leaves the previous file
     /// exactly as it was; a failure syncing the directory after the rename
     /// means the new state is in place but may not survive a power loss.
-    pub fn save(&self, state: &PersistedState) -> io::Result<bool> {
+    pub fn save(&self, state: &impl Serialize) -> io::Result<bool> {
         if self.read_only {
             return Ok(false);
         }
@@ -175,10 +193,7 @@ impl StateStore {
         let temporary = PathBuf::from(temporary);
 
         let replaced = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
+            let mut file = owner_only().write(true).create_new(true).open(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
@@ -200,6 +215,15 @@ impl StateStore {
         })?;
         Ok(true)
     }
+}
+
+/// Options that create files readable and writable only by their owner on
+/// Unix, whatever the process's umask, because files may hold unsaved text.
+pub(crate) fn owner_only() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
 }
 
 /// Makes the rename durable. Directories cannot be opened for syncing on
@@ -294,6 +318,39 @@ mod tests {
             assert!(store.save(&sample()).unwrap());
             assert_eq!(store.load().unwrap(), LoadOutcome::Loaded(sample()));
         }
+    }
+
+    #[test]
+    fn state_larger_than_sixteen_mebibytes_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let mut large = sample();
+        large.documents[0].state = Some(serde_json::json!({ "filter": "f".repeat(17 << 20) }));
+        let mut store = StateStore::new(&path);
+        assert!(store.save(&large).unwrap());
+        assert!(fs::metadata(&path).unwrap().len() > 17 << 20);
+        assert!(store.load().unwrap() == LoadOutcome::Loaded(large.clone()));
+        large.active_document = None;
+        assert!(store.save(&large).unwrap());
+        assert!(StateStore::new(&path).load().unwrap() == LoadOutcome::Loaded(large));
+        assert_eq!(entries(directory.path()), ["state.json"]);
+    }
+
+    #[test]
+    fn a_file_over_the_read_limit_is_quarantined_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let large = format!("{{\"schema\": 1, \"pad\": \"{}\"}}", "x".repeat(64));
+        fs::write(&path, &large).unwrap();
+        let mut store = StateStore::new(&path);
+        let LoadOutcome::Quarantined { moved_to, reason } = store
+            .load_versioned::<PersistedState>(STATE_SCHEMA_VERSION, 32)
+            .unwrap()
+        else {
+            panic!("expected quarantine");
+        };
+        assert!(reason.contains("32 byte limit"), "{reason}");
+        assert_eq!(fs::read_to_string(moved_to).unwrap(), large);
     }
 
     #[test]

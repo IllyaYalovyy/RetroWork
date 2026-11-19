@@ -8,7 +8,10 @@ use retrowork_platform::{
     CommandContext, CommandError, DocumentFactory, DocumentId, Inbox, ModuleResource, NativeValue,
     OpenedDocument, ResourceChange, Shell, SourceModel, Tone, ViewContent, ViewEvent, ViewProvider,
     document_file::{Disk, DocumentFile},
-    document_session::{DocumentSession, ExternalChange, Observed, SaveTask, SourceEvent},
+    document_session::{
+        DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent,
+    },
+    recovery::RecoveredText,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -28,6 +31,9 @@ const RECOVERY_PAUSE: Duration = Duration::from_secs(1);
 
 /// Shown for files that cannot be written.
 const READ_ONLY: &str = "Read-only file";
+
+/// Shown until the first read of the file finishes.
+const LOADING: &str = "Loading source…";
 
 type Loaded = Result<DocumentFile, String>;
 type Delivery = Mutex<Option<Loaded>>;
@@ -557,6 +563,8 @@ struct SourceDocument {
     monitor: Monitor,
     /// The resolved path of the loaded file, for documents that cannot be edited.
     path: RefCell<Option<PathBuf>>,
+    /// Text from an interrupted session, waiting for the file to load.
+    recovered: RefCell<Option<RecoveredText>>,
 }
 impl SourceDocument {
     fn new(sender: Weak<mpsc::SyncSender<Job>>, monitor: Monitor) -> Self {
@@ -565,12 +573,13 @@ impl SourceDocument {
             reload_revision: Cell::new(None),
             delivery: Arc::new(Mutex::new(None)),
             text: RefCell::new(Arc::from("")),
-            hint: RefCell::new("Loading source…".into()),
+            hint: RefCell::new(LOADING.into()),
             line: Cell::new(None),
             editing: RefCell::new(None),
             sender,
             monitor,
             path: RefCell::new(None),
+            recovered: RefCell::new(None),
         }
     }
 }
@@ -618,6 +627,7 @@ impl ViewProvider for SourceDocument {
                 }
             }
         }
+        self.apply_recovery(shell);
         self.watch_file(shell);
         let lines = Arc::clone(&self.text.borrow());
         ViewContent::Source(SourceModel {
@@ -626,6 +636,9 @@ impl ViewProvider for SourceDocument {
             reveal_line: self.line.get(),
             message: self.hint.borrow().clone(),
         })
+    }
+    fn session(&self) -> Option<DocumentSession> {
+        self.editing.borrow().clone()
     }
     fn can_close(&self) -> Result<(), retrowork_platform::CloseError> {
         if let Some(reason) = self.pending.get() {
@@ -684,6 +697,10 @@ impl ViewProvider for SourceDocument {
                         })
                         .map_err(|_| CommandError::failed("Source worker is busy; retry Save"))?;
                 }
+                Some(SourceEvent::Recover(text)) => {
+                    *self.recovered.borrow_mut() = Some(text.clone());
+                    self.apply_recovery(cx.shell);
+                }
                 None => {}
             }
         }
@@ -692,6 +709,68 @@ impl ViewProvider for SourceDocument {
 }
 
 impl SourceDocument {
+    /// Installs recovered text once the first read has finished, which
+    /// reports the outcome to the platform through the session, and writes it
+    /// in Output. Text the session rejects, or a document that cannot be
+    /// edited, leaves the text stored by the platform for the next start.
+    fn apply_recovery(&self, shell: &Shell) {
+        if self.recovered.borrow().is_none() {
+            return;
+        }
+        let Some(session) = self.editing.borrow().clone() else {
+            if *self.hint.borrow() != LOADING {
+                self.recovered.take();
+                let reason = match self.path.borrow().as_deref() {
+                    Some(path) => format!("{} is read-only", path.display()),
+                    None => self.hint.borrow().clone(),
+                };
+                shell.output().append(
+                    format!(
+                        "Cannot restore unsaved changes: {reason}. They are kept for the next start."
+                    ),
+                    Tone::Warning,
+                );
+            }
+            return;
+        };
+        let recovered = self.recovered.take().expect("checked above");
+        let path = session.path();
+        let outcome = session.recover(&recovered);
+        if matches!(
+            outcome,
+            Ok(RecoveryOutcome::Restored | RecoveryOutcome::Stale)
+        ) {
+            // A new text identity makes editors show the recovered session text.
+            *self.text.borrow_mut() = Arc::from(recovered.text.to_string());
+            self.line.set(None);
+        }
+        let (message, tone) = match outcome {
+            Ok(RecoveryOutcome::Restored) => (
+                format!("Restored unsaved changes to {}", path.display()),
+                Tone::Info,
+            ),
+            Ok(RecoveryOutcome::Stale) => (
+                format!(
+                    "Restored unsaved changes to {}, which changed on disk after they were made. Use Save As to keep both versions or Reload to drop the changes.",
+                    path.display()
+                ),
+                Tone::Warning,
+            ),
+            Ok(RecoveryOutcome::AlreadySaved) => (
+                format!("{} already contains the recovered changes", path.display()),
+                Tone::Info,
+            ),
+            Err(error) => (
+                format!(
+                    "Cannot restore unsaved changes to {}: {error}. They are kept for the next start.",
+                    path.display()
+                ),
+                Tone::Warning,
+            ),
+        };
+        shell.output().append(message, tone);
+    }
+
     /// Keeps watching whichever file the document currently shows.
     fn watch_file(&self, shell: &Shell) {
         if let Some(session) = self.editing.borrow().as_ref() {

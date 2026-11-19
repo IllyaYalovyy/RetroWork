@@ -225,6 +225,14 @@ pub trait ViewProvider {
         Ok(())
     }
 
+    /// The editing session of a document. The platform keeps its unsaved text
+    /// for crash recovery and, after a restore, keeps the recovered text stored
+    /// until this session reports it accepted. `None` while loading or for
+    /// documents that cannot be edited.
+    fn session(&self) -> Option<crate::document_session::DocumentSession> {
+        None
+    }
+
     /// State to persist across restarts, for documents. `None` persists nothing.
     fn persisted_state(&self) -> Option<Value> {
         None

@@ -16,6 +16,11 @@ suspended until explicitly authorized with exclusive host access.
 - Native views use typed Rust models/events, view-scoped listeners and focus,
   and declared observable controls. Missing or duplicate observations fail tests.
   Tree/table/text/property models remain available. Process plugins cannot add views.
+- Unsaved source edits are kept in a bounded recovery file by a background
+  writer. After an interrupted session the next start offers Restore or
+  Discard; restored text returns to the same document, and text for files
+  changed meanwhile is restored as a conflict that Save refuses. Each live
+  instance owns its recovery file through an OS lock.
 - Documents have non-reused IDs within a platform instance. Closing another tab
   cannot redirect a retained event. Source buffers belong to open documents;
   bounded background reads and diagnostic reopen navigation are implemented.

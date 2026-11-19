@@ -1,4 +1,4 @@
-//! A single background writer with coalesced snapshots and explicit flushes.
+//! Background writers with coalesced snapshots and explicit flushes.
 
 use crate::{Inbox, PersistedState, StateStore};
 use std::{
@@ -8,14 +8,54 @@ use std::{
 };
 
 /// A cloneable handle for waiting on persistence without borrowing the UI.
+/// It covers the session state and, when configured, crash-recovery snapshots.
 #[derive(Clone)]
 pub struct Persistence {
-    shared: Arc<(Mutex<State>, Condvar)>,
+    pub(crate) state: Option<Writer<PersistedState>>,
+    pub(crate) recovery: Option<Writer<crate::recovery::Snapshot>>,
+}
+
+impl Persistence {
+    /// Waits for every writer's newest requested snapshot or one new failed attempt.
+    /// Never call this on the UI thread during normal interaction.
+    pub fn flush(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let state = self
+            .state
+            .as_ref()
+            .map_or(Ok(()), |writer| writer.flush(left()));
+        let recovery = (self.recovery.as_ref()).map_or(Ok(()), |writer| writer.flush(left()));
+        state.and(recovery)
+    }
+
+    /// Rejects new snapshots, flushes pending ones, and stops further writes.
+    /// A filesystem call already in progress may outlive the timeout.
+    pub fn shutdown(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let state = (self.state.as_ref()).map_or(Ok(()), |writer| writer.shutdown(left()));
+        let recovery = (self.recovery.as_ref()).map_or(Ok(()), |writer| writer.shutdown(left()));
+        state.and(recovery)
+    }
+}
+
+/// One background thread that writes the newest submitted snapshot of type `T`.
+pub(crate) struct Writer<T> {
+    shared: Arc<(Mutex<State<T>>, Condvar)>,
+}
+
+impl<T> Clone for Writer<T> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
 }
 
 /// Only the newest requested snapshot is retained alongside save progress.
-struct State {
-    desired: Option<(u64, PersistedState)>,
+struct State<T> {
+    desired: Option<(u64, T)>,
     saved: u64,
     attempts: u64,
     error: Option<String>,
@@ -24,23 +64,37 @@ struct State {
     stopping: bool,
 }
 
-impl Persistence {
-    pub(crate) fn start(store: StateStore, inbox: Inbox) -> io::Result<Self> {
-        Self::with_writer(
+impl Writer<PersistedState> {
+    /// Writes session state to `store` as soon as it changes.
+    pub(crate) fn state(store: StateStore, inbox: Inbox) -> io::Result<Self> {
+        Self::start(
+            "state-writer",
+            Duration::ZERO,
             move |state| store.save(state).map(|_| ()),
-            move || {
-                let _ = inbox.post_blocking(Box::new(|_| {}));
-            },
+            wake(inbox),
         )
     }
+}
 
-    /// Starts the only writer; its callback is also replaceable in deterministic tests.
-    fn with_writer(
-        write: impl Fn(&PersistedState) -> io::Result<()> + Send + 'static,
+/// Lets the UI notice a finished write, for example to report a new error.
+pub(crate) fn wake(inbox: Inbox) -> impl Fn() + Send + 'static {
+    move || {
+        let _ = inbox.post_blocking(Box::new(|_| {}));
+    }
+}
+
+impl<T: Clone + PartialEq + Send + 'static> Writer<T> {
+    /// Starts the only writer of one file. After a successful write the next one
+    /// waits at least `interval`, so rapid changes are coalesced; explicit flushes
+    /// skip that wait. Failures are retried with exponential backoff.
+    pub(crate) fn start(
+        name: &str,
+        interval: Duration,
+        write: impl Fn(&T) -> io::Result<()> + Send + 'static,
         notify: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let shared = Arc::new((
-            Mutex::new(State {
+            Mutex::new(State::<T> {
                 desired: None,
                 saved: 0,
                 attempts: 0,
@@ -53,7 +107,7 @@ impl Persistence {
         ));
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
-            .name("state-writer".into())
+            .name(name.into())
             .spawn(move || {
                 let mut failures = 0u32;
                 loop {
@@ -91,7 +145,7 @@ impl Persistence {
                                 state.saved = revision;
                                 state.error = None;
                                 failures = 0;
-                                state.retry_at = Instant::now();
+                                state.retry_at = Instant::now() + interval;
                             }
                             Err(error) => {
                                 failures = (failures + 1).min(8);
@@ -109,7 +163,7 @@ impl Persistence {
     }
 
     /// Coalesces a changed snapshot; a failed snapshot remains dirty and is retried.
-    pub(crate) fn submit(&self, snapshot: PersistedState) {
+    pub(crate) fn submit(&self, snapshot: T) {
         let mut state = self.shared.0.lock().unwrap();
         if !state.accepting
             || state.stopping
@@ -133,8 +187,7 @@ impl Persistence {
     }
 
     /// Waits for the newest requested snapshot or one new failed attempt.
-    /// Never call this on the UI thread during normal interaction.
-    pub fn flush(&self, timeout: Duration) -> Result<(), String> {
+    pub(crate) fn flush(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         let mut state = self.shared.0.lock().unwrap();
         let revision = state.desired.as_ref().map_or(0, |(revision, _)| *revision);
@@ -161,8 +214,7 @@ impl Persistence {
     }
 
     /// Rejects new snapshots, flushes pending state, and stops further writes.
-    /// A filesystem call already in progress may outlive the timeout.
-    pub fn shutdown(&self, timeout: Duration) -> Result<(), String> {
+    pub(crate) fn shutdown(&self, timeout: Duration) -> Result<(), String> {
         self.shared.0.lock().unwrap().accepting = false;
         let result = self.flush(timeout);
         self.stop();
@@ -195,8 +247,10 @@ mod tests {
         let (release, releases) = mpsc::channel();
         let written = Arc::new(Mutex::new(Vec::new()));
         let values = Arc::clone(&written);
-        let writer = Persistence::with_writer(
-            move |state| {
+        let writer = Writer::start(
+            "test-writer",
+            Duration::ZERO,
+            move |state: &PersistedState| {
                 started.send(()).unwrap();
                 releases.recv().unwrap();
                 values.lock().unwrap().push(state.clone());
@@ -227,11 +281,39 @@ mod tests {
     }
 
     #[test]
+    fn rapid_changes_wait_for_the_interval_unless_flushed() {
+        let (written, writes) = mpsc::channel();
+        let writer = Writer::start(
+            "test-writer",
+            Duration::from_secs(60),
+            move |state: &PersistedState| {
+                written.send(state.clone()).unwrap();
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
+        writer.submit(snapshot("first"));
+        assert_eq!(
+            writes.recv_timeout(Duration::from_secs(2)).unwrap(),
+            snapshot("first")
+        );
+        writer.submit(snapshot("second"));
+        writer.submit(snapshot("third"));
+        assert!(writes.recv_timeout(Duration::from_millis(200)).is_err());
+        writer.flush(Duration::from_secs(2)).unwrap();
+        assert_eq!(writes.try_recv().unwrap(), snapshot("third"));
+        writer.stop();
+    }
+
+    #[test]
     fn a_failed_snapshot_can_be_retried_without_changing_it() {
         let fail = Arc::new(AtomicBool::new(true));
         let failing = Arc::clone(&fail);
-        let writer = Persistence::with_writer(
-            move |_| {
+        let writer = Writer::start(
+            "test-writer",
+            Duration::ZERO,
+            move |_: &PersistedState| {
                 if failing.load(Ordering::SeqCst) {
                     Err(io::Error::other("storage unavailable"))
                 } else {
@@ -254,8 +336,10 @@ mod tests {
         let (started, starts) = mpsc::channel();
         let (release, releases) = mpsc::channel();
         let (finished, finishes) = mpsc::channel();
-        let writer = Persistence::with_writer(
-            move |_| {
+        let writer = Writer::start(
+            "test-writer",
+            Duration::ZERO,
+            move |_: &PersistedState| {
                 started.send(()).unwrap();
                 releases.recv().unwrap();
                 Ok(())
