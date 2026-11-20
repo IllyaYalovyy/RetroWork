@@ -193,5 +193,12 @@ folders lazily and scopes every tree item and asynchronous result to its project
 confirmation invokes the supplied command with a `directory` argument. Cancelling
 invokes no command. The platform request contains no GPUI objects.
 `ViewContent::Source(SourceModel)` carries shared text, a one-based reveal line,
-and a loading/error message. The workbench owns the read-only editor, cursor,
+and a loading/error message. The workbench owns the editor component, cursor,
 selection and scrolling, keyed by stable document ID and released on close.
+
+To open a file from a bundled module, depend on `retrowork.editor` and call
+`retrowork_editor::open_source(shell, path, line)`. It opens the file in a
+source tab, or switches to the tab already showing it, and moves the cursor to
+the line. The Editor module owns that document kind and File → Save, Save As…,
+Save All and Reload from Disk. It needs no other module, so an application
+that edits files does not have to bundle Projects.

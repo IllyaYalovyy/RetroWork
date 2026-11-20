@@ -125,14 +125,7 @@ impl ViewProvider for TreeView {
                         })
                     });
                 if let Some(file) = source {
-                    self.0.reveal(
-                        &Location {
-                            file,
-                            line: 1,
-                            column: 1,
-                        },
-                        cx,
-                    );
+                    retrowork_editor::open_source(cx.shell, &file, 1);
                 }
                 Ok(())
             }
@@ -228,7 +221,7 @@ impl ViewProvider for ProblemsView {
                 location
             };
             if let Some(location) = location {
-                self.0.reveal(&location, cx);
+                retrowork_editor::open_source(cx.shell, &location.file, location.line);
             }
         }
         Ok(())

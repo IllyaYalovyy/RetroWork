@@ -90,6 +90,7 @@ fn failed_and_duplicate_contributions_leave_no_provider_behind() {
         rejected.fail = !twice;
         rejected.twice = twice;
         let platform = Platform::builder()
+            .module(retrowork_editor::EditorModule)
             .module(ProjectsModule)
             .module(rejected)
             .module(contributor("test.b", "cargo"))
@@ -103,6 +104,7 @@ fn failed_and_duplicate_contributions_leave_no_provider_behind() {
 #[test]
 fn competing_providers_report_a_conflict_without_running_either_tool() {
     let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
         .module(ProjectsModule)
         .module(contributor("test.a", "zeta"))
         .module(contributor("test.b", "alpha"))
@@ -131,4 +133,10 @@ fn competing_providers_report_a_conflict_without_running_either_tool() {
             .contains("matching project provider")
     );
     assert!(workspace.project().is_none());
+}
+#[test]
+fn projects_requires_the_editor_to_open_files() {
+    let platform = Platform::builder().module(ProjectsModule).build();
+    assert!(!active(&platform, retrowork_projects::MODULE_ID));
+    assert!(platform.services().get::<ProjectRegistry>().is_none());
 }

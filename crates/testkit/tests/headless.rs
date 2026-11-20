@@ -1103,6 +1103,62 @@ fn save_picker_cancellation_and_response_keep_the_original_document_identity(
 }
 
 #[gpui::test]
+fn a_menu_item_contributed_for_the_earlier_save_command_still_saves(cx: &mut TestAppContext) {
+    /// A plugin written when Save belonged to Projects, naming its command id.
+    struct Plugin;
+    impl Module for Plugin {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled(
+                "test.legacy-save",
+                "Legacy Save",
+                semver::Version::new(1, 0, 0),
+            )
+            .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
+        }
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.menu_item(
+                MenuId::literal(retrowork_platform::core::MENU_FILE),
+                "legacy-save",
+                "Save (Plugin)",
+                CommandId::literal("projects.save"),
+                None,
+                100,
+            )
+        }
+    }
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.rs");
+    fs::write(&path, "original").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(Plugin)
+        .build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal("projects.source"),
+        path.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "original").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("saved through the plugin").unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+    ui.click("menu.file").unwrap();
+    ui.click("menu.file.legacy-save").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "saved through the plugin"
+    );
+}
+
+#[gpui::test]
 fn save_all_operates_background_source_tabs_without_switching_them(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
@@ -1111,11 +1167,11 @@ fn save_all_operates_background_source_tabs_without_switching_them(cx: &mut Test
     fs::write(&first, "first").unwrap();
     fs::write(&second, "second").unwrap();
     let mut platform = Platform::builder()
-        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_editor::EditorModule)
         .build();
     for path in [&first, &second] {
         platform.shell_mut().open_document(
-            retrowork_platform::DocumentKind::literal(retrowork_projects::DOCUMENT_SOURCE),
+            retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
             path.to_str().unwrap(),
         );
         platform
@@ -1158,10 +1214,10 @@ fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mu
     let path = directory.path().join("source.rs");
     fs::write(&path, "original").unwrap();
     let mut platform = Platform::builder()
-        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_editor::EditorModule)
         .build();
     platform.shell_mut().open_document(
-        retrowork_platform::DocumentKind::literal(retrowork_projects::DOCUMENT_SOURCE),
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
     platform
@@ -1203,10 +1259,10 @@ fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mu
     ui.expect_text("doc.save-state", "Saved").unwrap();
 }
 
-/// A Projects platform that keeps unsaved text in recovery files in `state`.
+/// An editor platform without Projects that keeps unsaved text in recovery files in `state`.
 fn recovering_platform(state: &Path) -> Platform {
     Platform::builder()
-        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_editor::EditorModule)
         .recovery_directory(state)
         .build()
 }
@@ -1217,7 +1273,7 @@ fn interrupted_session(path: &Path, state: &Path, text: &str) {
     use retrowork_platform::document_session::SourceEvent;
     let mut platform = recovering_platform(state);
     platform.shell_mut().open_document(
-        retrowork_platform::DocumentKind::literal(retrowork_projects::DOCUMENT_SOURCE),
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
     platform

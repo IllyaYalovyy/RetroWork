@@ -152,6 +152,7 @@ fn workspace(platform: &Platform) -> std::rc::Rc<ProjectWorkspace> {
 
 fn opened(directory: &Path) -> Platform {
     let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
         .module(ProjectsModule)
         .module(IsolatedCargo)
         .build();

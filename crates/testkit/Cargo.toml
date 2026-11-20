@@ -23,6 +23,7 @@ x11rb = { workspace = true }
 # Enables GPUI's headless test platform for the tests in `tests/` only; the
 # end-to-end runner and the demo executable are built without it.
 gpui = { workspace = true, features = ["test-support"] }
+retrowork-editor = { workspace = true }
 retrowork-log-stats = { workspace = true }
 semver = { workspace = true }
 syn = { workspace = true }

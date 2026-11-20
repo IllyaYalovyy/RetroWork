@@ -11,6 +11,7 @@ serde_json = { workspace = true }
 semver = { workspace = true }
 gpui = { workspace = true }
 retrowork-cargo = { workspace = true }
+retrowork-editor = { workspace = true }
 retrowork-ninja = { workspace = true }
 retrowork-log-stats = { workspace = true }
 retrowork-logs = { workspace = true }

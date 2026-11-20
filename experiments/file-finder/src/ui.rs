@@ -20,7 +20,7 @@ impl Module for PrototypeModule {
             "File Finder Experiment",
             semver::Version::new(0, 1, 0),
         )
-        .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let search = Rc::new(Search(Rc::new(RefCell::new(State {
@@ -90,7 +90,7 @@ impl Search {
                     .resolve(&candidate)
                     .map_err(CommandError::failed)?;
                 cx.shell.open_document(
-                    DocumentKind::literal(retrowork_projects::DOCUMENT_SOURCE),
+                    DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
                     path.display().to_string(),
                 );
             }

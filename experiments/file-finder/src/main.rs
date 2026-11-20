@@ -68,7 +68,7 @@ fn main() -> ExitCode {
     gpui::application().run(move |cx| {
         retrowork_workbench::init(cx);
         let platform = retrowork_platform::Platform::builder()
-            .module(retrowork_projects::ProjectsModule)
+            .module(retrowork_editor::EditorModule)
             .module(retrowork_file_finder_prototype::ui::PrototypeModule(roots))
             .build();
         let (width, height) = options.window_size;

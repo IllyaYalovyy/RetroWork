@@ -57,6 +57,11 @@ fn run() -> Outcome {
         .canonicalize()
         .unwrap();
     let evidence = root.join("target/file-finder-e2e");
+    // The workflow edits the fixture copies kept with the evidence, so every
+    // run starts from fresh copies and leaves no stale screenshots.
+    if evidence.exists() {
+        fs::remove_dir_all(&evidence).unwrap();
+    }
     fs::create_dir_all(&evidence).unwrap();
     fs::write(
         evidence.join("report.json"),
@@ -145,7 +150,7 @@ fn run() -> Outcome {
     fs::write(evidence.join("report.json"), serde_json::to_vec_pretty(&serde_json::json!({
         "passed": true, "input": "xtest", "renderer": renderer,
         "display_kind": server.kind, "display": server.display,
-        "workflow": "matching, selection, opening, generated sources, updates and project closure",
+        "workflow": "matching, selection, opening, editing and saving without Projects, generated sources, updates and project closure",
         "negative_controls": controls, "performance_measured": false
     })).unwrap()).unwrap();
     Ok(())
@@ -159,18 +164,30 @@ fn workflow(app: &mut App<'_>, main: &Path) -> Outcome {
     ui.expect_selected("doc.row.0", true)?;
     ui.press("alt-down")?;
     ui.expect_selected("doc.row.1", true)?;
-    ui.checkpoint("01-project-context-and-selection")?;
+    ui.checkpoint("project-context-and-selection")?;
     query(&mut ui, "reader beta", 1)?;
     ui.press("enter")?;
     ui.expect_text_contains("doc.source", "beta source")?;
-    ui.checkpoint("02-keyboard-open")?;
+    ui.checkpoint("keyboard-open")?;
+    // This application has the editor but no Projects module.
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("beta edited")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    let saved = fs::read_to_string(main.join("fixtures/beta/src/reader.rs"));
+    if saved.as_deref().ok() != Some("beta edited") {
+        return Err(format!("Ctrl+S did not write the edit: {saved:?}"));
+    }
+    ui.checkpoint("edited-and-saved")?;
     ui.press("ctrl-p")?;
     query(&mut ui, "ignored", 0)?;
     query(&mut ui, "generated", 0)?;
     ui.press("ctrl-shift-g")?;
     ui.expect_count("doc.row.", 1)?;
     ui.expect_text_contains("doc.row.0", "Generated")?;
-    ui.checkpoint("03-generated-inclusion")?;
+    ui.checkpoint("generated-inclusion")?;
     write(&main.join("fixtures"), "alpha/src/created.rs", "new file\n");
     query(&mut ui, "created", 1)?;
     ui.expect_text_contains("doc.row.0", "created.rs")?;
@@ -188,12 +205,12 @@ fn workflow(app: &mut App<'_>, main: &Path) -> Outcome {
     ui.press("ctrl-shift-w")?;
     ui.expect_count("doc.row.", 1)?;
     ui.expect_text_contains("doc.row.0", "alpha")?;
-    ui.checkpoint("04-project-closed")?;
+    ui.checkpoint("project-closed")?;
     ui.press("ctrl-shift-w")?;
     ui.expect_count("doc.row.", 0)?;
-    ui.checkpoint("05-before-empty-status")?;
+    ui.checkpoint("before-empty-status")?;
     ui.expect_text_contains("doc.summary", "0 projects")?;
-    ui.checkpoint("05-all-projects-closed")?;
+    ui.checkpoint("all-projects-closed")?;
     ui.press("ctrl-q")?;
     Ok(())
 }

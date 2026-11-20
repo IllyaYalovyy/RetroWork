@@ -1,0 +1,150 @@
+//! Editor: a bundled module that opens files as editable source documents.
+//!
+//! It contributes
+//!
+//! - the [`DOCUMENT_SOURCE`] document kind, whose resource is a file path.
+//!   Writable files open with an editing session; read-only files are shown
+//!   without one. Every alias of a file opens the same document;
+//! - **Save**, **Save As…**, **Save All** and **Reload from Disk** in the File
+//!   menu, bound to Ctrl+S, Ctrl+Shift+S and Ctrl+Alt+S for the first three;
+//! - detection of changes made to open files by other programs: clean documents
+//!   follow the file, and edited ones keep their text and show the conflict;
+//! - restoration of unsaved text that the platform recovered after an
+//!   interrupted session.
+//!
+//! One background worker reads, watches and writes files, so the UI thread
+//! never waits on the disk. Its queue is bounded; a full queue rejects the
+//! request and asks the user to retry.
+//!
+//! Other modules need only [`open_source`] and a dependency on [`MODULE_ID`];
+//! everything else in this crate is internal.
+
+mod commands;
+mod document;
+mod watch;
+
+use std::{path::Path, rc::Rc};
+
+use retrowork_platform::{
+    ActivationContext, ActivationError, CommandDefinition, CommandId, DocumentKind, MenuId, Module,
+    ModuleManifest, Shell, ViewEvent, core::MENU_FILE,
+};
+use semver::Version;
+
+/// Module id that modules opening source documents depend on.
+pub const MODULE_ID: &str = "retrowork.editor";
+
+// The document kind and command ids keep the values they had when editing was
+// part of Projects. Saved tabs and recovery drafts store the kind, and menu
+// items and key bindings name the commands, so changing them would strand
+// that data and those contributions.
+
+/// Document kind of a source file; its resource is the file's path.
+pub const DOCUMENT_SOURCE: &str = "projects.source";
+
+/// Saves the active source document, or the one named by a `document` argument.
+pub const COMMAND_SAVE: &str = "projects.save";
+/// Saves the active source under a new name through the system dialog. A
+/// `path` argument skips the dialog.
+pub const COMMAND_SAVE_AS: &str = "projects.save-as";
+/// Saves every source document with unsaved changes, including background tabs.
+pub const COMMAND_SAVE_ALL: &str = "projects.save-all";
+/// Rereads the active source from disk after the user agrees to discard edits.
+pub const COMMAND_RELOAD: &str = "projects.reload";
+
+/// Largest file opened or saved, in bytes.
+pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Opens `path` as a source document, or switches to the tab already showing
+/// it, and moves the cursor to the one-based `line`. The status bar names the
+/// location. The file is read in the background; the request takes effect
+/// after the current command returns.
+pub fn open_source(shell: &mut Shell, path: &Path, line: usize) {
+    shell.set_status(format!("Source: {}:{line}", path.display()));
+    shell.open_document_with_event(
+        DocumentKind::literal(DOCUMENT_SOURCE),
+        path.display().to_string(),
+        ViewEvent::RevealLine(line),
+    );
+}
+
+/// The Editor module. It needs no other module.
+#[derive(Default)]
+pub struct EditorModule;
+
+impl Module for EditorModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(
+            MODULE_ID,
+            "Editor",
+            Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
+        )
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let factory = Rc::new(
+            document::SourceFactory::new()
+                .map_err(|error| ActivationError::new(error.to_string()))?,
+        );
+        cx.manage(factory.clone());
+        cx.document_factory(DocumentKind::literal(DOCUMENT_SOURCE), factory)?;
+
+        let commands = [
+            CommandDefinition::new(CommandId::literal(COMMAND_SAVE), "Save", commands::save)
+                .available_when(|shell, _, args| commands::can_save(shell, args)),
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_SAVE_AS),
+                "Save As",
+                commands::save_as,
+            )
+            .available_when(|shell, _, args| commands::save_target(shell, args).map(|_| ())),
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_SAVE_ALL),
+                "Save All",
+                commands::save_all,
+            )
+            .available_when(|shell, _, _| commands::can_save_all(shell)),
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_RELOAD),
+                "Reload from Disk",
+                commands::reload,
+            )
+            .available_when(|shell, _, args| commands::save_target(shell, args).map(|_| ())),
+        ];
+        for definition in commands {
+            cx.register_command(definition)?;
+        }
+        let items = [
+            (COMMAND_SAVE, "save", "Save", Some("ctrl-s"), 90),
+            (
+                COMMAND_SAVE_AS,
+                "save-as",
+                "Save As…",
+                Some("ctrl-shift-s"),
+                91,
+            ),
+            (
+                COMMAND_SAVE_ALL,
+                "save-all",
+                "Save All",
+                Some("ctrl-alt-s"),
+                92,
+            ),
+            (COMMAND_RELOAD, "reload", "Reload from Disk", None, 93),
+        ];
+        for (command, item, title, key, order) in items {
+            cx.menu_item(
+                MenuId::literal(MENU_FILE),
+                item,
+                title,
+                CommandId::literal(command),
+                None,
+                order,
+            )?;
+            if let Some(key) = key {
+                cx.key_binding(key, CommandId::literal(command), None)?;
+            }
+        }
+        Ok(())
+    }
+}

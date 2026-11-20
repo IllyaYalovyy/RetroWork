@@ -9,12 +9,13 @@
 //! - **Build Output** (bottom dock): the running task's output, bounded, with
 //!   its state on top;
 //! - **Problems** (bottom dock): diagnostics from the last task; selecting one
-//!   opens its file at the reported line in an editable **source document**;
+//!   opens its file at the reported line in the editor;
 //! - the [`ProjectRegistry`] service that build-tool plugins register a
 //!   [`ProjectProvider`] with.
 //!
 //! One task runs at a time. Discovery and tasks run off the UI thread; their
-//! results arrive through the platform inbox.
+//! results arrive through the platform inbox. Files open through the Editor
+//! module, which this module depends on.
 
 mod actions;
 pub mod config;
@@ -22,9 +23,7 @@ mod discovery;
 pub mod model;
 mod navigation;
 mod registry;
-mod source;
 mod views;
-mod watch;
 pub use registry::ProjectRegistry;
 use views::{OutputView, ProblemsView, TreeView};
 #[cfg(test)]
@@ -44,9 +43,9 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentKind, MenuId, Module, ModuleId, ModuleManifest, Shell, TableColumn, TableModel,
-    TableRow, TextLine, TextModel, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider,
+    Dependency, MenuId, Module, ModuleId, ModuleManifest, Shell, TableColumn, TableModel, TableRow,
+    TextLine, TextModel, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewProvider,
     core::MENU_FILE,
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
@@ -65,17 +64,6 @@ pub const VIEW_TREE: &str = "projects.tree";
 pub const VIEW_PROBLEMS: &str = "projects.problems";
 /// Id of the Build Output view in the bottom dock.
 pub const VIEW_OUTPUT: &str = "projects.output";
-/// Document kind of a source file; its resource is the path.
-pub const DOCUMENT_SOURCE: &str = "projects.source";
-
-/// Saves the active source document without blocking the UI.
-pub const COMMAND_SAVE: &str = "projects.save";
-/// Saves the active source under a new name through the system dialog.
-pub const COMMAND_SAVE_AS: &str = "projects.save-as";
-/// Saves dirty source documents across all open projects.
-pub const COMMAND_SAVE_ALL: &str = "projects.save-all";
-/// Reloads the active editable source after confirming discard of unsaved edits.
-pub const COMMAND_RELOAD: &str = "projects.reload";
 /// Id of the Run menu.
 pub const MENU_RUN: &str = "run";
 
@@ -96,8 +84,6 @@ pub const COMMAND_STOP: &str = "projects.stop";
 
 /// Output lines kept; older lines are dropped and counted.
 pub const MAX_OUTPUT_LINES: usize = 10_000;
-/// Largest source file shown, in bytes.
-pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 /// Largest discovery output accepted, in bytes.
 pub const MAX_DISCOVERY_BYTES: usize = 32 * 1024 * 1024;
 /// Longest a discovery may take.
@@ -357,20 +343,6 @@ impl ProjectWorkspace {
         state.active.selected = Some(node.to_owned());
         Ok(())
     }
-
-    /// Opens `location`'s file and selects its line.
-    fn reveal(&self, location: &Location, cx: &mut CommandContext<'_>) {
-        cx.shell.set_status(format!(
-            "Source: {}:{}",
-            location.file.display(),
-            location.line
-        ));
-        cx.shell.open_document_with_event(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            location.file.display().to_string(),
-            ViewEvent::RevealLine(location.line),
-        );
-    }
 }
 
 /// What the runner thread sends to the UI thread.
@@ -398,6 +370,7 @@ impl Module for ProjectsModule {
             "Projects",
             Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
         )
+        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -428,97 +401,6 @@ impl Module for ProjectsModule {
             40,
             Rc::new(OutputView(Rc::clone(&workspace))),
         )?;
-        let source_loader = Rc::new(
-            source::SourceFactory::new()
-                .map_err(|error| ActivationError::new(error.to_string()))?,
-        );
-        cx.manage(source_loader.clone());
-        cx.document_factory(DocumentKind::literal(DOCUMENT_SOURCE), source_loader)?;
-        cx.register_command(
-            CommandDefinition::new(CommandId::literal(COMMAND_SAVE), "Save", |cx| {
-                let (document, _) =
-                    source::save_target(cx.shell, cx.args).map_err(CommandError::failed)?;
-                let provider = cx
-                    .shell
-                    .document(document)
-                    .expect("validated document")
-                    .provider
-                    .clone();
-                provider.handle(
-                    retrowork_platform::document_session::SourceEvent::Save.into(),
-                    cx,
-                )
-            })
-            .available_when(|shell, _, args| {
-                let (_, session) = source::save_target(shell, args)?;
-                if session.status().dirty {
-                    Ok(())
-                } else {
-                    Err("No changes to save".into())
-                }
-            }),
-        )?;
-        cx.menu_item(
-            MenuId::literal(MENU_FILE),
-            "save",
-            "Save",
-            CommandId::literal(COMMAND_SAVE),
-            None,
-            90,
-        )?;
-        cx.key_binding("ctrl-s", CommandId::literal(COMMAND_SAVE), None)?;
-        cx.register_command(
-            CommandDefinition::new(
-                CommandId::literal(COMMAND_SAVE_AS),
-                "Save As",
-                source::save_as,
-            )
-            .available_when(|shell, _, args| source::save_target(shell, args).map(|_| ())),
-        )?;
-        cx.menu_item(
-            MenuId::literal(MENU_FILE),
-            "save-as",
-            "Save As…",
-            CommandId::literal(COMMAND_SAVE_AS),
-            None,
-            91,
-        )?;
-        cx.key_binding("ctrl-shift-s", CommandId::literal(COMMAND_SAVE_AS), None)?;
-        cx.register_command(
-            CommandDefinition::new(
-                CommandId::literal(COMMAND_SAVE_ALL),
-                "Save All",
-                source::save_all,
-            )
-            .available_when(|shell, _, _| source::can_save_all(shell)),
-        )?;
-        cx.menu_item(
-            MenuId::literal(MENU_FILE),
-            "save-all",
-            "Save All",
-            CommandId::literal(COMMAND_SAVE_ALL),
-            None,
-            92,
-        )?;
-        cx.key_binding("ctrl-alt-s", CommandId::literal(COMMAND_SAVE_ALL), None)?;
-
-        cx.register_command(
-            CommandDefinition::new(
-                CommandId::literal(COMMAND_RELOAD),
-                "Reload from Disk",
-                source::reload,
-            )
-            .available_when(|shell, _, args| source::save_target(shell, args).map(|_| ())),
-        )?;
-        cx.menu_item(
-            MenuId::literal(MENU_FILE),
-            "reload",
-            "Reload from Disk",
-            CommandId::literal(COMMAND_RELOAD),
-            None,
-            93,
-        )?;
-
         for (id, title, item, import) in [
             (COMMAND_OPEN, "Open Project", "open-project", false),
             (COMMAND_IMPORT, "Import Project", "import-project", true),

@@ -680,9 +680,15 @@ impl<'a> App<'a> {
                 if child == self.window {
                     continue;
                 }
-                let attributes =
-                    text(text(self.server.connection.get_window_attributes(child))?.reply())?;
-                let geometry = text(text(self.server.connection.get_geometry(child))?.reply())?;
+                // A window can close between listing and querying it; it is not the dialog.
+                let Ok(attributes) =
+                    text(self.server.connection.get_window_attributes(child))?.reply()
+                else {
+                    continue;
+                };
+                let Ok(geometry) = text(self.server.connection.get_geometry(child))?.reply() else {
+                    continue;
+                };
                 if attributes.map_state == MapState::VIEWABLE
                     && geometry.width >= 200
                     && geometry.height >= 200

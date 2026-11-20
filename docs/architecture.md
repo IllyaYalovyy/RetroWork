@@ -5,7 +5,8 @@
 ```
 apps/demo ──────────────► crates/workbench (GPUI) ──► crates/platform
    │                                                     ▲
-   ├──► plugins/projects ────────────────────────────────┤
+   ├──► plugins/editor ──────────────────────────────────┤
+   ├──► plugins/projects ──► plugins/editor ─────────────┤
    ├──► plugins/cargo ──► plugins/projects ──────────────┤
    ├──► plugins/ninja ──► plugins/projects ──────────────┤
    ├──► plugins/logs ────────────────────────────────────┤
@@ -23,9 +24,9 @@ crates/testkit                   tests and gate runners; depends on all of the a
 - **`retrowork-workbench`** draws a `Platform` with GPUI and turns pointer and
   key input into platform commands and view events. It contains no feature
   logic.
-- **Bundled modules** (`plugins/logs`, `plugins/log-stats`) depend only on the
-  platform. They describe content with view models (tree, table, text,
-  properties); they never see GPUI.
+- **Bundled modules** (`plugins/editor`, `plugins/logs`, `plugins/log-stats`)
+  depend only on the platform. They describe content with view models (tree,
+  table, text, properties, source); they never see GPUI.
 - **The demo** composes these: bundled modules, packages from a directory,
   a state file, one window.
 
@@ -120,8 +121,9 @@ list when it quits normally.
 `plugins/projects` owns everything that is the same for every build tool:
 Import/Open/Close, portable project configuration, the logical Projects tree, the standard actions Build, Run,
 Test and Stop, one running task at a time, Build Output with the task's
-state, Problems, and a source document opened at a diagnostic's
-line. A build tool contributes only a `ProjectProvider`, registered with the
+state, and Problems. Selecting a diagnostic or a target opens its file through
+the Editor module's `open_source`, the only part of the editor that Projects
+uses. A build tool contributes only a `ProjectProvider`, registered with the
 `ProjectRegistry` service:
 
 | Provider method | Cargo |
@@ -166,7 +168,7 @@ runs only when executing an action and validates the scope again.
 Source loading uses the platform's `DocumentFile` for bounded UTF-8 reads and
 shares immutable `Arc<str>` text with the UI. `DocumentFile` also offers
 conflict-checked atomic replacement through `tempfile`; it does not own editor
-undo or recovery. The Projects plugin submits saves to its file worker, and a shared `notify`
+undo or recovery. The Editor plugin submits saves to its file worker, and a shared `notify`
 watcher tells that worker which open files changed outside the application.
 All its filesystem operations must run on a worker. Full-file snapshots are a
 bounded I/O boundary, not the proposed representation for per-keystroke edits.
@@ -183,7 +185,7 @@ already in progress may finish afterward.
 
 Each physical source file is one document. `DocumentFactory::identify` turns a
 resource into its key before the platform looks for an open document, so the
-key is what is opened, compared, reserved and persisted. Projects keys source
+key is what is opened, compared, reserved and persisted. The editor keys source
 files by `document_file::identity`: symlinks, `.`, `..` and relative spellings
 share one document, text, dirty state and undo history, and a missing file keeps
 its resolved directory so a deleted document still matches its aliases. Hard
@@ -219,6 +221,20 @@ result on the UI thread, including for inactive tabs. The session rejects change
 paths, newer edits, concurrent saves and read-only replacements. Failed reads keep
 the current text and undo history; a successful read updates the baseline and
 uses the editor library's reset operation to clear obsolete undo history.
+
+## Source editing
+
+`plugins/editor` (module `retrowork.editor`) owns source documents and needs no
+other module; an application can bundle it without Projects. Its public
+interface is the `projects.source` document kind, whose resource is a file path,
+the Save, Save As, Save All and Reload from Disk commands, and `open_source`,
+which opens a file at a line. The kind and command IDs keep their `projects.`
+values from when editing was part of Projects: saved tabs and recovery drafts
+store the kind, and contributed menu items and key bindings name the commands. Other modules depend on the module ID and call
+`open_source`; the document, its worker and the file watches stay private. The
+editing session, file access and recovery records it builds on are the
+platform's `DocumentSession`, `DocumentFile` and recovery store, which the
+workbench editor shares.
 
 ## Running tools
 
@@ -365,8 +381,9 @@ Commands register identity, title, handler and availability together through
 `CommandDefinition`; availability is read while rendering and checked again
 before execution.
 
-Projects is divided into registry, discovery, action execution, source loading
-and view adapters. The workbench separates input/lifecycle, shell rendering
+Projects is divided into registry, discovery, action execution, navigation
+and view adapters. The editor is divided into its commands, the source document
+with its worker, and file watches. The workbench separates input/lifecycle, shell rendering
 and content rendering. These are modules inside their existing crates, with
 the same application entry points.
 

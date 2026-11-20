@@ -12,6 +12,7 @@ use std::{
 };
 
 use retrowork_cargo::CargoModule;
+use retrowork_editor::EditorModule;
 use retrowork_log_stats::LogStatsModule;
 use retrowork_logs::LogsModule;
 use retrowork_platform::{Platform, StateStore, Tone, load_packages};
@@ -151,6 +152,7 @@ impl Options {
 pub fn build_platform(options: &Options) -> Platform {
     let mut builder = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
+        .module(EditorModule)
         .module(ProjectsModule)
         .module(CargoModule)
         .module(retrowork_ninja::NinjaModule);

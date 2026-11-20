@@ -50,6 +50,7 @@ fn workspace(platform: &Platform) -> std::rc::Rc<ProjectWorkspace> {
 fn native_build_run_test_and_custom_clean_share_the_project_lifecycle() {
     let (_directory, root) = fixture();
     let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
         .module(ProjectsModule)
         .module(NinjaModule)
         .build();

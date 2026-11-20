@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Line coverage of the toolkit-independent crates: retrowork-platform,
-# retrowork-projects, retrowork-cargo, retrowork-ninja, retrowork-logs and retrowork-log-stats,
-# measured by their own tests.
+# retrowork-editor, retrowork-projects, retrowork-cargo, retrowork-ninja,
+# retrowork-logs and retrowork-log-stats, measured by their own tests.
 #
 # Scope: this does not measure the GPUI workbench, the demo executable or the
 # test kit; those are covered by the headless and native UI suites instead.
@@ -23,9 +23,9 @@ fi
 
 mkdir -p target/coverage
 cargo llvm-cov --locked \
-    -p retrowork-platform -p retrowork-logs -p retrowork-log-stats -p retrowork-projects -p retrowork-cargo -p retrowork-ninja \
+    -p retrowork-platform -p retrowork-editor -p retrowork-logs -p retrowork-log-stats -p retrowork-projects -p retrowork-cargo -p retrowork-ninja \
     --lcov --output-path target/coverage/lcov.info
 cargo llvm-cov report --summary-only \
-    -p retrowork-platform -p retrowork-logs -p retrowork-log-stats -p retrowork-projects -p retrowork-cargo -p retrowork-ninja \
+    -p retrowork-platform -p retrowork-editor -p retrowork-logs -p retrowork-log-stats -p retrowork-projects -p retrowork-cargo -p retrowork-ninja \
     --fail-under-lines "$threshold" | tee target/coverage/summary.txt
-echo "line coverage of platform, projects, cargo, ninja, logs and log-stats: at least ${threshold}% (details: target/coverage/lcov.info)"
+echo "line coverage of platform, editor, projects, cargo, ninja, logs and log-stats: at least ${threshold}% (details: target/coverage/lcov.info)"

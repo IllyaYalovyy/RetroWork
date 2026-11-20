@@ -21,6 +21,12 @@ suspended until explicitly authorized with exclusive host access.
   Discard; restored text returns to the same document, and text for files
   changed meanwhile is restored as a conflict that Save refuses. Each live
   instance owns its recovery file through an OS lock.
+- Source editing is the Editor module (`plugins/editor`), separate from
+  Projects. It owns source documents, Save, Save As, Save All, Reload from
+  Disk, external-change detection and recovered-text restoration, and needs
+  no other module. Projects keeps discovery, actions, Build Output and Problems
+  and opens files through the editor's `open_source`. The file-finder
+  experiment bundles the editor without Projects.
 - Documents have non-reused IDs within a platform instance. Closing another tab
   cannot redirect a retained event. Source buffers belong to open documents;
   bounded background reads and diagnostic reopen navigation are implemented.
@@ -46,6 +52,31 @@ suspended until explicitly authorized with exclusive host access.
   This establishes X-server image correspondence, not physical display timing.
 
 ## Evidence
+
+### Editor separated from Projects
+
+The source document factory, its file worker and watches, and the Save, Save
+As, Save All and Reload from Disk commands moved from Projects into the new
+`retrowork-editor` crate. Its public interface is the module ID, the
+`projects.source` document kind, the four command IDs, the file-size limit and
+`open_source(shell, path, line)`. Projects declares a dependency on the editor
+module and uses only `open_source` for diagnostic and target navigation; it no
+longer depends on `notify`.
+
+The document kind and command IDs keep their earlier `projects.*` values, so
+tabs and recovery drafts saved by an earlier build reopen in the editor, and
+menu items and key bindings that name `projects.save` and the other commands
+still work. An editor-only upgrade test restores such a tab and draft and saves
+it; a headless test saves through a contributed menu item that names
+`projects.save`.
+
+Editing tests now run in applications without Projects: 24 integration tests
+in `plugins/editor/tests/editor.rs` build a platform from the editor module
+alone, the headless Save All, Reload and recovery UI tests use only the
+editor, and the file-finder native workflow edits a file and saves it with
+Ctrl+S through XTEST input. The Projects tests keep diagnostic and target
+navigation into the editor and check that Projects is rejected without it.
+Coverage now includes `retrowork-editor`.
 
 ### Reload from Disk
 
@@ -221,8 +252,8 @@ reject replacement until their metadata implementation is supplied.
 Reuse: Ropey is the same version already used by GPUI; there is no custom buffer,
 undo engine or edit-event bus. Source edits use the existing typed native-event
 transport, avoiding additions to the central view-event enum. The save action
-remains in Projects alongside its source factory; extracting the editor plugin
-is follow-up work once document ownership and recovery are established.
+originally remained in Projects alongside its source factory; it now belongs to
+the Editor module.
 
 Limits: there is no crash recovery, autosave, Save As over existing files, merge of
 external changes, versioned multi-file editing or independent split-view undo integration yet. The 4 MiB file limit still applies to reading and saving;

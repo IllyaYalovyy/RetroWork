@@ -5946,6 +5946,7 @@ dependencies = [
 name = "retrowork-cargo"
 version = "0.1.0"
 dependencies = [
+ "retrowork-editor",
  "retrowork-platform",
  "retrowork-projects",
  "semver",
@@ -5960,12 +5961,24 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "retrowork-cargo",
+ "retrowork-editor",
  "retrowork-log-stats",
  "retrowork-logs",
  "retrowork-ninja",
  "retrowork-platform",
  "retrowork-projects",
  "retrowork-workbench",
+ "semver",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "retrowork-editor"
+version = "0.1.0"
+dependencies = [
+ "notify",
+ "retrowork-platform",
  "semver",
  "serde_json",
  "tempfile",
@@ -5981,8 +5994,8 @@ dependencies = [
  "notify",
  "nucleo",
  "retrowork-demo",
+ "retrowork-editor",
  "retrowork-platform",
- "retrowork-projects",
  "retrowork-testkit",
  "retrowork-workbench",
  "semver",
@@ -6015,6 +6028,7 @@ dependencies = [
 name = "retrowork-ninja"
 version = "0.1.0"
 dependencies = [
+ "retrowork-editor",
  "retrowork-platform",
  "retrowork-projects",
  "semver",
@@ -6048,7 +6062,7 @@ dependencies = [
 name = "retrowork-projects"
 version = "0.1.0"
 dependencies = [
- "notify",
+ "retrowork-editor",
  "retrowork-platform",
  "semver",
  "serde",
@@ -6065,6 +6079,7 @@ dependencies = [
  "image",
  "retrowork-cargo",
  "retrowork-demo",
+ "retrowork-editor",
  "retrowork-log-stats",
  "retrowork-logs",
  "retrowork-platform",

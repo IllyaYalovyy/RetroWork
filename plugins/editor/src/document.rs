@@ -1,7 +1,8 @@
-//! Bounded file work and editing sessions owned by open source documents.
+//! Source documents: their text and editing session, and the one worker that
+//! reads, watches and saves their files off the UI thread.
 
 use crate::{
-    MAX_SOURCE_BYTES,
+    DOCUMENT_SOURCE, MAX_SOURCE_BYTES,
     watch::{Pending, Watch, Watches},
 };
 use retrowork_platform::{
@@ -87,22 +88,11 @@ enum Job {
 
 /// Reloads the owning document after the platform has checked discard consent.
 #[derive(Clone, Debug, PartialEq)]
-struct Reload(DocumentId);
-
-/// Requests a disk reload without applying discard consent to another tab.
-pub(crate) fn reload(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    let (document, _) = save_target(cx.shell, cx.args).map_err(CommandError::failed)?;
-    cx.shell
-        .discard_then(
-            document,
-            ViewEvent::Native(retrowork_platform::NativeValue::new(Reload(document))),
-        )
-        .map_err(CommandError::failed)
-}
+pub(crate) struct Reload(pub(crate) DocumentId);
 
 /// Destination selection and worker normalization, addressed to a stable document.
 #[derive(Clone, Debug, PartialEq)]
-enum PathEvent {
+pub(crate) enum PathEvent {
     Selected {
         document: DocumentId,
         path: PathBuf,
@@ -118,130 +108,9 @@ fn deliver_path(document: DocumentId, event: PathEvent, cx: &mut CommandContext<
     let Some(provider) = cx.shell.document(document).map(|doc| doc.provider.clone()) else {
         return;
     };
-    if let Err(error) = provider.handle(
-        ViewEvent::Native(retrowork_platform::NativeValue::new(event)),
-        cx,
-    ) {
+    if let Err(error) = provider.handle(ViewEvent::Native(NativeValue::new(event)), cx) {
         cx.shell.set_status(error.to_string());
-        cx.shell
-            .output()
-            .append(error.to_string(), retrowork_platform::Tone::Error);
-    }
-}
-
-/// Validates a source target, including a captured system-picker response.
-pub(crate) fn save_target(
-    shell: &Shell,
-    args: Option<&serde_json::Value>,
-) -> Result<(DocumentId, DocumentSession), String> {
-    let document = if let Some(id) = args.and_then(|args| args.get("document")) {
-        let id = serde_json::from_value(id.clone()).map_err(|_| "Invalid document identity")?;
-        shell.document(id)
-    } else {
-        shell.active_document()
-    }
-    .ok_or("Document is closed")?;
-    if document.kind.as_str() != crate::DOCUMENT_SOURCE {
-        return Err("This document is not a source file".into());
-    }
-    if let Err(retrowork_platform::CloseError::Blocked(reason)) = document.provider.can_close() {
-        return Err(reason);
-    }
-    let ViewContent::Source(model) = document.provider.content(shell) else {
-        return Err("Source is not loaded".into());
-    };
-    let session = model.editing.ok_or_else(|| {
-        if model.message.is_empty() {
-            "Source is not editable".into()
-        } else {
-            model.message
-        }
-    })?;
-    Ok((document.id, session))
-}
-
-/// Finds dirty sources without an outstanding write, including background tabs.
-fn pending_sources(shell: &Shell) -> impl Iterator<Item = &retrowork_platform::Document> {
-    shell.documents().iter().filter(|document| {
-        if document.kind.as_str() != crate::DOCUMENT_SOURCE {
-            return false;
-        }
-        let ViewContent::Source(model) = document.provider.content(shell) else {
-            return false;
-        };
-        model.editing.is_some_and(|session| {
-            let status = session.status();
-            status.dirty && !status.saving
-        })
-    })
-}
-
-/// Save All is available even when the active tab is not an editable source.
-pub(crate) fn can_save_all(shell: &Shell) -> Result<(), String> {
-    pending_sources(shell)
-        .next()
-        .map(|_| ())
-        .ok_or_else(|| "No changes waiting to be saved".into())
-}
-
-/// Attempts every pending source independently without changing the active tab.
-/// Admission failures are reported individually; accepted writes finish asynchronously.
-pub(crate) fn save_all(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    let sources: Vec<_> = pending_sources(cx.shell)
-        .map(|document| (document.resource.clone(), document.provider.clone()))
-        .collect();
-    let mut rejected = false;
-    for (resource, provider) in sources {
-        if let Err(error) = provider.handle(SourceEvent::Save.into(), cx) {
-            rejected = true;
-            cx.shell.output().append(
-                format!("Cannot save {resource}: {error}"),
-                retrowork_platform::Tone::Error,
-            );
-        }
-    }
-    if rejected {
-        return Err(CommandError::failed(
-            "Some saves could not start; see Output",
-        ));
-    }
-    Ok(())
-}
-
-/// Opens the system Save As picker or handles its response for the original document.
-pub(crate) fn save_as(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    let (document, session) = save_target(cx.shell, cx.args).map_err(CommandError::failed)?;
-    if let Some(path) = cx.args.and_then(|args| args.get("path")) {
-        let path = serde_json::from_value(path.clone())
-            .map_err(|_| CommandError::failed("Invalid destination path"))?;
-        let provider = cx
-            .shell
-            .document(document)
-            .expect("validated document")
-            .provider
-            .clone();
-        provider.handle(
-            ViewEvent::Native(retrowork_platform::NativeValue::new(PathEvent::Selected {
-                document,
-                path,
-            })),
-            cx,
-        )
-    } else {
-        let path = session.path();
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        cx.shell
-            .choose_save_path(retrowork_platform::SavePathRequest {
-                document,
-                directory: path.parent().unwrap_or(Path::new(".")).to_owned(),
-                name,
-                command: retrowork_platform::CommandId::literal(crate::COMMAND_SAVE_AS),
-            });
-        Ok(())
+        cx.shell.output().append(error.to_string(), Tone::Error);
     }
 }
 
@@ -291,7 +160,7 @@ fn notify_sources(inbox: &Inbox) {
             .shell
             .documents()
             .iter()
-            .filter(|document| document.kind.as_str() == crate::DOCUMENT_SOURCE)
+            .filter(|document| document.kind.as_str() == DOCUMENT_SOURCE)
             .map(|document| document.provider.clone())
             .collect();
         for provider in sources {
@@ -376,9 +245,7 @@ impl SourceFactory {
                                     let message =
                                         format!("Cannot save {}: {error}", path.display());
                                     cx.shell.set_status(&message);
-                                    cx.shell
-                                        .output()
-                                        .append(message, retrowork_platform::Tone::Error);
+                                    cx.shell.output().append(message, Tone::Error);
                                 }
                                 if let Some(change) = change {
                                     cx.shell
@@ -626,9 +493,7 @@ impl ViewProvider for SourceDocument {
                     Err(error) => {
                         let message =
                             format!("Cannot reload {}: {error}", session.path().display());
-                        shell
-                            .output()
-                            .append(&message, retrowork_platform::Tone::Error);
+                        shell.output().append(&message, Tone::Error);
                         *self.hint.borrow_mut() = message;
                     }
                 }
@@ -940,9 +805,11 @@ impl SourceDocument {
                 let path = result
                     .as_ref()
                     .map_err(|error| CommandError::failed(error.clone()))?;
-                for other in cx.shell.documents().iter().filter(|other| {
-                    other.id != *document && other.kind.as_str() == crate::DOCUMENT_SOURCE
-                }) {
+                for other in
+                    cx.shell.documents().iter().filter(|other| {
+                        other.id != *document && other.kind.as_str() == DOCUMENT_SOURCE
+                    })
+                {
                     if let ViewContent::Source(model) = other.provider.content(cx.shell)
                         && model.editing.is_some_and(|session| session.path() == *path)
                     {
@@ -1032,7 +899,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&other).unwrap(), "b");
     }
     #[test]
-    fn a_file_that_cannot_bewatched_is_reported_once() {
+    fn a_file_that_cannot_be_watched_is_reported_once() {
         let watches = Watches::new(Arc::new(|| {})).unwrap();
         let monitor = Monitor::new(Some(Rc::downgrade(&watches)), Inbox::default());
         let shell = Shell::default();
@@ -1112,7 +979,7 @@ mod tests {
             cx: &mut retrowork_platform::ActivationContext<'_>,
         ) -> Result<(), retrowork_platform::ActivationError> {
             cx.document_factory(
-                retrowork_platform::DocumentKind::literal(crate::DOCUMENT_SOURCE),
+                retrowork_platform::DocumentKind::literal(DOCUMENT_SOURCE),
                 Rc::new(WatchedSources {
                     watches: Rc::clone(&self.0),
                     documents: Rc::clone(&self.1),
@@ -1160,7 +1027,7 @@ mod tests {
         for path in &paths {
             fs::write(path, "before").unwrap();
             platform.shell_mut().open_document(
-                retrowork_platform::DocumentKind::literal(crate::DOCUMENT_SOURCE),
+                retrowork_platform::DocumentKind::literal(DOCUMENT_SOURCE),
                 path.to_str().unwrap(),
             );
             // Running any command lets the platform process the open request.

@@ -51,8 +51,9 @@ reviewed by hand.
 
 ## Line coverage
 
-Scope: `retrowork-platform`, `retrowork-projects`, `retrowork-cargo`,
-`retrowork-ninja`, `retrowork-logs` and `retrowork-log-stats`, measured by their own unit and
+Scope: `retrowork-platform`, `retrowork-editor`, `retrowork-projects`,
+`retrowork-cargo`, `retrowork-ninja`, `retrowork-logs` and `retrowork-log-stats`,
+measured by their own unit and
 integration tests with cargo-llvm-cov. The Cargo tests run real `cargo` on
 fixture copies with the coverage tool's variables removed, so fixture builds
 are not instrumented. This is **not** whole-application coverage: the
