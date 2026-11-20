@@ -332,3 +332,59 @@ fn disk_reads_classify_what_the_path_holds() {
         Disk::Unreadable(_)
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn identity_maps_supported_aliases_to_one_path_and_keeps_others_apart() {
+    use retrowork_platform::document_file::identity;
+    use std::os::unix::fs::symlink;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("a.txt"), "a").unwrap();
+    fs::write(root.join("b.txt"), "b").unwrap();
+    symlink(&root, root.join("link")).unwrap();
+    symlink(root.join("a.txt"), root.join("a-link")).unwrap();
+    let a = root.join("a.txt");
+    for alias in [
+        root.join("sub/../a.txt"),
+        root.join("./a.txt"),
+        root.join("link/link/a.txt"),
+        root.join("a-link"),
+    ] {
+        assert_eq!(identity(&alias), a, "{}", alias.display());
+    }
+    assert_ne!(identity(&root.join("b.txt")), a);
+    assert_ne!(identity(&root.join("link/b.txt")), a);
+
+    let missing = root.join("link/gone.txt");
+    assert_eq!(identity(&missing), root.join("gone.txt"));
+    let no_directory = root.join("none/gone.txt");
+    assert_eq!(identity(&no_directory), no_directory);
+    assert_eq!(identity(Path::new("/")), Path::new("/"));
+}
+
+#[cfg(unix)]
+#[test]
+fn identity_leaves_dangling_symlinks_and_hard_links_as_separate_files() {
+    use retrowork_platform::document_file::identity;
+    use std::os::unix::fs::symlink;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    fs::write(root.join("a.txt"), "a").unwrap();
+    fs::hard_link(root.join("a.txt"), root.join("hard.txt")).unwrap();
+    assert_ne!(
+        identity(&root.join("hard.txt")),
+        identity(&root.join("a.txt"))
+    );
+    symlink(root.join("later.txt"), root.join("dangling")).unwrap();
+    assert_eq!(identity(&root.join("dangling")), root.join("dangling"));
+}
+
+#[test]
+fn identity_resolves_relative_names_against_the_current_directory() {
+    use retrowork_platform::document_file::identity;
+    let resolved = identity(Path::new("missing-relative-name"));
+    assert!(resolved.is_absolute());
+    assert!(resolved.ends_with("missing-relative-name"));
+}

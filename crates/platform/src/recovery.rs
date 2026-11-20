@@ -93,6 +93,11 @@ fn digest(text: &Rope) -> String {
 pub(crate) struct StoredDocument {
     pub kind: String,
     pub resource: String,
+    /// Whether `resource` is the key its document was opened under. Drafts that
+    /// predate document keys hold whatever spelling was typed, so restoring
+    /// them cannot require the opened document's key to match.
+    #[serde(default)]
+    pub keyed: bool,
     /// SHA-256 of the saved text the edits started from, in lowercase hex.
     pub baseline: String,
     pub text: String,
@@ -153,6 +158,7 @@ impl Live {
         StoredDocument {
             kind: self.kind.clone(),
             resource: self.resource.clone(),
+            keyed: true,
             baseline: (self.unsaved.stale_baseline.clone())
                 .unwrap_or_else(|| digest(&self.unsaved.saved)),
             text: self.unsaved.text.to_string(),
@@ -456,6 +462,7 @@ mod tests {
         StoredDocument {
             kind: "texts.text".into(),
             resource: "/source.txt".into(),
+            keyed: true,
             baseline: digest(&Rope::from("saved")),
             text: text.into(),
         }
@@ -651,6 +658,7 @@ mod tests {
         let document = StoredDocument {
             kind: worst.clone(),
             resource: worst.clone(),
+            keyed: true,
             baseline: digest(&Rope::from("saved")),
             text: worst,
         };

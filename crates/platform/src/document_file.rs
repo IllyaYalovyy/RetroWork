@@ -29,6 +29,28 @@ pub enum FileError {
     HardLinks,
 }
 
+/// The path that names `path`'s physical file, so every supported alias maps to one key.
+///
+/// Symlinks, `.`, `..`, repeated separators and relative paths resolve to the
+/// canonical absolute path. A missing file keeps its resolved directory and name,
+/// so a deleted document still matches its aliases. A path whose directory is
+/// also missing is returned unchanged.
+///
+/// Hard links, bind mounts, case-insensitive spellings and dangling symlinks are
+/// not recognized: each remains its own document. Only metadata is read, but it
+/// can still block on a slow filesystem.
+pub fn identity(path: &Path) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    let resolved = path.file_name().and_then(|name| {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = fs::canonicalize(parent.unwrap_or(Path::new("."))).ok()?;
+        Some(parent.join(name))
+    });
+    resolved.unwrap_or_else(|| path.to_path_buf())
+}
+
 /// What one bounded read found at a document's path.
 #[derive(Debug)]
 pub enum Disk {
@@ -38,6 +60,18 @@ pub enum Disk {
     Missing,
     /// Something exists that cannot be a document: the reason is for display.
     Unreadable(String),
+}
+
+/// Writes `text` to the new file at the resolved `path` and flushes it, never
+/// replacing an entry another process created meanwhile.
+fn publish(path: &Path, text: &str) -> Result<(), FileError> {
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().expect("resolved parent"))?;
+    temporary.write_all(text.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 impl Disk {
@@ -101,18 +135,18 @@ impl DocumentFile {
         if resolved != path {
             return Err(FileError::Conflict);
         }
-        let path = resolved;
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(path.parent().expect("resolved parent"))?;
-        temporary.write_all(text.as_bytes())?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist_noclobber(&path)
-            .map_err(|error| error.error)?;
-        self.path = path;
+        publish(&resolved, &text)?;
+        self.path = resolved;
         self.text = text;
         self.read_only = false;
         Ok(())
+    }
+
+    /// Writes `text` to a file that must not exist yet, as [`Self::save_as`] does,
+    /// without any baseline. Resolves the parent directory first.
+    /// Performs filesystem I/O; call it on a worker thread.
+    pub fn create(path: &Path, text: &str) -> Result<(), FileError> {
+        publish(&Self::new_path(path)?, text)
     }
 
     /// Loads a regular UTF-8 file, resolving symlinks to a stable absolute path.

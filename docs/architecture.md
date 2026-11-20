@@ -181,6 +181,29 @@ identity, so closing a tab cannot redirect an old callback to another tab.
 Shutdown closes source admission and discards queued reads; a filesystem call
 already in progress may finish afterward.
 
+Each physical source file is one document. `DocumentFactory::identify` turns a
+resource into its key before the platform looks for an open document, so the
+key is what is opened, compared, reserved and persisted. Projects keys source
+files by `document_file::identity`: symlinks, `.`, `..` and relative spellings
+share one document, text, dirty state and undo history, and a missing file keeps
+its resolved directory so a deleted document still matches its aliases. Hard
+links, bind mounts, case-insensitive spellings and dangling symlinks are not
+recognized; each stays a separate document. A path that later becomes a symlink
+opens as its new target and never merges with the earlier document. A file
+whose resolved path is not valid UTF-8 has no key and is refused. The source
+worker re-checks that the admitted path still resolves to itself and refuses
+the load otherwise, so a tab never edits a different file than its key. Recovery
+drafts record that their resource is a document key. Restoring one whose path
+now opens as a different file, or cannot be opened at all (for example a symlink
+to a file whose resolved path is not valid UTF-8), reports why and keeps the
+draft, so edits to one file are never applied to another. A dialog then offers to save each
+refused draft to a new file. The copy is written on a worker thread with
+no-clobber publication; the draft is retired only after the write succeeds, and
+cancellation, an existing destination or a write error leave it available. Drafts without the marker hold the
+spelling that was typed; they are tracked by the document that received them,
+not by that spelling. Identity reads metadata on the UI thread,
+never file contents.
+
 Save As resolves a new destination on that worker, then reserves its normalized
 resource key on the UI thread before writing. Completion commits the tab identity
 before delivering the saved baseline. Failed writes release the reservation and

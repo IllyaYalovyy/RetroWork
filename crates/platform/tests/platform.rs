@@ -1022,3 +1022,72 @@ fn command_predicates_handlers_and_queued_work_keep_their_module_service_scope()
             .is_err()
     );
 }
+
+/// Treats resources that differ only in letter case as one document.
+struct CaseInsensitiveFactory;
+impl DocumentFactory for CaseInsensitiveFactory {
+    fn identify(&self, resource: &str) -> Result<String, CommandError> {
+        if resource == "unnameable" {
+            return Err(CommandError::failed("no key"));
+        }
+        Ok(resource.to_lowercase())
+    }
+    fn open(
+        &self,
+        resource: &str,
+        _: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
+        Ok(OpenedDocument {
+            title: resource.to_owned(),
+            provider: Rc::new(Note(RefCell::default())),
+        })
+    }
+}
+
+#[test]
+fn documents_open_once_per_identity_and_default_identity_is_the_resource() {
+    let mut platform = Platform::builder()
+        .module(module("aliases", &[], |cx| {
+            cx.document_factory(
+                DocumentKind::literal("aliases.doc"),
+                Rc::new(CaseInsensitiveFactory),
+            )?;
+            cx.document_factory(DocumentKind::literal("plain.doc"), Rc::new(NoteFactory))
+        }))
+        .build();
+    for (kind, resource) in [
+        ("aliases.doc", "File"),
+        ("aliases.doc", "FILE"),
+        ("aliases.doc", "file"),
+        ("plain.doc", "File"),
+        ("plain.doc", "FILE"),
+    ] {
+        platform
+            .shell_mut()
+            .open_document(DocumentKind::literal(kind), resource);
+        platform
+            .execute(&command(COMMAND_CLEAR_OUTPUT), None)
+            .unwrap();
+    }
+    platform
+        .shell_mut()
+        .open_document(DocumentKind::literal("aliases.doc"), "unnameable");
+    let error = platform
+        .execute(&command(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap_err();
+    assert!(error.to_string().contains("no key"));
+    let opened: Vec<_> = platform
+        .shell()
+        .documents()
+        .iter()
+        .map(|document| (document.kind.as_str().to_owned(), document.resource.clone()))
+        .collect();
+    assert_eq!(
+        opened,
+        [
+            ("aliases.doc".to_owned(), "file".to_owned()),
+            ("plain.doc".to_owned(), "File".to_owned()),
+            ("plain.doc".to_owned(), "FILE".to_owned()),
+        ]
+    );
+}

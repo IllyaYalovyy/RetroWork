@@ -65,8 +65,7 @@ even when another tab is active.
 
 Reload is manual recovery; there is no conflict merge UI. Read-only viewers
 cannot reload manually, and a file becoming read-only is reported without
-replacing the editable buffer. General alias reconciliation remains
-outside this increment.
+replacing the editable buffer.
 
 Manual clarity review covers reuse of the modal, editor reset and file worker,
 single-use consent, provider-owned delivery, retained state on errors and stale
@@ -137,8 +136,7 @@ Publication reuses tempfile's no-clobber operation. Existing entries, including
 symlinks, are refused; the original file is never modified by Save As. New files
 use restrictive temporary-file permissions. The 4 MiB save limit still applies.
 This increment does not provide overwrite confirmation, Save As for read-only
-viewers, crash recovery or general reconciliation of file aliases. Resource
-reservations compare normalized keys; path normalization belongs to providers.
+viewers or crash recovery. Resource reservations compare normalized keys.
 
 Manual clarity review covers worker-only I/O, bounded admission, failed-save
 ownership, stable document routing, atomic no-clobber publication and reuse of
@@ -227,8 +225,7 @@ remains in Projects alongside its source factory; extracting the editor plugin
 is follow-up work once document ownership and recovery are established.
 
 Limits: there is no crash recovery, autosave, Save As over existing files, merge of
-external changes, versioned multi-file editing, independent split-view undo integration or alias
-reconciliation yet. The 4 MiB file limit still applies to reading and saving;
+external changes, versioned multi-file editing or independent split-view undo integration yet. The 4 MiB file limit still applies to reading and saving;
 oversized edits remain in memory and report a save error. Performance acceptance
 is suspended. Normal close protection is not crash-recovery evidence.
 

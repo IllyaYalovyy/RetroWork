@@ -488,6 +488,11 @@ pub const RECOVERY_RESTORE: &str = "dialog.recovery.restore";
 /// Element id of the recovery dialog's Discard button.
 pub const RECOVERY_DISCARD: &str = "dialog.recovery.discard";
 
+/// Element id of the button that saves the first refused draft to a new file.
+pub const DRAFT_SAVE: &str = "dialog.recovery.draft.save.0";
+/// Element id of the refused-draft dialog's Close button.
+pub const DRAFT_CLOSE: &str = "dialog.recovery.drafts.close";
+
 /// Answers the recovery dialog after checking that it lists only `resource`.
 /// A `dialog.` id is clicked; anything else is pressed as a key chord. The
 /// trace must show that input reaching the dialog and the platform's answer.

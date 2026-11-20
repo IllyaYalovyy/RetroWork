@@ -567,7 +567,7 @@ fn run_persistence(
 }
 
 const RECOVERY: &str = "recovery-after-forced-termination";
-const RECOVERY_PROVES: &str = "after SIGKILL the next start offers the unsaved source text; Discard keeps the file, Restore and Escape bring the text back into the same tab, Save writes it, a file changed meanwhile restores as a conflict that Save refuses, also after another crash, and a corrupt recovery file is set aside";
+const RECOVERY_PROVES: &str = "after SIGKILL the next start offers the unsaved source text; a draft whose file became a symlink is not applied to the new target and is saved to a new file through the system dialog; Discard keeps the file, Restore and Escape bring the text back into the same tab, Save writes it, a file changed meanwhile restores as a conflict that Save refuses, also after another crash, and a corrupt recovery file is set aside";
 
 /// Text typed before each forced termination.
 const BEFORE_FIRST_CRASH: &str = "typed before the first crash";
@@ -576,6 +576,10 @@ const BEFORE_THIRD_CRASH: &str = "typed before the third crash";
 const CHANGED_AFTER_CRASH: &str = "changed by another program after the crash\n";
 /// Typed after restoring stale text, before the fourth forced termination.
 const AFTER_STALE_RESTORE: &str = "edited again after the stale restore";
+/// Typed before the forced termination that precedes the source's replacement by a symlink.
+const BEFORE_REDIRECT: &str = "typed before the file became a symlink";
+/// Where the refused draft is saved, relative to the application's working directory.
+const DRAFT_COPY: &str = "fixtures/workspace/app/src/draft-copy.rs";
 
 /// Waits until the application's recovery writer has stored exactly `texts`.
 fn expect_recovered(state: &Path, texts: &[&str]) -> Outcome {
@@ -806,6 +810,66 @@ fn run_recovery(
         )?;
         expect_recovered(&state, &[])?;
         expect_file(&source, CHANGED_AFTER_CRASH)?;
+
+        // A draft is never applied to the file its path now points to. It is saved to a new file.
+        io(fs::write(&source, &original), "cannot restore the fixture")?;
+        let mut app = launch("redirect-edit")?;
+        instance(
+            &mut app,
+            &directory,
+            "redirect-edit",
+            &mut evidence,
+            coverage,
+            |ui| {
+                scenarios::open_workspace_main(ui)?;
+                scenarios::replace_source_text(ui, BEFORE_REDIRECT)?;
+                expect_recovered(&state, &[BEFORE_REDIRECT])
+            },
+        )?;
+        crash(&mut app, &directory, "redirect-edit", &mut evidence)?;
+        let other = source.with_file_name("redirected.rs");
+        io(fs::copy(&source, &other), "cannot copy the source")?;
+        io(fs::remove_file(&source), "cannot remove the source")?;
+        io(
+            std::os::unix::fs::symlink(&other, &source),
+            "cannot replace the source with a symlink",
+        )?;
+        let copy = directory.join(DRAFT_COPY);
+        let mut app = launch("redirect-restore")?;
+        instance(
+            &mut app,
+            &directory,
+            "redirect-restore",
+            &mut evidence,
+            coverage,
+            |ui| {
+                ui.click(scenarios::RECOVERY_RESTORE)?;
+                ui.expect_present(scenarios::DRAFT_SAVE)?;
+                ui.checkpoint("draft-refused")?;
+                ui.click(scenarios::DRAFT_SAVE)?;
+                ui.choose_save_path(None)?;
+                ui.expect_present(scenarios::DRAFT_SAVE)?;
+                ui.click(scenarios::DRAFT_SAVE)?;
+                ui.choose_save_path(Some(DRAFT_COPY))?;
+                ui.expect_text_contains("status.message", "Saved the recovered changes")?;
+                ui.expect_absent(scenarios::DRAFT_SAVE)?;
+                ui.checkpoint("draft-saved-to-new-file")?;
+                expect_file(&copy, BEFORE_REDIRECT)?;
+                expect_file(&other, &original)?;
+                expect_recovered(&state, &[])?;
+                ui.press("escape")?;
+                ui.expect_absent(scenarios::DRAFT_CLOSE)?;
+                ui.press("ctrl-q")
+            },
+        )?;
+        confirm_exit(
+            &mut app,
+            &[
+                ("ui.key_down", "ctrl-q"),
+                ("command.executed", "workbench.exit"),
+            ],
+            coverage,
+        )?;
 
         let corrupt = b"{ \"schema\": 1, \"documents\": [ truncated";
         io(

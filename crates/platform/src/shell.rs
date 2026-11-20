@@ -266,7 +266,7 @@ impl Shell {
     }
 
     /// Reserves a normalized resource key. Opening it activates this document while saving.
-    /// The provider must normalize file aliases before requesting ownership.
+    /// Use the key from `DocumentFactory::identify`, not a raw alias.
     pub fn reserve_resource(
         &mut self,
         id: DocumentId,

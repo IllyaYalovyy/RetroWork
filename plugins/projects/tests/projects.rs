@@ -1996,3 +1996,311 @@ fn recovered_texts(state: &Path) -> Vec<String> {
         })
         .collect()
 }
+
+#[cfg(unix)]
+#[test]
+fn every_alias_of_a_file_opens_the_one_editing_session() {
+    use retrowork_platform::document_session::SourceEvent;
+    use std::os::unix::fs::symlink;
+    let directory = project("echo ready");
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    symlink(&root, root.join("link")).unwrap();
+    symlink(root.join("tool.src"), root.join("tool-link.src")).unwrap();
+    let mut platform = platform();
+    let id = open_source(&mut platform, &root.join("tool.src"));
+    let session = session_of(&platform, id);
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::Edited("edited".into()).into(),
+        )
+        .unwrap();
+    let other = open_source(&mut platform, &root.join("main.src"));
+    for alias in [
+        root.join("sub/../tool.src"),
+        root.join("./tool.src"),
+        root.join("link/tool.src"),
+        root.join("tool-link.src"),
+    ] {
+        assert_eq!(open_source(&mut platform, &alias), id);
+    }
+    assert_eq!(platform.shell().documents().len(), 2);
+    assert_ne!(other, id);
+    assert_eq!(session_of(&platform, id), session);
+    assert!(session.status().dirty);
+    assert_eq!(
+        platform.shell().document(id).unwrap().resource,
+        root.join("tool.src").to_str().unwrap()
+    );
+    assert_eq!(
+        platform.persisted_state().documents[0].resource,
+        root.join("tool.src").to_str().unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn save_as_keeps_identity_by_destination_and_closed_documents_stay_closed() {
+    use retrowork_projects::COMMAND_SAVE_AS;
+    use std::os::unix::fs::symlink;
+    let directory = project("echo ready");
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    symlink(&root, root.join("link")).unwrap();
+    let mut platform = platform();
+    let id = open_source(&mut platform, &root.join("tool.src"));
+    let unrelated = open_source(&mut platform, &root.join("main.src"));
+    let copy = root.join("link/copy.src");
+    platform
+        .execute(
+            &command(COMMAND_SAVE_AS),
+            Some(&serde_json::json!({"document": id, "path": copy})),
+        )
+        .unwrap();
+    settle(&mut platform, "Save As", |p| {
+        p.shell().document(id).unwrap().resource == root.join("copy.src").to_str().unwrap()
+    });
+    assert_eq!(
+        open_source(&mut platform, &root.join("sub/../copy.src")),
+        id
+    );
+    assert_eq!(
+        platform.shell().document(unrelated).unwrap().resource,
+        root.join("main.src").to_str().unwrap()
+    );
+    // The old path is no longer the saved document; it opens a new one.
+    let reopened = open_source(&mut platform, &root.join("link/tool.src"));
+    assert_ne!(reopened, id);
+    assert_ne!(reopened, unrelated);
+    platform.close_document(reopened);
+    assert!(platform.shell().document(reopened).is_none());
+    let again = open_source(&mut platform, &root.join("tool.src"));
+    assert_ne!(again, reopened);
+    assert_eq!(platform.shell().documents().len(), 3);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn aliases_of_a_file_with_an_unrepresentable_resolved_path_open_nothing() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
+    let directory = project("echo ready");
+    let root = directory.path().canonicalize().unwrap();
+    let target = root.join(OsStr::from_bytes(b"odd-\xff.src"));
+    fs::write(&target, "odd").unwrap();
+    for name in ["first.src", "second.src"] {
+        symlink(&target, root.join(name)).unwrap();
+    }
+    let mut platform = platform();
+    for name in ["first.src", "second.src"] {
+        platform.shell_mut().open_document(
+            retrowork_platform::DocumentKind::literal(retrowork_projects::DOCUMENT_SOURCE),
+            root.join(name).to_str().unwrap(),
+        );
+        let error = execute(
+            &mut platform,
+            retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+        assert!(platform.shell().documents().is_empty());
+    }
+    let id = open_source(&mut platform, &root.join("main.src"));
+    assert_eq!(platform.shell().documents().len(), 1);
+    assert_eq!(
+        platform.shell().document(id).unwrap().resource,
+        root.join("main.src").to_str().unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_draft_stored_under_an_alias_is_resolved_once_its_canonical_document_saves_it() {
+    let directory = project("echo ready");
+    let root = directory.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let tool = root.join("tool.src");
+    std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
+    interrupted_session(&state, &[(&tool, "recovered")]);
+    // Sessions from before document keys stored the typed spelling and no marker.
+    let alias = root.join("link/tool.src");
+    for entry in fs::read_dir(&state).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if !(name.starts_with("recovery") && name.ends_with(".json")) {
+            continue;
+        }
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for document in file["documents"].as_array_mut().unwrap() {
+            document["resource"] = alias.to_str().unwrap().into();
+            assert!(document.as_object_mut().unwrap().remove("keyed").is_some());
+        }
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    }
+
+    let mut platform = recovering_platform(&state);
+    assert_eq!(
+        platform.take_recovery_offer().unwrap().documents,
+        [alias.to_str().unwrap()]
+    );
+    platform.answer_recovery(true);
+    settle(&mut platform, "draft restored", |p| {
+        shown_sessions(p)
+            .iter()
+            .any(|session| session.text() == "recovered")
+    });
+    assert_eq!(
+        platform.shell().active_document().unwrap().resource,
+        tool.to_str().unwrap()
+    );
+    execute(&mut platform, retrowork_projects::COMMAND_SAVE).unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    settle(&mut platform, "saved", |p| {
+        !session_of(p, id).status().dirty
+    });
+    assert_eq!(fs::read_to_string(&tool).unwrap(), "recovered");
+    end_session(platform);
+
+    let mut platform = recovering_platform(&state);
+    assert!(platform.take_recovery_offer().is_none());
+    assert!(recovered_texts(&state).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_draft_is_never_applied_to_the_file_its_path_now_points_to() {
+    let directory = project("echo ready");
+    let root = directory.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let (draft, target) = (root.join("a.src"), root.join("b.src"));
+    fs::write(&draft, "same\n").unwrap();
+    fs::write(&target, "same\n").unwrap();
+    interrupted_session(&state, &[(&draft, "edits to a")]);
+    fs::remove_file(&draft).unwrap();
+    std::os::unix::fs::symlink(&target, &draft).unwrap();
+
+    let mut platform = recovering_platform(&state);
+    assert!(platform.take_recovery_offer().is_some());
+    platform.answer_recovery(true);
+    settle(&mut platform, "the refusal reported", |p| {
+        output_mentions(p, "the file now opens as")
+    });
+    let id = platform.shell().active_document().unwrap().id;
+    assert_eq!(
+        platform.shell().document(id).unwrap().resource,
+        target.to_str().unwrap()
+    );
+    settle(&mut platform, "the file loaded", |p| {
+        !shown_sessions(p).is_empty()
+    });
+    let session = session_of(&platform, id);
+    assert!(!session.status().dirty);
+    assert_eq!(session.text(), "same\n");
+    execute(&mut platform, retrowork_projects::COMMAND_SAVE).ok();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "same\n");
+    // An occupied destination keeps the draft for another try.
+    let occupied = root.join("occupied.src");
+    fs::write(&occupied, "mine").unwrap();
+    let [refused] = platform.refused_drafts().try_into().unwrap();
+    assert_eq!(refused.resource, draft.to_str().unwrap());
+    assert!(refused.reason.contains(target.to_str().unwrap()));
+    platform.save_draft_copy(refused.id, occupied.clone());
+    settle(&mut platform, "the occupied destination refused", |p| {
+        output_mentions(p, "Could not save the recovered changes")
+    });
+    assert_eq!(fs::read_to_string(&occupied).unwrap(), "mine");
+    assert_eq!(platform.refused_drafts(), std::slice::from_ref(&refused));
+    end_session(platform);
+
+    // The draft survives the restart; a fresh destination receives it exactly.
+    let mut platform = recovering_platform(&state);
+    assert_eq!(recovered_texts(&state), ["edits to a"]);
+    platform.answer_recovery(true);
+    let [refused] = platform.refused_drafts().try_into().unwrap();
+    let copy = root.join("copy.src");
+    platform.save_draft_copy(refused.id, copy.clone());
+    settle(&mut platform, "the copy saved", |p| {
+        output_mentions(p, "Saved the recovered changes")
+    });
+    assert!(platform.refused_drafts().is_empty());
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "edits to a");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "same\n");
+    assert_eq!(fs::read_to_string(&occupied).unwrap(), "mine");
+    end_session(platform);
+
+    let mut platform = recovering_platform(&state);
+    assert!(platform.take_recovery_offer().is_none());
+    assert!(recovered_texts(&state).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_replaced_by_a_symlink_keeps_its_open_document_apart_from_the_new_target() {
+    let directory = project("echo ready");
+    let root = directory.path().canonicalize().unwrap();
+    let (replaced, target) = (root.join("tool.src"), root.join("main.src"));
+    let mut platform = platform();
+    let first = open_source(&mut platform, &replaced);
+    fs::remove_file(&replaced).unwrap();
+    std::os::unix::fs::symlink(&target, &replaced).unwrap();
+
+    let second = open_source(&mut platform, &target);
+    assert_ne!(second, first);
+    assert_eq!(
+        platform.shell().document(second).unwrap().resource,
+        target.to_str().unwrap()
+    );
+    assert_eq!(open_source(&mut platform, &replaced), second);
+    assert_eq!(
+        platform.shell().document(first).unwrap().resource,
+        replaced.to_str().unwrap()
+    );
+    assert_eq!(platform.shell().documents().len(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_draft_whose_path_now_points_to_an_unrepresentable_file_is_still_saved_to_a_new_file() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let directory = project("echo ready");
+    let root = directory.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let draft = root.join("a.src");
+    let target = root.join(OsStr::from_bytes(b"odd-\xff.src"));
+    fs::write(&draft, "same\n").unwrap();
+    fs::write(&target, "same\n").unwrap();
+    interrupted_session(&state, &[(&draft, "edits to a")]);
+    fs::remove_file(&draft).unwrap();
+    std::os::unix::fs::symlink(&target, &draft).unwrap();
+
+    let mut platform = recovering_platform(&state);
+    assert!(platform.take_recovery_offer().is_some());
+    platform.answer_recovery(true);
+    assert!(platform.shell().documents().is_empty());
+    let [refused] = platform.refused_drafts().try_into().unwrap();
+    assert_eq!(refused.resource, draft.to_str().unwrap());
+    assert!(refused.reason.contains("not valid UTF-8"), "{refused:?}");
+
+    let occupied = root.join("occupied.src");
+    fs::write(&occupied, "mine").unwrap();
+    platform.save_draft_copy(refused.id, occupied.clone());
+    settle(&mut platform, "the occupied destination refused", |p| {
+        output_mentions(p, "Could not save the recovered changes")
+    });
+    assert_eq!(platform.refused_drafts().len(), 1);
+    let copy = root.join("copy.src");
+    platform.save_draft_copy(refused.id, copy.clone());
+    settle(&mut platform, "the copy saved", |p| {
+        output_mentions(p, "Saved the recovered changes")
+    });
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "edits to a");
+    assert_eq!(fs::read_to_string(&occupied).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "same\n");
+    assert!(platform.refused_drafts().is_empty());
+    end_session(platform);
+
+    let mut platform = recovering_platform(&state);
+    assert!(platform.take_recovery_offer().is_none());
+    assert!(recovered_texts(&state).is_empty());
+}

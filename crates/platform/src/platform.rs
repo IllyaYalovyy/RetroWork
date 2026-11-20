@@ -16,6 +16,7 @@ use crate::{
     command::{CommandContext, CommandError},
     contribution::{Contributions, ViewLocation},
     core::CoreModule,
+    document_file::DocumentFile,
     id::{CommandId, DocumentKind, ViewId},
     model::{Tone, ViewContent, ViewEvent},
     module::{
@@ -245,6 +246,8 @@ struct Recovery {
     undecided: bool,
     /// The offer was handed to the front end.
     offered: bool,
+    /// Results of draft copies written on worker threads, awaiting the platform.
+    exports: Arc<Mutex<Vec<Export>>>,
     /// Documents already reported as too large to protect.
     too_large: BTreeSet<DocumentId>,
     /// A snapshot was submitted, so later ones must be written even if empty.
@@ -264,12 +267,25 @@ struct Stored {
 enum Progress {
     /// Offered, or the user has not answered yet.
     Offered,
-    /// Sent to its document, which has not accepted it.
-    Sent(RecoveredText),
+    /// Sent to the open document with this identity, which has not accepted it.
+    /// Nothing is tracked when the text could not be delivered.
+    Sent(RecoveredText, Option<DocumentId>),
+    /// Not delivered because its document cannot be the one it was written for;
+    /// holds why. The text stays stored and can be saved to a new file.
+    Refused(String),
+    /// Being written to a new file; failure returns it to `Refused`.
+    Exporting(String),
     /// Installed in, or found already saved by, this open document.
     Accepted(DocumentId),
     /// Saved or discarded by the user; its copy can go.
     Resolved,
+}
+
+/// A draft copy written by a worker thread.
+struct Export {
+    draft: usize,
+    path: PathBuf,
+    result: Result<(), String>,
 }
 
 /// What reading an interrupted session's recovery file found.
@@ -287,6 +303,19 @@ enum Adoption {
 pub struct RecoveryOffer {
     /// The resources of the documents, in the order they were open.
     pub documents: Vec<String>,
+}
+
+/// A recovered draft that restoring refused because its path can no longer
+/// be opened as the document it was written for, for example because it now
+/// opens as a different file. Its text is kept and can be saved to a new file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedDraft {
+    /// Names the draft in [`Platform::save_draft_copy`].
+    pub id: usize,
+    /// The path the draft was written for.
+    pub resource: String,
+    /// Why the text cannot go to that path any more.
+    pub reason: String,
 }
 
 /// A running application: active modules, their contributions and services,
@@ -500,10 +529,6 @@ impl Platform {
         kind: &DocumentKind,
         resource: &str,
     ) -> Result<usize, CommandError> {
-        if let Some(index) = self.shell.find_document(kind, resource) {
-            self.shell.activate_document(index);
-            return Ok(index);
-        }
         let (owner, factory) = self
             .contributions
             .document_factories
@@ -512,6 +537,12 @@ impl Platform {
             .ok_or_else(|| {
                 CommandError::Failed(format!("no module can open documents of kind `{kind}`"))
             })?;
+        let resource = factory.identify(resource)?;
+        let resource = resource.as_str();
+        if let Some(index) = self.shell.find_document(kind, resource) {
+            self.shell.activate_document(index);
+            return Ok(index);
+        }
         let opened = factory.open(
             resource,
             &mut CommandContext {
@@ -719,6 +750,7 @@ impl Platform {
     }
 
     fn save_if_changed(&mut self) {
+        self.finish_exports();
         if let Some(writer) = &self.state_writer {
             writer.submit(self.persisted_state());
             let error = writer.error();
@@ -936,8 +968,7 @@ impl Platform {
             for index in 0..count {
                 let document = Arc::clone(&self.recovery.stored[index].document);
                 let sent = document.recovered();
-                self.restore_document(&document, sent.clone());
-                self.recovery.stored[index].progress = Progress::Sent(sent);
+                self.recovery.stored[index].progress = self.restore_document(&document, sent);
             }
             self.shell
                 .set_status(format!("Restoring unsaved changes to {count} documents"));
@@ -954,15 +985,37 @@ impl Platform {
         self.save_if_changed();
     }
 
-    /// Opens one document and hands it `text`, reporting a failure.
-    fn restore_document(&mut self, stored: &StoredDocument, text: RecoveredText) {
-        let event = crate::document_session::SourceEvent::Recover(text).into();
+    /// Opens one document and hands it `text`, reporting a failure. Acceptance
+    /// is judged on the document that received the text, because a legacy
+    /// draft's resource may be an alias of its key. A keyed draft is refused
+    /// when its resource now opens as a different file, so edits made to one
+    /// file are never handed to another.
+    fn restore_document(&mut self, stored: &StoredDocument, text: RecoveredText) -> Progress {
+        let event = crate::document_session::SourceEvent::Recover(text.clone()).into();
+        let mut refused = None;
+        let mut target = None;
         let result = DocumentKind::new(&stored.kind)
             .map_err(|error| CommandError::Failed(error.to_string()))
             .and_then(|kind| {
+                self.open_document(&kind, &stored.resource)
+                    .inspect_err(|error| {
+                        refused = stored.keyed.then(|| error.to_string());
+                    })
+            })
+            .and_then(|index| {
+                let opened = &self.shell.documents()[index];
+                if stored.keyed && opened.resource != stored.resource {
+                    let reason = format!("the file now opens as {}", opened.resource);
+                    refused = Some(reason.clone());
+                    return Err(CommandError::Failed(reason));
+                }
+                let document = opened.id;
                 self.shell
-                    .open_document_with_event(kind, stored.resource.clone(), event);
-                self.drain_requests()
+                    .requests
+                    .push_back(ShellRequest::DocumentEvent { document, event });
+                self.drain_requests()?;
+                target = Some(document);
+                Ok(())
             });
         if let Err(error) = &result {
             self.shell.requests.clear();
@@ -973,6 +1026,94 @@ impl Platform {
                 ),
                 Tone::Warning,
             );
+        }
+        match refused {
+            Some(reason) => Progress::Refused(reason),
+            None => Progress::Sent(text, target),
+        }
+    }
+
+    /// The drafts restoring refused, which can be saved to a new file.
+    pub fn refused_drafts(&self) -> Vec<RefusedDraft> {
+        let refused = self.recovery.stored.iter().enumerate();
+        refused
+            .filter_map(|(id, stored)| match &stored.progress {
+                Progress::Refused(reason) => Some(RefusedDraft {
+                    id,
+                    resource: stored.document.resource.clone(),
+                    reason: reason.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Writes refused draft `id` to a new file at `path` on a worker thread,
+    /// never replacing an existing entry. The draft is retired only once the
+    /// write succeeds; any failure keeps it available for another try.
+    pub fn save_draft_copy(&mut self, id: usize, path: PathBuf) {
+        let Some(stored) = self.recovery.stored.get_mut(id) else {
+            return;
+        };
+        let Progress::Refused(reason) = &stored.progress else {
+            return;
+        };
+        let reason = reason.clone();
+        let text = stored.document.text.clone();
+        let (results, inbox) = (
+            Arc::clone(&self.recovery.exports),
+            self.services.inbox().clone(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("draft-copy".into())
+            .spawn(move || {
+                let result = DocumentFile::create(&path, &text).map_err(|error| error.to_string());
+                results.lock().unwrap().push(Export {
+                    draft: id,
+                    path,
+                    result,
+                });
+                wake(inbox)();
+            });
+        match spawned {
+            Ok(_) => stored.progress = Progress::Exporting(reason),
+            Err(error) => {
+                let message = format!("Cannot save a copy of the recovered changes: {error}");
+                self.shell.set_status(&message);
+                self.shell.output().append(message, Tone::Error);
+            }
+        }
+    }
+
+    /// Applies the results of draft copies: a written copy retires its draft.
+    fn finish_exports(&mut self) {
+        let done = std::mem::take(&mut *self.recovery.exports.lock().unwrap());
+        for export in done {
+            let stored = &mut self.recovery.stored[export.draft];
+            let Progress::Exporting(reason) = &stored.progress else {
+                continue;
+            };
+            let (message, tone) = match export.result {
+                Ok(()) => {
+                    stored.progress = Progress::Resolved;
+                    let message = format!(
+                        "Saved the recovered changes to {} as {}",
+                        stored.document.resource,
+                        export.path.display()
+                    );
+                    (message, Tone::Info)
+                }
+                Err(error) => {
+                    stored.progress = Progress::Refused(reason.clone());
+                    let message = format!(
+                        "Could not save the recovered changes to {}: {error}. They are kept.",
+                        export.path.display()
+                    );
+                    (message, Tone::Error)
+                }
+            };
+            self.shell.set_status(&message);
+            self.shell.output().append(message, tone);
         }
     }
 
@@ -1076,14 +1217,10 @@ impl Platform {
 /// snapshot is written.
 fn advance(stored: &mut Stored, shell: &Shell, live: &[recovery::Live]) -> recovery::Fate {
     use recovery::Fate;
-    if let Progress::Sent(sent) = &stored.progress {
-        let accepting = shell.documents().iter().find(|document| {
-            document.kind.as_str() == stored.document.kind
-                && document.resource == stored.document.resource
-                && (document.provider.session()).is_some_and(|session| session.accepted(sent))
-        });
-        if let Some(document) = accepting {
-            stored.progress = Progress::Accepted(document.id);
+    if let Progress::Sent(sent, Some(id)) = &stored.progress {
+        let session = shell.document(*id).and_then(|doc| doc.provider.session());
+        if session.is_some_and(|session| session.accepted(sent)) {
+            stored.progress = Progress::Accepted(*id);
         }
     }
     let Progress::Accepted(id) = stored.progress else {

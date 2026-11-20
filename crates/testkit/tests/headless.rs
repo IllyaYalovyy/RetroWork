@@ -1321,6 +1321,109 @@ fn restore_button_reopens_the_file_with_its_unsaved_text(cx: &mut TestAppContext
     assert!(interrupted.stored(&driver).is_empty());
 }
 
+/// A source file with unsaved text whose path then became a symlink to another file.
+fn interrupted_then_redirected(text: &str) -> (Interrupted, std::path::PathBuf) {
+    let interrupted = Interrupted::new(text);
+    let other = interrupted.path.with_file_name("other.rs");
+    fs::write(&other, "original").unwrap();
+    fs::remove_file(&interrupted.path).unwrap();
+    std::os::unix::fs::symlink(&other, &interrupted.path).unwrap();
+    (interrupted, other)
+}
+
+#[gpui::test]
+fn a_refused_draft_is_saved_to_a_new_file_through_the_dialog(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let (interrupted, other) = interrupted_then_redirected("recovered text");
+    let occupied = interrupted.path.with_file_name("occupied.rs");
+    fs::write(&occupied, "mine").unwrap();
+    let copy = interrupted.path.with_file_name("copy.rs");
+    let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+    let mut ui = Ui::new(&mut driver);
+    ui.click(scenarios::RECOVERY_RESTORE).unwrap();
+    ui.expect_present(scenarios::DRAFT_SAVE).unwrap();
+    ui.expect_text_contains("dialog.recovery.draft.0", "source.rs")
+        .unwrap();
+
+    // Cancelling the picker keeps the draft listed.
+    ui.click(scenarios::DRAFT_SAVE).unwrap();
+    assert!(driver.cx.did_prompt_for_new_path());
+    driver.cx.simulate_new_path_selection(|directory| {
+        assert_eq!(directory, interrupted.path.parent().unwrap());
+        None
+    });
+    driver.frame();
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_present(scenarios::DRAFT_SAVE).unwrap();
+
+    // An occupied destination fails and the draft returns for another try.
+    ui.click(scenarios::DRAFT_SAVE).unwrap();
+    driver
+        .cx
+        .simulate_new_path_selection(|_| Some(occupied.clone()));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_output_contains("Could not save the recovered changes")
+        .unwrap();
+    ui.expect_present(scenarios::DRAFT_SAVE).unwrap();
+    assert_eq!(fs::read_to_string(&occupied).unwrap(), "mine");
+
+    // A fresh path receives exactly the draft and retires it.
+    ui.click(scenarios::DRAFT_SAVE).unwrap();
+    driver
+        .cx
+        .simulate_new_path_selection(|_| Some(copy.clone()));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_output_contains("Saved the recovered changes")
+        .unwrap();
+    ui.expect_absent(scenarios::DRAFT_SAVE).unwrap();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "recovered text");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "original");
+    ui.press("escape").unwrap();
+    ui.expect_absent(scenarios::DRAFT_CLOSE).unwrap();
+    assert!(interrupted.stored(&driver).is_empty());
+}
+
+#[gpui::test]
+fn the_refused_draft_dialog_keeps_the_draft_when_it_is_closed(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let (interrupted, other) = interrupted_then_redirected("recovered text");
+    let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+    let mut ui = Ui::new(&mut driver);
+    ui.click(scenarios::RECOVERY_RESTORE).unwrap();
+    ui.click(scenarios::DRAFT_CLOSE).unwrap();
+    ui.expect_absent(scenarios::DRAFT_SAVE).unwrap();
+    assert_eq!(interrupted.stored(&driver), ["recovered text"]);
+    assert_eq!(fs::read_to_string(&other).unwrap(), "original");
+}
+
+#[gpui::test]
+fn broken_input_fails_the_refused_draft_steps(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let patience = Duration::from_millis(20);
+    for (fault, control) in [
+        (Fault::DropPointer, scenarios::DRAFT_SAVE),
+        // 40 px lower misses the button row.
+        (
+            Fault::MisaimPointer { dx: 0., dy: 40. },
+            scenarios::DRAFT_SAVE,
+        ),
+    ] {
+        let (interrupted, _) = interrupted_then_redirected("recovered text");
+        let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+        Ui::new(&mut driver)
+            .click(scenarios::RECOVERY_RESTORE)
+            .unwrap();
+        let mut broken = Sabotage::new(&mut driver, fault, patience);
+        let mut ui = Ui::new(&mut broken);
+        ui.click(control).unwrap();
+        expect_failure(
+            ui.expect_output_contains("Saved the recovered changes"),
+            "Saved the recovered changes",
+        );
+        assert!(!driver.cx.did_prompt_for_new_path());
+    }
+}
+
 #[gpui::test]
 fn escape_restores_and_discard_deletes_only_the_recovered_text(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();

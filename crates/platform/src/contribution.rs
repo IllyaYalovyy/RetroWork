@@ -99,6 +99,17 @@ pub struct OpenedDocument {
 /// Opens documents of one [`DocumentKind`] from a resource string. The same
 /// resource string is what gets persisted, so it must be stable across runs.
 pub trait DocumentFactory {
+    /// The key that identifies the document `resource` names. Resources with the
+    /// same key open one document. The platform applies this before it looks for
+    /// an open document, so the key is what `open` receives and what is
+    /// persisted. Keys must be stable and idempotent: identifying a key returns
+    /// it unchanged. An error means the resource has no representable key; it
+    /// is reported and no document opens. The default makes every resource
+    /// string its own identity.
+    fn identify(&self, resource: &str) -> Result<String, CommandError> {
+        Ok(resource.to_owned())
+    }
+
     /// Opens the document named by `resource`. An error is shown to the
     /// user, and while restoring a session it skips only this document.
     fn open(

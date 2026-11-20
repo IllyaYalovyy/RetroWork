@@ -107,6 +107,15 @@ refuses, edits and crashes again and checks that the restored conflict still
 refuses Save, and then sets a damaged recovery file aside. Two native negative
 controls drop the pointer and the keyboard while restoring and must fail.
 
+Refused-draft tests use files whose path became a symlink to another file with
+the same text, including a target whose name is not valid UTF-8. Projects tests check that the other file stays clean and unsaved,
+that an occupied destination keeps the draft through a restart, and that a
+fresh destination receives the exact draft and retires it. Headless tests
+operate the dialog's save button and the picker (cancel, occupied path, fresh
+path), Close and Escape, and require dropped and misaimed pointers to fail.
+The native workflow repeats this through the system dialog after the fifth
+termination.
+
 The disposable file-finder experiment has nine correctness/lifecycle tests and
 a separate native test using the same XTEST driver. Run the latter with
 `cargo test -p retrowork-file-finder-prototype --test native -- --ignored`.

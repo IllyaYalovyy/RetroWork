@@ -1,9 +1,12 @@
 //! The choice between restoring and discarding unsaved changes an interrupted
-//! session left, using the component library's modal and button controls.
+//! session left, and the way to save changes that could not be restored, using
+//! the component library's modal and button controls.
 
 use super::*;
+use futures::FutureExt as _;
 use gpui::component::{WindowExt as _, button::Button, dialog::DialogFooter};
-use retrowork_platform::RecoveryOffer;
+use retrowork_platform::{RecoveryOffer, RefusedDraft};
+use std::path::{Path, PathBuf};
 
 impl Workbench {
     /// Lists the documents with recovered changes. Enter and Escape both
@@ -102,8 +105,137 @@ impl Workbench {
             let _ = owner.update(cx, |this, cx| {
                 this.dialog_open = false;
                 this.after_change(window, cx);
+                this.offer_refused_drafts(window, cx);
             });
         });
         cx.notify();
+    }
+
+    /// Lists the recovered changes that could not be restored because their
+    /// path now opens a different file, each with a button that saves it to a
+    /// new file. The list follows the platform, so a draft whose copy failed
+    /// returns for another try. Enter and Escape close the dialog; the changes
+    /// stay stored.
+    fn offer_refused_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open || self.platform.refused_drafts().is_empty() {
+            return;
+        }
+        self.dialog_open = true;
+        self.open_menu = None;
+        let owner = cx.weak_entity();
+        let frame = self.frame.clone();
+        self.platform
+            .shell_mut()
+            .trace_mut()
+            .record("dialog.opened", "recovery.drafts");
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (automation, drafts) = owner.upgrade().map_or((false, Vec::new()), |this| {
+                let this = this.read(cx);
+                (this.automation_enabled, this.platform.refused_drafts())
+            });
+            let close = owner.clone();
+            let cancel = owner.clone();
+            let enter = owner.clone();
+            let rows = drafts.into_iter().map(|draft| {
+                let owner = owner.clone();
+                let id = format!("dialog.recovery.draft.save.{}", draft.id);
+                let what = format!("{}: {}", draft.resource, draft.reason);
+                let button = Button::new(gpui::SharedString::from(id.clone()))
+                    .label("Save a copy to a new file…")
+                    .on_click(move |_, window, cx| {
+                        let draft = draft.clone();
+                        let _ =
+                            owner.update(cx, |this, cx| this.choose_draft_copy(draft, window, cx));
+                    });
+                div()
+                    .relative()
+                    .child(what.clone())
+                    .child(
+                        Probe::new(
+                            id.replace(".save.", "."),
+                            Role::Text,
+                            what,
+                        )
+                        .element(&frame),
+                    )
+                    .child(div().relative().child(button).child(
+                        Probe::new(id, Role::Button, "Save a copy to a new file…").element(&frame),
+                    ))
+            });
+            dialog
+                .title("Save recovered changes")
+                .child("These recovered changes could not be restored. They are kept until you save them to a new file.")
+                .children(rows)
+                .close_button(false)
+                .overlay_closable(false)
+                .footer(DialogFooter::new().child(div().relative().child(
+                    Button::new("dialog.recovery.drafts.close").label("Close").on_click(
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let _ = close.update(cx, |this, cx| this.finish_drafts(window, cx));
+                        },
+                    ),
+                ).child(
+                    Probe::new("dialog.recovery.drafts.close", Role::Button, "Close")
+                        .element(&frame),
+                )))
+                .when(automation, |dialog| {
+                    dialog.child(crate::semantics::frame_marker(&frame))
+                })
+                .on_cancel(move |_, window, cx| {
+                    let _ = cancel.update(cx, |this, cx| this.finish_drafts(window, cx));
+                    true
+                })
+                .on_ok(move |_, window, cx| {
+                    let _ = enter.update(cx, |this, cx| this.finish_drafts(window, cx));
+                    true
+                })
+        });
+    }
+
+    /// Lets the library finish dismissal before another dialog can open.
+    fn finish_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dialog_open {
+            return;
+        }
+        self.platform
+            .shell_mut()
+            .trace_mut()
+            .record("dialog.closed", "recovery.drafts");
+        let owner = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = owner.update(cx, |this, cx| {
+                this.dialog_open = false;
+                this.after_change(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    /// Asks where to save `draft` and starts writing it there. Cancelling leaves
+    /// the draft as it was.
+    fn choose_draft_copy(
+        &mut self,
+        draft: RefusedDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let original = PathBuf::from(&draft.resource);
+        let start: super::paths::Prompt<PathBuf> = Box::new(move |cx| {
+            let directory = original.parent().unwrap_or(Path::new("."));
+            let name = original.file_name().map(|name| name.to_string_lossy());
+            let response = cx.prompt_for_new_path(directory, name.as_deref());
+            async move {
+                response
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())
+            }
+            .boxed_local()
+        });
+        self.prompt_path("save-file", start, window, cx, move |this, path, _, cx| {
+            this.platform.save_draft_copy(draft.id, path);
+            cx.notify();
+        });
     }
 }

@@ -73,7 +73,7 @@ pub use module::{
     ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
 };
 pub use package::{Package, PackageError, load_packages};
-pub use platform::{Platform, PlatformBuilder, RecoveryOffer, ViewTarget};
+pub use platform::{Platform, PlatformBuilder, RecoveryOffer, RefusedDraft, ViewTarget};
 pub use services::{
     Completion, INBOX_CAPACITY, Inbox, ModuleResource, PostError, RejectedCompletion,
     ServiceAccess, Services,

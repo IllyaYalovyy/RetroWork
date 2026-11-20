@@ -7,7 +7,7 @@ use crate::{
 use retrowork_platform::{
     CommandContext, CommandError, DocumentFactory, DocumentId, Inbox, ModuleResource, NativeValue,
     OpenedDocument, ResourceChange, Shell, SourceModel, Tone, ViewContent, ViewEvent, ViewProvider,
-    document_file::{Disk, DocumentFile},
+    document_file::{self, Disk, DocumentFile},
     document_session::{
         DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent,
     },
@@ -438,6 +438,15 @@ impl Drop for SourceFactory {
     }
 }
 impl DocumentFactory for SourceFactory {
+    fn identify(&self, resource: &str) -> Result<String, CommandError> {
+        let path = document_file::identity(Path::new(resource));
+        path.to_str().map(str::to_owned).ok_or_else(|| {
+            CommandError::failed(format!(
+                "cannot open {resource}: its resolved path is not valid UTF-8, so it has no document key"
+            ))
+        })
+    }
+
     fn open(
         &self,
         resource: &str,
@@ -484,10 +493,22 @@ impl DocumentFactory for SourceFactory {
     }
 }
 
-/// Loads source through the shared bounded file reader and adds path context.
+/// Loads the file admitted at `path`, which must already be its resolved path.
+///
+/// Fails if the path now resolves elsewhere, such as after it was replaced by a
+/// symlink while the load was queued, so the document never edits a file other
+/// than the one it is keyed by.
 fn read_file(path: &Path) -> Loaded {
-    DocumentFile::open(path, MAX_SOURCE_BYTES)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))
+    let file = DocumentFile::open(path, MAX_SOURCE_BYTES)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    if file.path() != path {
+        return Err(format!(
+            "cannot open {}: it now resolves to {}",
+            path.display(),
+            file.path().display()
+        ));
+    }
+    Ok(file)
 }
 
 /// Keeps a document's file watched and holds the observation waiting to be applied.
@@ -984,6 +1005,31 @@ mod tests {
                 .unwrap_err()
                 .contains(&*path.to_string_lossy())
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_load_refuses_a_path_that_was_replaced_by_a_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (admitted, other) = (root.join("a.rs"), root.join("b.rs"));
+        fs::write(&admitted, "a").unwrap();
+        fs::write(&other, "b").unwrap();
+        assert_eq!(read_file(&admitted).unwrap().path(), admitted);
+
+        fs::remove_file(&admitted).unwrap();
+        std::os::unix::fs::symlink(&other, &admitted).unwrap();
+        let error = read_file(&admitted).unwrap_err();
+        assert!(error.contains("now resolves to"), "{error}");
+
+        let document = SourceDocument::new(Weak::new(), Monitor::new(None, Inbox::default()));
+        *document.delivery.lock().unwrap() = Some(read_file(&admitted));
+        let ViewContent::Source(model) = document.content(&Shell::default()) else {
+            panic!("source")
+        };
+        assert!(model.editing.is_none());
+        assert!(model.message.contains("now resolves to"));
+        assert!(model.text.is_empty());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "b");
     }
     #[test]
     fn a_file_that_cannot_bewatched_is_reported_once() {
