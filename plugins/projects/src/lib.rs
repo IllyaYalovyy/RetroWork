@@ -8,8 +8,9 @@
 //!   Alt+F6, Ctrl+F2) on the selected scope;
 //! - **Build Output** (bottom dock): the running task's output, bounded, with
 //!   its state on top;
-//! - **Problems** (bottom dock): diagnostics from the last task; selecting one
-//!   opens its file at the reported line in the editor;
+//! - **Problems** (bottom dock): diagnostics from the last task and those
+//!   that tools such as language servers report for open documents; selecting
+//!   one opens its file at the reported line and column in the editor;
 //! - the [`ProjectRegistry`] service that build-tool plugins register a
 //!   [`ProjectProvider`] with.
 //!
@@ -44,8 +45,8 @@ use std::{
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, MenuId, Module, ModuleId, ModuleManifest, Shell, TableColumn, TableModel, TableRow,
-    TextLine, TextModel, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewProvider,
+    TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewProvider,
     core::MENU_FILE,
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };

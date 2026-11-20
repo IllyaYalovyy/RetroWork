@@ -13,12 +13,13 @@ use std::{
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
-    COMMAND_RESTART, LanguageServerModule, LanguageServers, MAX_PENDING_REQUESTS, RequestError,
-    RequestHandle, ServerSpec, ServerState, VIEW_SERVERS,
+    COMMAND_DEFINITION, COMMAND_REFERENCES, COMMAND_RESTART, COMMAND_SYMBOLS, LanguageServerModule,
+    LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, RequestError, RequestHandle,
+    ServerSpec, ServerState, VIEW_LOCATIONS, VIEW_SERVERS,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind, Module,
-    ModuleManifest, Platform, ViewContent, ViewId, ViewTarget,
+    ModuleManifest, Platform, TableModel, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
     core::COMMAND_CLEAR_OUTPUT,
     document_session::{DocumentSession, SourceEvent},
 };
@@ -757,6 +758,7 @@ impl Module for DuplicateAdapter {
 #[test]
 fn server_names_are_unique() {
     let platform = Platform::builder()
+        .module(EditorModule)
         .module(LanguageServerModule)
         .module(FakeAdapter {
             program: FAKE.into(),
@@ -1016,4 +1018,788 @@ fn a_server_that_closes_its_input_is_stopped_and_ends_its_requests_once() {
         [("held".to_owned(), Err(RequestError::Stopped(message)))],
         "the waiting request ended exactly once"
     );
+}
+
+/// The diagnostics of a document, one line each: severity, range, message
+/// and source.
+fn shown(platform: &Platform, id: DocumentId) -> Vec<String> {
+    (session(platform, id).unwrap().diagnostics().iter())
+        .map(|diagnostic| {
+            format!(
+                "{} {}-{} {} ({})",
+                diagnostic.severity.label(),
+                diagnostic.start,
+                diagnostic.end,
+                diagnostic.message,
+                diagnostic.source
+            )
+        })
+        .collect()
+}
+
+/// Has the fake publish `params` as diagnostics, and waits until the
+/// publication has been handled.
+fn publish(platform: &mut Platform, id: DocumentId, params: Value) {
+    let replies = Replies::default();
+    let answered = Rc::clone(&replies);
+    servers(platform)
+        .request(
+            platform.shell(),
+            id,
+            "fake/publish",
+            |_| params,
+            move |result, _| answered.borrow_mut().push((String::new(), result)),
+        )
+        .unwrap();
+    settle(platform, "the publication", |_| {
+        !replies.borrow().is_empty()
+    });
+}
+
+#[test]
+fn diagnostics_follow_the_text_and_count_utf16_columns() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "one bad\nmeh 🚀 bad").unwrap();
+    let mut platform = project.platform(&["--diagnose"]);
+    let id = open_ready(&mut platform, &project);
+    settle(&mut platform, "diagnostics", |platform| {
+        !shown(platform, id).is_empty()
+    });
+    assert_eq!(
+        shown(&platform, id),
+        [
+            "error 1:5-1:8 `bad` found (fake-check)",
+            "warning 2:1-2:4 `meh` found (fake-check)",
+            // The rocket is two UTF-16 units but one character.
+            "error 2:7-2:10 `bad` found (fake-check)",
+        ]
+    );
+    let before = session(&platform, id).unwrap().diagnostics();
+    edit(&mut platform, id, "all fine");
+    settle(
+        &mut platform,
+        "the diagnostics of the new text",
+        |platform| shown(platform, id).is_empty(),
+    );
+    assert!(!Rc::ptr_eq(
+        &before,
+        &session(&platform, id).unwrap().diagnostics()
+    ));
+}
+
+#[test]
+fn stale_or_foreign_diagnostics_are_dropped() {
+    let project = Project::new();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    edit(&mut platform, id, "two");
+    let uri = project.uri("main.fake");
+    let diagnostic = |message: &str| {
+        json!({
+            "range": { "start": { "line": 0, "character": 1 }, "end": { "line": 0, "character": 2 } },
+            "message": message,
+        })
+    };
+    let params = |version: Value, message: &str| json!({ "uri": uri, "version": version, "diagnostics": [diagnostic(message)] });
+    publish(&mut platform, id, params(json!(2), "current"));
+    assert_eq!(shown(&platform, id), ["error 1:2-1:3 current (fake)"]);
+    // Older than the shown ones, and newer than the text that was sent.
+    publish(&mut platform, id, params(json!(1), "older"));
+    publish(&mut platform, id, params(json!(3), "unsent"));
+    // For a document the server was not sent.
+    let foreign = json!({
+        "uri": project.uri("notes.txt"),
+        "version": 2,
+        "diagnostics": [diagnostic("foreign")],
+    });
+    publish(&mut platform, id, foreign);
+    assert_eq!(shown(&platform, id), ["error 1:2-1:3 current (fake)"]);
+    // Without a version, diagnostics describe the current text.
+    publish(&mut platform, id, params(Value::Null, "unversioned"));
+    assert_eq!(shown(&platform, id), ["error 1:2-1:3 unversioned (fake)"]);
+
+    let many = json!({
+        "uri": uri,
+        "version": 2,
+        "diagnostics": vec![diagnostic("many"); MAX_DIAGNOSTICS + 5],
+    });
+    publish(&mut platform, id, many);
+    assert_eq!(shown(&platform, id).len(), MAX_DIAGNOSTICS);
+
+    // A restarted server's earlier diagnostics go with its process.
+    execute(&mut platform, COMMAND_RESTART);
+    assert!(shown(&platform, id).is_empty());
+    settle(&mut platform, "the new process is ready", |platform| {
+        state(platform) == Some(ServerState::Ready)
+    });
+    publish(&mut platform, id, params(json!(3), "after restart"));
+    assert_eq!(shown(&platform, id), ["error 1:2-1:3 after restart (fake)"]);
+
+    // Saved under a new name, the document drops the diagnostics of its old
+    // name and ignores new ones for it.
+    platform
+        .execute(
+            &CommandId::new(retrowork_editor::COMMAND_SAVE_AS).unwrap(),
+            Some(&json!({ "path": project.file("moved.fake") })),
+        )
+        .unwrap();
+    settle(&mut platform, "the move", |platform| {
+        session(platform, id).unwrap().path() == project.file("moved.fake")
+    });
+    settle_log(&mut platform, &project, "the reopening", |log| {
+        log.iter()
+            .any(|message| message["params"]["textDocument"]["uri"] == project.uri("moved.fake"))
+    });
+    assert!(shown(&platform, id).is_empty());
+    publish(&mut platform, id, params(json!(5), "old name"));
+    assert!(shown(&platform, id).is_empty());
+}
+
+/// A second project folder beside the first, with `lib.fake`.
+fn other_project(project: &Project) -> PathBuf {
+    let other = project.directory.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("project.fake"), "").unwrap();
+    fs::write(other.join("lib.fake"), "first\nsecond\n  third").unwrap();
+    other
+}
+
+/// Writes the fake's answers to navigation requests and returns its flags.
+fn answering(project: &Project, answers: &Value) -> Vec<String> {
+    let path = project.directory.path().join("answers.json");
+    fs::write(&path, answers.to_string()).unwrap();
+    vec!["--answers".into(), path.display().to_string()]
+}
+
+fn uri_of(path: &Path) -> String {
+    format!("file://{}", path.display())
+}
+
+fn range(line: u32, character: u32) -> Value {
+    json!({
+        "start": { "line": line, "character": character },
+        "end": { "line": line, "character": character + 1 },
+    })
+}
+
+/// Where a document was last asked to move its cursor.
+fn revealed(platform: &Platform, id: DocumentId) -> Option<TextPoint> {
+    match platform.document_content(id) {
+        Some(ViewContent::Source(source)) => source.reveal.map(|reveal| reveal.point),
+        other => panic!("not a source: {other:?}"),
+    }
+}
+
+fn locations(platform: &Platform) -> TableModel {
+    match platform.view_content(&ViewId::literal(VIEW_LOCATIONS)) {
+        Some(ViewContent::Table(table)) => table,
+        other => panic!("not a table: {other:?}"),
+    }
+}
+
+fn rows(table: &TableModel) -> Vec<String> {
+    table.rows.iter().map(|row| row.cells.join(" | ")).collect()
+}
+
+fn select_location(platform: &mut Platform, row: usize) -> Result<(), String> {
+    platform
+        .view_event(
+            &ViewTarget::View(ViewId::literal(VIEW_LOCATIONS)),
+            ViewEvent::RowSelect(row),
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn platform_with_flags(project: &Project, flags: &[String]) -> Platform {
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    project.platform(&flags)
+}
+
+#[test]
+fn go_to_definition_opens_the_place_in_another_project() {
+    let project = Project::new();
+    let other = other_project(&project);
+    let lib = other.join("lib.fake");
+    fs::write(project.file("main.fake"), "use 🚀 lib::greet;").unwrap();
+    let answers = json!({
+        "textDocument/definition": [{
+            "targetUri": uri_of(&lib),
+            "targetRange": range(0, 0),
+            "targetSelectionRange": range(2, 2),
+        }],
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+    let definition = CommandId::new(COMMAND_DEFINITION).unwrap();
+    session(&platform, id)
+        .unwrap()
+        .set_cursor(TextPoint::new(1, 14));
+    platform.execute(&definition, None).unwrap();
+    assert_eq!(
+        platform.shell().status(),
+        "Go to Definition: asking about `greet`…"
+    );
+    settle(&mut platform, "the definition opens", |platform| {
+        platform.shell().documents().len() == 2
+    });
+    let request = &project.received_of("textDocument/definition")[0];
+    assert_eq!(
+        request["params"],
+        json!({
+            "textDocument": { "uri": project.uri("main.fake") },
+            // The rocket counts twice.
+            "position": { "line": 0, "character": 14 },
+        })
+    );
+    let target = platform.shell().active_document().unwrap().id;
+    assert_ne!(target, id);
+    assert_eq!(
+        platform.shell().document(target).unwrap().resource,
+        lib.display().to_string()
+    );
+    // The file was closed; its cursor moves once its text has loaded.
+    settle(&mut platform, "the definition is revealed", |platform| {
+        revealed(platform, target) == Some(TextPoint::new(3, 3))
+    });
+    settle(
+        &mut platform,
+        "the other project's server serves it",
+        |platform| session(platform, target).is_some() && servers(platform).servers().len() == 2,
+    );
+    assert_eq!(servers(&platform).servers()[1].root, other);
+
+    // A definition in the open document moves its cursor in place.
+    let answers = json!({
+        "textDocument/definition": { "uri": project.uri("main.fake"), "range": range(0, 1) },
+    });
+    answering(&project, &answers);
+    open(&mut platform, &project.file("main.fake"));
+    platform.execute(&definition, None).unwrap();
+    settle(&mut platform, "the origin is revealed", |platform| {
+        revealed(platform, id) == Some(TextPoint::new(1, 2))
+    });
+    assert_eq!(platform.shell().documents().len(), 2);
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+
+    // Several definitions are listed; none opens nothing.
+    let answers = json!({
+        "textDocument/definition": [
+            { "uri": project.uri("main.fake"), "range": range(0, 0) },
+            { "uri": uri_of(&lib), "range": range(1, 0) },
+        ],
+    });
+    answering(&project, &answers);
+    platform.execute(&definition, None).unwrap();
+    settle(&mut platform, "the definitions are listed", |platform| {
+        locations(platform).rows.len() == 2
+    });
+    assert_eq!(locations(&platform).summary, "2 definitions of `greet`");
+    assert_eq!(platform.shell().status(), "2 definitions of `greet`");
+    answering(&project, &json!({}));
+    platform.execute(&definition, None).unwrap();
+    settle(&mut platform, "nothing is found", |platform| {
+        platform.shell().status() == "No definitions of `greet` found"
+    });
+}
+
+#[test]
+fn references_and_symbols_are_listed_and_outdated_ones_do_not_open() {
+    let project = Project::new();
+    let other = other_project(&project);
+    let lib = other.join("lib.fake");
+    fs::write(project.file("main.fake"), "fn main() {\n    greet();\n}").unwrap();
+    let answers = json!({
+        "textDocument/references": [
+            { "uri": project.uri("main.fake"), "range": range(1, 4) },
+            { "uri": uri_of(&lib), "range": range(2, 2) },
+        ],
+        "textDocument/documentSymbol": [{
+            "name": "main",
+            "kind": 12,
+            "range": range(0, 0),
+            "selectionRange": range(0, 3),
+            "children": [{
+                "name": "inner",
+                "kind": 13,
+                "range": range(1, 4),
+                "selectionRange": range(1, 4),
+            }],
+        }],
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+    assert_eq!(
+        locations(&platform).summary,
+        "Use Go to Definition, Find References or Document Symbols on a source file."
+    );
+    session(&platform, id)
+        .unwrap()
+        .set_cursor(TextPoint::new(2, 6));
+    platform
+        .execute(&CommandId::new(COMMAND_REFERENCES).unwrap(), None)
+        .unwrap();
+    settle(&mut platform, "the references are listed", |platform| {
+        locations(platform).rows.len() == 2
+    });
+    let table = locations(&platform);
+    assert_eq!(table.summary, "2 references to `greet`");
+    assert_eq!(
+        rows(&table),
+        [
+            // Paths start at the folder the two files share.
+            "greet | reference | project/main.fake:2:5",
+            // The file is closed, so the column cannot be counted yet.
+            "greet | reference | other/lib.fake:3",
+        ]
+    );
+    assert_eq!(
+        platform
+            .shell()
+            .active_view(retrowork_platform::ViewLocation::Bottom),
+        Some(&ViewId::literal(VIEW_LOCATIONS))
+    );
+    select_location(&mut platform, 1).unwrap();
+    assert_eq!(locations(&platform).selected, Some(1));
+    settle(&mut platform, "the reference opens", |platform| {
+        platform.shell().documents().len() == 2
+    });
+    let target = platform.shell().active_document().unwrap().id;
+    settle(&mut platform, "the reference is revealed", |platform| {
+        revealed(platform, target) == Some(TextPoint::new(3, 3))
+    });
+    assert_eq!(
+        rows(&locations(&platform))[1],
+        "greet | reference | other/lib.fake:3:3"
+    );
+
+    // Editing the file a result points into makes it outdated.
+    edit(&mut platform, target, "first\nsecond\n  third, edited");
+    let table = locations(&platform);
+    assert!(
+        table.rows[1].cells[2].ends_with("lib.fake:3 (outdated)"),
+        "{:?}",
+        table.rows[1]
+    );
+    assert_eq!(table.rows[1].tone, retrowork_platform::Tone::Muted);
+    assert_eq!(
+        select_location(&mut platform, 1),
+        Err(
+            "This result does not reflect the current text of lib.fake; run Find References again"
+                .into()
+        )
+    );
+    // A result in a document that did not change still opens.
+    select_location(&mut platform, 0).unwrap();
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(revealed(&platform, id), Some(TextPoint::new(2, 5)));
+    select_location(&mut platform, 7).unwrap();
+
+    platform
+        .execute(&CommandId::new(COMMAND_SYMBOLS).unwrap(), None)
+        .unwrap();
+    settle(&mut platform, "the symbols are listed", |platform| {
+        locations(platform).summary == "2 symbols in `main.fake`"
+    });
+    // Symbols of one document are listed relative to its server's folder.
+    let file = "main.fake";
+    assert_eq!(
+        rows(&locations(&platform)),
+        [
+            format!("main | Function | {file}:1:4"),
+            format!("  inner | Variable | {file}:2:5"),
+        ]
+    );
+    select_location(&mut platform, 0).unwrap();
+    assert_eq!(revealed(&platform, id), Some(TextPoint::new(1, 4)));
+    // Asking for the same place again moves the cursor back there.
+    let serial = |platform: &Platform| match platform.document_content(id) {
+        Some(ViewContent::Source(source)) => source.reveal.unwrap().serial,
+        _ => unreachable!(),
+    };
+    let first = serial(&platform);
+    select_location(&mut platform, 0).unwrap();
+    assert!(serial(&platform) > first);
+
+    // Flat symbol lists name their own files. This server was never sent the
+    // unsaved text of `lib.fake`, which the other project's server serves, so
+    // the place it names there is outdated from the start.
+    let flat = json!({
+        "textDocument/documentSymbol": [{
+            "name": "greet",
+            "kind": 12,
+            "location": { "uri": uri_of(&lib), "range": range(0, 0) },
+        }],
+    });
+    answering(&project, &flat);
+    platform
+        .execute(&CommandId::new(COMMAND_SYMBOLS).unwrap(), None)
+        .unwrap();
+    settle(&mut platform, "the flat symbols are listed", |platform| {
+        locations(platform).summary == "1 symbol in `main.fake`"
+    });
+    assert_eq!(
+        rows(&locations(&platform)),
+        ["greet | Function | other/lib.fake:1 (outdated)"]
+    );
+}
+
+#[test]
+fn a_new_search_withdraws_the_waiting_one_and_outdated_answers_open_nothing() {
+    let project = Project::new();
+    let answers = json!({
+        "textDocument/definition": { "uri": project.uri("main.fake"), "range": range(0, 0) },
+        "textDocument/references": [{ "uri": project.uri("main.fake"), "range": range(0, 0) }],
+    });
+    let mut flags = answering(&project, &answers);
+    flags.push("--defer-answers".into());
+    let mut platform = platform_with_flags(&project, &flags);
+    let id = open_ready(&mut platform, &project);
+    platform
+        .execute(&CommandId::new(COMMAND_DEFINITION).unwrap(), None)
+        .unwrap();
+    platform
+        .execute(&CommandId::new(COMMAND_REFERENCES).unwrap(), None)
+        .unwrap();
+    settle_log(&mut platform, &project, "the withdrawal", |log| {
+        log.iter()
+            .any(|message| message["method"] == "$/cancelRequest")
+    });
+    let cancel = &project.received_of("$/cancelRequest")[0];
+    assert_eq!(
+        cancel["params"]["id"],
+        project.received_of("textDocument/definition")[0]["id"]
+    );
+    // The edit makes the fake answer both; the text they describe is gone.
+    edit(&mut platform, id, "changed");
+    settle(&mut platform, "the outdated answer", |platform| {
+        platform.shell().status().contains("changed")
+    });
+    assert_eq!(
+        platform.shell().status(),
+        "Find References: the document changed before the language server answered"
+    );
+    assert!(output(&platform).contains("Find References: the document changed"));
+    assert!(locations(&platform).rows.is_empty());
+    assert_eq!(revealed(&platform, id), None);
+}
+
+#[test]
+fn searches_need_a_ready_server_and_report_invalid_answers() {
+    let project = Project::new();
+    let answers = json!({ "textDocument/definition": "nonsense" });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let definition = CommandId::new(COMMAND_DEFINITION).unwrap();
+    assert_eq!(
+        platform.command_disabled_reason(&definition, None),
+        Some("Open a source file first".into())
+    );
+    open(&mut platform, &project.file("notes.txt"));
+    assert_eq!(
+        platform.command_disabled_reason(&definition, None),
+        Some("no language server handles this document".into())
+    );
+    open_ready(&mut platform, &project);
+    assert_eq!(platform.command_disabled_reason(&definition, None), None);
+    platform.execute(&definition, None).unwrap();
+    settle(&mut platform, "the invalid answer", |platform| {
+        platform.shell().status().contains("invalid answer")
+    });
+    assert!(
+        platform
+            .shell()
+            .status()
+            .starts_with("Go to Definition: the server sent an invalid answer ("),
+        "{}",
+        platform.shell().status()
+    );
+
+    let starting = Project::new();
+    let mut platform = starting.platform(&["--silent"]);
+    open(&mut platform, &starting.file("main.fake"));
+    assert_eq!(
+        platform.command_disabled_reason(&definition, None),
+        Some("fake is not ready: Starting".into())
+    );
+}
+
+#[test]
+fn a_closed_rust_file_in_another_project_opens_at_its_utf16_column_and_refuses_changes() {
+    let project = Project::new();
+    let other = other_project(&project);
+    let lib = other.join("lib.rs");
+    let line = "pub const ROCKET: &str = \"🚀\"; pub fn greet() {}";
+    fs::write(&lib, format!("{line}\n")).unwrap();
+    let before = &line[..line.find("greet").unwrap()];
+    let units = before.encode_utf16().count() as u32;
+    let column = before.chars().count() + 1;
+    assert_ne!(
+        column,
+        units as usize + 1,
+        "the rocket counts twice in UTF-16"
+    );
+    let answers = json!({
+        "textDocument/definition": { "uri": uri_of(&lib), "range": range(0, units) },
+        "textDocument/references": [{ "uri": uri_of(&lib), "range": range(0, units) }],
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+
+    platform
+        .execute(&CommandId::new(COMMAND_DEFINITION).unwrap(), None)
+        .unwrap();
+    settle(&mut platform, "the definition opens", |platform| {
+        platform.shell().documents().len() == 2
+    });
+    let target = platform.shell().active_document().unwrap().id;
+    assert_eq!(
+        platform.shell().document(target).unwrap().resource,
+        lib.display().to_string()
+    );
+    settle(&mut platform, "the cursor is placed", |platform| {
+        revealed(platform, target).is_some()
+    });
+    assert_eq!(revealed(&platform, target), Some(TextPoint::new(1, column)));
+
+    // A listed result in the closed file opens at the same place.
+    platform.close_document(target);
+    platform.activate_document(id);
+    let references = CommandId::new(COMMAND_REFERENCES).unwrap();
+    platform.execute(&references, None).unwrap();
+    settle(&mut platform, "the reference is listed", |platform| {
+        locations(platform).summary == "1 reference to `one`"
+    });
+    assert_eq!(
+        rows(&locations(&platform)),
+        ["one | reference | other/lib.rs:1"]
+    );
+    select_location(&mut platform, 0).unwrap();
+    settle(&mut platform, "the reference is revealed", |platform| {
+        let active = platform.shell().active_document().unwrap();
+        active.resource == lib.display().to_string()
+            && revealed(platform, active.id) == Some(TextPoint::new(1, column))
+    });
+
+    // Rewritten on disk while closed, with the same length and modification
+    // time, the file no longer has the text the server read.
+    let reopened = platform.shell().active_document().unwrap().id;
+    platform.close_document(reopened);
+    platform.activate_document(id);
+    platform.execute(&references, None).unwrap();
+    settle(&mut platform, "the reference is listed again", |platform| {
+        platform.shell().status() == "1 reference to `one`"
+    });
+    let modified = fs::metadata(&lib).unwrap().modified().unwrap();
+    let swapped = line.replace("ROCKET", "SHIP__").replace("greet", "grEET");
+    assert_eq!(swapped.len(), line.len());
+    fs::write(&lib, format!("{swapped}\n")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&lib)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(fs::metadata(&lib).unwrap().modified().unwrap(), modified);
+    select_location(&mut platform, 0).unwrap();
+    let refusal =
+        "This result does not reflect the current text of lib.rs; run Find References again";
+    settle(&mut platform, "the move is refused", |platform| {
+        platform.shell().status() == refusal
+    });
+    let opened = platform.shell().active_document().unwrap();
+    assert_eq!(opened.resource, lib.display().to_string());
+    assert_eq!(
+        revealed(&platform, opened.id),
+        None,
+        "the cursor did not move"
+    );
+}
+
+/// A platform with Projects too, whose Problems view lists the diagnostics of
+/// open documents next to the editor's.
+fn platform_with_problems(project: &Project, flags: &[&str]) -> Platform {
+    let mut args = vec!["--log".to_owned(), project.log().display().to_string()];
+    args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+    Platform::builder()
+        .module(EditorModule)
+        .module(retrowork_projects::ProjectsModule)
+        .module(LanguageServerModule)
+        .module(FakeAdapter {
+            program: FAKE.into(),
+            args,
+            start_timeout: Duration::from_secs(20),
+        })
+        .build()
+}
+
+/// The messages in the Problems view.
+fn problems(platform: &Platform) -> Vec<String> {
+    match platform.view_content(&ViewId::literal(retrowork_projects::VIEW_PROBLEMS)) {
+        Some(ViewContent::Table(table)) => (table.rows.iter())
+            .map(|row| row.cells[1].clone())
+            .collect(),
+        other => panic!("not a table: {other:?}"),
+    }
+}
+
+fn diagnostic_params(project: &Project, version: i32, message: &str) -> Value {
+    json!({
+        "uri": project.uri("main.fake"),
+        "version": version,
+        "diagnostics": [{
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+            "message": message,
+        }],
+    })
+}
+
+#[test]
+fn diagnostics_of_an_older_version_never_reach_the_editor_or_problems() {
+    let project = Project::new();
+    let mut platform = platform_with_problems(&project, &[]);
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    let id = open_ready(&mut platform, &project);
+    edit(&mut platform, id, "two");
+    settle_log(&mut platform, &project, "version 2", |log| {
+        log.iter()
+            .any(|message| message["params"]["textDocument"]["version"] == 2)
+    });
+    // Version 1 arrives after the edit to version 2 was sent.
+    publish(
+        &mut platform,
+        id,
+        diagnostic_params(&project, 1, "about version 1"),
+    );
+    assert!(shown(&platform, id).is_empty());
+    assert!(problems(&platform).is_empty());
+    publish(
+        &mut platform,
+        id,
+        diagnostic_params(&project, 2, "about version 2"),
+    );
+    assert_eq!(
+        shown(&platform, id),
+        ["error 1:1-1:2 about version 2 (fake)"]
+    );
+    assert_eq!(problems(&platform), ["about version 2"]);
+    // An older version cannot replace the current one either.
+    publish(
+        &mut platform,
+        id,
+        diagnostic_params(&project, 1, "about version 1"),
+    );
+    assert_eq!(problems(&platform), ["about version 2"]);
+}
+
+#[test]
+fn a_server_that_offers_pulls_is_asked_for_current_diagnostics_after_older_ones() {
+    let project = Project::new();
+    let mut platform = platform_with_problems(&project, &["--pull"]);
+    let id = open_ready(&mut platform, &project);
+    edit(&mut platform, id, "a bad line");
+    settle_log(&mut platform, &project, "version 2", |log| {
+        log.iter()
+            .any(|message| message["params"]["textDocument"]["version"] == 2)
+    });
+    // The server may publish nothing more if its diagnostics did not change,
+    // so the client asks for those of the current text.
+    publish(
+        &mut platform,
+        id,
+        diagnostic_params(&project, 1, "about version 1"),
+    );
+    settle(&mut platform, "the pulled diagnostics", |platform| {
+        !shown(platform, id).is_empty()
+    });
+    assert_eq!(
+        shown(&platform, id),
+        ["error 1:3-1:6 `bad` found (fake-check)"]
+    );
+    assert_eq!(problems(&platform), ["`bad` found"]);
+    let pulls = project.received_of("textDocument/diagnostic");
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(
+        pulls[0]["params"]["textDocument"]["uri"],
+        project.uri("main.fake")
+    );
+}
+
+#[test]
+fn an_empty_answer_replaces_the_listed_results() {
+    let project = Project::new();
+    let answers = json!({
+        "textDocument/references": [{ "uri": project.uri("main.fake"), "range": range(0, 0) }],
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    open_ready(&mut platform, &project);
+    let references = CommandId::new(COMMAND_REFERENCES).unwrap();
+    platform.execute(&references, None).unwrap();
+    settle(&mut platform, "the reference is listed", |platform| {
+        locations(platform).rows.len() == 1
+    });
+    select_location(&mut platform, 0).unwrap();
+    assert_eq!(locations(&platform).selected, Some(0));
+
+    answering(&project, &json!({ "textDocument/references": [] }));
+    platform.execute(&references, None).unwrap();
+    settle(&mut platform, "nothing is found", |platform| {
+        platform.shell().status() == "No references to `one` found"
+    });
+    let table = locations(&platform);
+    assert_eq!(table.summary, "No references to `one` found");
+    assert!(table.rows.is_empty());
+    assert_eq!(table.selected, None);
+    let status = platform.shell().status().to_owned();
+    select_location(&mut platform, 0).unwrap();
+    assert_eq!(platform.shell().status(), status, "no earlier result opens");
+}
+
+#[test]
+fn a_definition_reached_through_a_link_opens_the_linked_file_at_its_place() {
+    let project = Project::new();
+    let other = other_project(&project);
+    let lib = fs::canonicalize(&other).unwrap().join("lib.rs");
+    let line = "pub const ROCKET: &str = \"🚀\"; pub fn greet() {}";
+    fs::write(&lib, format!("{line}\n")).unwrap();
+    let link = other.join("link.rs");
+    std::os::unix::fs::symlink(&lib, &link).unwrap();
+    let before = &line[..line.find("greet").unwrap()];
+    let units = before.encode_utf16().count() as u32;
+    let place = TextPoint::new(1, before.chars().count() + 1);
+    let answers = json!({
+        "textDocument/definition": { "uri": uri_of(&link), "range": range(0, units) },
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+    let definition = CommandId::new(COMMAND_DEFINITION).unwrap();
+    let lib_document = |platform: &Platform| {
+        (platform.shell().documents().iter())
+            .find(|document| document.resource == lib.display().to_string())
+            .map(|document| document.id)
+    };
+
+    // The linked file is closed: it opens under its own name.
+    platform.execute(&definition, None).unwrap();
+    settle(&mut platform, "the linked file is revealed", |platform| {
+        lib_document(platform).is_some_and(|target| revealed(platform, target) == Some(place))
+    });
+    let target = lib_document(&platform).unwrap();
+    assert_eq!(platform.shell().documents().len(), 2);
+    assert_eq!(platform.shell().active_document().unwrap().id, target);
+
+    // Already open, the same document is revealed again.
+    let serial = |platform: &Platform| match platform.document_content(target) {
+        Some(ViewContent::Source(source)) => source.reveal.map(|reveal| reveal.serial),
+        _ => None,
+    };
+    let first = serial(&platform);
+    platform.activate_document(id);
+    platform.execute(&definition, None).unwrap();
+    settle(
+        &mut platform,
+        "the open document is revealed again",
+        |platform| serial(platform) > first,
+    );
+    assert_eq!(platform.shell().documents().len(), 2, "no second document");
+    assert_eq!(platform.shell().active_document().unwrap().id, target);
+    assert_eq!(revealed(&platform, target), Some(place));
 }

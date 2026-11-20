@@ -185,6 +185,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "rust-analyzer-diagnostics-and-navigation",
+        proves: "rust-analyzer errors are underlined and listed in Problems, and definitions, references and symbols open the right file and place by keyboard, menu and pointer; outdated results are refused",
+        run: rust_analyzer_diagnostics_and_navigation,
+        native_only: true,
+    },
+    Scenario {
         name: "project-cancel",
         proves: "Stop ends a running program from the toolbar, the menu and the keyboard",
         run: project_cancel,
@@ -253,6 +259,238 @@ fn expect_rust_analyzer(ui: &mut Ui<'_>, state: &str, documents: &str, restarts:
             && cells[4] == restarts
     })
     .map(drop)
+}
+
+/// Element id of the Navigation tab in the bottom dock.
+pub const NAVIGATION_TAB: &str = "dock.bottom.tab.language-server.locations";
+/// Prefix of the rows of the Navigation view.
+const NAVIGATION_ROW: &str = "view.language-server.locations.row.";
+/// Prefix of the rows of the Problems view.
+const PROBLEM_ROW: &str = "view.projects.problems.row.";
+
+fn rust_analyzer_diagnostics_and_navigation(ui: &mut Ui<'_>) -> Outcome {
+    let main = open_workspace_main(ui)?;
+    diagnose_and_navigate_rust(ui, &main)
+}
+
+/// With the workspace fixture's `app/src/main.rs` open as `main`, waits until
+/// rust-analyzer is ready, then:
+///
+/// - types a module without a file, sees rust-analyzer's error underlined
+///   in the editor and listed in Problems, and selects it to move the cursor
+///   back to it;
+/// - goes to the definition of `greeter::greeting` in the other package with
+///   F12 and from the Go menu;
+/// - lists its references from the Go menu in the greeter package, whose
+///   server has not seen the unsaved `main.rs` and whose result there is
+///   refused as outdated, and with Shift+F12 in `main.rs`, opening both;
+/// - lists document symbols with Ctrl+Shift+O and from the Go menu and opens
+///   one, and sees a symbol refused after its file was edited.
+pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
+    let main_tab = format!("doc.tab.projects.source:{main}");
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.type_text("mod missing;")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("doc.position", "Ln 2, Col 1")?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_text_contains("doc.diagnostics", "Error 1:1 unresolved module")
+    })?;
+    ui.checkpoint("diagnostic-underlined")?;
+    ui.click(PROBLEMS_TAB)?;
+    let problem = row_where(ui, PROBLEM_ROW, |cells| {
+        cells.starts_with("error\tunresolved module")
+            && cells.ends_with("app/src/main.rs:1:1\trust-analyzer")
+    })?;
+    ui.checkpoint("problem-listed")?;
+    ui.click(&problem)?;
+    ui.expect_text_contains("doc.position", "Ln 1, Col 1")?;
+    ui.checkpoint("problem-opened")?;
+
+    // `greeting` in `greeter::greeting("RetroWork")`, now on line 3.
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.press("down")?;
+    ui.press("down")?;
+    for _ in 0..29 {
+        ui.press("right")?;
+    }
+    ui.expect_text_contains("doc.position", "Ln 3, Col 30")?;
+    let mark = ui.trace_mark()?;
+    until_answered(ui, |ui| ui.press("f12"), in_greeter)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.f12"),
+            ("command.executed", "language-server.definition"),
+        ],
+    )?;
+    ui.checkpoint("definition-opened")?;
+
+    // The greeter's server read `main.rs` from disk, where the call is on
+    // line 2; the editor has an unsaved line above it.
+    let unseen = |cells: &str| cells.ends_with("app/src/main.rs:2 (outdated)");
+    until_answered(
+        ui,
+        |ui| choose(ui, "go", "references"),
+        |snapshot| has_row(snapshot, NAVIGATION_ROW, unseen),
+    )?;
+    ui.expect_selected(NAVIGATION_TAB, true)?;
+    let refused = row_where(ui, NAVIGATION_ROW, unseen)?;
+    ui.click(&refused)?;
+    ui.expect_text_contains(
+        "status.message",
+        "This result does not reflect the current text of main.rs; run Find References again",
+    )?;
+    ui.checkpoint("unseen-result-refused")?;
+
+    ui.click(&main_tab)?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 30")?;
+    let call = |cells: &str| {
+        cells.starts_with("greeting\treference\t") && cells.ends_with("app/src/main.rs:3:29")
+    };
+    let mark = ui.trace_mark()?;
+    until_answered(
+        ui,
+        |ui| ui.press("shift-f12"),
+        |snapshot| has_row(snapshot, NAVIGATION_ROW, call),
+    )?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.shift-f12"),
+            ("command.executed", "language-server.references"),
+        ],
+    )?;
+    ui.checkpoint("references-listed")?;
+    let declaration = row_where(ui, NAVIGATION_ROW, |cells| {
+        cells.ends_with("greeter/src/lib.rs:1:8")
+    })?;
+    ui.click(&declaration)?;
+    ui.wait_for("the greeter library at its declaration", in_greeter)?;
+    let reference = row_where(ui, NAVIGATION_ROW, call)?;
+    ui.click(&reference)?;
+    ui.expect_selected(&main_tab, true)?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 29")?;
+
+    until_answered(ui, |ui| choose(ui, "go", "definition"), in_greeter)?;
+
+    // Symbols of the greeter library, then those of `main.rs`.
+    let greeting = |cells: &str| cells.starts_with("greeting\tFunction\t");
+    until_answered(
+        ui,
+        |ui| ui.press("ctrl-shift-o"),
+        |snapshot| has_row(snapshot, NAVIGATION_ROW, greeting),
+    )?;
+    ui.click(PROBLEMS_TAB)?;
+    ui.expect_selected(NAVIGATION_TAB, false)?;
+    ui.click(NAVIGATION_TAB)?;
+    ui.expect_selected(NAVIGATION_TAB, true)?;
+    // An edit to the library makes its listed symbol outdated.
+    ui.click("doc.source")?;
+    ui.press("ctrl-end")?;
+    ui.type_text("// edited")?;
+    let outdated = row_where(ui, NAVIGATION_ROW, |cells| {
+        greeting(cells) && cells.ends_with("lib.rs:1 (outdated)")
+    })?;
+    ui.click(&outdated)?;
+    ui.expect_text_contains(
+        "status.message",
+        "This result does not reflect the current text of lib.rs; run Document Symbols again",
+    )?;
+    ui.checkpoint("outdated-result-refused")?;
+
+    ui.click(&main_tab)?;
+    ui.expect_selected(&main_tab, true)?;
+    let main_function = |cells: &str| cells == "main\tFunction\tsrc/main.rs:2:4";
+    until_answered(
+        ui,
+        |ui| choose(ui, "go", "symbols"),
+        |snapshot| has_row(snapshot, NAVIGATION_ROW, main_function),
+    )?;
+    row_where(ui, NAVIGATION_ROW, |cells| {
+        cells == "missing\tModule\tsrc/main.rs:1:5"
+    })?;
+    let symbol = row_where(ui, NAVIGATION_ROW, main_function)?;
+    ui.click(&symbol)?;
+    ui.expect_text_contains("doc.position", "Ln 2, Col 4")?;
+    ui.checkpoint("symbol-opened")
+}
+
+/// Whether the greeter library is the selected document, with the cursor
+/// on the name of `greeting`.
+fn in_greeter(snapshot: &UiSnapshot) -> bool {
+    snapshot
+        .with_prefix("doc.tab.projects.source:")
+        .iter()
+        .any(|tab| tab.selected && tab.id.ends_with("greeter/src/lib.rs"))
+        && snapshot
+            .text("doc.position")
+            .is_some_and(|text| text.contains("Ln 1, Col 8"))
+}
+
+fn has_row(snapshot: &UiSnapshot, prefix: &str, wanted: impl Fn(&str) -> bool) -> bool {
+    snapshot
+        .with_prefix(prefix)
+        .iter()
+        .any(|row| row.value.as_deref().is_some_and(&wanted))
+}
+
+/// Waits for a row whose tab-separated cells satisfy `wanted`, and returns
+/// its element id.
+fn row_where(ui: &mut Ui<'_>, prefix: &str, wanted: impl Fn(&str) -> bool) -> Outcome<String> {
+    let snapshot = ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.wait_for(&format!("a matching `{prefix}` row"), |snapshot| {
+            has_row(snapshot, prefix, &wanted)
+        })
+    })?;
+    Ok(snapshot
+        .with_prefix(prefix)
+        .into_iter()
+        .find(|row| row.value.as_deref().is_some_and(&wanted))
+        .expect("the condition found it")
+        .id
+        .clone())
+}
+
+/// Asks rust-analyzer with `ask` until `answered` holds. While it is still
+/// loading the workspace it may find nothing, find too little or refuse, so
+/// each answer that falls short is followed by the question again, until
+/// rust-analyzer has had its full patience.
+fn until_answered(
+    ui: &mut Ui<'_>,
+    ask: impl Fn(&mut Ui<'_>) -> Outcome,
+    answered: impl Fn(&UiSnapshot) -> bool,
+) -> Outcome {
+    let deadline = std::time::Instant::now() + RUST_ANALYZER_PATIENCE;
+    loop {
+        ask(ui)?;
+        let snapshot = ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+            ui.wait_for("an answer from rust-analyzer", |snapshot| {
+                answered(snapshot)
+                    || snapshot
+                        .text("status.message")
+                        .is_some_and(|status| !status.contains("asking about"))
+            })
+        })?;
+        if answered(&snapshot) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let rows: Vec<&str> = (snapshot.with_prefix(NAVIGATION_ROW).into_iter())
+                .filter_map(|row| row.value.as_deref())
+                .collect();
+            return Err(format!(
+                "rust-analyzer did not give the expected answer: {:?}, results {rows:?}",
+                snapshot.text("status.message")
+            ));
+        }
+    }
 }
 
 /// Element id of the Projects tab in the left dock.

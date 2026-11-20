@@ -1,6 +1,6 @@
 [package]
 name = "retrowork-language-server"
-description = "Bundled RetroWork module: starts language servers for open source files, keeps them in sync with the edited text and restarts them."
+description = "Bundled RetroWork module: starts language servers for open source files, keeps them in sync with the edited text, shows their diagnostics and navigates to definitions, references and symbols."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 lsp-server = { workspace = true }
 lsp-types = { workspace = true }
+retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
 ropey = { workspace = true }
 semver = { workspace = true }
@@ -17,7 +18,7 @@ thiserror = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-retrowork-editor = { workspace = true }
+retrowork-projects = { workspace = true }
 tempfile = { workspace = true }
 
 # A scripted language server for this crate's tests. It is not part of the

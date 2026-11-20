@@ -16,13 +16,28 @@
 //! **Tools > Restart Language Servers**. The **Language Servers** view lists
 //! every server with its folder, state and number of documents.
 //!
+//! Diagnostics that a server publishes for an open document are put on the
+//! document's editing session, where the editor underlines them and the
+//! Problems view lists them. Diagnostics older than the ones shown, of a
+//! stopped process, or for a document that moved or closed are dropped.
+//!
+//! The **Go** menu runs **Go to Definition** (F12), **Find References**
+//! (Shift+F12) and **Document Symbols** (Ctrl+Shift+O) for the cursor of the
+//! active document. One definition opens at once; other results are listed in
+//! the **Navigation** view, where selecting one opens the file at that place
+//! through the Editor module.
+//!
 //! Other modules send requests with [`LanguageServers::request`] and withdraw
 //! them with [`LanguageServers::cancel`]. Answers that arrive for withdrawn
 //! requests, for an earlier process of a restarted server, or after the
 //! document changed are never applied to the current text.
 
 mod connection;
+mod files;
+mod found;
+mod navigation;
 mod servers;
+mod text;
 
 use std::{
     path::{Path, PathBuf},
@@ -30,16 +45,20 @@ use std::{
     time::Duration,
 };
 
+use files::FileWorker;
+use navigation::{LocationsView, Navigation, Query};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandDefinition, CommandId, MenuId, Module,
+    ActivationContext, ActivationError, CommandDefinition, CommandId, Dependency, MenuId, Module,
     ModuleManifest, Shell, TableColumn, TableModel, TableRow, Tone, ViewContent, ViewId,
     ViewLocation, ViewProvider, core::MENU_TOOLS,
 };
 use semver::Version;
 use serde_json::Value;
 
+pub use navigation::MAX_RESULTS;
 pub use servers::{
-    LanguageServers, MAX_PENDING_REQUESTS, RequestError, RequestHandle, ServerState, ServerStatus,
+    LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, RequestError, RequestHandle,
+    ServerState, ServerStatus,
 };
 
 /// Module id that adapter modules depend on.
@@ -50,6 +69,21 @@ pub const COMMAND_RESTART: &str = "language-server.restart";
 
 /// Id of the Language Servers view in the bottom dock.
 pub const VIEW_SERVERS: &str = "language-server.servers";
+
+/// Id of the Navigation view in the bottom dock, which lists search results.
+pub const VIEW_LOCATIONS: &str = "language-server.locations";
+
+/// Id of the Go menu.
+pub const MENU_GO: &str = "go";
+
+/// Opens the definition of the symbol at the cursor (Go > Go to Definition).
+pub const COMMAND_DEFINITION: &str = "language-server.definition";
+
+/// Lists the references to the symbol at the cursor (Go > Find References).
+pub const COMMAND_REFERENCES: &str = "language-server.references";
+
+/// Lists the symbols of the active document (Go > Document Symbols).
+pub const COMMAND_SYMBOLS: &str = "language-server.symbols";
 
 /// How to run and configure a language server, registered by an adapter.
 pub struct ServerSpec {
@@ -77,7 +111,8 @@ pub struct ServerSpec {
     pub install_hint: String,
 }
 
-/// The Language Servers module. It needs no other module.
+/// The Language Servers module. It opens search results through the Editor
+/// module, which it depends on.
 #[derive(Default)]
 pub struct LanguageServerModule;
 
@@ -88,46 +123,102 @@ impl Module for LanguageServerModule {
             "Language Servers",
             Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
         )
+        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        let servers = Rc::new(LanguageServers::new(cx));
-        cx.provide(Rc::clone(&servers))?;
-        cx.manage(servers.clone());
-        cx.observe_documents(servers.clone());
-        cx.view(
-            ViewId::literal(VIEW_SERVERS),
-            "Language Servers",
-            ViewLocation::Bottom,
-            40,
-            Rc::new(ServersView(Rc::clone(&servers))),
-        )?;
-        let restarted = Rc::clone(&servers);
-        let restart = CommandDefinition::new(
-            CommandId::literal(COMMAND_RESTART),
-            "Restart Language Servers",
-            move |cx| {
-                restarted.restart(cx);
-                Ok(())
-            },
-        )
-        .available_when(move |_, _, _| {
-            if servers.any() {
-                Ok(())
-            } else {
-                Err("No language server has started; open a file that one handles".into())
-            }
-        });
-        cx.register_command(restart)?;
-        cx.menu_item(
-            MenuId::literal(MENU_TOOLS),
-            "restart-language-servers",
-            "Restart Language Servers",
-            CommandId::literal(COMMAND_RESTART),
-            None,
-            60,
-        )
+        activate(cx, FileWorker::from_disk())
     }
+}
+
+/// Activates the module with `files` looking at the files of search results.
+fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), ActivationError> {
+    let servers = Rc::new(LanguageServers::new(cx));
+    cx.provide(Rc::clone(&servers))?;
+    cx.manage(servers.clone());
+    cx.observe_documents(servers.clone());
+    cx.view(
+        ViewId::literal(VIEW_SERVERS),
+        "Language Servers",
+        ViewLocation::Bottom,
+        40,
+        Rc::new(ServersView(Rc::clone(&servers))),
+    )?;
+    let (restarted, started) = (Rc::clone(&servers), Rc::clone(&servers));
+    let restart = CommandDefinition::new(
+        CommandId::literal(COMMAND_RESTART),
+        "Restart Language Servers",
+        move |cx| {
+            restarted.restart(cx);
+            Ok(())
+        },
+    )
+    .available_when(move |_, _, _| {
+        if started.any() {
+            Ok(())
+        } else {
+            Err("No language server has started; open a file that one handles".into())
+        }
+    });
+    cx.register_command(restart)?;
+    cx.menu_item(
+        MenuId::literal(MENU_TOOLS),
+        "restart-language-servers",
+        "Restart Language Servers",
+        CommandId::literal(COMMAND_RESTART),
+        None,
+        60,
+    )?;
+    let navigation = Rc::new(Navigation::new(servers, cx.inbox(), files));
+    cx.provide(Rc::clone(&navigation))?;
+    cx.observe_documents(navigation.clone());
+    activate_navigation(cx, navigation)
+}
+
+/// Contributes the Go menu, its commands and shortcuts, and the Navigation
+/// view.
+fn activate_navigation(
+    cx: &mut ActivationContext<'_>,
+    navigation: Rc<Navigation>,
+) -> Result<(), ActivationError> {
+    cx.view(
+        ViewId::literal(VIEW_LOCATIONS),
+        "Navigation",
+        ViewLocation::Bottom,
+        45,
+        Rc::new(LocationsView(Rc::clone(&navigation))),
+    )?;
+    cx.menu(MenuId::literal(MENU_GO), "Go", 150)?;
+    let commands = [
+        (Query::Definition, COMMAND_DEFINITION, "definition", "f12"),
+        (
+            Query::References,
+            COMMAND_REFERENCES,
+            "references",
+            "shift-f12",
+        ),
+        (Query::Symbols, COMMAND_SYMBOLS, "symbols", "ctrl-shift-o"),
+    ];
+    for (order, (query, id, item, key)) in commands.into_iter().enumerate() {
+        let (searcher, checker) = (Rc::clone(&navigation), Rc::clone(&navigation));
+        let title = query.title();
+        cx.register_command(
+            CommandDefinition::new(CommandId::literal(id), title, move |cx| {
+                searcher.search(query, cx)
+            })
+            .available_when(move |shell, _, _| checker.available(shell)),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_GO),
+            item,
+            title,
+            CommandId::literal(id),
+            None,
+            order as i32,
+        )?;
+        cx.key_binding(key, CommandId::literal(id), None)?;
+    }
+    Ok(())
 }
 
 /// Lists every server with its folder, state and documents.

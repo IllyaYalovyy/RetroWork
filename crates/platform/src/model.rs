@@ -41,6 +41,71 @@ impl Tone {
     }
 }
 
+/// How serious a diagnostic is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+impl Severity {
+    /// Name shown in the Problems view.
+    pub fn label(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Note => "note",
+        }
+    }
+
+    /// The tone views show the diagnostic in.
+    pub fn tone(self) -> Tone {
+        match self {
+            Severity::Error => Tone::Error,
+            Severity::Warning => Tone::Warning,
+            Severity::Note => Tone::Muted,
+        }
+    }
+}
+
+/// A place in a text. The line and the column count from 1; the column
+/// counts characters, not bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TextPoint {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl TextPoint {
+    /// The point at one-based `line` and `column`.
+    pub fn new(line: usize, column: usize) -> Self {
+        Self { line, column }
+    }
+}
+
+impl Default for TextPoint {
+    /// The start of the text.
+    fn default() -> Self {
+        Self::new(1, 1)
+    }
+}
+
+impl std::fmt::Display for TextPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.line, self.column)
+    }
+}
+
+/// A request to move a source document's cursor to `point`. `serial` grows
+/// with every request, so asking for the same place twice moves the cursor
+/// back there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reveal {
+    pub point: TextPoint,
+    pub serial: u64,
+}
+
 /// A node of a [`TreeModel`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeNode {
@@ -150,7 +215,8 @@ pub struct SourceModel {
     pub text: Arc<str>,
     /// Present only when the provider accepts edits and saves for this document.
     pub editing: Option<crate::document_session::DocumentSession>,
-    pub reveal_line: Option<usize>,
+    /// Where the cursor was last asked to go.
+    pub reveal: Option<Reveal>,
     pub message: String,
     /// Language the front end highlights the text as, such as `"rust"`.
     /// `None` shows plain text.
@@ -179,8 +245,8 @@ pub enum ViewContent {
 /// A user interaction with a view, reported by the workbench.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewEvent {
-    /// Reveals a one-based line in a source document.
-    RevealLine(usize),
+    /// Moves a source document's cursor to a place and scrolls it into view.
+    Reveal(TextPoint),
     /// An interaction interpreted by the owning plugin.
     Native(crate::NativeValue),
     /// A tree node was selected (single click or keyboard).

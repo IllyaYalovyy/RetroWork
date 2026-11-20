@@ -17,10 +17,12 @@ use std::{
 
 use lsp_server::{ErrorCode, Message, Notification, RequestId, Response};
 use lsp_types::{
-    DidChangeTextDocumentParams, DidOpenTextDocumentParams, MessageType, ShowMessageParams,
-    TextDocumentContentChangeEvent, TextDocumentItem, Uri, VersionedTextDocumentIdentifier,
+    DidChangeTextDocumentParams, DidOpenTextDocumentParams, MessageType, PublishDiagnosticsParams,
+    ShowMessageParams, TextDocumentContentChangeEvent, TextDocumentItem, Uri,
+    VersionedTextDocumentIdentifier,
     notification::{
-        DidChangeTextDocument, DidOpenTextDocument, Exit, Notification as _, ShowMessage,
+        DidChangeTextDocument, DidOpenTextDocument, Exit, Notification as _, PublishDiagnostics,
+        ShowMessage,
     },
     request::{Request as _, Shutdown},
 };
@@ -103,6 +105,8 @@ pub(crate) enum Event {
     Response(Response),
     /// The server asked to show a warning or an error to the user.
     Message { error: bool, text: String },
+    /// The server published the diagnostics of a document.
+    Diagnostics(PublishDiagnosticsParams),
     /// The writer caught up after the queue had been full.
     Drained,
     /// The server did not answer `initialize` in time.
@@ -323,7 +327,7 @@ fn read_messages(
                 }
             }
             Ok(Some(Message::Notification(notification))) => {
-                if let Some(event) = user_message(notification) {
+                if let Some(event) = notification_event(notification) {
                     deliver(event);
                 }
             }
@@ -333,9 +337,13 @@ fn read_messages(
     }
 }
 
-/// A `window/showMessage` warning or error, as an event. Other notifications
-/// are not used yet.
-fn user_message(notification: Notification) -> Option<Event> {
+/// The event for a notification the client uses: published diagnostics, or a
+/// `window/showMessage` warning or error. Malformed ones are dropped.
+fn notification_event(notification: Notification) -> Option<Event> {
+    if notification.method == PublishDiagnostics::METHOD {
+        let params = notification.extract(PublishDiagnostics::METHOD).ok()?;
+        return Some(Event::Diagnostics(params));
+    }
     let params = notification
         .extract::<ShowMessageParams>(ShowMessage::METHOD)
         .ok()?;
@@ -476,9 +484,9 @@ mod tests {
     }
 
     #[test]
-    fn only_warnings_and_errors_reach_the_user() {
+    fn only_warnings_errors_and_diagnostics_reach_the_client() {
         let message = |typ: MessageType| {
-            user_message(Notification::new(
+            notification_event(Notification::new(
                 ShowMessage::METHOD.into(),
                 ShowMessageParams {
                     typ,
@@ -496,7 +504,17 @@ mod tests {
         ));
         assert!(message(MessageType::INFO).is_none());
         let other = Notification::new("$/progress".into(), ());
-        assert!(user_message(other).is_none());
+        assert!(notification_event(other).is_none());
+        let published = Notification::new(
+            PublishDiagnostics::METHOD.into(),
+            serde_json::json!({ "uri": "file:///a.rs", "version": 2, "diagnostics": [] }),
+        );
+        assert!(matches!(
+            notification_event(published),
+            Some(Event::Diagnostics(params)) if params.version == Some(2)
+        ));
+        let malformed = Notification::new(PublishDiagnostics::METHOD.into(), ());
+        assert!(notification_event(malformed).is_none());
     }
 
     #[test]

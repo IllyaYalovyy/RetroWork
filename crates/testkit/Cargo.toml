@@ -26,6 +26,7 @@ gpui = { workspace = true, features = ["test-support"] }
 retrowork-editor = { workspace = true }
 retrowork-language-server = { workspace = true }
 retrowork-log-stats = { workspace = true }
+retrowork-rust = { workspace = true }
 semver = { workspace = true }
 syn = { workspace = true }
 tempfile = { workspace = true }

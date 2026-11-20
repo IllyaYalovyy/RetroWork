@@ -1,8 +1,9 @@
 //! Editing and save lifetimes against real files, without an editor toolkit.
 
 use retrowork_platform::{
+    Severity, TextPoint, Tone,
     document_file::{Disk, DocumentFile},
-    document_session::{DocumentSession, ExternalChange, Observed, RecoveryOutcome},
+    document_session::{Diagnostic, DocumentSession, ExternalChange, Observed, RecoveryOutcome},
     recovery::RecoveredText,
 };
 use ropey::Rope;
@@ -408,4 +409,41 @@ fn stale_recovery_is_a_conflict_until_reload_or_a_clean_buffer() {
     session.reload(file, session.revision()).unwrap();
     assert_eq!(session.status().external, None);
     assert_eq!(session.text(), "original\r\n🦀");
+}
+
+#[test]
+fn the_cursor_and_diagnostics_are_shared_by_every_view_of_the_session() {
+    let (_directory, session) = session();
+    let other_view = session.clone();
+    assert_eq!(session.cursor(), TextPoint::new(1, 1));
+    session.set_cursor(TextPoint::new(2, 3));
+    assert_eq!(other_view.cursor(), TextPoint::new(2, 3));
+    assert_eq!(TextPoint::new(2, 3).to_string(), "2:3");
+
+    let none = session.diagnostics();
+    assert!(none.is_empty());
+    let diagnostic = Diagnostic {
+        start: TextPoint::new(1, 1),
+        end: TextPoint::new(1, 9),
+        severity: Severity::Warning,
+        message: "unused".into(),
+        source: "checker".into(),
+    };
+    session.set_diagnostics(vec![diagnostic.clone()]);
+    let shown = other_view.diagnostics();
+    assert_eq!(*shown, *std::slice::from_ref(&diagnostic));
+    assert!(!std::rc::Rc::ptr_eq(&none, &shown));
+    // The same list again is a new list, so viewers place it again.
+    session.set_diagnostics(vec![diagnostic]);
+    assert!(!std::rc::Rc::ptr_eq(&shown, &session.diagnostics()));
+}
+
+#[test]
+fn severities_have_a_label_and_a_tone() {
+    let all = [Severity::Error, Severity::Warning, Severity::Note];
+    assert_eq!(all.map(Severity::label), ["error", "warning", "note"]);
+    assert_eq!(
+        all.map(Severity::tone),
+        [Tone::Error, Tone::Warning, Tone::Muted]
+    );
 }

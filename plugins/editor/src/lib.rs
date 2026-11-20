@@ -27,7 +27,7 @@ use std::{path::Path, rc::Rc};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandDefinition, CommandId, DocumentKind, MenuId, Module,
-    ModuleManifest, Shell, ViewEvent, core::MENU_FILE,
+    ModuleManifest, Shell, TextPoint, ViewEvent, core::MENU_FILE,
 };
 use semver::Version;
 
@@ -56,15 +56,15 @@ pub const COMMAND_RELOAD: &str = "projects.reload";
 pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Opens `path` as a source document, or switches to the tab already showing
-/// it, and moves the cursor to the one-based `line`. The status bar names the
-/// location. The file is read in the background; the request takes effect
-/// after the current command returns.
-pub fn open_source(shell: &mut Shell, path: &Path, line: usize) {
-    shell.set_status(format!("Source: {}:{line}", path.display()));
+/// it, and moves the cursor to `point`. The status bar names the location.
+/// The file is read in the background; the request takes effect after the
+/// current command returns.
+pub fn open_source(shell: &mut Shell, path: &Path, point: TextPoint) {
+    shell.set_status(format!("Source: {}:{point}", path.display()));
     shell.open_document_with_event(
         DocumentKind::literal(DOCUMENT_SOURCE),
         path.display().to_string(),
-        ViewEvent::RevealLine(line),
+        ViewEvent::Reveal(point),
     );
 }
 

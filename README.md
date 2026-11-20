@@ -83,6 +83,15 @@ Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
 line.
 
+In Rust files of Cargo projects, rust-analyzer's errors and warnings are
+underlined in the editor and listed in *Problems* with the build's. The Go
+menu has Go to Definition (`F12`), Find References (`Shift+F12`) and Document
+Symbols (`Ctrl+Shift+O`) for the symbol at the cursor. A single definition
+opens at once, also in another package or project; other results are listed
+in *Navigation*, where selecting one opens the file at that place. A result
+whose file was edited since it was found is marked outdated and does not
+open.
+
 For Cargo, opening a project runs only `cargo metadata --no-deps`,
 which reads the manifests and does not build or execute project code. Build,
 Run and Test run Cargo in the project, which compiles it and executes its
@@ -144,7 +153,9 @@ performance run, build those same packages with `--release` first.
 
 Evidence is written to `target/check.log` (the whole gate run), `target/e2e/`
 (screenshots, element snapshots, event traces, `report.json`),
-`target/perf/report.json` and `target/coverage/`.
+`target/perf/report.json` and `target/coverage/`. When `KTASK_ARTIFACT_DIR`
+is set, the gate also copies the native report, the Rust navigation
+scenario's evidence and the coverage summary there as flat files.
 [docs/testing.md](docs/testing.md) explains the test tiers and how to add a
 UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 
@@ -154,7 +165,10 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 |---|---|
 | `crates/platform` | Toolkit-independent kernel: modules, dependency validation, commands, contributions, view models, shell state, persistence, packages, process plugins. |
 | `crates/workbench` | GPUI presentation: the workbench window, the semantic element registry and the opt-in automation channel. |
-| `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems, editable source documents, and the provider contract. |
+| `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk and `open_source`. |
+| `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
+| `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the Go menu and the Navigation view. |
+| `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |
 | `plugins/ninja` | Bundled module: Ninja discovery, shared actions and a custom Clean action. |
 | `plugins/logs` | Bundled module: log sources, records table, filter, record detail. |

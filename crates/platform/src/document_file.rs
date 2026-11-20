@@ -10,6 +10,9 @@ use std::{
     sync::Arc,
 };
 
+use ropey::Rope;
+use sha2::{Digest as _, Sha256};
+
 /// A file operation that could not complete. Failed saves retain the loaded baseline.
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -330,4 +333,13 @@ fn read(path: &Path, limit: u64) -> Result<(Arc<str>, Metadata), FileError> {
     }
     let text = String::from_utf8(bytes).map_err(|_| FileError::InvalidUtf8)?;
     Ok((Arc::from(text), metadata))
+}
+
+/// The SHA-256 of `text`, in lowercase hex. Equal digests mean equal text.
+pub fn digest(text: &Rope) -> String {
+    let mut hasher = Sha256::new();
+    for chunk in text.chunks() {
+        hasher.update(chunk.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }

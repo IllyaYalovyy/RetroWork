@@ -66,8 +66,9 @@ pub use contribution::{
 };
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use model::{
-    CloseError, FilterModel, InputModel, PropertyModel, SourceModel, TableColumn, TableModel,
-    TableRow, TextLine, TextModel, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
+    CloseError, FilterModel, InputModel, PropertyModel, Reveal, Severity, SourceModel, TableColumn,
+    TableModel, TableRow, TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent,
+    ViewEvent, ViewProvider,
 };
 pub use module::{
     ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind, ModuleManifest,

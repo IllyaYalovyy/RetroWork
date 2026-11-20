@@ -66,5 +66,10 @@ cargo test --locked -p retrowork-file-finder-prototype --test native -- --ignore
 step "Line coverage (platform, editor, projects, cargo, ninja, language-server, rust, logs, log-stats; at least 90%)"
 bash scripts/coverage.sh
 
+step "Evidence: required files present, copied to \$KTASK_ARTIFACT_DIR when set"
+cargo run --locked -q -p retrowork-testkit --bin retrowork-evidence -- \
+    --e2e target/e2e --coverage target/coverage/summary.txt \
+    ${KTASK_ARTIFACT_DIR:+--into "$KTASK_ARTIFACT_DIR"}
+
 printf '\nPerformance tests disabled until exclusive host access is available.\n'
 printf 'check: passed. Evidence: target/e2e/report.json, target/coverage/summary.txt\n'

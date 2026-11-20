@@ -18,9 +18,8 @@ use std::{
 
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
-use crate::{DocumentId, StateStore};
+use crate::{DocumentId, StateStore, document_file::digest};
 
 /// Version of the recovery file's layout.
 pub const RECOVERY_SCHEMA_VERSION: u32 = 1;
@@ -77,15 +76,6 @@ impl RecoveredText {
     pub fn is_based_on(&self, saved: &Rope) -> bool {
         digest(saved) == self.baseline
     }
-}
-
-/// The SHA-256 of `text`, in lowercase hex.
-fn digest(text: &Rope) -> String {
-    let mut hasher = Sha256::new();
-    for chunk in text.chunks() {
-        hasher.update(chunk.as_bytes());
-    }
-    format!("{:x}", hasher.finalize())
 }
 
 /// One document's unsaved text as stored in the recovery file.

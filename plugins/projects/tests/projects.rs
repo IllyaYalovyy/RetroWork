@@ -12,8 +12,8 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, Module,
-    ModuleManifest, Platform, TableModel, TextModel, Tone, TreeModel, ViewContent, ViewEvent,
-    ViewId, ViewLocation, ViewTarget,
+    ModuleManifest, Platform, SourceModel, TableModel, TextModel, TextPoint, Tone, TreeModel,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget, document_session,
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
@@ -261,6 +261,11 @@ fn lines(platform: &Platform) -> Vec<String> {
         .collect()
 }
 
+/// Where the source document was last asked to move its cursor.
+fn revealed(source: &SourceModel) -> Option<TextPoint> {
+    source.reveal.map(|reveal| reveal.point)
+}
+
 fn problems(platform: &Platform) -> TableModel {
     match platform.view_content(&ViewId::literal(VIEW_PROBLEMS)) {
         Some(ViewContent::Table(table)) => table,
@@ -452,8 +457,8 @@ fn diagnostics_are_listed_and_open_their_file_at_the_line() {
     assert_eq!(
         rows,
         [
-            ["error", "cannot compile", "main.src:3:1"],
-            ["warning", "unused", "main.src:1:1"],
+            ["error", "cannot compile", "main.src:3:1", "Fake"],
+            ["warning", "unused", "main.src:1:1", "Fake"],
         ]
     );
     assert_eq!(table.rows[0].tone, Tone::Error);
@@ -478,7 +483,7 @@ fn diagnostics_are_listed_and_open_their_file_at_the_line() {
             Some(ViewContent::Source(text)) => text,
             other => panic!("not source: {other:?}"),
         };
-    assert_eq!(source(&platform).reveal_line, Some(3));
+    assert_eq!(revealed(&source(&platform)), Some(TextPoint::new(3, 1)));
     assert_eq!(source(&platform).text.lines().nth(2).unwrap(), "third");
     assert_eq!(problems(&platform).selected, Some(0));
 
@@ -487,12 +492,102 @@ fn diagnostics_are_listed_and_open_their_file_at_the_line() {
         .view_event(&view(VIEW_PROBLEMS), ViewEvent::RowSelect(1))
         .unwrap();
     assert_eq!(platform.shell().documents().len(), 1);
-    assert_eq!(source(&platform).reveal_line, Some(1));
+    assert_eq!(revealed(&source(&platform)), Some(TextPoint::new(1, 1)));
     // A row that does not exist is ignored.
     platform
         .view_event(&view(VIEW_PROBLEMS), ViewEvent::RowSelect(9))
         .unwrap();
     assert_eq!(problems(&platform).selected, Some(1));
+}
+
+#[test]
+fn diagnostics_of_open_documents_follow_the_task_problems_and_open_their_place() {
+    let directory = project("echo 'E main.src:3 cannot compile'; exit 2\n");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = elsewhere.path().join("outside.src");
+    fs::write(&outside, "one\ntwo\n").unwrap();
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    let mut sessions = Vec::new();
+    for path in [directory.path().join("tool.src"), outside.clone()] {
+        retrowork_editor::open_source(platform.shell_mut(), &path, TextPoint::default());
+        execute(
+            &mut platform,
+            retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
+        )
+        .unwrap();
+        let id = platform.shell().active_document().unwrap().id;
+        settle(&mut platform, "the source loads", |platform| {
+            platform
+                .shell()
+                .document(id)
+                .unwrap()
+                .provider
+                .session()
+                .is_some()
+        });
+        sessions.push((
+            id,
+            platform
+                .shell()
+                .document(id)
+                .unwrap()
+                .provider
+                .session()
+                .unwrap(),
+        ));
+    }
+    let diagnostic = |line, column, severity, message: &str| document_session::Diagnostic {
+        start: TextPoint::new(line, column),
+        end: TextPoint::new(line, column + 2),
+        severity,
+        message: message.into(),
+        source: "checker".into(),
+    };
+    sessions[0]
+        .1
+        .set_diagnostics(vec![diagnostic(1, 6, Severity::Warning, "odd tool")]);
+    sessions[1]
+        .1
+        .set_diagnostics(vec![diagnostic(2, 2, Severity::Note, "consider this")]);
+    let table = problems(&platform);
+    let rows: Vec<Vec<String>> = table.rows.iter().map(|row| row.cells.clone()).collect();
+    assert_eq!(
+        rows,
+        [
+            ["error", "cannot compile", "main.src:3:1", "Fake"].map(String::from),
+            ["warning", "odd tool", "tool.src:1:6", "checker"].map(String::from),
+            [
+                "note".to_owned(),
+                "consider this".to_owned(),
+                format!("{}:2:2", outside.display()),
+                "checker".to_owned()
+            ],
+        ]
+    );
+    assert_eq!(table.rows[2].tone, Tone::Muted);
+
+    // The open document is revealed in place at the line and column.
+    platform
+        .view_event(&view(VIEW_PROBLEMS), ViewEvent::RowSelect(1))
+        .unwrap();
+    assert_eq!(platform.shell().documents().len(), 2);
+    assert_eq!(
+        platform.shell().active_document().unwrap().id,
+        sessions[0].0
+    );
+    let source = match platform.document_content(sessions[0].0) {
+        Some(ViewContent::Source(source)) => source,
+        other => panic!("not source: {other:?}"),
+    };
+    assert_eq!(revealed(&source), Some(TextPoint::new(1, 6)));
+    assert_eq!(problems(&platform).selected, Some(1));
+
+    // Closing a document removes its diagnostics from the list.
+    platform.close_document(sessions[1].0);
+    assert_eq!(problems(&platform).rows.len(), 2);
 }
 
 #[test]
@@ -713,7 +808,9 @@ fn reopening_a_diagnostic_after_closing_its_source_preserves_the_location() {
             |platform| matches!(platform.document_content(platform.shell().documents()[0].id), Some(ViewContent::Source(text)) if !text.text.is_empty()),
         );
         match platform.document_content(platform.shell().documents()[0].id) {
-            Some(ViewContent::Source(text)) => assert_eq!(text.reveal_line, Some(3)),
+            Some(ViewContent::Source(text)) => {
+                assert_eq!(revealed(&text), Some(TextPoint::new(3, 1)))
+            }
             other => panic!("unexpected source: {other:?}"),
         }
         let buffer = match platform.document_content(platform.shell().documents()[0].id) {

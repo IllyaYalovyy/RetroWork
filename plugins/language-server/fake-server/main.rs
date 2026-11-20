@@ -9,7 +9,12 @@
 //! - `fake/echo` with its parameters;
 //! - `fake/held` only when the next `textDocument/didOpen`, `didChange` or
 //!   `didClose` arrives, with that message's version. Cancellation is logged
-//!   but does not answer.
+//!   but does not answer;
+//! - `fake/publish` by publishing its parameters as diagnostics, then with
+//!   `null`;
+//! - `textDocument/definition`, `textDocument/references` and
+//!   `textDocument/documentSymbol` with the value of that method in the JSON
+//!   object of the `--answers` file, read when the request arrives, or `null`.
 //!
 //! Options change that behaviour:
 //!
@@ -32,9 +37,17 @@
 //! - `--close-input-on-held`: after the first `fake/held`, replace this program
 //!   with one that reads nothing and never exits: the process keeps its id and
 //!   its output, and its input is closed;
-//! - `--pid-file FILE`: write the process id to FILE at start.
+//! - `--pid-file FILE`: write the process id to FILE at start;
+//! - `--answers FILE`: the answers to navigation requests;
+//! - `--defer-answers`: hold navigation answers like `fake/held`;
+//! - `--diagnose`: publish diagnostics for every opened or changed text, with
+//!   its version: an error for each `bad` and a warning for each `meh`;
+//! - `--utf32`: count columns in characters instead of UTF-16 units;
+//! - `--pull`: answer `textDocument/diagnostic` with the diagnostics
+//!   `--diagnose` would publish for the latest text of the document.
 
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions},
     io::{self, BufReader, Write},
     path::Path,
@@ -65,6 +78,11 @@ struct Options {
     close_input_on_held: bool,
     input_closed: bool,
     pid_file: Option<String>,
+    answers: Option<String>,
+    defer_answers: bool,
+    diagnose: bool,
+    utf32: bool,
+    pull: bool,
 }
 
 fn options() -> Options {
@@ -88,6 +106,11 @@ fn options() -> Options {
             "--close-input-on-held" => options.close_input_on_held = true,
             "--input-closed" => options.input_closed = true,
             "--pid-file" => options.pid_file = args.next(),
+            "--answers" => options.answers = args.next(),
+            "--defer-answers" => options.defer_answers = true,
+            "--diagnose" => options.diagnose = true,
+            "--utf32" => options.utf32 = true,
+            "--pull" => options.pull = true,
             other => panic!("unknown option {other}"),
         }
     }
@@ -135,7 +158,49 @@ fn initialize_result(options: &Options) -> Value {
     } else {
         json!(1)
     };
-    json!({ "capabilities": { "textDocumentSync": sync } })
+    let encoding = if options.utf32 { "utf-32" } else { "utf-16" };
+    let mut capabilities = json!({ "textDocumentSync": sync, "positionEncoding": encoding });
+    if options.pull {
+        capabilities["diagnosticProvider"] =
+            json!({ "interFileDependencies": false, "workspaceDiagnostics": false });
+    }
+    json!({ "capabilities": capabilities })
+}
+
+/// The scripted answer to a navigation request.
+fn navigation_answer(options: &Options, method: &str) -> Value {
+    let answers = (options.answers.as_ref())
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    answers.get(method).cloned().unwrap_or(Value::Null)
+}
+
+/// Diagnostics for every `bad` (an error) and `meh` (a warning) in `text`.
+fn diagnose(text: &str, utf32: bool) -> Vec<Value> {
+    let mut diagnostics = Vec::new();
+    for (line, content) in text.lines().enumerate() {
+        for (word, severity) in [("bad", 1), ("meh", 2)] {
+            for (byte, _) in content.match_indices(word) {
+                let before = &content[..byte];
+                let column = if utf32 {
+                    before.chars().count()
+                } else {
+                    before.encode_utf16().count()
+                };
+                diagnostics.push(json!({
+                    "range": {
+                        "start": { "line": line, "character": column },
+                        "end": { "line": line, "character": column + 3 },
+                    },
+                    "severity": severity,
+                    "source": "fake-check",
+                    "message": format!("`{word}` found"),
+                }));
+            }
+        }
+    }
+    diagnostics
 }
 
 /// Becomes a program that holds the output open and never reads, keeping
@@ -170,6 +235,8 @@ fn main() {
     }));
     let mut input = BufReader::new(io::stdin().lock());
     let mut held: Vec<RequestId> = Vec::new();
+    let mut deferred: Vec<(RequestId, String)> = Vec::new();
+    let mut texts: HashMap<String, String> = HashMap::new();
     let shut_down = Arc::new(AtomicBool::new(false));
     while let Some(message) = Message::read(&mut input).expect("a valid message") {
         log.record(&serde_json::to_value(&message).unwrap());
@@ -196,6 +263,37 @@ fn main() {
                 "fake/echo" => send(Response::new_ok(request.id, request.params)),
                 "fake/held" if options.close_input_on_held => close_input(),
                 "fake/held" => held.push(request.id),
+                "textDocument/diagnostic" => {
+                    let uri = request.params["textDocument"]["uri"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let text = texts.get(uri).map_or("", String::as_str);
+                    let items = diagnose(text, options.utf32);
+                    send(Response::new_ok(
+                        request.id,
+                        json!({ "kind": "full", "items": items }),
+                    ));
+                }
+                "fake/publish" => {
+                    send(Notification::new(
+                        "textDocument/publishDiagnostics".into(),
+                        request.params,
+                    ));
+                    send(Response::new_ok(request.id, Value::Null));
+                }
+                "textDocument/definition"
+                | "textDocument/references"
+                | "textDocument/documentSymbol"
+                    if options.defer_answers =>
+                {
+                    deferred.push((request.id, request.method));
+                }
+                "textDocument/definition"
+                | "textDocument/references"
+                | "textDocument/documentSymbol" => send(Response::new_ok(
+                    request.id,
+                    navigation_answer(&options, &request.method),
+                )),
                 _ => send(Response::new_err(
                     request.id,
                     ErrorCode::MethodNotFound as i32,
@@ -233,9 +331,28 @@ fn main() {
                     std::process::exit(3);
                 }
                 "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
-                    let version = notification.params["textDocument"]["version"].clone();
+                    let document = &notification.params["textDocument"];
+                    let version = document["version"].clone();
                     for id in held.drain(..) {
                         send(Response::new_ok(id, json!({ "version": version })));
+                    }
+                    for (id, method) in deferred.drain(..) {
+                        send(Response::new_ok(id, navigation_answer(&options, &method)));
+                    }
+                    let text = (document["text"].as_str())
+                        .or_else(|| notification.params["contentChanges"][0]["text"].as_str());
+                    if let (Some(uri), Some(text)) = (document["uri"].as_str(), text) {
+                        texts.insert(uri.to_owned(), text.to_owned());
+                    }
+                    if let (true, Some(text)) = (options.diagnose, text) {
+                        send(Notification::new(
+                            "textDocument/publishDiagnostics".into(),
+                            json!({
+                                "uri": document["uri"],
+                                "version": version,
+                                "diagnostics": diagnose(text, options.utf32),
+                            }),
+                        ));
                     }
                 }
                 "exit" => {

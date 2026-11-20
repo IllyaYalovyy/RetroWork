@@ -623,7 +623,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{TextModel, ViewContent};
+    use crate::model::{TextModel, TextPoint, ViewContent};
 
     struct Blank;
     impl ViewProvider for Blank {
@@ -719,36 +719,52 @@ mod tests {
             revision: 1,
         }))));
         shell.documents[0].provider = guard.clone();
-        shell.discard_then(id, ViewEvent::RevealLine(3)).unwrap();
+        shell
+            .discard_then(id, ViewEvent::Reveal(TextPoint::new(3, 1)))
+            .unwrap();
         let cancelled = shell.take_discard_request().unwrap();
         shell.answer_discard(cancelled, false);
         shell.answer_discard(cancelled, true);
         assert!(shell.requests.is_empty());
-        shell.discard_then(id, ViewEvent::RevealLine(4)).unwrap();
+        shell
+            .discard_then(id, ViewEvent::Reveal(TextPoint::new(4, 1)))
+            .unwrap();
         let stale = shell.take_discard_request().unwrap();
         *guard.0.borrow_mut() = Err(crate::CloseError::Unsaved { revision: 2 });
         shell.answer_discard(stale, true);
         assert!(shell.requests.is_empty());
-        shell.discard_then(id, ViewEvent::RevealLine(5)).unwrap();
+        shell
+            .discard_then(id, ViewEvent::Reveal(TextPoint::new(5, 1)))
+            .unwrap();
         let current = shell.take_discard_request().unwrap();
         shell.answer_discard(stale, true);
         shell.activate_document(1);
         shell.answer_discard(current, true);
         assert!(
-            matches!(shell.requests.pop_front(), Some(ShellRequest::DocumentEvent { document, event: ViewEvent::RevealLine(5) }) if document == id)
+            matches!(shell.requests.pop_front(), Some(ShellRequest::DocumentEvent { document, event: ViewEvent::Reveal(TextPoint { line: 5, column: 1 }) }) if document == id)
         );
         assert_eq!(shell.documents.len(), 2);
         shell.answer_discard(current, true);
         assert!(shell.requests.is_empty());
         *guard.0.borrow_mut() = Err(crate::CloseError::Blocked("Working".into()));
-        assert!(shell.discard_then(id, ViewEvent::RevealLine(6)).is_err());
-        *guard.0.borrow_mut() = Ok(());
-        shell.discard_then(id, ViewEvent::RevealLine(7)).unwrap();
         assert!(
-            matches!(shell.requests.pop_front(), Some(ShellRequest::DocumentEvent { document, event: ViewEvent::RevealLine(7) }) if document == id)
+            shell
+                .discard_then(id, ViewEvent::Reveal(TextPoint::new(6, 1)))
+                .is_err()
+        );
+        *guard.0.borrow_mut() = Ok(());
+        shell
+            .discard_then(id, ViewEvent::Reveal(TextPoint::new(7, 1)))
+            .unwrap();
+        assert!(
+            matches!(shell.requests.pop_front(), Some(ShellRequest::DocumentEvent { document, event: ViewEvent::Reveal(TextPoint { line: 7, column: 1 }) }) if document == id)
         );
         shell.close_document(0);
-        assert!(shell.discard_then(id, ViewEvent::RevealLine(8)).is_err());
+        assert!(
+            shell
+                .discard_then(id, ViewEvent::Reveal(TextPoint::new(8, 1)))
+                .is_err()
+        );
     }
 
     #[test]

@@ -7,7 +7,8 @@ use crate::{
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentFactory, DocumentId, Inbox, ModuleResource, NativeValue,
-    OpenedDocument, ResourceChange, Shell, SourceModel, Tone, ViewContent, ViewEvent, ViewProvider,
+    OpenedDocument, ResourceChange, Reveal, Shell, SourceModel, Tone, ViewContent, ViewEvent,
+    ViewProvider,
     document_file::{self, Disk, DocumentFile},
     document_session::{
         DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent,
@@ -464,7 +465,9 @@ struct SourceDocument {
     delivery: Arc<Delivery>,
     text: RefCell<Arc<str>>,
     hint: RefCell<String>,
-    line: Cell<Option<usize>>,
+    reveal: Cell<Option<Reveal>>,
+    /// Numbers reveal requests, so a repeated request moves the cursor again.
+    serial: Cell<u64>,
     editing: RefCell<Option<DocumentSession>>,
     sender: Weak<mpsc::SyncSender<Job>>,
     monitor: Monitor,
@@ -481,7 +484,8 @@ impl SourceDocument {
             delivery: Arc::new(Mutex::new(None)),
             text: RefCell::new(Arc::from("")),
             hint: RefCell::new(LOADING.into()),
-            line: Cell::new(None),
+            reveal: Cell::new(None),
+            serial: Cell::new(0),
             editing: RefCell::new(None),
             sender,
             monitor,
@@ -506,7 +510,7 @@ impl SourceDocument {
                     let text = file.text();
                     session.reload(file, revision)?;
                     *self.text.borrow_mut() = text;
-                    self.line.set(None);
+                    self.reveal.set(None);
                     Ok(())
                 });
                 match result {
@@ -552,7 +556,7 @@ impl ViewProvider for SourceDocument {
             text: lines,
             language: path.as_deref().and_then(language),
             editing,
-            reveal_line: self.line.get(),
+            reveal: self.reveal.get(),
             message: self.hint.borrow().clone(),
         })
     }
@@ -569,8 +573,10 @@ impl ViewProvider for SourceDocument {
             .map_or(Ok(()), DocumentSession::can_close)
     }
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        if let ViewEvent::RevealLine(line) = event {
-            self.line.set(Some(line));
+        if let ViewEvent::Reveal(point) = event {
+            let serial = self.serial.get() + 1;
+            self.serial.set(serial);
+            self.reveal.set(Some(Reveal { point, serial }));
         } else if let ViewEvent::Native(event) = event {
             if let Some(Reload(document)) = event.get::<Reload>() {
                 return self.reload(*document, cx);
@@ -665,7 +671,7 @@ impl SourceDocument {
         ) {
             // A new text identity makes editors show the recovered session text.
             *self.text.borrow_mut() = Arc::from(recovered.text.to_string());
-            self.line.set(None);
+            self.reveal.set(None);
         }
         let (message, tone) = match outcome {
             Ok(RecoveryOutcome::Restored) => (
@@ -738,7 +744,7 @@ impl SourceDocument {
             Observed::Stale => return self.monitor.recheck(),
             Observed::Refreshed(text) => {
                 *self.text.borrow_mut() = text;
-                self.line.set(None);
+                self.reveal.set(None);
                 (
                     format!("Reloaded {}: it changed on disk", path.display()),
                     Tone::Info,

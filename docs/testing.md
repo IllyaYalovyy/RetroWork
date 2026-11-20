@@ -15,8 +15,8 @@ another.
 | Projects contract tests | `plugins/projects/tests/projects.rs` | platform API, shell-script provider | Opening, failures, scope, task states, bounded output, diagnostics to source lines, cancellation. |
 | Cargo tests | `plugins/cargo/tests/cargo.rs` | platform API, real `cargo` | Discovery, build, run, test and diagnostics on copies of `fixtures/projects`, offline. |
 | Ninja tests | `plugins/ninja/tests/ninja.rs` | platform API, real `ninja` and C compiler | Discovery, shared actions, custom Clean, missing targets and invalid options. |
-| Language server tests | `plugins/language-server/tests/language_server.rs` | platform API, scripted fake server | Start-up parameters, document versions, Save As, close, requests, cancellation, outdated and restarted answers, crashes, start failures, a server that stops reading, shutdown. |
-| Rust tests | `plugins/rust/tests/rust.rs` | platform API, real `rust-analyzer` | Unsaved edits reach rust-analyzer before and after a restart; after shutdown it has been stopped and reaped. |
+| Language server tests | `plugins/language-server/tests/language_server.rs` | platform API, scripted fake server | Start-up parameters, document versions, Save As, close, requests, cancellation, outdated and restarted answers, crashes, start failures, a server that stops reading, shutdown; diagnostics with UTF-16 columns, stale, foreign, unversioned and excess diagnostics, and diagnostics after restart and Save As; definitions in another project and in the open document, references, nested and flat symbols, outdated results, withdrawn and outdated searches, invalid answers and availability; a closed `.rs` file in another project, with a non-BMP character before the target, opens at the exact character column from a UTF-16 server and its listed result is refused after a same-length rewrite that keeps the modification time; version 1 diagnostics delivered after version 2 was sent reach neither the session nor Problems, and a server that offers pulls is asked for current ones; an empty answer replaces listed results. Unit tests in `navigation.rs` deliver a queued cursor move after an edit, a close and a rename, and expect a refusal without reopening the old file; they also deliver read results after the asking document was edited, renamed or closed and expect no rows and no opened target. `files.rs` supersedes a blocked job three times with a controlled reader and expects one look at a time, the old job stopped and only the newest delivered, and a cancelled job stops without a newer one. With that reader, `navigation.rs` holds the look at a linked definition while the UI runs another command, then expects the linked file's document at the exact column; it starts a symbols search while a references search waits on its first file, then expects the second file never read and only the symbols listed; and it edits and saves an open definition target while the worker is held, then expects the cursor not moved and the listed result refused, after an unchanged target was revealed at its exact document, line and column. `crates/testkit/src/evidence.rs` removes single checkpoint files, report entries and outcomes from a complete bundle and expects each to fail the evidence check. A definition reached through a symlink opens the linked file's document at the exact column, also when it is already open. |
+| Rust tests | `plugins/rust/tests/rust.rs` | platform API, real `rust-analyzer` | Unsaved edits reach rust-analyzer before and after a restart; after shutdown it has been stopped and reaped. An unresolved module is reported as an error at its place; the definition of a function in another package opens there, its references and the document's symbols are listed. |
 | Headless GPUI | `crates/testkit/tests/headless.rs` | GPUI test platform events | The real `Workbench` with real layout, hit testing, focus and key dispatch. Nothing is drawn to a screen. |
 | Native E2E | `retrowork-e2e` (`cargo run -p retrowork-testkit --bin retrowork-e2e`) | X server events from XTEST | The demo executable in a real window on a private X server: platform input layer, rendering, process plugin, Cargo/Ninja projects, persistence across restart. |
 | Injected E2E | `retrowork-e2e --input injected` | GPUI event dispatch inside the running app | Same scenarios without the X input layer. Diagnostic only; not part of the gate. |
@@ -204,6 +204,23 @@ native `rust-analyzer-lifecycle` scenario opens the workspace fixture's
 document, restarts it through the Tools menu with XTEST input and waits until
 it is Ready again with the document reopened.
 
+`scenarios::diagnose_and_navigate_rust` runs with real rust-analyzer in both
+drivers: natively as the `rust-analyzer-diagnostics-and-navigation` scenario
+with XTEST input, and headlessly on a copy of the workspace fixture. It types
+`mod missing;`, waits for the error in the editor's `doc.diagnostics` element
+and in Problems, and clicks the problem to move the cursor to it. It moves the
+cursor onto `greeter::greeting` with the arrow keys, presses F12 and expects
+the greeter package's `lib.rs` at line 1, column 8. From there Go > Find
+References lists the call in the unsaved `main.rs` as outdated, because the
+greeter's server has not seen the edit, and clicking it is refused;
+Shift+F12 in `main.rs` lists the current call and declaration, and clicking
+each opens its place. Go > Go to Definition, Ctrl+Shift+O and Go > Document
+Symbols are used too; a symbol whose file is then edited is refused. Waits
+for rust-analyzer ask again while it answers with less than expected, for up
+to a minute. Checkpoints keep a screenshot, the semantic snapshot and the
+trace at each step. With dropped keyboard input the headless run must fail at
+the cursor check after typing.
+
 ## Projects in UI tests
 
 Project scenarios run only natively, because they need real processes and
@@ -225,7 +242,8 @@ runner also drops keyboard input while opening a project. A fifth control
 captures old counter pixels, changes the counter through actual
 input, and requires the frame check to reject those old pixels before saving
 a matching new screenshot. The rust-analyzer lifecycle scenario also runs
-with dropped pointer input. These native negative controls must all be
+with dropped pointer input, and the diagnostics and navigation scenario with
+dropped keyboard input. These native negative controls must all be
 detected. The headless suite also replaces Log Statistics with a stand-in
 whose handler does nothing or whose shortcut runs another command, and removes a package's
 menu items; the affected scenarios must fail at the expected step.

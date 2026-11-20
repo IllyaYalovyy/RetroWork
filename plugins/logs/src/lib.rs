@@ -384,7 +384,7 @@ impl ViewProvider for SourcesView {
             }
             ViewEvent::RowSelect(_)
             | ViewEvent::FilterChanged(_)
-            | ViewEvent::RevealLine(_)
+            | ViewEvent::Reveal(_)
             | ViewEvent::Native(_)
             | ViewEvent::InputSubmitted(_) => {}
         }
@@ -447,7 +447,7 @@ impl ViewProvider for LogDocumentView {
             ViewEvent::TreeSelect(_)
             | ViewEvent::TreeActivate(_)
             | ViewEvent::TreeToggle(_)
-            | ViewEvent::RevealLine(_)
+            | ViewEvent::Reveal(_)
             | ViewEvent::Native(_)
             | ViewEvent::InputSubmitted(_) => {}
         }

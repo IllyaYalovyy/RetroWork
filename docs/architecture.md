@@ -123,7 +123,8 @@ list when it quits normally.
 `plugins/projects` owns everything that is the same for every build tool:
 Import/Open/Close, portable project configuration, the logical Projects tree, the standard actions Build, Run,
 Test and Stop, one running task at a time, Build Output with the task's
-state, and Problems. Selecting a diagnostic or a target opens its file through
+state, and Problems, which also lists the diagnostics on open documents'
+editing sessions. Selecting a diagnostic or a target opens its file through
 the Editor module's `open_source`, the only part of the editor that Projects
 uses. A build tool contributes only a `ProjectProvider`, registered with the
 `ProjectRegistry` service:
@@ -310,6 +311,91 @@ request for a document with edits its server does not accept is `Outdated`
 at once. `cancel` removes the
 request and sends `$/cancelRequest`; its reply never runs. The Language
 Servers view lists each server's folder, state, open documents and restarts.
+
+### Positions
+
+The client offers servers UTF-32 columns, counted in characters like the
+editor, and falls back to the protocol's UTF-16 columns. Positions are
+converted against the document's text (`text.rs`), clamped to the text, and
+become one-based `TextPoint`s.
+
+### Diagnostics
+
+`textDocument/publishDiagnostics` reaches the UI thread as a connection event.
+The client asks servers for versioned diagnostics. Diagnostics are applied
+only for a document of the current process, under its current path, whose
+text has not changed since it was last sent, and with the version of that
+text, if they carry one. Others are stale and dropped: a delayed publication
+for version 1 never reaches a document that was sent version 2. At most 1000
+per document are kept, sorted by place, on the document's `DocumentSession`.
+That session is the one shared object both sides already hold: the workbench
+editor places the diagnostics into GPUI Kit's own `DiagnosticSet`, again after
+every edit so their offsets fall inside the text, and draws its underlines and
+hover text; Projects' Problems view lists them after the task problems. No
+module depends on another for this. A restarted or failed server's
+diagnostics are cleared; so are those of a document saved under a new name.
+
+rust-analyzer publishes diagnostics only when they change, so after a dropped
+publication it may publish nothing for the current text. A server that offers
+`textDocument/diagnostic`, as rust-analyzer does, is therefore asked for the
+diagnostics of the current text whenever a publication is dropped as older;
+the answer goes through `request`, so it too is dropped if the text changed
+meanwhile. Shown diagnostics are kept across edits until newer ones arrive
+rather than cleared at every edit, which would leave a document without the
+errors it still has.
+
+### Navigation
+
+The editor reports its cursor to the session (`DocumentSession::cursor`).
+Go to Definition, Find References and Document Symbols (`navigation.rs`) ask
+the server of the active document about it through `request`, so an answer for
+changed text is refused as outdated. A new search cancels the one still
+waiting, and a numbered search shows only its own answer. Answers are parsed
+with `lsp-types` (`Location`, `LocationLink`, nested and flat symbols), capped
+at 1000 results, and their file URIs become paths. Every answer, also an empty
+one, replaces the listed results and their selection.
+
+A result (`found.rs`) keeps the server's position and the negotiated column
+encoding; columns are counted only in the text the server had. It remembers
+what its file was when the answer arrived: open at a revision; open with
+unsaved edits that the answering server was never sent; or closed, with the
+SHA-256 of its text on disk. One worker thread (`files.rs`) looks at every
+distinct file an answer names before the results are shown: it resolves the
+path to its document identity with `document_file::identity`, as the Editor
+does, so a file reached through a link is matched with the document that
+shows it, and reads the file's digest within the Editor's size limit. The UI
+thread therefore never touches the file system for an answer. At most one
+job runs and one waits. A newer answer replaces the waiting job, and starting
+a new search cancels both, also when its own answer names no other file; the
+running job stops before its next file and delivers nothing. When the answer
+arrives, before the worker starts, the module records what each open
+document is (its path, document and revision, and whether the answering
+server had that text); a result in one of them is judged by that record, so
+a target edited, saved, renamed or closed while the worker runs is
+outdated. When the worker is done, results are shown only if the search is
+the latest and the document asked about still has the revision and path it
+had. Unsaved edits unknown to the server happen across
+Cargo packages, which have one server each, so the greeter package's server
+knows the app package's `main.rs` only from disk.
+
+A result whose document changed, closed or never had the server's text is
+marked outdated and refused when selected. A result in a closed file is
+listed with its line only. Selecting it, or a single definition there, opens
+the file through the Editor. The module, as a document observer, waits until
+the Editor has loaded the text, compares its digest with the one recorded,
+converts the position in that text, and queues the cursor move for the next
+turn, because an observer cannot change the shell. The queued move checks
+again that the same document still shows the file at the same revision, so a
+document edited, saved under another name or closed meanwhile is not moved
+and its old file is not reopened. A changed file is refused with a message.
+
+Listed paths are relative to the deepest folder holding the server's folder
+and every result's file, so rows keep the parts that tell them apart. One
+current definition in an open document opens at once; other results are
+listed in the Navigation view. Places open through the Editor module's
+`open_source`, which reuses the document already showing a file and asks it
+to reveal a `TextPoint`; a serial lets the same place be revealed again after
+the cursor moved.
 
 ## Running tools
 

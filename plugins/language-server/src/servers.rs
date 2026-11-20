@@ -13,16 +13,20 @@ use std::{
 
 use lsp_server::{ErrorCode, Notification, RequestId, Response};
 use lsp_types::{
-    ClientCapabilities, ClientInfo, DidCloseTextDocumentParams, InitializeParams, InitializeResult,
-    InitializedParams, TextDocumentClientCapabilities, TextDocumentIdentifier,
+    ClientCapabilities, ClientInfo, DiagnosticSeverity, DidCloseTextDocumentParams,
+    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentSymbolClientCapabilities,
+    GeneralClientCapabilities, GotoCapability, InitializeParams, InitializeResult,
+    InitializedParams, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    ReferenceClientCapabilities, TextDocumentClientCapabilities, TextDocumentIdentifier,
     TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
     WorkspaceFolder,
     notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
-    request::{Initialize, Request as _},
+    request::{DocumentDiagnosticRequest, Initialize, Request as _},
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, DocumentId, DocumentObserver, Inbox,
-    ModuleResource, OutputLog, Registry, Shell, Tone, document_session::DocumentSession,
+    ModuleResource, OutputLog, Registry, Severity, Shell, Tone,
+    document_session::{Diagnostic, DocumentSession},
     task::ProcessSpec,
 };
 use serde_json::Value;
@@ -30,10 +34,15 @@ use serde_json::Value;
 use crate::{
     ServerSpec,
     connection::{Connection, Event, Outgoing, Refused},
+    text::{self, Encoding},
 };
 
 /// Requests one server may have waiting for an answer. More are refused.
 pub const MAX_PENDING_REQUESTS: usize = 64;
+
+/// Diagnostics shown for one document. A server that publishes more has the
+/// rest ignored.
+pub const MAX_DIAGNOSTICS: usize = 1000;
 
 /// Where users restart a server, for error messages.
 const RESTART_HINT: &str = "Use Tools > Restart Language Servers to start it again.";
@@ -128,16 +137,21 @@ struct Accepts {
     opens: bool,
     /// `didChange`.
     changes: bool,
+    /// `textDocument/diagnostic`, which asks for the diagnostics of the
+    /// current text.
+    pulls: bool,
 }
 
 impl Accepts {
     fn from_capabilities(result: &InitializeResult) -> Self {
+        let pulls = result.capabilities.diagnostic_provider.is_some();
         match &result.capabilities.text_document_sync {
             Some(TextDocumentSyncCapability::Kind(kind)) => {
                 let text = *kind != TextDocumentSyncKind::NONE;
                 Self {
                     opens: text,
                     changes: text,
+                    pulls,
                 }
             }
             Some(TextDocumentSyncCapability::Options(options)) => Self {
@@ -145,8 +159,12 @@ impl Accepts {
                 changes: options
                     .change
                     .is_some_and(|kind| kind != TextDocumentSyncKind::NONE),
+                pulls,
             },
-            None => Self::default(),
+            None => Self {
+                pulls,
+                ..Self::default()
+            },
         }
     }
 }
@@ -161,6 +179,8 @@ struct Server {
     connection: Option<Connection>,
     pending: HashMap<RequestId, Pending>,
     accepts: Accepts,
+    /// How the current process counts columns.
+    encoding: Encoding,
     restarts: u32,
     /// Whether the user was told that the server is not reading.
     jam_reported: bool,
@@ -345,6 +365,96 @@ impl LanguageServers {
         })
     }
 
+    /// Why a request about `document` would be refused now. Busy servers
+    /// and edits not yet sent are not judged.
+    pub(crate) fn check(&self, document: DocumentId) -> Result<(), RequestError> {
+        let state = self.state.borrow();
+        let server = (state.documents.get(&document))
+            .filter(|tracked| tracked.uri.is_some())
+            .and_then(|tracked| state.servers.get(tracked.server?))
+            .ok_or(RequestError::NotServed)?;
+        match server.state {
+            ServerState::Ready if server.accepts.opens => Ok(()),
+            ServerState::Ready => Err(RequestError::NotServed),
+            _ => Err(RequestError::NotReady {
+                name: server.spec.name.clone(),
+                state: server.state.to_string(),
+            }),
+        }
+    }
+
+    /// Asks the server of `document` for the diagnostics of its current text
+    /// and shows them. An answer for text that changed meanwhile, and any
+    /// error, is dropped; the server publishes for the newer text instead.
+    fn pull(&self, shell: &Shell, document: DocumentId) {
+        let (source, encoding) = {
+            let state = self.state.borrow();
+            let Some(server) = (state.documents.get(&document))
+                .and_then(|tracked| state.servers.get(tracked.server?))
+            else {
+                return;
+            };
+            (server.spec.name.clone(), server.encoding)
+        };
+        let params = |text_document| DocumentDiagnosticParams {
+            text_document,
+            identifier: None,
+            previous_result_id: None,
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        };
+        // A refused request leaves the diagnostics to later publications.
+        let _ = self.request(
+            shell,
+            document,
+            DocumentDiagnosticRequest::METHOD,
+            |identifier| serde_json::to_value(params(identifier)).expect("parameters serialize"),
+            move |result, cx| {
+                let report = result.ok().and_then(|value| {
+                    serde_json::from_value::<DocumentDiagnosticReport>(value).ok()
+                });
+                if let (Some(DocumentDiagnosticReport::Full(report)), Some(session)) =
+                    (report, session_of(cx.shell, document))
+                {
+                    let items = report.full_document_diagnostic_report.items;
+                    show(&session, &source, encoding, items);
+                }
+            },
+        );
+    }
+
+    /// Whether the server of `origin` has the current text of `target`,
+    /// which is open with `revision`.
+    pub(crate) fn has_text(&self, origin: DocumentId, target: DocumentId, revision: u64) -> bool {
+        let state = self.state.borrow();
+        let (Some(origin), Some(target)) =
+            (state.documents.get(&origin), state.documents.get(&target))
+        else {
+            return false;
+        };
+        let Some(server) = origin.server.and_then(|index| state.servers.get(index)) else {
+            return false;
+        };
+        target.server == origin.server
+            && target.generation == server.generation
+            && target.revision == revision
+    }
+
+    /// The folder the server of `document` analyses.
+    pub(crate) fn root(&self, document: DocumentId) -> Option<PathBuf> {
+        let state = self.state.borrow();
+        let tracked = state.documents.get(&document)?;
+        Some(state.servers.get(tracked.server?)?.root.clone())
+    }
+
+    /// How the server of `document` counts columns.
+    pub(crate) fn encoding(&self, document: DocumentId) -> Encoding {
+        let state = self.state.borrow();
+        (state.documents.get(&document))
+            .and_then(|tracked| state.servers.get(tracked.server?))
+            .map_or_else(Encoding::default, |server| server.encoding)
+    }
+
     /// Withdraws a request. Its reply is dropped without running, also if the
     /// server answers later, and the server is told it may stop working on it.
     pub fn cancel(&self, request: &RequestHandle) {
@@ -423,6 +533,13 @@ impl LanguageServers {
                     format!("{}: {text}", server.spec.name),
                     if error { Tone::Error } else { Tone::Warning },
                 ),
+                Event::Diagnostics(params) => {
+                    if let Some(document) = publish(&state, index, params, cx.shell) {
+                        drop(state);
+                        self.pull(cx.shell, document);
+                        return;
+                    }
+                }
                 Event::Drained => {}
                 Event::StartTimedOut => {
                     if server.state == ServerState::Starting {
@@ -492,11 +609,13 @@ impl LanguageServers {
             if !close(state, id, output) {
                 return;
             }
-            // A document saved under a new name keeps counting versions.
+            // A document saved under a new name keeps counting versions; the
+            // diagnostics of its old name go.
             let version = state
                 .documents
                 .get(&id)
                 .map_or(0, |tracked| tracked.version);
+            clear_diagnostics(session);
             let server = self.route(state, &path, output);
             let uri = server.and_then(|_| file_uri(&path));
             state.documents.insert(
@@ -519,6 +638,10 @@ impl LanguageServers {
             return;
         };
         let server = &mut servers[index];
+        // Diagnostics of a process that stopped are no longer maintained.
+        if server.state != ServerState::Ready || tracked.generation != server.generation {
+            clear_diagnostics(session);
+        }
         if server.state != ServerState::Ready || !server.accepts.opens {
             return;
         }
@@ -567,6 +690,7 @@ impl LanguageServers {
             connection: None,
             pending: HashMap::new(),
             accepts: Accepts::default(),
+            encoding: Encoding::default(),
             restarts: 0,
             jam_reported: false,
         });
@@ -586,6 +710,76 @@ impl ModuleResource for LanguageServers {
             server.connection.take();
             server.pending.clear();
         }
+    }
+}
+
+/// Shows the diagnostics that the server at `index` published for one of
+/// its documents, if they describe the text the document has now: the
+/// process was sent the document under its current path, the document has
+/// not changed since the last text sent, and a version, if given, is the
+/// version of that text. Other diagnostics are stale and dropped.
+///
+/// Returns the document when the diagnostics were for older text and the
+/// server can be asked for current ones. A server may publish nothing
+/// more for the current text when its diagnostics did not change, so without
+/// asking the document would keep the diagnostics of an even older text.
+fn publish(
+    state: &State,
+    index: usize,
+    params: PublishDiagnosticsParams,
+    shell: &Shell,
+) -> Option<DocumentId> {
+    let server = &state.servers[index];
+    let (generation, encoding, pulls) = (server.generation, server.encoding, server.accepts.pulls);
+    let source = server.spec.name.clone();
+    let (&id, tracked) = state.documents.iter().find(|(_, tracked)| {
+        tracked.server == Some(index)
+            && tracked.generation == generation
+            && tracked.uri.as_ref() == Some(&params.uri)
+    })?;
+    let session = session_of(shell, id).filter(|session| session.path() == tracked.path)?;
+    let synced = session.revision() == tracked.revision;
+    match params.version {
+        Some(version) if version > tracked.version => return None,
+        Some(version) if version < tracked.version || !synced => return pulls.then_some(id),
+        None if !synced => return pulls.then_some(id),
+        _ => {}
+    }
+    show(&session, &source, encoding, params.diagnostics);
+    None
+}
+
+/// Puts a server's diagnostics on the session, converted to points of its
+/// text and sorted by place, at most [`MAX_DIAGNOSTICS`] of them.
+fn show(
+    session: &DocumentSession,
+    source: &str,
+    encoding: Encoding,
+    diagnostics: Vec<lsp_types::Diagnostic>,
+) {
+    let text = session.text();
+    let mut diagnostics: Vec<Diagnostic> = (diagnostics.into_iter().take(MAX_DIAGNOSTICS))
+        .map(|diagnostic| Diagnostic {
+            start: text::point(Some(&text), diagnostic.range.start, encoding),
+            end: text::point(Some(&text), diagnostic.range.end, encoding),
+            severity: match diagnostic.severity {
+                Some(DiagnosticSeverity::ERROR) | None => Severity::Error,
+                Some(DiagnosticSeverity::WARNING) => Severity::Warning,
+                Some(_) => Severity::Note,
+            },
+            message: diagnostic.message,
+            source: diagnostic.source.unwrap_or_else(|| source.to_owned()),
+        })
+        .collect();
+    // Editors and lists expect them in the order of the text.
+    diagnostics.sort_by_key(|diagnostic| (diagnostic.start, diagnostic.end));
+    session.set_diagnostics(diagnostics);
+}
+
+/// Removes a document's diagnostics, if it has any.
+fn clear_diagnostics(session: &DocumentSession) {
+    if !session.diagnostics().is_empty() {
+        session.set_diagnostics(Vec::new());
     }
 }
 
@@ -621,6 +815,7 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     server.generation = generation;
     server.state = ServerState::Starting;
     server.accepts = Accepts::default();
+    server.encoding = Encoding::default();
     server.jam_reported = false;
     let Some(root_uri) = file_uri(&server.root) else {
         fail(
@@ -718,6 +913,8 @@ fn answer(
             match result {
                 Ok(result) => {
                     server.accepts = Accepts::from_capabilities(&result);
+                    server.encoding =
+                        Encoding::chosen(result.capabilities.position_encoding.as_ref());
                     server.state = ServerState::Ready;
                     let initialized =
                         Notification::new(Initialized::METHOD.into(), InitializedParams {});
@@ -779,7 +976,26 @@ fn initialize_params(spec: &ServerSpec, root: &Path, root_uri: Uri) -> Initializ
                     will_save_wait_until: Some(false),
                     did_save: Some(false),
                 }),
+                publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
+                    version_support: Some(true),
+                    ..PublishDiagnosticsClientCapabilities::default()
+                }),
+                definition: Some(GotoCapability {
+                    dynamic_registration: Some(false),
+                    link_support: Some(true),
+                }),
+                references: Some(ReferenceClientCapabilities {
+                    dynamic_registration: Some(false),
+                }),
+                document_symbol: Some(DocumentSymbolClientCapabilities {
+                    hierarchical_document_symbol_support: Some(true),
+                    ..DocumentSymbolClientCapabilities::default()
+                }),
                 ..TextDocumentClientCapabilities::default()
+            }),
+            general: Some(GeneralClientCapabilities {
+                position_encodings: Some(Encoding::offered()),
+                ..GeneralClientCapabilities::default()
             }),
             ..ClientCapabilities::default()
         },

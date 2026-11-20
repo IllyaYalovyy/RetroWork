@@ -133,10 +133,17 @@ files. Names must be unique; a second registration of a name fails
 activation.
 
 The Language Servers module starts, synchronizes, stops and restarts the
-server. Other modules call `LanguageServers::request` with a document and a
-method, and receive the answer on the UI thread. An answer for text that
+server, shows its diagnostics in the editor and Problems, and runs Go to
+Definition, Find References and Document Symbols for it; the adapter writes no
+code for these. Other modules call `LanguageServers::request` with a document
+and a method, and receive the answer on the UI thread. An answer for text that
 changed meanwhile arrives as `RequestError::Outdated`; a cancelled request
 never answers.
+
+A tool that finds problems in an open document puts them on the document's
+editing session with `DocumentSession::set_diagnostics`. The editor underlines
+them and Problems lists them; `DocumentSession::cursor` is where the editor's
+cursor is.
 
 ## Bundled module
 
@@ -211,13 +218,14 @@ folders lazily and scopes every tree item and asynchronous result to its project
 `Shell::choose_folder(FolderRequest)` requests the system folder picker; its
 confirmation invokes the supplied command with a `directory` argument. Cancelling
 invokes no command. The platform request contains no GPUI objects.
-`ViewContent::Source(SourceModel)` carries shared text, a one-based reveal line,
-and a loading/error message. The workbench owns the editor component, cursor,
+`ViewContent::Source(SourceModel)` carries shared text, the last `Reveal`
+request (a one-based line and character column with a serial), and a
+loading/error message. The workbench owns the editor component, cursor,
 selection and scrolling, keyed by stable document ID and released on close.
 
 To open a file from a bundled module, depend on `retrowork.editor` and call
-`retrowork_editor::open_source(shell, path, line)`. It opens the file in a
+`retrowork_editor::open_source(shell, path, point)`. It opens the file in a
 source tab, or switches to the tab already showing it, and moves the cursor to
-the line. The Editor module owns that document kind and File → Save, Save As…,
+the `TextPoint`. The Editor module owns that document kind and File → Save, Save As…,
 Save All and Reload from Disk. It needs no other module, so an application
 that edits files does not have to bundle Projects.

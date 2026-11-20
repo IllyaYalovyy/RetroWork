@@ -751,7 +751,7 @@ fn document_filter_submission_keeps_workbench_shortcuts_working(cx: &mut TestApp
                 return ViewContent::Source(retrowork_platform::SourceModel {
                     editing: None,
                     text: std::sync::Arc::from(self.0.borrow().as_str()),
-                    reveal_line: None,
+                    reveal: None,
                     message: String::new(),
                     language: None,
                 });
@@ -904,7 +904,10 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
         let model = SourceModel {
             text: file.text(),
             editing: Some(DocumentSession::new(file)),
-            reveal_line: Some(1),
+            reveal: Some(retrowork_platform::Reveal {
+                point: retrowork_platform::TextPoint::new(1, 1),
+                serial: 1,
+            }),
             message: String::new(),
             language: None,
         };
@@ -977,7 +980,10 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
     let model = SourceModel {
         text: "original".into(),
         editing: Some(session.clone()),
-        reveal_line: Some(1),
+        reveal: Some(retrowork_platform::Reveal {
+            point: retrowork_platform::TextPoint::new(1, 1),
+            serial: 1,
+        }),
         message: String::new(),
         language: None,
     };
@@ -1743,4 +1749,48 @@ fn the_restart_menu_item_is_disabled_until_a_language_server_has_started(cx: &mu
     ui.click("menu.tools.restart-language-servers").unwrap();
     ui.expect_no_trace(mark, "command.executed").unwrap();
     ui.checkpoint("restart-disabled").unwrap();
+}
+
+/// The workspace fixture copied into `folder`, with `app/src/main.rs` open
+/// in a window with the editor, Projects and rust-analyzer. Returns the
+/// window and the resource of the open document.
+fn rust_window(cx: &mut TestAppContext, folder: &Path) -> (Headless, String) {
+    let fixture = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/projects/workspace"
+    ));
+    let workspace = folder.join("workspace");
+    copy_dir(fixture, &workspace);
+    let main = workspace.join("app/src/main.rs").display().to_string();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_language_server::LanguageServerModule)
+        .module(retrowork_rust::RustModule)
+        .build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        &main,
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    (Headless::launch(cx, platform), main)
+}
+
+#[gpui::test]
+fn rust_analyzer_diagnostics_and_navigation_work_through_the_controls(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = fs::canonicalize(folder.path()).unwrap();
+    let (mut driver, main) = rust_window(cx, &folder.join("working"));
+    scenarios::diagnose_and_navigate_rust(&mut Ui::new(&mut driver), &main).unwrap();
+
+    let (mut driver, main) = rust_window(cx, &folder.join("broken"));
+    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
+    expect_failure(
+        scenarios::diagnose_and_navigate_rust(&mut Ui::new(&mut broken), &main),
+        "`doc.position` to contain \"Ln 2, Col 1\"",
+    );
 }

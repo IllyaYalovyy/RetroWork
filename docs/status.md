@@ -43,8 +43,15 @@ suspended until explicitly authorized with exclusive host access.
   growing versions, and are restarted from Tools > Restart Language Servers.
   Queues and waiting requests are bounded; crashes, start failures and stuck
   servers are reported with the reason and the way to recover. Build scripts,
-  procedural macros and check-on-save are off. No editor feature uses the
-  analysis yet.
+  procedural macros and check-on-save are off.
+- rust-analyzer's diagnostics are underlined in the editor and listed in
+  Problems after the build's problems. Go to Definition (F12), Find
+  References (Shift+F12) and Document Symbols (Ctrl+Shift+O) in the new Go
+  menu act on the editor's cursor; one definition opens at once, other
+  results are listed in the Navigation view. Stale diagnostics and outdated
+  results are refused. Only native rust-analyzer diagnostics are shown: with
+  check-on-save off, errors that only `cargo check` finds appear after a
+  Build. There is no rename, completion or hover text from the server yet.
 - Documents have non-reused IDs within a platform instance. Closing another tab
   cannot redirect a retained event. Source buffers belong to open documents;
   bounded background reads and diagnostic reopen navigation are implemented.
@@ -70,6 +77,56 @@ suspended until explicitly authorized with exclusive host access.
   This establishes X-server image correspondence, not physical display timing.
 
 ## Evidence
+
+### rust-analyzer diagnostics and navigation
+
+The platform gained `TextPoint` (one-based line and character column),
+`Reveal`, `ViewEvent::Reveal` and `SourceModel::reveal` in place of the
+reveal line, `Severity` (moved from Projects, which re-exports it) and, on
+`DocumentSession`, the editor's cursor and a document's diagnostics. The
+Editor's `open_source` takes a `TextPoint`. The Language Servers module now
+depends on the Editor, negotiates UTF-32 or UTF-16 columns, asks for
+versioned diagnostics, definitions with links, references and nested
+symbols, and contributes the Go menu, its three shortcuts and the Navigation
+view. The workbench reports the cursor and hands diagnostics to GPUI Kit's
+editor, which draws them; no custom drawing was added.
+
+Results in closed files keep the server's position and are placed in the
+loaded text, so UTF-16 columns after non-BMP characters land on the right
+character. The digest of a closed file's text, read on a worker before the
+results are shown, must match the loaded text, and a queued cursor move is
+checked again against the document's identity, path and revision. Versioned
+diagnostics must match the version last sent, and servers that offer pulls
+are asked for current diagnostics after a dropped publication. Empty answers
+replace listed results, and listed paths are relative to a shared folder.
+One bounded worker resolves result paths through links like the Editor
+does and reads their digests, off the UI thread; a new search stops it
+before its next file, and results are dropped when the asking document
+changed while it worked. The full gate ends with `retrowork-evidence`, which
+fails unless the native report shows the Rust scenario passed and its
+dropped-keyboard control detected, every checkpoint the report names has its
+screenshot, snapshot and trace, the inspected checkpoints are all named, and
+the coverage summary exists; it copies them into `$KTASK_ARTIFACT_DIR` when
+set.
+
+Tests: `plugins/language-server/tests/language_server.rs` adds eleven tests
+with new fake-server options (`--diagnose`, `--utf32`, `--answers`,
+`--defer-answers`, `--pull`, `fake/publish`); `plugins/projects/tests/projects.rs` checks
+document diagnostics after task problems in Problems and their navigation;
+`plugins/rust/tests/rust.rs` checks diagnostics and cross-package navigation
+with real rust-analyzer; `crates/testkit/tests/headless.rs` runs the shared
+UI workflow with real rust-analyzer and a dropped-keyboard control; the native
+`rust-analyzer-diagnostics-and-navigation` scenario and the
+`dropped-keyboard-navigating-rust` control use XTEST input. The scenario's
+screenshots were reviewed: the underline sits under `mod missing;`, the
+Problems row names `app/src/main.rs:1:1` and rust-analyzer, and the
+Navigation rows and status messages match the semantic snapshots.
+
+The focused native run of the new scenario passed on 2026-11-20. Line
+coverage of platform, editor, projects, cargo, ninja, language-server, rust,
+logs and log-stats was 95.07% of lines (11,845 of 12,459), measured with
+`scripts/coverage.sh`; this does not measure the whole application.
+Performance tests remain suspended. No commits or pushes were made.
 
 ### rust-analyzer lifecycle and document synchronization
 

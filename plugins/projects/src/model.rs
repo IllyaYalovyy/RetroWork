@@ -159,24 +159,7 @@ pub enum Scope {
     Target { unit: String, target: String },
 }
 
-/// How serious a diagnostic is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Severity {
-    Error,
-    Warning,
-    Note,
-}
-
-impl Severity {
-    /// Name shown in the Problems view.
-    pub fn label(self) -> &'static str {
-        match self {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-            Severity::Note => "note",
-        }
-    }
-}
+pub use retrowork_platform::Severity;
 
 /// A place in a source file; line and column count from 1.
 #[derive(Clone, Debug, PartialEq, Eq)]

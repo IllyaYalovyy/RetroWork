@@ -1,6 +1,7 @@
 //! Editable snapshots with one outstanding save and an independently tracked baseline.
 
 use crate::{
+    Severity, TextPoint,
     document_file::{Disk, DocumentFile},
     recovery::RecoveredText,
 };
@@ -80,7 +81,23 @@ pub enum Observed {
     Stale,
 }
 
+/// A problem a tool found in a document's text, such as a compiler error.
+/// The range ends before `end`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub start: TextPoint,
+    pub end: TextPoint,
+    pub severity: Severity,
+    pub message: String,
+    /// The tool that reported it, such as `rust-analyzer`.
+    pub source: String,
+}
+
 /// Shared document text and save state, independent of editor views and undo engines.
+///
+/// The session also carries what editors and analysis tools share about the
+/// text: the cursor that the editor reports and the diagnostics that a tool
+/// found.
 /// Rope snapshots share storage; editing does not serialize the entire document.
 #[derive(Clone, Debug)]
 pub struct DocumentSession(Rc<RefCell<State>>);
@@ -110,6 +127,8 @@ struct State {
     accepted: Option<RecoveredText>,
     revision: u64,
     baseline: Arc<AtomicU64>,
+    cursor: TextPoint,
+    diagnostics: Rc<[Diagnostic]>,
 }
 
 /// Unsaved edits and the saved text they started from.
@@ -194,6 +213,8 @@ impl DocumentSession {
             accepted: None,
             revision: 0,
             baseline: Arc::new(AtomicU64::new(0)),
+            cursor: TextPoint::default(),
+            diagnostics: Rc::from([]),
         })))
     }
 
@@ -417,6 +438,28 @@ impl DocumentSession {
             }),
             delivery: Arc::downgrade(&state.delivery),
         })
+    }
+
+    /// Where the editor's cursor is. Starts at the beginning of the text.
+    pub fn cursor(&self) -> TextPoint {
+        self.0.borrow().cursor
+    }
+
+    /// Records where the editor's cursor is, for commands that act on it.
+    pub fn set_cursor(&self, cursor: TextPoint) {
+        self.0.borrow_mut().cursor = cursor;
+    }
+
+    /// The diagnostics last reported for the text. A new list is a new
+    /// allocation, so viewers can tell a change by identity.
+    pub fn diagnostics(&self) -> Rc<[Diagnostic]> {
+        Rc::clone(&self.0.borrow().diagnostics)
+    }
+
+    /// Replaces the diagnostics. They describe the text as it was when the
+    /// tool looked; the caller is responsible for not reporting stale ones.
+    pub fn set_diagnostics(&self, diagnostics: Vec<Diagnostic>) {
+        self.0.borrow_mut().diagnostics = Rc::from(diagnostics);
     }
 
     /// Explains why closing would lose work or interrupt a save.

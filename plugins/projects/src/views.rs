@@ -125,11 +125,11 @@ impl ViewProvider for TreeView {
                         })
                     });
                 if let Some(file) = source {
-                    retrowork_editor::open_source(cx.shell, &file, 1);
+                    retrowork_editor::open_source(cx.shell, &file, TextPoint::default());
                 }
                 Ok(())
             }
-            ViewEvent::RevealLine(_)
+            ViewEvent::Reveal(_)
             | ViewEvent::Native(_)
             | ViewEvent::RowSelect(_)
             | ViewEvent::FilterChanged(_) => Ok(()),
@@ -152,58 +152,93 @@ impl ViewProvider for OutputView {
 
 pub(super) struct ProblemsView(pub(super) Rc<ProjectWorkspace>);
 
+/// A row of the Problems view and who reported it.
+struct Problem {
+    diagnostic: Diagnostic,
+    source: String,
+}
+
 impl ProblemsView {
     fn location_text(root: &Path, location: &Location) -> String {
         let file = location.file.strip_prefix(root).unwrap_or(&location.file);
         format!("{}:{}:{}", file.display(), location.line, location.column)
     }
+
+    /// The diagnostics of the active project's last task, then those of every
+    /// open document in tab order. Task rows come first so their indices stay
+    /// put while documents open and close.
+    fn problems(&self, shell: &Shell) -> Vec<Problem> {
+        let state = self.0.state.borrow();
+        let tool = match &state.active.current {
+            Some(ProjectSession {
+                provider: Some(provider),
+                ..
+            }) => provider.name(),
+            _ => "",
+        };
+        let mut problems: Vec<Problem> = (state.active.problems.iter())
+            .map(|diagnostic| Problem {
+                diagnostic: diagnostic.clone(),
+                source: tool.to_owned(),
+            })
+            .collect();
+        for session in shell
+            .documents()
+            .iter()
+            .filter_map(|document| document.provider.session())
+        {
+            let file = session.path();
+            problems.extend(session.diagnostics().iter().map(|diagnostic| Problem {
+                diagnostic: Diagnostic {
+                    severity: diagnostic.severity,
+                    message: diagnostic.message.clone(),
+                    location: Some(Location {
+                        file: file.clone(),
+                        line: diagnostic.start.line,
+                        column: diagnostic.start.column,
+                    }),
+                },
+                source: diagnostic.source.clone(),
+            }));
+        }
+        problems
+    }
 }
 
 impl ViewProvider for ProblemsView {
-    fn content(&self, _shell: &Shell) -> ViewContent {
-        let state = self.0.state.borrow();
-        let root = match &state.active.current {
+    fn content(&self, shell: &Shell) -> ViewContent {
+        let root = match &self.0.state.borrow().active.current {
             Some(ProjectSession { project, .. }) => project.root.clone(),
             _ => PathBuf::new(),
         };
-        let rows = state
-            .active
-            .problems
-            .iter()
-            .map(|problem| TableRow {
+        let rows = (self.problems(shell).into_iter())
+            .map(|Problem { diagnostic, source }| TableRow {
+                tone: diagnostic.severity.tone(),
                 cells: vec![
-                    problem.severity.label().to_owned(),
-                    problem.message.clone(),
-                    problem
+                    diagnostic.severity.label().to_owned(),
+                    diagnostic.message,
+                    diagnostic
                         .location
                         .as_ref()
                         .map(|location| Self::location_text(&root, location))
                         .unwrap_or_default(),
+                    source,
                 ],
-                tone: match problem.severity {
-                    Severity::Error => Tone::Error,
-                    Severity::Warning => Tone::Warning,
-                    Severity::Note => Tone::Muted,
-                },
             })
             .collect();
+        let column = |title: &str, width: Option<f32>| TableColumn {
+            title: title.into(),
+            width,
+        };
         ViewContent::Table(TableModel {
             columns: vec![
-                TableColumn {
-                    title: "Severity".into(),
-                    width: Some(80.),
-                },
-                TableColumn {
-                    title: "Message".into(),
-                    width: None,
-                },
-                TableColumn {
-                    title: "Location".into(),
-                    width: Some(260.),
-                },
+                column("Severity", Some(80.)),
+                column("Message", None),
+                column("Location", Some(260.)),
+                column("Source", Some(110.)),
             ],
             rows: Rc::new(rows),
-            selected: state.active.selected_problem,
+            selected: self.0.state.borrow().active.selected_problem,
             filter: None,
             summary: String::new(),
         })
@@ -211,17 +246,13 @@ impl ViewProvider for ProblemsView {
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let ViewEvent::RowSelect(row) = event {
-            let location = {
-                let mut state = self.0.state.borrow_mut();
-                let Some(problem) = state.active.problems.get(row) else {
-                    return Ok(());
-                };
-                let location = problem.location.clone();
-                state.active.selected_problem = Some(row);
-                location
+            let Some(problem) = self.problems(cx.shell).into_iter().nth(row) else {
+                return Ok(());
             };
-            if let Some(location) = location {
-                retrowork_editor::open_source(cx.shell, &location.file, location.line);
+            self.0.state.borrow_mut().active.selected_problem = Some(row);
+            if let Some(location) = problem.diagnostic.location {
+                let point = TextPoint::new(location.line, location.column);
+                retrowork_editor::open_source(cx.shell, &location.file, point);
             }
         }
         Ok(())

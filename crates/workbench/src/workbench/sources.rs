@@ -1,5 +1,10 @@
 //! Source documents backed by the native editor's buffer, selection and undo history.
 //!
+//! The editor reports its cursor to the document's editing session, for
+//! commands that act on it, and underlines the diagnostics that the session
+//! carries. Diagnostics are placed again after every edit, so their offsets
+//! always fall inside the current text.
+//!
 //! The editor highlights a document with the Tree-sitter grammar named by its
 //! model. It reparses only the edited region, within a short budget on the UI
 //! thread and otherwise in the background, and discards a background result
@@ -7,8 +12,14 @@
 //! with it the parser, its tree and any pending parse.
 
 use super::*;
-use gpui::component::input::{Editor, EditorState, InputEditsEvent, Position, RopeExt};
-use retrowork_platform::SourceModel;
+use gpui::component::{
+    highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity},
+    input::{Editor, EditorState, InputEditsEvent, Position, RopeExt},
+};
+use retrowork_platform::{
+    Reveal, Severity, SourceModel, TextPoint,
+    document_session::{Diagnostic, DocumentSession},
+};
 use std::sync::Arc;
 
 /// Editor state retained only while its document remains open.
@@ -16,7 +27,10 @@ pub(super) struct SourceEditor {
     input: Entity<EditorState>,
     text: Arc<str>,
     language: Option<&'static str>,
-    reveal: Option<usize>,
+    reveal: Option<Reveal>,
+    /// The diagnostics in the editor and the session revision they were
+    /// placed for.
+    diagnostics: Option<(Rc<[Diagnostic]>, u64)>,
     _observation: Subscription,
     _edits: Subscription,
 }
@@ -56,7 +70,7 @@ impl Workbench {
                     }
                 },
             );
-            let observation = cx.observe_in(&input, window, move |_, input, window, cx| {
+            let observation = cx.observe_in(&input, window, move |this, input, window, cx| {
                 let state = input.read(cx);
                 let current = (
                     state.selected_range(),
@@ -66,6 +80,15 @@ impl Workbench {
                 );
                 if previous.as_ref() != Some(&current) {
                     previous = Some(current);
+                    let cursor = state.cursor_position();
+                    if let Some(session) = (this.platform.shell().document(id))
+                        .and_then(|document| document.provider.session())
+                    {
+                        session.set_cursor(TextPoint::new(
+                            cursor.line as usize + 1,
+                            cursor.character as usize + 1,
+                        ));
+                    }
                     cx.notify();
                 }
             });
@@ -74,6 +97,7 @@ impl Workbench {
                 text: Arc::from(""),
                 language: None,
                 reveal: None,
+                diagnostics: None,
                 _observation: observation,
                 _edits: edits,
             }
@@ -96,17 +120,16 @@ impl Workbench {
             editor.text = model.text.clone();
             editor.reveal = None;
         }
-        if editor.reveal != model.reveal_line {
-            if let Some(line) = model.reveal_line {
+        if editor.reveal != model.reveal {
+            if let Some(Reveal { point, .. }) = model.reveal {
                 editor.input.update(cx, |input, cx| {
-                    input.set_cursor_position(
-                        Position::new(line.saturating_sub(1) as u32, 0),
-                        window,
-                        cx,
-                    )
+                    input.set_cursor_position(editor_position(point), window, cx)
                 });
             }
-            editor.reveal = model.reveal_line;
+            editor.reveal = model.reveal;
+        }
+        if let Some(session) = &model.editing {
+            editor.show_diagnostics(session, cx);
         }
         let state = editor.input.read(cx);
         let position = state.cursor_position();
@@ -117,6 +140,23 @@ impl Workbench {
             .chars()
             .take(4096)
             .collect::<String>();
+        // One line per underlined diagnostic: severity, start and message.
+        let diagnostics = (state
+            .diagnostics()
+            .into_iter()
+            .flat_map(|shown| shown.iter()))
+        .map(|entry| {
+            let start = entry.diagnostic.range.start;
+            format!(
+                "{:?} {}:{} {}",
+                entry.diagnostic.severity,
+                start.line + 1,
+                start.character + 1,
+                entry.diagnostic.message
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
         let save = model.editing.as_ref().map(|session| session.status());
         let save_label = save.as_ref().map_or("Read-only".to_owned(), |status| {
             if status.saving {
@@ -197,10 +237,62 @@ impl Workbench {
                         Probe::new("doc.selection", Role::Text, "Selected text")
                             .value(selected)
                             .element(&self.frame),
+                    )
+                    .child(
+                        Probe::new("doc.diagnostics", Role::Text, "Diagnostics")
+                            .value(diagnostics)
+                            .element(&self.frame),
                     ),
             )
             .into_any_element()
     }
+}
+
+impl SourceEditor {
+    /// Places the session's diagnostics in the editor when they or the text
+    /// changed since they were placed. Lines past the end of the text are
+    /// moved to its last line; the editor clamps columns itself.
+    fn show_diagnostics(&mut self, session: &DocumentSession, cx: &mut Context<Workbench>) {
+        let current = (session.diagnostics(), session.revision());
+        if (self.diagnostics.as_ref()).is_some_and(|(shown, revision)| {
+            Rc::ptr_eq(shown, &current.0) && *revision == current.1
+        }) {
+            return;
+        }
+        self.input.update(cx, |input, cx| {
+            let text = input.text().clone();
+            let last = text.lines_len().saturating_sub(1);
+            let place = |point: TextPoint| {
+                let position = editor_position(point);
+                Position::new(position.line.min(last as u32), position.character)
+            };
+            if let Some(shown) = input.diagnostics_mut() {
+                shown.reset(&text);
+                shown.extend(current.0.iter().map(|diagnostic| {
+                    EditorDiagnostic::new(
+                        place(diagnostic.start)..place(diagnostic.end),
+                        diagnostic.message.clone(),
+                    )
+                    .with_severity(match diagnostic.severity {
+                        Severity::Error => DiagnosticSeverity::Error,
+                        Severity::Warning => DiagnosticSeverity::Warning,
+                        Severity::Note => DiagnosticSeverity::Info,
+                    })
+                    .with_source(diagnostic.source.clone())
+                }));
+            }
+            cx.notify();
+        });
+        self.diagnostics = Some(current);
+    }
+}
+
+/// The editor's zero-based position of a one-based point.
+fn editor_position(point: TextPoint) -> Position {
+    Position::new(
+        point.line.saturating_sub(1) as u32,
+        point.column.saturating_sub(1) as u32,
+    )
 }
 
 #[cfg(test)]
@@ -221,7 +313,7 @@ mod tests {
             ViewContent::Source(SourceModel {
                 text: self.0.clone(),
                 editing: None,
-                reveal_line: None,
+                reveal: None,
                 message: String::new(),
                 language: Some("rust"),
             })
