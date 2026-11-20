@@ -22,6 +22,7 @@ build)
     need "Rust toolchain (cargo)" "https://rustup.rs" command -v cargo
     need "rustfmt" "rustup component add rustfmt" cargo fmt --version
     need "clippy" "rustup component add clippy" cargo clippy --version
+    need "rust-analyzer for the Rust language server tests" "rustup component add rust-analyzer" rust-analyzer --version
     need "pkg-config" "Fedora: dnf install pkgconf-pkg-config | Debian: apt install pkg-config" command -v pkg-config
     need "Ninja for project integration tests" "Fedora: dnf install ninja-build | Debian: apt install ninja-build" command -v ninja
     need "C compiler and linker (cc)" "Fedora: dnf install gcc | Debian: apt install build-essential" command -v cc

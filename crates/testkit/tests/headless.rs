@@ -1606,3 +1606,141 @@ fn broken_input_fails_the_recovery_steps(cx: &mut TestAppContext) {
     );
     assert_eq!(interrupted.stored(&driver), ["recovered text"]);
 }
+
+/// Registers a language server whose program does not exist, for `.fake`
+/// files analysed with their own folder.
+struct MissingServer;
+
+impl Module for MissingServer {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(
+            "test.missing-server",
+            "Missing",
+            semver::Version::new(1, 0, 0),
+        )
+        .depends_on(Dependency::literal(
+            retrowork_language_server::MODULE_ID,
+            "^0.1",
+        ))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let servers: Rc<retrowork_language_server::LanguageServers> = cx.require_service()?;
+        servers.register(
+            cx,
+            retrowork_language_server::ServerSpec {
+                name: "missing-server".into(),
+                language_id: "fake".into(),
+                extensions: vec!["fake".into()],
+                program: "/nonexistent/retrowork-language-server".into(),
+                args: Vec::new(),
+                initialization_options: serde_json::Value::Null,
+                root: |file| file.parent().map(Path::to_path_buf),
+                start_timeout: Duration::from_secs(5),
+                install_hint: "Install it first.".into(),
+            },
+        )
+    }
+}
+
+/// A window with `source.fake` open, whose language server cannot start.
+fn missing_server_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    let path = folder.join("source.fake");
+    fs::write(&path, "text").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_language_server::LanguageServerModule)
+        .module(MissingServer)
+        .build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    Headless::launch(cx, platform)
+}
+
+/// Shows the failed server in the Language Servers view, then restarts it
+/// through the Tools menu with the pointer.
+fn restart_failed_server(ui: &mut Ui<'_>, folder: &Path) -> Outcome {
+    const TAB: &str = "dock.bottom.tab.language-server.servers";
+    const ROW: &str = "view.language-server.servers.row.0";
+    const RESTART: &str = "menu.tools.restart-language-servers";
+    let failed = "Failed: cannot be started: cannot start `/nonexistent/retrowork-language-server`: \
+                  No such file or directory (os error 2). Install it first.";
+    let row = |restarts: &str| {
+        [
+            "missing-server",
+            &folder.display().to_string(),
+            failed,
+            "0",
+            restarts,
+        ]
+        .join("\t")
+    };
+    ui.click(TAB)?;
+    ui.expect_selected(TAB, true)?;
+    // The file is read on a worker thread before its server is started.
+    ui.allowing(Duration::from_secs(10), |ui| ui.expect_text(ROW, &row("0")))?;
+    ui.checkpoint("server-failed")?;
+    let mark = ui.trace_mark()?;
+    ui.click("menu.tools")?;
+    ui.click(RESTART)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("ui.mouse_down", ""),
+            (
+                "command.executed",
+                retrowork_language_server::COMMAND_RESTART,
+            ),
+        ],
+    )?;
+    ui.expect_text(ROW, &row("1"))?;
+    ui.click("dock.bottom.tab.output")?;
+    ui.expect_output_contains("Use Tools > Restart Language Servers to start it again.")?;
+    ui.checkpoint("server-restarted")
+}
+
+#[gpui::test]
+fn a_language_server_that_cannot_start_is_listed_and_restarted_from_the_tools_menu(
+    cx: &mut TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = fs::canonicalize(folder.path()).unwrap();
+    let mut driver = missing_server_window(cx, &folder);
+    restart_failed_server(&mut Ui::new(&mut driver), &folder).unwrap();
+
+    let mut driver = missing_server_window(cx, &folder);
+    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(20));
+    expect_failure(
+        restart_failed_server(&mut Ui::new(&mut broken), &folder),
+        "`dock.bottom.tab.language-server.servers` selected = true",
+    );
+}
+
+#[gpui::test]
+fn the_restart_menu_item_is_disabled_until_a_language_server_has_started(cx: &mut TestAppContext) {
+    let platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_language_server::LanguageServerModule)
+        .module(MissingServer)
+        .build();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("menu.tools").unwrap();
+    let item = ui.visible("menu.tools.restart-language-servers").unwrap();
+    assert_eq!(
+        item.disabled_reason.as_deref(),
+        Some("No language server has started; open a file that one handles")
+    );
+    let mark = ui.trace_mark().unwrap();
+    ui.click("menu.tools.restart-language-servers").unwrap();
+    ui.expect_no_trace(mark, "command.executed").unwrap();
+    ui.checkpoint("restart-disabled").unwrap();
+}

@@ -1,0 +1,808 @@
+//! The language servers of the application: which server handles which open
+//! document, their lifecycle, and the requests waiting for an answer.
+//!
+//! Everything here runs on the UI thread. Connections do the I/O.
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    fmt,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+use lsp_server::{ErrorCode, Notification, RequestId, Response};
+use lsp_types::{
+    ClientCapabilities, ClientInfo, DidCloseTextDocumentParams, InitializeParams, InitializeResult,
+    InitializedParams, TextDocumentClientCapabilities, TextDocumentIdentifier,
+    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
+    WorkspaceFolder,
+    notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
+    request::{Initialize, Request as _},
+};
+use retrowork_platform::{
+    ActivationContext, ActivationError, CommandContext, DocumentId, DocumentObserver, Inbox,
+    ModuleResource, OutputLog, Registry, Shell, Tone, document_session::DocumentSession,
+    task::ProcessSpec,
+};
+use serde_json::Value;
+
+use crate::{
+    ServerSpec,
+    connection::{Connection, Event, Outgoing, Refused},
+};
+
+/// Requests one server may have waiting for an answer. More are refused.
+pub const MAX_PENDING_REQUESTS: usize = 64;
+
+/// Where users restart a server, for error messages.
+const RESTART_HINT: &str = "Use Tools > Restart Language Servers to start it again.";
+
+/// How a server is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerState {
+    /// Started; it has not answered `initialize` yet.
+    Starting,
+    /// Answered `initialize`; documents are kept in sync.
+    Ready,
+    /// Stopped by an error, with the reason. It stays stopped until restarted.
+    Failed(String),
+}
+
+impl fmt::Display for ServerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Starting => f.write_str("Starting"),
+            Self::Ready => f.write_str("Ready"),
+            Self::Failed(reason) => write!(f, "Failed: {reason}"),
+        }
+    }
+}
+
+/// One server, as shown to the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerStatus {
+    /// The [`ServerSpec::name`].
+    pub name: String,
+    /// The folder the server analyses.
+    pub root: PathBuf,
+    pub state: ServerState,
+    /// Open documents the current process knows about.
+    pub documents: usize,
+    /// How many times the server was restarted.
+    pub restarts: u32,
+}
+
+/// Why a request has no result.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RequestError {
+    /// No server handles the document: no server is registered for its file
+    /// type, the file is not in a folder a server analyses, the document has
+    /// no editing session, or its server does not accept document text.
+    #[error("no language server handles this document")]
+    NotServed,
+    /// The server is starting or has failed.
+    #[error("{name} is not ready: {state}")]
+    NotReady { name: String, state: String },
+    /// Too many requests are waiting, or the server is not reading.
+    #[error("{0} is busy; try again")]
+    Busy(String),
+    /// The document changed, moved or closed before the answer arrived, so the
+    /// answer describes text that no longer exists. Also returned at once when
+    /// the document has edits its server does not accept.
+    #[error("the document changed before the language server answered")]
+    Outdated,
+    /// The server stopped before it answered.
+    #[error("{0}")]
+    Stopped(String),
+    /// The server answered with an error.
+    #[error("the language server reported an error ({code}): {message}")]
+    Server { code: i32, message: String },
+}
+
+/// Receives the answer to a request on the UI thread.
+type Reply = Box<dyn FnOnce(Result<Value, RequestError>, &mut CommandContext<'_>)>;
+
+/// A request that can be cancelled with [`LanguageServers::cancel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestHandle {
+    generation: u64,
+    id: i32,
+}
+
+enum Pending {
+    Initialize,
+    /// A request about the text `revision` of `document` at `path`.
+    Request {
+        document: DocumentId,
+        path: PathBuf,
+        revision: u64,
+        reply: Reply,
+    },
+}
+
+/// The document notifications a server asked for in `initialize`.
+#[derive(Clone, Copy, Default)]
+struct Accepts {
+    /// `didOpen` and `didClose`.
+    opens: bool,
+    /// `didChange`.
+    changes: bool,
+}
+
+impl Accepts {
+    fn from_capabilities(result: &InitializeResult) -> Self {
+        match &result.capabilities.text_document_sync {
+            Some(TextDocumentSyncCapability::Kind(kind)) => {
+                let text = *kind != TextDocumentSyncKind::NONE;
+                Self {
+                    opens: text,
+                    changes: text,
+                }
+            }
+            Some(TextDocumentSyncCapability::Options(options)) => Self {
+                opens: options.open_close == Some(true),
+                changes: options
+                    .change
+                    .is_some_and(|kind| kind != TextDocumentSyncKind::NONE),
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+/// One server for one root folder, across restarts.
+struct Server {
+    spec: Rc<ServerSpec>,
+    root: PathBuf,
+    /// Identifies the current process. Events of an earlier one are ignored.
+    generation: u64,
+    state: ServerState,
+    connection: Option<Connection>,
+    pending: HashMap<RequestId, Pending>,
+    accepts: Accepts,
+    restarts: u32,
+    /// Whether the user was told that the server is not reading.
+    jam_reported: bool,
+}
+
+impl Server {
+    /// Queues `message`, telling the user once if the server is not reading.
+    /// A closing connection refuses silently; its end is reported separately.
+    fn send(&mut self, message: Outgoing, output: &OutputLog) -> bool {
+        let Some(connection) = &self.connection else {
+            return false;
+        };
+        let result = connection.send(message);
+        if result.is_ok() {
+            self.jam_reported = false;
+        } else if result == Err(Refused::Full) && !self.jam_reported {
+            self.jam_reported = true;
+            output.append(
+                format!(
+                    "{} for {} is not reading its input; document changes are sent when it catches up.",
+                    self.spec.name,
+                    self.root.display()
+                ),
+                Tone::Warning,
+            );
+        }
+        result.is_ok()
+    }
+
+    fn label(&self) -> String {
+        format!("{} for {}", self.spec.name, self.root.display())
+    }
+}
+
+/// An open document and what its server has been told about it.
+struct Tracked {
+    path: PathBuf,
+    /// The server that handles it; `None` if none does.
+    server: Option<usize>,
+    uri: Option<Uri>,
+    /// The process that received the text, or 0 before any did.
+    generation: u64,
+    /// The last version sent. Versions only grow.
+    version: i32,
+    /// The session revision of the text that was sent.
+    revision: u64,
+}
+
+#[derive(Default)]
+struct State {
+    servers: Vec<Server>,
+    documents: HashMap<DocumentId, Tracked>,
+    next_request: i32,
+    next_generation: u64,
+    closed: bool,
+}
+
+/// The language servers of the application, offered as a service.
+///
+/// Adapters register a [`ServerSpec`] with [`Self::register`]. When a
+/// document with an editing session is open whose file a spec handles, the
+/// server for the file's root folder is started, and the document's text is
+/// sent to it whenever it changes: full text, with a version that grows with
+/// every change. Read-only documents have no session and are not sent.
+pub struct LanguageServers {
+    specs: Registry<Rc<ServerSpec>>,
+    inbox: Inbox,
+    state: RefCell<State>,
+}
+
+impl LanguageServers {
+    pub(crate) fn new(cx: &ActivationContext<'_>) -> Self {
+        Self {
+            specs: Registry::new(cx.module().clone()),
+            inbox: cx.inbox(),
+            state: RefCell::default(),
+        }
+    }
+
+    /// Adds a server for documents that `spec` handles. The registering module
+    /// must depend on this one; its spec is removed when it stops.
+    pub fn register(
+        &self,
+        cx: &mut ActivationContext<'_>,
+        spec: ServerSpec,
+    ) -> Result<(), ActivationError> {
+        let name = spec.name.clone();
+        self.specs.register(cx, &name, Rc::new(spec))
+    }
+
+    /// Every server started so far, in the order they started.
+    pub fn servers(&self) -> Vec<ServerStatus> {
+        let state = self.state.borrow();
+        let documents = |index: usize, generation: u64| {
+            state
+                .documents
+                .values()
+                .filter(|tracked| tracked.server == Some(index) && tracked.generation == generation)
+                .count()
+        };
+        state
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(index, server)| ServerStatus {
+                name: server.spec.name.clone(),
+                root: server.root.clone(),
+                state: server.state.clone(),
+                documents: documents(index, server.generation),
+                restarts: server.restarts,
+            })
+            .collect()
+    }
+
+    /// Sends `method` to the server of `document` once it has the document's
+    /// current text. `params` builds the parameters from the document's
+    /// identifier. `reply` runs on the UI thread with the result, an error,
+    /// or [`RequestError::Outdated`] if the document changed meanwhile; it
+    /// never runs for a cancelled request.
+    pub fn request(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+        method: &str,
+        params: impl FnOnce(TextDocumentIdentifier) -> Value,
+        reply: impl FnOnce(Result<Value, RequestError>, &mut CommandContext<'_>) + 'static,
+    ) -> Result<RequestHandle, RequestError> {
+        self.documents_changed(shell);
+        let session = session_of(shell, document).ok_or(RequestError::NotServed)?;
+        let mut state = self.state.borrow_mut();
+        let id = next_request(&mut state);
+        let State {
+            servers, documents, ..
+        } = &mut *state;
+        let tracked = documents.get(&document).ok_or(RequestError::NotServed)?;
+        let (Some(index), Some(uri)) = (tracked.server, tracked.uri.clone()) else {
+            return Err(RequestError::NotServed);
+        };
+        let server = &mut servers[index];
+        if server.state == ServerState::Ready && !server.accepts.opens {
+            return Err(RequestError::NotServed);
+        }
+        if server.state != ServerState::Ready {
+            return Err(RequestError::NotReady {
+                name: server.spec.name.clone(),
+                state: server.state.to_string(),
+            });
+        }
+        let revision = session.revision();
+        if tracked.revision != revision && !server.accepts.changes {
+            // The server only knows the text the document was opened with.
+            return Err(RequestError::Outdated);
+        }
+        // The text did not fit in the queue, or too many requests wait.
+        if tracked.generation != server.generation
+            || tracked.revision != revision
+            || server.pending.len() >= MAX_PENDING_REQUESTS
+        {
+            return Err(RequestError::Busy(server.spec.name.clone()));
+        }
+        let path = tracked.path.clone();
+        let request = lsp_server::Request::new(
+            RequestId::from(id),
+            method.to_owned(),
+            params(TextDocumentIdentifier { uri }),
+        );
+        if !server.send(Outgoing::Message(request.into()), shell.output()) {
+            return Err(RequestError::Busy(server.spec.name.clone()));
+        }
+        server.pending.insert(
+            RequestId::from(id),
+            Pending::Request {
+                document,
+                path,
+                revision,
+                reply: Box::new(reply),
+            },
+        );
+        Ok(RequestHandle {
+            generation: server.generation,
+            id,
+        })
+    }
+
+    /// Withdraws a request. Its reply is dropped without running, also if the
+    /// server answers later, and the server is told it may stop working on it.
+    pub fn cancel(&self, request: &RequestHandle) {
+        let mut state = self.state.borrow_mut();
+        let Some(server) =
+            (state.servers.iter_mut()).find(|server| server.generation == request.generation)
+        else {
+            return;
+        };
+        if server
+            .pending
+            .remove(&RequestId::from(request.id))
+            .is_some()
+        {
+            let cancel = Notification::new(
+                Cancel::METHOD.into(),
+                lsp_types::CancelParams {
+                    id: lsp_types::NumberOrString::Number(request.id),
+                },
+            );
+            if let Some(connection) = &server.connection {
+                // Best effort: the reply is dropped whether or not this arrives.
+                let _ = connection.send(Outgoing::Message(cancel.into()));
+            }
+        }
+    }
+
+    /// Restarts every server: the running process is stopped, its waiting
+    /// requests end with [`RequestError::Stopped`], and a new process gets the
+    /// open documents again.
+    pub(crate) fn restart(&self, cx: &mut CommandContext<'_>) {
+        let mut replies = Vec::new();
+        {
+            let mut state = self.state.borrow_mut();
+            for index in 0..state.servers.len() {
+                let reason = format!("{} was restarted", state.servers[index].label());
+                replies.extend(stop(&mut state.servers[index], &reason));
+                state.servers[index].restarts += 1;
+                start(&mut state, index, &self.inbox, cx.shell.output());
+            }
+        }
+        cx.shell.set_status("Restarting language servers");
+        finish(replies, cx);
+    }
+
+    /// Whether any server has been started, for the restart command.
+    pub(crate) fn any(&self) -> bool {
+        !self.state.borrow().servers.is_empty()
+    }
+
+    /// Applies an event of the process with `generation`. Events of an earlier
+    /// process of a restarted server are ignored. Events arrive in the
+    /// background, so they report to the Output and the Language Servers view
+    /// and leave the status bar to the user's own actions.
+    pub(crate) fn handle(&self, generation: u64, event: Event, cx: &mut CommandContext<'_>) {
+        let mut replies = Vec::new();
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(index) =
+                (state.servers.iter()).position(|server| server.generation == generation)
+            else {
+                return;
+            };
+            let server = &mut state.servers[index];
+            let output = cx.shell.output();
+            match event {
+                Event::Response(response) => {
+                    if let Some(reply) = answer(server, response, cx.shell, output) {
+                        drop(state);
+                        let (reply, result) = reply;
+                        reply(result, cx);
+                        return;
+                    }
+                }
+                Event::Message { error, text } => output.append(
+                    format!("{}: {text}", server.spec.name),
+                    if error { Tone::Error } else { Tone::Warning },
+                ),
+                Event::Drained => {}
+                Event::StartTimedOut => {
+                    if server.state == ServerState::Starting {
+                        let reason = format!(
+                            "did not finish starting within {:?}",
+                            server.spec.start_timeout
+                        );
+                        replies = fail(server, &reason, output);
+                    }
+                }
+                Event::Exited(how) => {
+                    if server.connection.is_some() {
+                        replies = fail(server, &format!("stopped unexpectedly: {how}"), output);
+                    }
+                }
+            }
+        }
+        finish(replies, cx);
+    }
+}
+
+impl DocumentObserver for LanguageServers {
+    /// Starts servers for new documents and sends each server the text of its
+    /// documents that opened, changed or closed since the last turn. Text that
+    /// does not fit in a full queue is sent in a later turn, with the latest
+    /// text.
+    fn documents_changed(&self, shell: &Shell) {
+        let mut state = self.state.borrow_mut();
+        if state.closed {
+            return;
+        }
+        let mut open = HashSet::new();
+        for document in shell.documents() {
+            let Some(session) = document.provider.session() else {
+                continue;
+            };
+            open.insert(document.id);
+            self.sync(&mut state, document.id, &session, shell.output());
+        }
+        let gone: Vec<DocumentId> = (state.documents.keys())
+            .filter(|id| !open.contains(id))
+            .copied()
+            .collect();
+        for document in gone {
+            if close(&mut state, document, shell.output()) {
+                state.documents.remove(&document);
+            }
+        }
+    }
+}
+
+impl LanguageServers {
+    /// Brings the server of one document up to date with its session.
+    fn sync(
+        &self,
+        state: &mut State,
+        id: DocumentId,
+        session: &DocumentSession,
+        output: &OutputLog,
+    ) {
+        let path = session.path();
+        if state
+            .documents
+            .get(&id)
+            .is_none_or(|tracked| tracked.path != path)
+        {
+            if !close(state, id, output) {
+                return;
+            }
+            // A document saved under a new name keeps counting versions.
+            let version = state
+                .documents
+                .get(&id)
+                .map_or(0, |tracked| tracked.version);
+            let server = self.route(state, &path, output);
+            let uri = server.and_then(|_| file_uri(&path));
+            state.documents.insert(
+                id,
+                Tracked {
+                    path,
+                    server: server.filter(|_| uri.is_some()),
+                    uri,
+                    generation: 0,
+                    version,
+                    revision: 0,
+                },
+            );
+        }
+        let State {
+            servers, documents, ..
+        } = state;
+        let tracked = documents.get_mut(&id).expect("tracked above");
+        let (Some(index), Some(uri)) = (tracked.server, tracked.uri.clone()) else {
+            return;
+        };
+        let server = &mut servers[index];
+        if server.state != ServerState::Ready || !server.accepts.opens {
+            return;
+        }
+        let revision = session.revision();
+        let version = tracked.version + 1;
+        let message = if tracked.generation != server.generation {
+            Outgoing::Open {
+                uri,
+                language: server.spec.language_id.clone(),
+                version,
+                text: session.text(),
+            }
+        } else if tracked.revision != revision && server.accepts.changes {
+            Outgoing::Change {
+                uri,
+                version,
+                text: session.text(),
+            }
+        } else {
+            return;
+        };
+        if server.send(message, output) {
+            tracked.version = version;
+            tracked.generation = server.generation;
+            tracked.revision = revision;
+        }
+    }
+
+    /// The server that handles `path`: the one for the root the adapter
+    /// chooses for the file, started if needed.
+    fn route(&self, state: &mut State, path: &Path, output: &OutputLog) -> Option<usize> {
+        let extension = path.extension()?.to_str()?;
+        let spec = (self.specs.values().into_iter())
+            .find(|spec| spec.extensions.iter().any(|known| known == extension))?;
+        let root = (spec.root)(path)?;
+        if let Some(index) = (state.servers.iter())
+            .position(|server| server.spec.name == spec.name && server.root == root)
+        {
+            return Some(index);
+        }
+        state.servers.push(Server {
+            spec,
+            root,
+            generation: 0,
+            state: ServerState::Starting,
+            connection: None,
+            pending: HashMap::new(),
+            accepts: Accepts::default(),
+            restarts: 0,
+            jam_reported: false,
+        });
+        let index = state.servers.len() - 1;
+        start(state, index, &self.inbox, output);
+        Some(index)
+    }
+}
+
+impl ModuleResource for LanguageServers {
+    /// Stops every server without waiting; their processes end within the
+    /// grace period of a stopping connection.
+    fn shutdown(&self) {
+        let mut state = self.state.borrow_mut();
+        state.closed = true;
+        for server in &mut state.servers {
+            server.connection.take();
+            server.pending.clear();
+        }
+    }
+}
+
+/// Tells the server that `document` closed, if it was told about it. Returns
+/// `false` if the message did not fit in the queue; try again later.
+fn close(state: &mut State, document: DocumentId, output: &OutputLog) -> bool {
+    let State {
+        servers, documents, ..
+    } = state;
+    let Some(tracked) = documents.get(&document) else {
+        return true;
+    };
+    let (Some(index), Some(uri)) = (tracked.server, tracked.uri.clone()) else {
+        return true;
+    };
+    let server = &mut servers[index];
+    if tracked.generation != server.generation || server.state != ServerState::Ready {
+        return true;
+    }
+    let params = DidCloseTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri },
+    };
+    let message = Notification::new(DidCloseTextDocument::METHOD.into(), params);
+    server.send(Outgoing::Message(message.into()), output)
+}
+
+/// Starts a new process for the server at `index`, which must have none.
+fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
+    state.next_generation += 1;
+    let generation = state.next_generation;
+    let id = RequestId::from(next_request(state));
+    let server = &mut state.servers[index];
+    server.generation = generation;
+    server.state = ServerState::Starting;
+    server.accepts = Accepts::default();
+    server.jam_reported = false;
+    let Some(root_uri) = file_uri(&server.root) else {
+        fail(
+            server,
+            "cannot be started: its folder has no file URI",
+            output,
+        );
+        return;
+    };
+    let initialize = lsp_server::Request::new(
+        id.clone(),
+        Initialize::METHOD.into(),
+        initialize_params(&server.spec, &server.root, root_uri),
+    );
+    let process =
+        ProcessSpec::new(&server.spec.program, &server.root).args(server.spec.args.iter().cloned());
+    let inbox = inbox.clone();
+    let deliver = move |event: Event| {
+        let _ = inbox.post_blocking(Box::new(move |cx| {
+            if let Some(servers) = cx.services.get::<LanguageServers>() {
+                servers.handle(generation, event, cx);
+            }
+        }));
+    };
+    match Connection::start(
+        &process,
+        initialize.into(),
+        server.spec.start_timeout,
+        deliver,
+    ) {
+        Ok(connection) => {
+            server.connection = Some(connection);
+            server.pending.insert(id, Pending::Initialize);
+            output.append(format!("Starting {}", server.label()), Tone::Muted);
+        }
+        Err(error) => {
+            let reason = format!("cannot be started: {error}. {}", server.spec.install_hint);
+            fail(server, reason.trim_end(), output);
+        }
+    }
+}
+
+/// Stops the server's process and returns the replies of its waiting
+/// requests, which end with `reason`. Run them with [`finish`].
+fn stop(server: &mut Server, reason: &str) -> Vec<(Reply, Result<Value, RequestError>)> {
+    server.connection.take();
+    server
+        .pending
+        .drain()
+        .filter_map(|(_, pending)| match pending {
+            Pending::Request { reply, .. } => {
+                Some((reply, Err(RequestError::Stopped(reason.to_owned()))))
+            }
+            Pending::Initialize => None,
+        })
+        .collect()
+}
+
+/// Stops a server because of an error and tells the user how to recover.
+fn fail(
+    server: &mut Server,
+    reason: &str,
+    output: &OutputLog,
+) -> Vec<(Reply, Result<Value, RequestError>)> {
+    let message = format!("{} {reason}. {RESTART_HINT}", server.label());
+    output.append(&message, Tone::Error);
+    server.state = ServerState::Failed(reason.to_owned());
+    stop(server, &message)
+}
+
+/// Runs replies after the service's state is released, so they may use it.
+fn finish(replies: Vec<(Reply, Result<Value, RequestError>)>, cx: &mut CommandContext<'_>) {
+    for (reply, result) in replies {
+        reply(result, cx);
+    }
+}
+
+/// Matches a response with its request. Returns the reply to run, or `None`
+/// for responses to cancelled or unknown requests and for `initialize`.
+fn answer(
+    server: &mut Server,
+    response: Response,
+    shell: &Shell,
+    output: &OutputLog,
+) -> Option<(Reply, Result<Value, RequestError>)> {
+    match server.pending.remove(&response.id)? {
+        Pending::Initialize => {
+            let result = response
+                .response_result
+                .map_err(|error| format!("refused to start: {}", error.message))
+                .and_then(|result| {
+                    serde_json::from_value::<InitializeResult>(result)
+                        .map_err(|error| format!("sent an invalid initialize result: {error}"))
+                });
+            match result {
+                Ok(result) => {
+                    server.accepts = Accepts::from_capabilities(&result);
+                    server.state = ServerState::Ready;
+                    let initialized =
+                        Notification::new(Initialized::METHOD.into(), InitializedParams {});
+                    server.send(Outgoing::Message(initialized.into()), output);
+                    if let Some(connection) = &mut server.connection {
+                        connection.started();
+                    }
+                    output.append(format!("{} is ready", server.label()), Tone::Muted);
+                }
+                Err(reason) => {
+                    // A failed start has no waiting requests.
+                    fail(server, &reason, output);
+                }
+            }
+            None
+        }
+        Pending::Request {
+            document,
+            path,
+            revision,
+            reply,
+        } => {
+            let current =
+                session_of(shell, document).map(|session| (session.revision(), session.path()));
+            // Save As keeps the revision, so the path tells a moved document apart.
+            let result = if current != Some((revision, path)) {
+                Err(RequestError::Outdated)
+            } else {
+                response.response_result.map_err(|error| match error.code {
+                    code if code == ErrorCode::ContentModified as i32 => RequestError::Outdated,
+                    code => RequestError::Server {
+                        code,
+                        message: error.message,
+                    },
+                })
+            };
+            Some((reply, result))
+        }
+    }
+}
+
+fn initialize_params(spec: &ServerSpec, root: &Path, root_uri: Uri) -> InitializeParams {
+    let name = root.file_name().map_or_else(
+        || root.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    InitializeParams {
+        process_id: Some(std::process::id()),
+        workspace_folders: Some(vec![WorkspaceFolder {
+            uri: root_uri,
+            name,
+        }]),
+        initialization_options: Some(spec.initialization_options.clone()),
+        capabilities: ClientCapabilities {
+            text_document: Some(TextDocumentClientCapabilities {
+                synchronization: Some(TextDocumentSyncClientCapabilities {
+                    dynamic_registration: Some(false),
+                    will_save: Some(false),
+                    will_save_wait_until: Some(false),
+                    did_save: Some(false),
+                }),
+                ..TextDocumentClientCapabilities::default()
+            }),
+            ..ClientCapabilities::default()
+        },
+        client_info: Some(ClientInfo {
+            name: "RetroWork".into(),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+        }),
+        ..InitializeParams::default()
+    }
+}
+
+/// A new request number. Numbers stay positive; after wrapping, the oldest
+/// requests are long answered.
+fn next_request(state: &mut State) -> i32 {
+    state.next_request = state.next_request.checked_add(1).unwrap_or(1);
+    state.next_request
+}
+
+fn session_of(shell: &Shell, document: DocumentId) -> Option<DocumentSession> {
+    shell.document(document)?.provider.session()
+}
+
+/// The `file:` URI of an absolute path.
+pub(crate) fn file_uri(path: &Path) -> Option<Uri> {
+    url::Url::from_file_path(path).ok()?.as_str().parse().ok()
+}

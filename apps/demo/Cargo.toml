@@ -12,11 +12,13 @@ semver = { workspace = true }
 gpui = { workspace = true }
 retrowork-cargo = { workspace = true }
 retrowork-editor = { workspace = true }
+retrowork-language-server = { workspace = true }
 retrowork-ninja = { workspace = true }
 retrowork-log-stats = { workspace = true }
 retrowork-logs = { workspace = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
+retrowork-rust = { workspace = true }
 retrowork-workbench = { workspace = true }
 
 [dev-dependencies]

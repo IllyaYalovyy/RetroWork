@@ -22,7 +22,9 @@ Licensed under Apache-2.0 ([LICENSE](LICENSE)).
 Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 [Platform support](#platform-support)).
 
-- Rust stable (1.95 or newer; developed with 1.99.1), with `rustfmt` and `clippy`.
+- Rust stable (1.95 or newer; developed with 1.99.1), with `rustfmt`, `clippy` and
+  `rust-analyzer` (`rustup component add rust-analyzer`; the Rust module runs it and
+  its tests need it).
 - ACL tools (`setfacl`) for metadata-preservation tests, Ninja (used by the second provider and its tests), a C toolchain, `pkg-config`, and development files for libxcb, libxkbcommon,
   libxkbcommon-x11, wayland, freetype and fontconfig.
 - A Vulkan driver. A GPU is not required: Mesa lavapipe renders in software.

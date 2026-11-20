@@ -2,7 +2,9 @@
 //!
 //! [`spawn`] starts a process and streams its output; [`capture`] runs one to
 //! completion and returns what it printed. Both are for tools the user asked
-//! to run, not for plugins (see [`crate::external`]).
+//! to run, not for plugins (see [`crate::external`]). [`Process`] starts a
+//! long-running tool, such as a language server, that a caller talks to over
+//! its standard input and output.
 //!
 //! # What the runner guarantees
 //!
@@ -38,11 +40,11 @@
 //! reading that pipe lives until it exits. Unix only.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{BufRead, BufReader, Read},
     os::unix::process::CommandExt as _,
     path::PathBuf,
-    process::{Child, ChildStderr, ChildStdout, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -234,9 +236,19 @@ struct Group {
 impl Group {
     /// Starts `spec` with piped output as the leader of a new group.
     fn start(spec: &ProcessSpec) -> Result<(Arc<Self>, ChildStdout, ChildStderr), String> {
+        let (group, _, stdout, stderr) = Self::launch(spec, false)?;
+        Ok((group, stdout, stderr))
+    }
+
+    /// Starts `spec` like [`Self::start`]; with `input`, its standard input is
+    /// piped too and returned.
+    fn launch(
+        spec: &ProcessSpec,
+        input: bool,
+    ) -> Result<(Arc<Self>, Option<ChildStdin>, ChildStdout, ChildStderr), String> {
         let mut command = spec.command();
         command
-            .stdin(Stdio::null())
+            .stdin(if input { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -248,6 +260,7 @@ impl Group {
             let _ = child.wait();
             return Err(format!("`{}` got an unusable process id", spec.program));
         };
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         Ok((
@@ -255,6 +268,7 @@ impl Group {
                 pid,
                 leader: Mutex::new(Some(child)),
             }),
+            stdin,
             stdout,
             stderr,
         ))
@@ -409,6 +423,93 @@ fn outcome(exit: Exit, cancelled: bool) -> TaskOutcome {
         _ if cancelled => TaskOutcome::Cancelled,
         (Some(code), _) => TaskOutcome::Exited(code),
         (None, signal) => TaskOutcome::Signalled(signal.unwrap_or_default()),
+    }
+}
+
+/// Lines of error output a [`Process`] keeps; older lines are dropped.
+pub const STDERR_TAIL_LINES: usize = 20;
+
+/// A long-running tool that talks over its standard input and output, such as
+/// a language server, started by [`Process::start`].
+///
+/// It has the same process-group guarantees as a task: the leader is not
+/// reaped until its group has been killed, so [`Self::kill`] can never signal
+/// another program. Its error output is read on a background thread, and only
+/// the last [`STDERR_TAIL_LINES`] lines, each cut at [`MAX_LINE_BYTES`], are
+/// kept for error messages. Clones share the process; it is killed when
+/// [`Self::kill`] is called or the last clone is dropped.
+#[derive(Clone, Debug)]
+pub struct Process {
+    group: Arc<Group>,
+    stderr: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl Process {
+    /// Starts `spec` with piped standard streams and returns its input and
+    /// output. Fails if the program cannot be started; nothing is left
+    /// running then.
+    pub fn start(spec: &ProcessSpec) -> Result<(Self, ChildStdin, ChildStdout), String> {
+        let (group, stdin, stdout, stderr) = Group::launch(spec, true)?;
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let kept = Arc::clone(&tail);
+        thread::Builder::new()
+            .name("process-stderr".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some(line)) = read_line(&mut reader, Stream::Stderr) {
+                    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                    if kept.len() == STDERR_TAIL_LINES {
+                        kept.pop_front();
+                    }
+                    kept.push_back(line.text);
+                }
+            })
+            .map_err(|error| {
+                group.finish();
+                format!(
+                    "cannot start a reader thread for `{}`: {error}",
+                    spec.program
+                )
+            })?;
+        let process = Self {
+            group,
+            stderr: tail,
+        };
+        Ok((process, stdin.expect("stdin was piped"), stdout))
+    }
+
+    /// Process id of the tool, which is also its process group id.
+    pub fn pid(&self) -> u32 {
+        self.group.pid.as_raw_nonzero().get().unsigned_abs()
+    }
+
+    /// Waits up to `limit` for the tool to exit, without reaping it, and says
+    /// how it ended. `None` if it is still running after `limit`, or at once
+    /// if it was already killed.
+    pub fn wait(&self, limit: Duration) -> Option<TaskOutcome> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if self.group.leader().is_none() {
+                return None;
+            }
+            if let Some(exit) = self.group.exit(false) {
+                return Some(outcome(exit, false));
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+
+    /// Kills the tool and everything left in its process group, then reaps
+    /// it. Does nothing the second time.
+    pub fn kill(&self) {
+        self.group.finish();
+    }
+
+    /// The last lines the tool wrote to its error output, oldest first.
+    pub fn stderr_tail(&self) -> Vec<String> {
+        let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        tail.iter().cloned().collect()
     }
 }
 
@@ -735,6 +836,107 @@ mod tests {
             assert!(Instant::now() < deadline, "process {pid} is still running");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_process_answers_on_its_output_and_reports_its_exit() {
+        use std::io::Write as _;
+        let directory = tempfile::tempdir().unwrap();
+        let spec = ProcessSpec::new("/bin/sh", directory.path())
+            .args(["-c", "read line; echo \"got $line\"; exit 4"]);
+        let (process, mut stdin, stdout) = Process::start(&spec).unwrap();
+        assert_eq!(
+            process.wait(Duration::from_millis(20)),
+            None,
+            "still reading"
+        );
+        stdin.write_all(b"ping\n").unwrap();
+        let mut answer = String::new();
+        BufReader::new(stdout).read_line(&mut answer).unwrap();
+        assert_eq!(answer, "got ping\n");
+        assert_eq!(
+            process.wait(Duration::from_secs(5)),
+            Some(TaskOutcome::Exited(4))
+        );
+        let pid = process.pid();
+        assert!(
+            std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "not reaped yet"
+        );
+        process.kill();
+        assert_eq!(process.wait(Duration::from_secs(5)), None, "already killed");
+        process.kill();
+    }
+
+    #[test]
+    fn a_process_keeps_only_the_last_lines_of_error_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let spec = ProcessSpec::new("/bin/sh", directory.path()).args([
+            "-c",
+            "i=1; while [ $i -le 30 ]; do echo line$i >&2; i=$((i+1)); done",
+        ]);
+        let (process, _stdin, _stdout) = Process::start(&spec).unwrap();
+        assert_eq!(
+            process.wait(Duration::from_secs(5)),
+            Some(TaskOutcome::Exited(0))
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process.stderr_tail().last().map(String::as_str) != Some("line30") {
+            assert!(Instant::now() < deadline, "{:?}", process.stderr_tail());
+            thread::sleep(Duration::from_millis(10));
+        }
+        let tail = process.stderr_tail();
+        assert_eq!(tail.len(), STDERR_TAIL_LINES);
+        assert_eq!(tail[0], "line11");
+    }
+
+    #[test]
+    fn killing_a_process_stops_its_whole_group_and_dropping_does_too() {
+        let directory = tempfile::tempdir().unwrap();
+        let start = |name: &str| {
+            let pid_file = directory.path().join(name);
+            let spec = ProcessSpec::new("/bin/sh", directory.path()).args([
+                "-c",
+                &format!("sleep 60 & echo $! > {}; sleep 60", pid_file.display()),
+            ]);
+            let (process, stdin, stdout) = Process::start(&spec).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let child: u32 = loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "the child never started");
+                thread::sleep(Duration::from_millis(10));
+            };
+            (process, stdin, stdout, child)
+        };
+        let (process, _stdin, _stdout, child) = start("killed.pid");
+        let leader = process.pid();
+        let clone = process.clone();
+        process.kill();
+        wait_gone(leader);
+        wait_gone(child);
+        assert_eq!(clone.wait(Duration::ZERO), None);
+
+        let (process, _stdin, _stdout, child) = start("dropped.pid");
+        let leader = process.pid();
+        drop(process);
+        wait_gone(leader);
+        wait_gone(child);
+    }
+
+    #[test]
+    fn a_process_that_cannot_start_names_its_program() {
+        let directory = tempfile::tempdir().unwrap();
+        let spec = ProcessSpec::new("/nonexistent/language-server", directory.path());
+        let error = Process::start(&spec).unwrap_err();
+        assert!(
+            error.contains("cannot start `/nonexistent/language-server`"),
+            "{error}"
+        );
     }
 
     /// A group whose leader started a child; returns both pids.

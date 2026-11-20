@@ -68,6 +68,11 @@ struct Observer {
 #[derive(Clone, Debug, PartialEq)]
 struct DiskObserved;
 
+/// Tells every source document to install a read that has finished, so a new
+/// document has its editing session before it is first drawn.
+#[derive(Clone, Debug, PartialEq)]
+struct ReadFinished;
+
 /// File work shared by all source documents; only the worker performs I/O.
 enum Job {
     /// Watched files changed; the worker rereads them before its next job.
@@ -155,18 +160,24 @@ fn report_changes(
 
 /// Asks the UI to let every source document apply the observation in its mailbox.
 fn notify_sources(inbox: &Inbox) {
-    let _ = inbox.post_blocking(Box::new(|cx| {
-        let sources: Vec<_> = cx
-            .shell
-            .documents()
-            .iter()
-            .filter(|document| document.kind.as_str() == DOCUMENT_SOURCE)
-            .map(|document| document.provider.clone())
-            .collect();
-        for provider in sources {
-            let _ = provider.handle(ViewEvent::Native(NativeValue::new(DiskObserved)), cx);
-        }
-    }));
+    let _ = inbox.post_blocking(Box::new(|cx| broadcast(DiskObserved, cx)));
+}
+
+/// Sends `event` to every open source document.
+fn broadcast<T: Clone + std::fmt::Debug + PartialEq + 'static>(
+    event: T,
+    cx: &mut CommandContext<'_>,
+) {
+    let sources: Vec<_> = cx
+        .shell
+        .documents()
+        .iter()
+        .filter(|document| document.kind.as_str() == DOCUMENT_SOURCE)
+        .map(|document| document.provider.clone())
+        .collect();
+    for provider in sources {
+        let _ = provider.handle(ViewEvent::Native(NativeValue::new(event.clone())), cx);
+    }
 }
 
 /// Waits for the next job. While a directory waits to be watched again the wait
@@ -267,8 +278,11 @@ impl SourceFactory {
                         *delivery.lock().unwrap() = Some(result);
                         drop(delivery);
                         let _ = load.inbox.post_blocking(Box::new(move |cx| {
-                            if let Some(document) =
-                                load.document.and_then(|id| cx.shell.document(id))
+                            let Some(id) = load.document else {
+                                broadcast(ReadFinished, cx);
+                                return;
+                            };
+                            if let Some(document) = cx.shell.document(id)
                                 && let ViewContent::Source(model) =
                                     document.provider.content(cx.shell)
                             {
@@ -476,8 +490,10 @@ impl SourceDocument {
         }
     }
 }
-impl ViewProvider for SourceDocument {
-    fn content(&self, shell: &Shell) -> ViewContent {
+impl SourceDocument {
+    /// Installs a finished read: the first load creates the editing session,
+    /// a reload replaces its baseline. Does nothing while the read is pending.
+    fn apply_delivery(&self, shell: &Shell) {
         if let Some(result) = self.delivery.lock().unwrap().take() {
             if let Some(revision) = self.reload_revision.take() {
                 self.pending.set(None);
@@ -518,6 +534,12 @@ impl ViewProvider for SourceDocument {
                 }
             }
         }
+    }
+}
+
+impl ViewProvider for SourceDocument {
+    fn content(&self, shell: &Shell) -> ViewContent {
+        self.apply_delivery(shell);
         self.apply_recovery(shell);
         self.watch_file(shell);
         let lines = Arc::clone(&self.text.borrow());
@@ -555,6 +577,10 @@ impl ViewProvider for SourceDocument {
             }
             if event.get::<DiskObserved>().is_some() {
                 self.apply_observation(cx);
+                return Ok(());
+            }
+            if event.get::<ReadFinished>().is_some() {
+                self.apply_delivery(cx.shell);
                 return Ok(());
             }
             if let Some(event) = event.get::<PathEvent>() {

@@ -10,10 +10,12 @@ members = [
     "plugins/cargo",
     "plugins/editor",
     "plugins/external-sample",
+    "plugins/language-server",
     "plugins/log-stats",
     "plugins/logs",
     "plugins/ninja",
     "plugins/projects",
+    "plugins/rust",
 ]
 # Test projects opened by the Cargo tests; never built as part of this workspace.
 exclude = ["fixtures"]
@@ -28,11 +30,13 @@ publish = false
 retrowork-cargo = { path = "plugins/cargo" }
 retrowork-demo = { path = "apps/demo" }
 retrowork-editor = { path = "plugins/editor" }
+retrowork-language-server = { path = "plugins/language-server" }
 retrowork-log-stats = { path = "plugins/log-stats" }
 retrowork-logs = { path = "plugins/logs" }
 retrowork-ninja = { path = "plugins/ninja" }
 retrowork-platform = { path = "crates/platform" }
 retrowork-projects = { path = "plugins/projects" }
+retrowork-rust = { path = "plugins/rust" }
 retrowork-testkit = { path = "crates/testkit" }
 retrowork-workbench = { path = "crates/workbench" }
 
@@ -43,6 +47,9 @@ retrowork-workbench = { path = "crates/workbench" }
 gpui = { package = "gpui-kit", version = "=0.10.0" }
 
 futures = "0.3.34"
+# Language Server Protocol message framing and types.
+lsp-server = "0.10.0"
+lsp-types = "0.97.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 # Safe process-group signalling for the task runner.
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "fs"] }
@@ -59,6 +66,8 @@ syn = { version = "2.0.119", default-features = false, features = ["full", "pars
 tempfile = "3.27"
 thiserror = "2.0.12"
 toml = "0.8.23"
+# File paths as `file:` URIs for language servers.
+url = "2.5.8"
 x11rb = { version = "0.13.2", features = ["xtest"] }
 
 [workspace.lints.rust]

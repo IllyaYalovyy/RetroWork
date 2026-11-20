@@ -35,6 +35,16 @@ suspended until explicitly authorized with exclusive host access.
   files and slower parses finish in a debounced, cancellable background parse,
   and a background tree whose text has changed is discarded. Closing a
   document drops its editor, parser, tree and pending parse.
+- Rust sources in Cargo projects are analysed by rust-analyzer through the
+  Language Servers module (`plugins/language-server`), a reusable client built
+  on `lsp-server` and `lsp-types`; `plugins/rust` holds all rust-analyzer
+  configuration. Servers start for the first document they handle, receive
+  the full text of every open, edited, renamed and closed document with
+  growing versions, and are restarted from Tools > Restart Language Servers.
+  Queues and waiting requests are bounded; crashes, start failures and stuck
+  servers are reported with the reason and the way to recover. Build scripts,
+  procedural macros and check-on-save are off. No editor feature uses the
+  analysis yet.
 - Documents have non-reused IDs within a platform instance. Closing another tab
   cannot redirect a retained event. Source buffers belong to open documents;
   bounded background reads and diagnostic reopen navigation are implemented.
@@ -60,6 +70,40 @@ suspended until explicitly authorized with exclusive host access.
   This establishes X-server image correspondence, not physical display timing.
 
 ## Evidence
+
+### rust-analyzer lifecycle and document synchronization
+
+The platform gained `task::Process`, a long-running tool with piped standard
+streams under the same process-group rules as tasks, and
+`ActivationContext::observe_documents`, called after every turn. The Editor now
+installs a loaded file's editing session when the read completes instead of
+when it is first drawn.
+
+`plugins/language-server/tests/language_server.rs` drives the module through
+the platform with the Editor and a scripted fake server: initialize
+parameters, versions 1, 2, 3 and 4 across edits and Save As, close, unserved
+text files, `exit` only after the answer to `shutdown` and a silent server
+killed after its grace period; answers for a document moved by Save As, within
+or across projects, reported as outdated; nested projects routed to their own
+server in either opening order; a server request whose answer does not fit in
+a full queue ending the connection; a server that closes its input while
+keeping its output open stopped with the write error and its waiting request
+ended once; a server without change support told only about opening and
+closing; restart ending waiting requests and reopening the current text,
+checked per process while the old one answers `shutdown` late; cancelled
+answers dropped and answers to changed text reported as outdated; refusals for
+unserved, starting and overloaded documents; server errors and unsupported
+server requests; a missing program, a refused or silent `initialize` and
+malformed output; a crash with its status and error line; and a server that
+stops reading while 100 large edits arrive, which coalesces changes without
+losing the latest text. `plugins/rust/tests/rust.rs` runs the real
+rust-analyzer: document symbols follow unsaved edits before and after a
+restart, nothing is saved, and after shutdown every process that ran in the
+package folder has ended, with rust-analyzer itself reaped by the application.
+Headless and native UI tests are described in
+[testing.md](testing.md#language-servers-in-ui-tests). `rust-analyzer` is a
+build prerequisite. Coverage now includes `retrowork-language-server` and
+`retrowork-rust`, excluding the fake server.
 
 ### Editor separated from Projects
 
@@ -411,8 +455,11 @@ prove semantic clarity.
 - Refresh, cross-restart project restoration and launch
   configuration UI remain future features. Document IDs identify one live
   platform lifetime; provider IDs do not yet define refresh reconciliation.
-- Dock sizes remain fixed. Crash recovery, Save As overwrite confirmation, Tree-sitter, LSP, debugger, structured
-  test results and coverage UI are not implemented.
+- Dock sizes remain fixed. Save As overwrite confirmation, language features
+  that use the language server (diagnostics, completion, navigation, progress),
+  debugger, structured test results and coverage UI are not implemented. Each
+  package of a Cargo workspace gets its own rust-analyzer, and each of them
+  loads the whole workspace.
 - Native UI tests exercise selected X11 workflows on Xwayland and Xvfb. They do not establish
   native Wayland, IME, accessibility, scaling or other-platform support. Declared
   observation checks cannot detect a renderer's undeclared interactive elements.
@@ -420,8 +467,9 @@ prove semantic clarity.
   A filesystem call
   already in progress cannot be forcibly cancelled; a timed-out shutdown write
   may finish later. State directories assume one live application owner.
-- Line coverage measures platform, Projects, Cargo, Ninja and the two log plugins,
-  excluding the workbench, application and test kit.
+- Line coverage measures platform, Editor, Projects, Cargo, Ninja, Language
+  Servers, Rust and the two log plugins, excluding the workbench, application,
+  test kit and the fake language server.
 
 See [refactoring review](refactoring-review.md) for the disposition of each finding
 and the Cargo adapter decision.

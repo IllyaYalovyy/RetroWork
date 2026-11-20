@@ -16,8 +16,8 @@ use serde_json::Value;
 use crate::{
     command::{CommandContext, CommandError, CommandSpec},
     contribution::{
-        Contributions, DocumentFactory, KeyBinding, KeyChord, MenuItem, MenuSpec, ToolbarItem,
-        ViewLocation, ViewSpec,
+        Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord, MenuItem, MenuSpec,
+        ToolbarItem, ViewLocation, ViewSpec,
     },
     core::CORE_MODULE_ID,
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
@@ -400,6 +400,14 @@ impl<'a> ActivationContext<'a> {
             .document_factories
             .insert(kind, (self.manifest.id.clone(), factory));
         Ok(())
+    }
+
+    /// Calls `observer` after every turn of the platform, so it can follow
+    /// documents as they open, change and close.
+    pub fn observe_documents(&mut self, observer: Rc<dyn DocumentObserver>) {
+        self.staged
+            .document_observers
+            .push((self.manifest.id.clone(), observer));
     }
 
     /// Checks references between staged and existing contributions.

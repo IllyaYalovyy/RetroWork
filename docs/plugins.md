@@ -119,6 +119,25 @@ An explicit workspace action is valid for Build/Test at project scope.
 These options are available to command callers and declarative contributions;
 there is no configuration editor or saved launch configuration yet.
 
+## Language server adapter (bundled module)
+
+Support for a language server is a bundled module that depends on
+`retrowork.language-server` and registers a `ServerSpec` with the
+`LanguageServers` service during activation; `plugins/rust` registers
+rust-analyzer this way. The spec holds everything specific to the server:
+which extensions it handles, how to run it, its initialization options, how
+long it may take to start, what to tell users who have not installed it, and
+`root`, which picks the folder it analyses for a file. `root` runs on the UI
+thread when a document first opens and may look at metadata but not read
+files. Names must be unique; a second registration of a name fails
+activation.
+
+The Language Servers module starts, synchronizes, stops and restarts the
+server. Other modules call `LanguageServers::request` with a document and a
+method, and receive the answer on the UI thread. An answer for text that
+changed meanwhile arrives as `RequestError::Outdated`; a cancelled request
+never answers.
+
 ## Bundled module
 
 A Rust crate implementing `retrowork_platform::Module`, compiled into the

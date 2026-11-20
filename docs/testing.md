@@ -15,6 +15,8 @@ another.
 | Projects contract tests | `plugins/projects/tests/projects.rs` | platform API, shell-script provider | Opening, failures, scope, task states, bounded output, diagnostics to source lines, cancellation. |
 | Cargo tests | `plugins/cargo/tests/cargo.rs` | platform API, real `cargo` | Discovery, build, run, test and diagnostics on copies of `fixtures/projects`, offline. |
 | Ninja tests | `plugins/ninja/tests/ninja.rs` | platform API, real `ninja` and C compiler | Discovery, shared actions, custom Clean, missing targets and invalid options. |
+| Language server tests | `plugins/language-server/tests/language_server.rs` | platform API, scripted fake server | Start-up parameters, document versions, Save As, close, requests, cancellation, outdated and restarted answers, crashes, start failures, a server that stops reading, shutdown. |
+| Rust tests | `plugins/rust/tests/rust.rs` | platform API, real `rust-analyzer` | Unsaved edits reach rust-analyzer before and after a restart; after shutdown it has been stopped and reaped. |
 | Headless GPUI | `crates/testkit/tests/headless.rs` | GPUI test platform events | The real `Workbench` with real layout, hit testing, focus and key dispatch. Nothing is drawn to a screen. |
 | Native E2E | `retrowork-e2e` (`cargo run -p retrowork-testkit --bin retrowork-e2e`) | X server events from XTEST | The demo executable in a real window on a private X server: platform input layer, rendering, process plugin, Cargo/Ninja projects, persistence across restart. |
 | Injected E2E | `retrowork-e2e --input injected` | GPUI event dispatch inside the running app | Same scenarios without the X input layer. Diagnostic only; not part of the gate. |
@@ -190,6 +192,18 @@ include release events, so GPUI's keyboard-to-click handling is exercised.
 Both drivers test counter focus, Enter and Space; observation tests reject missing
 and duplicate declared controls.
 
+## Language servers in UI tests
+
+The headless suite opens a file whose language server program does not exist,
+reads the failure from the Language Servers view and restarts it from the
+Tools menu with the pointer; the same steps with dropped pointer input must
+fail. Another headless test checks that the restart item is disabled, with its
+reason, until a server has started and that clicking it runs nothing. The
+native `rust-analyzer-lifecycle` scenario opens the workspace fixture's
+`main.rs`, waits up to a minute for rust-analyzer to be Ready with one
+document, restarts it through the Tools menu with XTEST input and waits until
+it is Ready again with the document reopened.
+
 ## Projects in UI tests
 
 Project scenarios run only natively, because they need real processes and
@@ -210,7 +224,8 @@ misaims it by 40 px, or drops keyboard input; each run must fail. The native
 runner also drops keyboard input while opening a project. A fifth control
 captures old counter pixels, changes the counter through actual
 input, and requires the frame check to reject those old pixels before saving
-a matching new screenshot. These five native negative controls must all be
+a matching new screenshot. The rust-analyzer lifecycle scenario also runs
+with dropped pointer input. These native negative controls must all be
 detected. The headless suite also replaces Log Statistics with a stand-in
 whose handler does nothing or whose shortcut runs another command, and removes a package's
 menu items; the affected scenarios must fail at the expected step.

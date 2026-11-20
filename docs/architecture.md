@@ -9,6 +9,8 @@ apps/demo ──────────────► crates/workbench (GPUI) 
    ├──► plugins/projects ──► plugins/editor ─────────────┤
    ├──► plugins/cargo ──► plugins/projects ──────────────┤
    ├──► plugins/ninja ──► plugins/projects ──────────────┤
+   ├──► plugins/language-server ─────────────────────────┤
+   ├──► plugins/rust ──► plugins/language-server ────────┤
    ├──► plugins/logs ────────────────────────────────────┤
    └──► plugins/log-stats ──► plugins/logs ──────────────┘
 
@@ -235,6 +237,79 @@ store the kind, and contributed menu items and key bindings name the commands. O
 editing session, file access and recovery records it builds on are the
 platform's `DocumentSession`, `DocumentFile` and recovery store, which the
 workbench editor shares.
+
+## Language servers
+
+`plugins/language-server` (module `retrowork.language-server`) is the
+language-independent client. Adapter modules depend on it and register a
+`ServerSpec` with the `LanguageServers` service: name, language id, file
+extensions, program and arguments, initialization options, a root function,
+a start timeout and an install hint. `plugins/rust` is the Rust adapter; all
+rust-analyzer configuration lives there. It analyses a file with the nearest
+folder that has a `Cargo.toml` and turns off build scripts, procedural macros,
+cache priming and check-on-save, so opening a project never runs its code.
+
+The protocol is not implemented here: `lsp-server` frames and serializes
+messages and `lsp-types` supplies their types. The client reads frames itself
+only to enforce a 64 MiB message limit before allocating, because
+`lsp-server` sizes its buffer from the untrusted `Content-Length`. The process
+is a platform `task::Process`: its own process group, piped standard streams,
+the last 20 lines of error output kept for messages, and the group killed
+before the leader is reaped.
+
+The platform calls `DocumentObserver::documents_changed` after every turn. The
+service compares each open document's editing-session revision with what it
+sent and queues `didOpen`, `didChange` (full text) or `didClose`; Save As is a
+close and an open under the new URI. Each notification is sent only if the
+server asked for it in `initialize`: open and close support and change
+support are tracked separately. Versions grow by one for every message
+that was queued, also across restarts and renames. Text moves to the writer
+thread as a rope snapshot and is serialized there. The Editor installs a
+loaded file's session when the read completes, so documents are sent before
+they are first drawn. Documents without a session (read-only files) are not
+sent.
+
+Each server has one writer thread with a queue of 64 messages, one reader
+thread, a start timer and the platform's error-output reader. A full queue
+refuses the message without waiting; the document is sent again with its
+latest text in a later turn, and the writer wakes the UI once it has caught
+up, so stuck servers delay synchronization but never block input and changes
+coalesce instead of piling up. Requests to the client are answered with
+`MethodNotFound`. The server waits for that answer, so if it does not fit in
+the queue the connection ends and the server is marked Failed with the
+request's method. If writing fails, a server that is crashing is described
+by its exit; one that only closed its input is stopped and described by the
+write error. Either way its process group is killed, which also ends output a
+descendant may hold open, so the reader reports the end exactly once.
+`window/showMessage` errors and warnings go to the Output.
+
+Lifecycle is driven from the UI thread. The adapter's root function picks
+the root for each file, and the first document for a root starts its server;
+files with the same root share it, so nested projects get their own server
+whatever order they open in. `initialize` is the first queued message and nothing else is sent
+until it is answered; `initialized` follows. A missing program, an `initialize`
+error, the start timeout, a malformed message or an unexpected exit marks the
+server Failed with a reason that includes the exit status and last error line,
+writes it to the Output with the way to recover, and ends its waiting
+requests. These background events never replace the status bar, which reports
+the user's own actions. Failed servers are not restarted automatically, so a server
+that crashes at start cannot loop. **Tools > Restart Language Servers** stops
+every server and starts a new process, which receives the open documents
+again. Stopping sends `shutdown`; the reader sends `exit` only after the
+server has answered it. The process group is killed after two seconds at the
+latest, also when the server never answers; platform shutdown does the same
+without waiting.
+
+`LanguageServers::request` first sends pending text, then a request for one
+document; at most 64 requests per server wait. Each process has a generation.
+An answer is applied only if its request is still pending in the current
+generation and the document still has the same session revision and path;
+otherwise it is dropped (cancelled, restarted) or reported as `Outdated`.
+Save As keeps the revision, so the path tells a moved document apart. A
+request for a document with edits its server does not accept is `Outdated`
+at once. `cancel` removes the
+request and sends `$/cancelRequest`; its reply never runs. The Language
+Servers view lists each server's folder, state, open documents and restarts.
 
 ## Running tools
 

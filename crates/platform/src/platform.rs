@@ -749,7 +749,14 @@ impl Platform {
         self.persistence()
     }
 
+    /// Ends a turn: tells document observers, then saves state and
+    /// recovery text that changed.
     fn save_if_changed(&mut self) {
+        if !self.shutting_down.get() {
+            for (_, observer) in &self.contributions.document_observers {
+                observer.documents_changed(&self.shell);
+            }
+        }
         self.finish_exports();
         if let Some(writer) = &self.state_writer {
             writer.submit(self.persisted_state());

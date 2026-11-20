@@ -1,0 +1,1019 @@
+//! The Language Servers module through the platform's public API, with the
+//! Editor module providing documents and a scripted fake server: start-up,
+//! document versions, requests, cancellation, stale answers, crashes,
+//! restarts, stuck servers and shutdown.
+
+use std::{
+    cell::RefCell,
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
+use retrowork_language_server::{
+    COMMAND_RESTART, LanguageServerModule, LanguageServers, MAX_PENDING_REQUESTS, RequestError,
+    RequestHandle, ServerSpec, ServerState, VIEW_SERVERS,
+};
+use retrowork_platform::{
+    ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind, Module,
+    ModuleManifest, Platform, ViewContent, ViewId, ViewTarget,
+    core::COMMAND_CLEAR_OUTPUT,
+    document_session::{DocumentSession, SourceEvent},
+};
+use semver::Version;
+use serde_json::{Value, json};
+
+const FAKE: &str = env!("CARGO_BIN_EXE_retrowork-fake-language-server");
+
+/// The folder above `file` that has a `project.fake`.
+fn fake_root(file: &Path) -> Option<PathBuf> {
+    file.ancestors()
+        .skip(1)
+        .find(|folder| folder.join("project.fake").is_file())
+        .map(Path::to_path_buf)
+}
+
+/// An adapter that registers the fake server for `.fake` files.
+struct FakeAdapter {
+    program: String,
+    args: Vec<String>,
+    start_timeout: Duration,
+}
+
+impl Module for FakeAdapter {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.fake", "Fake", Version::new(1, 0, 0)).depends_on(
+            Dependency::literal(retrowork_language_server::MODULE_ID, "^0.1"),
+        )
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let servers: Rc<LanguageServers> = cx.require_service()?;
+        servers.register(
+            cx,
+            ServerSpec {
+                name: "fake".into(),
+                language_id: "fake".into(),
+                extensions: vec!["fake".into()],
+                program: self.program.clone(),
+                args: self.args.clone(),
+                initialization_options: json!({ "mode": "test" }),
+                root: fake_root,
+                start_timeout: self.start_timeout,
+                install_hint: "Install the fake.".into(),
+            },
+        )
+    }
+}
+
+/// A project folder with a fake source, a text file and the server's log.
+struct Project {
+    directory: tempfile::TempDir,
+}
+
+impl Project {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("project.fake"), "").unwrap();
+        fs::write(root.join("main.fake"), "one").unwrap();
+        fs::write(root.join("notes.txt"), "plain").unwrap();
+        Self { directory }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.directory.path().join("project")
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.root().join(name)
+    }
+
+    fn log(&self) -> PathBuf {
+        self.directory.path().join("server.log")
+    }
+
+    fn platform(&self, flags: &[&str]) -> Platform {
+        self.platform_with(FAKE, flags, Duration::from_secs(20))
+    }
+
+    fn platform_with(&self, program: &str, flags: &[&str], start_timeout: Duration) -> Platform {
+        let mut args = vec!["--log".to_owned(), self.log().display().to_string()];
+        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        Platform::builder()
+            .module(EditorModule)
+            .module(LanguageServerModule)
+            .module(FakeAdapter {
+                program: program.into(),
+                args,
+                start_timeout,
+            })
+            .build()
+    }
+
+    /// Every message the fake servers received, in order.
+    fn received(&self) -> Vec<Value> {
+        fs::read_to_string(self.log())
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The received messages with `method`.
+    fn received_of(&self, method: &str) -> Vec<Value> {
+        (self.received().into_iter())
+            .filter(|message| message["method"] == method)
+            .collect()
+    }
+
+    fn uri(&self, name: &str) -> String {
+        format!("file://{}", self.file(name).display())
+    }
+}
+
+/// What each line of the log records: a message's method, or the fake's note
+/// that it answered `shutdown`, or that `exit` came before that answer.
+fn steps(log: &[Value]) -> Vec<String> {
+    log.iter()
+        .map(|entry| {
+            if entry.get("answered").is_some() {
+                "answered shutdown".to_owned()
+            } else if entry.get("early").is_some() {
+                "early exit".to_owned()
+            } else {
+                entry["method"].as_str().unwrap_or("response").to_owned()
+            }
+        })
+        .collect()
+}
+
+/// The log split by the process that wrote it, in the order the processes
+/// first wrote.
+fn processes(log: &[Value]) -> Vec<Vec<Value>> {
+    let mut processes: Vec<(Value, Vec<Value>)> = Vec::new();
+    for entry in log {
+        match processes.iter_mut().find(|(pid, _)| *pid == entry["pid"]) {
+            Some((_, entries)) => entries.push(entry.clone()),
+            None => processes.push((entry["pid"].clone(), vec![entry.clone()])),
+        }
+    }
+    processes.into_iter().map(|(_, entries)| entries).collect()
+}
+
+/// An orderly stop: `exit` follows the answer to `shutdown`.
+const STOP: [&str; 3] = ["shutdown", "answered shutdown", "exit"];
+
+/// Runs inbox completions until `condition` holds.
+fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition(platform) {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+}
+
+/// Waits until the fake has received what `condition` looks for.
+fn settle_log(
+    platform: &mut Platform,
+    project: &Project,
+    what: &str,
+    condition: impl Fn(&[Value]) -> bool,
+) {
+    settle(platform, what, |_| condition(&project.received()));
+}
+
+fn servers(platform: &Platform) -> Rc<LanguageServers> {
+    platform.services().get::<LanguageServers>().unwrap()
+}
+
+fn state(platform: &Platform) -> Option<ServerState> {
+    servers(platform)
+        .servers()
+        .first()
+        .map(|server| server.state.clone())
+}
+
+fn output(platform: &Platform) -> String {
+    let lines = platform.shell().output().lines();
+    lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Opens `path` and waits until its editing session exists.
+fn open(platform: &mut Platform, path: &Path) -> DocumentId {
+    platform.shell_mut().open_document(
+        DocumentKind::literal(DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    execute(platform, COMMAND_CLEAR_OUTPUT);
+    let id = platform.shell().active_document().unwrap().id;
+    settle(platform, "the document loaded", |platform| {
+        session(platform, id).is_some()
+    });
+    id
+}
+
+/// Opens the project's `main.fake` and waits until its server is ready.
+fn open_ready(platform: &mut Platform, project: &Project) -> DocumentId {
+    let id = open(platform, &project.file("main.fake"));
+    settle(platform, "the server is ready", |platform| {
+        state(platform) == Some(ServerState::Ready)
+    });
+    id
+}
+
+fn session(platform: &Platform, id: DocumentId) -> Option<DocumentSession> {
+    platform.shell().document(id)?.provider.session()
+}
+
+fn execute(platform: &mut Platform, command: &str) {
+    platform
+        .execute(&CommandId::new(command).unwrap(), None)
+        .unwrap();
+}
+
+fn edit(platform: &mut Platform, id: DocumentId, text: &str) {
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::Edited(text.into()).into(),
+        )
+        .unwrap();
+}
+
+type Replies = Rc<RefCell<Vec<(String, Result<Value, RequestError>)>>>;
+
+/// Sends `method` for `id`; its reply is recorded in `replies` under `name`.
+fn request(
+    platform: &Platform,
+    id: DocumentId,
+    method: &str,
+    name: &str,
+    replies: &Replies,
+) -> Result<RequestHandle, RequestError> {
+    let replies = Rc::clone(replies);
+    let name = name.to_owned();
+    servers(platform).request(
+        platform.shell(),
+        id,
+        method,
+        |document| json!({ "textDocument": document }),
+        move |result, _| replies.borrow_mut().push((name, result)),
+    )
+}
+
+#[test]
+fn documents_open_change_move_and_close_with_growing_versions() {
+    let project = Project::new();
+    let mut platform = project.platform(&[]);
+    assert_eq!(
+        platform.command_disabled_reason(&CommandId::new(COMMAND_RESTART).unwrap(), None),
+        Some("No language server has started; open a file that one handles".into())
+    );
+    let notes = open(&mut platform, &project.file("notes.txt"));
+    let id = open(&mut platform, &project.file("main.fake"));
+    platform.shell_mut().set_status("Opened main.fake");
+    settle(&mut platform, "the server is ready", |platform| {
+        state(platform) == Some(ServerState::Ready)
+    });
+    assert_eq!(
+        platform.shell().status(),
+        "Opened main.fake",
+        "a server becoming ready leaves the status bar to the user's actions"
+    );
+    settle_log(&mut platform, &project, "didOpen", |log| {
+        log.iter()
+            .any(|message| message["method"] == "textDocument/didOpen")
+    });
+
+    let received = project.received();
+    let methods: Vec<&str> = (received.iter())
+        .map(|message| message["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        methods,
+        ["initialize", "initialized", "textDocument/didOpen"]
+    );
+    let params = &received[0]["params"];
+    assert_eq!(params["initializationOptions"], json!({ "mode": "test" }));
+    assert_eq!(
+        params["workspaceFolders"],
+        json!([{ "uri": format!("file://{}", project.root().display()), "name": "project" }])
+    );
+    assert_eq!(params["processId"], std::process::id());
+    assert_eq!(
+        params["capabilities"]["textDocument"]["synchronization"]["didSave"],
+        false
+    );
+    assert_eq!(
+        received[2]["params"]["textDocument"],
+        json!({ "uri": project.uri("main.fake"), "languageId": "fake", "version": 1, "text": "one" })
+    );
+
+    edit(&mut platform, id, "two");
+    edit(&mut platform, id, "three");
+    edit(&mut platform, notes, "plain text stays local");
+    settle_log(&mut platform, &project, "both changes", |log| {
+        log.iter()
+            .filter(|message| message["method"] == "textDocument/didChange")
+            .count()
+            == 2
+    });
+    let changes = project.received_of("textDocument/didChange");
+    assert_eq!(changes[0]["params"]["textDocument"]["version"], 2);
+    assert_eq!(changes[0]["params"]["contentChanges"][0]["text"], "two");
+    assert_eq!(
+        changes[1]["params"],
+        json!({
+            "textDocument": { "uri": project.uri("main.fake"), "version": 3 },
+            "contentChanges": [{ "text": "three" }],
+        })
+    );
+
+    platform
+        .execute(
+            &CommandId::new(retrowork_editor::COMMAND_SAVE_AS).unwrap(),
+            Some(&json!({ "path": project.file("moved.fake") })),
+        )
+        .unwrap();
+    settle_log(&mut platform, &project, "the moved document", |log| {
+        log.iter().any(|message| {
+            message["method"] == "textDocument/didOpen"
+                && message["params"]["textDocument"]["version"] == 4
+        })
+    });
+    let closed = project.received_of("textDocument/didClose");
+    assert_eq!(
+        closed[0]["params"]["textDocument"]["uri"],
+        project.uri("main.fake")
+    );
+    let opened = project.received_of("textDocument/didOpen");
+    assert_eq!(
+        opened[1]["params"]["textDocument"],
+        json!({ "uri": project.uri("moved.fake"), "languageId": "fake", "version": 4, "text": "three" })
+    );
+
+    let Some(ViewContent::Table(table)) = platform.view_content(&ViewId::literal(VIEW_SERVERS))
+    else {
+        panic!("the servers view is a table")
+    };
+    assert_eq!(table.summary, "1 server");
+    assert_eq!(
+        table.rows[0].cells,
+        [
+            "fake",
+            &project.root().display().to_string(),
+            "Ready",
+            "1",
+            "0"
+        ]
+    );
+
+    platform.close_document(id);
+    settle_log(&mut platform, &project, "didClose", |log| {
+        log.iter()
+            .filter(|message| message["method"] == "textDocument/didClose")
+            .count()
+            == 2
+    });
+    assert_eq!(servers(&platform).servers()[0].documents, 0);
+    assert!(
+        project
+            .received()
+            .iter()
+            .all(|message| !message.to_string().contains("notes.txt")),
+        "no server handles text files"
+    );
+
+    platform.begin_shutdown();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let steps = steps(&project.received());
+        if steps.ends_with(&STOP.map(String::from)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no orderly stop: {steps:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn restarting_ends_waiting_requests_and_reopens_documents_in_a_new_process() {
+    let project = Project::new();
+    // The old process answers `shutdown` late, so both processes write to the
+    // log at the same time.
+    let mut platform = project.platform(&["--slow-shutdown", "300"]);
+    let id = open_ready(&mut platform, &project);
+    let replies = Replies::default();
+    request(&platform, id, "fake/held", "held", &replies).unwrap();
+    edit(&mut platform, id, "changed");
+    settle(
+        &mut platform,
+        "the change answered the held request",
+        |_| replies.borrow().len() == 1,
+    );
+    let held = request(&platform, id, "fake/held", "restarted", &replies).unwrap();
+    execute(&mut platform, COMMAND_RESTART);
+    assert_eq!(
+        replies.borrow()[1],
+        (
+            "restarted".to_owned(),
+            Err(RequestError::Stopped(format!(
+                "fake for {} was restarted",
+                project.root().display()
+            )))
+        )
+    );
+    assert_eq!(state(&platform), Some(ServerState::Starting));
+    settle(&mut platform, "the new process is ready", |platform| {
+        state(platform) == Some(ServerState::Ready)
+    });
+    settle_log(&mut platform, &project, "the old process stopped", |log| {
+        let processes = processes(log);
+        processes.len() == 2
+            && steps(&processes[0]).ends_with(&STOP.map(String::from))
+            && steps(&processes[1]).contains(&"textDocument/didOpen".to_owned())
+    });
+    let processes = processes(&project.received());
+    let old = steps(&processes[0]);
+    assert_eq!(
+        old[..3],
+        ["initialize", "initialized", "textDocument/didOpen"]
+    );
+    assert!(!old.contains(&"early exit".to_owned()), "{old:?}");
+    assert_eq!(
+        steps(&processes[1])[..3],
+        ["initialize", "initialized", "textDocument/didOpen"]
+    );
+    let reopened = &processes[1][2];
+    assert_eq!(reopened["params"]["textDocument"]["version"], 3);
+    assert_eq!(reopened["params"]["textDocument"]["text"], "changed");
+    assert_eq!(servers(&platform).servers()[0].restarts, 1);
+
+    // The withdrawn process's request can no longer be cancelled or answered.
+    servers(&platform).cancel(&held);
+    edit(&mut platform, id, "again");
+    settle_log(&mut platform, &project, "the next change", |log| {
+        log.iter()
+            .any(|message| message["params"]["textDocument"]["version"] == 4)
+    });
+    assert_eq!(replies.borrow().len(), 2);
+    assert!(project.received_of("$/cancelRequest").is_empty());
+}
+
+#[test]
+fn cancelled_and_outdated_answers_are_never_applied() {
+    let project = Project::new();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    let replies = Replies::default();
+
+    request(&platform, id, "fake/echo", "echo", &replies).unwrap();
+    settle(&mut platform, "the echo", |_| !replies.borrow().is_empty());
+    assert_eq!(
+        replies.borrow()[0],
+        (
+            "echo".to_owned(),
+            Ok(json!({ "textDocument": { "uri": project.uri("main.fake") } }))
+        )
+    );
+
+    let cancelled = request(&platform, id, "fake/held", "cancelled", &replies).unwrap();
+    request(&platform, id, "fake/held", "outdated", &replies).unwrap();
+    servers(&platform).cancel(&cancelled);
+    servers(&platform).cancel(&cancelled);
+    settle_log(&mut platform, &project, "the cancellation", |log| {
+        log.iter()
+            .any(|message| message["method"] == "$/cancelRequest")
+    });
+    let cancel = &project.received_of("$/cancelRequest")[0];
+    let held = project.received_of("fake/held");
+    assert_eq!(cancel["params"]["id"], held[0]["id"]);
+    assert_eq!(project.received_of("$/cancelRequest").len(), 1);
+
+    // The change makes the fake answer both held requests.
+    edit(&mut platform, id, "edited");
+    settle(&mut platform, "the outdated answer", |_| {
+        replies.borrow().len() == 2
+    });
+    assert_eq!(
+        replies.borrow()[1],
+        ("outdated".to_owned(), Err(RequestError::Outdated))
+    );
+    platform.wait(Duration::from_millis(100));
+    platform.pump();
+    assert_eq!(
+        replies.borrow().len(),
+        2,
+        "the cancelled answer was dropped"
+    );
+}
+
+#[test]
+fn requests_are_refused_with_a_reason() {
+    let project = Project::new();
+    let replies = Replies::default();
+
+    let mut platform = project.platform(&["--silent"]);
+    let notes = open(&mut platform, &project.file("notes.txt"));
+    assert_eq!(
+        request(&platform, notes, "fake/echo", "plain", &replies),
+        Err(RequestError::NotServed)
+    );
+    let id = open(&mut platform, &project.file("main.fake"));
+    let refused = request(&platform, id, "fake/echo", "early", &replies).unwrap_err();
+    assert_eq!(
+        refused,
+        RequestError::NotReady {
+            name: "fake".into(),
+            state: "Starting".into()
+        }
+    );
+    assert_eq!(refused.to_string(), "fake is not ready: Starting");
+
+    let mut platform = project.platform(&["--no-sync"]);
+    let id = open_ready(&mut platform, &project);
+    assert_eq!(
+        request(&platform, id, "fake/echo", "unsynced", &replies),
+        Err(RequestError::NotServed)
+    );
+    assert_eq!(servers(&platform).servers()[0].documents, 0);
+
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    for count in 1..=MAX_PENDING_REQUESTS {
+        request(&platform, id, "fake/held", "held", &replies).unwrap();
+        // Waiting keeps the writer's queue from filling, which also refuses.
+        settle_log(&mut platform, &project, "the held request", |log| {
+            log.iter()
+                .filter(|message| message["method"] == "fake/held")
+                .count()
+                == count
+        });
+    }
+    assert_eq!(
+        request(&platform, id, "fake/held", "too many", &replies),
+        Err(RequestError::Busy("fake".into()))
+    );
+    request(&platform, id, "fake/unknown", "unknown", &replies).unwrap_err();
+    assert!(replies.borrow().is_empty());
+    assert!(
+        project
+            .received_of("textDocument/didOpen")
+            .iter()
+            .all(|message| message["params"]["textDocument"]["uri"] == project.uri("main.fake"))
+    );
+}
+
+#[test]
+fn server_errors_reach_the_reply_and_unsupported_server_requests_are_refused() {
+    let project = Project::new();
+    let mut platform = project.platform(&["--talk"]);
+    let id = open_ready(&mut platform, &project);
+    let replies = Replies::default();
+    request(&platform, id, "fake/unknown", "unknown", &replies).unwrap();
+    settle(&mut platform, "the error", |_| !replies.borrow().is_empty());
+    assert_eq!(
+        replies.borrow()[0].1,
+        Err(RequestError::Server {
+            code: -32601,
+            message: "unknown".into()
+        })
+    );
+    settle(&mut platform, "the server's message", |platform| {
+        output(platform).contains("fake: fake trouble")
+    });
+    settle_log(&mut platform, &project, "the refusal", |log| {
+        log.iter()
+            .any(|message| message["id"] == "probe" && message["error"]["code"] == -32601)
+    });
+}
+
+#[test]
+fn servers_that_fail_to_start_say_why_and_how_to_recover() {
+    let project = Project::new();
+    let failure = |program: &str, flags: &[&str], timeout: Duration| {
+        let mut platform = project.platform_with(program, flags, timeout);
+        open(&mut platform, &project.file("main.fake"));
+        settle(&mut platform, "the failure", |platform| {
+            matches!(state(platform), Some(ServerState::Failed(_)))
+        });
+        let Some(ServerState::Failed(reason)) = state(&platform) else {
+            unreachable!()
+        };
+        assert!(
+            output(&platform).contains(&format!(
+                "fake for {} {reason}. Use Tools > Restart Language Servers to start it again.",
+                project.root().display()
+            )),
+            "{}",
+            output(&platform)
+        );
+        reason
+    };
+    let missing = failure("/nonexistent/fake", &[], Duration::from_secs(20));
+    assert!(
+        missing.starts_with("cannot be started: cannot start `/nonexistent/fake`: ")
+            && missing.ends_with(". Install the fake."),
+        "{missing}"
+    );
+    assert_eq!(
+        failure(FAKE, &["--refuse"], Duration::from_secs(20)),
+        "refused to start: no workspace here"
+    );
+    assert_eq!(
+        failure(FAKE, &["--silent"], Duration::from_millis(300)),
+        "did not finish starting within 300ms"
+    );
+    let garbage = failure(FAKE, &["--garbage"], Duration::from_secs(20));
+    assert!(
+        garbage.starts_with("stopped unexpectedly: sent an invalid message (malformed header"),
+        "{garbage}"
+    );
+}
+
+#[test]
+fn a_crashed_server_ends_its_requests_and_starts_again_with_current_text() {
+    let project = Project::new();
+    let mut platform = project.platform(&["--crash-on-change"]);
+    let id = open_ready(&mut platform, &project);
+    let replies = Replies::default();
+    request(&platform, id, "fake/held", "held", &replies).unwrap();
+    edit(&mut platform, id, "crash");
+    platform.shell_mut().set_status("Editing main.fake");
+    settle(&mut platform, "the crash", |platform| {
+        matches!(state(platform), Some(ServerState::Failed(_)))
+    });
+    assert_eq!(
+        platform.shell().status(),
+        "Editing main.fake",
+        "a background failure leaves the status bar to the user's actions"
+    );
+    let reason = "stopped unexpectedly: exited with status 3; its last error output was: \
+                  fake server failure: crashed on change"
+        .to_owned();
+    assert_eq!(state(&platform), Some(ServerState::Failed(reason.clone())));
+    let message = format!(
+        "fake for {} {reason}. Use Tools > Restart Language Servers to start it again.",
+        project.root().display()
+    );
+    assert!(output(&platform).contains(&message));
+    assert_eq!(
+        replies.borrow()[0],
+        ("held".to_owned(), Err(RequestError::Stopped(message)))
+    );
+    assert_eq!(
+        request(&platform, id, "fake/echo", "after", &replies)
+            .unwrap_err()
+            .to_string(),
+        format!("fake is not ready: Failed: {reason}")
+    );
+
+    execute(&mut platform, COMMAND_RESTART);
+    settle_log(&mut platform, &project, "the reopened document", |log| {
+        (log.iter())
+            .filter(|message| message["method"] == "textDocument/didOpen")
+            .count()
+            == 2
+    });
+    let reopened = project.received_of("textDocument/didOpen")[1].clone();
+    assert_eq!(reopened["params"]["textDocument"]["text"], "crash");
+    assert_eq!(reopened["params"]["textDocument"]["version"], 3);
+    assert_eq!(state(&platform), Some(ServerState::Ready));
+}
+
+#[test]
+fn a_server_that_stops_reading_delays_changes_without_losing_the_latest_text() {
+    let project = Project::new();
+    let mut platform = project.platform(&["--pause-reading", "1500"]);
+    let id = open_ready(&mut platform, &project);
+    let large = "x".repeat(256 * 1024);
+    let edits = 100;
+    // A send that waited for the server would never be refused or coalesced.
+    for edit_number in 1..=edits {
+        edit(&mut platform, id, &format!("{edit_number}{large}"));
+    }
+    let warning = "is not reading its input; document changes are sent when it catches up.";
+    assert_eq!(output(&platform).matches(warning).count(), 1);
+
+    let last = format!("{edits}{large}");
+    settle_log(&mut platform, &project, "the latest text", |log| {
+        log.iter().any(|message| {
+            message["method"] == "textDocument/didChange"
+                && message["params"]["contentChanges"][0]["text"] == last.as_str()
+        })
+    });
+    let versions: Vec<i64> = (project.received_of("textDocument/didChange").iter())
+        .map(|change| {
+            change["params"]["textDocument"]["version"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    assert!(versions.len() < edits, "some changes were coalesced");
+    assert!(
+        versions.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+        "{versions:?}"
+    );
+}
+
+/// Registers the fake server a second time under the same name.
+struct DuplicateAdapter;
+
+impl Module for DuplicateAdapter {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.duplicate", "Duplicate", Version::new(1, 0, 0)).depends_on(
+            Dependency::literal(retrowork_language_server::MODULE_ID, "^0.1"),
+        )
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let servers: Rc<LanguageServers> = cx.require_service()?;
+        servers.register(
+            cx,
+            ServerSpec {
+                name: "fake".into(),
+                language_id: "fake".into(),
+                extensions: vec!["fake".into()],
+                program: FAKE.into(),
+                args: Vec::new(),
+                initialization_options: Value::Null,
+                root: fake_root,
+                start_timeout: Duration::from_secs(1),
+                install_hint: String::new(),
+            },
+        )
+    }
+}
+
+#[test]
+fn server_names_are_unique() {
+    let platform = Platform::builder()
+        .module(LanguageServerModule)
+        .module(FakeAdapter {
+            program: FAKE.into(),
+            args: Vec::new(),
+            start_timeout: Duration::from_secs(1),
+        })
+        .module(DuplicateAdapter)
+        .build();
+    let active: Vec<bool> = (platform.modules().iter())
+        .filter(|module| module.manifest.id.as_str().starts_with("test."))
+        .map(|module| module.is_active())
+        .collect();
+    assert_eq!(active.len(), 2);
+    assert_eq!(active.iter().filter(|active| **active).count(), 1);
+    let Some(ViewContent::Table(table)) = platform.view_content(&ViewId::literal(VIEW_SERVERS))
+    else {
+        panic!("the servers view is a table")
+    };
+    assert_eq!(
+        table.summary,
+        "No language server is running. Open a source file to start one."
+    );
+}
+
+#[test]
+fn exit_follows_the_answer_to_shutdown_and_a_server_that_never_answers_is_killed() {
+    let project = Project::new();
+    let mut platform = project.platform(&["--slow-shutdown", "400"]);
+    open_ready(&mut platform, &project);
+    platform.begin_shutdown();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !steps(&project.received()).ends_with(&STOP.map(String::from)) {
+        assert!(
+            Instant::now() < deadline,
+            "no orderly stop: {:?}",
+            steps(&project.received())
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!steps(&project.received()).contains(&"early exit".to_owned()));
+
+    let project = Project::new();
+    let pid_file = project.directory.path().join("server.pid");
+    let pid_flag = pid_file.display().to_string();
+    let mut platform = project.platform(&["--ignore-shutdown", "--pid-file", &pid_flag]);
+    open_ready(&mut platform, &project);
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    assert!(process.exists());
+    let stopped = Instant::now();
+    platform.begin_shutdown();
+    // Gone from /proc: killed after the grace period and reaped by this process.
+    while process.exists() {
+        assert!(
+            stopped.elapsed() < Duration::from_secs(10),
+            "the silent server still runs"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        stopped.elapsed() >= Duration::from_secs(1),
+        "it had its grace period"
+    );
+    let steps = steps(&project.received());
+    assert_eq!(
+        steps.last().map(String::as_str),
+        Some("shutdown"),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn answers_for_a_document_that_moved_are_outdated() {
+    let project = Project::new();
+    let other = project.directory.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("project.fake"), "").unwrap();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    let replies = Replies::default();
+    let save_as = |platform: &mut Platform, path: PathBuf| {
+        platform
+            .execute(
+                &CommandId::new(retrowork_editor::COMMAND_SAVE_AS).unwrap(),
+                Some(&json!({ "path": path })),
+            )
+            .unwrap();
+    };
+
+    // The text stays the same, so only the path tells the answers apart.
+    request(&platform, id, "fake/held", "same project", &replies).unwrap();
+    save_as(&mut platform, project.file("moved.fake"));
+    settle(&mut platform, "the first answer", |_| {
+        replies.borrow().len() == 1
+    });
+    request(&platform, id, "fake/held", "other project", &replies).unwrap();
+    save_as(&mut platform, other.join("elsewhere.fake"));
+    settle(&mut platform, "the second answer", |_| {
+        replies.borrow().len() == 2
+    });
+    assert_eq!(
+        *replies.borrow(),
+        [
+            ("same project".to_owned(), Err(RequestError::Outdated)),
+            ("other project".to_owned(), Err(RequestError::Outdated)),
+        ]
+    );
+    let roots: Vec<PathBuf> = (servers(&platform).servers().into_iter())
+        .map(|server| server.root)
+        .collect();
+    assert_eq!(roots, [project.root(), other]);
+}
+
+#[test]
+fn nested_projects_get_their_own_server_in_either_order() {
+    let project = Project::new();
+    let inner = project.root().join("inner");
+    fs::create_dir(&inner).unwrap();
+    fs::write(inner.join("project.fake"), "").unwrap();
+    fs::write(inner.join("nested.fake"), "nested").unwrap();
+    let outer_file = project.file("main.fake");
+    let inner_file = inner.join("nested.fake");
+    for files in [[&outer_file, &inner_file], [&inner_file, &outer_file]] {
+        let mut platform = project.platform(&[]);
+        for file in files {
+            open(&mut platform, file);
+        }
+        settle(&mut platform, "both servers serve their file", |platform| {
+            let servers = servers(platform).servers();
+            servers.len() == 2
+                && servers
+                    .iter()
+                    .all(|server| server.state == ServerState::Ready && server.documents == 1)
+        });
+        let mut roots: Vec<PathBuf> = (servers(&platform).servers().into_iter())
+            .map(|server| server.root)
+            .collect();
+        roots.sort();
+        assert_eq!(roots, [project.root(), inner.clone()], "opened {files:?}");
+    }
+}
+
+#[test]
+fn a_server_request_that_cannot_be_answered_ends_the_connection() {
+    let project = Project::new();
+    let trigger = project.directory.path().join("ask");
+    let trigger_flag = trigger.display().to_string();
+    let mut platform = project.platform(&["--jam", &trigger_flag]);
+    let id = open_ready(&mut platform, &project);
+    let replies = Replies::default();
+    request(&platform, id, "fake/held", "held", &replies).unwrap();
+
+    // The fake no longer reads, so large edits fill the queue to it.
+    let large = "x".repeat(256 * 1024);
+    let warning = "is not reading its input";
+    for edit_number in 0.. {
+        assert!(edit_number < 500, "the queue never filled");
+        edit(&mut platform, id, &format!("{edit_number}{large}"));
+        if output(&platform).contains(warning) {
+            break;
+        }
+    }
+    fs::write(&trigger, "").unwrap();
+    settle(&mut platform, "the connection ended", |platform| {
+        matches!(state(platform), Some(ServerState::Failed(_)))
+    });
+    let reason = "stopped unexpectedly: sent a `workspace/configuration` request whose answer \
+                  did not fit in the full queue to it and was stopped";
+    assert_eq!(state(&platform), Some(ServerState::Failed(reason.into())));
+    let message = format!(
+        "fake for {} {reason}. Use Tools > Restart Language Servers to start it again.",
+        project.root().display()
+    );
+    assert!(
+        output(&platform).contains(&message),
+        "{}",
+        output(&platform)
+    );
+    assert_eq!(
+        *replies.borrow(),
+        [("held".to_owned(), Err(RequestError::Stopped(message)))]
+    );
+}
+
+#[test]
+fn a_server_without_change_support_is_told_only_about_opening_and_closing() {
+    let project = Project::new();
+    let mut platform = project.platform(&["--open-close-only"]);
+    let id = open_ready(&mut platform, &project);
+    settle_log(&mut platform, &project, "didOpen", |log| {
+        log.iter()
+            .any(|message| message["method"] == "textDocument/didOpen")
+    });
+    let replies = Replies::default();
+    request(&platform, id, "fake/echo", "opened text", &replies).unwrap();
+    settle(&mut platform, "the echo", |_| replies.borrow().len() == 1);
+    assert!(replies.borrow()[0].1.is_ok());
+
+    edit(&mut platform, id, "edited");
+    assert_eq!(
+        request(&platform, id, "fake/echo", "edited text", &replies),
+        Err(RequestError::Outdated),
+        "the server only knows the text the document was opened with"
+    );
+    assert_eq!(servers(&platform).servers()[0].documents, 1);
+    // Back to the saved text, so the document may close.
+    edit(&mut platform, id, "one");
+    platform.close_document(id);
+    settle_log(&mut platform, &project, "didClose", |log| {
+        log.iter()
+            .any(|message| message["method"] == "textDocument/didClose")
+    });
+    assert!(project.received_of("textDocument/didChange").is_empty());
+}
+
+#[test]
+fn a_server_that_closes_its_input_is_stopped_and_ends_its_requests_once() {
+    let project = Project::new();
+    let pid_file = project.directory.path().join("server.pid");
+    let pid_flag = pid_file.display().to_string();
+    let mut platform = project.platform(&["--close-input-on-held", "--pid-file", &pid_flag]);
+    let id = open_ready(&mut platform, &project);
+    let process = PathBuf::from(format!("/proc/{}", fs::read_to_string(&pid_file).unwrap()));
+    let replies = Replies::default();
+    request(&platform, id, "fake/held", "held", &replies).unwrap();
+    // The server keeps running with its output open after closing its input.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read(process.join("cmdline"))
+        .is_ok_and(|line| String::from_utf8_lossy(&line).contains("--input-closed"))
+    {
+        assert!(Instant::now() < deadline, "the input never closed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    edit(&mut platform, id, "written to a closed input");
+    settle(&mut platform, "the connection ended", |platform| {
+        matches!(state(platform), Some(ServerState::Failed(_)))
+    });
+    let reason =
+        "stopped unexpectedly: closed its input (Broken pipe (os error 32)) and was stopped";
+    assert_eq!(state(&platform), Some(ServerState::Failed(reason.into())));
+    let message = format!(
+        "fake for {} {reason}. Use Tools > Restart Language Servers to start it again.",
+        project.root().display()
+    );
+    assert!(
+        output(&platform).contains(&message),
+        "{}",
+        output(&platform)
+    );
+    assert!(!output(&platform).contains("is not reading its input"));
+    assert!(!process.exists(), "the server was killed and reaped");
+    platform.wait(Duration::from_millis(100));
+    platform.pump();
+    assert_eq!(
+        *replies.borrow(),
+        [("held".to_owned(), Err(RequestError::Stopped(message)))],
+        "the waiting request ended exactly once"
+    );
+}

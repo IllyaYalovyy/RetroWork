@@ -63,7 +63,7 @@ cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --artifacts "$PWD
 step "File finder experiment: native interaction and negative controls"
 cargo test --locked -p retrowork-file-finder-prototype --test native -- --ignored
 
-step "Line coverage (platform, editor, projects, cargo, ninja, logs, log-stats; at least 90%)"
+step "Line coverage (platform, editor, projects, cargo, ninja, language-server, rust, logs, log-stats; at least 90%)"
 bash scripts/coverage.sh
 
 printf '\nPerformance tests disabled until exclusive host access is available.\n'

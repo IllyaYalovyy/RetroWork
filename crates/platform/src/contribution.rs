@@ -9,6 +9,7 @@ use crate::{
     command::{CommandContext, CommandError, CommandSpec, RegisteredCommand},
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
     model::ViewProvider,
+    shell::Shell,
 };
 
 /// A top-level menu. Items are added separately, by any module.
@@ -117,6 +118,16 @@ pub trait DocumentFactory {
         resource: &str,
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError>;
+}
+
+/// Follows the open documents for a module that mirrors them elsewhere, such
+/// as a language client that tells a server about the text being edited.
+pub trait DocumentObserver {
+    /// Called on the UI thread after every command, view event, batch of
+    /// background completions and document activation or close, while the
+    /// platform runs. It must return quickly: compare cheap revisions and hand
+    /// any real work to a worker.
+    fn documents_changed(&self, shell: &Shell);
 }
 
 /// A validated key chord in canonical form, e.g. `ctrl-shift-s` or `f5`.
@@ -242,6 +253,7 @@ pub struct Contributions {
     pub(crate) views: Vec<(ViewSpec, Rc<dyn ViewProvider>)>,
     pub(crate) document_factories: BTreeMap<DocumentKind, (ModuleId, Rc<dyn DocumentFactory>)>,
     pub(crate) extension_points: BTreeMap<String, (ModuleId, ExtensionPointHandler)>,
+    pub(crate) document_observers: Vec<(ModuleId, Rc<dyn DocumentObserver>)>,
 }
 
 impl Contributions {
@@ -324,6 +336,7 @@ impl Contributions {
         self.views.extend(staged.views);
         self.document_factories.extend(staged.document_factories);
         self.extension_points.extend(staged.extension_points);
+        self.document_observers.extend(staged.document_observers);
     }
 
     pub(crate) fn view_provider(&self, id: &ViewId) -> Option<&Rc<dyn ViewProvider>> {

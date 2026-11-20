@@ -25,6 +25,7 @@
 //! | A menu, menu item, toolbar button, shortcut | [`ActivationContext::menu`], [`ActivationContext::menu_item`], [`ActivationContext::toolbar_item`], [`ActivationContext::key_binding`] |
 //! | A docked panel | [`ActivationContext::view`] with a [`ViewProvider`] |
 //! | A document type for the centre area | [`ActivationContext::document_factory`] |
+//! | Following open documents as they change | [`ActivationContext::observe_documents`] |
 //! | An API for other modules | [`ActivationContext::provide`] / [`ActivationContext::require_service`] |
 //! | A data hook other modules and packages can fill | [`ActivationContext::extension_point`] |
 //! | Background work | [`Inbox::post_blocking`] from the worker thread |
@@ -60,8 +61,8 @@ pub mod task;
 pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
 pub use command::{CommandContext, CommandDefinition, CommandError, CommandSpec};
 pub use contribution::{
-    Contributions, DocumentFactory, KeyBinding, KeyChord, MenuItem, MenuSpec, OpenedDocument,
-    ToolbarItem, ViewLocation, ViewSpec,
+    Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord, MenuItem, MenuSpec,
+    OpenedDocument, ToolbarItem, ViewLocation, ViewSpec,
 };
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use model::{

@@ -1,0 +1,538 @@
+//! One language server process and the threads that carry its messages.
+//!
+//! The UI thread never touches the pipes. It queues messages for a writer
+//! thread through a bounded channel and learns what the server said through
+//! [`Event`]s, which a reader thread hands to a delivery callback.
+
+use std::{
+    io::{self, BufRead, BufReader, BufWriter, Read},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
+    },
+    thread,
+    time::Duration,
+};
+
+use lsp_server::{ErrorCode, Message, Notification, RequestId, Response};
+use lsp_types::{
+    DidChangeTextDocumentParams, DidOpenTextDocumentParams, MessageType, ShowMessageParams,
+    TextDocumentContentChangeEvent, TextDocumentItem, Uri, VersionedTextDocumentIdentifier,
+    notification::{
+        DidChangeTextDocument, DidOpenTextDocument, Exit, Notification as _, ShowMessage,
+    },
+    request::{Request as _, Shutdown},
+};
+use retrowork_platform::task::{Process, ProcessSpec, TaskOutcome};
+use ropey::Rope;
+
+/// Messages waiting for the writer thread. A full queue refuses more, so a
+/// server that stops reading cannot make the application grow without bound.
+pub(crate) const QUEUE_CAPACITY: usize = 64;
+
+/// Largest message accepted from a server. A larger one is a protocol error.
+pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Longest header line accepted from a server.
+const MAX_HEADER_BYTES: u64 = 1024;
+
+/// How long a stopping server may take to exit before its process group is
+/// killed.
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// A message for the server. Document text travels as a rope snapshot and is
+/// copied into the message on the writer thread, so the UI thread never
+/// serializes a whole file.
+pub(crate) enum Outgoing {
+    Message(Message),
+    Open {
+        uri: Uri,
+        language: String,
+        version: i32,
+        text: Rope,
+    },
+    Change {
+        uri: Uri,
+        version: i32,
+        text: Rope,
+    },
+}
+
+impl Outgoing {
+    fn into_message(self) -> Message {
+        match self {
+            Self::Message(message) => message,
+            Self::Open {
+                uri,
+                language,
+                version,
+                text,
+            } => Notification::new(
+                DidOpenTextDocument::METHOD.into(),
+                DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri,
+                        language_id: language,
+                        version,
+                        text: text.to_string(),
+                    },
+                },
+            )
+            .into(),
+            Self::Change { uri, version, text } => Notification::new(
+                DidChangeTextDocument::METHOD.into(),
+                DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier { uri, version },
+                    content_changes: vec![TextDocumentContentChangeEvent {
+                        range: None,
+                        range_length: None,
+                        text: text.to_string(),
+                    }],
+                },
+            )
+            .into(),
+        }
+    }
+}
+
+/// What a connection reports to the UI thread.
+#[derive(Debug)]
+pub(crate) enum Event {
+    /// The server answered a request.
+    Response(Response),
+    /// The server asked to show a warning or an error to the user.
+    Message { error: bool, text: String },
+    /// The writer caught up after the queue had been full.
+    Drained,
+    /// The server did not answer `initialize` in time.
+    StartTimedOut,
+    /// The server's output ended and its process group was stopped. The text
+    /// says how it ended, with its last error output.
+    Exited(String),
+}
+
+/// Why [`Connection::send`] did not queue a message.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The server is not reading as fast as messages arrive.
+    Full,
+    /// The connection is ending; [`Event::Exited`] says why.
+    Closed,
+}
+
+/// A running server process.
+///
+/// Dropping a connection stops the server: it is asked to shut down and exit,
+/// and its process group is killed [`STOP_GRACE`] later at the latest.
+pub(crate) struct Connection {
+    sender: Option<SyncSender<Outgoing>>,
+    process: Process,
+    /// Set when a message was refused because the queue was full.
+    jammed: Arc<AtomicBool>,
+    /// Dropped when the server has started, which ends the start timer.
+    starting: Option<mpsc::Sender<()>>,
+}
+
+impl Connection {
+    /// Starts `spec`, queues `initialize` as its first message and starts the
+    /// threads that serve it. `deliver` is called on those threads. If the
+    /// server has not been marked [`Self::started`] after `timeout`,
+    /// [`Event::StartTimedOut`] is delivered.
+    pub(crate) fn start(
+        spec: &ProcessSpec,
+        initialize: Message,
+        timeout: Duration,
+        deliver: impl Fn(Event) + Clone + Send + 'static,
+    ) -> Result<Self, String> {
+        let (process, stdin, stdout) = Process::start(spec)?;
+        let (sender, queue) = mpsc::sync_channel::<Outgoing>(QUEUE_CAPACITY);
+        sender
+            .try_send(Outgoing::Message(initialize))
+            .expect("a new queue has room");
+        let jammed = Arc::new(AtomicBool::new(false));
+        let input_ended = Arc::new(Mutex::new(None));
+        let (starting, started) = mpsc::channel::<()>();
+        let threads = [
+            spawn("language-server-writer", {
+                let jammed = Arc::clone(&jammed);
+                let input_ended = Arc::clone(&input_ended);
+                let process = process.clone();
+                let deliver = deliver.clone();
+                move || {
+                    let mut stdin = BufWriter::new(stdin);
+                    for outgoing in queue {
+                        if let Err(error) = outgoing.into_message().write(&mut stdin) {
+                            end_input(&process, &input_ended, &error);
+                            break;
+                        }
+                        if jammed.swap(false, Ordering::AcqRel) {
+                            deliver(Event::Drained);
+                        }
+                    }
+                }
+            }),
+            spawn("language-server-reader", {
+                let replies = sender.clone();
+                let process = process.clone();
+                let deliver = deliver.clone();
+                move || {
+                    let stopped = read_messages(BufReader::new(stdout), &replies, &deliver);
+                    drop(replies);
+                    let outcome = process.wait(STOP_GRACE);
+                    process.kill();
+                    let input = lock(&input_ended).take();
+                    deliver(Event::Exited(describe_end(
+                        stopped,
+                        outcome,
+                        input,
+                        &process.stderr_tail(),
+                    )));
+                }
+            }),
+            spawn("language-server-timer", move || {
+                if started.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
+                    deliver(Event::StartTimedOut);
+                }
+            }),
+        ];
+        if let Some(error) = threads.into_iter().find_map(Result::err) {
+            process.kill();
+            return Err(format!(
+                "cannot start a thread for `{}`: {error}",
+                spec.program
+            ));
+        }
+        Ok(Self {
+            sender: Some(sender),
+            process,
+            jammed,
+            starting: Some(starting),
+        })
+    }
+
+    /// Ends the start timer once the server has answered `initialize`.
+    pub(crate) fn started(&mut self) {
+        self.starting.take();
+    }
+
+    /// Queues `message` without waiting. A full queue delivers
+    /// [`Event::Drained`] once the writer has caught up.
+    pub(crate) fn send(&self, message: Outgoing) -> Result<(), Refused> {
+        let sender = self.sender.as_ref().ok_or(Refused::Closed)?;
+        sender.try_send(message).map_err(|error| match error {
+            TrySendError::Full(_) => {
+                self.jammed.store(true, Ordering::Release);
+                Refused::Full
+            }
+            TrySendError::Disconnected(_) => Refused::Closed,
+        })
+    }
+
+    /// Asks the server to shut down; the reader sends `exit` once the server
+    /// has answered. Kills the process group once the server has exited or
+    /// [`STOP_GRACE`] has passed, also if it never answers. Returns at once.
+    fn stop(&mut self) {
+        let shutdown = lsp_server::Request::new(shutdown_id(), Shutdown::METHOD.into(), ());
+        let asked = self.send(Outgoing::Message(shutdown.into())).is_ok();
+        self.sender.take();
+        if !asked {
+            // The server is not reading; nothing gentler will reach it.
+            self.process.kill();
+            return;
+        }
+        let process = self.process.clone();
+        let stopper = spawn("language-server-stop", move || {
+            process.wait(STOP_GRACE);
+            process.kill();
+        });
+        if stopper.is_err() {
+            self.process.kill();
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Stops a server whose input could not be written. A server that is
+/// crashing exits within [`STOP_GRACE`] and is described by its exit; one that
+/// only closed its input is described by `error`. Killing the group also
+/// ends the output, which a descendant may hold open, so the reader always
+/// finishes and reports the end once.
+fn end_input(process: &Process, ended: &Mutex<Option<String>>, error: &io::Error) {
+    let description = match process.wait(STOP_GRACE) {
+        Some(outcome) => describe_outcome(&outcome),
+        None => format!("closed its input ({error}) and was stopped"),
+    };
+    // Recorded before the kill, so a reader that finds the server reaped
+    // also finds the reason.
+    *lock(ended) = Some(description);
+    process.kill();
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The id of the `shutdown` request. Text cannot collide with the numbered
+/// requests of the client.
+fn shutdown_id() -> RequestId {
+    RequestId::from("shutdown".to_owned())
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(work)
+        .map(drop)
+}
+
+/// Reads messages until the output ends. Answers requests from the server,
+/// which this client supports none of, sends `exit` once `shutdown` is
+/// answered, and passes on other responses and messages meant for the user.
+/// Returns why reading stopped early: a malformed message, or a request whose
+/// answer did not fit in the queue, since the server would wait for it.
+fn read_messages(
+    mut output: impl BufRead,
+    replies: &SyncSender<Outgoing>,
+    deliver: &impl Fn(Event),
+) -> Option<String> {
+    loop {
+        match read_message(&mut output) {
+            Ok(Some(Message::Response(response))) if response.id == shutdown_id() => {
+                let exit = Notification::new(Exit::METHOD.into(), ());
+                // Without room for `exit`, the stop deadline ends the server.
+                let _ = replies.try_send(Outgoing::Message(exit.into()));
+            }
+            Ok(Some(Message::Response(response))) => deliver(Event::Response(response)),
+            Ok(Some(Message::Request(request))) => {
+                let method = request.method;
+                let refusal = Response::new_err(
+                    request.id,
+                    ErrorCode::MethodNotFound as i32,
+                    format!("`{method}` is not supported by this client"),
+                );
+                if replies.try_send(Outgoing::Message(refusal.into())).is_err() {
+                    return Some(format!(
+                        "sent a `{method}` request whose answer did not fit in the full queue to it"
+                    ));
+                }
+            }
+            Ok(Some(Message::Notification(notification))) => {
+                if let Some(event) = user_message(notification) {
+                    deliver(event);
+                }
+            }
+            Ok(None) => return None,
+            Err(error) => return Some(format!("sent an invalid message ({error})")),
+        }
+    }
+}
+
+/// A `window/showMessage` warning or error, as an event. Other notifications
+/// are not used yet.
+fn user_message(notification: Notification) -> Option<Event> {
+    let params = notification
+        .extract::<ShowMessageParams>(ShowMessage::METHOD)
+        .ok()?;
+    let error = match params.typ {
+        MessageType::ERROR => true,
+        MessageType::WARNING => false,
+        _ => return None,
+    };
+    Some(Event::Message {
+        error,
+        text: params.message,
+    })
+}
+
+/// Reads one framed message: headers, an empty line and a JSON body of
+/// `Content-Length` bytes. Returns `None` when the stream ends between
+/// messages. Lines longer than a header can be, bodies over
+/// [`MAX_MESSAGE_BYTES`] and malformed messages are errors.
+pub(crate) fn read_message(input: &mut impl BufRead) -> io::Result<Option<Message>> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let mut length = None;
+    let mut line = String::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        if input.by_ref().take(MAX_HEADER_BYTES).read_line(&mut line)? == 0 {
+            return if first {
+                Ok(None)
+            } else {
+                Err(invalid("the output ended inside a message header".into()))
+            };
+        }
+        first = false;
+        let header = line
+            .strip_suffix("\r\n")
+            .ok_or_else(|| invalid(format!("malformed header {line:?}")))?;
+        if header.is_empty() {
+            break;
+        }
+        let (name, value) = header
+            .split_once(": ")
+            .ok_or_else(|| invalid(format!("malformed header {header:?}")))?;
+        if name.eq_ignore_ascii_case("Content-Length") {
+            let value = value
+                .parse::<usize>()
+                .map_err(|_| invalid(format!("malformed header {header:?}")))?;
+            length = Some(value);
+        }
+    }
+    let length = length.ok_or_else(|| invalid("a message has no Content-Length".into()))?;
+    if length > MAX_MESSAGE_BYTES {
+        return Err(invalid(format!(
+            "a message of {length} bytes exceeds the limit of {MAX_MESSAGE_BYTES} bytes"
+        )));
+    }
+    let mut body = vec![0; length];
+    input.read_exact(&mut body)?;
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|error| invalid(format!("malformed message: {error}")))
+}
+
+/// Says how a server ended, for an error message. `stopped` is why reading
+/// ended early, if it did; `input` is how the writer saw it end, if writing
+/// failed and the server was reaped before the reader looked.
+fn describe_end(
+    stopped: Option<String>,
+    outcome: Option<TaskOutcome>,
+    input: Option<String>,
+    stderr: &[String],
+) -> String {
+    let mut text = match (stopped, outcome, input) {
+        (Some(reason), _, _) => format!("{reason} and was stopped"),
+        (None, Some(outcome), _) => describe_outcome(&outcome),
+        (None, None, Some(input)) => input,
+        (None, None, None) => "closed its output and was stopped".to_owned(),
+    };
+    if let Some(last) = stderr.iter().rev().find(|line| !line.trim().is_empty()) {
+        text.push_str(&format!("; its last error output was: {}", last.trim()));
+    }
+    text
+}
+
+fn describe_outcome(outcome: &TaskOutcome) -> String {
+    match outcome {
+        TaskOutcome::Exited(code) => format!("exited with status {code}"),
+        TaskOutcome::Signalled(signal) => format!("was ended by signal {signal}"),
+        TaskOutcome::Cancelled => "was stopped".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(bytes: &[u8]) -> io::Result<Option<Message>> {
+        read_message(&mut io::Cursor::new(bytes))
+    }
+
+    fn frame(body: &str) -> Vec<u8> {
+        format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    #[test]
+    fn framed_messages_are_read_until_the_stream_ends() {
+        let mut bytes = frame(r#"{"jsonrpc":"2.0","id":1,"result":null}"#);
+        bytes.extend(b"Content-Type: application/vscode-jsonrpc\r\n");
+        bytes.extend(frame(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+        let mut input = io::Cursor::new(bytes);
+        assert!(matches!(
+            read_message(&mut input).unwrap(),
+            Some(Message::Response(response)) if response.id == 1.into()
+        ));
+        assert!(matches!(
+            read_message(&mut input).unwrap(),
+            Some(Message::Notification(notification)) if notification.method == "exit"
+        ));
+        assert!(read_message(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_or_oversized_messages_are_errors() {
+        let error = |bytes: &[u8]| read(bytes).unwrap_err().to_string();
+        assert!(error(b"Content-Length: 2\n\n{}").contains("malformed header"));
+        assert!(error(b"Content-Length: two\r\n\r\n").contains("malformed header"));
+        assert!(error(b"Length 2\r\n\r\n{}").contains("malformed header"));
+        assert!(error(b"Content-Type: json\r\n\r\n{}").contains("no Content-Length"));
+        assert!(error(b"Content-Length: 2\r\n").contains("ended inside a message header"));
+        assert!(error(&frame("{}")).contains("malformed message"));
+        let huge = format!("Content-Length: {}\r\n\r\n", MAX_MESSAGE_BYTES + 1);
+        assert!(error(huge.as_bytes()).contains("exceeds the limit"));
+        let long = format!("X-Padding: {}\r\n", "x".repeat(2000));
+        assert!(error(long.as_bytes()).contains("malformed header"));
+        assert_eq!(
+            read(b"Content-Length: 10\r\n\r\n{}").unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn only_warnings_and_errors_reach_the_user() {
+        let message = |typ: MessageType| {
+            user_message(Notification::new(
+                ShowMessage::METHOD.into(),
+                ShowMessageParams {
+                    typ,
+                    message: "text".into(),
+                },
+            ))
+        };
+        assert!(matches!(
+            message(MessageType::ERROR),
+            Some(Event::Message { error: true, .. })
+        ));
+        assert!(matches!(
+            message(MessageType::WARNING),
+            Some(Event::Message { error: false, .. })
+        ));
+        assert!(message(MessageType::INFO).is_none());
+        let other = Notification::new("$/progress".into(), ());
+        assert!(user_message(other).is_none());
+    }
+
+    #[test]
+    fn the_end_of_a_server_is_described_with_its_last_error_output() {
+        let stderr = [
+            "first".to_owned(),
+            "panicked: boom".to_owned(),
+            " ".to_owned(),
+        ];
+        assert_eq!(
+            describe_end(None, Some(TaskOutcome::Exited(101)), None, &stderr),
+            "exited with status 101; its last error output was: panicked: boom"
+        );
+        assert_eq!(
+            describe_end(None, Some(TaskOutcome::Signalled(9)), None, &[]),
+            "was ended by signal 9"
+        );
+        assert_eq!(
+            describe_end(None, None, None, &[]),
+            "closed its output and was stopped"
+        );
+        let input = "closed its input (Broken pipe) and was stopped";
+        assert_eq!(describe_end(None, None, Some(input.into()), &[]), input);
+        assert_eq!(
+            describe_end(None, Some(TaskOutcome::Exited(3)), Some(input.into()), &[]),
+            "exited with status 3",
+            "an exit seen by the reader wins"
+        );
+        assert_eq!(
+            describe_end(
+                Some("sent an invalid message (bad)".into()),
+                Some(TaskOutcome::Exited(0)),
+                None,
+                &[]
+            ),
+            "sent an invalid message (bad) and was stopped"
+        );
+    }
+}

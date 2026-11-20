@@ -179,12 +179,81 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "rust-analyzer-lifecycle",
+        proves: "opening a Rust source starts rust-analyzer for its package, and the Tools menu restarts it with the document reopened",
+        run: rust_analyzer_lifecycle,
+        native_only: true,
+    },
+    Scenario {
         name: "project-cancel",
         proves: "Stop ends a running program from the toolbar, the menu and the keyboard",
         run: project_cancel,
         native_only: true,
     },
 ];
+
+/// Element id of the Language Servers tab in the bottom dock.
+pub const LANGUAGE_SERVERS_TAB: &str = "dock.bottom.tab.language-server.servers";
+/// Element id of the first server in the Language Servers view.
+pub const LANGUAGE_SERVER_ROW: &str = "view.language-server.servers.row.0";
+/// Element id of Tools > Restart Language Servers.
+pub const RESTART_LANGUAGE_SERVERS: &str = "menu.tools.restart-language-servers";
+
+/// How long rust-analyzer may take to start for the fixture workspace.
+const RUST_ANALYZER_PATIENCE: Duration = Duration::from_secs(60);
+
+/// Opens the workspace's `main.rs`, waits until rust-analyzer serves it, and
+/// restarts it through the Tools menu.
+fn rust_analyzer_lifecycle(ui: &mut Ui<'_>) -> Outcome {
+    open_workspace_main(ui)?;
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.expect_selected(LANGUAGE_SERVERS_TAB, true)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    ui.checkpoint("rust-analyzer-ready")?;
+    let mark = ui.trace_mark()?;
+    ui.click("menu.tools")?;
+    ui.click(RESTART_LANGUAGE_SERVERS)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("ui.mouse_down", ""),
+            ("command.executed", "language-server.restart"),
+        ],
+    )?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "1")
+    })?;
+    ui.checkpoint("rust-analyzer-restarted")?;
+    ui.click(BOTTOM_OUTPUT)?;
+    ui.expect_output_contains("rust-analyzer for ")?;
+    ui.expect_output_contains("/workspace/app is ready")
+}
+
+/// Waits until the Language Servers view shows rust-analyzer for the `app`
+/// package in `state`, with `documents` open documents after `restarts`.
+fn expect_rust_analyzer(ui: &mut Ui<'_>, state: &str, documents: &str, restarts: &str) -> Outcome {
+    let expected =
+        format!("rust-analyzer {state} with {documents} documents after {restarts} restarts");
+    ui.wait_for(&expected, |snapshot| {
+        let Some(value) = snapshot
+            .find(LANGUAGE_SERVER_ROW)
+            .and_then(|row| row.value.as_deref())
+        else {
+            return false;
+        };
+        let cells: Vec<&str> = value.split('\t').collect();
+        cells.len() == 5
+            && cells[0] == "rust-analyzer"
+            && cells[1].ends_with("/workspace/app")
+            && cells[2] == state
+            && cells[3] == documents
+            && cells[4] == restarts
+    })
+    .map(drop)
+}
 
 /// Element id of the Projects tab in the left dock.
 pub const PROJECTS_TAB: &str = "dock.left.tab.projects.tree";

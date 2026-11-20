@@ -13,10 +13,12 @@ use std::{
 
 use retrowork_cargo::CargoModule;
 use retrowork_editor::EditorModule;
+use retrowork_language_server::LanguageServerModule;
 use retrowork_log_stats::LogStatsModule;
 use retrowork_logs::LogsModule;
 use retrowork_platform::{Platform, StateStore, Tone, load_packages};
 use retrowork_projects::ProjectsModule;
+use retrowork_rust::RustModule;
 
 /// Help text printed for `--help` and after a command-line error.
 pub const USAGE: &str = "\
@@ -155,7 +157,9 @@ pub fn build_platform(options: &Options) -> Platform {
         .module(EditorModule)
         .module(ProjectsModule)
         .module(CargoModule)
-        .module(retrowork_ninja::NinjaModule);
+        .module(retrowork_ninja::NinjaModule)
+        .module(LanguageServerModule)
+        .module(RustModule);
     if options.samples {
         builder = builder
             .module(LogsModule)
@@ -214,6 +218,13 @@ mod tests {
                 .services()
                 .get::<retrowork_projects::ProjectWorkspace>()
                 .is_some()
+        );
+        assert!(
+            platform
+                .services()
+                .get::<retrowork_language_server::LanguageServers>()
+                .is_some_and(|servers| servers.servers().is_empty()),
+            "language servers start only for open sources"
         );
     }
 

@@ -1,0 +1,32 @@
+[package]
+name = "retrowork-language-server"
+description = "Bundled RetroWork module: starts language servers for open source files, keeps them in sync with the edited text and restarts them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lsp-server = { workspace = true }
+lsp-types = { workspace = true }
+retrowork-platform = { workspace = true }
+ropey = { workspace = true }
+semver = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+retrowork-editor = { workspace = true }
+tempfile = { workspace = true }
+
+# A scripted language server for this crate's tests. It is not part of the
+# application.
+[[bin]]
+name = "retrowork-fake-language-server"
+path = "fake-server/main.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true

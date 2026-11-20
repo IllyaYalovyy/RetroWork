@@ -1091,3 +1091,66 @@ fn documents_open_once_per_identity_and_default_identity_is_the_resource() {
         ]
     );
 }
+
+/// Records the resources open each time it is told about a turn.
+#[derive(Default)]
+struct Watcher(RefCell<Vec<Vec<String>>>);
+impl retrowork_platform::DocumentObserver for Watcher {
+    fn documents_changed(&self, shell: &Shell) {
+        let open = shell
+            .documents()
+            .iter()
+            .map(|document| document.resource.clone())
+            .collect();
+        self.0.borrow_mut().push(open);
+    }
+}
+
+#[test]
+fn document_observers_see_every_turn_until_shutdown() {
+    let watcher = Rc::new(Watcher::default());
+    let observer = Rc::clone(&watcher);
+    let mut platform = Platform::builder()
+        .module(module("notes", &[], |cx| {
+            cx.document_factory(DocumentKind::literal("notes.note"), Rc::new(NoteFactory))?;
+            cx.command(command("notes.open"), "Open", |cx| {
+                let resource = cx.string_arg("resource")?.to_owned();
+                cx.shell
+                    .open_document(DocumentKind::literal("notes.note"), resource);
+                Ok(())
+            })
+        }))
+        .module(module("watcher", &[], move |cx| {
+            cx.observe_documents(observer.clone());
+            Ok(())
+        }))
+        .build();
+    let seen = |watcher: &Watcher| watcher.0.borrow().last().cloned().unwrap_or_default();
+
+    open(&mut platform, "a").unwrap();
+    assert_eq!(seen(&watcher), ["a"]);
+    open(&mut platform, "b").unwrap();
+    assert_eq!(seen(&watcher), ["a", "b"]);
+    let first = platform.shell().documents()[0].id;
+    platform.close_document(first);
+    assert_eq!(seen(&watcher), ["b"]);
+
+    let inbox = platform.services().inbox().clone();
+    inbox
+        .try_post(Box::new(|cx| {
+            cx.shell
+                .open_document(DocumentKind::literal("notes.note"), "c");
+        }))
+        .unwrap();
+    platform.pump();
+    assert_eq!(
+        seen(&watcher),
+        ["b", "c"],
+        "background work ends a turn too"
+    );
+
+    let turns = watcher.0.borrow().len();
+    platform.begin_shutdown();
+    assert!(open(&mut platform, "d").is_err());
+    assert_eq!(watcher.0.borrow().len(), turns, "no turns after shutdown");
+}

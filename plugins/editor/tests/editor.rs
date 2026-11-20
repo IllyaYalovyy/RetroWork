@@ -1424,3 +1424,35 @@ fn tabs_drafts_and_commands_saved_by_the_earlier_projects_editor_still_work() {
         "unsaved before the upgrade"
     );
 }
+
+#[test]
+fn opened_sources_have_their_session_before_they_are_drawn() {
+    let directory = sources();
+    let mut platform = platform();
+    for name in ["main.src", "tool.src"] {
+        platform.shell_mut().open_document(
+            DocumentKind::literal(DOCUMENT_SOURCE),
+            directory.path().join(name).to_str().unwrap(),
+        );
+    }
+    execute(
+        &mut platform,
+        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
+    )
+    .unwrap();
+    // Only the platform's own turns run here; no document is drawn.
+    settle(&mut platform, "both sessions exist", |platform| {
+        platform
+            .shell()
+            .documents()
+            .iter()
+            .all(|document| document.provider.session().is_some())
+    });
+    let texts: Vec<String> = platform
+        .shell()
+        .documents()
+        .iter()
+        .map(|document| document.provider.session().unwrap().text().to_string())
+        .collect();
+    assert_eq!(texts, ["first\nsecond\nthird\nfourth\n", "tool source\n"]);
+}
