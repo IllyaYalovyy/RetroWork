@@ -1,4 +1,10 @@
 //! Source documents backed by the native editor's buffer, selection and undo history.
+//!
+//! The editor highlights a document with the Tree-sitter grammar named by its
+//! model. It reparses only the edited region, within a short budget on the UI
+//! thread and otherwise in the background, and discards a background result
+//! whose text has since changed. Closing the document drops the editor and
+//! with it the parser, its tree and any pending parse.
 
 use super::*;
 use gpui::component::input::{Editor, EditorState, InputEditsEvent, Position, RopeExt};
@@ -9,6 +15,7 @@ use std::sync::Arc;
 pub(super) struct SourceEditor {
     input: Entity<EditorState>,
     text: Arc<str>,
+    language: Option<&'static str>,
     reveal: Option<usize>,
     _observation: Subscription,
     _edits: Subscription,
@@ -65,11 +72,18 @@ impl Workbench {
             SourceEditor {
                 input,
                 text: Arc::from(""),
+                language: None,
                 reveal: None,
                 _observation: observation,
                 _edits: edits,
             }
         });
+        if editor.language != model.language {
+            editor.input.update(cx, |input, cx| {
+                input.set_highlighter(model.language.unwrap_or_default(), cx)
+            });
+            editor.language = model.language;
+        }
         if !Arc::ptr_eq(&editor.text, &model.text) {
             editor.input.update(cx, |input, cx| {
                 let text = model.editing.as_ref().map_or_else(
@@ -115,11 +129,15 @@ impl Workbench {
                 "Saved".to_owned()
             }
         });
-        let status = format!(
+        let language = state.language_name();
+        let mut status = format!(
             "{save_label} · Ln {}, Col {}",
             position.line + 1,
             position.character + 1
         );
+        if !language.is_empty() {
+            status = format!("{status} · {language}");
+        }
         div()
             .flex()
             .flex_col()
@@ -157,6 +175,11 @@ impl Workbench {
                     })
                     .child(Probe::new("doc.position", Role::Text, status).element(&self.frame))
                     .child(
+                        Probe::new("doc.language", Role::Text, "Language")
+                            .value(language.to_string())
+                            .element(&self.frame),
+                    )
+                    .child(
                         Probe::new(
                             "doc.save-state",
                             Role::Text,
@@ -177,5 +200,153 @@ impl Workbench {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use retrowork_platform::{
+        ActivationContext, ActivationError, CommandContext, CommandError, DocumentFactory,
+        DocumentKind, Module, ModuleManifest, OpenedDocument, Shell, ViewProvider,
+        core::COMMAND_CLEAR_OUTPUT,
+    };
+
+    /// A read-only Rust document whose text keeps its identity between frames.
+    #[derive(Clone)]
+    struct RustSource(Arc<str>);
+    impl ViewProvider for RustSource {
+        fn content(&self, _: &Shell) -> ViewContent {
+            ViewContent::Source(SourceModel {
+                text: self.0.clone(),
+                editing: None,
+                reveal_line: None,
+                message: String::new(),
+                language: Some("rust"),
+            })
+        }
+    }
+    impl DocumentFactory for RustSource {
+        fn open(
+            &self,
+            _: &str,
+            _: &mut CommandContext<'_>,
+        ) -> Result<OpenedDocument, CommandError> {
+            Ok(OpenedDocument {
+                title: "main.rs".into(),
+                provider: Rc::new(self.clone()),
+            })
+        }
+    }
+    impl Module for RustSource {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.rust", "Rust", semver::Version::new(0, 1, 0))
+        }
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.document_factory(DocumentKind::literal("test.rust"), Rc::new(self.clone()))
+        }
+    }
+
+    fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    /// Text above the size the editor parses synchronously, so each change
+    /// leaves a background parse pending.
+    fn large_source() -> Arc<str> {
+        Arc::from("fn item() -> &'static str { \"é\" }\n".repeat(10_000))
+    }
+
+    /// The editor's highlighter keeps colouring the rest of a file around a
+    /// syntax error, and its style runs never split a multi-byte character.
+    #[test]
+    fn rust_highlighting_survives_incomplete_code_and_unicode() {
+        use gpui::{
+            base::input::HighlightStyleResolver as _,
+            component::{
+                Rope,
+                highlighter::{HighlightTheme, SyntaxHighlighter},
+            },
+        };
+        let text = "fn main() {\n    let s = \"héllo 日本\";\n    // ünïcode 🚀\n    if s.is_empty( {\n        return\n";
+        let mut highlighter = SyntaxHighlighter::new("rust");
+        assert!(highlighter.update(None, &Rope::from_str(text), None));
+        let theme = HighlightTheme::default_light();
+        let styles = highlighter.styles(&(0..text.len()), &*theme);
+        assert_eq!(styles.first().unwrap().0.start, 0);
+        assert_eq!(styles.last().unwrap().0.end, text.len());
+        for (range, _) in &styles {
+            assert!(
+                text.is_char_boundary(range.start) && text.is_char_boundary(range.end),
+                "{range:?} splits a character"
+            );
+        }
+        let colour = |part: &str| {
+            let start = text.find(part).unwrap();
+            styles
+                .iter()
+                .find(|(range, _)| range.contains(&start))
+                .and_then(|(_, style)| style.color)
+        };
+        let expected = |capture: &str| theme.style(capture).and_then(|style| style.color);
+        assert_eq!(colour("fn"), expected("keyword"));
+        assert_eq!(colour("héllo"), expected("string"));
+        assert_eq!(colour("ünïcode"), expected("comment"));
+        assert_eq!(colour("if"), expected("keyword"));
+        assert_eq!(colour("return"), expected("keyword"));
+        assert!(expected("keyword").is_some() && expected("keyword") != expected("string"));
+    }
+
+    #[gpui::test]
+    fn closing_a_document_releases_its_editor_and_pending_parse(cx: &mut TestAppContext) {
+        let platform = Platform::builder()
+            .module(RustSource(large_source()))
+            .build();
+        let (window, workbench) = cx.update(|cx| {
+            crate::init(cx);
+            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
+        });
+        let run = |cx: &mut TestAppContext, change: &dyn Fn(&mut Workbench)| {
+            cx.update_window(window, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    change(workbench);
+                    workbench.after_change(window, cx);
+                })
+            })
+            .unwrap();
+            draw(cx, window);
+        };
+        run(cx, &|workbench| {
+            workbench
+                .platform
+                .shell_mut()
+                .open_document(DocumentKind::literal("test.rust"), "main.rs");
+            workbench
+                .platform
+                .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+                .unwrap();
+        });
+        let (id, editor) = workbench.read_with(cx, |workbench, cx| {
+            let (id, editor) = workbench.source_editors.iter().next().unwrap();
+            assert_eq!(editor.input.read(cx).language_name(), "rust");
+            (*id, editor.input.downgrade())
+        });
+
+        run(cx, &|workbench| workbench.platform.close_document(id));
+        assert!(
+            editor.upgrade().is_none(),
+            "a closed document keeps its editor, parser and tree alive"
+        );
+        // The cancelled parse must not wake up and apply its result later.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        draw(cx, window);
+        assert!(workbench.read_with(cx, |workbench, _| workbench.source_editors.is_empty()));
     }
 }

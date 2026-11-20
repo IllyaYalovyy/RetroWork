@@ -864,14 +864,16 @@ impl<'a> App<'a> {
         ))
     }
 
-    /// Saves pixels, semantics and input trace belonging to the same prepared frame.
-    pub fn screenshot(&mut self, name: &str) -> Outcome<PathBuf> {
+    /// Captures the window pixels together with the snapshot of the frame
+    /// they show. Saves the mismatched pair as `unmatched-<name>` evidence
+    /// when no capture matches its snapshot within ten seconds.
+    fn matched_frame(&mut self, name: &str) -> Outcome<(u16, u16, Vec<u8>, UiSnapshot)> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (width, height, rgba, snapshot) = loop {
+        loop {
             let snapshot = self.snapshot()?;
             let (width, height, rgba) = self.capture_pixels()?;
             if pixels_match_frame(&rgba, width, height, &snapshot) {
-                break (width, height, rgba, snapshot);
+                return Ok((width, height, rgba, snapshot));
             }
             if Instant::now() >= deadline {
                 let after = self.snapshot()?;
@@ -892,12 +894,17 @@ impl<'a> App<'a> {
                     text(serde_json::to_vec_pretty(&self.trace_since(0)?))?,
                 ))?;
                 return Err(format!(
-                    "screenshot `{name}` never matched its semantic frame; unmatched evidence: {}",
+                    "capture `{name}` never matched its semantic frame; unmatched evidence: {}",
                     path.display()
                 ));
             }
             self.pause();
-        };
+        }
+    }
+
+    /// Saves pixels, semantics and input trace belonging to the same prepared frame.
+    pub fn screenshot(&mut self, name: &str) -> Outcome<PathBuf> {
+        let (width, height, rgba, snapshot) = self.matched_frame(name)?;
         // A window that is not being drawn comes back as one flat colour.
         // Sampling every 16th pixel is enough to tell.
         let colours: std::collections::BTreeSet<[u8; 3]> = rgba
@@ -1117,6 +1124,28 @@ impl UiDriver for App<'_> {
 
     fn checkpoint(&mut self, name: &str) -> Outcome {
         self.screenshot(name).map(drop)
+    }
+
+    fn painted(&mut self, id: &str) -> Outcome<Vec<[u8; 3]>> {
+        let (width, height, rgba, snapshot) = self.matched_frame(id)?;
+        let area = snapshot
+            .find(id)
+            .and_then(|node| node.visible)
+            .ok_or_else(|| format!("`{id}` is not visible"))?;
+        let device = |position: f32, limit: u16| {
+            ((position * snapshot.scale).round().max(0.) as usize).min(usize::from(limit))
+        };
+        let (left, right) = (device(area.x, width), device(area.x + area.width, width));
+        let (top, bottom) = (device(area.y, height), device(area.y + area.height, height));
+        let row = usize::from(width) * 4;
+        Ok((top..bottom)
+            .flat_map(|y| {
+                rgba[y * row + left * 4..y * row + right * 4]
+                    .as_chunks::<4>()
+                    .0
+            })
+            .map(|pixel| [pixel[0], pixel[1], pixel[2]])
+            .collect())
     }
 }
 

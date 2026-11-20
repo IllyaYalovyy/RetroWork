@@ -458,6 +458,41 @@ fn reload_requires_current_consent_and_keeps_edits_after_failed_or_stale_reads()
     assert_eq!(fs::read_to_string(path).unwrap(), "saved after reload");
 }
 
+#[test]
+fn rust_sources_name_their_language_and_follow_save_as() {
+    use retrowork_editor::COMMAND_SAVE_AS;
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("main.rs");
+    let library = directory.path().join("lib.rs");
+    fs::write(&main, "fn main() {}\n").unwrap();
+    fs::write(&library, "pub fn shared() {}\n").unwrap();
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut platform = platform();
+    let language = |platform: &Platform, id| match platform.document_content(id) {
+        Some(ViewContent::Source(model)) => model.language,
+        _ => panic!("source"),
+    };
+    let read_only = open_source(&mut platform, &library);
+    assert_eq!(language(&platform, read_only), Some("rust"));
+    let id = open_source(&mut platform, &main);
+    assert_eq!(language(&platform, id), Some("rust"));
+
+    execute(&mut platform, COMMAND_SAVE_AS).unwrap();
+    platform.shell_mut().take_path_request().unwrap();
+    let notes = directory.path().join("notes.txt");
+    platform
+        .execute(
+            &command(COMMAND_SAVE_AS),
+            Some(&serde_json::json!({"document": id, "path": notes})),
+        )
+        .unwrap();
+    settle(&mut platform, "saved as plain text", |p| {
+        language(p, id).is_none()
+    });
+    assert_eq!(session_of(&platform, id).path(), notes);
+}
+
 /// Opens `path` as a source document and waits until it has loaded.
 fn open_source(platform: &mut Platform, path: &Path) -> DocumentId {
     platform.shell_mut().open_document(

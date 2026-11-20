@@ -152,6 +152,9 @@ pub struct SourceModel {
     pub editing: Option<crate::document_session::DocumentSession>,
     pub reveal_line: Option<usize>,
     pub message: String,
+    /// Language the front end highlights the text as, such as `"rust"`.
+    /// `None` shows plain text.
+    pub language: Option<&'static str>,
 }
 
 /// Content of a name/value list, such as a record's fields.

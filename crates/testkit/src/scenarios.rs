@@ -53,6 +53,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "rust-syntax-highlighting",
+        proves: "Rust sources are coloured by syntax, recoloured as incomplete code is typed, and plain text stays uncoloured",
+        run: rust_syntax_highlighting,
+        native_only: true,
+    },
+    Scenario {
         name: "external-changes-to-open-source",
         proves: "another program's edits refresh clean buffers, keep unsaved edits with a visible conflict, and deletion is flagged",
         run: external_changes_to_open_source,
@@ -460,6 +466,43 @@ fn source_edit_save_and_close(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.source", "second saved together!")?;
     ui.expect_text("doc.save-state", "Saved")?;
     ui.checkpoint("reloaded-without-stale-undo")
+}
+
+/// The light theme's keyword colour, #0433ff, where a glyph covers the pixel.
+fn keyword_colour([red, green, blue]: [u8; 3]) -> bool {
+    red < 60 && (20..=100).contains(&green) && blue > 210
+}
+
+/// The light theme's string colour, #036a07, where a glyph covers the pixel.
+/// No other syntax colour and no editor chrome is green.
+fn string_colour([red, green, blue]: [u8; 3]) -> bool {
+    red < 50 && (70..=150).contains(&green) && blue < 50
+}
+
+fn rust_syntax_highlighting(ui: &mut Ui<'_>) -> Outcome {
+    open_workspace_main(ui)?;
+    ui.expect_text("doc.language", "rust")?;
+    ui.expect_painted("doc.source", "keywords", true, keyword_colour)?;
+    ui.expect_painted("doc.source", "strings", true, string_colour)?;
+    ui.checkpoint("rust-highlighted")?;
+    // The typed text replaces the file's only strings with an unfinished call.
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("let total = add(1")?;
+    ui.expect_painted("doc.source", "strings", false, string_colour)?;
+    ui.expect_painted("doc.source", "keywords", true, keyword_colour)?;
+    ui.expect_text_contains("doc.source", "let total = add(1")?;
+    ui.type_text(", \"unfinished")?;
+    ui.expect_painted("doc.source", "strings", true, string_colour)?;
+    ui.expect_text_contains("doc.source", "let total = add(1, \"unfinished")?;
+    ui.checkpoint("incomplete-code-highlighted")?;
+    ui.press("ctrl-shift-s")?;
+    ui.choose_save_path(Some("fixtures/workspace/app/src/notes.txt"))?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_text("doc.language", "")?;
+    ui.expect_painted("doc.source", "keywords", false, keyword_colour)?;
+    ui.expect_painted("doc.source", "strings", false, string_colour)?;
+    ui.checkpoint("plain-text-uncoloured")
 }
 
 /// Opens the workspace fixture and the `main.rs` of its `app` binary, and

@@ -9,10 +9,15 @@ publish.workspace = true
 [dependencies]
 semver = { workspace = true }
 futures = { workspace = true }
-gpui = { workspace = true }
+# Incremental Tree-sitter highlighting of Rust sources in the editor.
+gpui = { workspace = true, features = ["tree-sitter-rust"] }
 retrowork-platform = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+# GPUI's headless test platform, for unit tests of the editor lifecycle.
+gpui = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

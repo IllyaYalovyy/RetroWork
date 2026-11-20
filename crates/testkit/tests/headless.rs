@@ -753,6 +753,7 @@ fn document_filter_submission_keeps_workbench_shortcuts_working(cx: &mut TestApp
                     text: std::sync::Arc::from(self.0.borrow().as_str()),
                     reveal_line: None,
                     message: String::new(),
+                    language: None,
                 });
             }
             ViewContent::Table(TableModel {
@@ -905,6 +906,7 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
             editing: Some(DocumentSession::new(file)),
             reveal_line: Some(1),
             message: String::new(),
+            language: None,
         };
         let mut driver = Headless::launch(
             cx,
@@ -977,6 +979,7 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
         editing: Some(session.clone()),
         reveal_line: Some(1),
         message: String::new(),
+        language: None,
     };
     let mut driver = Headless::launch(
         cx,
@@ -1156,6 +1159,70 @@ fn a_menu_item_contributed_for_the_earlier_save_command_still_saves(cx: &mut Tes
         fs::read_to_string(&path).unwrap(),
         "saved through the plugin"
     );
+}
+
+#[gpui::test]
+fn rust_sources_highlight_while_typing_incomplete_code_and_unicode(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let notes = directory.path().join("notes.txt");
+    let main = directory.path().join("main.rs");
+    // Larger than the editor parses on the UI thread, so every change leaves
+    // a background parse pending. GPUI's test clock never lets that parse
+    // finish here: typed text appearing proves input does not wait for it.
+    let large = "fn item() -> u32 { 1 }\n".repeat(12_000);
+    fs::write(&notes, "fn main() {}\n").unwrap();
+    fs::write(&main, &large).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .build();
+    for path in [&notes, &main] {
+        platform.shell_mut().open_document(
+            retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+            path.to_str().unwrap(),
+        );
+        platform
+            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+            .unwrap();
+    }
+    let notes_tab = format!("doc.tab.projects.source:{}", notes.display());
+    let main_tab = format!("doc.tab.projects.source:{}", main.display());
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "fn item() -> u32 { 1 }")
+        .unwrap();
+    ui.expect_text("doc.language", "rust").unwrap();
+    ui.expect_text_contains("doc.position", "· rust").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-end").unwrap();
+    ui.type_text("fn é日本 { let s = 1").unwrap();
+    ui.expect_text_contains("doc.source", "fn é日本 { let s = 1")
+        .unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+    ui.expect_text_contains("doc.position", "Ln 12001,")
+        .unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.type_text("// ü ").unwrap();
+    ui.expect_text("doc.source", "// ü fn item() -> u32 { 1 }")
+        .unwrap();
+    ui.expect_text("doc.language", "rust").unwrap();
+
+    ui.click(&notes_tab).unwrap();
+    ui.expect_text("doc.source", "fn main() {}").unwrap();
+    ui.expect_text("doc.language", "").unwrap();
+    ui.wait_for("plain text without a language", |snapshot| {
+        snapshot
+            .text("doc.position")
+            .is_some_and(|status| !status.contains("rust"))
+    })
+    .unwrap();
+    ui.click(&main_tab).unwrap();
+    ui.expect_text("doc.language", "rust").unwrap();
+    ui.press("ctrl-w").unwrap();
+    ui.click("dialog.discard.confirm").unwrap();
+    ui.expect_absent(&main_tab).unwrap();
+    ui.expect_text("doc.language", "").unwrap();
+    assert_eq!(fs::read_to_string(&main).unwrap(), large);
 }
 
 #[gpui::test]

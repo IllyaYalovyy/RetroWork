@@ -360,6 +360,11 @@ impl DocumentFactory for SourceFactory {
     }
 }
 
+/// The language a source file is highlighted as, judged by its extension.
+fn language(path: &Path) -> Option<&'static str> {
+    (path.extension()? == "rs").then_some("rust")
+}
+
 /// Loads the file admitted at `path`, which must already be its resolved path.
 ///
 /// Fails if the path now resolves elsewhere, such as after it was replaced by a
@@ -516,9 +521,15 @@ impl ViewProvider for SourceDocument {
         self.apply_recovery(shell);
         self.watch_file(shell);
         let lines = Arc::clone(&self.text.borrow());
+        let editing = self.editing.borrow().clone();
+        let path = editing
+            .as_ref()
+            .map(DocumentSession::path)
+            .or_else(|| self.path.borrow().clone());
         ViewContent::Source(SourceModel {
             text: lines,
-            editing: self.editing.borrow().clone(),
+            language: path.as_deref().and_then(language),
+            editing,
             reveal_line: self.line.get(),
             message: self.hint.borrow().clone(),
         })

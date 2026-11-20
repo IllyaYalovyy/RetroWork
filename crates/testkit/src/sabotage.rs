@@ -20,6 +20,8 @@ pub enum Fault {
     MisaimPointer { dx: f32, dy: f32 },
     /// Key chords and typed text are not delivered.
     DropKeyboard,
+    /// Typed text is not delivered; key chords and system dialogs still are.
+    DropTypedText,
 }
 
 /// A driver that delivers input like `inner`, except for one [`Fault`].
@@ -59,7 +61,7 @@ impl UiDriver for Sabotage<'_> {
         match self.fault {
             Fault::DropPointer => Ok(()),
             Fault::MisaimPointer { dx, dy } => self.inner.pointer_click(x + dx, y + dy, count),
-            Fault::DropKeyboard => self.inner.pointer_click(x, y, count),
+            Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_click(x, y, count),
         }
     }
 
@@ -72,7 +74,7 @@ impl UiDriver for Sabotage<'_> {
 
     fn text(&mut self, text: &str) -> Outcome {
         match self.fault {
-            Fault::DropKeyboard => Ok(()),
+            Fault::DropKeyboard | Fault::DropTypedText => Ok(()),
             _ => self.inner.text(text),
         }
     }
@@ -105,5 +107,9 @@ impl UiDriver for Sabotage<'_> {
 
     fn checkpoint(&mut self, name: &str) -> Outcome {
         self.inner.checkpoint(name)
+    }
+
+    fn painted(&mut self, id: &str) -> Outcome<Vec<[u8; 3]>> {
+        self.inner.painted(id)
     }
 }

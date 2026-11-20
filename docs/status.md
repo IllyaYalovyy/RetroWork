@@ -27,6 +27,14 @@ suspended until explicitly authorized with exclusive host access.
   no other module. Projects keeps discovery, actions, Build Output and Problems
   and opens files through the editor's `open_source`. The file-finder
   experiment bundles the editor without Projects.
+- Rust sources (`.rs`) are highlighted by GPUI Kit's Tree-sitter editor
+  integration with the `tree-sitter-rust` grammar. The editor module names the
+  language in `SourceModel::language`, following Save As; the workbench hands
+  it to the editor and shows it in the status line. No highlighter code is
+  custom: edits reparse incrementally within 2 ms on the UI thread, larger
+  files and slower parses finish in a debounced, cancellable background parse,
+  and a background tree whose text has changed is discarded. Closing a
+  document drops its editor, parser, tree and pending parse.
 - Documents have non-reused IDs within a platform instance. Closing another tab
   cannot redirect a retained event. Source buffers belong to open documents;
   bounded background reads and diagnostic reopen navigation are implemented.

@@ -956,7 +956,7 @@ fn confirm_exit(app: &mut App<'_>, expected: &[(&str, &str)], coverage: &mut Cov
 /// Runs scenarios with deliberately broken input. Each must fail; one that
 /// passes means the suite would not notice dead input wiring.
 fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> Vec<ControlReport> {
-    let controls: [(&'static str, Fault, &'static str); 6] = [
+    let controls: [(&'static str, Fault, &'static str); 7] = [
         (
             "dropped-pointer",
             Fault::DropPointer,
@@ -987,6 +987,11 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
             "dropped-pointer-with-an-external-change",
             Fault::DropPointer,
             "external-changes-to-open-source",
+        ),
+        (
+            "dropped-typing-into-rust-source",
+            Fault::DropTypedText,
+            "rust-syntax-highlighting",
         ),
     ];
     let mut reports: Vec<_> = controls

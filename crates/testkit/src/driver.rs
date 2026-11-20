@@ -68,6 +68,13 @@ pub trait UiDriver {
         let _ = name;
         Ok(())
     }
+
+    /// The RGB colours painted inside the visible part of element `id`, read
+    /// from a captured frame that matches the semantic snapshot.
+    fn painted(&mut self, id: &str) -> Outcome<Vec<[u8; 3]>> {
+        let _ = id;
+        Err("painted pixels are unavailable in this driver".into())
+    }
 }
 
 /// How another program changes a file that the application has open.
@@ -80,6 +87,10 @@ pub enum FileChange<'a> {
     /// Deletes the file.
     Remove,
 }
+
+/// Fewest matching pixels that count as a colour being painted: enough to
+/// ignore a stray blended pixel, few enough for one short glyph.
+pub const PAINTED_MINIMUM: usize = 4;
 
 /// Scenario vocabulary over a [`UiDriver`].
 pub struct Ui<'a> {
@@ -329,6 +340,42 @@ impl<'a> Ui<'a> {
                 event.kind, event.detail
             )),
             None => Ok(()),
+        }
+    }
+
+    /// Waits until element `id` paints at least `PAINTED_MINIMUM` pixels
+    /// accepted by `colour` (`present`), or none at all (`!present`).
+    /// `what` names the colour in the failure message.
+    pub fn expect_painted(
+        &mut self,
+        id: &str,
+        what: &str,
+        present: bool,
+        colour: impl Fn([u8; 3]) -> bool,
+    ) -> Outcome {
+        let deadline = Instant::now() + self.patience();
+        loop {
+            let count = self
+                .driver
+                .painted(id)?
+                .into_iter()
+                .filter(|pixel| colour(*pixel))
+                .count();
+            let done = if present {
+                count >= PAINTED_MINIMUM
+            } else {
+                count == 0
+            };
+            if done {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for `{id}` to {} {what}: {count} pixels have it",
+                    if present { "paint" } else { "stop painting" }
+                ));
+            }
+            self.driver.pause();
         }
     }
 

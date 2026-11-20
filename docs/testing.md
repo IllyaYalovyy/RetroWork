@@ -70,6 +70,20 @@ replaces and deletes the open file from outside the application while XTEST inpu
 drives the editor, menu and discard dialog. Its negative controls drop keyboard
 and pointer input and must fail.
 
+Rust highlighting tests check that the editor module names the language of
+`.rs` files and drops it after Save As to a `.txt` name, that the bundled
+grammar colours keywords, strings and comments around a syntax error without
+splitting multi-byte characters, and that closing a document releases its
+editor while a background parse is pending. A headless test types incomplete
+code and Unicode into a file too large for a synchronous parse; GPUI's test
+clock never lets the background parse finish, so the typed text appearing shows
+input does not wait for it. The native `rust-syntax-highlighting` scenario
+reads the painted pixels of the editor in frames matched to their snapshots: it
+requires the theme's keyword and string colours on `main.rs`, the string colour
+to vanish and return as XTEST typing replaces the code with an unfinished call,
+and both colours to vanish after Save As to plain text. Its negative control
+drops typed text and must fail.
+
 Crash-recovery tests cover the writer interval, bounded reads, session
 recovery outcomes (restored, already saved, stale conflict, rejected while
 edited or saving), and the platform contract against real files: termination
