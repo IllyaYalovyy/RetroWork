@@ -2,8 +2,8 @@
 
 RetroWork is a tested prototype foundation, not a finished IDE or a stable
 community-plugin SDK. The reviewed foundation refactorings are implemented.
-No commits or pushes were made; ktask remains idle. Performance runs are
-suspended until explicitly authorized with exclusive host access.
+Performance runs are suspended until explicitly authorized with exclusive host
+access.
 
 ## Current behavior
 
