@@ -344,6 +344,35 @@ meanwhile. Shown diagnostics are kept across edits until newer ones arrive
 rather than cleared at every edit, which would leave a document without the
 errors it still has.
 
+### Explicit assistance
+
+`assist.rs` runs Complete, Signature Help, Show Documentation, Rename Symbol
+and Code Actions for the active document's cursor, one request at a time; a
+new request withdraws the one waiting. Answers are read in `answers.rs` with
+`lsp-types` into text lines or choices, capped at 1000 items and 200 lines.
+The Assistance view is a tree with the heading, then its lines or choices; its
+input field holds the name for Rename Symbol. Selecting a row does nothing;
+activating a choice, or Enter in the input, applies it. The client does not
+ask for snippets, lazily resolved edits or file operations, so servers send
+plain text edits.
+
+`edits.rs` turns a server's `WorkspaceEdit` into files and edits and applies
+them atomically. Before a request is sent, `LanguageServers::known` records the
+open documents the server has: documents sent to it with their revision and
+version, and clean documents of other servers, which it reads from disk. The
+edit is planned against that record at the moment it applies: every file must
+be open, still at the recorded revision and, if the edit names a version, at the
+recorded version; ranges must lie in the text and not overlap. Only a complete
+plan is applied, through `DocumentSession::replace`, so one invalid file
+changes nothing. The plan keeps each document's earlier text and revision for
+Undo Language Edit, which checks all of them before restoring any.
+
+The workbench shows a replaced session text with the editor's `replace_all`,
+which records one undo step, and puts the cursor where the session says: after
+the inserted text for a completion, unchanged otherwise. Applying a choice
+returns keyboard focus to the editor. No GPUI provider (completion,
+hover, code action) is installed, so the editor cannot ask on its own.
+
 ### Navigation
 
 The editor reports its cursor to the session (`DocumentSession::cursor`).

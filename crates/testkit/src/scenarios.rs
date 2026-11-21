@@ -191,6 +191,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "rust-analyzer-assistance",
+        proves: "documentation, signature help, completion, rename and code actions run only from their commands, by keyboard and menu; a rename changes two open files and one command takes it back; a picked completion or action is one undo step",
+        run: rust_analyzer_assistance,
+        native_only: true,
+    },
+    Scenario {
         name: "project-cancel",
         proves: "Stop ends a running program from the toolbar, the menu and the keyboard",
         run: project_cancel,
@@ -420,6 +426,276 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     ui.click(&symbol)?;
     ui.expect_text_contains("doc.position", "Ln 2, Col 4")?;
     ui.checkpoint("symbol-opened")
+}
+
+/// Element id of the Assistance tab in the bottom dock.
+pub const ASSISTANCE_TAB: &str = "dock.bottom.tab.language-server.assist";
+/// Prefix of the lines of the Assistance view.
+const ASSISTANCE_LINE: &str = "view.language-server.assist.node.";
+/// Element id of the Assistance view's input field, which takes a new name.
+const ASSISTANCE_INPUT: &str = "view.language-server.assist.input";
+
+fn rust_analyzer_assistance(ui: &mut Ui<'_>) -> Outcome {
+    open_workspace_main(ui)?;
+    assist_rust(ui)
+}
+
+/// With the workspace fixture's `app/src/main.rs` open as `main`, waits until
+/// rust-analyzer is ready, then uses the Code menu and its shortcuts:
+///
+/// - shows the documentation and the signature of `greeting`, each from its
+///   shortcut and from the menu;
+/// - types a local variable, renames it with F2 and a typed name, and takes
+///   the rename back with Undo Language Edit;
+/// - lists code actions for `main` with Alt+Enter and from the menu, applies
+///   one, and undoes it with one Ctrl+Z;
+/// - types half a name, sees that nothing is asked or shown, then lists its
+///   completions with Ctrl+Space and from the menu and inserts one by
+///   double-clicking it, types `(` right after the inserted name, and undoes
+///   both.
+pub fn assist_rust(ui: &mut Ui<'_>) -> Outcome {
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    ui.click(ASSISTANCE_TAB)?;
+    ui.expect_selected(ASSISTANCE_TAB, true)?;
+
+    // `greeting` in `greeter::greeting("RetroWork")` on line 2.
+    place_cursor(ui, 2, 30)?;
+    let documented = |snapshot: &UiSnapshot| {
+        let lines = assistance(snapshot);
+        lines.first() == Some(&"Documentation for `greeting`")
+            && (lines.iter()).any(|line| line.contains("pub fn greeting(name: &str) -> String"))
+    };
+    let documentation = Control::new("ctrl-alt-d", "documentation", "documentation");
+    assist_until(ui, &documentation, true, documented)?;
+    ui.checkpoint("documentation-shown")?;
+    assist_until(ui, &documentation, false, documented)?;
+
+    // Just inside the parentheses.
+    place_cursor(ui, 2, 38)?;
+    let signed = |snapshot: &UiSnapshot| {
+        let lines = assistance(snapshot);
+        lines.first() == Some(&"Signature help")
+            && (lines.iter()).any(|line| line.starts_with("▶ ") && line.contains("name: &str"))
+    };
+    let signature = Control::new("ctrl-shift-space", "signature", "signature");
+    assist_until(ui, &signature, true, signed)?;
+    ui.checkpoint("signature-shown")?;
+    assist_until(ui, &signature, false, signed)?;
+
+    // A local variable typed after the opening brace of `main`.
+    place_cursor(ui, 1, 12)?;
+    ui.press("enter")?;
+    ui.type_text("let name = 1;")?;
+    ui.press("left")?;
+    for _ in 0..4 {
+        ui.press("left")?;
+    }
+    let renamed =
+        |snapshot: &UiSnapshot| assistance(snapshot).first() == Some(&"Renamed `name` in 1 file");
+    let rename = Control::new("f2", "rename", "rename");
+    assist_until_then(ui, &rename, true, renamed, |ui| {
+        ui.expect_focused(ASSISTANCE_INPUT)?;
+        ui.press("ctrl-a")?;
+        ui.type_text("who")?;
+        ui.press("enter")
+    })?;
+    ui.expect_text_contains("doc.source", "let who = 1;")?;
+    ui.checkpoint("rename-applied")?;
+
+    let mark = ui.trace_mark()?;
+    choose(ui, "code", "undo-edit")?;
+    ui.expect_trace(mark, &[("command.executed", "language-server.undo-edit")])?;
+    ui.expect_text_contains("doc.source", "let name = 1;")?;
+    ui.checkpoint("rename-undone")?;
+    // The menu item asks for the name again, and nothing else.
+    let mark = ui.trace_mark()?;
+    choose(ui, "code", "rename")?;
+    ui.expect_trace(mark, &[("command.executed", "language-server.rename")])?;
+    ui.expect_focused(ASSISTANCE_INPUT)?;
+
+    // `main` on line 1: rust-analyzer offers to generate documentation.
+    place_cursor(ui, 1, 4)?;
+    let template = |line: &&str| line.starts_with("Generate a documentation template");
+    let offered = |snapshot: &UiSnapshot| assistance(snapshot).iter().any(template);
+    let actions = Control::new("alt-enter", "code-actions", "code-actions");
+    assist_until(ui, &actions, true, offered)?;
+    ui.checkpoint("code-actions-listed")?;
+    assist_until(ui, &actions, false, offered)?;
+    let row = assistance_row(ui, |line| template(&line))?;
+    ui.double_click(&row)?;
+    ui.expect_text_contains("doc.source", "///")?;
+    ui.checkpoint("code-action-applied")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-z")?;
+    place_cursor(ui, 1, 1)?;
+    ui.expect_text("doc.source", "fn main() {")?;
+
+    // Typing asks for nothing and shows nothing.
+    ui.click(PROBLEMS_TAB)?;
+    ui.expect_selected(ASSISTANCE_TAB, false)?;
+    place_cursor(ui, 2, 1)?;
+    ui.press("end")?;
+    ui.press("enter")?;
+    let mark = ui.trace_mark()?;
+    ui.type_text("greeter::gre")?;
+    ui.expect_text_contains("doc.source", "greeter::gre")?;
+    ui.expect_no_trace(mark, "command.executed")?;
+    ui.expect_selected(ASSISTANCE_TAB, false)?;
+    ui.checkpoint("typing-asks-nothing")?;
+
+    let completed = |snapshot: &UiSnapshot| {
+        let lines = assistance(snapshot);
+        (lines.first()).is_some_and(|line| line.ends_with(" for `gre`"))
+            && lines.iter().any(|line| line.starts_with("greeting"))
+    };
+    let complete = Control::new("ctrl-space", "complete", "complete");
+    assist_until(ui, &complete, true, completed)?;
+    ui.checkpoint("completions-listed")?;
+    assist_until(ui, &complete, false, completed)?;
+    // Listing changed nothing in the text.
+    expect_line_without(ui, "greeting")?;
+    let row = assistance_row(ui, |line| line.starts_with("greeting"))?;
+    ui.double_click(&row)?;
+    ui.expect_text_contains("doc.source", "greeter::greeting")?;
+    ui.checkpoint("completion-applied")?;
+    // The cursor is after the inserted name, so typing continues there.
+    ui.type_text("(")?;
+    ui.expect_text_contains("doc.source", "greeter::greeting(")?;
+    expect_line_without(ui, "gre(")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-z")?;
+    ui.press("ctrl-z")?;
+    place_cursor(ui, 3, 1)?;
+    ui.press("end")?;
+    ui.expect_text_contains("doc.source", "greeter::gre")?;
+    expect_line_without(ui, "greeting")
+}
+
+/// A command of the Code menu with its shortcut.
+struct Control {
+    shortcut: &'static str,
+    /// The menu item, and the end of the command's id.
+    item: &'static str,
+    command: String,
+}
+
+impl Control {
+    fn new(shortcut: &'static str, item: &'static str, command: &str) -> Self {
+        Self {
+            shortcut,
+            item,
+            command: format!("language-server.{command}"),
+        }
+    }
+}
+
+/// The lines of the Assistance view, the heading first.
+fn assistance(snapshot: &UiSnapshot) -> Vec<&str> {
+    (snapshot.with_prefix(ASSISTANCE_LINE).into_iter())
+        .map(|line| line.label.as_str())
+        .collect()
+}
+
+/// The element id of the Assistance line that satisfies `wanted`.
+fn assistance_row(ui: &mut Ui<'_>, wanted: impl Fn(&str) -> bool) -> Outcome<String> {
+    let snapshot = ui.wait_for("a matching Assistance line", |snapshot| {
+        snapshot
+            .with_prefix(ASSISTANCE_LINE)
+            .iter()
+            .any(|line| wanted(&line.label))
+    })?;
+    Ok(snapshot
+        .with_prefix(ASSISTANCE_LINE)
+        .into_iter()
+        .find(|line| wanted(&line.label))
+        .expect("the condition found it")
+        .id
+        .clone())
+}
+
+/// Fails if the cursor's line of the active source contains `part`.
+fn expect_line_without(ui: &mut Ui<'_>, part: &str) -> Outcome {
+    let line = ui.visible("doc.source")?.value.unwrap_or_default();
+    if line.contains(part) {
+        return Err(format!("`{part}` is in the line {line:?}"));
+    }
+    Ok(())
+}
+
+/// Moves the cursor of the active source to `line` and `column` with the
+/// keyboard.
+fn place_cursor(ui: &mut Ui<'_>, line: usize, column: usize) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    for _ in 1..line {
+        ui.press("down")?;
+    }
+    for _ in 1..column {
+        ui.press("right")?;
+    }
+    ui.expect_text_contains("doc.position", &format!("Ln {line}, Col {column}"))
+}
+
+/// Runs the command of `control` with its shortcut or its menu item until
+/// `answered` holds for what the Assistance view shows.
+fn assist_until(
+    ui: &mut Ui<'_>,
+    control: &Control,
+    by_keyboard: bool,
+    answered: impl Fn(&UiSnapshot) -> bool,
+) -> Outcome {
+    assist_until_then(ui, control, by_keyboard, answered, |_| Ok(()))
+}
+
+/// Like [`assist_until`], with `then` run after each start of the command,
+/// such as typing the name a rename asks for. While rust-analyzer loads the
+/// workspace its answers fall short, so the command is run again until
+/// rust-analyzer has had its full patience.
+fn assist_until_then(
+    ui: &mut Ui<'_>,
+    control: &Control,
+    by_keyboard: bool,
+    answered: impl Fn(&UiSnapshot) -> bool,
+    then: impl Fn(&mut Ui<'_>) -> Outcome,
+) -> Outcome {
+    let deadline = std::time::Instant::now() + RUST_ANALYZER_PATIENCE;
+    loop {
+        let mark = ui.trace_mark()?;
+        let activation = if by_keyboard {
+            ui.press(control.shortcut)?;
+            format!("key.{}", control.shortcut)
+        } else {
+            choose(ui, "code", control.item)?;
+            format!("menu.code.{}", control.item)
+        };
+        ui.expect_trace(
+            mark,
+            &[
+                ("ui.activate", &activation),
+                ("command.executed", &control.command),
+            ],
+        )?;
+        then(ui)?;
+        let snapshot = ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+            ui.wait_for("an answer from rust-analyzer", |snapshot| {
+                let status = snapshot.text("status.message").unwrap_or_default();
+                !status.contains("asking about") && !status.contains("enter the new name")
+            })
+        })?;
+        if answered(&snapshot) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "rust-analyzer did not give the expected answer: {:?}, Assistance {:?}",
+                snapshot.text("status.message"),
+                assistance(&snapshot)
+            ));
+        }
+    }
 }
 
 /// Whether the greeter library is the selected document, with the cursor
@@ -933,7 +1209,9 @@ fn external_changes_to_open_source(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.save-state", "Conflict: file deleted on disk")?;
     ui.expect_text("doc.source", "replaced atomically")?;
     ui.checkpoint("deleted-file-flagged")?;
-    ui.change_file(FILE, FileChange::Write("replaced atomically\n"))?;
+    // Replace, not Write: a write that truncates first can be seen empty and
+    // refresh the buffer instead of resolving the conflict.
+    ui.change_file(FILE, FileChange::Replace("replaced atomically\n"))?;
     ui.expect_text("doc.save-state", "Saved")?;
     ui.expect_text_contains("status.message", "matches again")?;
 

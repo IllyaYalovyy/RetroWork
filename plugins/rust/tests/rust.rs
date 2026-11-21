@@ -12,12 +12,13 @@ use std::{
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
-    COMMAND_DEFINITION, COMMAND_REFERENCES, COMMAND_RESTART, COMMAND_SYMBOLS, LanguageServerModule,
-    LanguageServers, RequestError, ServerState, VIEW_LOCATIONS,
+    COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_REFERENCES,
+    COMMAND_RENAME, COMMAND_RESTART, COMMAND_SIGNATURE, COMMAND_SYMBOLS, COMMAND_UNDO_EDIT,
+    LanguageServerModule, LanguageServers, RequestError, ServerState, VIEW_ASSIST, VIEW_LOCATIONS,
 };
 use retrowork_platform::{
-    CommandId, DocumentId, DocumentKind, Platform, Severity, TextPoint, ViewContent, ViewId,
-    ViewTarget,
+    CommandId, DocumentId, DocumentKind, Platform, Severity, TextPoint, ViewContent, ViewEvent,
+    ViewId, ViewTarget,
     core::COMMAND_CLEAR_OUTPUT,
     document_session::{DocumentSession, SourceEvent},
 };
@@ -280,8 +281,9 @@ fn search(
     while !found(platform) {
         assert!(
             Instant::now() < deadline,
-            "{command} found nothing: {}",
-            platform.shell().status()
+            "{command} found nothing: {} {:?}",
+            platform.shell().status(),
+            assistance(platform)
         );
         let session = platform.shell().document(id).unwrap().provider.session();
         session.unwrap().set_cursor(cursor);
@@ -392,4 +394,163 @@ fn rust_analyzer_diagnostics_and_navigation_cross_packages() {
                 .any(|row| row.starts_with("main | Function | "))
         },
     );
+}
+
+/// The lines of the Assistance view, indented by depth.
+fn assistance(platform: &Platform) -> Vec<String> {
+    match platform.view_content(&ViewId::literal(VIEW_ASSIST)) {
+        Some(ViewContent::Tree(tree)) => (tree.visible().into_iter())
+            .map(|(depth, node)| format!("{}{}", "  ".repeat(depth), node.label))
+            .collect(),
+        other => panic!("not a tree: {other:?}"),
+    }
+}
+
+/// Opens `path` and waits until its editing session exists.
+fn open(platform: &mut Platform, path: &Path) -> DocumentId {
+    platform.shell_mut().open_document(
+        DocumentKind::literal(DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::new(COMMAND_CLEAR_OUTPUT).unwrap(), None)
+        .unwrap();
+    let (id, _) = active(platform);
+    settle(platform, "the document loads", |platform| {
+        active(platform).1.is_some()
+    });
+    id
+}
+
+fn text(platform: &Platform, id: DocumentId) -> String {
+    let session = platform.shell().document(id).unwrap().provider.session();
+    session.unwrap().text().to_string()
+}
+
+#[test]
+fn rust_analyzer_documents_signs_and_completes_only_on_request() {
+    let workspace = workspace();
+    let root = fs::canonicalize(workspace.path()).unwrap();
+    let mut platform = platform();
+    let id = open(&mut platform, &root.join("app/src/main.rs"));
+    ready(&mut platform);
+
+    // `greeting` in `greeter::greeting("you")` on line 4.
+    search(
+        &mut platform,
+        id,
+        COMMAND_DOCUMENTATION,
+        TextPoint::new(4, 30),
+        |platform| assistance(platform).len() > 1,
+    );
+    assert!(assistance(&platform)[0].starts_with("Documentation for `greeting`"));
+
+    // Inside the parentheses of the call.
+    search(
+        &mut platform,
+        id,
+        COMMAND_SIGNATURE,
+        TextPoint::new(4, 39),
+        |platform| {
+            let shown = assistance(platform);
+            shown[0].starts_with("Signature help") && shown.len() > 1
+        },
+    );
+    assert!(
+        assistance(&platform)[1].trim_start().starts_with("▶ "),
+        "{:?}",
+        assistance(&platform)
+    );
+    assert_eq!(
+        text(&platform, id).lines().nth(3).unwrap().trim(),
+        "println!(\"{}\", greeter::greeting(\"you\"));"
+    );
+
+    // A half-typed name is completed only when the user picks it.
+    let typed = "fn main() {\n    greeter::gre\n}\n";
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::Edited(typed.into()).into(),
+        )
+        .unwrap();
+    search(
+        &mut platform,
+        id,
+        COMMAND_COMPLETE,
+        TextPoint::new(2, 16),
+        |platform| {
+            let shown = assistance(platform);
+            shown[0].contains(" for `gre`")
+                && (shown.iter()).any(|line| line.trim_start().starts_with("greeting"))
+        },
+    );
+    assert_eq!(text(&platform, id), typed);
+    let row = (assistance(&platform).iter())
+        .position(|line| line.trim_start().starts_with("greeting"))
+        .unwrap();
+    platform
+        .view_event(
+            &ViewTarget::View(ViewId::literal(VIEW_ASSIST)),
+            ViewEvent::TreeActivate(format!("choice:{}", row - 1)),
+        )
+        .unwrap();
+    assert!(
+        text(&platform, id).contains("greeter::greeting"),
+        "{}",
+        text(&platform, id)
+    );
+}
+
+#[test]
+fn rust_analyzer_renames_across_open_packages_and_the_rename_is_undone_together() {
+    let workspace = workspace();
+    let root = fs::canonicalize(workspace.path()).unwrap();
+    let mut platform = platform();
+    let main = open(&mut platform, &root.join("app/src/main.rs"));
+    let lib = open(&mut platform, &root.join("greeter/src/lib.rs"));
+    ready(&mut platform);
+    let original = (text(&platform, main), text(&platform, lib));
+    let renamed = |platform: &Platform| {
+        text(platform, main).contains("salutation") && text(platform, lib).contains("salutation")
+    };
+
+    // rust-analyzer refuses or finds nothing while it loads the workspace.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !renamed(&platform) {
+        assert!(
+            Instant::now() < deadline,
+            "no rename: {}",
+            platform.shell().status()
+        );
+        platform.activate_document(main);
+        let session = platform
+            .shell()
+            .document(main)
+            .unwrap()
+            .provider
+            .session()
+            .unwrap();
+        session.set_cursor(TextPoint::new(4, 30));
+        platform
+            .execute(&CommandId::new(COMMAND_RENAME).unwrap(), None)
+            .unwrap();
+        platform
+            .view_event(
+                &ViewTarget::View(ViewId::literal(VIEW_ASSIST)),
+                ViewEvent::InputSubmitted("salutation".into()),
+            )
+            .unwrap();
+        let asked = platform.shell().status().to_owned();
+        settle(&mut platform, "an answer", |platform| {
+            platform.shell().status() != asked || renamed(platform)
+        });
+    }
+    assert_eq!(text(&platform, main).matches("salutation").count(), 1);
+    assert_eq!(text(&platform, lib).matches("salutation").count(), 1);
+
+    platform
+        .execute(&CommandId::new(COMMAND_UNDO_EDIT).unwrap(), None)
+        .unwrap();
+    assert_eq!((text(&platform, main), text(&platform, lib)), original);
 }

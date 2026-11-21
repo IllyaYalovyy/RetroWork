@@ -126,6 +126,13 @@ struct State {
     /// The recovered text this session installed or found already saved.
     accepted: Option<RecoveredText>,
     revision: u64,
+    /// Counts [`DocumentSession::replace`] calls that changed the text.
+    replacements: u64,
+    /// The text of the latest replacement until the next edit or reload: the
+    /// editor reports it back as an edit, which is not one.
+    echo: Option<Rope>,
+    /// Where the latest replacement asked for the cursor to go, if it did.
+    replacement_cursor: Option<TextPoint>,
     baseline: Arc<AtomicU64>,
     cursor: TextPoint,
     diagnostics: Rc<[Diagnostic]>,
@@ -212,6 +219,9 @@ impl DocumentSession {
             stale_baseline: None,
             accepted: None,
             revision: 0,
+            replacements: 0,
+            echo: None,
+            replacement_cursor: None,
             baseline: Arc::new(AtomicU64::new(0)),
             cursor: TextPoint::default(),
             diagnostics: Rc::from([]),
@@ -345,6 +355,7 @@ impl DocumentSession {
             .expect("document revision exhausted");
         state.current = text.clone();
         state.saved = text;
+        state.echo = None;
         state.file = Some(file);
         state.error = None;
         state.external = None;
@@ -361,8 +372,13 @@ impl DocumentSession {
     }
 
     /// Accepts the editor's exact post-edit snapshot, including undo and redo.
+    /// The editor's report of the text that a [`Self::replace`] just put in
+    /// is not another edit and changes nothing.
     pub fn edit(&self, text: Rope) {
         let mut state = self.0.borrow_mut();
+        if state.echo.take().is_some_and(|echo| echo == text) {
+            return;
+        }
         state.revision = state
             .revision
             .checked_add(1)
@@ -372,6 +388,41 @@ impl DocumentSession {
             state.stale_baseline = None;
         }
         state.current = text;
+    }
+
+    /// Replaces the whole text if the document still has `revision`, for tools
+    /// that change text on the user's behalf. The editor shows the new text as
+    /// one undoable step: it notices [`Self::replacements`] growing. It moves
+    /// its cursor to `cursor`, or leaves it where it was if that is `None`.
+    /// Nothing changes when the revision is out of date.
+    pub fn replace(
+        &self,
+        revision: u64,
+        text: Rope,
+        cursor: Option<TextPoint>,
+    ) -> Result<(), String> {
+        if self.revision() != revision {
+            return Err("The document changed".into());
+        }
+        if self.0.borrow().current != text {
+            self.edit(text.clone());
+            let mut state = self.0.borrow_mut();
+            state.replacements += 1;
+            state.echo = Some(text);
+            state.replacement_cursor = cursor;
+        }
+        Ok(())
+    }
+
+    /// The cursor that the latest [`Self::replace`] asked for.
+    pub fn replacement_cursor(&self) -> Option<TextPoint> {
+        self.0.borrow().replacement_cursor
+    }
+
+    /// How many times [`Self::replace`] changed the text. Editors compare it
+    /// with the count they last applied.
+    pub fn replacements(&self) -> u64 {
+        self.0.borrow().replacements
     }
 
     /// Collects completed saves without filesystem I/O and reports the current state.

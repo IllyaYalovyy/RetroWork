@@ -13,13 +13,16 @@ use std::{
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
-    COMMAND_DEFINITION, COMMAND_REFERENCES, COMMAND_RESTART, COMMAND_SYMBOLS, LanguageServerModule,
-    LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, RequestError, RequestHandle,
-    ServerSpec, ServerState, VIEW_LOCATIONS, VIEW_SERVERS,
+    COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
+    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_SIGNATURE, COMMAND_SYMBOLS,
+    COMMAND_UNDO_EDIT, LanguageServerModule, LanguageServers, MAX_DIAGNOSTICS,
+    MAX_PENDING_REQUESTS, RequestError, RequestHandle, ServerSpec, ServerState, VIEW_ASSIST,
+    VIEW_LOCATIONS, VIEW_SERVERS,
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind, Module,
-    ModuleManifest, Platform, TableModel, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind,
+    FocusTarget, Module, ModuleManifest, Platform, TableModel, TextPoint, ViewContent, ViewEvent,
+    ViewId, ViewTarget,
     core::COMMAND_CLEAR_OUTPUT,
     document_session::{DocumentSession, SourceEvent},
 };
@@ -694,7 +697,9 @@ fn a_crashed_server_ends_its_requests_and_starts_again_with_current_text() {
 #[test]
 fn a_server_that_stops_reading_delays_changes_without_losing_the_latest_text() {
     let project = Project::new();
-    let mut platform = project.platform(&["--pause-reading", "1500"]);
+    // The pause must outlast all the edits, also on a busy machine, or the
+    // server would catch up in between and the warning would repeat.
+    let mut platform = project.platform(&["--pause-reading", "6000"]);
     let id = open_ready(&mut platform, &project);
     let large = "x".repeat(256 * 1024);
     let edits = 100;
@@ -1802,4 +1807,744 @@ fn a_definition_reached_through_a_link_opens_the_linked_file_at_its_place() {
     assert_eq!(platform.shell().documents().len(), 2, "no second document");
     assert_eq!(platform.shell().active_document().unwrap().id, target);
     assert_eq!(revealed(&platform, target), Some(place));
+}
+
+/// The lines of the Assistance view, indented by depth.
+fn assistance(platform: &Platform) -> Vec<String> {
+    match platform.view_content(&ViewId::literal(VIEW_ASSIST)) {
+        Some(ViewContent::Tree(tree)) => (tree.visible().into_iter())
+            .map(|(depth, node)| format!("{}{}", "  ".repeat(depth), node.label))
+            .collect(),
+        other => panic!("not a tree: {other:?}"),
+    }
+}
+
+fn assist_event(platform: &mut Platform, event: ViewEvent) -> Result<(), String> {
+    platform
+        .view_event(&ViewTarget::View(ViewId::literal(VIEW_ASSIST)), event)
+        .map_err(|error| error.to_string())
+}
+
+fn run(platform: &mut Platform, command: &str) -> Result<(), String> {
+    platform
+        .execute(&CommandId::new(command).unwrap(), None)
+        .map_err(|error| error.to_string())
+}
+
+/// Runs `command` and waits until the status starts with `status`.
+fn run_until(platform: &mut Platform, command: &str, status: &str) {
+    run(platform, command).unwrap();
+    settle(platform, status, |platform| {
+        platform.shell().status().starts_with(status)
+    });
+}
+
+const ASSISTANCE_METHODS: [&str; 5] = [
+    "textDocument/completion",
+    "textDocument/hover",
+    "textDocument/signatureHelp",
+    "textDocument/rename",
+    "textDocument/codeAction",
+];
+
+fn assistance_requests(project: &Project) -> usize {
+    (ASSISTANCE_METHODS.iter())
+        .map(|method| project.received_of(method).len())
+        .sum()
+}
+
+#[test]
+fn assistance_is_asked_only_by_commands_and_never_edits_the_text() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "fn main() { gre }").unwrap();
+    let answers = json!({
+        "textDocument/hover": { "contents": { "kind": "plaintext", "value": "fn greet()\n\nSays hello.\n```" } },
+        "textDocument/signatureHelp": {
+            "signatures": [
+                { "label": "greet(name: &str)", "documentation": "Greets.",
+                  "parameters": [{ "label": "name: &str" }] },
+                { "label": "greet()" },
+            ],
+            "activeSignature": 0,
+            "activeParameter": 0,
+        },
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+    session(&platform, id)
+        .unwrap()
+        .set_cursor(TextPoint::new(1, 16));
+
+    // Typing, moving and waiting ask for nothing.
+    edit(&mut platform, id, "fn main() { gre() }");
+    platform.pump();
+    edit(&mut platform, id, "fn main() { gre }");
+    settle_log(
+        &mut platform,
+        &project,
+        "the text reaches the server",
+        |log| {
+            log.iter()
+                .filter(|m| m["method"] == "textDocument/didChange")
+                .count()
+                == 2
+        },
+    );
+    assert_eq!(assistance_requests(&project), 0);
+    assert!(assistance(&platform).is_empty());
+
+    run_until(
+        &mut platform,
+        COMMAND_DOCUMENTATION,
+        "Documentation for `gre`",
+    );
+    assert_eq!(
+        assistance(&platform),
+        ["Documentation for `gre`", "  fn greet()", "  Says hello."]
+    );
+    assert_eq!(project.received_of("textDocument/hover").len(), 1);
+    assert_eq!(
+        project.received_of("textDocument/hover")[0]["params"]["position"],
+        json!({ "line": 0, "character": 15 })
+    );
+
+    run_until(&mut platform, COMMAND_SIGNATURE, "Signature help for `gre`");
+    assert_eq!(
+        assistance(&platform),
+        [
+            "Signature help for `gre`",
+            "  ▶ greet(name: &str)",
+            "      parameter: name: &str",
+            "      Greets.",
+            "    greet()",
+        ]
+    );
+
+    // Nothing was inserted, and no other request was sent.
+    assert_eq!(session(&platform, id).unwrap().text(), "fn main() { gre }");
+    assert_eq!(assistance_requests(&project), 2);
+
+    // No answer says so.
+    answering(&project, &json!({}));
+    run_until(
+        &mut platform,
+        COMMAND_DOCUMENTATION,
+        "No documentation for `gre`",
+    );
+    assert_eq!(assistance(&platform), ["No documentation for `gre`"]);
+}
+
+#[test]
+fn a_completion_is_inserted_only_when_picked_and_only_while_the_text_is_unchanged() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "fn main() { gre }").unwrap();
+    let answers = json!({
+        "textDocument/completion": { "isIncomplete": false, "items": [
+            { "label": "zed", "sortText": "2" },
+            { "label": "greet", "kind": 3, "detail": "fn()", "sortText": "1" },
+            { "label": "grey", "sortText": "3",
+              "textEdit": { "range": range_in_line(12, 15), "newText": "grey" },
+              "additionalTextEdits": [{ "range": range_in_line(0, 0), "newText": "use grey;\n" }] },
+        ]},
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+    let text = |platform: &Platform| session(platform, id).unwrap().text().to_string();
+    session(&platform, id)
+        .unwrap()
+        .set_cursor(TextPoint::new(1, 16));
+    run_until(&mut platform, COMMAND_COMPLETE, "3 completions for `gre`");
+    let listed = assistance(&platform);
+    assert_eq!(listed[0], "3 completions for `gre`");
+    assert!(
+        listed[1].starts_with("  greet  ") && listed[1].ends_with("fn()"),
+        "{listed:?}"
+    );
+    assert_eq!(&listed[2..], ["  zed", "  grey"]);
+
+    // Selecting inserts nothing; activating applies the item's own edits.
+    assist_event(&mut platform, ViewEvent::TreeSelect("choice:2".into())).unwrap();
+    assert_eq!(text(&platform), "fn main() { gre }");
+    assist_event(&mut platform, ViewEvent::TreeActivate("choice:2".into())).unwrap();
+    assert_eq!(text(&platform), "use grey;\nfn main() { grey }");
+    assert_eq!(platform.shell().status(), "Applied `grey` in 1 file");
+    // The cursor goes after the inserted word, past the line added above it.
+    assert_eq!(
+        session(&platform, id).unwrap().replacement_cursor(),
+        Some(TextPoint::new(2, 17))
+    );
+
+    // The list was made for the old text, so it no longer applies.
+    let error = assist_event(&mut platform, ViewEvent::TreeActivate("choice:0".into()));
+    assert!(
+        error
+            .unwrap_err()
+            .contains("changed after the language server was asked")
+    );
+    assert_eq!(text(&platform), "use grey;\nfn main() { grey }");
+
+    run(&mut platform, COMMAND_UNDO_EDIT).unwrap();
+    assert_eq!(text(&platform), "fn main() { gre }");
+    assert!(
+        run(&mut platform, COMMAND_UNDO_EDIT).is_err(),
+        "nothing is left to undo"
+    );
+
+    // Asked again for the current text, the first item applies.
+    run_until(&mut platform, COMMAND_COMPLETE, "3 completions for `gre`");
+    assist_event(&mut platform, ViewEvent::TreeActivate("choice:0".into())).unwrap();
+    assert_eq!(text(&platform), "fn main() { greet }");
+}
+
+/// A range of the first line from `start` to `end`.
+fn range_in_line(start: u32, end: u32) -> Value {
+    json!({
+        "start": { "line": 0, "character": start },
+        "end": { "line": 0, "character": end },
+    })
+}
+
+/// A project whose `main.fake` and `lib.fake` are both open, `main.fake`
+/// active, and a closed `closed.fake`.
+struct Pair {
+    project: Project,
+    platform: Platform,
+    main: DocumentId,
+    lib: DocumentId,
+}
+
+impl Pair {
+    fn new(flags: &[&str]) -> Self {
+        let project = Project::new();
+        fs::write(project.file("main.fake"), "greet(); greet();").unwrap();
+        fs::write(project.file("lib.fake"), "fn greet() {}").unwrap();
+        fs::write(project.file("closed.fake"), "greet").unwrap();
+        let path = project.directory.path().join("answers.json");
+        fs::write(&path, "{}").unwrap();
+        let mut all = vec!["--answers", path.to_str().unwrap()];
+        all.extend_from_slice(flags);
+        let mut platform = project.platform(&all);
+        let main = open_ready(&mut platform, &project);
+        let lib = open(&mut platform, &project.file("lib.fake"));
+        settle_log(&mut platform, &project, "both are open", |log| {
+            log.iter()
+                .filter(|m| m["method"] == "textDocument/didOpen")
+                .count()
+                == 2
+        });
+        platform.activate_document(main);
+        session(&platform, main)
+            .unwrap()
+            .set_cursor(TextPoint::new(1, 2));
+        Self {
+            project,
+            platform,
+            main,
+            lib,
+        }
+    }
+
+    fn text(&self, id: DocumentId) -> String {
+        session(&self.platform, id).unwrap().text().to_string()
+    }
+
+    /// Both texts, as the user would see them.
+    fn texts(&self) -> [String; 2] {
+        [self.text(self.main), self.text(self.lib)]
+    }
+
+    /// The answer the fake gives to the next rename.
+    fn answer_rename(&self, edit: Value) {
+        answering(&self.project, &json!({ "textDocument/rename": edit }));
+    }
+
+    /// Runs Rename Symbol and submits `name` in the Assistance view.
+    fn rename(&mut self, name: &str) -> Result<(), String> {
+        run(&mut self.platform, COMMAND_RENAME)?;
+        assist_event(&mut self.platform, ViewEvent::InputSubmitted(name.into()))
+    }
+
+    /// Waits until the status starts with `status`.
+    fn wait_for_status(&mut self, status: &str) {
+        settle(&mut self.platform, status, |platform| {
+            platform.shell().status().starts_with(status)
+        });
+    }
+
+    fn file_edit(&self, name: &str, version: Value, edits: Value) -> Value {
+        json!({
+            "textDocument": { "uri": self.project.uri(name), "version": version },
+            "edits": edits,
+        })
+    }
+}
+
+fn replace_at(start: u32, end: u32, text: &str) -> Value {
+    json!({ "range": range_in_line(start, end), "newText": text })
+}
+
+#[test]
+fn a_rename_asks_for_a_name_then_changes_every_file_and_is_undone_together() {
+    let mut pair = Pair::new(&[]);
+    run(&mut pair.platform, COMMAND_RENAME).unwrap();
+    assert_eq!(
+        assistance(&pair.platform),
+        ["Rename `greet`: type the new name below and press Enter"]
+    );
+    assert_eq!(project_requests(&pair.project, "textDocument/rename"), 0);
+    // A blank or spaced name is refused before anything is asked.
+    for name in ["", "two words"] {
+        let error = assist_event(&mut pair.platform, ViewEvent::InputSubmitted(name.into()));
+        assert!(error.unwrap_err().contains("one word"));
+    }
+    assert_eq!(project_requests(&pair.project, "textDocument/rename"), 0);
+
+    pair.answer_rename(json!({ "documentChanges": [
+        pair.file_edit("lib.fake", json!(1), json!([replace_at(3, 8, "hello")])),
+        pair.file_edit("main.fake", json!(1),
+            json!([replace_at(0, 5, "hello"), replace_at(9, 14, "hello")])),
+    ]}));
+    assist_event(
+        &mut pair.platform,
+        ViewEvent::InputSubmitted("hello".into()),
+    )
+    .unwrap();
+    pair.wait_for_status("Rename Symbol: asking");
+    pair.wait_for_status("Renamed `greet` in 2 files");
+    assert_eq!(pair.texts(), ["hello(); hello();", "fn hello() {}"]);
+    assert_eq!(
+        pair.project.received_of("textDocument/rename")[0]["params"],
+        json!({
+            "textDocument": { "uri": pair.project.uri("main.fake") },
+            "position": { "line": 0, "character": 1 },
+            "newName": "hello",
+        })
+    );
+    for id in [pair.main, pair.lib] {
+        let session = session(&pair.platform, id).unwrap();
+        assert_eq!(session.replacements(), 1);
+        assert!(session.status().dirty);
+    }
+
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    assert_eq!(pair.texts(), ["greet(); greet();", "fn greet() {}"]);
+    assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
+    assert!(!session(&pair.platform, pair.main).unwrap().status().dirty);
+}
+
+fn project_requests(project: &Project, method: &str) -> usize {
+    project.received_of(method).len()
+}
+
+/// Asserts that a rename answered with `edit` changed nothing and said why.
+fn assert_refused(pair: &mut Pair, edit: Value, reason: &str) {
+    pair.answer_rename(edit);
+    pair.rename("hello").unwrap();
+    let message = format!("Rename Symbol: {reason}");
+    settle(&mut pair.platform, &message, |platform| {
+        platform.shell().status().starts_with(&message)
+    });
+    assert_eq!(
+        pair.texts(),
+        ["greet(); greet();", "fn greet() {}"],
+        "{reason}"
+    );
+    assert!(output(&pair.platform).contains(&message));
+    assert!(
+        run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err(),
+        "{reason}"
+    );
+}
+
+#[test]
+fn an_invalid_rename_changes_no_file() {
+    let mut pair = Pair::new(&[]);
+    let good_main =
+        |pair: &Pair| pair.file_edit("main.fake", json!(1), json!([replace_at(0, 5, "hello")]));
+
+    // The second file's version is not the one the server had.
+    let main = good_main(&pair);
+    let lib = pair.file_edit("lib.fake", json!(7), json!([replace_at(3, 8, "hello")]));
+    assert_refused(
+        &mut pair,
+        json!({ "documentChanges": [main, lib] }),
+        "the edit is for version 7 of lib.fake, which is not the version the server had",
+    );
+
+    // A range outside the text, two overlapping changes, a file the user has
+    // not opened and edits to files that are not text.
+    let main = good_main(&pair);
+    let lib = pair.file_edit(
+        "lib.fake",
+        json!(1),
+        json!([{
+        "range": { "start": { "line": 4, "character": 0 }, "end": { "line": 4, "character": 1 } },
+        "newText": "x" }]),
+    );
+    assert_refused(
+        &mut pair,
+        json!({ "documentChanges": [main, lib] }),
+        "the edit of lib.fake is invalid: a range is past the end of the text",
+    );
+    let main = good_main(&pair);
+    let lib = pair.file_edit(
+        "lib.fake",
+        json!(1),
+        json!([replace_at(3, 8, "a"), replace_at(5, 9, "b")]),
+    );
+    assert_refused(
+        &mut pair,
+        json!({ "documentChanges": [main, lib] }),
+        "the edit of lib.fake is invalid: two changes overlap",
+    );
+    let main = good_main(&pair);
+    let lib = pair.file_edit(
+        "lib.fake",
+        json!(1),
+        json!([{ "range": { "start": { "line": 0, "character": 5 },
+                            "end": { "line": 0, "character": 3 } }, "newText": "a" }]),
+    );
+    assert_refused(
+        &mut pair,
+        json!({ "documentChanges": [main, lib] }),
+        "the edit of lib.fake is invalid: a range ends before it starts",
+    );
+    let main = good_main(&pair);
+    let closed = pair.file_edit(
+        "closed.fake",
+        json!(null),
+        json!([replace_at(0, 5, "hello")]),
+    );
+    assert_refused(
+        &mut pair,
+        json!({ "documentChanges": [main, closed] }),
+        "open these files first: closed.fake",
+    );
+    let main = good_main(&pair);
+    let twice = good_main(&pair);
+    assert_refused(
+        &mut pair,
+        json!({ "documentChanges": [main, twice] }),
+        "the edit of main.fake is invalid: it names the file twice",
+    );
+    let main = good_main(&pair);
+    let create = json!({ "kind": "create", "uri": pair.project.uri("new.fake") });
+    assert_refused(
+        &mut pair,
+        json!({ "documentChanges": [main, create] }),
+        "the edit creates, renames or deletes files, which is not supported",
+    );
+    assert_refused(
+        &mut pair,
+        json!({ "changes": { "https://example.com/x": [replace_at(0, 1, "x")] } }),
+        "the edit changes something that is not a file, which is not supported",
+    );
+    assert_refused(&mut pair, json!(null), "there is nothing to rename here");
+    assert_refused(
+        &mut pair,
+        json!("nonsense"),
+        "the server sent an invalid answer",
+    );
+}
+
+#[test]
+fn a_rename_is_refused_when_any_file_changed_after_the_server_was_asked() {
+    // The fake answers when the next change arrives.
+    let mut pair = Pair::new(&["--defer-answers"]);
+    pair.answer_rename(json!({ "changes": {
+        pair.project.uri("main.fake"): [replace_at(0, 5, "hello")],
+        pair.project.uri("lib.fake"): [replace_at(3, 8, "hello")],
+    }}));
+    pair.rename("hello").unwrap();
+    // The other file is edited while the answer is on its way.
+    let lib = pair.lib;
+    edit(&mut pair.platform, lib, "fn greet() {} // edited");
+    pair.wait_for_status("Rename Symbol: lib.fake changed after the language server was asked");
+    assert_eq!(
+        pair.texts(),
+        ["greet(); greet();", "fn greet() {} // edited"]
+    );
+
+    // The document asked about was edited: the answer is outdated.
+    pair.rename("hello").unwrap();
+    let main = pair.main;
+    edit(&mut pair.platform, main, "greet(); greet(); // edited");
+    pair.wait_for_status("Rename Symbol: the document changed before the language server answered");
+    assert_eq!(
+        pair.texts(),
+        ["greet(); greet(); // edited", "fn greet() {} // edited"]
+    );
+}
+
+#[test]
+fn a_language_edit_is_not_undone_after_one_of_its_files_changed() {
+    let mut pair = Pair::new(&[]);
+    pair.answer_rename(json!({ "changes": {
+        pair.project.uri("main.fake"): [replace_at(0, 5, "hello")],
+        pair.project.uri("lib.fake"): [replace_at(3, 8, "hello")],
+    }}));
+    pair.rename("hello").unwrap();
+    pair.wait_for_status("Renamed `greet` in 2 files");
+
+    // The user types in one file; undoing the rename elsewhere would leave
+    // a mix, so nothing is undone.
+    let lib = pair.lib;
+    edit(&mut pair.platform, lib, "fn hello() {} // typed");
+    let error = run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap_err();
+    assert!(error.contains("lib.fake changed after the edit"), "{error}");
+    assert_eq!(
+        pair.texts(),
+        ["hello(); greet();", "fn hello() {} // typed"]
+    );
+
+    // Typing the text back does not help: the document has changed since.
+    edit(&mut pair.platform, lib, "fn hello() {}");
+    assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
+}
+
+#[test]
+fn code_actions_list_only_text_edits_and_apply_when_picked() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "one bad").unwrap();
+    let uri = project.uri("main.fake");
+    let answers = json!({ "textDocument/codeAction": [
+        { "title": "Fix bad", "kind": "quickfix",
+          "edit": { "changes": { uri.clone(): [replace_at(4, 7, "good")] } } },
+        { "title": "Run a server command", "command": { "title": "x", "command": "y" } },
+        { "title": "Disabled", "disabled": { "reason": "no" },
+          "edit": { "changes": { uri: [replace_at(0, 3, "two")] } } },
+        { "title": "Move the file", "edit": { "documentChanges": [
+            { "kind": "create", "uri": project.uri("new.fake") }] } },
+    ]});
+    let mut flags = answering(&project, &answers);
+    flags.push("--diagnose".into());
+    let mut platform = platform_with_flags(&project, &flags);
+    let id = open_ready(&mut platform, &project);
+    settle(&mut platform, "diagnostics", |platform| {
+        !shown(platform, id).is_empty()
+    });
+    session(&platform, id)
+        .unwrap()
+        .set_cursor(TextPoint::new(1, 6));
+
+    run_until(
+        &mut platform,
+        COMMAND_CODE_ACTIONS,
+        "1 code action at `bad` (3 more",
+    );
+    assert_eq!(
+        assistance(&platform),
+        [
+            "1 code action at `bad` (3 more cannot be applied as text edits)",
+            "  Fix bad  quickfix",
+        ]
+    );
+    let sent = &project.received_of("textDocument/codeAction")[0]["params"];
+    assert_eq!(
+        sent["range"],
+        json!({
+        "start": { "line": 0, "character": 5 }, "end": { "line": 0, "character": 5 } })
+    );
+    assert_eq!(sent["context"]["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(sent["context"]["diagnostics"][0]["message"], "`bad` found");
+    assert_eq!(sent["context"]["diagnostics"][0]["severity"], 1);
+    assert_eq!(session(&platform, id).unwrap().text(), "one bad");
+
+    assist_event(&mut platform, ViewEvent::TreeActivate("choice:0".into())).unwrap();
+    assert_eq!(session(&platform, id).unwrap().text(), "one good");
+    assert_eq!(platform.shell().status(), "Applied `Fix bad` in 1 file");
+    // Activating a heading or something that is not listed does nothing.
+    assist_event(&mut platform, ViewEvent::TreeActivate("summary".into())).unwrap();
+    assist_event(&mut platform, ViewEvent::TreeActivate("choice:9".into())).unwrap();
+    assist_event(&mut platform, ViewEvent::RowSelect(0)).unwrap();
+}
+
+#[test]
+fn files_of_another_server_change_only_while_they_have_no_unsaved_edits() {
+    let project = Project::new();
+    let lib = other_project(&project).join("lib.fake");
+    fs::write(project.file("main.fake"), "greet();").unwrap();
+    let uri = (project.uri("main.fake"), uri_of(&lib));
+    let answers = json!({ "textDocument/rename": { "changes": {
+        uri.0: [replace_at(0, 5, "hello")],
+        uri.1: [replace_at(0, 5, "1st")],
+    }}});
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let main = open_ready(&mut platform, &project);
+    let other = open(&mut platform, &lib);
+    platform.activate_document(main);
+    session(&platform, main)
+        .unwrap()
+        .set_cursor(TextPoint::new(1, 2));
+    let text = |platform: &Platform, id| session(platform, id).unwrap().text().to_string();
+
+    // The other server reads its files from disk, which a clean document
+    // still matches: the rename reaches it.
+    run(&mut platform, COMMAND_RENAME).unwrap();
+    assist_event(&mut platform, ViewEvent::InputSubmitted("hello".into())).unwrap();
+    settle(&mut platform, "the rename", |platform| {
+        platform.shell().status().starts_with("Renamed")
+    });
+    assert_eq!(text(&platform, main), "hello();");
+    assert_eq!(text(&platform, other), "1st\nsecond\n  third");
+    run(&mut platform, COMMAND_UNDO_EDIT).unwrap();
+    assert_eq!(text(&platform, other), "first\nsecond\n  third");
+
+    // With edits it has not been sent, the server's answer cannot fit.
+    edit(&mut platform, other, "typed");
+    platform.activate_document(main);
+    run(&mut platform, COMMAND_RENAME).unwrap();
+    assist_event(&mut platform, ViewEvent::InputSubmitted("hello".into())).unwrap();
+    settle(&mut platform, "the refusal", |platform| {
+        platform
+            .shell()
+            .status()
+            .ends_with("lib.fake has unsaved changes that the language server does not have")
+    });
+    assert_eq!(text(&platform, main), "greet();");
+    assert_eq!(text(&platform, other), "typed");
+}
+
+#[test]
+fn a_completion_with_too_many_edits_is_refused_before_any_work() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "fn main() { gre }").unwrap();
+    let extra: Vec<Value> = (0..10_000).map(|_| replace_at(0, 0, "x")).collect();
+    let answers = json!({ "textDocument/completion": [
+        { "label": "big", "additionalTextEdits": extra },
+    ]});
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+    session(&platform, id)
+        .unwrap()
+        .set_cursor(TextPoint::new(1, 16));
+    run_until(&mut platform, COMMAND_COMPLETE, "1 completion for `gre`");
+    let revision = session(&platform, id).unwrap().revision();
+    let error = assist_event(&mut platform, ViewEvent::TreeActivate("choice:0".into()));
+    assert_eq!(
+        error.unwrap_err(),
+        "`big` was not applied: the edit has more than 10000 changes"
+    );
+    let session = session(&platform, id).unwrap();
+    assert_eq!(session.text(), "fn main() { gre }");
+    assert_eq!(session.revision(), revision);
+}
+
+#[test]
+fn a_range_that_splits_a_character_changes_no_file() {
+    let mut pair = Pair::new(&[]);
+    // The rocket takes two UTF-16 units; the range ends between them.
+    let lib = pair.lib;
+    edit(&mut pair.platform, lib, "🚀x");
+    let revisions = |pair: &Pair| {
+        [pair.main, pair.lib].map(|id| session(&pair.platform, id).unwrap().revision())
+    };
+    let before = (pair.texts(), revisions(&pair));
+    pair.answer_rename(json!({ "changes": {
+        pair.project.uri("main.fake"): [replace_at(0, 5, "hello")],
+        pair.project.uri("lib.fake"): [replace_at(0, 1, "")],
+    }}));
+    pair.rename("hello").unwrap();
+    pair.wait_for_status(
+        "Rename Symbol: the edit of lib.fake is invalid: a range splits a character",
+    );
+    assert_eq!((pair.texts(), revisions(&pair)), before);
+    assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
+}
+
+#[test]
+fn an_action_that_changes_nothing_keeps_the_undo_of_the_edit_before_it() {
+    let mut pair = Pair::new(&[]);
+    let (main, lib) = (pair.project.uri("main.fake"), pair.project.uri("lib.fake"));
+    answering(
+        &pair.project,
+        &json!({
+            "textDocument/rename": { "changes": {
+                main.clone(): [replace_at(0, 5, "hello")],
+                lib: [replace_at(3, 8, "hello")],
+            }},
+            "textDocument/codeAction": [
+                { "title": "Nothing", "edit": { "changes": {} } },
+                { "title": "Same", "edit": { "changes": { main: [replace_at(0, 5, "hello")] } } },
+            ],
+        }),
+    );
+    pair.rename("hello").unwrap();
+    pair.wait_for_status("Renamed `greet` in 2 files");
+    let renamed = pair.texts();
+    assert_eq!(renamed, ["hello(); greet();", "fn hello() {}"]);
+
+    run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "2 code actions");
+    let revisions = |pair: &Pair| {
+        [pair.main, pair.lib].map(|id| session(&pair.platform, id).unwrap().revision())
+    };
+    let before = revisions(&pair);
+    for (index, title) in ["Nothing", "Same"].into_iter().enumerate() {
+        assist_event(
+            &mut pair.platform,
+            ViewEvent::TreeActivate(format!("choice:{index}")),
+        )
+        .unwrap();
+        assert_eq!(
+            pair.platform.shell().status(),
+            format!("`{title}` changed nothing")
+        );
+        assert_eq!((pair.texts(), revisions(&pair)), (renamed.clone(), before));
+    }
+
+    // One undo still takes the rename back in both files.
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    assert_eq!(pair.texts(), ["greet(); greet();", "fn greet() {}"]);
+}
+
+#[test]
+fn a_listed_choice_applies_only_in_the_document_it_was_offered_for() {
+    let mut pair = Pair::new(&[]);
+    answering(
+        &pair.project,
+        &json!({ "textDocument/completion": [{ "label": "hello" }] }),
+    );
+    // The cursor is after the word, so the completion replaces all of it.
+    let main = pair.main;
+    session(&pair.platform, main)
+        .unwrap()
+        .set_cursor(TextPoint::new(1, 6));
+    run_until(
+        &mut pair.platform,
+        COMMAND_COMPLETE,
+        "1 completion for `greet`",
+    );
+
+    // Another document is active now: nothing changes and focus stays put.
+    let lib = pair.lib;
+    pair.platform.activate_document(lib);
+    let revisions = |pair: &Pair| {
+        [pair.main, pair.lib].map(|id| session(&pair.platform, id).unwrap().revision())
+    };
+    let before = (pair.texts(), revisions(&pair));
+    let error = assist_event(
+        &mut pair.platform,
+        ViewEvent::TreeActivate("choice:0".into()),
+    );
+    assert_eq!(
+        error.unwrap_err(),
+        "`hello` was not applied: it was offered for main.fake; ask again in this document"
+    );
+    assert_eq!((pair.texts(), revisions(&pair)), before);
+    assert_eq!(pair.platform.shell_mut().take_focus_request(), None);
+    assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
+
+    // Back in the document it was offered for, the choice applies and the
+    // editor gets the focus.
+    pair.platform.activate_document(main);
+    assist_event(
+        &mut pair.platform,
+        ViewEvent::TreeActivate("choice:0".into()),
+    )
+    .unwrap();
+    assert_eq!(pair.text(main), "hello(); greet();");
+    assert_eq!(
+        pair.platform.shell_mut().take_focus_request(),
+        Some(FocusTarget::DocumentEditor)
+    );
 }

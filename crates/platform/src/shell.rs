@@ -110,6 +110,8 @@ pub enum FocusTarget {
     DocumentFilter,
     /// The input field of a docked view.
     ViewInput(ViewId),
+    /// The editor of the active source document, with its cursor unchanged.
+    DocumentEditor,
 }
 
 /// One entry of the semantic event trace.

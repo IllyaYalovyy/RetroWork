@@ -32,7 +32,10 @@
 //! requests, for an earlier process of a restarted server, or after the
 //! document changed are never applied to the current text.
 
+mod answers;
+mod assist;
 mod connection;
+mod edits;
 mod files;
 mod found;
 mod navigation;
@@ -45,6 +48,7 @@ use std::{
     time::Duration,
 };
 
+use assist::{Action, Assist, AssistView};
 use files::FileWorker;
 use navigation::{LocationsView, Navigation, Query};
 use retrowork_platform::{
@@ -84,6 +88,36 @@ pub const COMMAND_REFERENCES: &str = "language-server.references";
 
 /// Lists the symbols of the active document (Go > Document Symbols).
 pub const COMMAND_SYMBOLS: &str = "language-server.symbols";
+
+/// Id of the Assistance view in the bottom dock, which shows documentation,
+/// signature help, completions and code actions, and takes the new name for
+/// a rename.
+pub const VIEW_ASSIST: &str = "language-server.assist";
+
+/// Id of the Code menu.
+pub const MENU_CODE: &str = "code";
+
+/// Lists completions at the cursor; picking one inserts it (Code > Complete).
+pub const COMMAND_COMPLETE: &str = "language-server.complete";
+
+/// Shows the signature of the call at the cursor (Code > Signature Help).
+pub const COMMAND_SIGNATURE: &str = "language-server.signature";
+
+/// Shows the documentation of the symbol at the cursor (Code > Show
+/// Documentation).
+pub const COMMAND_DOCUMENTATION: &str = "language-server.documentation";
+
+/// Asks for a new name, then renames the symbol at the cursor everywhere
+/// (Code > Rename Symbol).
+pub const COMMAND_RENAME: &str = "language-server.rename";
+
+/// Lists the code actions at the cursor; picking one applies it (Code > Code
+/// Actions).
+pub const COMMAND_CODE_ACTIONS: &str = "language-server.code-actions";
+
+/// Takes back the last edit that a language server made, in every document
+/// it changed (Code > Undo Language Edit).
+pub const COMMAND_UNDO_EDIT: &str = "language-server.undo-edit";
 
 /// How to run and configure a language server, registered by an adapter.
 pub struct ServerSpec {
@@ -169,10 +203,11 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
         None,
         60,
     )?;
-    let navigation = Rc::new(Navigation::new(servers, cx.inbox(), files));
+    let navigation = Rc::new(Navigation::new(Rc::clone(&servers), cx.inbox(), files));
     cx.provide(Rc::clone(&navigation))?;
     cx.observe_documents(navigation.clone());
-    activate_navigation(cx, navigation)
+    activate_navigation(cx, navigation)?;
+    activate_assist(cx, Rc::new(Assist::new(servers)))
 }
 
 /// Contributes the Go menu, its commands and shortcuts, and the Navigation
@@ -218,6 +253,81 @@ fn activate_navigation(
         )?;
         cx.key_binding(key, CommandId::literal(id), None)?;
     }
+    Ok(())
+}
+
+/// Contributes the Code menu, its commands and shortcuts, and the Assistance
+/// view. Nothing here runs unless the user starts it.
+fn activate_assist(
+    cx: &mut ActivationContext<'_>,
+    assist: Rc<Assist>,
+) -> Result<(), ActivationError> {
+    cx.view(
+        ViewId::literal(VIEW_ASSIST),
+        "Assistance",
+        ViewLocation::Bottom,
+        46,
+        Rc::new(AssistView(Rc::clone(&assist))),
+    )?;
+    cx.menu(MenuId::literal(MENU_CODE), "Code", 160)?;
+    let commands = [
+        (Action::Complete, COMMAND_COMPLETE, "complete", "ctrl-space"),
+        (
+            Action::Signature,
+            COMMAND_SIGNATURE,
+            "signature",
+            "ctrl-shift-space",
+        ),
+        (
+            Action::Documentation,
+            COMMAND_DOCUMENTATION,
+            "documentation",
+            "ctrl-alt-d",
+        ),
+        (Action::Rename, COMMAND_RENAME, "rename", "f2"),
+        (
+            Action::CodeActions,
+            COMMAND_CODE_ACTIONS,
+            "code-actions",
+            "alt-enter",
+        ),
+    ];
+    for (order, (action, id, item, key)) in commands.into_iter().enumerate() {
+        let (runner, checker) = (Rc::clone(&assist), Rc::clone(&assist));
+        let title = action.title();
+        cx.register_command(
+            CommandDefinition::new(CommandId::literal(id), title, move |cx| {
+                runner.run(action, cx)
+            })
+            .available_when(move |shell, _, _| checker.available(shell)),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_CODE),
+            item,
+            title,
+            CommandId::literal(id),
+            None,
+            order as i32,
+        )?;
+        cx.key_binding(key, CommandId::literal(id), None)?;
+    }
+    let (undoer, checker) = (Rc::clone(&assist), assist);
+    cx.register_command(
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_UNDO_EDIT),
+            "Undo Language Edit",
+            move |cx| undoer.undo(cx.shell),
+        )
+        .available_when(move |_, _, _| checker.can_undo()),
+    )?;
+    cx.menu_item(
+        MenuId::literal(MENU_CODE),
+        "undo-edit",
+        "Undo Language Edit",
+        CommandId::literal(COMMAND_UNDO_EDIT),
+        None,
+        50,
+    )?;
     Ok(())
 }
 

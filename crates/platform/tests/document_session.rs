@@ -44,6 +44,33 @@ fn snapshots_share_the_session_and_undo_returns_to_the_saved_baseline() {
 }
 
 #[test]
+fn replacing_text_needs_the_current_revision_and_ignores_the_editor_echo() {
+    let (_directory, session) = session();
+    let revision = session.revision();
+    session
+        .replace(revision, Rope::from("replaced"), Some(TextPoint::new(1, 4)))
+        .unwrap();
+    assert_eq!(session.text(), "replaced");
+    assert_eq!(session.replacement_cursor(), Some(TextPoint::new(1, 4)));
+    assert_eq!(session.replacements(), 1);
+    assert!(session.status().dirty);
+    let after = session.revision();
+    assert_ne!(after, revision);
+
+    // The editor reports the replacement it applied; that is not an edit.
+    session.edit(Rope::from("replaced"));
+    assert_eq!(session.revision(), after);
+
+    // An out-of-date revision, or text that is already there, changes nothing.
+    assert!(session.replace(revision, Rope::from("late"), None).is_err());
+    assert_eq!(session.text(), "replaced");
+    session
+        .replace(after, Rope::from("replaced"), None)
+        .unwrap();
+    assert_eq!((session.revision(), session.replacements()), (after, 1));
+}
+
+#[test]
 fn saving_an_older_snapshot_does_not_erase_new_edits() {
     let (directory, session) = session();
     session.edit(Rope::from("first edit"));

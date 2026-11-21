@@ -12,9 +12,12 @@
 //!   but does not answer;
 //! - `fake/publish` by publishing its parameters as diagnostics, then with
 //!   `null`;
-//! - `textDocument/definition`, `textDocument/references` and
-//!   `textDocument/documentSymbol` with the value of that method in the JSON
-//!   object of the `--answers` file, read when the request arrives, or `null`.
+//! - `textDocument/definition`, `textDocument/references`,
+//!   `textDocument/documentSymbol`, `textDocument/completion`,
+//!   `textDocument/hover`, `textDocument/signatureHelp`,
+//!   `textDocument/rename` and `textDocument/codeAction` with the value of
+//!   that method in the JSON object of the `--answers` file, read when the
+//!   request arrives, or `null`.
 //!
 //! Options change that behaviour:
 //!
@@ -38,8 +41,8 @@
 //!   with one that reads nothing and never exits: the process keeps its id and
 //!   its output, and its input is closed;
 //! - `--pid-file FILE`: write the process id to FILE at start;
-//! - `--answers FILE`: the answers to navigation requests;
-//! - `--defer-answers`: hold navigation answers like `fake/held`;
+//! - `--answers FILE`: the answers to navigation and assistance requests;
+//! - `--defer-answers`: hold those answers like `fake/held`;
 //! - `--diagnose`: publish diagnostics for every opened or changed text, with
 //!   its version: an error for each `bad` and a warning for each `meh`;
 //! - `--utf32`: count columns in characters instead of UTF-16 units;
@@ -116,6 +119,18 @@ fn options() -> Options {
     }
     options
 }
+
+/// The requests answered from the `--answers` file.
+const SCRIPTED: [&str; 8] = [
+    "textDocument/definition",
+    "textDocument/references",
+    "textDocument/documentSymbol",
+    "textDocument/completion",
+    "textDocument/hover",
+    "textDocument/signatureHelp",
+    "textDocument/rename",
+    "textDocument/codeAction",
+];
 
 fn send(message: impl Into<Message>) {
     let mut stdout = io::stdout().lock();
@@ -281,16 +296,10 @@ fn main() {
                     ));
                     send(Response::new_ok(request.id, Value::Null));
                 }
-                "textDocument/definition"
-                | "textDocument/references"
-                | "textDocument/documentSymbol"
-                    if options.defer_answers =>
-                {
+                method if SCRIPTED.contains(&method) && options.defer_answers => {
                     deferred.push((request.id, request.method));
                 }
-                "textDocument/definition"
-                | "textDocument/references"
-                | "textDocument/documentSymbol" => send(Response::new_ok(
+                method if SCRIPTED.contains(&method) => send(Response::new_ok(
                     request.id,
                     navigation_answer(&options, &request.method),
                 )),

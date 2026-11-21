@@ -92,6 +92,17 @@ in *Navigation*, where selecting one opens the file at that place. A result
 whose file was edited since it was found is marked outdated and does not
 open.
 
+Language help appears only when you ask for it from the Code menu. Complete
+(`Ctrl+Space`), Signature Help (`Ctrl+Shift+Space`), Show Documentation
+(`Ctrl+Alt+D`) and Code Actions (`Alt+Enter`) show their answers in the
+*Assistance* view; nothing pops up while you type and nothing is inserted
+until you double-click a completion or code action. Rename Symbol (`F2`) asks
+for the new name in that view. A change from the server is applied only if
+every file it names is open and still has the text the server saw; otherwise
+no file changes and the reason is shown. Each changed file undoes with one
+`Ctrl+Z`, and Code > Undo Language Edit takes the whole change back in every
+file.
+
 For Cargo, opening a project runs only `cargo metadata --no-deps`,
 which reads the manifests and does not build or execute project code. Build,
 Run and Test run Cargo in the project, which compiles it and executes its

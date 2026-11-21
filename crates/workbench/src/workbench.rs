@@ -537,6 +537,13 @@ impl Workbench {
                 self.filter_input
                     .update(cx, |input, cx| input.focus(window, cx));
             }
+            Some(FocusTarget::DocumentEditor) => {
+                let editor = (self.platform.shell().active_document())
+                    .and_then(|document| self.source_editors.get(&document.id));
+                if let Some(editor) = editor {
+                    editor.input.update(cx, |input, cx| input.focus(window, cx));
+                }
+            }
             Some(FocusTarget::ViewInput(view)) => {
                 if let Some(input) = self.view_inputs.get(&view) {
                     input.update(cx, |input, cx| input.focus(window, cx));

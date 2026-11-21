@@ -33,7 +33,8 @@ use serde_json::Value;
 use crate::{
     LanguageServers, RequestError, RequestHandle, VIEW_LOCATIONS,
     files::{FileWorker, Looks},
-    found::{self, Found, Loaded, Seen},
+    found::{self, Found, Loaded, Seen, file_name},
+    servers::path_of,
     text::{self, Encoding},
 };
 
@@ -172,10 +173,7 @@ impl Navigation {
 
     /// Why searches cannot run now, for command availability.
     pub(crate) fn available(&self, shell: &Shell) -> Result<(), String> {
-        let (document, _) = active_session(shell).map_err(|error| error.to_string())?;
-        self.servers
-            .check(document)
-            .map_err(|error| error.to_string())
+        available(&self.servers, shell)
     }
 
     /// Numbers a new search and stops looking at the files of the previous
@@ -353,11 +351,6 @@ struct Place {
     start: Position,
 }
 
-/// The path of a `file:` URI.
-fn path_of(uri: &Uri) -> Option<PathBuf> {
-    url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
-}
-
 impl Answer {
     /// Whether the document asked about still has the text and path it had.
     fn asked_about_current_text(&self, shell: &Shell) -> bool {
@@ -499,11 +492,18 @@ fn flatten(symbols: Vec<DocumentSymbol>, depth: usize, path: &Path, places: &mut
 }
 
 /// The active document and its editing session.
-fn active_session(shell: &Shell) -> Result<(DocumentId, DocumentSession), CommandError> {
+pub(crate) fn active_session(shell: &Shell) -> Result<(DocumentId, DocumentSession), CommandError> {
     shell
         .active_document()
         .and_then(|document| Some((document.id, document.provider.session()?)))
         .ok_or_else(|| CommandError::failed("Open a source file first"))
+}
+
+/// Why the active document cannot be asked anything now: it has no editing
+/// session or no server that is ready for it.
+pub(crate) fn available(servers: &LanguageServers, shell: &Shell) -> Result<(), String> {
+    let (document, _) = active_session(shell).map_err(|error| error.to_string())?;
+    servers.check(document).map_err(|error| error.to_string())
 }
 
 impl DocumentObserver for Navigation {
@@ -556,13 +556,6 @@ fn outdated(found: &Found, query: Query) -> String {
         "This result does not reflect the current text of {}; run {} again",
         file_name(&found.file),
         query.title()
-    )
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
     )
 }
 

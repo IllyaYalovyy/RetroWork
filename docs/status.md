@@ -51,7 +51,14 @@ suspended until explicitly authorized with exclusive host access.
   results are listed in the Navigation view. Stale diagnostics and outdated
   results are refused. Only native rust-analyzer diagnostics are shown: with
   check-on-save off, errors that only `cargo check` finds appear after a
-  Build. There is no rename, completion or hover text from the server yet.
+  Build.
+- Completion, signature help, documentation, rename and code actions run only
+  from the Code menu or their shortcuts and answer in the Assistance view;
+  there are no automatic popups, hover text or inserted virtual text. A
+  completion or code action is applied by double-clicking it; Rename Symbol
+  (F2) takes the new name in the view. Server edits change open documents
+  only after every file passed a check (see the evidence below), each as one
+  editor undo step, and Code > Undo Language Edit restores all of them.
 - Documents have non-reused IDs within a platform instance. Closing another tab
   cannot redirect a retained event. Source buffers belong to open documents;
   bounded background reads and diagnostic reopen navigation are implemented.
@@ -77,6 +84,52 @@ suspended until explicitly authorized with exclusive host access.
   This establishes X-server image correspondence, not physical display timing.
 
 ## Evidence
+
+### Explicit language assistance
+
+The Language Servers module gained a Code menu, an Assistance view and six
+commands: Complete, Signature Help, Show Documentation, Rename Symbol, Code
+Actions and Undo Language Edit. Each sends one request for the active
+document's cursor when its command runs, and nothing else asks: typing,
+moving and waiting send no request, and the editor's own completion, hover and
+code-action providers are not used, so no popup or inline text appears.
+
+Server edits are checked before any text changes. Every file must be an open
+document with an editing session that has the text the server had when it was
+asked (same revision; the server's version, when the edit names one, must
+equal the version last sent). Files of another server count when they have no
+unsaved edits, because that server read them from disk. Ranges must lie in the
+text and not overlap, files must not repeat, creating, renaming and deleting
+files is refused, and the result may not exceed the editor's size limit. One
+failed check rejects the whole edit and leaves every document, its revision
+and undo history alone. Closed files are not edited; the message names the
+files to open first.
+
+A checked edit goes through `DocumentSession::replace`, which also checks the
+revision and may carry the cursor to show (after the inserted text for a
+completion). Ranges that split a character, more than 10,000 changes from any
+source and code actions that also run a command are refused or not offered.
+A listed choice applies only while the document it was offered for is active,
+and an edit that changes no text leaves the earlier edit's undo in place.
+The workbench shows each replaced text with GPUI Kit's `replace_all`, one undo
+step per document, and moves or keeps the cursor; the editor reports the same
+text back and `DocumentSession::edit` ignores equal text. Undo Language Edit
+restores every document's earlier text only if none was edited, closed or
+saved under another name since; otherwise it changes nothing and names the
+file.
+
+Tests: `plugins/language-server/tests/language_server.rs` covers requests only
+on command, no insertion by listing, completion edits, code action filtering
+and diagnostics context, a two-file rename with undo, every rejection, answers
+that arrive after another file changed, files of a second server and refused
+undo; `plugins/rust/tests/rust.rs` runs documentation, signature help,
+completion and a cross-package rename with undo against real rust-analyzer;
+`crates/platform/tests/document_session.rs` covers `replace`;
+`scenarios::assist_rust` runs in the headless suite and natively as
+`rust-analyzer-assistance` with XTEST input, with the `dropped-keyboard-
+assisting-rust` control. The scenario operates every Code menu item and
+shortcut, checks that typing asks for nothing, and undoes a code action and a
+completion with one Ctrl+Z each.
 
 ### rust-analyzer diagnostics and navigation
 

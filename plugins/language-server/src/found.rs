@@ -153,6 +153,14 @@ impl Loaded {
     }
 }
 
+/// The last part of `path`, for messages.
+pub(crate) fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 /// The open document whose editing session shows `file`.
 pub(crate) fn open_session(shell: &Shell, file: &Path) -> Option<(DocumentId, DocumentSession)> {
     shell.documents().iter().find_map(|document| {

@@ -221,6 +221,23 @@ to a minute. Checkpoints keep a screenshot, the semantic snapshot and the
 trace at each step. With dropped keyboard input the headless run must fail at
 the cursor check after typing.
 
+`scenarios::assist_rust` runs with real rust-analyzer in both drivers:
+natively as the `rust-analyzer-assistance` scenario with XTEST input and
+headlessly on a copy of the workspace fixture. It places the cursor with the
+arrow keys and shows the documentation and the signature of `greeting` with
+Ctrl+Alt+D, Ctrl+Shift+Space and the Code menu. After F12 opens the greeter
+library it presses F2, types `salutation` into the Assistance view's input and
+presses Enter, expects both open files renamed, and takes the rename back in
+both with Code > Undo Language Edit. It lists the code actions for `main` with
+Alt+Enter and from the menu, double-clicks Generate a documentation template
+and undoes it with one Ctrl+Z. It then types half a name and checks that no
+command ran and no result was shown, lists completions with Ctrl+Space and from
+the menu, checks the text is unchanged, double-clicks `greeting`, types `(`
+and sees it land right after the inserted name, and undoes both. Checkpoints keep a screenshot, the semantic snapshot and the
+trace. With dropped keyboard input the headless run must fail at the first
+cursor check, and the native `dropped-keyboard-assisting-rust` control must be
+detected.
+
 ## Projects in UI tests
 
 Project scenarios run only natively, because they need real processes and

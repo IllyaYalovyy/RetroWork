@@ -24,10 +24,12 @@ use std::sync::Arc;
 
 /// Editor state retained only while its document remains open.
 pub(super) struct SourceEditor {
-    input: Entity<EditorState>,
+    pub(super) input: Entity<EditorState>,
     text: Arc<str>,
     language: Option<&'static str>,
     reveal: Option<Reveal>,
+    /// How many session replacements the editor has shown.
+    replacements: u64,
     /// The diagnostics in the editor and the session revision they were
     /// placed for.
     diagnostics: Option<(Rc<[Diagnostic]>, u64)>,
@@ -97,6 +99,7 @@ impl Workbench {
                 text: Arc::from(""),
                 language: None,
                 reveal: None,
+                replacements: 0,
                 diagnostics: None,
                 _observation: observation,
                 _edits: edits,
@@ -119,6 +122,7 @@ impl Workbench {
             });
             editor.text = model.text.clone();
             editor.reveal = None;
+            editor.replacements = model.editing.as_ref().map_or(0, |s| s.replacements());
         }
         if editor.reveal != model.reveal {
             if let Some(Reveal { point, .. }) = model.reveal {
@@ -129,6 +133,7 @@ impl Workbench {
             editor.reveal = model.reveal;
         }
         if let Some(session) = &model.editing {
+            editor.show_replacement(session, window, cx);
             editor.show_diagnostics(session, cx);
         }
         let state = editor.input.read(cx);
@@ -249,6 +254,30 @@ impl Workbench {
 }
 
 impl SourceEditor {
+    /// Shows text that a tool put in the session as one undoable edit, with
+    /// the cursor where the tool asked for it, or else kept where it was. The editor reports the edit back; the
+    /// session recognises its own text and does not count it again.
+    fn show_replacement(
+        &mut self,
+        session: &DocumentSession,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        let count = session.replacements();
+        if count == self.replacements {
+            return;
+        }
+        self.replacements = count;
+        let text = session.text().to_string();
+        let cursor = session.replacement_cursor();
+        self.input.update(cx, |input, cx| {
+            let kept = input.cursor_position();
+            input.replace_all(text, window, cx);
+            let cursor = cursor.map_or(kept, editor_position);
+            input.set_cursor_position(cursor, window, cx);
+        });
+    }
+
     /// Places the session's diagnostics in the editor when they or the text
     /// changed since they were placed. Lines past the end of the text are
     /// moved to its last line; the editor clamps columns itself.
@@ -393,6 +422,127 @@ mod tests {
         assert_eq!(colour("if"), expected("keyword"));
         assert_eq!(colour("return"), expected("keyword"));
         assert!(expected("keyword").is_some() && expected("keyword") != expected("string"));
+    }
+
+    /// A source document whose editing session the test holds.
+    #[derive(Clone)]
+    struct EditableSource(DocumentSession, Arc<str>);
+    impl ViewProvider for EditableSource {
+        fn content(&self, _: &Shell) -> ViewContent {
+            ViewContent::Source(SourceModel {
+                text: self.1.clone(),
+                editing: Some(self.0.clone()),
+                reveal: None,
+                message: String::new(),
+                language: None,
+            })
+        }
+        fn session(&self) -> Option<DocumentSession> {
+            Some(self.0.clone())
+        }
+        fn handle(
+            &self,
+            event: retrowork_platform::ViewEvent,
+            _: &mut CommandContext<'_>,
+        ) -> Result<(), CommandError> {
+            if let retrowork_platform::ViewEvent::Native(event) = event
+                && let Some(retrowork_platform::document_session::SourceEvent::Edited(text)) =
+                    event.get()
+            {
+                self.0.edit(text.clone());
+            }
+            Ok(())
+        }
+    }
+    impl DocumentFactory for EditableSource {
+        fn open(
+            &self,
+            _: &str,
+            _: &mut CommandContext<'_>,
+        ) -> Result<OpenedDocument, CommandError> {
+            Ok(OpenedDocument {
+                title: "edit.txt".into(),
+                provider: Rc::new(self.clone()),
+            })
+        }
+    }
+    impl Module for EditableSource {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.editable", "Editable", semver::Version::new(0, 1, 0))
+        }
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.document_factory(
+                DocumentKind::literal("test.editable"),
+                Rc::new(self.clone()),
+            )
+        }
+    }
+
+    /// Text that a tool puts in the session reaches the editor with the
+    /// cursor where the tool asked for it, or else where it was, and the
+    /// editor's report of it is not counted as an edit.
+    #[gpui::test]
+    fn replaced_text_moves_the_cursor_only_when_asked(cx: &mut TestAppContext) {
+        let path =
+            std::env::temp_dir().join(format!("retrowork-replace-{}.txt", std::process::id()));
+        std::fs::write(&path, "start").unwrap();
+        let session = DocumentSession::new(
+            retrowork_platform::document_file::DocumentFile::open(&path, 1024).unwrap(),
+        );
+        std::fs::remove_file(&path).unwrap();
+        let platform = Platform::builder()
+            .module(EditableSource(session.clone(), Arc::from("start")))
+            .build();
+        let (window, workbench) = cx.update(|cx| {
+            crate::init(cx);
+            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
+        });
+        let run = |cx: &mut TestAppContext, change: &dyn Fn(&mut Workbench)| {
+            cx.update_window(window, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    change(workbench);
+                    workbench.after_change(window, cx);
+                })
+            })
+            .unwrap();
+            draw(cx, window);
+        };
+        run(cx, &|workbench| {
+            workbench
+                .platform
+                .shell_mut()
+                .open_document(DocumentKind::literal("test.editable"), "edit.txt");
+            workbench
+                .platform
+                .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+                .unwrap();
+        });
+        let cursor = |cx: &mut TestAppContext| {
+            workbench.read_with(cx, |workbench, cx| {
+                let (_, editor) = workbench.source_editors.iter().next().unwrap();
+                let state = editor.input.read(cx);
+                (state.text().to_string(), state.cursor_position())
+            })
+        };
+        assert_eq!(cursor(cx), ("start".into(), Position::new(0, 0)));
+
+        let revision = session.revision();
+        session
+            .replace(revision, "hello world".into(), Some(TextPoint::new(1, 6)))
+            .unwrap();
+        let replaced = session.revision();
+        run(cx, &|_| {});
+        assert_eq!(cursor(cx), ("hello world".into(), Position::new(0, 5)));
+        assert_eq!(session.revision(), replaced, "the echo is not an edit");
+
+        session
+            .replace(replaced, "hello there world".into(), None)
+            .unwrap();
+        run(cx, &|_| {});
+        assert_eq!(
+            cursor(cx),
+            ("hello there world".into(), Position::new(0, 5))
+        );
     }
 
     #[gpui::test]

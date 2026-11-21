@@ -134,8 +134,9 @@ activation.
 
 The Language Servers module starts, synchronizes, stops and restarts the
 server, shows its diagnostics in the editor and Problems, and runs Go to
-Definition, Find References and Document Symbols for it; the adapter writes no
-code for these. Other modules call `LanguageServers::request` with a document
+Definition, Find References, Document Symbols, completion, signature help,
+documentation, rename and code actions for it, each only when the user runs
+its command; the adapter writes no code for these. Other modules call `LanguageServers::request` with a document
 and a method, and receive the answer on the UI thread. An answer for text that
 changed meanwhile arrives as `RequestError::Outdated`; a cancelled request
 never answers.

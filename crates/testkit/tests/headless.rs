@@ -1794,3 +1794,19 @@ fn rust_analyzer_diagnostics_and_navigation_work_through_the_controls(cx: &mut T
         "`doc.position` to contain \"Ln 2, Col 1\"",
     );
 }
+
+#[gpui::test]
+fn rust_analyzer_assistance_works_through_the_controls(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = fs::canonicalize(folder.path()).unwrap();
+    let (mut driver, _) = rust_window(cx, &folder.join("working"));
+    scenarios::assist_rust(&mut Ui::new(&mut driver)).unwrap();
+
+    let (mut driver, _) = rust_window(cx, &folder.join("broken"));
+    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
+    expect_failure(
+        scenarios::assist_rust(&mut Ui::new(&mut broken)),
+        "`doc.position` to contain \"Ln 2, Col 30\"",
+    );
+}

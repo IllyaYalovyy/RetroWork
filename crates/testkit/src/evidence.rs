@@ -1,15 +1,14 @@
 //! The evidence of a full gate run that reviewers inspect: which files it
 //! must hold, and copying them out of the reusable `target` directory.
 //!
-//! The native report names what each scenario saved. For the Rust
-//! diagnostics and navigation scenario, the scenario must have passed, the
-//! checkpoints reviewers inspect must be among those named, and every named
-//! checkpoint screenshot must exist with its state snapshot and event trace.
-//! Its dropped-keyboard negative control must have been detected and have
-//! saved its `01-after` checkpoint. The line-coverage summary must exist.
-//! Other screenshots and records the scenario names, such as the system file
-//! chooser's screenshot and the whole run's event trace, are copied when
-//! they exist.
+//! The native report names what each scenario saved. For each scenario in
+//! [`SUBJECTS`], the scenario must have passed, the checkpoints reviewers
+//! inspect must be among those named, and every named checkpoint screenshot
+//! must exist with its state snapshot and event trace. Its dropped-keyboard
+//! negative control must have been detected and have saved its `01-after`
+//! checkpoint. The line-coverage summary must exist. Other screenshots and
+//! records a scenario names, such as the system file chooser's screenshot
+//! and the whole run's event trace, are copied when they exist.
 
 use std::{
     fs, io,
@@ -18,23 +17,52 @@ use std::{
 
 use serde_json::Value;
 
-/// The scenario whose evidence is exported.
-pub const SCENARIO: &str = "rust-analyzer-diagnostics-and-navigation";
+/// A scenario whose evidence is exported, with its negative control.
+pub struct Subject {
+    pub scenario: &'static str,
+    /// Its negative control with dropped keyboard input.
+    pub control: &'static str,
+    /// The checkpoints that reviewers inspect, without their number.
+    pub checkpoints: &'static [&'static str],
+    /// Starts the names of its exported files.
+    pub prefix: &'static str,
+}
 
-/// Its negative control with dropped keyboard input.
-pub const CONTROL: &str = "dropped-keyboard-navigating-rust";
-
-/// The scenario's checkpoints that reviewers inspect, without their number.
-pub const CHECKPOINTS: &[&str] = &[
-    "diagnostic-underlined",
-    "problem-listed",
-    "problem-opened",
-    "definition-opened",
-    "unseen-result-refused",
-    "references-listed",
-    "outdated-result-refused",
-    "symbol-opened",
-    "final",
+/// The scenarios whose evidence is exported.
+pub const SUBJECTS: &[Subject] = &[
+    Subject {
+        scenario: "rust-analyzer-diagnostics-and-navigation",
+        control: "dropped-keyboard-navigating-rust",
+        checkpoints: &[
+            "diagnostic-underlined",
+            "problem-listed",
+            "problem-opened",
+            "definition-opened",
+            "unseen-result-refused",
+            "references-listed",
+            "outdated-result-refused",
+            "symbol-opened",
+            "final",
+        ],
+        prefix: "rust-navigation",
+    },
+    Subject {
+        scenario: "rust-analyzer-assistance",
+        control: "dropped-keyboard-assisting-rust",
+        checkpoints: &[
+            "documentation-shown",
+            "signature-shown",
+            "rename-applied",
+            "rename-undone",
+            "code-actions-listed",
+            "code-action-applied",
+            "typing-asks-nothing",
+            "completions-listed",
+            "completion-applied",
+            "final",
+        ],
+        prefix: "rust-assistance",
+    },
 ];
 
 /// The parts of a checkpoint, by the suffix after its name.
@@ -65,49 +93,9 @@ pub fn collect(e2e: &Path, coverage: &Path) -> Result<Vec<Export>, Vec<String>> 
         name: "e2e-report.json".into(),
     });
 
-    let scenario = named(&report["scenarios"], SCENARIO);
-    if scenario.and_then(|entry| entry["status"].as_str()) != Some("passed") {
-        problems.push(format!("the report does not show {SCENARIO} passed"));
+    for subject in SUBJECTS {
+        collect_subject(&report, e2e, subject, &mut files, &mut problems);
     }
-    let evidence: Vec<&str> = (scenario.and_then(|entry| entry["evidence"].as_array()))
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let folder = e2e.join(SCENARIO);
-    for wanted in CHECKPOINTS {
-        let listed = evidence
-            .iter()
-            .any(|name| checkpoint(name).is_some_and(|(_, checkpoint)| checkpoint == *wanted));
-        if !listed {
-            problems.push(format!(
-                "the report names no `{wanted}` checkpoint of {SCENARIO}"
-            ));
-        }
-    }
-    for name in &evidence {
-        if let Some((stem, _)) = checkpoint(name) {
-            require_parts(&folder, stem, "rust-navigation-", &mut files, &mut problems);
-        } else if (name.ends_with(".png") || name.ends_with(".json")) && folder.join(name).is_file()
-        {
-            files.push(Export {
-                source: folder.join(name),
-                name: format!("rust-navigation-{name}"),
-            });
-        }
-    }
-
-    let control = named(&report["negative_controls"], CONTROL);
-    if control.and_then(|entry| entry["detected"].as_bool()) != Some(true) {
-        problems.push(format!("the report does not show {CONTROL} detected"));
-    }
-    let control_folder = e2e.join("negative-controls").join(CONTROL);
-    let prefix = "rust-navigation-dropped-keyboard-";
-    require_parts(
-        &control_folder,
-        "01-after",
-        prefix,
-        &mut files,
-        &mut problems,
-    );
 
     if coverage.is_file() {
         files.push(Export {
@@ -122,6 +110,64 @@ pub fn collect(e2e: &Path, coverage: &Path) -> Result<Vec<Export>, Vec<String>> 
     } else {
         Err(problems)
     }
+}
+
+/// Requires the evidence of `subject` and adds its files to `files`.
+fn collect_subject(
+    report: &Value,
+    e2e: &Path,
+    subject: &Subject,
+    files: &mut Vec<Export>,
+    problems: &mut Vec<String>,
+) {
+    let Subject {
+        scenario: name,
+        control: control_name,
+        checkpoints,
+        prefix,
+    } = subject;
+    let scenario = named(&report["scenarios"], name);
+    if scenario.and_then(|entry| entry["status"].as_str()) != Some("passed") {
+        problems.push(format!("the report does not show {name} passed"));
+    }
+    let evidence: Vec<&str> = (scenario.and_then(|entry| entry["evidence"].as_array()))
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let folder = e2e.join(name);
+    for wanted in *checkpoints {
+        let listed = evidence
+            .iter()
+            .any(|name| checkpoint(name).is_some_and(|(_, checkpoint)| checkpoint == *wanted));
+        if !listed {
+            problems.push(format!(
+                "the report names no `{wanted}` checkpoint of {name}"
+            ));
+        }
+    }
+    for file in &evidence {
+        if let Some((stem, _)) = checkpoint(file) {
+            require_parts(&folder, stem, &format!("{prefix}-"), files, problems);
+        } else if (file.ends_with(".png") || file.ends_with(".json")) && folder.join(file).is_file()
+        {
+            files.push(Export {
+                source: folder.join(file),
+                name: format!("{prefix}-{file}"),
+            });
+        }
+    }
+
+    let control = named(&report["negative_controls"], control_name);
+    if control.and_then(|entry| entry["detected"].as_bool()) != Some(true) {
+        problems.push(format!("the report does not show {control_name} detected"));
+    }
+    let control_folder = e2e.join("negative-controls").join(control_name);
+    require_parts(
+        &control_folder,
+        "01-after",
+        &format!("{prefix}-dropped-keyboard-"),
+        files,
+        problems,
+    );
 }
 
 /// Copies `files` into `folder` as regular files with their export names.
@@ -177,28 +223,35 @@ mod tests {
     fn bundle() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
         let e2e = directory.path().join("e2e");
-        let scenario = e2e.join(SCENARIO);
-        let control = e2e.join("negative-controls").join(CONTROL);
-        fs::create_dir_all(&scenario).unwrap();
-        fs::create_dir_all(&control).unwrap();
-        let mut evidence = vec![
-            "app.trace.json".to_owned(),
-            "system-picker-20.png".to_owned(),
-        ];
-        for (index, checkpoint) in CHECKPOINTS.iter().enumerate() {
-            let stem = format!("{:02}-{checkpoint}", index + 2);
-            for part in PARTS {
-                fs::write(scenario.join(format!("{stem}.{part}")), "x").unwrap();
+        let (mut scenarios, mut controls) = (Vec::new(), Vec::new());
+        for subject in SUBJECTS {
+            let folder = e2e.join(subject.scenario);
+            let control = e2e.join("negative-controls").join(subject.control);
+            fs::create_dir_all(&folder).unwrap();
+            fs::create_dir_all(&control).unwrap();
+            let mut evidence = vec![
+                "app.trace.json".to_owned(),
+                "system-picker-20.png".to_owned(),
+            ];
+            for (index, checkpoint) in subject.checkpoints.iter().enumerate() {
+                let stem = format!("{:02}-{checkpoint}", index + 2);
+                for part in PARTS {
+                    fs::write(folder.join(format!("{stem}.{part}")), "x").unwrap();
+                }
+                evidence.push(format!("{stem}.png"));
             }
-            evidence.push(format!("{stem}.png"));
-        }
-        fs::write(scenario.join("system-picker-20.png"), "x").unwrap();
-        for part in PARTS {
-            fs::write(control.join(format!("01-after.{part}")), "x").unwrap();
+            fs::write(folder.join("system-picker-20.png"), "x").unwrap();
+            for part in PARTS {
+                fs::write(control.join(format!("01-after.{part}")), "x").unwrap();
+            }
+            scenarios.push(serde_json::json!({
+                "name": subject.scenario, "status": "passed", "evidence": evidence,
+            }));
+            controls.push(serde_json::json!({ "name": subject.control, "detected": true }));
         }
         let report = serde_json::json!({
-            "scenarios": [{ "name": SCENARIO, "status": "passed", "evidence": evidence }],
-            "negative_controls": [{ "name": CONTROL, "detected": true }],
+            "scenarios": scenarios,
+            "negative_controls": controls,
         });
         fs::write(e2e.join("report.json"), report.to_string()).unwrap();
         fs::write(directory.path().join("summary.txt"), "TOTAL").unwrap();
@@ -212,13 +265,19 @@ mod tests {
         )
     }
 
+    /// The files one subject exports: its checkpoints of 3 parts, the
+    /// chooser screenshot and the control's 3 parts.
+    fn exported_by(subject: &Subject) -> usize {
+        subject.checkpoints.len() * 3 + 1 + 3
+    }
+
     #[test]
     fn a_complete_bundle_is_exported_as_flat_uniquely_named_files() {
         let directory = bundle();
         let files = check(&directory).unwrap();
-        // The report, 9 checkpoints of 3 parts, the chooser screenshot, the
-        // control's 3 parts and the coverage summary.
-        assert_eq!(files.len(), 1 + 27 + 1 + 3 + 1);
+        // The report, the subjects' files and the coverage summary.
+        let subjects: usize = SUBJECTS.iter().map(exported_by).sum();
+        assert_eq!(files.len(), 1 + subjects + 1);
         let into = directory.path().join("artifacts");
         export(&files, &into).unwrap();
         let mut names: Vec<String> = (fs::read_dir(&into).unwrap())
@@ -237,6 +296,9 @@ mod tests {
             "rust-navigation-07-references-listed.trace.json",
             "rust-navigation-system-picker-20.png",
             "rust-navigation-dropped-keyboard-01-after.snapshot.json",
+            "rust-assistance-03-signature-shown.png",
+            "rust-assistance-06-code-actions-listed.trace.json",
+            "rust-assistance-dropped-keyboard-01-after.png",
         ] {
             assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
         }
@@ -244,7 +306,9 @@ mod tests {
 
     #[test]
     fn one_missing_checkpoint_file_fails_although_others_of_its_kind_remain() {
-        let scenario = |directory: &tempfile::TempDir| directory.path().join("e2e").join(SCENARIO);
+        let navigation = &SUBJECTS[0];
+        let scenario =
+            |directory: &tempfile::TempDir| directory.path().join("e2e").join(navigation.scenario);
         for missing in [
             "02-diagnostic-underlined.png",
             "05-definition-opened.snapshot.json",
@@ -256,14 +320,22 @@ mod tests {
             assert_eq!(problems.len(), 1, "{problems:?}");
             assert!(problems[0].ends_with(missing), "{problems:?}");
         }
+        let assistance = &SUBJECTS[1];
         let directory = bundle();
-        let control = directory.path().join("e2e/negative-controls").join(CONTROL);
-        fs::remove_file(control.join("01-after.trace.json")).unwrap();
-        assert!(check(&directory).unwrap_err()[0].ends_with("01-after.trace.json"));
+        let folder = directory.path().join("e2e").join(assistance.scenario);
+        fs::remove_file(folder.join("09-completions-listed.snapshot.json")).unwrap();
+        assert!(check(&directory).unwrap_err()[0].ends_with("09-completions-listed.snapshot.json"));
+        for subject in SUBJECTS {
+            let directory = bundle();
+            let control = (directory.path().join("e2e/negative-controls")).join(subject.control);
+            fs::remove_file(control.join("01-after.trace.json")).unwrap();
+            assert!(check(&directory).unwrap_err()[0].ends_with("01-after.trace.json"));
+        }
         // The chooser screenshot has no snapshot or trace and is optional.
         let directory = bundle();
         fs::remove_file(scenario(&directory).join("system-picker-20.png")).unwrap();
-        assert_eq!(check(&directory).unwrap().len(), 1 + 27 + 3 + 1);
+        let subjects: usize = SUBJECTS.iter().map(exported_by).sum();
+        assert_eq!(check(&directory).unwrap().len(), 1 + subjects - 1 + 1);
     }
 
     #[test]
@@ -283,19 +355,30 @@ mod tests {
         assert_eq!(
             problems,
             [format!(
-                "the report names no `references-listed` checkpoint of {SCENARIO}"
+                "the report names no `references-listed` checkpoint of {}",
+                SUBJECTS[0].scenario
             )]
         );
-        let problems = rewrite(&|report| report["scenarios"][0]["status"] = "failed".into());
-        assert_eq!(
-            problems,
-            [format!("the report does not show {SCENARIO} passed")]
-        );
-        let problems = rewrite(&|report| report["negative_controls"][0]["detected"] = false.into());
-        assert_eq!(
-            problems,
-            [format!("the report does not show {CONTROL} detected")]
-        );
+        for (index, subject) in SUBJECTS.iter().enumerate() {
+            let problems =
+                rewrite(&|report| report["scenarios"][index]["status"] = "failed".into());
+            assert_eq!(
+                problems,
+                [format!(
+                    "the report does not show {} passed",
+                    subject.scenario
+                )]
+            );
+            let problems =
+                rewrite(&|report| report["negative_controls"][index]["detected"] = false.into());
+            assert_eq!(
+                problems,
+                [format!(
+                    "the report does not show {} detected",
+                    subject.control
+                )]
+            );
+        }
 
         let directory = bundle();
         fs::remove_file(directory.path().join("e2e/report.json")).unwrap();

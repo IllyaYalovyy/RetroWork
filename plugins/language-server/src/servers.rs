@@ -13,13 +13,17 @@ use std::{
 
 use lsp_server::{ErrorCode, Notification, RequestId, Response};
 use lsp_types::{
-    ClientCapabilities, ClientInfo, DiagnosticSeverity, DidCloseTextDocumentParams,
+    ClientCapabilities, ClientInfo, CodeActionClientCapabilities, CodeActionKind,
+    CodeActionKindLiteralSupport, CodeActionLiteralSupport, CompletionClientCapabilities,
+    CompletionItemCapability, DiagnosticSeverity, DidCloseTextDocumentParams,
     DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentSymbolClientCapabilities,
-    GeneralClientCapabilities, GotoCapability, InitializeParams, InitializeResult,
-    InitializedParams, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
-    ReferenceClientCapabilities, TextDocumentClientCapabilities, TextDocumentIdentifier,
-    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
-    WorkspaceFolder,
+    GeneralClientCapabilities, GotoCapability, HoverClientCapabilities, InitializeParams,
+    InitializeResult, InitializedParams, MarkupKind, ParameterInformationSettings,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ReferenceClientCapabilities,
+    RenameClientCapabilities, SignatureHelpClientCapabilities, SignatureInformationSettings,
+    TextDocumentClientCapabilities, TextDocumentIdentifier, TextDocumentSyncCapability,
+    TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri, WorkspaceClientCapabilities,
+    WorkspaceEditClientCapabilities, WorkspaceFolder,
     notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
     request::{DocumentDiagnosticRequest, Initialize, Request as _},
 };
@@ -34,6 +38,7 @@ use serde_json::Value;
 use crate::{
     ServerSpec,
     connection::{Connection, Event, Outgoing, Refused},
+    edits::{Known, KnownDocument},
     text::{self, Encoding},
 };
 
@@ -438,6 +443,41 @@ impl LanguageServers {
         target.server == origin.server
             && target.generation == server.generation
             && target.revision == revision
+    }
+
+    /// The open documents whose text the server of `origin` has, which an
+    /// edit it answers with may change. Documents it was sent have the
+    /// version it counted. Others, such as those of another server, are
+    /// included when they have no unsaved edits, since the server reads them
+    /// from disk; they have no version.
+    pub(crate) fn known(&self, shell: &Shell, origin: DocumentId) -> Known {
+        let state = self.state.borrow();
+        let Some(index) = (state.documents.get(&origin)).and_then(|tracked| tracked.server) else {
+            return Known::default();
+        };
+        let generation = state.servers[index].generation;
+        let documents = (shell.documents().iter())
+            .filter_map(|document| {
+                let session = document.provider.session()?;
+                let sent = (state.documents.get(&document.id)).filter(|tracked| {
+                    tracked.server == Some(index) && tracked.generation == generation
+                });
+                let revision = session.revision();
+                let version = match sent {
+                    Some(tracked) => {
+                        (tracked.revision == revision).then_some(Some(tracked.version))
+                    }
+                    None => (!session.status().dirty).then_some(None),
+                };
+                Some(KnownDocument {
+                    document: document.id,
+                    path: session.path(),
+                    revision,
+                    version: version?,
+                })
+            })
+            .collect();
+        Known(documents)
     }
 
     /// The folder the server of `document` analyses.
@@ -991,7 +1031,59 @@ fn initialize_params(spec: &ServerSpec, root: &Path, root_uri: Uri) -> Initializ
                     hierarchical_document_symbol_support: Some(true),
                     ..DocumentSymbolClientCapabilities::default()
                 }),
+                completion: Some(CompletionClientCapabilities {
+                    completion_item: Some(CompletionItemCapability {
+                        snippet_support: Some(false),
+                        documentation_format: Some(vec![MarkupKind::PlainText]),
+                        ..CompletionItemCapability::default()
+                    }),
+                    ..CompletionClientCapabilities::default()
+                }),
+                hover: Some(HoverClientCapabilities {
+                    content_format: Some(vec![MarkupKind::PlainText]),
+                    ..HoverClientCapabilities::default()
+                }),
+                signature_help: Some(SignatureHelpClientCapabilities {
+                    signature_information: Some(SignatureInformationSettings {
+                        documentation_format: Some(vec![MarkupKind::PlainText]),
+                        parameter_information: Some(ParameterInformationSettings {
+                            label_offset_support: Some(false),
+                        }),
+                        active_parameter_support: Some(true),
+                    }),
+                    ..SignatureHelpClientCapabilities::default()
+                }),
+                rename: Some(RenameClientCapabilities {
+                    prepare_support: Some(false),
+                    ..RenameClientCapabilities::default()
+                }),
+                code_action: Some(CodeActionClientCapabilities {
+                    code_action_literal_support: Some(CodeActionLiteralSupport {
+                        code_action_kind: CodeActionKindLiteralSupport {
+                            value_set: [
+                                CodeActionKind::EMPTY,
+                                CodeActionKind::QUICKFIX,
+                                CodeActionKind::REFACTOR,
+                                CodeActionKind::REFACTOR_EXTRACT,
+                                CodeActionKind::REFACTOR_INLINE,
+                                CodeActionKind::REFACTOR_REWRITE,
+                                CodeActionKind::SOURCE,
+                                CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+                            ]
+                            .map(|kind| kind.as_str().to_owned())
+                            .to_vec(),
+                        },
+                    }),
+                    ..CodeActionClientCapabilities::default()
+                }),
                 ..TextDocumentClientCapabilities::default()
+            }),
+            workspace: Some(WorkspaceClientCapabilities {
+                workspace_edit: Some(WorkspaceEditClientCapabilities {
+                    document_changes: Some(true),
+                    ..WorkspaceEditClientCapabilities::default()
+                }),
+                ..WorkspaceClientCapabilities::default()
             }),
             general: Some(GeneralClientCapabilities {
                 position_encodings: Some(Encoding::offered()),
@@ -1016,6 +1108,11 @@ fn next_request(state: &mut State) -> i32 {
 
 fn session_of(shell: &Shell, document: DocumentId) -> Option<DocumentSession> {
     shell.document(document)?.provider.session()
+}
+
+/// The path of a `file:` URI.
+pub(crate) fn path_of(uri: &Uri) -> Option<PathBuf> {
+    url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
 }
 
 /// The `file:` URI of an absolute path.
