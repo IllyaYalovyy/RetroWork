@@ -173,6 +173,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "cargo-configuration-and-test-results",
+        proves: "the Cargo view sets target, profile, features and program and test arguments that Run and Test use; Test Results lists each test with its output and place, which opens; reruns by menu and keyboard keep the tested package; Stop keeps finished results and names what is missing",
+        run: cargo_configuration_and_test_results,
+        native_only: true,
+    },
+    Scenario {
         name: "ninja-project-actions",
         proves: "a second provider shares Build, Run and Test and adds its own Clean action",
         run: ninja_project_actions,
@@ -1352,7 +1358,11 @@ fn project_tests(ui: &mut Ui<'_>) -> Outcome {
     // Clicking a package folder selects it as the scope.
     ui.click(&project_node("unit:greeter"))?;
     ui.expect_selected(&project_node("unit:greeter"), true)?;
+    // Test runs bring Test Results forward; their output stays in Build Output.
     ui.press("alt-f6")?;
+    ui.expect_selected(TEST_RESULTS_TAB, true)?;
+    expect_label(ui, TEST_RUN, "Test greeter: succeeded; 2 passed")?;
+    ui.click(BUILD_OUTPUT_TAB)?;
     expect_task(ui, "Test greeter: succeeded")?;
     expect_build_line(ui, "test result: ok.")?;
     ui.checkpoint("tests-passed")?;
@@ -1360,6 +1370,8 @@ fn project_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.click(&project_node("unit:checks"))?;
     ui.expect_selected(&project_node("unit:checks"), true)?;
     ui.click("toolbar.projects.test")?;
+    ui.expect_selected(TEST_RESULTS_TAB, true)?;
+    ui.click(BUILD_OUTPUT_TAB)?;
     expect_task(ui, "Test checks: failed (exit code 101)")?;
     expect_build_line(ui, "test result: FAILED. 1 passed; 1 failed")?;
     ui.checkpoint("tests-failed")?;
@@ -1368,7 +1380,275 @@ fn project_tests(ui: &mut Ui<'_>) -> Outcome {
     expect_task(ui, "Build checks: succeeded")?;
     ui.click("menu.run")?;
     ui.click("menu.run.test")?;
-    expect_task(ui, "Test checks: failed (exit code 101)")
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test checks: failed (exit code 101); 1 passed, 1 failed",
+    )
+}
+
+/// Element id of the Cargo tab in the left dock.
+pub const CARGO_TAB: &str = "dock.left.tab.cargo.configuration";
+/// Element id of the Test Results tab in the bottom dock.
+pub const TEST_RESULTS_TAB: &str = "dock.bottom.tab.projects.tests";
+/// Element id of the field above the Cargo view's items.
+const CARGO_INPUT: &str = "view.cargo.configuration.input";
+/// Element id of the summary line of Test Results.
+const TEST_RUN: &str = "view.projects.tests.node.run";
+const TEST_ITEM: &str = "view.projects.tests.node.";
+
+fn cargo_item(item: &str) -> String {
+    format!("view.cargo.configuration.node.{item}")
+}
+
+/// Waits until the label of tree item `id` starts with `part`, allowing for
+/// Cargo to build.
+fn expect_label(ui: &mut Ui<'_>, id: &str, part: &str) -> Outcome {
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.wait_for(&format!("`{id}` to start with {part:?}"), |snapshot| {
+            snapshot
+                .find(id)
+                .is_some_and(|node| node.label.starts_with(part))
+        })
+        .map(drop)
+    })
+}
+
+/// Waits for a Test Results item labelled `label` and returns its id.
+fn test_item(ui: &mut Ui<'_>, label: &str) -> Outcome<String> {
+    let snapshot = ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.wait_for(&format!("a Test Results item {label:?}"), |snapshot| {
+            (snapshot.with_prefix(TEST_ITEM).iter()).any(|item| item.label == label)
+        })
+    })?;
+    Ok((snapshot.with_prefix(TEST_ITEM).into_iter())
+        .find(|item| item.label == label)
+        .expect("the condition found it")
+        .id
+        .clone())
+}
+
+/// Selects Cargo view item `item` and types `text` into the field above it.
+fn type_setting(ui: &mut Ui<'_>, item: &str, text: &str, label: &str) -> Outcome {
+    ui.click(&cargo_item(item))?;
+    ui.expect_selected(&cargo_item(item), true)?;
+    ui.click(CARGO_INPUT)?;
+    ui.expect_focused(CARGO_INPUT)?;
+    ui.press("ctrl-a")?;
+    if text.is_empty() {
+        ui.press("backspace")?;
+    } else {
+        ui.type_text(text)?;
+    }
+    ui.press("enter")?;
+    expect_label(ui, &cargo_item(item), label)
+}
+
+fn cargo_configuration_and_test_results(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("ctrl-o")?;
+    type_project(ui, "workspace", "app")?;
+    configure_cargo_and_inspect_tests(ui)
+}
+
+/// With the `workspace` fixture open as the only project, configures Cargo
+/// actions in the Cargo view and checks each test in Test Results.
+pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
+    ui.click(CARGO_TAB)?;
+    ui.expect_selected(CARGO_TAB, true)?;
+    expect_label(ui, &cargo_item("scope:project"), "(x) Whole project")?;
+    expect_label(
+        ui,
+        &cargo_item("command:build"),
+        "Build: cargo build --message-format=json",
+    )?;
+    ui.checkpoint("cargo-view")?;
+
+    // Choosing a package in the Cargo view also selects it in Projects.
+    let mark = ui.trace_mark()?;
+    ui.double_click(&cargo_item("scope:unit:checks"))?;
+    expect_label(ui, &cargo_item("scope:unit:checks"), "(x) package checks")?;
+    ui.expect_trace(mark, &[("cargo.configured", "target package checks")])?;
+
+    ui.press("alt-f6")?;
+    ui.expect_selected(TEST_RESULTS_TAB, true)?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test checks: failed (exit code 101); 1 passed, 1 failed, 0 ignored",
+    )?;
+    test_item(ui, "passed  tests::answer_is_positive")?;
+    let failed = test_item(
+        ui,
+        "FAILED  tests::answer_is_forty_two  checks/src/lib.rs:14:9",
+    )?;
+    test_item(ui, "assertion `left == right` failed")?;
+    ui.checkpoint("test-failed")?;
+
+    // The failure's place opens in the editor.
+    ui.double_click(&format!("{failed}:location"))?;
+    let (_, title) = selected_document(ui, "projects.source")?;
+    if title != "lib.rs" {
+        return Err(format!("expected lib.rs to open, got {title:?}"));
+    }
+    ui.expect_text_contains("doc.position", "Ln 14, Col 9")?;
+    ui.checkpoint("failure-opened")?;
+
+    // Rerunning stays in the tested package although Projects selects
+    // another, and runs only the failure's target.
+    ui.click(PROJECTS_TAB)?;
+    ui.click(&project_node("unit:app"))?;
+    ui.expect_selected(&project_node("unit:app"), true)?;
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.rerun-failed-tests")?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib checks: failed (exit code 101); 0 passed, 1 failed",
+    )?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "menu.run.rerun-failed-tests"),
+            (
+                "task.started",
+                "cargo test -p checks --lib --message-format=json --color never -- tests::answer_is_forty_two --exact",
+            ),
+            ("command.executed", "projects.rerun-failed-tests"),
+        ],
+    )?;
+    ui.click(TEST_RESULTS_TAB)?;
+    ui.expect_selected(TEST_RESULTS_TAB, true)?;
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-shift-f6")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "ctrl-shift-f6"),
+            ("task.started", "-- tests::answer_is_forty_two --exact"),
+            ("command.executed", "projects.rerun-failed-tests"),
+        ],
+    )?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib checks: failed (exit code 101); 0 passed, 1 failed",
+    )?;
+    ui.checkpoint("failed-test-rerun")?;
+
+    // Feature, profile and test arguments.
+    ui.click(CARGO_TAB)?;
+    ui.double_click(&cargo_item("scope:unit:checks"))?;
+    expect_label(ui, &cargo_item("scope:unit:checks"), "(x) package checks")?;
+    ui.double_click(&cargo_item("feature:checks/fixed"))?;
+    expect_label(ui, &cargo_item("feature:checks/fixed"), "[x] checks/fixed")?;
+    ui.double_click(&cargo_item("profile:release"))?;
+    expect_label(ui, &cargo_item("profile:release"), "(x) release")?;
+    type_setting(
+        ui,
+        "arguments:test",
+        "answer_is",
+        "Test arguments (Test): answer_is",
+    )?;
+    expect_label(
+        ui,
+        &cargo_item("command:test"),
+        "Test: cargo test -p checks --release --features=checks/fixed --message-format=json --color never -- answer_is",
+    )?;
+    ui.checkpoint("configured")?;
+    ui.click("toolbar.projects.test")?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test checks: succeeded; 2 passed, 0 failed, 0 ignored",
+    )?;
+    ui.checkpoint("configured-tests-passed")?;
+
+    // Rerun Tests by keyboard runs only the selected test, in place of the
+    // configured test filter.
+    let passed = test_item(ui, "passed  tests::answer_is_positive")?;
+    ui.click(&passed)?;
+    ui.expect_selected(&passed, true)?;
+    let mark = ui.trace_mark()?;
+    ui.press("shift-f6")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "shift-f6"),
+            (
+                "task.started",
+                "--lib --release --features=checks/fixed --message-format=json --color never -- tests::answer_is_positive --exact",
+            ),
+            ("command.executed", "projects.rerun-tests"),
+        ],
+    )?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib checks: succeeded; 1 passed, 0 failed, 0 ignored",
+    )?;
+
+    // With the summary selected, Rerun Tests repeats the whole last run.
+    ui.click(TEST_RUN)?;
+    ui.expect_selected(TEST_RUN, true)?;
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.rerun-tests")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "menu.run.rerun-tests"),
+            (
+                "task.started",
+                "--lib --release --features=checks/fixed --message-format=json --color never -- tests::answer_is_positive --exact",
+            ),
+        ],
+    )?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib checks: succeeded; 1 passed, 0 failed, 0 ignored",
+    )?;
+
+    // Program arguments reach the program.
+    ui.click(CARGO_TAB)?;
+    ui.double_click(&cargo_item("scope:target:slow:bin:slow"))?;
+    expect_label(
+        ui,
+        &cargo_item("scope:target:slow:bin:slow"),
+        "(x) slow: bin slow",
+    )?;
+    ui.double_click(&cargo_item("feature:checks/fixed"))?;
+    expect_label(ui, &cargo_item("features:none"), "The selected packages")?;
+    type_setting(
+        ui,
+        "arguments:run",
+        "--greeting \"two words\"",
+        "Program arguments (Run): --greeting 'two words'",
+    )?;
+    ui.press("f6")?;
+    expect_build_line(ui, "arguments: --greeting | two words")?;
+    ui.press("ctrl-f2")?;
+    expect_task(ui, "Run bin slow: cancelled")?;
+    ui.checkpoint("arguments-reached-program")?;
+
+    // Stopping a test run keeps finished results and names what is missing.
+    ui.click(CARGO_TAB)?;
+    ui.double_click(&cargo_item("scope:unit:slow"))?;
+    type_setting(ui, "arguments:test", "", "Test arguments (Test): (none)")?;
+    ui.press("alt-f6")?;
+    test_item(ui, "passed  finishes_quickly")?;
+    ui.click("toolbar.projects.stop")?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test slow: stopped; 1 passed, 0 failed, 0 ignored",
+    )?;
+    test_item(
+        ui,
+        "tests/waits.rs (waits): 1 passed, 0 failed, 0 ignored (2 announced, 1 finished)",
+    )?;
+    ui.checkpoint("test-run-stopped")
 }
 
 /// Starts the slow program, waits for its output, stops it with `stop`, and
@@ -1448,10 +1728,10 @@ fn open_auth(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn tree_selection_opens_log(ui: &mut Ui<'_>) -> Outcome {
-    // The workbench names where documents come from: the left-dock views.
+    // The workbench names the left-dock views, where documents come from.
     ui.expect_text(
         "doc.empty",
-        "No document is open. Open one from Sources or Projects.",
+        "No document is open. Open one from Sources, Projects or Cargo.",
     )?;
     ui.expect_absent(TAB_AUTH)?;
     ui.checkpoint("start")?;
@@ -1901,6 +2181,13 @@ fn ninja_project_actions(ui: &mut Ui<'_>) -> Outcome {
     expect_task(ui, "Run ninja: succeeded")?;
     expect_build_line(ui, "Hello from Ninja")?;
     ui.press("alt-f6")?;
+    // Ninja reports no single tests, and Test Results says so.
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test ninja: succeeded; 0 passed, 0 failed, 0 ignored; no test results were recognized, see Build Output",
+    )?;
+    ui.click(BUILD_OUTPUT_TAB)?;
     expect_task(ui, "Test ninja: succeeded")?;
     expect_build_line(ui, "Ninja tests passed")?;
     ui.click("menu.run")?;

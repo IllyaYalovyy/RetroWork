@@ -1,5 +1,5 @@
 pub fn answer() -> u32 {
-    41
+    if cfg!(feature = "fixed") { 42 } else { 41 }
 }
 
 #[cfg(test)]

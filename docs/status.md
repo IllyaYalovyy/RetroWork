@@ -65,9 +65,16 @@ access.
   cannot redirect a retained event. Source buffers belong to open documents;
   bounded background reads and diagnostic reopen navigation are implemented.
 - Cargo supports discovery, scoped Build/Run/Test/Stop, diagnostics and editable
-  source navigation. Command options support release/profile, features, explicit
-  workspace Build/Test and program/test arguments; defaults still honor Cargo
-  default members. No configuration editor is provided yet.
+  source navigation. The Cargo view (left dock) chooses the target, profile
+  (dev, release or a named one), features and program and test arguments that
+  Build, Run and Test use, and shows the command each would run or why it
+  cannot; defaults still honor Cargo default members. See
+  [Cargo configuration and test results](#cargo-configuration-and-test-results).
+- Test Results (bottom dock) lists each test of the last test run with its
+  result, captured output and failure place; Rerun Tests (Shift+F6) and Rerun
+  Failed Tests (Ctrl+Shift+F6) repeat the run's project and options, and
+  output the harness did not report in a recognized form is flagged, not
+  guessed.
 - Ninja exercises the same project/task infrastructure, including provider-owned
   target IDs, targets without source paths, shared actions and a custom Clean
   action contributed without changing a central action enum.
@@ -86,6 +93,48 @@ access.
   This establishes X-server image correspondence, not physical display timing.
 
 ## Evidence
+
+### Cargo configuration and test results
+
+- **Configuration.** The Cargo view lists the whole project, all workspace
+  members, each package and each selectable target; dev, release and a custom
+  profile; the optional features of the packages in scope; and program (Run)
+  and test (Test) arguments. Items are chosen by double-clicking; arguments
+  and a profile name are typed into the field above after selecting their
+  item, and are split like a shell does. Choosing a target selects it in the
+  Projects tree too. Choices are checked by the same option validation as
+  command arguments before they are stored, and the view shows the resulting
+  `cargo` command lines. Settings last for the session.
+- **Test results.** `Running` and `Doc-tests` lines start suites; `running N
+  tests`, `test NAME ... ok|FAILED|ignored`, `---- NAME stdout ----`, panic
+  places and `test result:` lines become events. Failed tests start expanded
+  with an `at FILE:LINE:COLUMN` item that opens the source, then their captured
+  output. Output and tests are bounded (500 lines per test, 20,000 tests).
+- **Honest gaps.** Suites with no recognized results say so and point to
+  Build Output; a suite whose own summary differs from the recognized results,
+  announced tests without a result, and stopped runs are labelled. Places of
+  passing unit tests are not known.
+- **Reruns and Stop.** Reruns stay inside the run's scope even when another
+  project item is selected. Tests of one suite rerun in that suite's target
+  only (`--lib`, `--test NAME`, `--bin NAME`); the chosen names replace the
+  run's test filters, with `--exact`, and never accumulate across reruns. A
+  selection that the names cannot isolate, such as a test whose name another
+  unchosen test in the run shares, or one of a suite without its own target
+  after a run that did not finish every suite, is refused with that reason. Stop keeps
+  finished results; a test run whose tool cannot start keeps the previous
+  results.
+- **Tests.** Unit tests in `plugins/cargo/src/test_output.rs`,
+  `plugins/projects/src/testing.rs` and the Cargo provider; Projects contract
+  tests with a scripted provider; real-Cargo tests in
+  `plugins/cargo/tests/cargo.rs`; a headless workflow with dropped-keyboard and
+  dropped-pointer controls in `crates/testkit/tests/headless.rs`; and the
+  native XTEST scenario `cargo-configuration-and-test-results` with the
+  `dropped-pointer-configuring-cargo` negative control, whose checkpoints are
+  exported as `cargo-tests-*` evidence. The workspace fixture gained a `fixed`
+  feature in `checks`, an argument echo in `slow` and a `slow` test that runs
+  until stopped. The `test-names` fixture has `smoke` tests in three targets
+  of one package and in a same-named target of another, for rerun
+  selection. No performance run was made.
 
 ### File Finder plugin
 
@@ -606,7 +655,7 @@ prove semantic clarity.
   platform lifetime; provider IDs do not yet define refresh reconciliation.
 - Dock sizes remain fixed. Save As overwrite confirmation, language features
   that use the language server (diagnostics, completion, navigation, progress),
-  debugger, structured test results and coverage UI are not implemented. Each
+  debugger and coverage UI are not implemented. Each
   package of a Cargo workspace gets its own rust-analyzer, and each of them
   loads the whole workspace.
 - Native UI tests exercise selected X11 workflows on Xwayland and Xvfb. They do not establish

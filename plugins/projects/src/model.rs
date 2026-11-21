@@ -63,6 +63,8 @@ pub struct Unit {
     pub version: Option<String>,
     pub manifest: PathBuf,
     pub targets: Vec<Target>,
+    /// Optional features the unit declares, sorted; actions may enable them.
+    pub features: Vec<String>,
 }
 
 /// Something a unit produces.
@@ -184,6 +186,54 @@ pub enum Interpretation {
     Line { text: String, tone: Tone },
     /// A problem to list in the Problems view.
     Diagnostic(Diagnostic),
+    /// A step of a test run, listed in the Test Results view.
+    Test(TestEvent),
+}
+
+/// How one test ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestOutcome {
+    Passed,
+    Failed,
+    Ignored,
+}
+
+/// Result counts of one test suite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TestCounts {
+    pub passed: usize,
+    pub failed: usize,
+    pub ignored: usize,
+}
+
+/// One step of a test run, read from a single output line.
+///
+/// Events after [`TestEvent::Suite`] belong to that suite. Plain output lines
+/// between [`TestEvent::OutputStart`] and the next [`TestEvent::OutputEnd`],
+/// suite or summary are the captured output of the named test.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestEvent {
+    /// A suite, such as one test executable, starts. `scope` runs only this
+    /// suite, when the provider can name one.
+    Suite { name: String, scope: Option<Scope> },
+    /// The suite announced how many tests it runs.
+    Planned(usize),
+    /// A test started; its result follows later.
+    Started(String),
+    /// A test finished. Some tools name the test's place with its result.
+    Finished {
+        name: String,
+        outcome: TestOutcome,
+        location: Option<Location>,
+    },
+    /// Captured output of the named test follows.
+    OutputStart(String),
+    /// The captured output section ended.
+    OutputEnd,
+    /// The named test failed at this place.
+    Panicked { test: String, location: Location },
+    /// The counts the suite reported itself, which the listed results must match.
+    Summary(TestCounts),
 }
 
 /// Knows one kind of project.
@@ -238,6 +288,19 @@ pub trait ProjectProvider: Send + Sync {
     /// What one line of output from a planned invocation means. May return
     /// several items, e.g. a diagnostic and the lines that render it.
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation>;
+
+    /// Test options that run only the tests named `tests`, from the options
+    /// of an earlier test run, for a rerun planned on `scope`. The names come
+    /// from that run's [`TestEvent`]s. Errors say why the tool cannot select
+    /// them; by default no tool can.
+    fn select_tests(
+        &self,
+        _options: &serde_json::Value,
+        _scope: &Scope,
+        _tests: &[String],
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("{} cannot run single tests", self.name()))
+    }
 }
 
 #[cfg(test)]
@@ -257,6 +320,7 @@ mod tests {
             version: None,
             manifest: "build".into(),
             targets: vec![target],
+            features: Vec::new(),
         };
         let mut project = Project {
             provider: "custom".into(),

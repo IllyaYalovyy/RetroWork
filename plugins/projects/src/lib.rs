@@ -11,6 +11,10 @@
 //! - **Problems** (bottom dock): diagnostics from the last task and those
 //!   that tools such as language servers report for open documents; selecting
 //!   one opens its file at the reported line and column in the editor;
+//! - **Test Results** (bottom dock): each test of the last test run with its
+//!   result, captured output and reported source location, and **Rerun
+//!   Tests** and **Rerun Failed Tests** (Run menu), which repeat that run's
+//!   project scope and options for the chosen tests;
 //! - the [`ProjectRegistry`] service that build-tool plugins register a
 //!   [`ProjectProvider`] with.
 //!
@@ -24,6 +28,7 @@ mod discovery;
 pub mod model;
 mod navigation;
 mod registry;
+mod testing;
 mod views;
 pub use registry::ProjectRegistry;
 use views::{OutputView, ProblemsView, TreeView};
@@ -54,7 +59,8 @@ use semver::Version;
 
 pub use crate::model::{
     ActionDefinition, ActionId, Diagnostic, Interpretation, Location, Project, ProjectProvider,
-    STANDARD_ACTIONS, Scope, Severity, Target, TargetKind, Unit,
+    STANDARD_ACTIONS, Scope, Severity, Target, TargetKind, TestCounts, TestEvent, TestOutcome,
+    Unit,
 };
 
 /// Module id that build-tool plugins depend on.
@@ -65,6 +71,8 @@ pub const VIEW_TREE: &str = "projects.tree";
 pub const VIEW_PROBLEMS: &str = "projects.problems";
 /// Id of the Build Output view in the bottom dock.
 pub const VIEW_OUTPUT: &str = "projects.output";
+/// Id of the Test Results view in the bottom dock.
+pub const VIEW_TESTS: &str = "projects.tests";
 /// Id of the Run menu.
 pub const MENU_RUN: &str = "run";
 
@@ -82,6 +90,10 @@ pub const COMMAND_RUN: &str = "projects.run";
 pub const COMMAND_TEST: &str = "projects.test";
 /// Cancels the running task.
 pub const COMMAND_STOP: &str = "projects.stop";
+/// Reruns the tests selected in Test Results, or the whole last test run.
+pub const COMMAND_RERUN_TESTS: &str = "projects.rerun-tests";
+/// Reruns the failed tests of the last test run.
+pub const COMMAND_RERUN_FAILED: &str = "projects.rerun-failed-tests";
 
 /// Output lines kept; older lines are dropped and counted.
 pub const MAX_OUTPUT_LINES: usize = 10_000;
@@ -178,6 +190,10 @@ struct Session {
     output: BoundedLog,
     problems: Vec<Diagnostic>,
     selected_problem: Option<usize>,
+    /// Options of actions started without explicit arguments.
+    configuration: BTreeMap<ActionId, serde_json::Value>,
+    /// The last test run.
+    tests: Option<testing::TestRun>,
 }
 
 /// Open projects and the one pending discovery operation.
@@ -221,6 +237,8 @@ impl Default for Session {
             output: BoundedLog::default(),
             problems: Vec::new(),
             selected_problem: None,
+            configuration: BTreeMap::new(),
+            tests: None,
         }
     }
 }
@@ -325,6 +343,66 @@ impl ProjectWorkspace {
         self.state.borrow().active.problems.clone()
     }
 
+    /// What actions apply to in the active project.
+    pub fn scope(&self) -> Scope {
+        self.state.borrow().active.scope.clone()
+    }
+
+    /// Selects `scope` in the active project, as selecting it in the Projects
+    /// tree does. Fails when no project is open or it has no such unit or
+    /// target.
+    pub fn set_scope(&self, scope: Scope) -> Result<(), String> {
+        let mut state = self.state.borrow_mut();
+        let session = &mut state.active;
+        let project = &session
+            .current
+            .as_ref()
+            .ok_or("no project is open")?
+            .project;
+        let local = match &scope {
+            Scope::Project => PROJECT_NODE.to_owned(),
+            Scope::Unit(unit) => {
+                project
+                    .unit(unit)
+                    .ok_or_else(|| format!("the project has no unit `{unit}`"))?;
+                unit_node(unit)
+            }
+            Scope::Target { unit, target } => {
+                let found = project
+                    .unit(unit)
+                    .and_then(|item| item.targets.iter().find(|item| &item.id == target))
+                    .ok_or_else(|| format!("the project has no target `{target}` in `{unit}`"))?;
+                target_node(unit, found)
+            }
+        };
+        session.selected = Some(format!("p{}/{local}", session.id));
+        session.scope = scope;
+        Ok(())
+    }
+
+    /// Options `action` uses in the active project when its command gets no
+    /// arguments; `null` when none are set.
+    pub fn configuration(&self, action: &ActionId) -> serde_json::Value {
+        let state = self.state.borrow();
+        state
+            .active
+            .configuration
+            .get(action)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Sets the options `action` uses in the active project when its command
+    /// gets no arguments. The provider checks them when the action starts.
+    pub fn configure(&self, action: ActionId, options: serde_json::Value) -> Result<(), String> {
+        let mut state = self.state.borrow_mut();
+        if state.active.current.is_none() {
+            return Err("no project is open".into());
+        }
+        state.active.configuration.insert(action, options);
+        Ok(())
+    }
+
     /// Resolves a tree selection once, rejecting stale nodes instead of widening scope.
     fn select(&self, node: &str) -> Result<(), CommandError> {
         let (project_id, local) = node
@@ -378,7 +456,8 @@ impl ProjectWorkspace {
 /// What the runner thread sends to the UI thread.
 enum Update {
     Output {
-        items: Vec<Interpretation>,
+        /// What each line means, line by line.
+        lines: Vec<Vec<Interpretation>>,
         /// Held until applied, which keeps the runner from running ahead.
         batch: Batch,
     },
@@ -430,6 +509,13 @@ impl Module for ProjectsModule {
             ViewLocation::Bottom,
             40,
             Rc::new(OutputView(Rc::clone(&workspace))),
+        )?;
+        cx.view(
+            ViewId::literal(VIEW_TESTS),
+            "Test Results",
+            ViewLocation::Bottom,
+            35,
+            Rc::new(testing::TestResultsView(Rc::clone(&workspace))),
         )?;
         for (id, title, item, import) in [
             (COMMAND_OPEN, "Open Project", "open-project", false),
@@ -523,6 +609,48 @@ impl Module for ProjectsModule {
                 CommandId::literal(command),
                 None,
                 40 + order,
+            )?;
+            cx.key_binding(key, CommandId::literal(command), None)?;
+        }
+        let reruns = [
+            (
+                COMMAND_RERUN_TESTS,
+                "Rerun Tests",
+                "rerun-tests",
+                "shift-f6",
+                false,
+                24,
+            ),
+            (
+                COMMAND_RERUN_FAILED,
+                "Rerun Failed Tests",
+                "rerun-failed-tests",
+                "ctrl-shift-f6",
+                true,
+                26,
+            ),
+        ];
+        for (command, title, item, key, failed, order) in reruns {
+            let workspace = Rc::clone(&workspace);
+            cx.register_command(
+                CommandDefinition::new(CommandId::literal(command), title, move |cx| {
+                    workspace.rerun(failed, cx)
+                })
+                .available_when(move |_, services, _| {
+                    let workspace = services
+                        .get::<ProjectWorkspace>()
+                        .ok_or("project service unavailable")?;
+                    let (scope, _) = workspace.rerun_request(failed)?;
+                    workspace.available_on(&ActionId::TEST, &scope)
+                }),
+            )?;
+            cx.menu_item(
+                MenuId::literal(MENU_RUN),
+                item,
+                title,
+                CommandId::literal(command),
+                None,
+                order,
             )?;
             cx.key_binding(key, CommandId::literal(command), None)?;
         }

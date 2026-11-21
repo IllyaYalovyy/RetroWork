@@ -41,6 +41,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    io::PipeWriter,
     io::{BufRead, BufReader, Read},
     os::unix::process::CommandExt as _,
     path::PathBuf,
@@ -80,6 +81,11 @@ pub struct ProcessSpec {
     pub env: BTreeMap<String, String>,
     /// Variables removed from the inherited environment.
     pub env_remove: Vec<String>,
+    /// Sends standard error into the standard output pipe, so that lines
+    /// keep the order the tool and its children wrote them in, also across
+    /// the two streams. They are then all reported as [`Stream::Stdout`].
+    /// Tasks and captures honour it; [`Process`] keeps the streams apart.
+    pub merge_output: bool,
 }
 
 impl ProcessSpec {
@@ -91,6 +97,7 @@ impl ProcessSpec {
             cwd: cwd.into(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            merge_output: false,
         }
     }
 
@@ -233,36 +240,71 @@ struct Group {
     leader: Mutex<Option<Child>>,
 }
 
+/// The pipe a started group's standard output, and merged error, is read from.
+type Output = Box<dyn Read + Send>;
+
+/// A started group and the pipes to its standard input, output and error,
+/// each when it was piped separately.
+type Launched = (
+    Arc<Group>,
+    Option<ChildStdin>,
+    Option<ChildStdout>,
+    Option<ChildStderr>,
+);
+
 impl Group {
-    /// Starts `spec` with piped output as the leader of a new group.
-    fn start(spec: &ProcessSpec) -> Result<(Arc<Self>, ChildStdout, ChildStderr), String> {
-        let (group, _, stdout, stderr) = Self::launch(spec, false)?;
-        Ok((group, stdout, stderr))
+    /// Starts `spec` with piped output as the leader of a new group. With
+    /// [`ProcessSpec::merge_output`], standard error shares the returned
+    /// output pipe and has none of its own.
+    fn start(spec: &ProcessSpec) -> Result<(Arc<Self>, Output, Option<ChildStderr>), String> {
+        if !spec.merge_output {
+            let (group, _, stdout, stderr) = Self::launch(spec, false, None)?;
+            let stdout = stdout.expect("stdout was piped");
+            return Ok((group, Box::new(stdout), stderr));
+        }
+        let (output, writer) =
+            std::io::pipe().map_err(|error| format!("cannot create an output pipe: {error}"))?;
+        let (group, ..) = Self::launch(spec, false, Some(writer))?;
+        Ok((group, Box::new(output), None))
     }
 
     /// Starts `spec` like [`Self::start`]; with `input`, its standard input is
-    /// piped too and returned.
+    /// piped too and returned. With `output`, standard output and standard
+    /// error both write to it; otherwise each gets its own pipe.
     fn launch(
         spec: &ProcessSpec,
         input: bool,
-    ) -> Result<(Arc<Self>, Option<ChildStdin>, ChildStdout, ChildStderr), String> {
+        output: Option<PipeWriter>,
+    ) -> Result<Launched, String> {
         let mut command = spec.command();
         command
             .stdin(if input { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .process_group(0);
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
+        match output {
+            Some(writer) => {
+                let copy = writer
+                    .try_clone()
+                    .map_err(|error| format!("cannot share the output pipe: {error}"))?;
+                command.stdout(copy).stderr(writer);
+            }
+            None => {
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            }
+        }
+        let spawned = command.spawn();
+        // Closes this process's ends of a shared pipe, so reading it ends
+        // when the tool and its children have closed theirs.
+        drop(command);
+        let mut child =
+            spawned.map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
         let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("`{}` got an unusable process id", spec.program));
         };
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("stdout was piped");
-        let stderr = child.stderr.take().expect("stderr was piped");
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         Ok((
             Arc::new(Self {
                 pid,
@@ -449,7 +491,11 @@ impl Process {
     /// output. Fails if the program cannot be started; nothing is left
     /// running then.
     pub fn start(spec: &ProcessSpec) -> Result<(Self, ChildStdin, ChildStdout), String> {
-        let (group, stdin, stdout, stderr) = Group::launch(spec, true)?;
+        let (group, stdin, stdout, stderr) = Group::launch(spec, true, None)?;
+        let (stdout, stderr) = (
+            stdout.expect("stdout was piped"),
+            stderr.expect("stderr was piped"),
+        );
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let kept = Arc::clone(&tail);
         thread::Builder::new()
@@ -540,7 +586,9 @@ pub fn spawn(
 
     let (lines, incoming) = mpsc::sync_channel::<OutputLine>(BATCH_LINES * 2);
     start_reader(stdout, Stream::Stdout, lines.clone()).map_err(|error| fail("reader", error))?;
-    start_reader(stderr, Stream::Stderr, lines).map_err(|error| fail("reader", error))?;
+    if let Some(stderr) = stderr {
+        start_reader(stderr, Stream::Stderr, lines).map_err(|error| fail("reader", error))?;
+    }
 
     let waiter_shared = Arc::clone(&shared);
     thread::Builder::new()
@@ -737,10 +785,12 @@ pub fn capture_with_cancel(
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let pipes: [(Stream, Box<dyn Read + Send>); 2] = [
-        (Stream::Stdout, Box::new(stdout)),
-        (Stream::Stderr, Box::new(stderr)),
-    ];
+    // A merged standard error has nothing of its own to collect.
+    let mut collected: [Option<Vec<u8>>; 2] = [None, stderr.is_none().then(Vec::new)];
+    let mut pipes: Vec<(Stream, Box<dyn Read + Send>)> = vec![(Stream::Stdout, stdout)];
+    if let Some(stderr) = stderr {
+        pipes.push((Stream::Stderr, Box::new(stderr)));
+    }
     for (stream, pipe) in pipes {
         let sender = sender.clone();
         thread::Builder::new()
@@ -760,7 +810,6 @@ pub fn capture_with_cancel(
             spec.command_line()
         )
     };
-    let mut collected: [Option<Vec<u8>>; 2] = [None, None];
     let mut exit: Option<Exit> = None;
     let mut killed_leftovers = false;
     while collected.iter().any(Option::is_none) || exit.is_none() {

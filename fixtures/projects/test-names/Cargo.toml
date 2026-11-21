@@ -1,0 +1,4 @@
+# Tests with the same name in several targets, for rerun selection.
+[workspace]
+resolver = "2"
+members = ["alpha", "beta"]

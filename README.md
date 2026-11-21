@@ -83,6 +83,15 @@ Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
 line.
 
+For Cargo projects, the *Cargo* tab next to *Projects* chooses the target,
+profile, features and program or test arguments these actions use, and shows
+the resulting `cargo` commands. Double-click a choice; select an argument
+line, type into the field above and press Enter. *Test Results* lists each
+test with its result and output; double-click a failure's `at` line to open
+its source. Rerun Tests (`Shift+F6`) repeats the selected test, suite or the
+whole run, and Rerun Failed Tests (`Ctrl+Shift+F6`) the failures, in the same
+package and with the same options.
+
 In Rust files of Cargo projects, rust-analyzer's errors and warnings are
 underlined in the editor and listed in *Problems* with the build's. The Go
 menu has Go to Definition (`F12`), Find References (`Shift+F12`) and Document

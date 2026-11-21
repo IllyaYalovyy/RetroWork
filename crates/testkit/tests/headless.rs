@@ -1881,3 +1881,108 @@ fn dropped_input_fails_the_file_finder_workflow(cx: &mut TestAppContext) {
         );
     }
 }
+
+/// A window with the editor, Projects and Cargo, and a copy of the
+/// `workspace` fixture in `folder` already open.
+fn cargo_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    let fixture = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/projects/workspace"
+    ));
+    let workspace = folder.join("workspace");
+    copy_dir(fixture, &workspace);
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_cargo::CargoModule)
+        .build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    let directory = serde_json::json!({ "directory": workspace });
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+            Some(&directory),
+        )
+        .unwrap();
+    let projects = platform
+        .services()
+        .get::<retrowork_projects::ProjectWorkspace>()
+        .unwrap();
+    while projects.project().is_none() || projects.is_discovering() {
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    Headless::launch(cx, platform)
+}
+
+#[gpui::test]
+fn cargo_actions_are_configured_and_tests_inspected_through_the_controls(cx: &mut TestAppContext) {
+    // Cargo builds and runs the fixture's tests in real processes.
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut window = cargo_window(cx, folder.path());
+    if let Err(error) = scenarios::configure_cargo_and_inspect_tests(&mut Ui::new(&mut window)) {
+        panic!("the Cargo configuration workflow failed: {error}");
+    }
+}
+
+#[gpui::test]
+fn dropped_input_fails_the_cargo_configuration_workflow(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    for (fault, expected) in [
+        (
+            Fault::DropKeyboard,
+            "`dock.bottom.tab.projects.tests` selected = true",
+        ),
+        (
+            Fault::DropPointer,
+            "`dock.left.tab.cargo.configuration` selected = true",
+        ),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut window = cargo_window(cx, folder.path());
+        let mut broken = Sabotage::new(&mut window, fault, Duration::from_millis(20));
+        expect_failure(
+            scenarios::configure_cargo_and_inspect_tests(&mut Ui::new(&mut broken)),
+            expected,
+        );
+    }
+}
+
+#[gpui::test]
+fn commands_act_on_the_cursor_the_editor_shows(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.rs");
+    fs::write(&path, "fn main() {}\nlet value = 1;\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .build();
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "fn main() {}").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    for _ in 0..4 {
+        ui.press("right").unwrap();
+    }
+    ui.expect_text_contains("doc.position", "Ln 2, Col 5")
+        .unwrap();
+    let session = driver.cx.read(|cx| {
+        let platform = driver.workbench.read(cx).platform();
+        let document = platform.shell().active_document().unwrap();
+        document.provider.session().unwrap()
+    });
+    // A cursor update the session missed, as a reveal can leave it.
+    session.set_cursor(retrowork_platform::TextPoint::new(1, 1));
+    driver.frame();
+    assert_eq!(session.cursor(), retrowork_platform::TextPoint::new(2, 5));
+}

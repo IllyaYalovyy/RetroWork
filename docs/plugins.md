@@ -126,8 +126,36 @@ and validate them into provider-specific types before building argv. Cargo
 accepts `release`, `profile`, `workspace`, `features` and `arguments`; unknown
 fields and conflicting options fail. Program/test arguments follow `--`.
 An explicit workspace action is valid for Build/Test at project scope.
-These options are available to command callers and declarative contributions;
-there is no configuration editor or saved launch configuration yet.
+These options are available to command callers and declarative contributions.
+When a command gets no arguments, the action uses the options stored with
+`ProjectWorkspace::configure` for the active project; the Cargo view stores
+them this way. `ProjectWorkspace::set_scope` selects a unit or target as the
+Projects tree does. Stored options last for the session; there are no saved
+launch configurations yet.
+
+A provider reports test runs with `Interpretation::Test` events (suite,
+announced count, result, captured-output section, failure place, summary).
+A suite event may name the scope that runs only that suite. Projects
+assembles the events into Test Results and follows the harness's own layout
+for captured output: a block starts with an output-start event only after
+the suite's `failures:` or `successes:` heading, for a listed test that has a
+result and no block yet, and after a blank line when another block is open.
+An end inside a block counts only once the harness's list of test names and
+its summary or next heading follow. Every other line inside a block,
+including text that looks like harness output, stays that test's output and
+changes no result; the suite's note says which tests printed such lines. It
+also flags suites whose results do not match what they announced or
+reported.
+
+For Rerun Tests and Rerun Failed Tests, Projects picks the scope: the suite's
+own scope when every chosen test belongs to one suite that has one, else the
+run's scope. The run's scope is used only after a run that exited
+successfully, which shows every suite ran, and a chosen name must not also
+belong to a test that was not chosen; otherwise the rerun is refused with
+that reason and nothing starts. `select_tests` then turns the run's options into options for
+only the chosen names on that scope, or says why it cannot; the default
+refuses, and Projects then reruns only whole runs. A test run whose tool
+cannot start leaves the previous results, output and problems in place.
 
 ## Language server adapter (bundled module)
 

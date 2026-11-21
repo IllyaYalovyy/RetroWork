@@ -180,6 +180,48 @@ plugins run out of process behind a bounded, deadline-enforced protocol. The
 process protocol is an early experiment to prove the route for independently
 built plugins before the APIs settle; it is not a stable API.
 
+## Cargo configuration and test results
+
+Status: accepted, 2026-11-21.
+
+**Decision.** The Cargo view edits the options that Cargo's Build, Run and
+Test commands already accept (`release`, `profile`, `workspace`, `features`,
+`arguments`) and stores them per project in the Projects workspace, so the
+toolbar, menu and shortcuts use them. Typed program and test arguments are
+split with [shlex](https://docs.rs/shlex), which follows POSIX shell quoting
+and was already in the dependency tree; the arguments then reach Cargo as
+separate argv entries, never through a shell. Profiles are dev, release or a
+typed name, because `cargo metadata` does not list profiles; features come
+from `cargo metadata`.
+
+Test results are read from the stable human-readable output of the Rust test
+harness and Cargo's `Running` and `Doc-tests` lines. The harness's JSON
+format (`--format json`) needs a nightly toolchain or `RUSTC_BOOTSTRAP`, and
+cargo-nextest is an extra tool; neither is assumed. No maintained crate parses
+the stable format, so the Cargo plugin reads only the lines it documents and
+leaves the rest as plain output. Cargo writes its `Running` and `Doc-tests`
+lines to standard error and the harness writes results to standard output,
+and two pipes keep no order between them, so a result could be filed under
+the next suite. Test runs therefore set `ProcessSpec::merge_output`: both
+streams share one pipe and arrive in the order they were written. Test Results then says where results are
+missing: a suite with no recognized results, counts that differ from the
+suite's own summary, announced tests without a result, and runs that stop.
+
+**Limits.** Places are known for failures (from the panic message) and for
+documentation tests (from their names), not for passing unit tests. With
+`--nocapture` and one test thread, a result printed after the test's own
+output is not recognized and is reported as missing. Reruns replace the
+run's test-name filters with the chosen names (the harness runs a test that
+matches any filter) and keep its other harness options. They select tests
+with `--exact`, except when a documentation test is chosen, because the
+harness cannot match those exactly; such a rerun may also run tests whose
+names contain the chosen one. A suite's target is found from the executable
+name and source path in Cargo's `Running` line; when two targets match, as
+for same-named integration tests in two packages, the suite has no target
+and its tests can be rerun alone only when their names are unique in the
+run. Documentation tests have no target of their own. Configurations are not
+saved across restarts.
+
 ## Projects and build-tool providers
 
 Status: accepted, 2026-11-18.

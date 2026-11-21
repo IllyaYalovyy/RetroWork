@@ -2,3 +2,7 @@
 name = "checks"
 version = "0.1.0"
 edition = "2021"
+
+[features]
+# Makes `answer_is_forty_two` pass.
+fixed = []

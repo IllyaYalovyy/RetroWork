@@ -138,6 +138,15 @@ impl Workbench {
         }
         let state = editor.input.read(cx);
         let position = state.cursor_position();
+        // Commands act on the session's cursor; it must be the one shown, also
+        // when a reveal moved the editor before the session existed or
+        // without a change the observation above saw.
+        if let Some(session) = &model.editing {
+            session.set_cursor(TextPoint::new(
+                position.line as usize + 1,
+                position.character as usize + 1,
+            ));
+        }
         let selected = state.selected_text().chars().take(4096).collect::<String>();
         let current = state
             .text()

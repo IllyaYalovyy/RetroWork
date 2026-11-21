@@ -7,6 +7,15 @@
 //!   narrowed to the selected package or target.
 //! - Compiler messages in that JSON become diagnostics; their rendered text
 //!   and every other line are shown as output.
+//! - Test runs also report each test's result, captured output and failure
+//!   place, read from the test harness's output, and can be narrowed to
+//!   chosen tests for a rerun.
+//! - The **Cargo** view (left dock) chooses the target, profile, features and
+//!   program and test arguments these actions use.
+
+mod configuration;
+mod test_output;
+pub use configuration::VIEW_CONFIGURATION;
 
 use std::{
     collections::BTreeSet,
@@ -16,12 +25,13 @@ use std::{
 };
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, Tone,
+    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, Tone, ViewId,
+    ViewLocation,
     task::{Captured, OutputLine, ProcessSpec, Stream, TaskOutcome},
 };
 use retrowork_projects::{
     ActionId, Diagnostic, Interpretation, Location, Project, ProjectProvider, ProjectRegistry,
-    Scope, Severity, Target, TargetKind, Unit,
+    ProjectWorkspace, Scope, Severity, Target, TargetKind, Unit,
 };
 use semver::Version;
 use serde_json::Value;
@@ -90,6 +100,19 @@ fn parse_unit(package: &Value) -> Result<Unit, String> {
         })
         .collect::<Result<_, String>>()?;
     targets.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+    // `default` is on unless disabled, so it is not offered as a choice.
+    let mut features: Vec<String> = package
+        .get("features")
+        .and_then(Value::as_object)
+        .map(|features| {
+            features
+                .keys()
+                .filter(|name| *name != "default")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    features.sort();
     Ok(Unit {
         id: name.clone(),
         version: package
@@ -99,6 +122,7 @@ fn parse_unit(package: &Value) -> Result<Unit, String> {
         manifest: PathBuf::from(string(package, "manifest_path")?),
         name,
         targets,
+        features,
     })
 }
 
@@ -224,14 +248,18 @@ fn find_target<'a>(project: &'a Project, unit: &str, id: &str) -> Result<&'a Tar
         .ok_or_else(|| format!("package `{unit}` has no target `{id}`"))
 }
 
-/// Cargo configuration decoded at the command boundary.
-#[derive(Default, serde::Deserialize)]
+/// Options of a Cargo action, as its command arguments carry them.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct CargoOptions {
     release: bool,
+    /// A named profile; excludes `release`.
     profile: Option<String>,
+    /// Acts on every workspace member; needs project scope and not Run.
     workspace: bool,
+    /// Features to enable, as `name` or `package/name`.
     features: Vec<String>,
+    /// Program arguments for Run, test harness arguments for Test.
     arguments: Vec<String>,
 }
 impl CargoOptions {
@@ -474,7 +502,11 @@ impl ProjectProvider for CargoProvider {
             args.push("--".into());
             args.extend(options.arguments);
         }
-        Ok(ProcessSpec::new(CARGO, &project.root).args(args))
+        let mut spec = ProcessSpec::new(CARGO, &project.root).args(args);
+        // Test results follow Cargo's suite lines only when both streams
+        // keep their order.
+        spec.merge_output = *action == ActionId::TEST;
+        Ok(spec)
     }
 
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
@@ -502,14 +534,70 @@ impl ProjectProvider for CargoProvider {
         if line.truncated {
             text.push_str(" …");
         }
-        vec![Interpretation::Line {
+        let mut items = vec![Interpretation::Line {
             tone: line_tone(line),
             text,
-        }]
+        }];
+        items.extend(test_output::event(project, line).map(Interpretation::Test));
+        items
+    }
+
+    fn select_tests(
+        &self,
+        options: &Value,
+        scope: &Scope,
+        tests: &[String],
+    ) -> Result<Value, String> {
+        let mut options = CargoOptions::parse(options, &ActionId::TEST)?;
+        // A package or target scope selects what runs by itself.
+        if *scope != Scope::Project {
+            options.workspace = false;
+        }
+        // The harness runs a test matching any filter, so the run's own
+        // filters are replaced, not extended.
+        options.arguments = without_filters(options.arguments);
+        // The harness cannot match documentation tests by exact name, so a
+        // selection with one of them matches names by substring.
+        let exact = !tests.iter().any(|name| test_output::is_doc_test(name))
+            && !options
+                .arguments
+                .iter()
+                .any(|argument| argument == "--exact");
+        options.arguments.extend(tests.iter().cloned());
+        if exact {
+            options.arguments.push("--exact".into());
+        }
+        serde_json::to_value(options).map_err(|error| error.to_string())
     }
 }
 
-/// Registers [`CargoProvider`] with the Projects module.
+/// Test harness options whose value is the next argument.
+const VALUE_OPTIONS: [&str; 7] = [
+    "--skip",
+    "--test-threads",
+    "--color",
+    "--format",
+    "--logfile",
+    "--shuffle-seed",
+    "-Z",
+];
+
+/// `arguments` of the test harness without its test-name filters, keeping
+/// every option and its value, written as `--option value` or
+/// `--option=value`.
+fn without_filters(arguments: Vec<String>) -> Vec<String> {
+    let mut value_follows = false;
+    (arguments.into_iter())
+        .filter(|argument| {
+            let keep = value_follows || argument.starts_with('-');
+            value_follows = !value_follows && VALUE_OPTIONS.contains(&argument.as_str());
+            keep
+        })
+        .collect()
+}
+
+/// Registers [`CargoProvider`] with the Projects module and contributes the
+/// Cargo view.
 #[derive(Default)]
 pub struct CargoModule;
 
@@ -526,15 +614,96 @@ impl Module for CargoModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let registry: Rc<ProjectRegistry> = cx.require_service()?;
         registry.register(cx, Arc::new(CargoProvider))?;
-        Ok(())
+        Self::contribute_view(cx)
+    }
+}
+
+impl CargoModule {
+    /// Contributes the Cargo view, which configures projects of the provider
+    /// with id `cargo`. A module that registers its own variant of
+    /// [`CargoProvider`] calls this instead of activating [`CargoModule`].
+    pub fn contribute_view(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
+        cx.view(
+            ViewId::literal(VIEW_CONFIGURATION),
+            "Cargo",
+            ViewLocation::Left,
+            20,
+            Rc::new(configuration::ConfigurationView::new(workspace)),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use retrowork_projects::{TestCounts, TestEvent, TestOutcome};
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn chosen_tests_are_selected_by_exact_name_except_documentation_tests() {
+        let select = |options: Value, tests: &[&str]| {
+            let tests: Vec<String> = tests.iter().map(|test| (*test).to_owned()).collect();
+            CargoProvider.select_tests(&options, &Scope::Project, &tests)
+        };
+        assert_eq!(
+            select(
+                json!({"release": true, "arguments": ["--nocapture"]}),
+                &["a", "b"]
+            ),
+            Ok(
+                json!({"release": true, "profile": null, "workspace": false, "features": [], "arguments": ["--nocapture", "a", "b", "--exact"]})
+            )
+        );
+        assert_eq!(
+            select(json!({"arguments": ["--exact"]}), &["a"]).unwrap()["arguments"],
+            json!(["--exact", "a"])
+        );
+        assert_eq!(
+            select(Value::Null, &["a", "src/lib.rs - f (line 3)"]).unwrap()["arguments"],
+            json!(["a", "src/lib.rs - f (line 3)"])
+        );
+        assert!(
+            select(json!({"unknown": 1}), &["a"])
+                .unwrap_err()
+                .contains("invalid Cargo options")
+        );
+    }
+
+    #[test]
+    fn a_rerun_replaces_the_run_filters_and_keeps_harness_options() {
+        let options = json!({"workspace": true, "arguments": [
+            "a", "b", "--exact", "--skip", "x", "--test-threads", "2",
+            "--color=never", "-Z", "unstable-options", "--format", "pretty",
+        ]});
+        let tests = ["a".to_owned()];
+        let rerun = CargoProvider
+            .select_tests(&options, &Scope::Project, &tests)
+            .unwrap();
+        assert_eq!(
+            rerun["arguments"],
+            json!([
+                "--exact",
+                "--skip",
+                "x",
+                "--test-threads",
+                "2",
+                "--color=never",
+                "-Z",
+                "unstable-options",
+                "--format",
+                "pretty",
+                "a"
+            ])
+        );
+        assert_eq!(rerun["workspace"], json!(true));
+        // A narrower scope cannot keep the whole-workspace choice.
+        let narrowed = CargoProvider
+            .select_tests(&options, &Scope::Unit("app".into()), &tests)
+            .unwrap();
+        assert_eq!(narrowed["workspace"], json!(false));
+    }
 
     fn project() -> Project {
         Project {
@@ -563,6 +732,7 @@ mod tests {
                     source: Some(PathBuf::from("/work/app/src/lib.rs")),
                 })
                 .collect(),
+                features: vec!["fast".into()],
             }],
         }
     }
@@ -858,6 +1028,12 @@ mod tests {
             (spec.program.as_str(), spec.cwd.as_path()),
             (CARGO, Path::new("/work"))
         );
+        // Only test runs merge Cargo's status lines with the program output.
+        assert!(!spec.merge_output);
+        let test = CargoProvider
+            .plan(&project(), &ActionId::TEST, &Scope::Project, &Value::Null)
+            .unwrap();
+        assert!(test.merge_output);
     }
 
     #[test]
@@ -1007,15 +1183,32 @@ mod tests {
         );
         assert_eq!(
             interpret(stdout("test fails ... FAILED")),
-            [line("test fails ... FAILED", Tone::Error)]
+            [
+                line("test fails ... FAILED", Tone::Error),
+                Interpretation::Test(TestEvent::Finished {
+                    name: "fails".into(),
+                    outcome: TestOutcome::Failed,
+                    location: None
+                })
+            ]
         );
+        let counts = |passed, failed| {
+            Interpretation::Test(TestEvent::Summary(TestCounts {
+                passed,
+                failed,
+                ignored: 0,
+            }))
+        };
         assert_eq!(
             interpret(stdout("test result: FAILED. 1 passed; 1 failed")),
-            [line("test result: FAILED. 1 passed; 1 failed", Tone::Error)]
+            [
+                line("test result: FAILED. 1 passed; 1 failed", Tone::Error),
+                counts(1, 1)
+            ]
         );
         assert_eq!(
             interpret(stdout("test result: ok. 2 passed")),
-            [line("test result: ok. 2 passed", Tone::Info)]
+            [line("test result: ok. 2 passed", Tone::Info), counts(2, 0)]
         );
         let cut = OutputLine {
             truncated: true,

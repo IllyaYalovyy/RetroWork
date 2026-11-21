@@ -601,3 +601,26 @@ fn cancelling_capture_reaps_its_process_and_pre_cancelled_work_never_starts() {
     assert!(capture_with_cancel(&spec, 1024, Duration::from_secs(1), &cancellation).is_err());
     assert!(!marker.exists());
 }
+
+#[test]
+fn merged_output_keeps_the_order_lines_were_written_in() {
+    let directory = tempfile::tempdir().unwrap();
+    // Each line goes to the other stream, partly from a child process, as
+    // Cargo's status lines and its test programs' output do.
+    let script = "for n in 1 2 3 4 5 6; do echo out$n; echo err$n >&2; done; sh -c 'echo child >&2'; echo last";
+    let mut spec = shell(script, directory.path());
+    spec.merge_output = true;
+    let (_handle, receiver) = run(&spec);
+    let (lines, outcome, _) = collect(&receiver);
+    assert_eq!(outcome, TaskOutcome::Exited(0));
+    let mut expected: Vec<String> = (1..=6)
+        .flat_map(|n| [format!("out{n}"), format!("err{n}")])
+        .collect();
+    expected.extend(["child".to_owned(), "last".to_owned()]);
+    assert_eq!(texts(&lines, Stream::Stdout), expected);
+    assert!(texts(&lines, Stream::Stderr).is_empty());
+
+    let captured = capture(&spec, 1024, Duration::from_secs(20)).unwrap();
+    assert_eq!(captured.stdout, format!("{}\n", expected.join("\n")));
+    assert_eq!(captured.stderr, "");
+}

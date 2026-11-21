@@ -79,6 +79,7 @@ impl ProjectProvider for NinjaProvider {
                 version: None,
                 manifest: directory.join("build.ninja"),
                 targets,
+                features: Vec::new(),
             }],
         })
     }

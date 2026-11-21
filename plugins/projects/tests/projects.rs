@@ -17,17 +17,19 @@ use retrowork_platform::{
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
-    ActionId, COMMAND_BUILD, COMMAND_OPEN, COMMAND_RUN, COMMAND_STOP, COMMAND_TEST, Diagnostic,
-    Interpretation, Location, MAX_OUTPUT_LINES, Project, ProjectProvider, ProjectRegistry,
-    ProjectWorkspace, ProjectsModule, Scope, Severity, Target, TargetKind, Unit, VIEW_OUTPUT,
-    VIEW_PROBLEMS, VIEW_TREE,
+    ActionId, COMMAND_BUILD, COMMAND_OPEN, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN,
+    COMMAND_STOP, COMMAND_TEST, Diagnostic, Interpretation, Location, MAX_OUTPUT_LINES, Project,
+    ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Scope, Severity, Target,
+    TargetKind, TestEvent, TestOutcome, Unit, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE,
 };
 use semver::Version;
 
 /// A directory is a project when it has `fake.project`. Each line of that
 /// file names a target as `<kind> <name>`. Actions run `<action>.sh` with the
 /// scope as its argument. Output lines `E <file>:<line> <message>` and
-/// `W …` are diagnostics.
+/// `W …` are diagnostics; `PASS <test>`, `FAIL <test> <file>:<line>`,
+/// `failures:` and `OUT <test>` are test events. It cannot select single tests. The option
+/// `program` replaces the shell that runs the scripts.
 struct FakeProvider;
 
 impl ProjectProvider for FakeProvider {
@@ -78,6 +80,7 @@ impl ProjectProvider for FakeProvider {
                 version: Some("1.0".into()),
                 manifest: directory.join("fake.project"),
                 targets,
+                features: Vec::new(),
             }],
         })
     }
@@ -108,7 +111,7 @@ impl ProjectProvider for FakeProvider {
         project: &Project,
         action: &ActionId,
         scope: &Scope,
-        _options: &serde_json::Value,
+        options: &serde_json::Value,
     ) -> Result<ProcessSpec, String> {
         let scope = match scope {
             Scope::Project => "project".to_owned(),
@@ -131,13 +134,37 @@ impl ProjectProvider for FakeProvider {
             }
         };
         let script = format!("{}.sh", action.as_str());
-        Ok(ProcessSpec::new("/bin/sh", &project.root).args([script, scope]))
+        let program = options["program"].as_str().unwrap_or("/bin/sh");
+        Ok(ProcessSpec::new(program, &project.root).args([script, scope]))
     }
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
         let mut items = vec![Interpretation::Line {
             text: line.text.clone(),
             tone: Tone::Normal,
         }];
+        let test = match line.text.split_once(' ') {
+            Some(("PASS", name)) => Some(TestEvent::Finished {
+                name: name.into(),
+                outcome: TestOutcome::Passed,
+                location: None,
+            }),
+            Some(("FAIL", rest)) => rest.split_once(' ').map(|(name, place)| {
+                let (file, number) = place.split_once(':').unwrap();
+                TestEvent::Finished {
+                    name: name.into(),
+                    outcome: TestOutcome::Failed,
+                    location: Some(Location {
+                        file: project.root.join(file),
+                        line: number.parse().unwrap(),
+                        column: 1,
+                    }),
+                }
+            }),
+            Some(("OUT", name)) => Some(TestEvent::OutputStart(name.into())),
+            _ if line.text == "failures:" => Some(TestEvent::OutputEnd),
+            _ => None,
+        };
+        items.extend(test.map(Interpretation::Test));
         let severity = match line.text.get(..2) {
             Some("E ") => Some(Severity::Error),
             Some("W ") => Some(Severity::Warning),
@@ -1176,4 +1203,235 @@ fn view_select(platform: &mut Platform, node: &str) {
     platform
         .view_event(&view(VIEW_TREE), ViewEvent::TreeSelect(node.into()))
         .unwrap();
+}
+
+fn tests_tree(platform: &Platform) -> TreeModel {
+    match platform.view_content(&ViewId::literal(VIEW_TESTS)) {
+        Some(ViewContent::Tree(tree)) => tree,
+        other => panic!("not a tree: {other:?}"),
+    }
+}
+
+fn test_labels(platform: &Platform) -> Vec<String> {
+    tests_tree(platform)
+        .visible()
+        .into_iter()
+        .map(|(_, node)| node.label.clone())
+        .collect()
+}
+
+#[test]
+fn actions_use_configured_options_and_a_scope_chosen_outside_the_tree() {
+    let directory = project("echo ok\n");
+    let mut platform = platform();
+    let workspace = workspace(&platform);
+    assert_eq!(
+        workspace.configure(ActionId::BUILD, serde_json::json!({})),
+        Err("no project is open".into())
+    );
+    assert_eq!(
+        workspace.set_scope(Scope::Project),
+        Err("no project is open".into())
+    );
+    open(&mut platform, directory.path());
+    assert_eq!(
+        workspace.configuration(&ActionId::TEST),
+        serde_json::Value::Null
+    );
+    workspace
+        .configure(ActionId::TEST, serde_json::json!({"fast": true}))
+        .unwrap();
+    assert_eq!(
+        workspace.configuration(&ActionId::TEST),
+        serde_json::json!({"fast": true})
+    );
+    assert_eq!(
+        workspace.configuration(&ActionId::BUILD),
+        serde_json::Value::Null
+    );
+
+    for (scope, node) in [
+        (Scope::Unit("core".into()), "p1/unit:core"),
+        (
+            Scope::Target {
+                unit: "core".into(),
+                target: "bin:tool".into(),
+            },
+            "p1/target:core:bin:tool",
+        ),
+        (Scope::Project, "p1/project"),
+    ] {
+        workspace.set_scope(scope.clone()).unwrap();
+        assert_eq!(workspace.scope(), scope);
+        assert_eq!(tree(&platform).selected.as_deref(), Some(node));
+    }
+    assert!(
+        workspace
+            .set_scope(Scope::Unit("ghost".into()))
+            .unwrap_err()
+            .contains("no unit `ghost`")
+    );
+    let ghost = Scope::Target {
+        unit: "core".into(),
+        target: "bin:ghost".into(),
+    };
+    assert!(
+        workspace
+            .set_scope(ghost)
+            .unwrap_err()
+            .contains("no target")
+    );
+    assert_eq!(workspace.scope(), Scope::Project);
+}
+
+#[test]
+fn test_results_list_each_test_and_reruns_keep_the_run_scope() {
+    let directory = project("echo ok\n");
+    fs::write(
+        directory.path().join("test.sh"),
+        "echo \"testing $1\"; echo PASS good; echo 'FAIL bad main.src:3'; echo failures:; \
+         echo OUT bad; echo 'printed by bad'; echo 'PASS bad'; exit 1\n",
+    )
+    .unwrap();
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    assert!(tests_tree(&platform).roots.is_empty());
+    assert_eq!(
+        tests_tree(&platform).empty_hint,
+        "Test a project to see the result of each test here."
+    );
+    for command in [COMMAND_RERUN_TESTS, COMMAND_RERUN_FAILED] {
+        let error = execute(&mut platform, command).unwrap_err();
+        assert!(error.to_string().contains("no tests have run"), "{error}");
+    }
+    // Events on an empty view are ignored.
+    platform
+        .view_event(&view(VIEW_TESTS), ViewEvent::TreeSelect("run".into()))
+        .unwrap();
+
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeSelect("p1/unit:core".into()),
+        )
+        .unwrap();
+    execute(&mut platform, COMMAND_TEST).unwrap();
+    assert_eq!(
+        platform
+            .shell()
+            .active_view(ViewLocation::Bottom)
+            .map(|view| view.as_str()),
+        Some(VIEW_TESTS)
+    );
+    assert!(test_labels(&platform)[0].starts_with("Test core: running;"));
+    finish(&mut platform);
+    assert_eq!(
+        test_labels(&platform),
+        [
+            "Test core: failed (exit code 1); 1 passed, 1 failed, 0 ignored",
+            "/bin/sh test.sh unit-core",
+            "tests: 1 passed, 1 failed, 0 ignored (output of bad has lines that look like harness output, kept as output)",
+            "passed  good",
+            "FAILED  bad  main.src:3:1",
+            "at main.src:3:1",
+            "printed by bad",
+            "PASS bad",
+        ]
+    );
+
+    // Collapsing hides the output; activating opens the failure's place.
+    platform
+        .view_event(&view(VIEW_TESTS), ViewEvent::TreeToggle("test:0:1".into()))
+        .unwrap();
+    assert_eq!(test_labels(&platform).len(), 5);
+    assert_eq!(tests_tree(&platform).selected.as_deref(), Some("test:0:1"));
+    platform
+        .view_event(
+            &view(VIEW_TESTS),
+            ViewEvent::TreeActivate("test:0:1".into()),
+        )
+        .unwrap();
+    assert_eq!(platform.shell().documents()[0].title, "main.src");
+    let error = platform
+        .view_event(
+            &view(VIEW_TESTS),
+            ViewEvent::TreeActivate("test:0:0".into()),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("no source location"), "{error}");
+    platform
+        .view_event(&view(VIEW_TESTS), ViewEvent::RowSelect(0))
+        .unwrap();
+
+    // The failed run may not have reached every suite, so names alone
+    // cannot pick its failure; the whole run is repeated on its own scope
+    // although the selection changed.
+    let error = execute(&mut platform, COMMAND_RERUN_FAILED).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the run did not finish every suite"),
+        "{error}"
+    );
+    platform
+        .view_event(&view(VIEW_TESTS), ViewEvent::TreeSelect("run".into()))
+        .unwrap();
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeSelect("p1/target:core:bin:tool".into()),
+        )
+        .unwrap();
+    execute(&mut platform, COMMAND_RERUN_TESTS).unwrap();
+    finish(&mut platform);
+    assert_eq!(test_labels(&platform)[1], "/bin/sh test.sh unit-core");
+
+    // Other actions keep the test results.
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    assert_eq!(test_labels(&platform)[1], "/bin/sh test.sh unit-core");
+
+    // After a run that finished every suite, this provider still cannot
+    // pick single tests.
+    fs::write(directory.path().join("test.sh"), "echo PASS good\n").unwrap();
+    execute(&mut platform, COMMAND_TEST).unwrap();
+    finish(&mut platform);
+    platform
+        .view_event(&view(VIEW_TESTS), ViewEvent::TreeSelect("test:0:0".into()))
+        .unwrap();
+    let error = execute(&mut platform, COMMAND_RERUN_TESTS).unwrap_err();
+    assert!(
+        error.to_string().contains("Fake cannot run single tests"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_tool_that_cannot_start_keeps_the_last_test_results() {
+    let directory = project("echo ok\n");
+    fs::write(
+        directory.path().join("test.sh"),
+        "echo PASS good; echo 'FAIL bad main.src:3'; exit 1\n",
+    )
+    .unwrap();
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    execute(&mut platform, COMMAND_TEST).unwrap();
+    finish(&mut platform);
+    let (results, output) = (test_labels(&platform), lines(&platform));
+    assert!(
+        results[0].starts_with("Test demo: failed (exit code 1)"),
+        "{results:?}"
+    );
+
+    let missing = serde_json::json!({"program": "/nonexistent/retrowork-tool"});
+    let error = platform
+        .execute(&command(COMMAND_TEST), Some(&missing))
+        .unwrap_err();
+    assert!(error.to_string().contains("retrowork-tool"), "{error}");
+    assert!(!workspace(&platform).is_running());
+    assert_eq!(test_labels(&platform), results);
+    assert_eq!(lines(&platform), output);
+    let error = execute(&mut platform, COMMAND_STOP).unwrap_err();
+    assert!(error.to_string().contains("nothing is running"), "{error}");
 }

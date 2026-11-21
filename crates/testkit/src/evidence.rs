@@ -4,9 +4,9 @@
 //! The native report names what each scenario saved. For each scenario in
 //! [`SUBJECTS`], the scenario must have passed, the checkpoints reviewers
 //! inspect must be among those named, and every named checkpoint screenshot
-//! must exist with its state snapshot and event trace. Its dropped-keyboard
-//! negative control must have been detected and have saved its `01-after`
-//! checkpoint. The line-coverage summary must exist. Other screenshots and
+//! must exist with its state snapshot and event trace. Its dropped-input
+//! negative control must have been detected and have saved its `after`
+//! checkpoint, whose number depends on the screenshots taken before it. The line-coverage summary must exist. Other screenshots and
 //! records a scenario names, such as the system file chooser's screenshot
 //! and the whole run's event trace, are copied when they exist.
 
@@ -20,7 +20,7 @@ use serde_json::Value;
 /// A scenario whose evidence is exported, with its negative control.
 pub struct Subject {
     pub scenario: &'static str,
-    /// Its negative control with dropped keyboard input.
+    /// Its negative control with dropped keyboard or pointer input.
     pub control: &'static str,
     /// The checkpoints that reviewers inspect, without their number.
     pub checkpoints: &'static [&'static str],
@@ -75,6 +75,22 @@ pub const SUBJECTS: &[Subject] = &[
             "final",
         ],
         prefix: "file-finder",
+    },
+    Subject {
+        scenario: "cargo-configuration-and-test-results",
+        control: "dropped-pointer-configuring-cargo",
+        checkpoints: &[
+            "cargo-view",
+            "test-failed",
+            "failure-opened",
+            "failed-test-rerun",
+            "configured",
+            "configured-tests-passed",
+            "arguments-reached-program",
+            "test-run-stopped",
+            "final",
+        ],
+        prefix: "cargo-tests",
     },
 ];
 
@@ -174,13 +190,27 @@ fn collect_subject(
         problems.push(format!("the report does not show {control_name} detected"));
     }
     let control_folder = e2e.join("negative-controls").join(control_name);
-    require_parts(
-        &control_folder,
-        "01-after",
-        &format!("{prefix}-dropped-keyboard-"),
-        files,
-        problems,
-    );
+    match after_checkpoint(&control_folder) {
+        Some(stem) => require_parts(
+            &control_folder,
+            &stem,
+            &format!("{prefix}-negative-control-"),
+            files,
+            problems,
+        ),
+        None => problems.push(format!("missing {}/NN-after.png", control_folder.display())),
+    }
+}
+
+/// The stem, such as `02-after`, of the screenshot a negative control saved
+/// after its scenario failed. A system chooser screenshot taken earlier
+/// moves its number.
+fn after_checkpoint(folder: &Path) -> Option<String> {
+    (fs::read_dir(folder).ok()?.flatten())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| checkpoint(name).is_some_and(|(_, checkpoint)| checkpoint == "after"))
+        .min()
+        .map(|name| name.trim_end_matches(".png").to_owned())
 }
 
 /// Copies `files` into `folder` as regular files with their export names.
@@ -308,13 +338,38 @@ mod tests {
             "rust-navigation-02-diagnostic-underlined.png",
             "rust-navigation-07-references-listed.trace.json",
             "rust-navigation-system-picker-20.png",
-            "rust-navigation-dropped-keyboard-01-after.snapshot.json",
+            "rust-navigation-negative-control-01-after.snapshot.json",
             "rust-assistance-03-signature-shown.png",
             "rust-assistance-06-code-actions-listed.trace.json",
-            "rust-assistance-dropped-keyboard-01-after.png",
+            "rust-assistance-negative-control-01-after.png",
+            "cargo-tests-negative-control-01-after.png",
+            "cargo-tests-05-failed-test-rerun.png",
         ] {
             assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
         }
+    }
+
+    #[test]
+    fn a_control_screenshot_numbered_after_a_chooser_screenshot_is_found() {
+        let directory = bundle();
+        let control = (directory.path().join("e2e/negative-controls")).join(SUBJECTS[0].control);
+        fs::write(control.join("system-picker-21.png"), "x").unwrap();
+        for part in PARTS {
+            fs::rename(
+                control.join(format!("01-after.{part}")),
+                control.join(format!("02-after.{part}")),
+            )
+            .unwrap();
+        }
+        let names: Vec<String> = check(&directory)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        assert!(
+            names.contains(&"rust-navigation-negative-control-02-after.trace.json".to_owned()),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -343,6 +398,8 @@ mod tests {
             let control = (directory.path().join("e2e/negative-controls")).join(subject.control);
             fs::remove_file(control.join("01-after.trace.json")).unwrap();
             assert!(check(&directory).unwrap_err()[0].ends_with("01-after.trace.json"));
+            fs::remove_file(control.join("01-after.png")).unwrap();
+            assert!(check(&directory).unwrap_err()[0].ends_with("NN-after.png"));
         }
         // The chooser screenshot has no snapshot or trace and is optional.
         let directory = bundle();

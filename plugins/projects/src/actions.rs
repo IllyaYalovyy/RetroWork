@@ -21,6 +21,12 @@ impl ProjectWorkspace {
 
     /// Explains why an action cannot run against the current selection.
     pub(super) fn action_available(&self, action: &ActionId) -> Result<(), String> {
+        let scope = self.state.borrow().active.scope.clone();
+        self.available_on(action, &scope)
+    }
+
+    /// Explains why `action` cannot run on `scope` of the active project.
+    pub(super) fn available_on(&self, action: &ActionId, scope: &Scope) -> Result<(), String> {
         if self.is_running() {
             return Err("a task is already running; stop it first".into());
         }
@@ -40,19 +46,77 @@ impl ProjectWorkspace {
                 {
                     return Err("the current provider does not support this action".into());
                 }
-                provider.availability(project, action, &state.active.scope)
+                provider.availability(project, action, scope)
             }
             _ => Err("no project is open; use File > Open Project".into()),
         }
     }
 
-    /// Plans `action` for the selected scope and starts it.
+    /// Starts `action` on the selected scope with the command's arguments as
+    /// options, or the action's configured options without them.
     pub(super) fn start(
         &self,
         action: &ActionId,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        self.action_available(action)
+        let (scope, options) = {
+            let state = self.state.borrow();
+            let options = match cx.args {
+                Some(args) => args.clone(),
+                None => state
+                    .active
+                    .configuration
+                    .get(action)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            (state.active.scope.clone(), options)
+        };
+        let base = options.clone();
+        self.launch(action, scope, options, base, cx)
+    }
+
+    /// The scope and options that rerun the last test run of the active
+    /// project: its failed tests, the tests selected in Test Results, or
+    /// all of it when nothing is selected there. Chosen tests run in the
+    /// narrowest scope that holds only them, with the options the run had
+    /// before any such choice, so reruns of reruns do not pile up test names.
+    pub(super) fn rerun_request(&self, failed: bool) -> Result<(Scope, serde_json::Value), String> {
+        let state = self.state.borrow();
+        let run = (state.active.tests.as_ref()).ok_or("no tests have run in this project yet")?;
+        let Some(selection) = run.rerun(failed)? else {
+            return Ok((run.scope.clone(), run.options.clone()));
+        };
+        let provider = (state.active.current.as_ref())
+            .and_then(|session| session.provider.as_ref())
+            .ok_or("this project has no build-tool provider")?;
+        let options = provider.select_tests(&run.base, &selection.scope, &selection.tests)?;
+        Ok((selection.scope, options))
+    }
+
+    pub(super) fn rerun(
+        &self,
+        failed: bool,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (scope, options) = self.rerun_request(failed).map_err(CommandError::Failed)?;
+        let base = (self.state.borrow().active.tests.as_ref())
+            .map(|run| run.base.clone())
+            .unwrap_or_default();
+        self.launch(&ActionId::TEST, scope, options, base, cx)
+    }
+
+    /// Plans `action` for `scope` with `options` and starts it. A test run
+    /// keeps `base`, the options before any choice of single tests.
+    fn launch(
+        &self,
+        action: &ActionId,
+        scope: Scope,
+        options: serde_json::Value,
+        base: serde_json::Value,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.available_on(action, &scope)
             .map_err(CommandError::Failed)?;
         let (project, provider) = {
             let state = self.state.borrow();
@@ -73,41 +137,27 @@ impl ProjectWorkspace {
             .iter()
             .find(|definition| definition.id == action.as_str())
             .ok_or_else(|| CommandError::failed("provider does not declare this action"))?;
-        let scope = self.state.borrow().active.scope.clone();
         let spec = provider
-            .plan(
-                &project,
-                action,
-                &scope,
-                cx.args.unwrap_or(&serde_json::Value::Null),
-            )
+            .plan(&project, action, &scope, &options)
             .map_err(CommandError::Failed)?;
         let target = Self::describe(&project, &scope);
+        let testing = *action == ActionId::TEST;
 
         let generation = {
             let mut state = self.state.borrow_mut();
             state.next_generation += 1;
-            state.active.generation = state.next_generation;
-            state.active.output.clear();
-            state
-                .active
-                .output
-                .push(format!("> {}", spec.command_line()), Tone::Muted);
-            state.active.problems.clear();
-            state.active.selected_problem = None;
-            state.active.generation
+            state.next_generation
         };
         let inbox = cx.services.inbox();
+        let command_line = spec.command_line();
         let handle = task::spawn(&spec, move |event| {
             // Interpreting happens here, off the UI thread.
             let update = match event {
                 TaskEvent::Output(batch) => {
-                    let items = batch
-                        .lines
-                        .iter()
-                        .flat_map(|line| provider.interpret(&project, line))
-                        .collect::<Vec<_>>();
-                    Update::Output { items, batch }
+                    let lines = (batch.lines.iter())
+                        .map(|line| provider.interpret(&project, line))
+                        .collect();
+                    Update::Output { lines, batch }
                 }
                 TaskEvent::Finished { outcome, duration } => Update::Finished { outcome, duration },
             };
@@ -119,13 +169,41 @@ impl ProjectWorkspace {
         })
         .map_err(CommandError::Failed)?;
 
+        // The session changes only once the process runs, so a tool that
+        // cannot start leaves the last results in place. Its events arrive
+        // through the inbox after this returns.
+        {
+            let mut state = self.state.borrow_mut();
+            let session = &mut state.active;
+            session.generation = generation;
+            session.output.clear();
+            session
+                .output
+                .push(format!("> {command_line}"), Tone::Muted);
+            session.problems.clear();
+            session.selected_problem = None;
+            if testing {
+                session.tests = Some(testing::TestRun::new(
+                    generation,
+                    format!("{} {target}", definition.title),
+                    command_line.clone(),
+                    scope,
+                    options,
+                    base,
+                ));
+            }
+        }
         let message = format!("{} {target}: running…", definition.title);
         cx.shell.trace_mut().record(
             "task.started",
-            format!("{} {}", definition.title, spec.command_line()),
+            format!("{} {command_line}", definition.title),
         );
         cx.shell.set_status(message);
-        cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
+        cx.shell.show_view(ViewId::literal(if testing {
+            VIEW_TESTS
+        } else {
+            VIEW_OUTPUT
+        }));
         self.state.borrow_mut().active.task = Some(RunningTask {
             handle,
             action: definition,
@@ -149,12 +227,22 @@ impl ProjectWorkspace {
             };
             session
         };
+        // Test events and captured lines belong only to the test run this task started.
+        let mut tests = (session.tests.as_mut()).filter(|run| run.generation == generation);
         match update {
-            Update::Output { items, batch } => {
-                for item in items {
-                    match item {
-                        Interpretation::Line { text, tone } => session.output.push(text, tone),
-                        Interpretation::Diagnostic(diagnostic) => session.problems.push(diagnostic),
+            Update::Output { lines, batch } => {
+                for line in lines {
+                    if let Some(run) = tests.as_mut() {
+                        run.read(&line);
+                    }
+                    for item in line {
+                        match item {
+                            Interpretation::Line { text, tone } => session.output.push(text, tone),
+                            Interpretation::Diagnostic(diagnostic) => {
+                                session.problems.push(diagnostic);
+                            }
+                            Interpretation::Test(_) => {}
+                        }
                     }
                 }
                 // Releases the runner to deliver the next batch.
@@ -164,6 +252,9 @@ impl ProjectWorkspace {
                 let Some(running) = session.task.take() else {
                     return;
                 };
+                if let Some(run) = tests {
+                    run.finish(outcome.clone());
+                }
                 let result = TaskResult {
                     action: running.action,
                     target: running.target,
