@@ -88,6 +88,16 @@ cannot cancel requests. Child processes a plugin starts are not stopped with
 it. `plugins/external-sample` is a complete plugin that shares no code with
 RetroWork.
 
+## Modules that use the open projects
+
+A bundled module can depend on `retrowork.projects` and read the open projects
+from the `ProjectWorkspace` service: `open_projects()` returns each project's
+name, canonical root and declared generated paths, oldest first. It is cheap
+enough to call on every render, so a module compares it with what it last used
+instead of subscribing. File Finder (`plugins/file-finder`) is the working
+example: it keeps one index for all projects, reads only a newly opened project,
+and re-checks that a project is still open before it opens one of its files.
+
 ## Project provider (bundled module)
 
 Support for a build tool is a bundled module that depends on

@@ -25,8 +25,10 @@ suspended until explicitly authorized with exclusive host access.
   Projects. It owns source documents, Save, Save As, Save All, Reload from
   Disk, external-change detection and recovered-text restoration, and needs
   no other module. Projects keeps discovery, actions, Build Output and Problems
-  and opens files through the editor's `open_source`. The file-finder
-  experiment bundles the editor without Projects.
+  and opens files through the editor's `open_source`.
+- File finding is the File Finder module (`plugins/file-finder`). Ctrl+P opens
+  Find File, a fuzzy search across every open project; see
+  [File Finder plugin](#file-finder-plugin).
 - Rust sources (`.rs`) are highlighted by GPUI Kit's Tree-sitter editor
   integration with the `tree-sitter-rust` grammar. The editor module names the
   language in `SourceModel::language`, following Save As; the workbench hands
@@ -84,6 +86,43 @@ suspended until explicitly authorized with exclusive host access.
   This establishes X-server image correspondence, not physical display timing.
 
 ## Evidence
+
+### File Finder plugin
+
+The file-finder experiment was promoted to the bundled `plugins/file-finder`
+module and the experiment was removed. It keeps the libraries the experiment
+validated: Nucleo for matching, `ignore` for traversal and ignore rules, and
+`notify` for changes. The decision record is in
+[decisions](decisions.md#file-finder).
+
+- **Project context.** The Projects module gained `ProjectWorkspace::open_projects`,
+  which lists every open project with its root and declared generated paths.
+  The finder reads that list on each render, so a closed project's files leave
+  the results and cannot be opened.
+- **Generated sources.** A project declares them with `generated` logical roots
+  in `.retrowork/project.toml` (new `Generated Sources` group). They are hidden
+  until Include Generated Sources is on, then shown dimmed as Generated. A
+  directory name alone never makes a file generated.
+- **Incremental index.** A project is read once; opening another reads only
+  that one. Changes (not file accesses) are coalesced and reduce to the changed paths, which are
+  read again through the same ignore-aware traversal, without listing
+  siblings. A whole project is read again only when an ignore file changes or
+  events were lost. Build output,
+  `.git` and `.retrowork` are never watched or listed. Directories are watched
+  one by one, not recursively, so ignored trees cost no watches.
+- **Bounds.** One walk visits at most 100,000 entries, the catalog holds at most
+  that many files and 32 MiB of relative paths, results are capped at 200 and
+  queries at 1,024 characters. Reaching a bound is shown in the summary line.
+- **Opening.** The selected file is checked on a worker thread (still a file,
+  still inside its project), and the project is checked again when the answer
+  arrives. The file then opens through the Editor's `open_source`, so one file is
+  one document however it was reached.
+- **Tests.** Unit and integration tests in `plugins/file-finder`; a headless GPUI
+  workflow and negative controls in `crates/testkit/tests/headless.rs`; native
+  XTEST scenarios `file-finder-search-and-open` and `file-finder-live-changes`
+  with dropped-keyboard and dropped-pointer controls in `retrowork-e2e`. Every
+  Find File menu item and shortcut is operated by those scenarios. The module is
+  inside the line-coverage scope. No performance run was made.
 
 ### Explicit language assistance
 
@@ -512,9 +551,9 @@ disabled. No commits or pushes were made; ktask remains idle.
 
 ### Previous accepted baseline
 
-The file-finder experiment lives in `experiments/file-finder` and is not bundled
-into the IDE. Its library choice, runnable command, integration findings and
-remaining performance decision are recorded in [decisions](decisions.md#file-finder-prototype-and-decision).
+The file-finder experiment, since promoted to `plugins/file-finder`, was a separate
+executable at this point. Its library choice and integration findings are recorded in
+[decisions](decisions.md#file-finder).
 The focused run passed nine correctness/lifecycle tests. Native interaction
 evidence is separate from the normal application in `target/file-finder-e2e`;
 the full gate passed with that experiment included on 2026-11-18 (exit 0).

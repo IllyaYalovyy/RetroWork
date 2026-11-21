@@ -2,13 +2,18 @@
 
 ## Next requirements
 
-These requirements were requested on 2026-11-18 and are not implemented yet.
+These requirements were requested on 2026-11-18. File finding is implemented, and
+projects can declare generated roots; the rest is not implemented yet.
 
 - Generated sources are first-class project content. Providers should identify
   their origin and owning unit, show a separate Generated Sources category, and
   warn that edits can be overwritten. Keep them navigable for diagnostics and
   offer explicit inclusion in search. Do not equate every ignored file with
   generated code, or infer generation solely from a directory name.
+  Today a project declares generated paths as roots in the `generated` group of
+  `.retrowork/project.toml`; the tree shows them as Generated Sources and the
+  File Finder hides them until asked. Provider-reported origin and unit
+  ownership remain to do.
 - Package/module navigation should present the language structure compactly,
   with project and build-unit ownership visible. Rust modules can be inline,
   conditionally compiled or mapped to other files; Go packages and modules are
@@ -18,12 +23,9 @@ These requirements were requested on 2026-11-18 and are not implemented yet.
 - Tree rows need consistent icons from the existing UI library. Project roots
   and the active project should be visually distinct from folders, packages,
   source files and build targets. Icons must supplement text labels.
-- The next plugin is file finding only, across open projects. Provide fuzzy
-  matching, project-relative paths, clear ownership for duplicate names and
-  mouse/keyboard navigation. Respect ignore rules and bound indexing work;
-  stale candidates must not open files belonging to a closed project. Reuse
-  Nucleo and established traversal/watching libraries. Content search follows
-  separately; see the search-library evaluation in [decisions](decisions.md).
+- File finding is implemented as the File Finder plugin (see [status](status.md#file-finder-plugin)).
+  Content search follows separately; see the search-library evaluation in
+  [decisions](decisions.md).
 
 Acceptance needs real UI interaction evidence for filtering and opening results,
 including duplicate names, ignored/generated content policy, rename/deletion,

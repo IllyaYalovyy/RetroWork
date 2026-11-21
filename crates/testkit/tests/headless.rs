@@ -167,9 +167,12 @@ impl UiDriver for Headless {
     }
 
     fn patience(&self) -> Duration {
-        // Nothing here depends on wall-clock time: if a condition does not
-        // hold once the executor is idle, it never will.
-        Duration::from_millis(50)
+        // Conditions that wait for a worker thread (saving, reading files)
+        // depend on wall-clock time, and a loaded machine can take far longer
+        // than the executor needs. Waits that succeed return at once, so
+        // only a failing wait pays this. Tests that expect a failure pass a
+        // short patience through `Sabotage`.
+        Duration::from_secs(10)
     }
 }
 
@@ -1809,4 +1812,72 @@ fn rust_analyzer_assistance_works_through_the_controls(cx: &mut TestAppContext) 
         scenarios::assist_rust(&mut Ui::new(&mut broken)),
         "`doc.position` to contain \"Ln 2, Col 30\"",
     );
+}
+
+/// A window with the finder fixture projects `alpha` and `beta` already open,
+/// copied into `folder`.
+fn finder_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    let fixtures = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/projects"
+    ));
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_file_finder::FileFinderModule)
+        .build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    for (opened, name) in ["finder-alpha", "finder-beta"].into_iter().enumerate() {
+        copy_dir(&fixtures.join(name), &folder.join(name));
+        if name == "finder-alpha" {
+            // Its ignore rule keeps this file out of version control.
+            let ignored = folder.join(name).join("ignored.rs");
+            fs::write(&ignored, "ignored source\n").unwrap();
+            assert!(ignored.is_file());
+        }
+        let directory = serde_json::json!({"directory": folder.join(name)});
+        platform
+            .execute(
+                &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+                Some(&directory),
+            )
+            .unwrap();
+        let workspace = platform
+            .services()
+            .get::<retrowork_projects::ProjectWorkspace>()
+            .unwrap();
+        while workspace.open_projects().len() <= opened {
+            platform.wait(Duration::from_millis(20));
+            platform.pump();
+        }
+    }
+    Headless::launch(cx, platform)
+}
+
+#[gpui::test]
+fn file_finder_workflow_runs_by_keyboard_menu_and_pointer(cx: &mut TestAppContext) {
+    // The finder reads directories and matches on its own thread.
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut window = finder_window(cx, folder.path());
+    if let Err(error) = scenarios::search_and_open_files(&mut Ui::new(&mut window)) {
+        panic!("the file finder workflow failed: {error}");
+    }
+}
+
+#[gpui::test]
+fn dropped_input_fails_the_file_finder_workflow(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    for (fault, expected) in [
+        (Fault::DropKeyboard, "`doc.filter` to have keyboard focus"),
+        (Fault::DropPointer, "doc.row.1"),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut window = finder_window(cx, folder.path());
+        let mut broken = Sabotage::new(&mut window, fault, Duration::from_millis(20));
+        expect_failure(
+            scenarios::search_and_open_files(&mut Ui::new(&mut broken)),
+            expected,
+        );
+    }
 }

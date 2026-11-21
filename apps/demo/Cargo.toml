@@ -12,6 +12,7 @@ semver = { workspace = true }
 gpui = { workspace = true }
 retrowork-cargo = { workspace = true }
 retrowork-editor = { workspace = true }
+retrowork-file-finder = { workspace = true }
 retrowork-language-server = { workspace = true }
 retrowork-ninja = { workspace = true }
 retrowork-log-stats = { workspace = true }

@@ -5987,6 +5987,7 @@ dependencies = [
  "gpui-kit",
  "retrowork-cargo",
  "retrowork-editor",
+ "retrowork-file-finder",
  "retrowork-language-server",
  "retrowork-log-stats",
  "retrowork-logs",
@@ -6012,21 +6013,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "retrowork-file-finder-prototype"
+name = "retrowork-file-finder"
 version = "0.1.0"
 dependencies = [
- "gpui-kit",
  "ignore",
- "image",
  "notify",
  "nucleo",
- "retrowork-demo",
  "retrowork-editor",
  "retrowork-platform",
- "retrowork-testkit",
- "retrowork-workbench",
+ "retrowork-projects",
  "semver",
- "serde_json",
  "tempfile",
 ]
 
@@ -6138,6 +6134,7 @@ dependencies = [
  "retrowork-cargo",
  "retrowork-demo",
  "retrowork-editor",
+ "retrowork-file-finder",
  "retrowork-language-server",
  "retrowork-log-stats",
  "retrowork-logs",

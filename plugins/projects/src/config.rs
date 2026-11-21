@@ -21,6 +21,8 @@ pub enum Group {
     Libraries,
     Documentation,
     ProjectFiles,
+    /// Files a tool writes; editing them may be undone by the next generation.
+    Generated,
     Other,
 }
 impl Group {
@@ -33,6 +35,7 @@ impl Group {
             Self::Libraries => "Libraries",
             Self::Documentation => "Documentation",
             Self::ProjectFiles => "Project Files",
+            Self::Generated => "Generated Sources",
             Self::Other => "Other",
         }
     }

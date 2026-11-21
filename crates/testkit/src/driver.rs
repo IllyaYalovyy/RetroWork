@@ -86,6 +86,8 @@ pub enum FileChange<'a> {
     Replace(&'a str),
     /// Deletes the file.
     Remove,
+    /// Moves the file to another path in the working directory.
+    Rename(&'a str),
 }
 
 /// Fewest matching pixels that count as a colour being painted: enough to
@@ -340,6 +342,32 @@ impl<'a> Ui<'a> {
                 event.kind, event.detail
             )),
             None => Ok(()),
+        }
+    }
+
+    /// Requires that exactly `count` trace events since `mark` have `kind` and
+    /// a detail containing `detail`, after giving late events the chance to show up.
+    pub fn expect_trace_count(
+        &mut self,
+        mark: u64,
+        kind: &str,
+        detail: &str,
+        count: usize,
+    ) -> Outcome {
+        self.driver.pause();
+        self.driver.pause();
+        let found = self
+            .driver
+            .trace_since(mark)?
+            .iter()
+            .filter(|event| event.kind == kind && event.detail.contains(detail))
+            .count();
+        if found == count {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected {count} `{kind} {detail}` trace events, found {found}"
+            ))
         }
     }
 

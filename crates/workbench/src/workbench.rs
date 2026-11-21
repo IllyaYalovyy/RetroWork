@@ -109,7 +109,15 @@ fn create_view_inputs(
                 &input,
                 window,
                 move |this, input, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
+                    // A secondary Enter (Ctrl+Enter) belongs to key bindings; it
+                    // must not also submit.
+                    if matches!(
+                        event,
+                        InputEvent::PressEnter {
+                            secondary: false,
+                            ..
+                        }
+                    ) {
                         let text = input.read(cx).value().to_string();
                         this.view_event(
                             &ViewTarget::View(view.clone()),
@@ -221,8 +229,13 @@ impl Workbench {
                 if matches!(event, InputEvent::Change) {
                     let text = input.read(cx).value().to_string();
                     this.on_filter_edited(text, window, cx);
-                } else if matches!(event, InputEvent::PressEnter { .. })
-                    && let Some(document) = this.platform.shell().active_document()
+                } else if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        ..
+                    }
+                ) && let Some(document) = this.platform.shell().active_document()
                 {
                     this.view_event(
                         &ViewTarget::Document(document.id),

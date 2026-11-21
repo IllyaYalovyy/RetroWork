@@ -41,76 +41,75 @@ warm queries, initial indexing, single-file changes, deletion/rename, memory
 and disk footprint on real source trees before making performance claims.
 The file-finding milestone does not add a full-text engine dependency.
 
-### File-finder prototype and decision
+### File finder
 
-`experiments/file-finder` is a separate executable, not a bundled IDE feature.
-The lockfile resolves Nucleo 0.5.0, ignore 0.4.34 and notify 8.2.2. The normal
-application does not depend on the experiment. The temporary UI adapter reuses
-the workbench table, GPUI text input, source viewer and XTEST test driver. The
-only shared UI change forwards Enter from a document filter to its existing
-`InputSubmitted` event.
+`plugins/file-finder` is the bundled File Finder module. It grew out of a
+disposable experiment that checked the libraries below against real trees; the
+experiment is gone. The lockfile resolves Nucleo 0.5.0, ignore 0.4.34, notify
+8.2.2.
 
-Run against the actual repository:
+**Decision.** Use Nucleo for fuzzy matching, `ignore` for traversal and ignore
+rules, and `notify` for changes. They cover matching,
+ignore parsing and platform notifications without a custom search engine. This
+is not performance approval and does not select Tantivy for content search.
 
-```sh
-cargo run -p retrowork-file-finder-prototype -- --project /home/etf/Projects/RetroWork
-```
+How the plugin uses them:
 
-Repeat `--project` for separate roots. `--generated relative/path` explicitly
-classifies generated directories across the supplied roots; the experiment's
-default is `generated`. Press Ctrl+P, type a filename or path fragment, use
-Alt+Up/Down to select and Enter to open. A project name can be another query
-term. Tools exposes refresh, generated-source inclusion and closing a search
-project. These are experiment controls, not the final interaction design.
-
-**Functional recommendation:** retain Nucleo, ignore and notify for the next
-file-finding implementation. They cover matching, ignore parsing and platform
-notifications without a custom search engine. This is not performance approval
-and does not select Tantivy for content search.
-
-Findings that affect the production approach:
-
-- Nucleo manages matching workers but its `tick(0)` cancellation path and
-  destructor can wait for a worker. The experiment therefore owns Nucleo on a
-  background coordinator, not the UI thread. The UI receives bounded snapshots.
-- Notifications alone are insufficient to drive the matcher: a callback can
-  arrive just before its worker releases the lock. A native test exposed a
-  stuck Updating state when closing the last project. The coordinator now also
-  polls every 16 ms while matching is pending, and sleeps when idle. Repeated
-  empty/nonempty transitions are regression-tested.
-- Nucleo has append/restart semantics, not individual candidate deletion. This
-  prototype replaces the candidate set after changes. Before production, measure
-  that cost under build-generated event bursts and large repositories; use an
-  existing notify debouncer if coalescing needs a time window. Do not implement
-  an incremental matching index locally. The experiment watches entire roots:
-  writes inside excluded build output and ordinary content edits can still cause
-  a rebuild. Production needs event filtering as well as coalescing so builds
-  do not continually invalidate an otherwise unchanged filename list.
-- File creation, rename, deletion and ignore changes trigger reconciliation.
-  Refresh also rebuilds from disk; a test disables notifications entirely and
-  verifies recovery. This does not prove every operating-system overflow mode.
-- Project/catalog generations invalidate old candidates immediately, including
-  when a project closes during discovery. File contents are never indexed.
-- Candidate enumeration has global entry/path-byte limits, a depth limit and
-  a 200-result UI limit. Truncation and errors are visible. These are resource
-  safeguards, not measured performance budgets.
-- Generated files are explicit metadata and stay distinct in the results.
-  Inclusion still respects ignore rules; build output (`target`), `.git` and
-  `.retrowork` are excluded. Language-provider classification and searching
+- Nucleo owns matching and cannot delete one item. The worker keeps a sorted
+  per-project file set and fills the matcher from it. Additions are injected;
+  removals restart the matcher and refill it from memory, never from disk.
+- A project is walked once. File changes arrive as paths, and each
+  path is read again by walking only that path: whether ignore rules hide it or
+  a directory above it comes from the rule files (`.ignore`, `.gitignore`, the git
+  exclude file, including the common one of a linked worktree) with the walker's
+  precedence and no repository boundary, so no sibling is listed.
+  Every project that contains the path is updated. An ignore-file change, or
+  lost events, reads the affected project again. Global git configuration is
+  not read, so the same files are hidden everywhere. Notify's own events are used
+  directly: debouncers drop the event kind, and opening or reading a file is
+  reported as an access event, which would otherwise look like a change and
+  start a rescan of every project in a loop. Access events are discarded, and
+  the worker waits a short quiet period before it applies a burst of changes.
+- Directories are watched individually, only the ones the walk lists, up to one
+  per allowed entry, each watched before it is listed so that a file created
+  during the walk is not missed, plus the directories whose rule files apply to the project from outside:
+  every directory above its root and the directory of each git exclude file, so
+  that editing a parent's `.gitignore`, `.ignore` or exclude file is seen. Their
+  number is bounded by the depth of the root, and events for other files there
+  are ignored without touching the disk. Overlapping projects share a watch until the last one
+  closes. Ignored trees and build output hold no watches, and events inside them
+  are dropped.
+- Nucleo's cancellation path and destructor can wait for a worker, so the matcher
+  lives on the worker thread; the UI copies at most 200 finished results.
+- Notifications alone cannot drive the matcher: a callback can arrive just before
+  its worker releases the lock. The worker also polls every 16 ms while a match
+  is running and sleeps otherwise. Repeated empty/nonempty transitions are tested.
+- Candidates keep their project; a candidate must be among the latest completed
+  results, its project must still be open, and a worker thread must confirm the
+  file is still a file inside the project before it opens. The project is checked
+  again when that answer returns.
+- Generated files come from explicit project metadata (`generated` roots in
+  `.retrowork/project.toml`), never from a directory name. Inclusion still
+  respects ignore rules; build output (`target`), `.git` and `.retrowork` are
+  never listed. Language-provider classification of generated sources and searching
   ignored generated roots remain later work.
-- Final open validation still performs a synchronous filesystem check in this
-  disposable adapter. Production must put validation on the asynchronous opener
-  and recheck project ownership when its result returns.
+- Limits are resource safeguards, not measured budgets: 100,000 entries per walk
+  and in the catalog, 32 MiB of relative paths, depth 64, 200 results, 1,024
+  query characters.
+- Refresh reads everything again if notifications are lost. This does not prove
+  every operating-system overflow mode.
 - Native checks on nested Xwayland can receive desktop modifiers on a shared
   host. A captured trace showed `super-r` instead of `r`. Use an isolated
   virtual display for repeatable functional acceptance; the same native workflow
   passed with Xvfb and llvmpipe. This does not replace later GPU performance tests.
 
-The resolved crates declare Nucleo MPL-2.0, ignore Unlicense OR MIT, and notify
+The resolved crates declare Nucleo MPL-2.0, ignore Unlicense OR MIT, notify
 CC0-1.0. Preserve dependency
-licenses/notices when packaging; this experiment does not copy their source.
+licenses/notices when packaging; the plugin does not copy their source.
 No comparative benchmark or memory measurement has been performed. Retain the
-existing performance suspension until exclusive host access is available.
+existing performance suspension until exclusive host access is available. With
+it, measure initial indexing, single-file changes, event bursts from builds,
+deletion and rename on large source trees.
 
 ## UI stack: GPUI through GPUI Kit 0.10.0
 

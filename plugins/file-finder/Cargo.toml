@@ -1,0 +1,22 @@
+[package]
+name = "retrowork-file-finder"
+description = "Bundled RetroWork module: fuzzy file finding across the open projects."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ignore = "0.4.34"
+notify.workspace = true
+nucleo = "0.5"
+retrowork-editor = { workspace = true }
+retrowork-platform = { workspace = true }
+retrowork-projects = { workspace = true }
+semver = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

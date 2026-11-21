@@ -13,6 +13,7 @@ use std::{
 
 use retrowork_cargo::CargoModule;
 use retrowork_editor::EditorModule;
+use retrowork_file_finder::FileFinderModule;
 use retrowork_language_server::LanguageServerModule;
 use retrowork_log_stats::LogStatsModule;
 use retrowork_logs::LogsModule;
@@ -156,6 +157,7 @@ pub fn build_platform(options: &Options) -> Platform {
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(EditorModule)
         .module(ProjectsModule)
+        .module(FileFinderModule)
         .module(CargoModule)
         .module(retrowork_ninja::NinjaModule)
         .module(LanguageServerModule)

@@ -132,25 +132,24 @@ path), Close and Escape, and require dropped and misaimed pointers to fail.
 The native workflow repeats this through the system dialog after the fifth
 termination.
 
-The disposable file-finder experiment has nine correctness/lifecycle tests and
-a separate native test using the same XTEST driver. Run the latter with
-`cargo test -p retrowork-file-finder-prototype --test native -- --ignored`.
-The full gate invokes it explicitly; a normal workspace test run marks it
-ignored because it requires a real display. Missing native prerequisites fail
-the full gate. Evidence is written to `target/file-finder-e2e`, including
-frame-matched screenshots, snapshots, traces and `report.json`.
-The workflow checks matching, pointer/keyboard selection, source opening,
-generated-source inclusion, live filesystem updates and closing projects.
-Negative controls drop keyboard input, drop clicks and misdirect clicks.
-Coverage from the existing six-crate gate does not measure this experiment.
+The File Finder plugin has unit tests for traversal, ignore rules, bounds and the
+worker, and integration tests through the platform with real projects and real
+filesystem notifications (duplicate names, generated policy, create/rename/delete,
+ignore changes, project closure, stale and vanished files). A headless GPUI test
+runs the whole Find File workflow with pointer, keyboard and menu input, and
+requires dropped keyboard and pointer input to fail. The native scenarios
+`file-finder-search-and-open` and `file-finder-live-changes` in `retrowork-e2e`
+repeat it through XTEST with files changed by another program, and three negative
+controls drop keyboard and pointer input. Their evidence is in `target/e2e`, and
+the first scenario's checkpoints are exported with the gate's evidence. The module
+is inside the line-coverage scope.
 
 On a shared desktop, prefer an isolated Xvfb display through
 `RETROWORK_E2E_DISPLAY`, with its cookie supplied through `XAUTHORITY`.
-The file-finder experiment exposed desktop modifier contamination in nested
+The earlier file-finder experiment exposed desktop modifier contamination in nested
 Xwayland: injected `r` arrived as `super-r`, and screenshot/frame matching also
 failed during desktop activity. This is environmental interference, not proof
-of a matcher failure. `target/file-finder-desktop-failure` preserves the raw
-failure snapshot, trace and explicitly unmatched pixels.
+of a matcher failure.
 The isolated validation uses Xvfb with Mesa llvmpipe, selected through
 `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json` on this host.
 These are real XTEST interactions and software-rendered UI checks, not GPU

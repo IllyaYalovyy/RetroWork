@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Line coverage of the toolkit-independent crates: retrowork-platform,
-# retrowork-editor, retrowork-projects, retrowork-cargo, retrowork-ninja,
-# retrowork-language-server, retrowork-rust, retrowork-logs and
+# retrowork-editor, retrowork-projects, retrowork-file-finder, retrowork-cargo,
+# retrowork-ninja, retrowork-language-server, retrowork-rust, retrowork-logs and
 # retrowork-log-stats, measured by their own tests.
 #
 # Scope: this does not measure the GPUI workbench, the demo executable or the
@@ -26,7 +26,7 @@ fi
 
 readonly packages=(
     -p retrowork-platform -p retrowork-editor -p retrowork-logs -p retrowork-log-stats
-    -p retrowork-projects -p retrowork-cargo -p retrowork-ninja
+    -p retrowork-projects -p retrowork-file-finder -p retrowork-cargo -p retrowork-ninja
     -p retrowork-language-server -p retrowork-rust
 )
 readonly excluded='plugins/language-server/fake-server/'
@@ -36,4 +36,4 @@ cargo llvm-cov --locked "${packages[@]}" --ignore-filename-regex "$excluded" \
     --lcov --output-path target/coverage/lcov.info
 cargo llvm-cov report --summary-only "${packages[@]}" --ignore-filename-regex "$excluded" \
     --fail-under-lines "$threshold" | tee target/coverage/summary.txt
-echo "line coverage of platform, editor, projects, cargo, ninja, language-server, rust, logs and log-stats: at least ${threshold}% (details: target/coverage/lcov.info)"
+echo "line coverage of platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs and log-stats: at least ${threshold}% (details: target/coverage/lcov.info)"

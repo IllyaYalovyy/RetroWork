@@ -63,6 +63,19 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "rust-assistance",
     },
+    Subject {
+        scenario: "file-finder-search-and-open",
+        control: "dropped-keyboard-finding-files",
+        checkpoints: &[
+            "duplicate-names-by-project",
+            "opened-by-enter",
+            "generated-included",
+            "opened-by-menu",
+            "shared-documents-and-refresh",
+            "final",
+        ],
+        prefix: "file-finder",
+    },
 ];
 
 /// The parts of a checkpoint, by the suffix after its name.

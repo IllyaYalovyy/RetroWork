@@ -5,6 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{PoisonError, RwLock, RwLockReadGuard},
     time::Duration,
 };
 
@@ -90,16 +91,49 @@ impl Module for TextsModule {
     }
 }
 
+/// Starting a child process copies this process's open files, including the
+/// lock files of every session, until the child runs its program. A copied
+/// lock file keeps its lock after the session lets go, and a loaded machine
+/// can leave the child there for a long time: another test would then find a
+/// finished session still alive and not offer its text. Tests that own
+/// sessions share this lock; starting a child takes it exclusively.
+static SESSIONS: RwLock<()> = RwLock::new(());
+
+fn sessions() -> RwLockReadGuard<'static, ()> {
+    SESSIONS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `start` while no other test owns a session.
+fn with_no_other_sessions<T>(start: impl FnOnce() -> T) -> T {
+    let _exclusive = SESSIONS.write().unwrap_or_else(PoisonError::into_inner);
+    start()
+}
+
 /// A directory with `source.txt` and a `state` directory for recovery files.
 struct Fixture {
     directory: tempfile::TempDir,
+    /// Held while the test owns sessions; `None` in a test that must start a
+    /// child before it owns any.
+    _sessions: Option<RwLockReadGuard<'static, ()>>,
 }
 
 impl Fixture {
     fn new(contents: &str) -> Self {
+        Self::create(contents, Some(sessions()))
+    }
+
+    /// A fixture for a test that starts a child process before it owns any session.
+    fn before_children(contents: &str) -> Self {
+        Self::create(contents, None)
+    }
+
+    fn create(contents: &str, sessions: Option<RwLockReadGuard<'static, ()>>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         fs::write(directory.path().join("source.txt"), contents).unwrap();
-        Self { directory }
+        Self {
+            directory,
+            _sessions: sessions,
+        }
     }
 
     fn source(&self) -> String {
@@ -724,20 +758,23 @@ fn only_abandoned_sessions_are_offered_and_live_ones_keep_their_text() {
     if let Some((state, source)) = child_side() {
         return live_session(&state, &source);
     }
-    let fixture = Fixture::new("original");
+    let fixture = Fixture::before_children("original");
     let other = fixture.directory.path().join("other.txt");
     fs::write(&other, "other original").unwrap();
     let other = other.canonicalize().unwrap().to_str().unwrap().to_owned();
-    let mut process = child(
-        &fixture,
-        &fixture.source(),
-        "only_abandoned_sessions_are_offered_and_live_ones_keep_their_text",
-        &[],
-    )
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .spawn()
-    .unwrap();
+    let mut process = with_no_other_sessions(|| {
+        child(
+            &fixture,
+            &fixture.source(),
+            "only_abandoned_sessions_are_offered_and_live_ones_keep_their_text",
+            &[],
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+    });
+    let _sessions = sessions();
     let ready = std::io::BufReader::new(process.stdout.take().unwrap())
         .lines()
         .map(Result::unwrap)
@@ -813,15 +850,17 @@ fn recovery_files_are_owner_only_under_umask_022() {
     if let Some((state, source)) = child_side() {
         return check_recovery_file_modes(&state, &source);
     }
-    let fixture = Fixture::new("original");
-    let output = child(
-        &fixture,
-        &fixture.source(),
-        "recovery_files_are_owner_only_under_umask_022",
-        &["/bin/sh", "-c", "umask 022 && exec \"$0\" \"$@\""],
-    )
-    .output()
-    .unwrap();
+    let fixture = Fixture::before_children("original");
+    let output = with_no_other_sessions(|| {
+        child(
+            &fixture,
+            &fixture.source(),
+            "recovery_files_are_owner_only_under_umask_022",
+            &["/bin/sh", "-c", "umask 022 && exec \"$0\" \"$@\""],
+        )
+        .output()
+        .unwrap()
+    });
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),

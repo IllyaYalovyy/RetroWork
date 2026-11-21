@@ -1052,6 +1052,7 @@ impl UiDriver for App<'_> {
                 text(std::fs::rename(&temporary, &path))
             }
             FileChange::Remove => text(std::fs::remove_file(&path)),
+            FileChange::Rename(to) => text(std::fs::rename(&path, self.evidence.join(to))),
         }
     }
 

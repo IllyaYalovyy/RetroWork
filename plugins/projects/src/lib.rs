@@ -225,6 +225,16 @@ impl Default for Session {
     }
 }
 
+/// An open project as other modules see it: where it is and what it generates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenProject {
+    pub name: String,
+    /// Canonical project directory.
+    pub root: PathBuf,
+    /// Paths relative to `root` that the project declares as generated.
+    pub generated: Vec<PathBuf>,
+}
+
 /// Service: the open project, the running task and their results.
 pub struct ProjectWorkspace {
     registry: Rc<ProjectRegistry>,
@@ -273,6 +283,25 @@ impl ProjectWorkspace {
             .current
             .as_ref()
             .map(|session| Arc::clone(&session.project))
+    }
+
+    /// Every open project, oldest first, with the paths it declares as
+    /// generated. Cheap enough to call on every render.
+    pub fn open_projects(&self) -> Vec<OpenProject> {
+        let state = self.state.borrow();
+        let mut sessions: Vec<_> = std::iter::once(&state.active)
+            .chain(state.others.values())
+            .filter_map(|session| Some((session.id, session.current.as_ref()?, session)))
+            .collect();
+        sessions.sort_by_key(|(id, ..)| *id);
+        sessions
+            .into_iter()
+            .map(|(_, current, session)| OpenProject {
+                name: current.project.name.clone(),
+                root: current.project.root.clone(),
+                generated: session.navigation.generated.clone(),
+            })
+            .collect()
     }
 
     /// Whether discovery is in progress, including cancellation cleanup.

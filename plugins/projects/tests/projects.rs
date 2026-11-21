@@ -1129,3 +1129,51 @@ fn stale_selection_cannot_change_the_active_project() {
     );
     assert_eq!(workspace(&platform).project().unwrap().root, second.path());
 }
+
+#[test]
+fn open_projects_lists_every_session_with_its_declared_generated_paths() {
+    use retrowork_projects::config::{CONFIG_PATH, Group, LogicalRoot, ProjectConfig};
+    let first = project("echo first");
+    let second = project("echo second");
+    fs::remove_file(second.path().join(CONFIG_PATH)).unwrap();
+    ProjectConfig::new(
+        "second".into(),
+        "fake".into(),
+        vec![
+            LogicalRoot {
+                group: Group::Sources,
+                path: "src".into(),
+            },
+            LogicalRoot {
+                group: Group::Generated,
+                path: "gen/api".into(),
+            },
+        ],
+    )
+    .create(second.path())
+    .unwrap();
+    let mut platform = platform();
+    assert!(workspace(&platform).open_projects().is_empty());
+    open(&mut platform, first.path());
+    open(&mut platform, second.path());
+    view_select(&mut platform, "p1/project");
+
+    let open = workspace(&platform).open_projects();
+    let names: Vec<_> = open.iter().map(|project| project.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["demo", "second"],
+        "oldest first, whichever is active"
+    );
+    assert!(open[0].generated.is_empty());
+    assert_eq!(open[1].generated, [PathBuf::from("gen/api")]);
+    assert_eq!(open[1].root, second.path());
+    assert_eq!(Group::Generated.title(), "Generated Sources");
+}
+
+/// Selects a project tree node as a click would.
+fn view_select(platform: &mut Platform, node: &str) {
+    platform
+        .view_event(&view(VIEW_TREE), ViewEvent::TreeSelect(node.into()))
+        .unwrap();
+}

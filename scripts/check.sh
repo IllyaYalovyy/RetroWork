@@ -60,10 +60,7 @@ step "Native end-to-end tests: real executable, real window, XTEST input"
 cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-testkit
 cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --artifacts "$PWD/target/e2e"
 
-step "File finder experiment: native interaction and negative controls"
-cargo test --locked -p retrowork-file-finder-prototype --test native -- --ignored
-
-step "Line coverage (platform, editor, projects, cargo, ninja, language-server, rust, logs, log-stats; at least 90%)"
+step "Line coverage (platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs, log-stats; at least 90%)"
 bash scripts/coverage.sh
 
 step "Evidence: required files present, copied to \$KTASK_ARTIFACT_DIR when set"

@@ -1,0 +1,7 @@
+version = 1
+name = "beta"
+provider = "projects.files"
+
+[[roots]]
+group = "sources"
+path = "src"

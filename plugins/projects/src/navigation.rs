@@ -7,6 +7,8 @@ use config::{Group, LogicalRoot, ProjectConfig};
 #[derive(Default)]
 pub(super) struct Navigation {
     pub(super) roots: Vec<TreeNode>,
+    /// Roots, relative to the project, that the project declares as generated.
+    pub(super) generated: Vec<PathBuf>,
     paths: BTreeMap<String, PathBuf>,
     loaded: BTreeSet<String>,
     pending: BTreeSet<String>,
@@ -23,7 +25,14 @@ impl Navigation {
         } else {
             config.roots.clone()
         };
-        let mut navigation = Self::default();
+        let mut navigation = Self {
+            generated: roots
+                .iter()
+                .filter(|root| root.group == Group::Generated)
+                .map(|root| root.path.clone())
+                .collect(),
+            ..Self::default()
+        };
         let mut groups = BTreeMap::<Group, Vec<TreeNode>>::new();
         for root in roots {
             let path = project.root.join(&root.path);

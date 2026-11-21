@@ -1,0 +1,11 @@
+version = 1
+name = "alpha"
+provider = "projects.files"
+
+[[roots]]
+group = "sources"
+path = "src"
+
+[[roots]]
+group = "generated"
+path = "generated"

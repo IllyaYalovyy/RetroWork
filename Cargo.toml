@@ -6,10 +6,10 @@ members = [
     "crates/platform",
     "crates/testkit",
     "crates/workbench",
-    "experiments/file-finder",
     "plugins/cargo",
     "plugins/editor",
     "plugins/external-sample",
+    "plugins/file-finder",
     "plugins/language-server",
     "plugins/log-stats",
     "plugins/logs",
@@ -30,6 +30,7 @@ publish = false
 retrowork-cargo = { path = "plugins/cargo" }
 retrowork-demo = { path = "apps/demo" }
 retrowork-editor = { path = "plugins/editor" }
+retrowork-file-finder = { path = "plugins/file-finder" }
 retrowork-language-server = { path = "plugins/language-server" }
 retrowork-log-stats = { path = "plugins/log-stats" }
 retrowork-logs = { path = "plugins/logs" }

@@ -1,0 +1,439 @@
+//! The File Finder module through the platform's public API, with real
+//! projects, real files and real filesystem notifications.
+
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use retrowork_file_finder::{COMMAND_FIND, FileFinderModule};
+use retrowork_platform::{
+    CommandId, DocumentId, Platform, TableModel, ViewContent, ViewEvent, ViewId, ViewTarget,
+};
+use retrowork_projects::{
+    ProjectWorkspace, ProjectsModule, VIEW_TREE,
+    config::{Group, LogicalRoot, ProjectConfig},
+};
+
+fn platform() -> Platform {
+    let platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule)
+        .module(FileFinderModule)
+        .build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    platform
+}
+
+fn write(root: &Path, path: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "text").unwrap();
+}
+
+/// A plain project whose `generated` directory is declared generated.
+fn project(name: &str) -> tempfile::TempDir {
+    let directory = tempfile::Builder::new().prefix(name).tempdir().unwrap();
+    let roots = vec![LogicalRoot {
+        group: Group::Generated,
+        path: "generated".into(),
+    }];
+    ProjectConfig::new(name.into(), "projects.files".into(), roots)
+        .create(directory.path())
+        .unwrap();
+    directory
+}
+
+fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition(platform) {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+}
+
+fn open_project(platform: &mut Platform, directory: &Path) {
+    let before = platform
+        .services()
+        .get::<ProjectWorkspace>()
+        .unwrap()
+        .open_projects()
+        .len();
+    platform
+        .view_event(
+            &ViewTarget::View(ViewId::literal(VIEW_TREE)),
+            ViewEvent::InputSubmitted(directory.display().to_string()),
+        )
+        .unwrap();
+    settle(platform, "the project is open", |platform| {
+        platform
+            .services()
+            .get::<ProjectWorkspace>()
+            .unwrap()
+            .open_projects()
+            .len()
+            == before + 1
+    });
+}
+
+fn command(platform: &mut Platform, id: &str) -> Result<(), retrowork_platform::CommandError> {
+    platform.execute(&CommandId::new(id).unwrap(), None)
+}
+
+/// The Find File document, opened.
+fn finder(platform: &mut Platform) -> DocumentId {
+    command(platform, COMMAND_FIND).unwrap();
+    platform.shell().active_document().unwrap().id
+}
+
+fn table(platform: &Platform, document: DocumentId) -> TableModel {
+    match platform.document_content(document) {
+        Some(ViewContent::Table(table)) => table,
+        other => panic!("not a table: {other:?}"),
+    }
+}
+
+fn rows(table: &TableModel) -> Vec<String> {
+    table.rows.iter().map(|row| row.cells.join(" | ")).collect()
+}
+
+/// Waits until the finished list satisfies `condition` and returns it.
+fn until(
+    platform: &mut Platform,
+    document: DocumentId,
+    condition: impl Fn(&TableModel) -> bool,
+) -> TableModel {
+    settle(platform, "the file list matches", |platform| {
+        let table = table(platform, document);
+        !table.summary.starts_with("Updating") && condition(&table)
+    });
+    table(platform, document)
+}
+
+fn query(platform: &mut Platform, document: DocumentId, text: &str) {
+    platform
+        .view_event(
+            &ViewTarget::Document(document),
+            ViewEvent::FilterChanged(text.into()),
+        )
+        .unwrap();
+}
+
+fn has_row(table: &TableModel, part: &str) -> bool {
+    rows(table).iter().any(|row| row.contains(part))
+}
+
+#[test]
+fn equal_names_keep_their_project_and_fuzzy_queries_match_paths() {
+    let (alpha, beta) = (project("alpha"), project("beta"));
+    write(alpha.path(), "src/ProjectWorkspace.rs");
+    write(beta.path(), "src/ProjectWorkspace.rs");
+    write(alpha.path(), "docs/café.md");
+    let mut platform = platform();
+    open_project(&mut platform, alpha.path());
+    open_project(&mut platform, beta.path());
+    let document = finder(&mut platform);
+
+    let all = until(&mut platform, document, |t| t.summary.starts_with("3 of 3"));
+    assert!(all.summary.contains("2 projects"), "{}", all.summary);
+
+    query(&mut platform, document, "s/PW");
+    let both = until(&mut platform, document, |t| t.rows.len() == 2);
+    assert_ne!(rows(&both)[0], rows(&both)[1]);
+    query(&mut platform, document, "PW beta");
+    let one = until(&mut platform, document, |t| t.rows.len() == 1);
+    assert!(rows(&one)[0].contains("beta"), "{:?}", rows(&one));
+    assert_eq!(one.selected, Some(0));
+    query(&mut platform, document, "café");
+    until(&mut platform, document, |t| has_row(t, "café.md"));
+    query(&mut platform, document, "CAFÉ");
+    let none = until(&mut platform, document, |t| t.rows.is_empty());
+    assert_eq!(none.selected, None);
+}
+
+#[test]
+fn ignore_rules_and_generated_policy_decide_what_is_listed() {
+    let root = project("alpha");
+    write(root.path(), "src/main.rs");
+    write(root.path(), "generated/model.rs");
+    write(root.path(), "ignored.txt");
+    write(root.path(), "target/artifact");
+    write(root.path(), ".git/config");
+    fs::write(root.path().join(".gitignore"), "ignored.txt\n").unwrap();
+    std::os::unix::fs::symlink("src/main.rs", root.path().join("link.rs")).unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, root.path());
+    let document = finder(&mut platform);
+    let hidden = until(&mut platform, document, |t| t.summary.starts_with("2 of 2"));
+    assert!(hidden.summary.contains("generated excluded"));
+    assert!(has_row(&hidden, "src/main.rs") && has_row(&hidden, ".gitignore"));
+    assert!(!has_row(&hidden, "model.rs") && !has_row(&hidden, "link.rs"));
+
+    command(&mut platform, "finder.generated").unwrap();
+    assert!(platform.shell().status().contains("included"));
+    let shown = until(&mut platform, document, |t| t.rows.len() == 3);
+    assert!(shown.summary.contains("generated included"));
+    let model = shown
+        .rows
+        .iter()
+        .position(|r| r.cells[0].ends_with("model.rs"))
+        .unwrap();
+    assert_eq!(shown.rows[model].cells[2], "Generated");
+    assert_eq!(shown.rows[model].tone, retrowork_platform::Tone::Muted);
+    command(&mut platform, "finder.generated").unwrap();
+    until(&mut platform, document, |t| t.rows.len() == 2);
+}
+
+#[test]
+fn file_changes_update_the_list_incrementally() {
+    let root = project("alpha");
+    write(root.path(), "first.rs");
+    let mut platform = platform();
+    open_project(&mut platform, root.path());
+    let document = finder(&mut platform);
+    until(&mut platform, document, |t| t.rows.len() == 1);
+
+    write(root.path(), "second.rs");
+    write(root.path(), "new/deep/third.rs");
+    until(&mut platform, document, |t| t.rows.len() == 3);
+    fs::rename(
+        root.path().join("second.rs"),
+        root.path().join("renamed.rs"),
+    )
+    .unwrap();
+    until(&mut platform, document, |t| {
+        has_row(t, "renamed.rs") && !has_row(t, "second.rs")
+    });
+    fs::rename(root.path().join("new"), root.path().join("moved")).unwrap();
+    until(&mut platform, document, |t| {
+        has_row(t, "moved/deep/third.rs") && !has_row(t, "new/")
+    });
+    write(root.path(), "moved/deep/fourth.rs");
+    until(&mut platform, document, |t| has_row(t, "fourth.rs"));
+    fs::remove_file(root.path().join("first.rs")).unwrap();
+    until(&mut platform, document, |t| {
+        t.rows.len() == 3 && !has_row(t, "first.rs")
+    });
+    fs::write(root.path().join(".ignore"), "renamed.rs\n").unwrap();
+    until(&mut platform, document, |t| {
+        !has_row(t, "renamed.rs") && has_row(t, ".ignore")
+    });
+    write(root.path(), "target/artifact");
+    write(root.path(), "marker.rs");
+    let last = until(&mut platform, document, |t| has_row(t, "marker.rs"));
+    assert!(!has_row(&last, "artifact"));
+}
+
+#[test]
+fn refresh_recovers_files_the_notifications_missed() {
+    let root = project("alpha");
+    write(root.path(), "old.rs");
+    let mut platform = platform();
+    open_project(&mut platform, root.path());
+    let document = finder(&mut platform);
+    until(&mut platform, document, |t| has_row(t, "old.rs"));
+    command(&mut platform, "finder.refresh").unwrap();
+    until(&mut platform, document, |t| has_row(t, "old.rs"));
+}
+
+#[test]
+fn opening_uses_the_shared_source_document_and_rejects_stale_choices() {
+    let (alpha, beta) = (project("alpha"), project("beta"));
+    write(alpha.path(), "src/reader.rs");
+    write(beta.path(), "src/reader.rs");
+    let mut platform = platform();
+    open_project(&mut platform, alpha.path());
+    open_project(&mut platform, beta.path());
+    let document = finder(&mut platform);
+    query(&mut platform, document, "reader beta");
+    until(&mut platform, document, |t| t.rows.len() == 1);
+
+    platform
+        .view_event(
+            &ViewTarget::Document(document),
+            ViewEvent::InputSubmitted(String::new()),
+        )
+        .unwrap();
+    let expected = beta.path().canonicalize().unwrap().join("src/reader.rs");
+    settle(&mut platform, "the source opens", |platform| {
+        platform
+            .shell()
+            .active_document()
+            .is_some_and(|d| d.kind.as_str() == "projects.source")
+    });
+    assert_eq!(
+        platform.shell().active_document().unwrap().resource,
+        expected.display().to_string()
+    );
+    // Reaching the same file again focuses the document that is already open.
+    platform.activate_document(document);
+    command(&mut platform, "finder.open").unwrap();
+    settle(&mut platform, "the source is active again", |platform| {
+        platform
+            .shell()
+            .active_document()
+            .is_some_and(|d| d.kind.as_str() == "projects.source")
+    });
+    let sources = platform
+        .shell()
+        .documents()
+        .iter()
+        .filter(|d| d.kind.as_str() == "projects.source")
+        .count();
+    assert_eq!(sources, 1);
+}
+
+#[test]
+fn closing_a_project_removes_its_files_and_blocks_stale_opens() {
+    let (alpha, beta) = (project("alpha"), project("beta"));
+    write(alpha.path(), "src/reader.rs");
+    write(beta.path(), "src/reader.rs");
+    let mut platform = platform();
+    open_project(&mut platform, alpha.path());
+    open_project(&mut platform, beta.path());
+    let document = finder(&mut platform);
+    query(&mut platform, document, "reader");
+    let both = until(&mut platform, document, |t| t.rows.len() == 2);
+    let beta_row = both.rows.iter().position(|r| r.cells[1] == "beta").unwrap();
+    platform
+        .view_event(
+            &ViewTarget::Document(document),
+            ViewEvent::RowSelect(beta_row),
+        )
+        .unwrap();
+
+    // Beta is the active project; closing it leaves the list on screen until
+    // the next render, but its file must not open.
+    command(&mut platform, "projects.close").unwrap();
+    let error = command(&mut platform, "finder.open").unwrap_err();
+    assert!(error.to_string().contains("select again"), "{error}");
+    let left = until(&mut platform, document, |t| t.rows.len() == 1);
+    assert!(rows(&left)[0].contains("alpha") && left.summary.contains("1 project "));
+    assert_eq!(left.selected, Some(0));
+
+    // A file that was already being checked when its project closed stays closed.
+    command(&mut platform, "finder.open").unwrap();
+    command(&mut platform, "projects.close").unwrap();
+    settle(&mut platform, "the late answer is refused", |platform| {
+        platform.shell().status().contains("was closed")
+    });
+    until(&mut platform, document, |t| t.summary.starts_with("0 of 0"));
+}
+
+#[test]
+fn files_that_vanish_or_cannot_be_opened_are_reported() {
+    let root = project("alpha");
+    write(root.path(), "src/reader.rs");
+    let mut platform = platform();
+    assert!(
+        command(&mut platform, "finder.open").is_err(),
+        "nothing is selected"
+    );
+    open_project(&mut platform, root.path());
+    let document = finder(&mut platform);
+    until(&mut platform, document, |t| t.rows.len() == 1);
+    fs::remove_file(root.path().join("src/reader.rs")).unwrap();
+    // Before the change is reported the file is still listed; the check on
+    // disk catches it.
+    if command(&mut platform, "finder.open").is_ok() {
+        settle(&mut platform, "the missing file is reported", |platform| {
+            platform.shell().status().contains("reader.rs")
+        });
+    }
+    until(&mut platform, document, |t| t.rows.is_empty());
+}
+
+#[test]
+fn keyboard_commands_move_the_selection_within_the_results() {
+    let root = project("alpha");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        write(root.path(), name);
+    }
+    let mut platform = platform();
+    open_project(&mut platform, root.path());
+    let document = finder(&mut platform);
+    until(&mut platform, document, |t| t.rows.len() == 3);
+    let selected = |platform: &Platform| table(platform, document).selected;
+    assert_eq!(selected(&platform), Some(0));
+    command(&mut platform, "finder.previous").unwrap();
+    assert_eq!(selected(&platform), Some(0));
+    command(&mut platform, "finder.next").unwrap();
+    command(&mut platform, "finder.next").unwrap();
+    command(&mut platform, "finder.next").unwrap();
+    assert_eq!(selected(&platform), Some(2));
+    command(&mut platform, "finder.previous").unwrap();
+    assert_eq!(selected(&platform), Some(1));
+    query(&mut platform, document, "c.rs");
+    until(&mut platform, document, |t| t.rows.len() == 1);
+    assert_eq!(selected(&platform), Some(0));
+}
+
+#[test]
+fn enter_opens_the_row_that_is_highlighted_after_the_results_shrink() {
+    let root = project("alpha");
+    write(root.path(), "a.rs");
+    write(root.path(), "b.rs");
+    let mut platform = platform();
+    open_project(&mut platform, root.path());
+    let document = finder(&mut platform);
+    until(&mut platform, document, |t| t.rows.len() == 2);
+    command(&mut platform, "finder.next").unwrap();
+    assert_eq!(table(&platform, document).selected, Some(1));
+
+    fs::remove_file(root.path().join("b.rs")).unwrap();
+    let shrunk = until(&mut platform, document, |t| t.rows.len() == 1);
+    assert_eq!(shrunk.selected, Some(0));
+    command(&mut platform, "finder.open").unwrap();
+    let expected = root.path().canonicalize().unwrap().join("a.rs");
+    settle(&mut platform, "the remaining file opens", |platform| {
+        platform
+            .shell()
+            .active_document()
+            .is_some_and(|d| d.resource == expected.display().to_string())
+    });
+}
+
+#[test]
+fn editing_git_exclude_hides_files_without_a_refresh() {
+    let root = project("alpha");
+    write(root.path(), "keep.rs");
+    write(root.path(), "hide.rs");
+    write(root.path(), ".git/info/exclude");
+    let mut platform = platform();
+    open_project(&mut platform, root.path());
+    let document = finder(&mut platform);
+    until(&mut platform, document, |t| has_row(t, "hide.rs"));
+    fs::write(root.path().join(".git/info/exclude"), "hide.rs\n").unwrap();
+    let hidden = until(&mut platform, document, |t| !has_row(t, "hide.rs"));
+    assert!(has_row(&hidden, "keep.rs"));
+}
+
+#[test]
+fn nested_projects_both_follow_changes_and_survive_the_other_closing() {
+    let outer = project("outer");
+    write(outer.path(), "inner/base.rs");
+    let inner = outer.path().join("inner");
+    ProjectConfig::new("inner".into(), "projects.files".into(), vec![])
+        .create(&inner)
+        .unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, outer.path());
+    open_project(&mut platform, &inner);
+    let document = finder(&mut platform);
+    query(&mut platform, document, "base");
+    until(&mut platform, document, |t| t.rows.len() == 2);
+
+    write(&inner, "extra.rs");
+    query(&mut platform, document, "extra");
+    let both = until(&mut platform, document, |t| t.rows.len() == 2);
+    assert!(has_row(&both, "inner/extra.rs") && has_row(&both, "extra.rs | inner"));
+
+    // The inner project is active; closing it leaves the outer one following changes.
+    command(&mut platform, "projects.close").unwrap();
+    until(&mut platform, document, |t| t.rows.len() == 1);
+    write(&inner, "later.rs");
+    query(&mut platform, document, "later");
+    until(&mut platform, document, |t| has_row(t, "inner/later.rs"));
+}
