@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    fs,
+    fs::{self, TryLockError},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{PoisonError, RwLock, RwLockReadGuard},
@@ -268,6 +268,34 @@ fn terminate(platform: Platform) {
     drop(platform);
 }
 
+/// Waits until no session holds a recovery lock in the fixture's state
+/// directory. A platform that is dropped while its writer is still inside a
+/// write keeps its locks until that write returns, so a test that starts the
+/// next session right after `terminate` must wait for the release first.
+fn wait_for_locks_released(fixture: &Fixture) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let held = fs::read_dir(fixture.state())
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                let path = entry.unwrap().path();
+                path.extension()
+                    .is_some_and(|extension| extension == "lock")
+                    && fs::File::open(&path)
+                        .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+            });
+        if !held {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a terminated session kept its recovery locks"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Writes recovery text for `source.txt` and terminates the session.
 fn interrupted_session(fixture: &Fixture, text: &str) {
     let mut platform = fixture.platform();
@@ -275,6 +303,7 @@ fn interrupted_session(fixture: &Fixture, text: &str) {
     edit(&mut platform, document, text);
     flush(&platform);
     terminate(platform);
+    wait_for_locks_released(fixture);
 }
 
 #[test]
@@ -695,6 +724,7 @@ fn a_stale_restore_stays_a_conflict_after_another_interruption() {
         flush(&platform);
         terminate(platform);
     }
+    wait_for_locks_released(&fixture);
 
     let mut platform = fixture.platform();
     platform.answer_recovery(true);
