@@ -59,6 +59,12 @@ use x11rb::{
 use crate::driver::{FileChange, Outcome, UiDriver};
 
 const STARTUP_PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long a typed path may take to show up in the chooser's location entry.
+const PICKER_ENTRY_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How many times the path is typed before the chooser is reported as stuck.
+const PICKER_ATTEMPTS: u32 = 3;
 const WINDOW_SIZE: (u16, u16) = (1200, 780);
 const SERVER_SIZE: (u16, u16) = (1280, 860);
 
@@ -453,12 +459,36 @@ pub fn copy_dir(from: &Path, to: &Path) -> Outcome {
     Ok(())
 }
 
+/// Whether a chooser capture shows a location entry with the keyboard focus.
+///
+/// A focused entry is outlined in the theme's saturated accent colour along
+/// nearly the whole width of the chooser, just below its top edge.
+fn location_entry_has_focus(rgba: &[u8], width: u16) -> bool {
+    let width = usize::from(width);
+    let columns = width / 6..width * 5 / 6;
+    rgba.chunks(width * 4).take(16).any(|row| {
+        let accent = columns
+            .clone()
+            .filter(|&x| {
+                let pixel = &row[x * 4..x * 4 + 3];
+                pixel
+                    .iter()
+                    .max()
+                    .zip(pixel.iter().min())
+                    .is_some_and(|(high, low)| high - low > 80)
+            })
+            .count();
+        accent * 10 >= columns.len() * 9
+    })
+}
+
 /// An OS picker ready for confirmation; owned by one running test application.
 pub struct PathSelection {
     kind: &'static str,
     window: xproto::Window,
     trace: u64,
-    accept: bool,
+    /// The path typed into the chooser; `None` when the chooser is to be cancelled.
+    path: Option<String>,
 }
 
 /// A running instance of the application under test.
@@ -714,7 +744,45 @@ impl<'a> App<'a> {
                 pixels.as_chunks::<4>().0.iter().step_by(16).collect();
             Ok((colours.len() > 8).then_some(()))
         })?;
+        self.wait_for_steady_chooser(dialog)?;
         if let Some(path) = path {
+            self.enter_path(dialog, mark, path)?;
+        }
+        let file = format!("system-picker-{mark}.png");
+        self.save_dialog_view(dialog, &file)?;
+        self.screenshots.push(file);
+        Ok(PathSelection {
+            kind,
+            window: dialog,
+            trace: mark,
+            path: path.map(str::to_owned),
+        })
+    }
+
+    /// Waits up to three seconds for the chooser to stop repainting, so that
+    /// a cold portal has finished building its widgets before keys arrive.
+    /// A chooser that never settles is used as it is.
+    fn wait_for_steady_chooser(&self, dialog: xproto::Window) -> Outcome {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut previous = self.dialog_pixels(dialog)?.2;
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(250));
+            let current = self.dialog_pixels(dialog)?.2;
+            if current == previous {
+                return Ok(());
+            }
+            previous = current;
+        }
+        Ok(())
+    }
+
+    /// Types `path` into the chooser's location entry and waits until the
+    /// entry is on screen with the keyboard focus. The chooser may start in
+    /// another view or drop the first keys while a cold portal is still
+    /// busy; the keys are then sent again. After `PICKER_ATTEMPTS` tries the
+    /// error names the screenshot of the chooser's last state.
+    fn enter_path(&mut self, dialog: xproto::Window, trace: u64, path: &str) -> Outcome {
+        for attempt in 1..=PICKER_ATTEMPTS {
             self.key("alt-home")?;
             thread::sleep(Duration::from_millis(200));
             self.key("ctrl-l")?;
@@ -722,59 +790,105 @@ impl<'a> App<'a> {
             thread::sleep(Duration::from_millis(200));
             self.key("ctrl-a")?;
             self.text(&self.evidence.join(path).display().to_string())?;
-            thread::sleep(Duration::from_millis(200));
+            // Captures of the chooser lag behind the keys, so look until the entry appears.
+            let shown = poll("the location entry", PICKER_ENTRY_PATIENCE, || {
+                let (width, _, pixels) = self.dialog_pixels(dialog)?;
+                Ok(location_entry_has_focus(&pixels, width).then_some(()))
+            });
+            if shown.is_ok() {
+                return Ok(());
+            }
+            let file = format!("system-picker-{trace}-entry-{attempt}.png");
+            self.save_dialog_view(dialog, &file)?;
+            self.screenshots.push(file.clone());
+            if attempt == PICKER_ATTEMPTS {
+                return Err(format!(
+                    "the system chooser never showed the location entry for `{path}` after {PICKER_ATTEMPTS} attempts; its last state is `{file}`"
+                ));
+            }
         }
-        let file = format!("system-picker-{mark}.png");
+        Ok(())
+    }
+
+    /// Saves the chooser's current drawable as evidence.
+    fn save_dialog_view(&self, dialog: xproto::Window, file: &str) -> Outcome {
         let (width, height, pixels) = self.dialog_pixels(dialog)?;
         text(image::save_buffer(
-            self.evidence.join(&file),
+            self.evidence.join(file),
             &pixels,
             width.into(),
             height.into(),
             image::ColorType::Rgba8,
-        ))?;
-        self.screenshots.push(file);
-        Ok(PathSelection {
-            kind,
-            window: dialog,
-            trace: mark,
-            accept: path.is_some(),
-        })
+        ))
+    }
+
+    /// Whether the chooser window is gone or no longer visible.
+    fn picker_closed(&self, window: xproto::Window) -> bool {
+        self.server
+            .connection
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_none_or(|attributes| attributes.map_state != MapState::VIEWABLE)
+    }
+
+    /// Clicks the chooser's accept button.
+    fn click_accept(&mut self, window: xproto::Window) -> Outcome {
+        let geometry = text(text(self.server.connection.get_geometry(window))?.reply())?;
+        let origin = text(
+            text(
+                self.server
+                    .connection
+                    .translate_coordinates(window, self.server.root, 0, 0),
+            )?
+            .reply(),
+        )?;
+        let x = (f32::from(origin.dst_x) + f32::from(geometry.width) - 48. - self.origin.0 as f32)
+            / self.scale;
+        let y = (f32::from(origin.dst_y) + f32::from(geometry.height) - 23. - self.origin.1 as f32)
+            / self.scale;
+        self.pointer_click(x, y, 1)
+    }
+
+    /// Confirms or cancels the chooser and waits for it to close.
+    ///
+    /// No keys are sent after the confirmation click. If the chooser stays
+    /// open, the error names the screenshot of its state.
+    fn close_picker(&mut self, prompt: &PathSelection) -> Outcome {
+        let closed = |this: &Self| {
+            poll("the system picker to close", STARTUP_PATIENCE, || {
+                Ok(this.picker_closed(prompt.window).then_some(()))
+            })
+        };
+        let Some(path) = &prompt.path else {
+            self.key("escape")?;
+            return closed(self);
+        };
+        self.click_accept(prompt.window)?;
+        if closed(self).is_ok() {
+            return Ok(());
+        }
+        let file = format!("system-picker-stuck-{}.png", prompt.trace);
+        let saved = self.save_dialog_view(prompt.window, &file);
+        if self.picker_closed(prompt.window) {
+            return Ok(());
+        }
+        match saved {
+            Ok(()) => {
+                self.screenshots.push(file.clone());
+                Err(format!(
+                    "the system picker stayed open after confirming `{path}`; its state is `{file}`"
+                ))
+            }
+            Err(error) => Err(format!(
+                "the system picker stayed open after confirming `{path}`; its state could not be captured: {error}"
+            )),
+        }
     }
 
     /// Confirms or cancels the prepared chooser and waits for the application's response.
     pub fn finish_picker(&mut self, prompt: PathSelection) -> Outcome {
-        if prompt.accept {
-            let geometry = text(text(self.server.connection.get_geometry(prompt.window))?.reply())?;
-            let origin = text(
-                text(self.server.connection.translate_coordinates(
-                    prompt.window,
-                    self.server.root,
-                    0,
-                    0,
-                ))?
-                .reply(),
-            )?;
-            let x =
-                (f32::from(origin.dst_x) + f32::from(geometry.width) - 48. - self.origin.0 as f32)
-                    / self.scale;
-            let y =
-                (f32::from(origin.dst_y) + f32::from(geometry.height) - 23. - self.origin.1 as f32)
-                    / self.scale;
-            self.pointer_click(x, y, 1)?;
-        } else {
-            self.key("escape")?;
-        }
-        poll("the system picker to close", STARTUP_PATIENCE, || {
-            let closed = self
-                .server
-                .connection
-                .get_window_attributes(prompt.window)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .is_none_or(|attributes| attributes.map_state != MapState::VIEWABLE);
-            Ok(closed.then_some(()))
-        })?;
+        self.close_picker(&prompt)?;
         poll(
             "the application to receive the picker result",
             STARTUP_PATIENCE,
@@ -1250,4 +1364,40 @@ pub fn recovered_texts(state: &Path) -> Outcome<Vec<String>> {
         );
     }
     Ok(texts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::location_entry_has_focus;
+
+    const WIDTH: u16 = 120;
+
+    /// A grey chooser whose row 8 is painted with `ring`, when given.
+    fn capture(ring: Option<[u8; 3]>) -> Vec<u8> {
+        let mut rgba = [240, 240, 240, 255].repeat(usize::from(WIDTH) * 40);
+        if let Some([r, g, b]) = ring {
+            for pixel in rgba[8 * usize::from(WIDTH) * 4..9 * usize::from(WIDTH) * 4].chunks_mut(4)
+            {
+                pixel[..3].copy_from_slice(&[r, g, b]);
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn a_focus_ring_across_the_top_is_a_focused_entry() {
+        assert!(location_entry_has_focus(
+            &capture(Some([53, 132, 228])),
+            WIDTH
+        ));
+    }
+
+    #[test]
+    fn a_chooser_without_an_accent_outline_has_no_focused_entry() {
+        assert!(!location_entry_has_focus(&capture(None), WIDTH));
+        assert!(!location_entry_has_focus(
+            &capture(Some([200, 200, 200])),
+            WIDTH
+        ));
+    }
 }
