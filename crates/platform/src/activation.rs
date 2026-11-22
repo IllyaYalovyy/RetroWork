@@ -223,6 +223,7 @@ impl<'a> ActivationContext<'a> {
                 spec,
                 handler: definition.handler,
                 availability: definition.availability,
+                choices: definition.choices,
             },
         );
         Ok(())

@@ -131,8 +131,10 @@ pub struct ServerSpec {
     /// The program to run; found on `PATH` unless it is a path.
     pub program: String,
     pub args: Vec<String>,
-    /// Sent with `initialize` as the server's initialization options.
-    pub initialization_options: Value,
+    /// The initialization options sent with `initialize` to the server of
+    /// a root folder. Called on the UI thread when the server starts and by
+    /// [`LanguageServers::reconfigure`], so it must be cheap.
+    pub initialization_options: Rc<dyn Fn(&Path) -> Value>,
     /// The folder the server analyses for a file, such as its project root.
     /// `None` means no server handles the file. Called on the UI thread when a
     /// document first opens, so it may look at file metadata but must not

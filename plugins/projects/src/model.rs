@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use crate::configurations::{BuildConfiguration, SettingField, SettingKind};
+
 use retrowork_platform::{
     Tone,
     task::{Captured, OutputLine, ProcessSpec},
@@ -63,7 +65,8 @@ pub struct Unit {
     pub version: Option<String>,
     pub manifest: PathBuf,
     pub targets: Vec<Target>,
-    /// Optional features the unit declares, sorted; actions may enable them.
+    /// The features the unit declares, sorted, including `default` when it
+    /// declares one; actions may enable them.
     pub features: Vec<String>,
 }
 
@@ -159,6 +162,22 @@ pub enum Scope {
     Unit(String),
     /// One target of a unit.
     Target { unit: String, target: String },
+}
+
+/// What a planned action runs with besides the project.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    pub action: &'a ActionId,
+    pub scope: &'a Scope,
+    /// Program arguments for Run, test harness arguments for Test.
+    pub arguments: &'a [String],
+    /// The build configuration in effect; `None` for projects without any.
+    pub build: Option<&'a BuildConfiguration>,
+    /// Where the launched program runs; the project root when `None`.
+    pub working_directory: Option<&'a Path>,
+    /// What [`ProjectProvider::configuration_facts`] read when the project
+    /// opened.
+    pub facts: &'a serde_json::Value,
 }
 
 pub use retrowork_platform::Severity;
@@ -275,31 +294,68 @@ pub trait ProjectProvider: Send + Sync {
         scope: &Scope,
     ) -> Result<(), String>;
 
-    /// The tool invocation for `action` on `scope`. Errors explain why the
-    /// action does not apply, e.g. running a library. Called only when executing; validate the request again before planning.
-    fn plan(
-        &self,
-        project: &Project,
-        action: &ActionId,
-        scope: &Scope,
-        options: &serde_json::Value,
-    ) -> Result<ProcessSpec, String>;
+    /// The tool invocation for `request`. Errors explain why the action
+    /// does not apply, e.g. running a library. Called only when executing;
+    /// validate the request again before planning. The Projects module adds
+    /// the environment of the configurations in effect to the result.
+    fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String>;
 
     /// What one line of output from a planned invocation means. May return
     /// several items, e.g. a diagnostic and the lines that render it.
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation>;
 
-    /// Test options that run only the tests named `tests`, from the options
-    /// of an earlier test run, for a rerun planned on `scope`. The names come
-    /// from that run's [`TestEvent`]s. Errors say why the tool cannot select
-    /// them; by default no tool can.
+    /// Test harness arguments that run only the tests named `tests`, from
+    /// the arguments of an earlier test run, for a rerun planned on `scope`.
+    /// The names come from that run's [`TestEvent`]s. Errors say why the
+    /// tool cannot select them; by default no tool can.
     fn select_tests(
         &self,
-        _options: &serde_json::Value,
+        _arguments: &[String],
         _scope: &Scope,
         _tests: &[String],
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<Vec<String>, String> {
         Err(format!("{} cannot run single tests", self.name()))
+    }
+
+    /// The build configurations a project starts with. Providers without
+    /// build settings return none, and their projects have no build
+    /// configurations.
+    fn default_build_configurations(&self, _project: &Project) -> Vec<BuildConfiguration> {
+        Vec::new()
+    }
+
+    /// Values that build settings are checked against, such as the profiles
+    /// and target platforms the tool accepts. Called on the discovery worker
+    /// after [`Self::parse_discovery`]; unlike other methods it may read the
+    /// project's files and run short tool queries through `query`, which
+    /// bounds their output and time. Errors fail the discovery.
+    fn configuration_facts(
+        &self,
+        _project: &Project,
+        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Result<serde_json::Value, String> {
+        Ok(serde_json::Value::Null)
+    }
+
+    /// The provider-owned settings of a build configuration, as the
+    /// configuration dialog edits them.
+    fn build_settings(&self, _project: &Project, _facts: &serde_json::Value) -> Vec<SettingField> {
+        Vec::new()
+    }
+
+    /// Checks the provider-owned settings of `configuration` against the
+    /// project and `facts`. Errors give the reason without the
+    /// configuration's name. By default no settings are accepted.
+    fn check_build_configuration(
+        &self,
+        _project: &Project,
+        _facts: &serde_json::Value,
+        configuration: &BuildConfiguration,
+    ) -> Result<(), String> {
+        match configuration.settings.keys().next() {
+            Some(key) => Err(format!("{} has no build setting `{key}`", self.name())),
+            None => Ok(()),
+        }
     }
 }
 

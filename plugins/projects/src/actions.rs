@@ -52,46 +52,114 @@ impl ProjectWorkspace {
         }
     }
 
-    /// Starts `action` on the selected scope with the command's arguments as
-    /// options, or the action's configured options without them.
+    /// Starts `action` on the selected scope. The command's `arguments`
+    /// argument, a list of strings, goes to the program or test harness.
     pub(super) fn start(
         &self,
         action: &ActionId,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let (scope, options) = {
-            let state = self.state.borrow();
-            let options = match cx.args {
-                Some(args) => args.clone(),
-                None => state
-                    .active
-                    .configuration
-                    .get(action)
-                    .cloned()
-                    .unwrap_or_default(),
-            };
-            (state.active.scope.clone(), options)
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default, deny_unknown_fields)]
+        struct Arguments {
+            arguments: Vec<String>,
+        }
+        let Arguments { arguments } = match cx.args {
+            Some(args) => serde_json::from_value(args.clone())
+                .map_err(|error| CommandError::InvalidArguments(error.to_string()))?,
+            None => Arguments::default(),
         };
-        let base = options.clone();
-        self.launch(action, scope, options, base, cx)
+        let scope = self.state.borrow().active.scope.clone();
+        self.launch(
+            action,
+            Launch {
+                scope,
+                base: arguments.clone(),
+                arguments,
+                run: None,
+            },
+            cx,
+        )
     }
 
-    /// The scope and options that rerun the last test run of the active
-    /// project: its failed tests, the tests selected in Test Results, or
-    /// all of it when nothing is selected there. Chosen tests run in the
-    /// narrowest scope that holds only them, with the options the run had
-    /// before any such choice, so reruns of reruns do not pile up test names.
-    pub(super) fn rerun_request(&self, failed: bool) -> Result<(Scope, serde_json::Value), String> {
+    /// The action and launch that Run starts: the active run configuration
+    /// of the active project, or Run on the selected scope without one.
+    fn run_request(&self) -> Result<(ActionId, Launch), String> {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let Some(run) = session.configured.active_run() else {
+            let launch = Launch {
+                scope: session.scope.clone(),
+                arguments: Vec::new(),
+                base: Vec::new(),
+                run: None,
+            };
+            return Ok((ActionId::RUN, launch));
+        };
+        let project = &(session.current.as_ref())
+            .ok_or("no project is open")?
+            .project;
+        let kind = (project.unit(&run.unit))
+            .and_then(|unit| unit.targets.iter().find(|target| target.id == run.target))
+            .map(|target| target.kind.clone())
+            .ok_or_else(|| {
+                format!(
+                    "run configuration `{}`: the project has no target `{}` in `{}`",
+                    run.name, run.target, run.unit
+                )
+            })?;
+        let action = if kind == TargetKind::Test {
+            ActionId::TEST
+        } else {
+            ActionId::RUN
+        };
+        let launch = Launch {
+            scope: Scope::Target {
+                unit: run.unit.clone(),
+                target: run.target.clone(),
+            },
+            arguments: run.arguments.clone(),
+            base: run.arguments.clone(),
+            run: Some(run.clone()),
+        };
+        Ok((action, launch))
+    }
+
+    /// Explains why Run cannot start now.
+    pub(super) fn run_available(&self) -> Result<(), String> {
+        let (action, launch) = self.run_request()?;
+        self.available_on(&action, &launch.scope)
+    }
+
+    /// Runs the active run configuration, or the selected target without one.
+    pub(super) fn run(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let (action, launch) = self.run_request().map_err(CommandError::Failed)?;
+        self.launch(&action, launch, cx)
+    }
+
+    /// What reruns the last test run of the active project: its failed
+    /// tests, the tests selected in Test Results, or all of it when nothing
+    /// is selected there. Chosen tests run in the narrowest scope that holds
+    /// only them, with the arguments the run had before any such choice, so
+    /// reruns of reruns do not pile up test names. A rerun keeps the run
+    /// configuration of the run.
+    pub(super) fn rerun_request(&self, failed: bool) -> Result<Launch, String> {
         let state = self.state.borrow();
         let run = (state.active.tests.as_ref()).ok_or("no tests have run in this project yet")?;
         let Some(selection) = run.rerun(failed)? else {
-            return Ok((run.scope.clone(), run.options.clone()));
+            return Ok(run.launch.clone());
         };
         let provider = (state.active.current.as_ref())
             .and_then(|session| session.provider.as_ref())
             .ok_or("this project has no build-tool provider")?;
-        let options = provider.select_tests(&run.base, &selection.scope, &selection.tests)?;
-        Ok((selection.scope, options))
+        let arguments =
+            provider.select_tests(&run.launch.base, &selection.scope, &selection.tests)?;
+        Ok(Launch {
+            scope: selection.scope,
+            arguments,
+            base: run.launch.base.clone(),
+            run: run.launch.run.clone(),
+        })
     }
 
     pub(super) fn rerun(
@@ -99,37 +167,89 @@ impl ProjectWorkspace {
         failed: bool,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let (scope, options) = self.rerun_request(failed).map_err(CommandError::Failed)?;
-        let base = (self.state.borrow().active.tests.as_ref())
-            .map(|run| run.base.clone())
-            .unwrap_or_default();
-        self.launch(&ActionId::TEST, scope, options, base, cx)
+        let launch = self.rerun_request(failed).map_err(CommandError::Failed)?;
+        self.launch(&ActionId::TEST, launch, cx)
     }
 
-    /// Plans `action` for `scope` with `options` and starts it. A test run
-    /// keeps `base`, the options before any choice of single tests.
+    /// The build configuration `launch` uses, with the environment values of
+    /// this machine, after checking it and the run configuration against
+    /// the project. `None` for projects without build configurations.
+    fn configuration_for(&self, launch: &Launch) -> Result<Option<BuildConfiguration>, String> {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let ProjectSession { project, provider } =
+            (session.current.as_ref()).ok_or("no project is open")?;
+        let configured = &session.configured;
+        let build = match launch.run.as_ref().and_then(|run| run.build.as_deref()) {
+            Some(name) => Some(configured.set.build(name).ok_or_else(|| {
+                format!("the build configuration `{name}` of this run no longer exists")
+            })?),
+            None => configured.active_build(),
+        };
+        if let Some(run) = &launch.run {
+            configured.set.check_run(run, project)?;
+        }
+        let Some(build) = build else {
+            return Ok(None);
+        };
+        configured
+            .set
+            .check_build(build, project, provider.as_deref(), &configured.facts)?;
+        Ok(Some(configured.effective_build(build)))
+    }
+
+    /// Plans `action` for `launch` with the build configuration in effect
+    /// and starts it. Every action starts here, so all of them use the
+    /// active build configuration the same way.
     fn launch(
         &self,
         action: &ActionId,
-        scope: Scope,
-        options: serde_json::Value,
-        base: serde_json::Value,
+        launch: Launch,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        self.available_on(action, &scope)
+        self.reload(cx);
+        self.available_on(action, &launch.scope)
             .map_err(CommandError::Failed)?;
-        let (project, provider) = {
+        let build = self
+            .configuration_for(&launch)
+            .map_err(CommandError::Failed)?;
+        let (project, provider, directory, mut environment, local, warning, facts) = {
             let state = self.state.borrow();
             let session = state
                 .active
                 .current
                 .as_ref()
                 .ok_or_else(|| CommandError::failed("no project is open"))?;
+            let configured = &state.active.configured;
+            let run = launch.run.as_ref();
+            let directory =
+                run.and_then(|run| configured.working_directory(run, &session.project.root));
+            if let Some(directory) = &directory
+                && !directory.is_dir()
+            {
+                return Err(CommandError::Failed(format!(
+                    "run configuration `{}`: working directory {} does not exist",
+                    run.map_or("", |run| run.name.as_str()),
+                    directory.display()
+                )));
+            }
+            let environment = run
+                .map(|run| configured.run_environment(run))
+                .unwrap_or_default();
+            let local = configured.local_names(
+                build.as_ref().map(|build| build.name.as_str()),
+                run.map(|run| run.name.as_str()),
+            );
             (
                 Arc::clone(&session.project),
                 Arc::clone(session.provider.as_ref().ok_or_else(|| {
                     CommandError::failed("this project has no build-tool provider")
                 })?),
+                directory,
+                environment,
+                local,
+                configured.error.clone(),
+                configured.facts.clone(),
             )
         };
         let definition = provider
@@ -137,10 +257,24 @@ impl ProjectWorkspace {
             .iter()
             .find(|definition| definition.id == action.as_str())
             .ok_or_else(|| CommandError::failed("provider does not declare this action"))?;
-        let spec = provider
-            .plan(&project, action, &scope, &options)
+        let request = Request {
+            action,
+            scope: &launch.scope,
+            arguments: &launch.arguments,
+            build: build.as_ref(),
+            working_directory: directory.as_deref(),
+            facts: &facts,
+        };
+        let mut spec = provider
+            .plan(&project, &request)
             .map_err(CommandError::Failed)?;
-        let target = Self::describe(&project, &scope);
+        if let Some(build) = &build {
+            let mut variables = build.environment.clone();
+            variables.append(&mut environment);
+            environment = variables;
+        }
+        spec.env.extend(environment);
+        let target = Self::describe(&project, &launch.scope);
         let testing = *action == ActionId::TEST;
 
         let generation = {
@@ -150,6 +284,7 @@ impl ProjectWorkspace {
         };
         let inbox = cx.services.inbox();
         let command_line = spec.command_line();
+        let shown = shown_command(&spec, &project.root, &local);
         let handle = task::spawn(&spec, move |event| {
             // Interpreting happens here, off the UI thread.
             let update = match event {
@@ -177,9 +312,22 @@ impl ProjectWorkspace {
             let session = &mut state.active;
             session.generation = generation;
             session.output.clear();
-            session
-                .output
-                .push(format!("> {command_line}"), Tone::Muted);
+            if let Some(warning) = warning {
+                session.output.push(warning, Tone::Warning);
+            }
+            let configuration = match (&build, &launch.run) {
+                (Some(build), Some(run)) => format!(
+                    "Configuration: {} (run configuration {})",
+                    build.name, run.name
+                ),
+                (Some(build), None) => format!("Configuration: {}", build.name),
+                (None, Some(run)) => format!("Run configuration: {}", run.name),
+                (None, None) => String::new(),
+            };
+            if !configuration.is_empty() {
+                session.output.push(configuration, Tone::Muted);
+            }
+            session.output.push(format!("> {shown}"), Tone::Muted);
             session.problems.clear();
             session.selected_problem = None;
             if testing {
@@ -187,9 +335,7 @@ impl ProjectWorkspace {
                     generation,
                     format!("{} {target}", definition.title),
                     command_line.clone(),
-                    scope,
-                    options,
-                    base,
+                    launch,
                 ));
             }
         }
@@ -336,6 +482,45 @@ impl ProjectWorkspace {
     }
 }
 
+/// What a launch runs: its scope, arguments and run configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Launch {
+    pub(crate) scope: Scope,
+    /// Program arguments for Run, test harness arguments for Test.
+    pub(crate) arguments: Vec<String>,
+    /// The arguments before single tests were chosen for a rerun.
+    pub(crate) base: Vec<String>,
+    /// The run configuration it came from, if any.
+    pub(crate) run: Option<RunConfiguration>,
+}
+
+/// The command line of `spec` as Build Output shows it: the working
+/// directory when it is not the project root, the variables it sets, and
+/// the program with its arguments. Values of the variables named in
+/// `local` stay on this machine and are not shown.
+pub(super) fn shown_command(
+    spec: &task::ProcessSpec,
+    root: &Path,
+    local: &BTreeSet<String>,
+) -> String {
+    let mut parts = Vec::new();
+    if spec.cwd != root {
+        parts.push(format!(
+            "cd {} &&",
+            task::shell_word(&spec.cwd.to_string_lossy())
+        ));
+    }
+    for (name, value) in &spec.env {
+        if local.contains(name) {
+            parts.push(format!("{name}=<value on this machine>"));
+        } else {
+            parts.push(format!("{name}={}", task::shell_word(value)));
+        }
+    }
+    parts.push(spec.command_line());
+    parts.join(" ")
+}
+
 /// One line describing how a task ended, e.g.
 /// `Build app: failed (exit code 101) after 1.2 s; 2 errors, 1 warning`.
 pub(super) fn summary(result: &TaskResult, problems: &[Diagnostic]) -> String {
@@ -367,4 +552,45 @@ pub(super) fn summary(result: &TaskResult, problems: &[Diagnostic]) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shown_command_splits_back_and_hides_values_of_this_machine() {
+        let mut spec = task::ProcessSpec::new("cargo", "/work/my data")
+            .args(["run", "--", "$HOME", "it's", "*"]);
+        spec.env.insert("GREETING".into(), "two words".into());
+        spec.env.insert("TOKEN".into(), "secret".into());
+        let local = BTreeSet::from(["TOKEN".to_owned()]);
+        let shown = shown_command(&spec, Path::new("/work"), &local);
+        assert!(!shown.contains("secret"), "{shown}");
+        assert_eq!(
+            shlex::split(&shown).unwrap(),
+            [
+                "cd",
+                "/work/my data",
+                "&&",
+                "GREETING=two words",
+                "TOKEN=<value",
+                "on",
+                "this",
+                "machine>",
+                "cargo",
+                "run",
+                "--",
+                "$HOME",
+                "it's",
+                "*"
+            ]
+        );
+        // In the project root no directory is shown.
+        let spec = task::ProcessSpec::new("cargo", "/work").args(["build"]);
+        assert_eq!(
+            shown_command(&spec, Path::new("/work"), &local),
+            "cargo build"
+        );
+    }
 }

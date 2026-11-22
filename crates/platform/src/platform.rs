@@ -435,6 +435,17 @@ impl Platform {
             })
     }
 
+    /// The values a choosing command can run with now, or `None` for a
+    /// command that is not a choice.
+    pub fn command_choices(&self, command: &CommandId) -> Option<Vec<crate::command::Choice>> {
+        let command = self.contributions.commands.get(command)?;
+        let list = command.choices.as_ref()?;
+        Some(list(
+            &self.shell,
+            &self.services.access(Some(&command.spec.owner)),
+        ))
+    }
+
     fn run_handler(
         &mut self,
         command: &CommandId,
@@ -631,6 +642,11 @@ impl Platform {
         self.shell.set_active_view(location, view.clone());
         self.save_if_changed();
         true
+    }
+
+    /// Closes the dialog opened by showing a view of [`ViewLocation::Dialog`].
+    pub fn close_dialog(&mut self) {
+        self.shell.close_dialog();
     }
 
     /// Activates an open document. A closed identity has no effect.

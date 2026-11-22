@@ -19,7 +19,7 @@ use retrowork_projects::{
 fn platform() -> Platform {
     let platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
-        .module(ProjectsModule)
+        .module(ProjectsModule::default())
         .module(FileFinderModule)
         .build();
     assert!(platform.modules().iter().all(|module| module.is_active()));

@@ -16,9 +16,11 @@ use retrowork_platform::{
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
-    ActionId, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN, COMMAND_STOP,
-    COMMAND_TEST, Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace,
-    ProjectsModule, Scope, Severity, TargetKind, VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE,
+    ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
+    COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
+    Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule,
+    Request, Scope, SettingField, Severity, TargetKind, VIEW_CONFIGURATIONS, VIEW_OUTPUT,
+    VIEW_TESTS, VIEW_TREE,
 };
 use semver::Version;
 
@@ -78,25 +80,42 @@ impl ProjectProvider for Isolated {
     ) -> Result<(), String> {
         self.0.availability(project, action, scope)
     }
-    fn plan(
-        &self,
-        project: &Project,
-        action: &ActionId,
-        scope: &Scope,
-        options: &serde_json::Value,
-    ) -> Result<ProcessSpec, String> {
-        self.0.plan(project, action, scope, options).map(isolate)
+    fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String> {
+        self.0.plan(project, request).map(isolate)
     }
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
         self.0.interpret(project, line)
     }
     fn select_tests(
         &self,
-        options: &serde_json::Value,
+        arguments: &[String],
         scope: &Scope,
         tests: &[String],
+    ) -> Result<Vec<String>, String> {
+        self.0.select_tests(arguments, scope, tests)
+    }
+    fn default_build_configurations(&self, project: &Project) -> Vec<BuildConfiguration> {
+        self.0.default_build_configurations(project)
+    }
+    fn configuration_facts(
+        &self,
+        project: &Project,
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
     ) -> Result<serde_json::Value, String> {
-        self.0.select_tests(options, scope, tests)
+        self.0
+            .configuration_facts(project, &mut |spec| query(&isolate(spec.clone())))
+    }
+    fn build_settings(&self, project: &Project, facts: &serde_json::Value) -> Vec<SettingField> {
+        self.0.build_settings(project, facts)
+    }
+    fn check_build_configuration(
+        &self,
+        project: &Project,
+        facts: &serde_json::Value,
+        configuration: &BuildConfiguration,
+    ) -> Result<(), String> {
+        self.0
+            .check_build_configuration(project, facts, configuration)
     }
 }
 
@@ -109,9 +128,7 @@ impl Module for IsolatedCargo {
     }
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.require_service::<ProjectRegistry>()?
-            .register(cx, Arc::new(Isolated(CargoProvider)))?;
-        // The real module's view, which finds the provider by its id.
-        retrowork_cargo::CargoModule::contribute_view(cx)
+            .register(cx, Arc::new(Isolated(CargoProvider)))
     }
 }
 
@@ -162,7 +179,7 @@ fn workspace(platform: &Platform) -> std::rc::Rc<ProjectWorkspace> {
 fn opened(directory: &Path) -> Platform {
     let mut platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
-        .module(ProjectsModule)
+        .module(ProjectsModule::default())
         .module(IsolatedCargo)
         .build();
     platform
@@ -255,8 +272,11 @@ fn build_run_and_test_report_their_outcome() {
         "{header}\n{lines:#?}"
     );
     assert_eq!(
-        lines[0],
-        "> cargo build --message-format=json --color never"
+        lines[..2],
+        [
+            "Configuration: Debug",
+            "> CARGO_NET_OFFLINE=true cargo build --profile=dev --message-format=json --color never"
+        ]
     );
     assert!(
         lines.iter().any(|line| line.contains("Finished")),
@@ -426,7 +446,7 @@ fn labels(platform: &Platform, view: &str) -> Vec<String> {
 fn configure(platform: &mut Platform, event: ViewEvent) -> Result<(), String> {
     platform
         .view_event(
-            &ViewTarget::View(ViewId::literal(retrowork_cargo::VIEW_CONFIGURATION)),
+            &ViewTarget::View(ViewId::literal(VIEW_CONFIGURATIONS)),
             event,
         )
         .map_err(|error| error.to_string())
@@ -441,6 +461,15 @@ fn type_into(platform: &mut Platform, item: &str, text: &str) -> Result<(), Stri
     configure(platform, ViewEvent::InputSubmitted(text.into()))
 }
 
+fn select_configuration(platform: &mut Platform, command: &str, name: serde_json::Value) {
+    platform
+        .execute(
+            &CommandId::new(command).unwrap(),
+            Some(&serde_json::json!({ "name": name })),
+        )
+        .unwrap();
+}
+
 fn select_test(platform: &mut Platform, event: ViewEvent) -> Result<(), String> {
     platform
         .view_event(&ViewTarget::View(ViewId::literal(VIEW_TESTS)), event)
@@ -448,145 +477,159 @@ fn select_test(platform: &mut Platform, event: ViewEvent) -> Result<(), String> 
 }
 
 #[test]
-fn the_cargo_view_configures_target_profile_features_and_arguments() {
+fn build_configurations_shape_every_cargo_action() {
     let (_keep, root) = fixture("workspace");
+    let manifests: Vec<(PathBuf, Vec<u8>)> = ["Cargo.toml", "checks/Cargo.toml"]
+        .map(|path| (root.join(path), fs::read(root.join(path)).unwrap()))
+        .to_vec();
     let mut platform = opened(&root);
-    let shown = labels(&platform, retrowork_cargo::VIEW_CONFIGURATION);
+    let shown = labels(&platform, VIEW_CONFIGURATIONS);
     for label in [
-        "(x) Whole project (default members)",
-        "( ) All workspace members (--workspace)",
-        "( ) package checks",
-        "( ) slow: test waits",
-        "(x) dev (debug build)",
-        "( ) custom: type its name above",
+        "Debug (active)",
+        "Release",
+        "Profile: dev  [shared]",
+        "(x) dev",
+        "( ) profiling",
+        "Features: (none)  [shared]",
         "[ ] checks/fixed",
-        "Program arguments (Run): (none)",
-        "Build: cargo build --message-format=json --color never",
+        "[ ] All features  [shared]",
+        "Target triple: (none)  [shared]",
+        "Environment on this machine: (none)  [this machine]",
+        "(x) Selected target in Projects (default)",
     ] {
         assert!(shown.contains(&label.to_owned()), "{label}: {shown:#?}");
     }
 
-    choose(&mut platform, "scope:workspace");
-    assert_eq!(workspace(&platform).scope(), Scope::Project);
-    let shown = labels(&platform, retrowork_cargo::VIEW_CONFIGURATION);
-    assert!(
-        shown.contains(
-            &"Build: cargo build --workspace --message-format=json --color never".to_owned()
-        ),
-        "{shown:#?}"
-    );
-    assert!(shown.contains(&"Run: cargo run --message-format=json --color never".to_owned()));
-
-    choose(&mut platform, "scope:unit:checks");
-    assert_eq!(workspace(&platform).scope(), Scope::Unit("checks".into()));
-    choose(&mut platform, "feature:checks/fixed");
-    choose(&mut platform, "profile:release");
-    type_into(
-        &mut platform,
-        "arguments:test",
-        "answer_is_positive --show-output",
-    )
-    .unwrap();
-    assert_eq!(
-        platform.shell().status(),
-        "Cargo: test arguments answer_is_positive --show-output"
-    );
-    let shown = labels(&platform, retrowork_cargo::VIEW_CONFIGURATION);
-    for label in [
-        "(x) package checks",
-        "(x) release (--release)",
-        "[x] checks/fixed",
-        "Test arguments (Test): answer_is_positive --show-output",
-        "Run: not available: package `checks` has no binary to run; select an example explicitly",
-    ] {
-        assert!(shown.contains(&label.to_owned()), "{label}: {shown:#?}");
-    }
-
-    // The toolbar, menu and shortcut commands use the configuration.
+    // Release with the feature that fixes `checks` makes its tests pass.
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "Release".into());
+    choose(&mut platform, "b/Release/set/features/0");
+    type_into(&mut platform, "b/Release/set/cargo-arguments", "--offline").unwrap();
+    select(&mut platform, "unit:checks");
     let (header, lines) = act(&mut platform, COMMAND_TEST);
     assert!(
         header.starts_with("Test checks: succeeded"),
         "{header}\n{lines:#?}"
     );
     assert_eq!(
-        lines[0],
-        "> cargo test -p checks --release --features=checks/fixed --message-format=json --color never -- answer_is_positive --show-output"
-    );
-    let results = labels(&platform, VIEW_TESTS);
-    assert_eq!(
-        results[..4],
+        lines[..2],
         [
-            "Test checks: succeeded; 1 passed, 0 failed, 0 ignored",
-            "cargo test -p checks --release --features=checks/fixed --message-format=json --color never -- answer_is_positive --show-output",
-            "unittests src/lib.rs (checks): 1 passed, 0 failed, 0 ignored",
-            "passed  tests::answer_is_positive",
-        ],
-        "{results:#?}"
+            "Configuration: Release",
+            "> CARGO_NET_OFFLINE=true cargo test -p checks --release --features=checks/fixed --offline --message-format=json --color never"
+        ]
+    );
+    let config = fs::read_to_string(root.join(".retrowork/project.toml")).unwrap();
+    assert!(config.contains("features = [\"checks/fixed\"]"), "{config}");
+
+    // A custom profile from the workspace manifest and the host's target triple.
+    choose(&mut platform, "b/Debug/set/profile/2");
+    let host = String::from_utf8(
+        std::process::Command::new("rustc")
+            .args(["--print", "host-tuple"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    type_into(&mut platform, "b/Debug/set/target", host.trim()).unwrap();
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "Debug".into());
+    let (header, lines) = act(&mut platform, COMMAND_BUILD);
+    assert!(header.contains("succeeded"), "{header}\n{lines:#?}");
+    assert_eq!(
+        lines[1],
+        format!(
+            "> CARGO_NET_OFFLINE=true cargo build -p checks --profile=profiling --target={} --message-format=json --color never",
+            host.trim()
+        )
     );
 
-    // A custom profile replaces release; typed program arguments reach the program.
-    type_into(&mut platform, "profile:custom", "dev").unwrap();
-    choose(&mut platform, "scope:target:slow:bin:slow");
-    assert!(
-        labels(&platform, retrowork_cargo::VIEW_CONFIGURATION)
-            .contains(&"[x] checks/fixed".to_owned())
+    // Invalid values are refused with the configuration's name and reason.
+    for (item, text, reason) in [
+        (
+            "b/Debug/set/target",
+            "mips-unknown-nowhere",
+            "build configuration `Debug`: unknown target triple `mips-unknown-nowhere`",
+        ),
+        (
+            "b/Debug/set/cargo-arguments",
+            "\"unclosed",
+            "unclosed quote",
+        ),
+    ] {
+        let error = type_into(&mut platform, item, text).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+
+    // A run configuration launches its target with arguments, environment
+    // and working directory, using the build configuration it pins.
+    select(&mut platform, "target:slow:bin:slow");
+    type_into(&mut platform, "r-new", "slow with arguments").unwrap();
+    type_into(
+        &mut platform,
+        "r/slow with arguments/arguments",
+        r#"--greeting "two words""#,
+    )
+    .unwrap();
+    type_into(&mut platform, "r/slow with arguments/directory", "slow").unwrap();
+    type_into(
+        &mut platform,
+        "r/slow with arguments/local-env",
+        "SLOW_GREETING=secret",
+    )
+    .unwrap();
+    choose(&mut platform, "r/slow with arguments/build/1");
+    // Cargo refuses features of packages the launched one does not use.
+    choose(&mut platform, "b/Release/set/features/0");
+    select_configuration(
+        &mut platform,
+        COMMAND_SELECT_RUN,
+        "slow with arguments".into(),
     );
-    choose(&mut platform, "feature:checks/fixed");
-    type_into(&mut platform, "arguments:run", r#"--greeting "two words""#).unwrap();
+    select(&mut platform, "unit:app");
     platform
         .execute(&CommandId::literal(COMMAND_RUN), None)
         .unwrap();
     settle(
         &mut platform,
-        "the program prints its arguments",
+        "the program prints its settings",
         Duration::from_secs(180),
-        |platform| match platform.view_content(&ViewId::literal(VIEW_OUTPUT)) {
-            Some(ViewContent::Text(text)) => text
-                .lines
-                .iter()
-                .any(|line| line.text == "arguments: --greeting | two words"),
-            _ => false,
+        |platform| {
+            let lines = output(platform);
+            [
+                "arguments: --greeting | two words",
+                "greeting: secret",
+                "directory: slow",
+            ]
+            .iter()
+            .all(|line| lines.contains(&(*line).to_owned()))
         },
     );
     let (header, lines) = act(&mut platform, COMMAND_STOP);
     assert!(header.starts_with("Run bin slow: cancelled"), "{header}");
     assert_eq!(
-        lines[0],
-        "> cargo run -p slow --bin slow --profile=dev --message-format=json --color never -- --greeting 'two words'"
+        lines[..2],
+        [
+            "Configuration: Release (run configuration slow with arguments)".to_owned(),
+            format!(
+                "> cd {} && CARGO_NET_OFFLINE=true SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --release --offline --message-format=json --color never --manifest-path={} -- --greeting 'two words'",
+                root.join("slow").display(),
+                root.join("Cargo.toml").display()
+            )
+        ]
     );
+    let config = fs::read_to_string(root.join(".retrowork/project.toml")).unwrap();
+    assert!(!config.contains("secret"), "{config}");
 
-    // Invalid input is refused with a reason and changes nothing.
-    for (item, text, reason) in [
-        ("arguments:run", "\"unclosed", "unclosed quote"),
-        ("profile:custom", "--bad", "invalid Cargo profile"),
-        ("profile:dev", "x", "select Program arguments"),
-    ] {
-        let error = type_into(&mut platform, item, text).unwrap_err();
-        assert!(error.contains(reason), "{error}");
+    // Cargo manifests are never rewritten.
+    for (path, bytes) in manifests {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
     }
-    for (item, reason) in [
-        ("arguments:test", "type the arguments"),
-        ("feature:app/missing", "declares no feature"),
-        ("scope:unit:ghost", "no longer exists"),
-        ("scope:target:ghost:bin:x", "no longer exists"),
-        ("scope:target", "no longer exists"),
-        ("scope:target:slow:bin:ghost", "has no target"),
-    ] {
-        let error = configure(&mut platform, ViewEvent::TreeActivate(item.into())).unwrap_err();
-        assert!(error.contains(reason), "{item}: {error}");
+}
+
+fn output(platform: &Platform) -> Vec<String> {
+    match platform.view_content(&ViewId::literal(VIEW_OUTPUT)) {
+        Some(ViewContent::Text(text)) => text.lines.iter().map(|line| line.text.clone()).collect(),
+        _ => Vec::new(),
     }
-    choose(&mut platform, "profile:dev");
-    let error = configure(
-        &mut platform,
-        ViewEvent::TreeActivate("profile:custom".into()),
-    )
-    .unwrap_err();
-    assert!(error.contains("type the profile name"), "{error}");
-    // Folders collapse; headings and command lines are not choices.
-    configure(&mut platform, ViewEvent::TreeToggle("features".into())).unwrap();
-    choose(&mut platform, "commands");
-    configure(&mut platform, ViewEvent::TreeToggle("features".into())).unwrap();
-    configure(&mut platform, ViewEvent::RowSelect(0)).unwrap();
 }
 
 /// The id of the first node of a tree view whose label starts with `prefix`.
@@ -637,7 +680,7 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
         results[..3],
         [
             "Test checks: failed (exit code 101); 1 passed, 1 failed, 0 ignored",
-            "cargo test -p checks --message-format=json --color never",
+            "cargo test -p checks --profile=dev --message-format=json --color never",
             "unittests src/lib.rs (checks): 1 passed, 1 failed, 0 ignored",
         ],
         "{results:#?}"
@@ -671,7 +714,7 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
     let results = rerun(&mut platform, COMMAND_RERUN_FAILED);
     assert_eq!(
         results[1],
-        "cargo test -p checks --lib --message-format=json --color never -- tests::answer_is_forty_two --exact"
+        "cargo test -p checks --lib --profile=dev --message-format=json --color never -- tests::answer_is_forty_two --exact"
     );
     assert!(
         results[0].starts_with("Test lib checks: failed (exit code 101); 0 passed, 1 failed"),
@@ -682,12 +725,12 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
     let results = rerun(&mut platform, COMMAND_RERUN_TESTS);
     assert_eq!(
         results[1],
-        "cargo test -p checks --lib --message-format=json --color never -- tests::answer_is_forty_two --exact"
+        "cargo test -p checks --lib --profile=dev --message-format=json --color never -- tests::answer_is_forty_two --exact"
     );
 
     // With the feature that fixes it, the whole package passes.
-    choose(&mut platform, "scope:unit:checks");
-    choose(&mut platform, "feature:checks/fixed");
+    select(&mut platform, "unit:checks");
+    choose(&mut platform, "b/Debug/set/features/0");
     let results = rerun(&mut platform, COMMAND_TEST);
     assert!(
         results[0].starts_with("Test checks: succeeded; 2 passed, 0 failed, 0 ignored"),
@@ -757,7 +800,7 @@ fn rerunning_failures_replaces_the_run_filters() {
     let results = rerun(&mut platform, COMMAND_RERUN_FAILED);
     assert_eq!(
         results[1],
-        "cargo test -p checks --lib --message-format=json --color never -- --exact tests::answer_is_forty_two"
+        "cargo test -p checks --lib --profile=dev --message-format=json --color never -- --exact tests::answer_is_forty_two"
     );
     assert!(
         results[0].starts_with("Test lib checks: failed (exit code 101); 0 passed, 1 failed"),
@@ -823,7 +866,7 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
     let results = rerun(&mut platform, COMMAND_RERUN_TESTS);
     assert_eq!(
         results[1],
-        "cargo test -p alpha --test second --message-format=json --color never -- smoke --exact"
+        "cargo test -p alpha --test second --profile=dev --message-format=json --color never -- smoke --exact"
     );
     let suites: Vec<&String> = results
         .iter()
@@ -855,4 +898,177 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
     );
     assert!(!workspace(&platform).is_running());
     assert_eq!(labels(&platform, VIEW_TESTS), before);
+}
+
+#[test]
+fn hand_edited_configurations_are_checked_against_cargo_metadata() {
+    let (_keep, root) = fixture("workspace");
+    let config = root.join(".retrowork/project.toml");
+    let valid = fs::read_to_string(&config).unwrap();
+    let invalid = [
+        (
+            "[[build]]\nname = \"Odd\"\nprofile = \"fastest\"\n",
+            "build configuration `Odd`: unknown profile `fastest`",
+        ),
+        (
+            "[[build]]\nname = \"Odd\"\nfeatures = [\"checks/missing\"]\n",
+            "build configuration `Odd`: unknown feature `checks/missing`; no package declares it",
+        ),
+        (
+            "[[build]]\nname = \"Odd\"\ntarget = \"mips-unknown-nowhere\"\n",
+            "build configuration `Odd`: unknown target triple `mips-unknown-nowhere`",
+        ),
+        (
+            "[[build]]\nname = \"Odd\"\n[[run]]\nname = \"Gone\"\nunit = \"app\"\ntarget = \"bin:gone\"\n",
+            "run configuration `Gone`: the project has no target `bin:gone` in `app`",
+        ),
+    ];
+    // A project whose file is invalid opens with Debug and Release and says why.
+    for (text, reason) in &invalid {
+        fs::write(&config, format!("{valid}{text}")).unwrap();
+        let platform = opened(&root);
+        let output = platform.shell().output().lines();
+        assert!(
+            output.iter().any(|line| line.text.contains(reason)),
+            "{reason}: {output:?}"
+        );
+        let names: Vec<String> = workspace(&platform)
+            .build_configuration()
+            .into_iter()
+            .map(|build| build.name)
+            .collect();
+        assert_eq!(names, ["Debug"]);
+    }
+    // A file that turns invalid while open keeps the last valid set, and
+    // the reason is reported before the build starts.
+    fs::write(&config, &valid).unwrap();
+    let mut platform = opened(&root);
+    fs::write(&config, format!("{valid}{}", invalid[0].0)).unwrap();
+    let (header, lines) = act(&mut platform, COMMAND_BUILD);
+    assert!(header.contains("succeeded"), "{header}");
+    assert!(lines[0].contains(invalid[0].1), "{lines:#?}");
+    assert_eq!(lines[1], "Configuration: Debug");
+}
+
+#[test]
+fn a_test_run_configuration_starts_the_tests_in_its_working_directory() {
+    let (_keep, root) = fixture("directories");
+    let mut platform = opened(&root);
+    // Without a run configuration, tests start in the package folder as
+    // before, where `input.txt` is missing, through the workspace's own
+    // `cfg(unix)` runner.
+    select(&mut platform, "target:directories:test:files");
+    let (header, lines) = act(&mut platform, COMMAND_TEST);
+    assert!(header.contains("failed"), "{header}\n{lines:#?}");
+    for part in ["input.txt in the working directory", "user runner: yes"] {
+        assert!(
+            lines.iter().any(|line| line.contains(part)),
+            "{part}: {lines:#?}"
+        );
+    }
+    // A run configuration of the test with the `data` directory passes. Its
+    // runner, set for the host's target triple, takes the place of the
+    // workspace's runner for this run instead of conflicting with it.
+    type_into(&mut platform, "r-new", "files in data").unwrap();
+    type_into(&mut platform, "r/files in data/directory", "data").unwrap();
+    type_into(&mut platform, "r/files in data/arguments", "--nocapture").unwrap();
+    select_configuration(&mut platform, COMMAND_SELECT_RUN, "files in data".into());
+    // A target chosen only in Cargo's configuration does not move the tests
+    // away from the runner: the command names the host's triple.
+    let version = std::process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .unwrap();
+    let host = String::from_utf8(version.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
+        .unwrap();
+    let other = if host == "i686-unknown-linux-gnu" {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "i686-unknown-linux-gnu"
+    };
+    let cargo_config = root.join(".cargo/config.toml");
+    let mut text = fs::read_to_string(&cargo_config).unwrap();
+    text.push_str(&format!("\n[build]\ntarget = \"{other}\"\n"));
+    fs::write(&cargo_config, text).unwrap();
+    let (header, lines) = act(&mut platform, COMMAND_RUN);
+    assert!(
+        header.starts_with("Test test files: succeeded"),
+        "{header}\n{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "user runner: none"),
+        "{lines:#?}"
+    );
+    let shown = lines[1].strip_prefix("> ").unwrap();
+    let runner = format!(
+        r#"--config=target."{host}".runner=["env","-C","{}"]"#,
+        root.join("data").display()
+    );
+    assert_eq!(
+        shlex::split(shown).unwrap(),
+        [
+            "CARGO_NET_OFFLINE=true",
+            "cargo",
+            "test",
+            "-p",
+            "directories",
+            "--test",
+            "files",
+            "--profile=dev",
+            "--message-format=json",
+            "--color",
+            "never",
+            &format!("--target={host}"),
+            &runner,
+            "--",
+            "--nocapture",
+        ]
+    );
+}
+
+#[test]
+fn cargo_arguments_cannot_override_the_settings_before_anything_runs() {
+    let (_keep, root) = fixture("workspace");
+    let config = root.join(".retrowork/project.toml");
+    let valid = fs::read_to_string(&config).unwrap();
+    let mut platform = opened(&root);
+    fs::write(
+        &config,
+        format!("{valid}[[build]]\nname = \"Debug\"\nprofile = \"dev\"\ncargo-arguments = [\"--profile=missing\"]\n"),
+    )
+    .unwrap();
+    let mark = platform.shell().trace().last_seq();
+    let (header, lines) = act(&mut platform, COMMAND_BUILD);
+    // The reason is reported first and the last valid Debug builds.
+    assert!(
+        lines[0].contains(
+            "build configuration `Debug`: Cargo argument `--profile=missing` sets `--profile`; use the Profile setting"
+        ),
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lines[2],
+        "> CARGO_NET_OFFLINE=true cargo build --profile=dev --message-format=json --color never"
+    );
+    assert!(header.contains("succeeded"), "{header}");
+    let kinds: Vec<String> = (platform.shell().trace().since(mark).into_iter())
+        .map(|event| event.kind)
+        .filter(|kind| kind == "configuration.invalid" || kind == "task.started")
+        .collect();
+    assert_eq!(kinds, ["configuration.invalid", "task.started"]);
+    // The dialog refuses the same argument without running anything.
+    fs::write(&config, &valid).unwrap();
+    let mark = platform.shell().trace().last_seq();
+    let error = type_into(&mut platform, "b/Debug/set/cargo-arguments", "--release").unwrap_err();
+    assert!(
+        error.contains("build configuration `Debug`: Cargo argument `--release` sets `--release`"),
+        "{error}"
+    );
+    assert!(
+        (platform.shell().trace().since(mark).iter()).all(|event| event.kind != "task.started")
+    );
+    type_into(&mut platform, "b/Debug/set/cargo-arguments", "-j 2").unwrap();
 }

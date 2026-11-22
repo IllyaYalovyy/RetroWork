@@ -17,10 +17,12 @@ use retrowork_platform::{
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
-    ActionId, COMMAND_BUILD, COMMAND_OPEN, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN,
-    COMMAND_STOP, COMMAND_TEST, Diagnostic, Interpretation, Location, MAX_OUTPUT_LINES, Project,
-    ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Scope, Severity, Target,
-    TargetKind, TestEvent, TestOutcome, Unit, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE,
+    ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_CLOSE, COMMAND_EDIT_CONFIGURATIONS,
+    COMMAND_OPEN, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN, COMMAND_SELECT_BUILD,
+    COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST, Diagnostic, Interpretation, Location,
+    MAX_OUTPUT_LINES, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule,
+    Request, Scope, SettingField, SettingKind, Severity, Target, TargetKind, TestEvent,
+    TestOutcome, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE,
 };
 use semver::Version;
 
@@ -28,8 +30,10 @@ use semver::Version;
 /// file names a target as `<kind> <name>`. Actions run `<action>.sh` with the
 /// scope as its argument. Output lines `E <file>:<line> <message>` and
 /// `W …` are diagnostics; `PASS <test>`, `FAIL <test> <file>:<line>`,
-/// `failures:` and `OUT <test>` are test events. It cannot select single tests. The option
-/// `program` replaces the shell that runs the scripts.
+/// `failures:` and `OUT <test>` are test events. It cannot select single tests. An
+/// argument `program=<path>` replaces the shell that runs the scripts. Build
+/// configurations hold a `speed`, one of those `/bin/echo` lists; `slow` is
+/// given to the script as an argument after the scope.
 struct FakeProvider;
 
 impl ProjectProvider for FakeProvider {
@@ -60,6 +64,7 @@ impl ProjectProvider for FakeProvider {
                 let kind = match kind {
                     "bin" => TargetKind::Binary,
                     "lib" => TargetKind::Library,
+                    "test" => TargetKind::Test,
                     other => return Err(format!("unknown kind `{other}`")),
                 };
                 Ok(Target {
@@ -106,13 +111,68 @@ impl ProjectProvider for FakeProvider {
         }
         Ok(())
     }
-    fn plan(
+    fn default_build_configurations(&self, _: &Project) -> Vec<BuildConfiguration> {
+        ["fast", "slow"]
+            .map(|speed| BuildConfiguration {
+                name: speed.to_uppercase(),
+                environment: Default::default(),
+                settings: serde_json::json!({ "speed": speed })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .to_vec()
+    }
+    fn build_settings(&self, _: &Project, facts: &serde_json::Value) -> Vec<SettingField> {
+        let field = |key: &str, kind| SettingField {
+            key: key.into(),
+            label: key.to_uppercase(),
+            kind,
+        };
+        let speeds = serde_json::from_value(facts["speeds"].clone()).unwrap();
+        vec![
+            field("speed", SettingKind::OneOf(speeds)),
+            field("tags", SettingKind::AnyOf(vec!["a".into(), "b".into()])),
+            field("verbose", SettingKind::Flag),
+            field("label", SettingKind::Text),
+            field("flags", SettingKind::Words),
+        ]
+    }
+    fn configuration_facts(
         &self,
         project: &Project,
-        action: &ActionId,
-        scope: &Scope,
-        options: &serde_json::Value,
-    ) -> Result<ProcessSpec, String> {
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Result<serde_json::Value, String> {
+        let speeds = query(&ProcessSpec::new("/bin/echo", &project.root).args(["fast slow"]))?;
+        let speeds: Vec<&str> = speeds.stdout.split_whitespace().collect();
+        Ok(serde_json::json!({ "speeds": speeds }))
+    }
+    fn check_build_configuration(
+        &self,
+        _: &Project,
+        facts: &serde_json::Value,
+        configuration: &BuildConfiguration,
+    ) -> Result<(), String> {
+        let speed = &configuration.settings["speed"];
+        let known = facts["speeds"].as_array().unwrap();
+        if !known.contains(speed) {
+            return Err(format!("unknown speed {speed}"));
+        }
+        Ok(())
+    }
+    fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String> {
+        let Request {
+            action,
+            scope,
+            arguments,
+            build,
+            working_directory,
+            facts,
+        } = *request;
+        // Projects hands back the facts read when the project opened.
+        if facts["speeds"].as_array().is_none() {
+            return Err("the facts of the project are missing".into());
+        }
         let scope = match scope {
             Scope::Project => "project".to_owned(),
             Scope::Unit(unit) => format!("unit-{unit}"),
@@ -133,9 +193,23 @@ impl ProjectProvider for FakeProvider {
                 format!("target-{name}")
             }
         };
-        let script = format!("{}.sh", action.as_str());
-        let program = options["program"].as_str().unwrap_or("/bin/sh");
-        Ok(ProcessSpec::new(program, &project.root).args([script, scope]))
+        let mut script = format!("{}.sh", action.as_str());
+        if working_directory.is_some() {
+            script = project.root.join(script).display().to_string();
+        }
+        let program = (arguments.iter())
+            .find_map(|argument| argument.strip_prefix("program="))
+            .unwrap_or("/bin/sh");
+        let slow = build.is_some_and(|build| build.settings["speed"] == "slow");
+        let directory = working_directory.unwrap_or(&project.root);
+        Ok(ProcessSpec::new(program, directory)
+            .args([script, scope])
+            .args(slow.then_some("slow"))
+            .args(
+                arguments
+                    .iter()
+                    .filter(|argument| !argument.starts_with("program=")),
+            ))
     }
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
         let mut items = vec![Interpretation::Line {
@@ -205,7 +279,7 @@ impl Module for FakeModule {
 fn platform() -> Platform {
     let platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
-        .module(ProjectsModule)
+        .module(ProjectsModule::default())
         .module(FakeModule)
         .build();
     assert!(platform.modules().iter().all(|module| module.is_active()));
@@ -452,6 +526,7 @@ fn a_successful_build_streams_output_and_reports_success() {
     // Lines of the two streams come through separate pipes, so only the
     // order within each stream is defined.
     let mut lines = lines(&platform);
+    assert_eq!(lines.remove(0), "Configuration: FAST");
     assert_eq!(lines.remove(0), "> /bin/sh build.sh project");
     lines.sort();
     assert_eq!(lines, ["building project", "progress"]);
@@ -631,7 +706,7 @@ fn the_selected_tree_node_decides_the_scope() {
     .unwrap();
     execute(&mut platform, COMMAND_TEST).unwrap();
     finish(&mut platform);
-    assert_eq!(lines(&platform)[1], "testing target-tool");
+    assert_eq!(lines(&platform)[2], "testing target-tool");
     assert!(header(&platform).starts_with("Test bin tool: succeeded"));
 
     // Clicking a folder toggles it and also selects it.
@@ -644,7 +719,7 @@ fn the_selected_tree_node_decides_the_scope() {
     );
     execute(&mut platform, COMMAND_BUILD).unwrap();
     finish(&mut platform);
-    assert_eq!(lines(&platform)[1], "building unit-core");
+    assert_eq!(lines(&platform)[2], "building unit-core");
     tree_event(&mut platform, ViewEvent::TreeToggle("p1/unit:core".into())).unwrap();
     assert!(
         tree(&platform)
@@ -746,7 +821,7 @@ fn output_keeps_only_the_newest_lines() {
     assert_eq!(lines[0], "line-15000");
     let header = header(&platform);
     assert!(
-        header.ends_with(" (15001 earlier lines not kept)"),
+        header.ends_with(" (15002 earlier lines not kept)"),
         "{header}"
     );
 }
@@ -764,7 +839,11 @@ fn a_new_task_starts_with_empty_output_and_problems() {
     assert!(workspace(&platform).problems().is_empty());
     assert_eq!(
         lines(&platform),
-        ["> /bin/sh test.sh project", "testing project"]
+        [
+            "Configuration: FAST",
+            "> /bin/sh test.sh project",
+            "testing project"
+        ]
     );
 }
 
@@ -1221,34 +1300,15 @@ fn test_labels(platform: &Platform) -> Vec<String> {
 }
 
 #[test]
-fn actions_use_configured_options_and_a_scope_chosen_outside_the_tree() {
+fn a_scope_can_be_chosen_outside_the_tree() {
     let directory = project("echo ok\n");
     let mut platform = platform();
     let workspace = workspace(&platform);
-    assert_eq!(
-        workspace.configure(ActionId::BUILD, serde_json::json!({})),
-        Err("no project is open".into())
-    );
     assert_eq!(
         workspace.set_scope(Scope::Project),
         Err("no project is open".into())
     );
     open(&mut platform, directory.path());
-    assert_eq!(
-        workspace.configuration(&ActionId::TEST),
-        serde_json::Value::Null
-    );
-    workspace
-        .configure(ActionId::TEST, serde_json::json!({"fast": true}))
-        .unwrap();
-    assert_eq!(
-        workspace.configuration(&ActionId::TEST),
-        serde_json::json!({"fast": true})
-    );
-    assert_eq!(
-        workspace.configuration(&ActionId::BUILD),
-        serde_json::Value::Null
-    );
 
     for (scope, node) in [
         (Scope::Unit("core".into()), "p1/unit:core"),
@@ -1424,7 +1484,7 @@ fn a_tool_that_cannot_start_keeps_the_last_test_results() {
         "{results:?}"
     );
 
-    let missing = serde_json::json!({"program": "/nonexistent/retrowork-tool"});
+    let missing = serde_json::json!({"arguments": ["program=/nonexistent/retrowork-tool"]});
     let error = platform
         .execute(&command(COMMAND_TEST), Some(&missing))
         .unwrap_err();
@@ -1434,4 +1494,753 @@ fn a_tool_that_cannot_start_keeps_the_last_test_results() {
     assert_eq!(lines(&platform), output);
     let error = execute(&mut platform, COMMAND_STOP).unwrap_err();
     assert!(error.to_string().contains("nothing is running"), "{error}");
+}
+
+/// A platform that keeps the local state of projects under `local`, with a
+/// module that counts configuration changes.
+fn platform_with_local_state(local: &Path) -> (Platform, Rc<std::cell::Cell<usize>>) {
+    struct Observer(Rc<std::cell::Cell<usize>>);
+    impl Module for Observer {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.observer", "Observer", Version::new(1, 0, 0))
+                .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+        }
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            let count = Rc::clone(&self.0);
+            cx.require_service::<ProjectWorkspace>()?
+                .observe_configurations(cx, Rc::new(move |_| count.set(count.get() + 1)))
+        }
+    }
+    let count = Rc::new(std::cell::Cell::new(0));
+    let platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::with_local_state(Some(local.to_owned())))
+        .module(FakeModule)
+        .module(Observer(Rc::clone(&count)))
+        .build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    (platform, count)
+}
+
+fn choices(platform: &Platform, id: &str) -> Vec<(String, bool)> {
+    platform
+        .command_choices(&command(id))
+        .unwrap()
+        .into_iter()
+        .map(|choice| (choice.label, choice.selected))
+        .collect()
+}
+
+fn select_configuration(
+    platform: &mut Platform,
+    id: &str,
+    name: serde_json::Value,
+) -> Result<(), CommandError> {
+    platform.execute(&command(id), Some(&serde_json::json!({ "name": name })))
+}
+
+fn dialog(platform: &mut Platform, event: ViewEvent) -> Result<(), String> {
+    platform
+        .view_event(&view(VIEW_CONFIGURATIONS), event)
+        .map_err(|error| error.to_string())
+}
+
+fn activate(platform: &mut Platform, item: &str) -> Result<(), String> {
+    dialog(platform, ViewEvent::TreeActivate(item.into()))
+}
+
+fn type_into(platform: &mut Platform, item: &str, text: &str) -> Result<(), String> {
+    dialog(platform, ViewEvent::TreeSelect(item.into()))?;
+    dialog(platform, ViewEvent::InputSubmitted(text.into()))
+}
+
+/// Every label of the configurations dialog, depth first.
+fn dialog_labels(platform: &Platform) -> Vec<String> {
+    fn walk(nodes: &[retrowork_platform::TreeNode], out: &mut Vec<String>) {
+        for node in nodes {
+            out.push(node.label.clone());
+            walk(&node.children, out);
+        }
+    }
+    let Some(ViewContent::Tree(tree)) =
+        platform.view_content(&ViewId::literal(VIEW_CONFIGURATIONS))
+    else {
+        panic!("the dialog is not a tree");
+    };
+    let mut out = Vec::new();
+    walk(&tree.roots, &mut out);
+    out
+}
+
+fn shared_file(directory: &Path) -> String {
+    fs::read_to_string(directory.join(".retrowork/project.toml")).unwrap()
+}
+
+#[test]
+fn the_active_build_configuration_decides_every_action_and_is_kept_locally() {
+    let directory = project("echo \"building $1 $2\"\n");
+    let local = tempfile::tempdir().unwrap();
+    let (mut platform, changes) = platform_with_local_state(local.path());
+    // Without a project nothing can be chosen.
+    for id in [
+        COMMAND_SELECT_BUILD,
+        COMMAND_SELECT_RUN,
+        COMMAND_EDIT_CONFIGURATIONS,
+    ] {
+        assert_eq!(
+            platform
+                .command_disabled_reason(&command(id), None)
+                .unwrap(),
+            "no project is open; use File > Open Project"
+        );
+    }
+    open(&mut platform, directory.path());
+    assert_eq!(changes.get(), 1);
+    assert_eq!(
+        choices(&platform, COMMAND_SELECT_BUILD),
+        [("FAST".to_owned(), true), ("SLOW".to_owned(), false)]
+    );
+    assert_eq!(
+        choices(&platform, COMMAND_SELECT_RUN),
+        [("Selected target".to_owned(), true)]
+    );
+    // The provider's defaults are not written until something changes.
+    assert!(!shared_file(directory.path()).contains("[[build]]"));
+
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+    assert_eq!(platform.shell().status(), "Build configuration: SLOW");
+    assert_eq!(changes.get(), 2);
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    assert_eq!(
+        lines(&platform),
+        [
+            "Configuration: SLOW",
+            "> /bin/sh build.sh project slow",
+            "building project slow"
+        ]
+    );
+    let root = workspace(&platform).project().unwrap().root.clone();
+    let active = workspace(&platform).build_configuration().unwrap();
+    assert_eq!(active.name, "SLOW");
+    assert_eq!(
+        workspace(&platform).build_configuration_at(&root.join("src/main.rs")),
+        Some(active)
+    );
+    assert_eq!(
+        workspace(&platform).build_configuration_at(Path::new("/elsewhere")),
+        None
+    );
+
+    for (name, error) in [
+        (
+            serde_json::json!("GONE"),
+            "there is no such configuration: GONE",
+        ),
+        (
+            serde_json::json!(null),
+            "invalid arguments: missing string `name`",
+        ),
+    ] {
+        let failed = select_configuration(&mut platform, COMMAND_SELECT_BUILD, name).unwrap_err();
+        assert_eq!(failed.to_string(), error);
+    }
+
+    // The choice is local state and survives a restart.
+    let state = fs::read_to_string(
+        fs::read_dir(local.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    assert!(state.contains("active-build = \"SLOW\""), "{state}");
+    drop(platform);
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    assert_eq!(
+        choices(&platform, COMMAND_SELECT_BUILD),
+        [("FAST".to_owned(), false), ("SLOW".to_owned(), true)]
+    );
+    // Closing the project tells observers too.
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    assert!(workspace(&platform).build_configuration().is_none());
+}
+
+#[test]
+fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
+    let directory = project("echo ok\n");
+    let local = tempfile::tempdir().unwrap();
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    execute(&mut platform, COMMAND_EDIT_CONFIGURATIONS).unwrap();
+    assert_eq!(
+        platform.shell().active_view(ViewLocation::Dialog),
+        Some(&ViewId::literal(VIEW_CONFIGURATIONS))
+    );
+    let shown = dialog_labels(&platform);
+    for label in [
+        "[shared] values are stored in .retrowork/project.toml; [this machine] values and the active choices only on this computer.",
+        "FAST (active)",
+        "SPEED: fast  [shared]",
+        "(x) fast",
+        "( ) slow",
+        "TAGS: (none)  [shared]",
+        "[ ] VERBOSE  [shared]",
+        "LABEL: (none)  [shared]",
+        "FLAGS: (none)  [shared]",
+        "Environment: (none)  [shared]",
+        "Environment on this machine: (none)  [this machine]",
+    ] {
+        assert!(shown.contains(&label.to_owned()), "{label}: {shown:#?}");
+    }
+    // A comment in the shared file survives every write.
+    let config = shared_file(directory.path());
+    fs::write(
+        directory.path().join(".retrowork/project.toml"),
+        format!("# Shared with the team.\n{config}"),
+    )
+    .unwrap();
+
+    activate(&mut platform, "b-new").unwrap();
+    assert_eq!(
+        platform.shell().status(),
+        "Created configuration New configuration"
+    );
+    type_into(&mut platform, "b/New configuration/name", "Quick").unwrap();
+    activate(&mut platform, "b/Quick/set/speed/1").unwrap();
+    for tag in ["0", "1", "0"] {
+        activate(&mut platform, &format!("b/Quick/set/tags/{tag}")).unwrap();
+    }
+    activate(&mut platform, "b/Quick/set/verbose").unwrap();
+    type_into(&mut platform, "b/Quick/set/label", "nightly").unwrap();
+    type_into(&mut platform, "b/Quick/set/flags", "--a 'b c'").unwrap();
+    type_into(&mut platform, "b/Quick/env", "A=1 B='two words'").unwrap();
+    type_into(&mut platform, "b/Quick/local-env", "SECRET=hidden").unwrap();
+    let config = shared_file(directory.path());
+    assert!(config.starts_with("# Shared with the team.\n"), "{config}");
+    for part in [
+        "name = \"Quick\"",
+        "speed = \"slow\"",
+        "tags = [\"b\"]",
+        "verbose = true",
+        "label = \"nightly\"",
+        "flags = [\"--a\", \"b c\"]",
+        "A = \"1\"",
+        "B = \"two words\"",
+    ] {
+        assert!(config.contains(part), "{part}: {config}");
+    }
+    assert!(!config.contains("hidden"), "{config}");
+    let shown = dialog_labels(&platform);
+    for label in [
+        "Environment on this machine: SECRET (values hidden)  [this machine]",
+        "TAGS: b  [shared]",
+        "[x] VERBOSE  [shared]",
+        "FLAGS: --a 'b c'  [shared]",
+    ] {
+        assert!(shown.contains(&label.to_owned()), "{label}: {shown:#?}");
+    }
+    // Values go back to their defaults.
+    activate(&mut platform, "b/Quick/set/verbose").unwrap();
+    activate(&mut platform, "b/Quick/set/tags/1").unwrap();
+    type_into(&mut platform, "b/Quick/set/label", "").unwrap();
+    type_into(&mut platform, "b/Quick/set/flags", "").unwrap();
+    type_into(&mut platform, "b/Quick/local-env", "").unwrap();
+    let config = shared_file(directory.path());
+    for part in ["verbose", "tags", "label", "flags"] {
+        assert!(!config.contains(part), "{part}: {config}");
+    }
+
+    // The active configuration is chosen, duplicated and protected.
+    activate(&mut platform, "b/Quick/use").unwrap();
+    assert_eq!(
+        workspace(&platform).build_configuration().unwrap().name,
+        "Quick"
+    );
+    type_into(&mut platform, "b/Quick/name", "Fast lane").unwrap();
+    assert_eq!(
+        workspace(&platform).build_configuration().unwrap().name,
+        "Fast lane"
+    );
+    activate(&mut platform, "b/Fast lane/duplicate").unwrap();
+    assert_eq!(
+        platform.shell().status(),
+        "Duplicated Fast lane as Fast lane copy"
+    );
+    activate(&mut platform, "b/Fast lane copy/delete").unwrap();
+    for (item, error) in [
+        (
+            "b/FAST/name",
+            "type the new value in the field above and press Enter",
+        ),
+        ("b/GONE/use", "the configuration no longer exists"),
+        ("b/FAST/set/speed/9", "the choice no longer exists"),
+        ("b/FAST/set/missing", "the setting no longer exists"),
+    ] {
+        assert_eq!(activate(&mut platform, item).unwrap_err(), error, "{item}");
+    }
+    for (item, text, error) in [
+        (
+            "b/FAST/name",
+            "SLOW",
+            "a build configuration is already named SLOW",
+        ),
+        (
+            "b/FAST/name",
+            "a name that is much longer than sixty-four characters is refused here",
+            "a name needs 1–64 printable characters without surrounding spaces",
+        ),
+        ("b/FAST/env", "novalue", "`novalue` is not NAME=value"),
+        ("b/FAST/env", "'open", "the text has an unclosed quote"),
+        ("b/FAST/set/speed", "slow", "activate the item to change it"),
+        (
+            "b/FAST/set/flags",
+            "'open",
+            "the text has an unclosed quote",
+        ),
+        (
+            "storage",
+            "x",
+            "select a name, text value or New item, then type",
+        ),
+    ] {
+        assert_eq!(
+            type_into(&mut platform, item, text).unwrap_err(),
+            error,
+            "{item}"
+        );
+    }
+    // Provider checks refuse invalid settings with the configuration's name.
+    let config = shared_file(directory.path());
+    activate(&mut platform, "b/SLOW/delete").unwrap();
+    activate(&mut platform, "b/Fast lane/delete").unwrap();
+    assert_eq!(
+        activate(&mut platform, "b/FAST/delete").unwrap_err(),
+        "the last build configuration cannot be deleted"
+    );
+    assert_ne!(shared_file(directory.path()), config);
+    // Folders fold; other events change nothing.
+    dialog(&mut platform, ViewEvent::TreeToggle("builds".into())).unwrap();
+    assert!(!dialog_labels(&platform).is_empty());
+    dialog(&mut platform, ViewEvent::RowSelect(0)).unwrap();
+    activate(&mut platform, "storage").unwrap();
+    platform.close_dialog();
+    assert_eq!(platform.shell().active_view(ViewLocation::Dialog), None);
+}
+
+#[test]
+fn run_configurations_launch_their_target_with_arguments_directory_and_environment() {
+    let directory = project("echo ok\n");
+    fs::write(
+        directory.path().join("fake.project"),
+        "bin tool\nlib core\ntest check\n",
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join("run.sh"),
+        "echo \"running $*\"; pwd; echo \"A=$A SECRET=$SECRET\"\n",
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join("test.sh"),
+        "echo \"testing $*\"; echo PASS one\n",
+    )
+    .unwrap();
+    fs::create_dir(directory.path().join("work")).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    let root = workspace(&platform).project().unwrap().root.clone();
+
+    // A new run configuration launches the target selected in Projects.
+    workspace(&platform)
+        .set_scope(Scope::Target {
+            unit: "core".into(),
+            target: "bin:tool".into(),
+        })
+        .unwrap();
+    activate(&mut platform, "r-new").unwrap();
+    type_into(&mut platform, "r/tool/arguments", "--x 'y z'").unwrap();
+    type_into(&mut platform, "r/tool/directory", "work").unwrap();
+    type_into(&mut platform, "r/tool/env", "A=1").unwrap();
+    type_into(&mut platform, "r/tool/local-env", "SECRET=s3").unwrap();
+    activate(&mut platform, "r/tool/build/1").unwrap();
+    activate(&mut platform, "r/tool/use").unwrap();
+    assert_eq!(
+        choices(&platform, COMMAND_SELECT_RUN),
+        [
+            ("Selected target".to_owned(), false),
+            ("tool".to_owned(), true)
+        ]
+    );
+    workspace(&platform)
+        .set_scope(Scope::Unit("core".into()))
+        .unwrap();
+    execute(&mut platform, COMMAND_RUN).unwrap();
+    finish(&mut platform);
+    assert_eq!(
+        lines(&platform),
+        [
+            "Configuration: SLOW (run configuration tool)".to_owned(),
+            format!(
+                "> cd {} && A=1 SECRET=<value on this machine> /bin/sh {} target-tool slow --x 'y z'",
+                root.join("work").display(),
+                root.join("run.sh").display()
+            ),
+            "running target-tool slow --x y z".to_owned(),
+            root.join("work").display().to_string(),
+            "A=1 SECRET=s3".to_owned(),
+        ]
+    );
+    let config = shared_file(directory.path());
+    for part in [
+        "unit = \"core\"",
+        "target = \"bin:tool\"",
+        "working-directory = \"work\"",
+        "build = \"SLOW\"",
+    ] {
+        assert!(config.contains(part), "{part}: {config}");
+    }
+    // Build follows the active build configuration, not the run's.
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    assert_eq!(lines(&platform)[0], "Configuration: FAST");
+
+    // A machine path replaces the shared directory; a missing one is refused.
+    type_into(
+        &mut platform,
+        "r/tool/local-directory",
+        &elsewhere.path().display().to_string(),
+    )
+    .unwrap();
+    execute(&mut platform, COMMAND_RUN).unwrap();
+    finish(&mut platform);
+    assert_eq!(
+        lines(&platform)[3],
+        elsewhere
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        type_into(&mut platform, "r/tool/local-directory", "relative").unwrap_err(),
+        "a working directory on this machine must be an absolute path"
+    );
+    type_into(&mut platform, "r/tool/local-directory", "").unwrap();
+    fs::remove_dir(directory.path().join("work")).unwrap();
+    let mark = platform.shell().trace().last_seq();
+    let error = execute(&mut platform, COMMAND_RUN).unwrap_err().to_string();
+    assert!(
+        (platform.shell().trace().since(mark).iter()).all(|event| event.kind != "task.started"),
+        "nothing runs with an invalid run configuration"
+    );
+    assert_eq!(
+        error,
+        format!(
+            "run configuration `tool`: working directory {} does not exist",
+            root.join("work").display()
+        )
+    );
+    type_into(&mut platform, "r/tool/directory", "").unwrap();
+
+    // A run configuration of a test runs it as a test, with its arguments.
+    activate(&mut platform, "r/tool/target/1").unwrap();
+    type_into(&mut platform, "r/tool/name", "checks").unwrap();
+    activate(&mut platform, "r/checks/build/active").unwrap();
+    execute(&mut platform, COMMAND_RUN).unwrap();
+    finish(&mut platform);
+    assert_eq!(
+        lines(&platform)[1],
+        "> A=1 SECRET=<value on this machine> /bin/sh test.sh target-check --x 'y z'"
+    );
+    assert_eq!(
+        platform.shell().active_view(ViewLocation::Bottom),
+        Some(&ViewId::literal(VIEW_TESTS))
+    );
+    // A rerun keeps the run configuration.
+    let command_line = lines(&platform)[1].clone();
+    execute(&mut platform, COMMAND_RERUN_TESTS).unwrap();
+    finish(&mut platform);
+    assert_eq!(lines(&platform)[1], command_line);
+
+    // Duplicates and deletion; the default runs the selected target again.
+    activate(&mut platform, "r/checks/duplicate").unwrap();
+    activate(&mut platform, "r/checks copy/delete").unwrap();
+    activate(&mut platform, "r-default").unwrap();
+    assert_eq!(
+        platform.shell().status(),
+        "Run configuration: Selected target"
+    );
+    workspace(&platform)
+        .set_scope(Scope::Unit("core".into()))
+        .unwrap();
+    execute(&mut platform, COMMAND_RUN).unwrap();
+    finish(&mut platform);
+    assert_eq!(lines(&platform)[1], "> /bin/sh run.sh unit-core");
+    for (item, error) in [
+        ("r/checks/target/9", "the target no longer exists"),
+        (
+            "r/checks/build/9",
+            "the build configuration no longer exists",
+        ),
+    ] {
+        assert_eq!(activate(&mut platform, item).unwrap_err(), error, "{item}");
+    }
+    activate(&mut platform, "r/checks/build/1").unwrap();
+    assert_eq!(
+        activate(&mut platform, "b/SLOW/delete").unwrap_err(),
+        "run configuration checks uses SLOW"
+    );
+    type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
+    assert!(shared_file(directory.path()).contains("build = \"Slowest\""));
+    assert_eq!(
+        type_into(&mut platform, "r/checks/name", "checks").unwrap_err(),
+        "a run configuration is already named checks"
+    );
+    type_into(&mut platform, "r-new", "second").unwrap();
+    activate(&mut platform, "r/second/use").unwrap();
+    activate(&mut platform, "r/second/delete").unwrap();
+    assert_eq!(
+        choices(&platform, COMMAND_SELECT_RUN)[0],
+        ("Selected target".to_owned(), true)
+    );
+}
+
+#[test]
+fn hand_edited_files_with_errors_keep_the_last_valid_configurations() {
+    let directory = project("echo \"building $*\"\n");
+    let (mut platform, changes) = platform_with_local_state(tempfile::tempdir().unwrap().path());
+    open(&mut platform, directory.path());
+    let path = directory.path().join(".retrowork/project.toml");
+    let valid = fs::read_to_string(&path).unwrap();
+    let edit = |text: &str| fs::write(&path, format!("{valid}{text}")).unwrap();
+
+    edit("\n[[build]]\nname = \"WARP\"\nspeed = \"warp\"\n");
+    let mark = platform.shell().trace().last_seq();
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    // The problem is reported before the task starts with the last valid set.
+    let kinds: Vec<String> = (platform.shell().trace().since(mark).into_iter())
+        .map(|event| event.kind)
+        .filter(|kind| kind.starts_with("configuration.") || kind == "task.started")
+        .collect();
+    assert_eq!(kinds, ["configuration.invalid", "task.started"]);
+    let problem = ".retrowork/project.toml: build configuration `WARP`: unknown speed \"warp\". The last valid configurations stay in effect.";
+    assert_eq!(
+        lines(&platform)[..3],
+        [problem, "Configuration: FAST", "> /bin/sh build.sh project"]
+    );
+    assert!(dialog_labels(&platform).contains(&problem.to_owned()));
+    assert_eq!(
+        activate(&mut platform, "b-new").unwrap_err(),
+        format!("Fix the file first. {problem}")
+    );
+    // Other kinds of mistakes are named too.
+    for (text, reason) in [
+        (
+            "\n[[build]]\nspeed = \"fast\"\n",
+            "a [[build]] table has no `name` string",
+        ),
+        (
+            "\n[[build]]\nname = \"E\"\nspeed = \"fast\"\nenvironment = 3\n",
+            "build configuration `E`: `environment` must map names to strings",
+        ),
+        (
+            "\n[[build]]\nname = \"D\"\nspeed = \"fast\"\n[[build]]\nname = \"D\"\nspeed = \"fast\"\n",
+            "two build configurations are named `D`",
+        ),
+        (
+            "\n[[run]]\nname = \"r\"\nunit = \"core\"\ntarget = \"bin:gone\"\n",
+            "run configuration `r`: the project has no target `bin:gone` in `core`",
+        ),
+        (
+            "\n[[run]]\nname = \"r\"\nunit = \"core\"\ntarget = \"lib:core\"\n",
+            "run configuration `r`: lib core cannot be launched; choose a binary, an example or a test",
+        ),
+        (
+            "\n[[run]]\nname = \"r\"\nunit = \"core\"\ntarget = \"bin:tool\"\nworking-directory = \"../up\"\n",
+            "run configuration `r`: the shared working directory must be relative to the project, without `..`",
+        ),
+        (
+            "\n[[run]]\nname = \"r\"\nunit = \"core\"\ntarget = \"bin:tool\"\nbuild = \"GONE\"\n",
+            "run configuration `r`: it uses build configuration `GONE`, which does not exist",
+        ),
+        (
+            "\n[[run]]\nname = \"r\"\nunit = \"core\"\ntarget = \"bin:tool\"\nextra = 1\n",
+            "run configuration `r`: unknown field `extra`",
+        ),
+        (
+            "\n[[run]]\nname = \"r\"\nunit = \"core\"\ntarget = \"bin:tool\"\n[[run]]\nname = \"r\"\nunit = \"core\"\ntarget = \"bin:tool\"\n",
+            "two run configurations are named `r`",
+        ),
+        ("\nbroken =", "invalid project configuration"),
+    ] {
+        edit(text);
+        execute(&mut platform, COMMAND_EDIT_CONFIGURATIONS).unwrap();
+        let status = platform.shell().status().to_owned();
+        assert!(status.contains(reason), "{reason}: {status}");
+    }
+
+    // A fixed file is in effect at once.
+    let before = changes.get();
+    edit("\n[[build]]\nname = \"TURBO\"\nspeed = \"fast\"\n");
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    assert_eq!(lines(&platform)[0], "Configuration: TURBO");
+    assert_eq!(changes.get(), before + 1);
+
+    // A project whose file has errors opens with the defaults and says why.
+    drop(platform);
+    edit("\n[[build]]\nname = \"WARP\"\nspeed = \"warp\"\n");
+    let (mut platform, _) = platform_with_local_state(tempfile::tempdir().unwrap().path());
+    open(&mut platform, directory.path());
+    assert_eq!(
+        choices(&platform, COMMAND_SELECT_BUILD),
+        [("FAST".to_owned(), true), ("SLOW".to_owned(), false)]
+    );
+    let text = platform.shell().output().lines();
+    assert!(
+        text.iter().any(|line| line.text == ".retrowork/project.toml: build configuration `WARP`: unknown speed \"warp\". The default configurations are in effect."),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn local_state_of_another_project_or_in_another_format_is_not_used() {
+    let directory = project("echo ok\n");
+    let local = tempfile::tempdir().unwrap();
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+    let file = fs::read_dir(local.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    drop(platform);
+    for (text, problem) in [
+        (
+            "root = \"/another\"\nactive-build = \"SLOW\"\n",
+            "belongs to another project",
+        ),
+        ("unknown = 1\n", "is invalid"),
+    ] {
+        fs::write(&file, text).unwrap();
+        let (mut platform, _) = platform_with_local_state(local.path());
+        open(&mut platform, directory.path());
+        assert_eq!(
+            choices(&platform, COMMAND_SELECT_BUILD)[0],
+            ("FAST".to_owned(), true)
+        );
+        let output = platform.shell().output().lines();
+        assert!(
+            output.iter().any(|line| line.text.contains(problem)),
+            "{output:?}"
+        );
+    }
+    // Without a local folder the choice lasts only for the session.
+    let mut platform = self::platform();
+    open(&mut platform, directory.path());
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+    assert_eq!(
+        workspace(&platform).build_configuration().unwrap().name,
+        "SLOW"
+    );
+}
+
+#[test]
+fn plain_folders_have_no_configurations() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut platform = platform();
+    platform
+        .execute(
+            &command(retrowork_projects::COMMAND_IMPORT),
+            Some(&serde_json::json!({"directory": directory.path()})),
+        )
+        .unwrap();
+    settle(&mut platform, "the folder is open", |platform| {
+        workspace(platform).project().is_some()
+    });
+    let name = workspace(&platform).project().unwrap().name.clone();
+    for id in [
+        COMMAND_SELECT_BUILD,
+        COMMAND_SELECT_RUN,
+        COMMAND_EDIT_CONFIGURATIONS,
+    ] {
+        assert_eq!(
+            platform
+                .command_disabled_reason(&command(id), None)
+                .unwrap(),
+            format!("{name} has no build configurations")
+        );
+    }
+    assert!(dialog_labels(&platform).is_empty());
+    assert!(workspace(&platform).build_configuration().is_none());
+}
+
+/// Makes `folder` read-only or writable again.
+fn set_writable(folder: &Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = if writable { 0o755 } else { 0o555 };
+    fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn a_change_that_cannot_be_stored_leaves_both_files_and_what_is_in_effect() {
+    let directory = project("echo ok\n");
+    let local = tempfile::tempdir().unwrap();
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+    let shared = directory.path().join(".retrowork/project.toml");
+    let state = fs::read_dir(local.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let (shared_before, state_before) = (fs::read(&shared).unwrap(), fs::read(&state).unwrap());
+    let active = |platform: &Platform| workspace(platform).build_configuration().unwrap().name;
+
+    // Renaming the active configuration changes both files. When this
+    // machine's state cannot be written, the shared file stays as it was.
+    set_writable(local.path(), false);
+    let error = type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap_err();
+    set_writable(local.path(), true);
+    assert!(error.contains("cannot write"), "{error}");
+    assert_eq!(fs::read(&shared).unwrap(), shared_before);
+    assert_eq!(fs::read(&state).unwrap(), state_before);
+    assert_eq!(active(&platform), "SLOW");
+    assert!(dialog_labels(&platform).contains(&"SLOW (active)".to_owned()));
+
+    // When the shared file cannot be written, this machine's state is put back.
+    let folder = directory.path().join(".retrowork");
+    set_writable(&folder, false);
+    let error = type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap_err();
+    set_writable(&folder, true);
+    assert!(error.contains("cannot write"), "{error}");
+    assert_eq!(fs::read(&shared).unwrap(), shared_before);
+    assert_eq!(fs::read(&state).unwrap(), state_before);
+    assert_eq!(active(&platform), "SLOW");
+
+    // With both writable again the same change works and lasts.
+    type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
+    assert_eq!(active(&platform), "Slowest");
+    assert!(
+        fs::read_to_string(&shared)
+            .unwrap()
+            .contains("name = \"Slowest\"")
+    );
+    assert!(
+        fs::read_to_string(&state)
+            .unwrap()
+            .contains("active-build = \"Slowest\"")
+    );
 }

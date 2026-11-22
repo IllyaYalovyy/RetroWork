@@ -556,7 +556,8 @@ impl Shell {
         });
     }
 
-    /// Brings a docked view to the front once the current handler returns.
+    /// Brings a docked view to the front, or opens a dialog view, once the
+    /// current handler returns.
     pub fn show_view(&mut self, view: ViewId) {
         self.requests.push_back(ShellRequest::ShowView(view));
     }
@@ -579,6 +580,13 @@ impl Shell {
         if self.active_views.get(&location) != Some(&view) {
             self.trace.record("view.activated", view.as_str());
             self.active_views.insert(location, view);
+        }
+    }
+
+    /// Closes the dialog that shows a view, if one is open.
+    pub(crate) fn close_dialog(&mut self) {
+        if let Some(view) = self.active_views.remove(&ViewLocation::Dialog) {
+            self.trace.record("view.closed", view.as_str());
         }
     }
 

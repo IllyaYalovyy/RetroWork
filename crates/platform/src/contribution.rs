@@ -60,6 +60,9 @@ pub struct KeyBinding {
 pub enum ViewLocation {
     Left,
     Bottom,
+    /// Not docked: [`crate::Shell::show_view`] opens the view in a modal
+    /// dialog, which stays until the user closes it.
+    Dialog,
 }
 
 impl ViewLocation {
@@ -68,10 +71,12 @@ impl ViewLocation {
         match self {
             ViewLocation::Left => "left",
             ViewLocation::Bottom => "bottom",
+            ViewLocation::Dialog => "dialog",
         }
     }
 
-    /// The location named `value`, as written by [`Self::as_str`].
+    /// The docked location named `value`, as written by [`Self::as_str`].
+    /// Dialogs are never restored, so `dialog` is not parsed.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "left" => Some(ViewLocation::Left),

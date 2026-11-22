@@ -5,7 +5,13 @@
 //!
 //! - the **Projects** tree (left dock), showing logical folders, units and targets;
 //! - **Build**, **Run**, **Test** and **Stop** (Run menu, toolbar, F11, F6,
-//!   Alt+F6, Ctrl+F2) on the selected scope;
+//!   Alt+F6, Ctrl+F2) on the selected scope, or for Run, on the target of the
+//!   active run configuration;
+//! - named build and run configurations: toolbar selectors and Run menu items
+//!   choose the active ones, and **Edit Configurations…** (Run menu,
+//!   Alt+Shift+F10) opens a dialog that creates, duplicates, renames, edits
+//!   and deletes them. Every action takes its build settings and environment
+//!   from the active build configuration;
 //! - **Build Output** (bottom dock): the running task's output, bounded, with
 //!   its state on top;
 //! - **Problems** (bottom dock): diagnostics from the last task and those
@@ -24,12 +30,16 @@
 
 mod actions;
 pub mod config;
+mod configuration_view;
+pub mod configurations;
+mod configured;
 mod discovery;
 pub mod model;
 mod navigation;
 mod registry;
 mod testing;
 mod views;
+pub use configurations::RunConfiguration;
 pub use registry::ProjectRegistry;
 use views::{OutputView, ProblemsView, TreeView};
 #[cfg(test)]
@@ -48,19 +58,19 @@ use std::{
 };
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    Dependency, MenuId, Module, ModuleId, ModuleManifest, Shell, TableColumn, TableModel, TableRow,
-    TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider,
+    ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
+    CommandId, Dependency, MenuId, Module, ModuleId, ModuleManifest, Shell, TableColumn,
+    TableModel, TableRow, TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent,
+    ViewEvent, ViewId, ViewLocation, ViewProvider,
     core::MENU_FILE,
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
 use semver::Version;
 
 pub use crate::model::{
-    ActionDefinition, ActionId, Diagnostic, Interpretation, Location, Project, ProjectProvider,
-    STANDARD_ACTIONS, Scope, Severity, Target, TargetKind, TestCounts, TestEvent, TestOutcome,
-    Unit,
+    ActionDefinition, ActionId, BuildConfiguration, Diagnostic, Interpretation, Location, Project,
+    ProjectProvider, Request, STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity, Target,
+    TargetKind, TestCounts, TestEvent, TestOutcome, Unit,
 };
 
 /// Module id that build-tool plugins depend on.
@@ -73,6 +83,8 @@ pub const VIEW_PROBLEMS: &str = "projects.problems";
 pub const VIEW_OUTPUT: &str = "projects.output";
 /// Id of the Test Results view in the bottom dock.
 pub const VIEW_TESTS: &str = "projects.tests";
+/// Id of the build and run configurations dialog.
+pub const VIEW_CONFIGURATIONS: &str = "projects.configurations";
 /// Id of the Run menu.
 pub const MENU_RUN: &str = "run";
 
@@ -90,6 +102,13 @@ pub const COMMAND_RUN: &str = "projects.run";
 pub const COMMAND_TEST: &str = "projects.test";
 /// Cancels the running task.
 pub const COMMAND_STOP: &str = "projects.stop";
+/// Makes the build configuration named by the `name` argument active.
+pub const COMMAND_SELECT_BUILD: &str = "projects.select-build-configuration";
+/// Makes the run configuration named by the `name` argument active; a
+/// `null` name runs the target selected in Projects.
+pub const COMMAND_SELECT_RUN: &str = "projects.select-run-configuration";
+/// Opens the build and run configurations dialog.
+pub const COMMAND_EDIT_CONFIGURATIONS: &str = "projects.edit-configurations";
 /// Reruns the tests selected in Test Results, or the whole last test run.
 pub const COMMAND_RERUN_TESTS: &str = "projects.rerun-tests";
 /// Reruns the failed tests of the last test run.
@@ -190,8 +209,8 @@ struct Session {
     output: BoundedLog,
     problems: Vec<Diagnostic>,
     selected_problem: Option<usize>,
-    /// Options of actions started without explicit arguments.
-    configuration: BTreeMap<ActionId, serde_json::Value>,
+    /// The build and run configurations and the active choices.
+    configured: configured::Configured,
     /// The last test run.
     tests: Option<testing::TestRun>,
 }
@@ -237,7 +256,7 @@ impl Default for Session {
             output: BoundedLog::default(),
             problems: Vec::new(),
             selected_problem: None,
-            configuration: BTreeMap::new(),
+            configured: configured::Configured::default(),
             tests: None,
         }
     }
@@ -253,10 +272,16 @@ pub struct OpenProject {
     pub generated: Vec<PathBuf>,
 }
 
+/// Observes changes of the build configuration in effect.
+type ConfigurationObserver = Rc<dyn Fn(&mut CommandContext<'_>)>;
+
 /// Service: the open project, the running task and their results.
 pub struct ProjectWorkspace {
     registry: Rc<ProjectRegistry>,
     state: RefCell<State>,
+    /// Where local state of projects is stored; `None` keeps it in memory.
+    local_state: Option<PathBuf>,
+    observers: retrowork_platform::Registry<ConfigurationObserver>,
 }
 
 const PROJECT_NODE: &str = "project";
@@ -278,9 +303,11 @@ fn target_node(unit: &str, target: &Target) -> String {
 }
 
 impl ProjectWorkspace {
-    fn new(registry: Rc<ProjectRegistry>) -> Self {
+    fn new(registry: Rc<ProjectRegistry>, local_state: Option<PathBuf>) -> Self {
         Self {
             registry,
+            local_state,
+            observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
                 active: Session::default(),
                 others: BTreeMap::new(),
@@ -380,29 +407,6 @@ impl ProjectWorkspace {
         Ok(())
     }
 
-    /// Options `action` uses in the active project when its command gets no
-    /// arguments; `null` when none are set.
-    pub fn configuration(&self, action: &ActionId) -> serde_json::Value {
-        let state = self.state.borrow();
-        state
-            .active
-            .configuration
-            .get(action)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Sets the options `action` uses in the active project when its command
-    /// gets no arguments. The provider checks them when the action starts.
-    pub fn configure(&self, action: ActionId, options: serde_json::Value) -> Result<(), String> {
-        let mut state = self.state.borrow_mut();
-        if state.active.current.is_none() {
-            return Err("no project is open".into());
-        }
-        state.active.configuration.insert(action, options);
-        Ok(())
-    }
-
     /// Resolves a tree selection once, rejecting stale nodes instead of widening scope.
     fn select(&self, node: &str) -> Result<(), CommandError> {
         let (project_id, local) = node
@@ -470,7 +474,20 @@ enum Update {
 /// The Projects module. Build-tool plugins depend on it and register their
 /// provider with the [`ProjectRegistry`] service it offers.
 #[derive(Default)]
-pub struct ProjectsModule;
+pub struct ProjectsModule {
+    local_state: Option<PathBuf>,
+}
+
+impl ProjectsModule {
+    /// Keeps the local state of projects, such as the active configurations
+    /// and environment values of this machine, in files under `folder`.
+    /// Without a folder that state lasts only while the application runs.
+    pub fn with_local_state(folder: Option<PathBuf>) -> Self {
+        Self {
+            local_state: folder,
+        }
+    }
+}
 
 impl Module for ProjectsModule {
     fn manifest(&self) -> ModuleManifest {
@@ -485,7 +502,7 @@ impl Module for ProjectsModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let registry = Rc::new(ProjectRegistry::default());
         cx.provide(Rc::clone(&registry))?;
-        let workspace = Rc::new(ProjectWorkspace::new(registry));
+        let workspace = Rc::new(ProjectWorkspace::new(registry, self.local_state.clone()));
         cx.provide(Rc::clone(&workspace))?;
         cx.manage(workspace.clone());
 
@@ -562,7 +579,9 @@ impl Module for ProjectsModule {
                     .pop_first()
                     .map(|(_, session)| session)
                     .unwrap_or_default();
+                drop(state);
                 cx.shell.set_status("Project closed");
+                workspace.configurations_changed(cx);
                 Ok(())
             }
         })?;
@@ -586,13 +605,21 @@ impl Module for ProjectsModule {
             let availability = action.clone();
             cx.register_command(
                 CommandDefinition::new(CommandId::literal(command), title, move |cx| {
-                    workspace.start(&action, cx)
+                    if action == ActionId::RUN {
+                        workspace.run(cx)
+                    } else {
+                        workspace.start(&action, cx)
+                    }
                 })
                 .available_when(move |_, services, _| {
-                    services
+                    let workspace = services
                         .get::<ProjectWorkspace>()
-                        .ok_or("project service unavailable")?
-                        .action_available(&availability)
+                        .ok_or("project service unavailable")?;
+                    if availability == ActionId::RUN {
+                        workspace.run_available()
+                    } else {
+                        workspace.action_available(&availability)
+                    }
                 }),
             )?;
             cx.menu_item(
@@ -640,8 +667,8 @@ impl Module for ProjectsModule {
                     let workspace = services
                         .get::<ProjectWorkspace>()
                         .ok_or("project service unavailable")?;
-                    let (scope, _) = workspace.rerun_request(failed)?;
-                    workspace.available_on(&ActionId::TEST, &scope)
+                    let launch = workspace.rerun_request(failed)?;
+                    workspace.available_on(&ActionId::TEST, &launch.scope)
                 }),
             )?;
             cx.menu_item(
@@ -686,7 +713,118 @@ impl Module for ProjectsModule {
             70,
         )?;
         cx.key_binding("ctrl-f2", CommandId::literal(COMMAND_STOP), None)?;
-        Ok(())
+        Self::contribute_configurations(cx, &workspace)
+    }
+}
+
+impl ProjectsModule {
+    /// The configurations dialog, the commands that choose the active
+    /// configurations, and their toolbar selectors and Run menu items.
+    fn contribute_configurations(
+        cx: &mut ActivationContext<'_>,
+        workspace: &Rc<ProjectWorkspace>,
+    ) -> Result<(), ActivationError> {
+        use configurations::Kind;
+        cx.view(
+            ViewId::literal(VIEW_CONFIGURATIONS),
+            "Build and Run Configurations",
+            ViewLocation::Dialog,
+            0,
+            Rc::new(configuration_view::ConfigurationsView::new(Rc::clone(
+                workspace,
+            ))),
+        )?;
+        let selectors = [
+            (
+                Kind::Build,
+                COMMAND_SELECT_BUILD,
+                "Build Configuration",
+                "build-configuration",
+                34,
+            ),
+            (
+                Kind::Run,
+                COMMAND_SELECT_RUN,
+                "Run Configuration",
+                "run-configuration",
+                36,
+            ),
+        ];
+        for (kind, command, title, item, order) in selectors {
+            let chosen = Rc::clone(workspace);
+            cx.register_command(
+                CommandDefinition::new(CommandId::literal(command), title, move |cx| {
+                    let name = match cx.args.and_then(|args| args.get("name")) {
+                        Some(serde_json::Value::String(name)) => Some(name.clone()),
+                        Some(serde_json::Value::Null) if kind == Kind::Run => None,
+                        _ => {
+                            return Err(CommandError::InvalidArguments(
+                                "missing string `name`".into(),
+                            ));
+                        }
+                    };
+                    chosen.choose(kind, name, cx)
+                })
+                .available_when(move |_, services, _| {
+                    services
+                        .get::<ProjectWorkspace>()
+                        .ok_or("project service unavailable")?
+                        .configurations_available(kind)
+                })
+                .choices(move |_, services| {
+                    services
+                        .get::<ProjectWorkspace>()
+                        .map(|workspace| workspace.choices(kind))
+                        .unwrap_or_default()
+                }),
+            )?;
+            cx.menu_item(
+                MenuId::literal(MENU_RUN),
+                item,
+                title,
+                CommandId::literal(command),
+                None,
+                order,
+            )?;
+            cx.toolbar_item(
+                &format!("projects.{item}"),
+                title,
+                CommandId::literal(command),
+                None,
+                order,
+            )?;
+        }
+        let edited = Rc::clone(workspace);
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_EDIT_CONFIGURATIONS),
+                "Edit Configurations…",
+                move |cx| {
+                    edited.reload(cx);
+                    cx.shell.show_view(ViewId::literal(VIEW_CONFIGURATIONS));
+                    Ok(())
+                },
+            )
+            .available_when(|_, services, _| {
+                services
+                    .get::<ProjectWorkspace>()
+                    .ok_or("project service unavailable")?
+                    .configurations_available(Kind::Build)
+            }),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_RUN),
+            "edit-configurations",
+            "Edit Configurations…",
+            CommandId::literal(COMMAND_EDIT_CONFIGURATIONS),
+            None,
+            38,
+        )?;
+        cx.key_binding(
+            "alt-shift-f10",
+            CommandId::literal(COMMAND_EDIT_CONFIGURATIONS),
+            None,
+        )
     }
 }
 

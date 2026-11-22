@@ -169,8 +169,37 @@ can be mapped explicitly. It has no build actions.
 Providers can override `ProjectProvider::logical_roots`. The current Cargo and
 Ninja defaults recognize common directories and manifests; resolved external
 library/dependency browsing is not implemented. Cargo workspace members must be
-imported through their workspace root. There is no configuration editor or import
-preview wizard yet; edit the TOML and close/reopen the project to apply changes.
+imported through their workspace root. There is no editor for roots or import
+preview wizard yet; edit the TOML and close/reopen the project to apply root
+changes.
+
+Build and run configurations are `[[build]]` and `[[run]]` tables of the same
+file. Run > Edit Configurations… edits them and keeps comments; hand edits
+take effect before the next action, and a file with errors leaves the last
+valid configurations in effect:
+
+```toml
+[[build]]
+name = "Release"
+profile = "release"
+features = ["app/fast"]
+environment = { RUST_LOG = "info" }
+
+[[run]]
+name = "server"
+unit = "app"
+target = "bin:app"
+arguments = ["--port", "8080"]
+working-directory = "app"
+build = "Release"
+```
+
+A build configuration's `name` and `environment` belong to Projects; the
+other keys belong to the provider. Cargo accepts `profile`, `features`,
+`all-features`, `no-default-features`, `target` and `cargo-arguments`. A run
+configuration names its target by unit and target id; `build` pins a build
+configuration, otherwise the active one is used. The active choices and
+values of this machine are not stored here.
 
 Project navigation rejects directories above 2,000 entries, admits at most four pending
 reads per project, and stops admitting reads once 20,000 paths are cached. Pending

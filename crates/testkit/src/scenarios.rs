@@ -174,8 +174,20 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "cargo-configuration-and-test-results",
-        proves: "the Cargo view sets target, profile, features and program and test arguments that Run and Test use; Test Results lists each test with its output and place, which opens; reruns by menu and keyboard keep the tested package; Stop keeps finished results and names what is missing",
+        proves: "Test Results lists each test with its output and place, which opens; reruns by menu and keyboard keep the tested package; a feature added to Release in the configurations dialog and chosen in the Run menu makes Test pass; a run configuration created, renamed, duplicated and deleted in the dialog passes arguments and a machine-local environment value to Run with Debug pinned; the Run menu and the toolbar selectors switch run and build configurations; Stop keeps finished results and names what is missing",
         run: cargo_configuration_and_test_results,
+        native_only: true,
+    },
+    Scenario {
+        name: "configurations-dialog-controls",
+        proves: "the configurations dialog opens by shortcut and closes by Escape; it creates build configurations by activation and by typed name, renames, duplicates, deletes and activates them, sets profile, feature flags, target triple, Cargo arguments and environment, refuses an unknown target triple, deleting a pinned build configuration and the last one; run configurations choose target, shared and machine working directories, environment and a pinned build configuration, and the default follows the selected target",
+        run: configurations_dialog_controls,
+        native_only: true,
+    },
+    Scenario {
+        name: "rust-analysis-follows-build-configuration",
+        proves: "switching the build configuration by menu and toolbar restarts rust-analyzer with its features and keeps unsaved text; editing an inactive configuration restarts nothing",
+        run: rust_analysis_follows_build_configuration,
         native_only: true,
     },
     Scenario {
@@ -1387,18 +1399,22 @@ fn project_tests(ui: &mut Ui<'_>) -> Outcome {
     )
 }
 
-/// Element id of the Cargo tab in the left dock.
-pub const CARGO_TAB: &str = "dock.left.tab.cargo.configuration";
+/// Element id of the Build Configuration selector on the toolbar.
+pub const BUILD_SELECTOR: &str = "toolbar.projects.build-configuration";
+/// Element id of the Run Configuration selector on the toolbar.
+pub const RUN_SELECTOR: &str = "toolbar.projects.run-configuration";
 /// Element id of the Test Results tab in the bottom dock.
 pub const TEST_RESULTS_TAB: &str = "dock.bottom.tab.projects.tests";
-/// Element id of the field above the Cargo view's items.
-const CARGO_INPUT: &str = "view.cargo.configuration.input";
+/// Element id of the field above the configurations dialog's items.
+const CONFIGURATION_INPUT: &str = "view.projects.configurations.input";
+/// Element id of the button that closes the configurations dialog.
+const CONFIGURATIONS_CLOSE: &str = "dialog.projects.configurations.close";
 /// Element id of the summary line of Test Results.
 const TEST_RUN: &str = "view.projects.tests.node.run";
 const TEST_ITEM: &str = "view.projects.tests.node.";
 
-fn cargo_item(item: &str) -> String {
-    format!("view.cargo.configuration.node.{item}")
+fn configuration_item(item: &str) -> String {
+    format!("view.projects.configurations.node.{item}")
 }
 
 /// Waits until the label of tree item `id` starts with `part`, allowing for
@@ -1428,20 +1444,63 @@ fn test_item(ui: &mut Ui<'_>, label: &str) -> Outcome<String> {
         .clone())
 }
 
-/// Selects Cargo view item `item` and types `text` into the field above it.
-fn type_setting(ui: &mut Ui<'_>, item: &str, text: &str, label: &str) -> Outcome {
-    ui.click(&cargo_item(item))?;
-    ui.expect_selected(&cargo_item(item), true)?;
-    ui.click(CARGO_INPUT)?;
-    ui.expect_focused(CARGO_INPUT)?;
+/// Selects configurations dialog item `item`, types `text` into the field
+/// above the items, and waits until item `shown` reads `label`.
+fn type_configuration(
+    ui: &mut Ui<'_>,
+    item: &str,
+    text: &str,
+    (shown, label): (&str, &str),
+) -> Outcome {
+    ui.click(&configuration_item(item))?;
+    ui.expect_selected(&configuration_item(item), true)?;
+    ui.click(CONFIGURATION_INPUT)?;
+    ui.expect_focused(CONFIGURATION_INPUT)?;
     ui.press("ctrl-a")?;
-    if text.is_empty() {
-        ui.press("backspace")?;
-    } else {
-        ui.type_text(text)?;
-    }
+    ui.type_text(text)?;
     ui.press("enter")?;
-    expect_label(ui, &cargo_item(item), label)
+    expect_label(ui, &configuration_item(shown), label)
+}
+
+/// Selects dialog item `other` and waits until the field above the items is
+/// empty and no element shows `value`, a machine-local value just entered.
+fn expect_value_hidden(ui: &mut Ui<'_>, other: &str, value: &str) -> Outcome {
+    ui.click(&configuration_item(other))?;
+    ui.expect_selected(&configuration_item(other), true)?;
+    ui.expect_text(CONFIGURATION_INPUT, "")?;
+    ui.wait_for(&format!("no element showing {value:?}"), |snapshot| {
+        !(snapshot.nodes.iter()).any(|node| {
+            node.label.contains(value)
+                || node
+                    .value
+                    .as_deref()
+                    .is_some_and(|text| text.contains(value))
+        })
+    })
+    .map(drop)
+}
+
+/// Opens toolbar selector `selector` with the pointer, picks its choice
+/// `choice`, and waits until the selector shows `label`.
+fn pick(ui: &mut Ui<'_>, selector: &str, choice: &str, label: &str) -> Outcome {
+    let item = format!("{selector}.{choice}");
+    ui.click(selector)?;
+    let mark = ui.trace_mark()?;
+    ui.click(&item)?;
+    ui.expect_absent(&item)?;
+    ui.expect_text(selector, label)?;
+    ui.expect_trace(
+        mark,
+        &[("ui.activate", selector), ("configuration.selected", label)],
+    )
+}
+
+/// Closes the configurations dialog with its Close button.
+fn close_configurations(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(CONFIGURATIONS_CLOSE)?;
+    ui.expect_absent(CONFIGURATIONS_CLOSE)?;
+    ui.expect_trace(mark, &[("view.closed", "projects.configurations")])
 }
 
 fn cargo_configuration_and_test_results(ui: &mut Ui<'_>) -> Outcome {
@@ -1450,25 +1509,19 @@ fn cargo_configuration_and_test_results(ui: &mut Ui<'_>) -> Outcome {
     configure_cargo_and_inspect_tests(ui)
 }
 
-/// With the `workspace` fixture open as the only project, configures Cargo
-/// actions in the Cargo view and checks each test in Test Results.
+/// With the `workspace` fixture open as the only project, inspects each
+/// test in Test Results and configures Cargo actions with build and run
+/// configurations through the toolbar selectors, the Run menu and the
+/// configurations dialog.
 pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
-    ui.click(CARGO_TAB)?;
-    ui.expect_selected(CARGO_TAB, true)?;
-    expect_label(ui, &cargo_item("scope:project"), "(x) Whole project")?;
-    expect_label(
-        ui,
-        &cargo_item("command:build"),
-        "Build: cargo build --message-format=json",
-    )?;
-    ui.checkpoint("cargo-view")?;
+    // Every Cargo project starts with Debug; Run runs the selected target.
+    ui.expect_text(BUILD_SELECTOR, "Debug")?;
+    ui.expect_text(RUN_SELECTOR, "Selected target")?;
+    ui.checkpoint("configurations")?;
 
-    // Choosing a package in the Cargo view also selects it in Projects.
-    let mark = ui.trace_mark()?;
-    ui.double_click(&cargo_item("scope:unit:checks"))?;
-    expect_label(ui, &cargo_item("scope:unit:checks"), "(x) package checks")?;
-    ui.expect_trace(mark, &[("cargo.configured", "target package checks")])?;
-
+    ui.click(PROJECTS_TAB)?;
+    ui.click(&project_node("unit:checks"))?;
+    ui.expect_selected(&project_node("unit:checks"), true)?;
     ui.press("alt-f6")?;
     ui.expect_selected(TEST_RESULTS_TAB, true)?;
     expect_label(
@@ -1512,7 +1565,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("ui.activate", "menu.run.rerun-failed-tests"),
             (
                 "task.started",
-                "cargo test -p checks --lib --message-format=json --color never -- tests::answer_is_forty_two --exact",
+                "cargo test -p checks --lib --profile=dev --message-format=json --color never -- tests::answer_is_forty_two --exact",
             ),
             ("command.executed", "projects.rerun-failed-tests"),
         ],
@@ -1536,36 +1589,68 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     )?;
     ui.checkpoint("failed-test-rerun")?;
 
-    // Feature, profile and test arguments.
-    ui.click(CARGO_TAB)?;
-    ui.double_click(&cargo_item("scope:unit:checks"))?;
-    expect_label(ui, &cargo_item("scope:unit:checks"), "(x) package checks")?;
-    ui.double_click(&cargo_item("feature:checks/fixed"))?;
-    expect_label(ui, &cargo_item("feature:checks/fixed"), "[x] checks/fixed")?;
-    ui.double_click(&cargo_item("profile:release"))?;
-    expect_label(ui, &cargo_item("profile:release"), "(x) release")?;
-    type_setting(
+    // The dialog adds the feature that fixes the test to Release.
+    let mark = ui.trace_mark()?;
+    ui.press("alt-shift-f10")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "alt-shift-f10"),
+            ("command.executed", "projects.edit-configurations"),
+            ("dialog.opened", "projects.configurations"),
+        ],
+    )?;
+    expect_label(ui, &configuration_item("b/Debug"), "Debug (active)")?;
+    ui.click(&configuration_item("b/Release"))?;
+    ui.click(&configuration_item("b/Release/set/features"))?;
+    ui.double_click(&configuration_item("b/Release/set/features/0"))?;
+    expect_label(
         ui,
-        "arguments:test",
-        "answer_is",
-        "Test arguments (Test): answer_is",
+        &configuration_item("b/Release/set/features/0"),
+        "[x] checks/fixed",
     )?;
     expect_label(
         ui,
-        &cargo_item("command:test"),
-        "Test: cargo test -p checks --release --features=checks/fixed --message-format=json --color never -- answer_is",
+        &configuration_item("b/Release/set/features"),
+        "Features: checks/fixed  [shared]",
     )?;
     ui.checkpoint("configured")?;
+    ui.click(&configuration_item("b/Release/set/features"))?;
+    ui.click(&configuration_item("b/Release"))?;
+    ui.expect_absent(&configuration_item("b/Release/set/features"))?;
+    close_configurations(ui)?;
+
+    // The Run menu makes Release active; Test uses it.
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.expect_text("menu.run.build-configuration", "Debug")?;
+    ui.expect_present("menu.run.run-configuration.selected-target")?;
+    ui.checkpoint("run-menu-choices")?;
+    ui.click("menu.run.build-configuration.Release")?;
+    ui.expect_text(BUILD_SELECTOR, "Release")?;
+    ui.click(PROJECTS_TAB)?;
+    ui.click(&project_node("unit:checks"))?;
     ui.click("toolbar.projects.test")?;
     expect_label(
         ui,
         TEST_RUN,
         "Test checks: succeeded; 2 passed, 0 failed, 0 ignored",
     )?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "menu.run.build-configuration"),
+            ("configuration.selected", "Build configuration: Release"),
+            ("ui.activate", "toolbar.projects.test"),
+            (
+                "task.started",
+                "Test cargo test -p checks --release --features=checks/fixed --message-format=json --color never",
+            ),
+        ],
+    )?;
     ui.checkpoint("configured-tests-passed")?;
 
-    // Rerun Tests by keyboard runs only the selected test, in place of the
-    // configured test filter.
+    // Rerun Tests by keyboard runs only the selected test.
     let passed = test_item(ui, "passed  tests::answer_is_positive")?;
     ui.click(&passed)?;
     ui.expect_selected(&passed, true)?;
@@ -1610,32 +1695,112 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         "Test lib checks: succeeded; 1 passed, 0 failed, 0 ignored",
     )?;
 
-    // Program arguments reach the program.
-    ui.click(CARGO_TAB)?;
-    ui.double_click(&cargo_item("scope:target:slow:bin:slow"))?;
+    // A run configuration of the selected target passes program arguments
+    // and an environment value of this machine, with Debug pinned.
+    ui.click(PROJECTS_TAB)?;
+    ui.click(&project_node("target:slow:bin:slow"))?;
+    ui.expect_selected(&project_node("target:slow:bin:slow"), true)?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.edit-configurations")?;
+    ui.double_click(&configuration_item("r-new"))?;
+    expect_label(ui, &configuration_item("r/slow"), "slow")?;
+    ui.click(&configuration_item("r/slow"))?;
+    type_configuration(
+        ui,
+        "r/slow/arguments",
+        "--greeting \"two words\"",
+        (
+            "r/slow/arguments",
+            "Arguments: --greeting 'two words'  [shared]",
+        ),
+    )?;
+    type_configuration(
+        ui,
+        "r/slow/local-env",
+        "SLOW_GREETING=hello",
+        (
+            "r/slow/local-env",
+            "Environment on this machine: SLOW_GREETING (values hidden)  [this machine]",
+        ),
+    )?;
+    expect_value_hidden(ui, "r/slow/arguments", "SLOW_GREETING=hello")?;
+    ui.click(&configuration_item("r/slow/build"))?;
+    ui.double_click(&configuration_item("r/slow/build/0"))?;
     expect_label(
         ui,
-        &cargo_item("scope:target:slow:bin:slow"),
-        "(x) slow: bin slow",
+        &configuration_item("r/slow/build"),
+        "Build configuration: Debug  [shared]",
     )?;
-    ui.double_click(&cargo_item("feature:checks/fixed"))?;
-    expect_label(ui, &cargo_item("features:none"), "The selected packages")?;
-    type_setting(
-        ui,
-        "arguments:run",
-        "--greeting \"two words\"",
-        "Program arguments (Run): --greeting 'two words'",
-    )?;
+    ui.click(&configuration_item("r/slow/build"))?;
+    ui.double_click(&configuration_item("r/slow/use"))?;
+    expect_label(ui, &configuration_item("r/slow"), "slow (active)")?;
+    ui.checkpoint("run-configuration")?;
+    close_configurations(ui)?;
+    ui.expect_text(RUN_SELECTOR, "slow")?;
+
+    // Run launches the run configuration whatever Projects selects.
+    ui.click(PROJECTS_TAB)?;
+    ui.click(&project_node("unit:app"))?;
     ui.press("f6")?;
+    expect_build_line(ui, "Configuration: Debug (run configuration slow)")?;
+    expect_build_line(
+        ui,
+        "SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --profile=dev --message-format=json --color never -- --greeting 'two words'",
+    )?;
     expect_build_line(ui, "arguments: --greeting | two words")?;
+    expect_build_line(ui, "greeting: hello")?;
     ui.press("ctrl-f2")?;
     expect_task(ui, "Run bin slow: cancelled")?;
     ui.checkpoint("arguments-reached-program")?;
 
+    // The dialog renames, duplicates and deletes run configurations.
+    ui.press("alt-shift-f10")?;
+    type_configuration(
+        ui,
+        "r/slow/name",
+        "Slow greeting",
+        ("r/Slow greeting", "Slow greeting (active)"),
+    )?;
+    ui.click(&configuration_item("r/Slow greeting"))?;
+    ui.double_click(&configuration_item("r/Slow greeting/duplicate"))?;
+    expect_label(
+        ui,
+        &configuration_item("r/Slow greeting copy"),
+        "Slow greeting copy",
+    )?;
+    ui.click(&configuration_item("r/Slow greeting"))?;
+    ui.click(&configuration_item("r/Slow greeting copy"))?;
+    ui.double_click(&configuration_item("r/Slow greeting copy/delete"))?;
+    ui.expect_absent(&configuration_item("r/Slow greeting copy"))?;
+    ui.checkpoint("renamed-duplicated-deleted")?;
+    close_configurations(ui)?;
+    ui.expect_text(RUN_SELECTOR, "Slow greeting")?;
+
+    // The Run menu and the toolbar selectors switch run configurations; the
+    // build selector goes back to Debug.
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.expect_text("menu.run.run-configuration", "Slow greeting")?;
+    ui.click("menu.run.run-configuration.selected-target")?;
+    ui.expect_text(RUN_SELECTOR, "Selected target")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "menu.run.run-configuration"),
+            (
+                "configuration.selected",
+                "Run configuration: Selected target",
+            ),
+        ],
+    )?;
+    pick(ui, RUN_SELECTOR, "Slow greeting", "Slow greeting")?;
+    pick(ui, RUN_SELECTOR, "selected-target", "Selected target")?;
+    pick(ui, BUILD_SELECTOR, "Debug", "Debug")?;
+
     // Stopping a test run keeps finished results and names what is missing.
-    ui.click(CARGO_TAB)?;
-    ui.double_click(&cargo_item("scope:unit:slow"))?;
-    type_setting(ui, "arguments:test", "", "Test arguments (Test): (none)")?;
+    ui.click(PROJECTS_TAB)?;
+    ui.click(&project_node("unit:slow"))?;
+    ui.expect_selected(&project_node("unit:slow"), true)?;
     ui.press("alt-f6")?;
     test_item(ui, "passed  finishes_quickly")?;
     ui.click("toolbar.projects.stop")?;
@@ -1649,6 +1814,342 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         "tests/waits.rs (waits): 1 passed, 0 failed, 0 ignored (2 announced, 1 finished)",
     )?;
     ui.checkpoint("test-run-stopped")
+}
+
+/// Double-clicks configurations dialog item `item` and waits until item
+/// `shown` reads `label`.
+fn activate_configuration(ui: &mut Ui<'_>, item: &str, (shown, label): (&str, &str)) -> Outcome {
+    ui.double_click(&configuration_item(item))?;
+    expect_label(ui, &configuration_item(shown), label)
+}
+
+/// Double-clicks dialog item `item`, whose change must be refused with a
+/// status that contains `reason`, and checks that item `kept` stays.
+fn refused_configuration(ui: &mut Ui<'_>, item: &str, reason: &str, kept: &str) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.double_click(&configuration_item(item))?;
+    ui.expect_trace(mark, &[("command.failed", reason)])?;
+    ui.expect_text_contains("status.message", reason)?;
+    ui.expect_present(&configuration_item(kept))
+}
+
+/// Clears the text value of dialog item `item` and waits until it reads `label`.
+fn clear_configuration(ui: &mut Ui<'_>, item: &str, label: &str) -> Outcome {
+    ui.click(&configuration_item(item))?;
+    ui.expect_selected(&configuration_item(item), true)?;
+    ui.click(CONFIGURATION_INPUT)?;
+    ui.expect_focused(CONFIGURATION_INPUT)?;
+    ui.press("ctrl-a")?;
+    ui.press("backspace")?;
+    ui.press("enter")?;
+    expect_label(ui, &configuration_item(item), label)
+}
+
+/// Opens the workspace fixture from the File menu and operates every kind
+/// of item of the configurations dialog with the pointer and the keyboard:
+/// build configurations are created, renamed, duplicated, deleted, edited
+/// and made active; run configurations choose their target, directories,
+/// environment and build configuration; refused changes leave the item.
+fn configurations_dialog_controls(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("menu.file")?;
+    ui.click("menu.file.open-project")?;
+    type_project(ui, "workspace", "app")?;
+    ui.expect_text(BUILD_SELECTOR, "Debug")?;
+    let mark = ui.trace_mark()?;
+    ui.press("alt-shift-f10")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "alt-shift-f10"),
+            ("dialog.opened", "projects.configurations"),
+        ],
+    )?;
+    expect_label(
+        ui,
+        &configuration_item("storage"),
+        "[shared] values are stored in .retrowork/project.toml; [this machine] values",
+    )?;
+    ui.checkpoint("dialog-open")?;
+
+    // New by activation and by a typed name, rename, duplicate and delete.
+    activate_configuration(ui, "b-new", ("b/New configuration", "New configuration"))?;
+    type_configuration(ui, "b-new", "Profiling", ("b/Profiling", "Profiling"))?;
+    ui.click(&configuration_item("b/New configuration"))?;
+    type_configuration(
+        ui,
+        "b/New configuration/name",
+        "Checked",
+        ("b/Checked", "Checked"),
+    )?;
+    ui.click(&configuration_item("b/Checked"))?;
+    activate_configuration(
+        ui,
+        "b/Checked/duplicate",
+        ("b/Checked copy", "Checked copy"),
+    )?;
+    ui.click(&configuration_item("b/Checked"))?;
+    ui.click(&configuration_item("b/Checked copy"))?;
+    ui.double_click(&configuration_item("b/Checked copy/delete"))?;
+    ui.expect_absent(&configuration_item("b/Checked copy"))?;
+    ui.checkpoint("build-configurations-managed")?;
+
+    // Every kind of Cargo setting, and a refused unknown target triple.
+    ui.click(&configuration_item("b/Profiling"))?;
+    ui.click(&configuration_item("b/Profiling/set/profile"))?;
+    activate_configuration(
+        ui,
+        "b/Profiling/set/profile/2",
+        ("b/Profiling/set/profile", "Profile: profiling  [shared]"),
+    )?;
+    ui.click(&configuration_item("b/Profiling/set/profile"))?;
+    activate_configuration(
+        ui,
+        "b/Profiling/set/all-features",
+        ("b/Profiling/set/all-features", "[x] All features  [shared]"),
+    )?;
+    activate_configuration(
+        ui,
+        "b/Profiling/set/no-default-features",
+        (
+            "b/Profiling/set/no-default-features",
+            "[x] No default features  [shared]",
+        ),
+    )?;
+    let mark = ui.trace_mark()?;
+    ui.click(&configuration_item("b/Profiling/set/target"))?;
+    ui.click(CONFIGURATION_INPUT)?;
+    ui.press("ctrl-a")?;
+    ui.type_text("mips-unknown-nowhere")?;
+    ui.press("enter")?;
+    let refused = "build configuration `Profiling`: unknown target triple `mips-unknown-nowhere`";
+    ui.expect_trace(mark, &[("command.failed", refused)])?;
+    ui.expect_text_contains("status.message", refused)?;
+    type_configuration(
+        ui,
+        "b/Profiling/set/target",
+        "x86_64-unknown-linux-gnu",
+        (
+            "b/Profiling/set/target",
+            "Target triple: x86_64-unknown-linux-gnu  [shared]",
+        ),
+    )?;
+    type_configuration(
+        ui,
+        "b/Profiling/set/cargo-arguments",
+        "--offline",
+        (
+            "b/Profiling/set/cargo-arguments",
+            "Cargo arguments: --offline  [shared]",
+        ),
+    )?;
+    type_configuration(
+        ui,
+        "b/Profiling/env",
+        "RUST_LOG=info",
+        ("b/Profiling/env", "Environment: RUST_LOG=info  [shared]"),
+    )?;
+    type_configuration(
+        ui,
+        "b/Profiling/local-env",
+        "SLOW_GREETING=machine-only",
+        (
+            "b/Profiling/local-env",
+            "Environment on this machine: SLOW_GREETING (values hidden)  [this machine]",
+        ),
+    )?;
+    expect_value_hidden(ui, "b/Profiling/env", "machine-only")?;
+    activate_configuration(ui, "b/Profiling/use", ("b/Profiling", "Profiling (active)"))?;
+    ui.checkpoint("build-configuration-edited")?;
+    // The triple was checked; the program below builds for the host.
+    clear_configuration(
+        ui,
+        "b/Profiling/set/target",
+        "Target triple: (none)  [shared]",
+    )?;
+    ui.click(&configuration_item("b/Profiling"))?;
+
+    // A run configuration chooses its target, directories, environment and
+    // the build configuration it pins.
+    activate_configuration(ui, "r-new", ("r/app", "app"))?;
+    ui.click(&configuration_item("r/app"))?;
+    ui.click(&configuration_item("r/app/target"))?;
+    activate_configuration(
+        ui,
+        "r/app/target/2",
+        ("r/app/target", "Target: slow: bin slow  [shared]"),
+    )?;
+    ui.click(&configuration_item("r/app/target"))?;
+    type_configuration(
+        ui,
+        "r/app/directory",
+        "slow",
+        ("r/app/directory", "Working directory: slow  [shared]"),
+    )?;
+    type_configuration(
+        ui,
+        "r/app/local-directory",
+        "/",
+        (
+            "r/app/local-directory",
+            "Working directory on this machine: /  [this machine]",
+        ),
+    )?;
+    clear_configuration(
+        ui,
+        "r/app/local-directory",
+        "Working directory on this machine: (none)  [this machine]",
+    )?;
+    type_configuration(
+        ui,
+        "r/app/env",
+        "RUN_NOTE=shared",
+        ("r/app/env", "Environment: RUN_NOTE=shared  [shared]"),
+    )?;
+    ui.click(&configuration_item("r/app/build"))?;
+    activate_configuration(
+        ui,
+        "r/app/build/3",
+        ("r/app/build", "Build configuration: Profiling  [shared]"),
+    )?;
+    ui.click(&configuration_item("r/app/build"))?;
+    activate_configuration(ui, "r/app/use", ("r/app", "app (active)"))?;
+    ui.checkpoint("run-configuration-edited")?;
+    ui.click(&configuration_item("r/app"))?;
+    close_configurations(ui)?;
+
+    // The value of this machine reaches the program but is not shown, and
+    // the shared file does not hold it.
+    ui.press("f6")?;
+    expect_build_line(ui, "Configuration: Profiling (run configuration app)")?;
+    expect_build_line(
+        ui,
+        "SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --profile=profiling",
+    )?;
+    expect_build_line(ui, "greeting: machine-only")?;
+    expect_build_line(ui, "directory: slow")?;
+    ui.press("ctrl-f2")?;
+    expect_task(ui, "Run bin slow: cancelled")?;
+    ui.checkpoint("machine-environment-reached-program")?;
+    ui.click(PROJECTS_TAB)?;
+    ui.double_click(&project_node("file:.retrowork/project.toml"))?;
+    ui.expect_text("doc.source", "version = 1")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.wait_for("the shared file without this machine's value", |snapshot| {
+        snapshot.text("doc.selection").is_some_and(|text| {
+            text.contains("name = \"Profiling\"")
+                && text.contains("RUN_NOTE")
+                && !text.contains("machine-only")
+        })
+    })?;
+    ui.press("alt-shift-f10")?;
+    ui.expect_present(CONFIGURATIONS_CLOSE)?;
+
+    // A build configuration that a run configuration pins stays; the
+    // default makes Run follow the selected target again.
+    ui.click(&configuration_item("b/Profiling"))?;
+    refused_configuration(
+        ui,
+        "b/Profiling/delete",
+        "run configuration app uses Profiling",
+        "b/Profiling",
+    )?;
+    ui.click(&configuration_item("b/Profiling"))?;
+    activate_configuration(
+        ui,
+        "r-default",
+        ("r-default", "(x) Selected target in Projects (default)"),
+    )?;
+    ui.click(&configuration_item("r/app"))?;
+    ui.double_click(&configuration_item("r/app/delete"))?;
+    ui.expect_absent(&configuration_item("r/app"))?;
+
+    // Deleting down to one build configuration; the last one stays.
+    for name in ["Debug", "Release", "Checked"] {
+        let folder = format!("b/{name}");
+        ui.click(&configuration_item(&folder))?;
+        ui.double_click(&configuration_item(&format!("{folder}/delete")))?;
+        ui.expect_absent(&configuration_item(&folder))?;
+    }
+    ui.click(&configuration_item("b/Profiling"))?;
+    refused_configuration(
+        ui,
+        "b/Profiling/delete",
+        "the last build configuration cannot be deleted",
+        "b/Profiling",
+    )?;
+    ui.checkpoint("deletion-refused")?;
+
+    // Escape closes the dialog; the toolbar shows the active choices.
+    let mark = ui.trace_mark()?;
+    ui.press("escape")?;
+    ui.expect_absent(CONFIGURATIONS_CLOSE)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "escape"),
+            ("view.closed", "projects.configurations"),
+        ],
+    )?;
+    ui.expect_text(BUILD_SELECTOR, "Profiling")?;
+    ui.expect_text(RUN_SELECTOR, "Selected target")
+}
+
+/// Keeps an unsaved edit of `main.rs` while switching and editing build
+/// configurations, and checks that rust-analyzer restarts only when the
+/// features it analyses with change.
+fn rust_analysis_follows_build_configuration(ui: &mut Ui<'_>) -> Outcome {
+    open_workspace_main(ui)?;
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-end")?;
+    ui.type_text("// unsaved")?;
+    ui.expect_text_contains("doc.source", "// unsaved")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+
+    // Release gets a feature; Debug stays in effect, so nothing restarts.
+    let mark = ui.trace_mark()?;
+    ui.press("alt-shift-f10")?;
+    ui.click(&configuration_item("b/Release"))?;
+    ui.click(&configuration_item("b/Release/set/features"))?;
+    ui.double_click(&configuration_item("b/Release/set/features/0"))?;
+    expect_label(
+        ui,
+        &configuration_item("b/Release/set/features/0"),
+        "[x] checks/fixed",
+    )?;
+    close_configurations(ui)?;
+    ui.expect_no_trace(mark, "language-server.reconfigured")?;
+
+    // Choosing Release by the Run menu restarts the server with its features.
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.build-configuration.Release")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "menu.run.build-configuration"),
+            ("configuration.selected", "Build configuration: Release"),
+            ("language-server.reconfigured", "rust-analyzer for "),
+        ],
+    )?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "1")
+    })?;
+    ui.expect_text_contains("doc.source", "// unsaved")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.checkpoint("reconfigured-for-release")?;
+
+    // Back to Debug by the toolbar selector.
+    pick(ui, BUILD_SELECTOR, "Debug", "Debug")?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "2")
+    })?;
+    ui.expect_text_contains("doc.source", "// unsaved")?;
+    ui.checkpoint("reconfigured-for-debug")
 }
 
 /// Starts the slow program, waits for its output, stops it with `stop`, and
@@ -1731,7 +2232,7 @@ fn tree_selection_opens_log(ui: &mut Ui<'_>) -> Outcome {
     // The workbench names the left-dock views, where documents come from.
     ui.expect_text(
         "doc.empty",
-        "No document is open. Open one from Sources, Projects or Cargo.",
+        "No document is open. Open one from Sources or Projects.",
     )?;
     ui.expect_absent(TAB_AUTH)?;
     ui.checkpoint("start")?;

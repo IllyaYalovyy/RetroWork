@@ -59,7 +59,7 @@ pub mod state;
 pub mod task;
 
 pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
-pub use command::{CommandContext, CommandDefinition, CommandError, CommandSpec};
+pub use command::{Choice, CommandContext, CommandDefinition, CommandError, CommandSpec};
 pub use contribution::{
     Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord, MenuItem, MenuSpec,
     OpenedDocument, ToolbarItem, ViewLocation, ViewSpec,

@@ -65,11 +65,15 @@ access.
   cannot redirect a retained event. Source buffers belong to open documents;
   bounded background reads and diagnostic reopen navigation are implemented.
 - Cargo supports discovery, scoped Build/Run/Test/Stop, diagnostics and editable
-  source navigation. The Cargo view (left dock) chooses the target, profile
-  (dev, release or a named one), features and program and test arguments that
-  Build, Run and Test use, and shows the command each would run or why it
-  cannot; defaults still honor Cargo default members. See
-  [Cargo configuration and test results](#cargo-configuration-and-test-results).
+  source navigation. Every project has named build configurations (Cargo
+  projects start with Debug and Release) and named run configurations. The
+  toolbar selectors and the Run menu choose the active ones; Run > Edit
+  Configurations… (Alt+Shift+F10) opens a dialog that creates, duplicates,
+  renames, edits and deletes them. Every action plans through one path that
+  takes the profile, features, target triple, Cargo arguments and environment
+  of the active build configuration; defaults still honor Cargo default
+  members. See [Build and run configurations](#build-and-run-configurations)
+  and [Cargo configuration and test results](#cargo-configuration-and-test-results).
 - Test Results (bottom dock) lists each test of the last test run with its
   result, captured output and failure place; Rerun Tests (Shift+F6) and Rerun
   Failed Tests (Ctrl+Shift+F6) repeat the run's project and options, and
@@ -94,17 +98,100 @@ access.
 
 ## Evidence
 
+### Build and run configurations
+
+- **Build configurations.** A build configuration has a name, environment
+  variables and provider settings. Cargo's settings are the profile (dev,
+  release or a custom profile the workspace manifest declares), features,
+  all features, no default features, the target triple and extra Cargo
+  arguments. Cargo projects start with Debug (dev) and Release (release);
+  the last build configuration cannot be deleted, nor one a run
+  configuration pins.
+- **Run configurations.** A run configuration names a binary, example or
+  test target, its program or test arguments, a working directory, its
+  environment and optionally a pinned build configuration. Run launches the
+  active one; a test target runs as Test, into Test Results. Without one,
+  "Selected target" runs the target selected in Projects as before. Build
+  and Test always use the selected scope with the active build configuration.
+- **Cargo options.** Debug passes `--profile=dev` (Cargo would otherwise
+  test with its `test` profile), Release `--release`, a custom profile
+  `--profile=NAME`. Extra Cargo arguments that set what a setting or the
+  planner owns, such as `--profile=missing`, `--release`, `-F x` or
+  `--target`, are refused with the setting to use. `default` is accepted
+  only for packages that declare it.
+- **Working directories.** Run starts Cargo in the run configuration's
+  directory with `--manifest-path`. Test keeps Cargo in the workspace and
+  sets a Cargo runner, `env -C DIR`, for the exact target triple (the
+  configuration's, or the host's from `rustc -vV`), so the test executables
+  start in the directory. Such a run always passes that triple with
+  `--target`, so a target set only in Cargo configuration or
+  `CARGO_BUILD_TARGET` is not used for it (artifacts go under
+  `target/TRIPLE/`); set the target in the build configuration instead. That runner takes the place of the user's own
+  runner for the run; doc tests are not moved; an unknown host triple
+  refuses the test with the reason.
+- **Displayed command lines.** Build Output and Test Results quote every
+  argument a shell would change, with shlex, so the shown line splits back
+  into the arguments that ran; values stored on this machine stay hidden.
+- **Dialog field.** After a value is accepted, the dialog's field is
+  emptied, so machine-local values such as tokens do not stay visible; a
+  refused value stays for correcting.
+- **One path.** Build, Run, Test, reruns and provider actions all start in
+  `ProjectWorkspace::launch`, which rereads the shared file, checks the
+  configurations, passes the build configuration to the provider's `plan`
+  and adds the environment. Build Output starts with `Configuration: NAME`
+  and the command line as run, with the working directory and variables;
+  values stored on this machine are shown as `<value on this machine>`.
+- **Storage.** Shared configurations are `[[build]]` and `[[run]]` tables of
+  `.retrowork/project.toml`. People may edit them by hand; the dialog writes
+  them with `toml_edit`, changing only values that differ, so comments and
+  layout stay. The provider defaults are not written until something
+  changes. The active choices, machine-local environment values and
+  absolute working directories are stored in
+  `$XDG_STATE_HOME/retrowork-demo/projects/<digest>.toml` (in memory with
+  `--no-state`). The dialog marks each value `[shared]` or `[this machine]`.
+  Cargo manifests are only read.
+- **Checks.** Feature names are checked against `cargo metadata`, profiles
+  against the built-in ones and the workspace manifest's `[profile]` table,
+  and target triples against `rustc --print target-list`, which runs once
+  when the project opens. If it cannot run, a configuration with a target
+  triple is refused with that reason. Every error names the configuration.
+  A hand-edited file with errors is reported in Build Output and the dialog
+  before the next action, and the last valid configurations stay in effect;
+  the dialog refuses changes until the file is fixed. A project whose file
+  is invalid when it opens uses the defaults and says why.
+- **Rust analysis.** rust-analyzer gets the features, all-features and
+  no-default-features choice, target triple and environment of the active
+  build configuration of the project that holds the file. Switching or
+  editing it restarts only servers whose settings changed; open documents,
+  including unsaved text, are sent again.
+- **Limits.** The dialog is a tree with one text field, not a form. Cargo
+  may still refuse features of packages a command does not build, which it
+  reports in Build Output. Profiles defined only in `.cargo/config.toml` are
+  not offered. Ninja projects have no build or run configurations; their
+  selectors and Edit Configurations are disabled with that reason. Shared
+  file reads and writes happen on the UI thread and are bounded to 64 KiB.
+- **Tests.** `plugins/projects/tests/projects.rs` (scripted provider: active
+  choices kept locally across restart, dialog edits of every kind, comments
+  kept, run configurations with arguments, directories and environment,
+  refused deletions, hand-edited errors, and a change whose second file
+  cannot be written leaving both files and what is in effect unchanged),
+  `plugins/cargo/tests/cargo.rs`
+  (real Cargo: Debug and Release, features, custom profile, target triple,
+  run configuration with a pinned build configuration, manifests unchanged,
+  hand-edited unknown profile, feature, triple and launch target, refused
+  overriding Cargo arguments, a test run configuration whose test reads a
+  file from its working directory in the `directories` fixture), unit
+  tests in `plugins/cargo/src/lib.rs`, the headless workflow, and the native
+  XTEST scenarios `cargo-configuration-and-test-results`,
+  `configurations-dialog-controls` and
+  `rust-analysis-follows-build-configuration` with the negative controls
+  `dropped-pointer-configuring-cargo`, `dropped-keyboard-configuring-builds`
+  (whose scenario also enters a machine-local build variable, runs with it
+  and checks that the shared file lacks its value)
+  and `dropped-pointer-reconfiguring-rust`. No performance run was made.
+
 ### Cargo configuration and test results
 
-- **Configuration.** The Cargo view lists the whole project, all workspace
-  members, each package and each selectable target; dev, release and a custom
-  profile; the optional features of the packages in scope; and program (Run)
-  and test (Test) arguments. Items are chosen by double-clicking; arguments
-  and a profile name are typed into the field above after selecting their
-  item, and are split like a shell does. Choosing a target selects it in the
-  Projects tree too. Choices are checked by the same option validation as
-  command arguments before they are stored, and the view shows the resulting
-  `cargo` command lines. Settings last for the session.
 - **Test results.** `Running` and `Doc-tests` lines start suites; `running N
   tests`, `test NAME ... ok|FAILED|ignored`, `---- NAME stdout ----`, panic
   places and `test result:` lines become events. Failed tests start expanded
@@ -131,8 +218,8 @@ access.
   native XTEST scenario `cargo-configuration-and-test-results` with the
   `dropped-pointer-configuring-cargo` negative control, whose checkpoints are
   exported as `cargo-tests-*` evidence. The workspace fixture gained a `fixed`
-  feature in `checks`, an argument echo in `slow` and a `slow` test that runs
-  until stopped. The `test-names` fixture has `smoke` tests in three targets
+  feature in `checks`, a `profiling` profile, an argument, environment and
+  directory echo in `slow` and a `slow` test that runs until stopped. The `test-names` fixture has `smoke` tests in three targets
   of one package and in a same-named target of another, for rerun
   selection. No performance run was made.
 

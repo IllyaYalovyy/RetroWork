@@ -1643,7 +1643,7 @@ impl Module for MissingServer {
                 extensions: vec!["fake".into()],
                 program: "/nonexistent/retrowork-language-server".into(),
                 args: Vec::new(),
-                initialization_options: serde_json::Value::Null,
+                initialization_options: std::rc::Rc::new(|_| serde_json::Value::Null),
                 root: |file| file.parent().map(Path::to_path_buf),
                 start_timeout: Duration::from_secs(5),
                 install_hint: "Install it first.".into(),
@@ -1767,7 +1767,7 @@ fn rust_window(cx: &mut TestAppContext, folder: &Path) -> (Headless, String) {
     let main = workspace.join("app/src/main.rs").display().to_string();
     let mut platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
-        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_projects::ProjectsModule::default())
         .module(retrowork_language_server::LanguageServerModule)
         .module(retrowork_rust::RustModule)
         .build();
@@ -1823,7 +1823,7 @@ fn finder_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
     ));
     let mut platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
-        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_projects::ProjectsModule::default())
         .module(retrowork_file_finder::FileFinderModule)
         .build();
     assert!(platform.modules().iter().all(|module| module.is_active()));
@@ -1893,7 +1893,7 @@ fn cargo_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
     copy_dir(fixture, &workspace);
     let mut platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
-        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_projects::ProjectsModule::default())
         .module(retrowork_cargo::CargoModule)
         .build();
     assert!(platform.modules().iter().all(|module| module.is_active()));
@@ -1936,7 +1936,7 @@ fn dropped_input_fails_the_cargo_configuration_workflow(cx: &mut TestAppContext)
         ),
         (
             Fault::DropPointer,
-            "`dock.left.tab.cargo.configuration` selected = true",
+            "`view.projects.tree.node.p1/unit:checks` selected = true",
         ),
     ] {
         let folder = tempfile::tempdir().unwrap();

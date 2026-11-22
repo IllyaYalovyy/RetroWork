@@ -6,7 +6,7 @@ use retrowork_platform::{
     task::{self, Captured, TaskOutcome},
 };
 use retrowork_projects::{
-    ActionId, ProjectProvider, ProjectWorkspace, ProjectsModule, Scope, VIEW_TREE,
+    ActionId, ProjectProvider, ProjectWorkspace, ProjectsModule, Request, Scope, VIEW_TREE,
 };
 use std::{
     path::{Path, PathBuf},
@@ -51,7 +51,7 @@ fn native_build_run_test_and_custom_clean_share_the_project_lifecycle() {
     let (_directory, root) = fixture();
     let mut platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
-        .module(ProjectsModule)
+        .module(ProjectsModule::default())
         .module(NinjaModule)
         .build();
     assert!(platform.modules().iter().all(|module| module.is_active()));
@@ -64,6 +64,26 @@ fn native_build_run_test_and_custom_clean_share_the_project_lifecycle() {
     settle(&mut platform, |platform| {
         workspace(platform).project().is_some()
     });
+    // Ninja projects have no build or run configurations; the selectors
+    // and the dialog say why they cannot be used, and actions still run.
+    let name = workspace(&platform).project().unwrap().name.clone();
+    for command in [
+        retrowork_projects::COMMAND_SELECT_BUILD,
+        retrowork_projects::COMMAND_SELECT_RUN,
+        retrowork_projects::COMMAND_EDIT_CONFIGURATIONS,
+    ] {
+        assert_eq!(
+            platform.command_disabled_reason(&CommandId::new(command).unwrap(), None),
+            Some(format!("{name} has no build configurations"))
+        );
+    }
+    assert_eq!(
+        platform.command_choices(&CommandId::literal(
+            retrowork_projects::COMMAND_SELECT_BUILD
+        )),
+        Some(Vec::new())
+    );
+    assert!(workspace(&platform).build_configuration().is_none());
     for command in [
         "projects.build",
         "projects.run",
@@ -108,12 +128,30 @@ fn target_policy_and_invalid_discovery_remain_provider_owned() {
         unit: "build".into(),
         target: "hello".into(),
     };
+    let request = |arguments: &'static [String]| Request {
+        action: &ActionId::BUILD,
+        scope: &target,
+        arguments,
+        build: None,
+        working_directory: None,
+        facts: &serde_json::Value::Null,
+    };
+    assert_eq!(
+        NinjaProvider.plan(&project, &request(&[])).unwrap().args,
+        ["--", "hello"]
+    );
+    let arguments: &'static [String] = Box::leak(Box::new(["x".to_owned()]));
     assert_eq!(
         NinjaProvider
-            .plan(&project, &ActionId::BUILD, &target, &serde_json::json!({}))
-            .unwrap()
-            .args,
-        ["--", "hello"]
+            .plan(&project, &request(arguments))
+            .unwrap_err(),
+        "Ninja actions accept no arguments"
+    );
+    // Ninja projects have no build configurations.
+    assert!(
+        NinjaProvider
+            .default_build_configurations(&project)
+            .is_empty()
     );
     assert!(
         NinjaProvider

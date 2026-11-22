@@ -145,8 +145,9 @@ fn send(message: impl Into<Message>) {
 struct Log(Option<Arc<Mutex<File>>>);
 
 impl Log {
-    /// Writes the line, with this process's id, in one call, so a reader
-    /// never sees half of it.
+    /// Writes the line, with this process's id, in one call, so lines of
+    /// several processes never interleave. A reader can see a long line
+    /// before all of it is written; only lines ending in a newline are whole.
     fn record(&self, entry: &Value) {
         if let Some(file) = &self.0 {
             let mut entry = entry.clone();

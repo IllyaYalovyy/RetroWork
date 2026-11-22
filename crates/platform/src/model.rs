@@ -126,7 +126,7 @@ pub struct TreeModel {
     /// Shown instead of an empty tree.
     pub empty_hint: String,
     /// A single-line field above the tree. Pressing Enter in it reports
-    /// [`ViewEvent::InputSubmitted`]. Only shown in docked views.
+    /// [`ViewEvent::InputSubmitted`]. Only shown in docked and dialog views.
     pub input: Option<InputModel>,
 }
 
@@ -137,6 +137,10 @@ pub struct InputModel {
     /// it do not overwrite what the user has typed.
     pub initial_text: String,
     pub placeholder: String,
+    /// Empties the field after a submission the view accepted, so typed
+    /// values such as secrets do not stay visible. A refused submission
+    /// keeps the text for correcting it.
+    pub clear_on_submit: bool,
 }
 
 impl TreeModel {

@@ -121,17 +121,24 @@ and task lifecycle as shared actions. Ninja contributes `ninja.clean` this way.
 Providers explicitly declare supported actions; the current project's
 provider decides availability.
 
-`plan` receives command arguments as JSON at the command boundary. Decode
-and validate them into provider-specific types before building argv. Cargo
-accepts `release`, `profile`, `workspace`, `features` and `arguments`; unknown
-fields and conflicting options fail. Program/test arguments follow `--`.
-An explicit workspace action is valid for Build/Test at project scope.
-These options are available to command callers and declarative contributions.
-When a command gets no arguments, the action uses the options stored with
-`ProjectWorkspace::configure` for the active project; the Cargo view stores
-them this way. `ProjectWorkspace::set_scope` selects a unit or target as the
-Projects tree does. Stored options last for the session; there are no saved
-launch configurations yet.
+`plan` receives a `Request`: the action, scope, program or test arguments,
+the build configuration in effect and the working directory of a run
+configuration. Projects adds the configurations' environment to the planned
+process. Action commands accept only `{"arguments": [...]}`.
+
+Build configurations belong to the Projects contract; their settings belong
+to the provider. A provider that has build settings returns its defaults from
+`default_build_configurations`, describes its settings for the dialog with
+`build_settings` (text, words, flag, one of, any of), checks them with
+`check_build_configuration`, and may read facts to check against with
+`configuration_facts`, which runs on the discovery worker and may run short
+tool queries. Cargo reads its settings into `CargoSettings`. Providers
+without build settings, such as Ninja, keep the defaults: no
+configurations. Other modules read the build configuration in effect with
+`ProjectWorkspace::build_configuration_at` and are told about changes through
+`ProjectWorkspace::observe_configurations`; the Rust module uses both to
+reconfigure rust-analyzer. `ProjectWorkspace::set_scope` selects a unit or
+target as the Projects tree does.
 
 A provider reports test runs with `Interpretation::Test` events (suite,
 announced count, result, captured-output section, failure place, summary).

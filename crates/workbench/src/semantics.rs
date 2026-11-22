@@ -15,7 +15,10 @@
 //! |---|---|
 //! | `menu.<menu>` | menu title in the menu bar |
 //! | `menu.<menu>.<item>` | item of the open menu |
-//! | `toolbar.<item>` | toolbar button |
+//! | `menu.<menu>.<item>.<choice>` | choice of a choosing command in the open menu |
+//! | `toolbar.<item>` | toolbar button; for a selector, its value is the selected choice |
+//! | `toolbar.<item>.<choice>` | item of a toolbar selector's open dropdown |
+//! | `dialog.<view>.close` | Close button of a view's dialog |
 //! | `dock.<left\|bottom>.tab.<view>` | tab of a docked view |
 //! | `view.<view>.node.<node>` | tree node |
 //! | `view.<view>.line.<n>` | text line |

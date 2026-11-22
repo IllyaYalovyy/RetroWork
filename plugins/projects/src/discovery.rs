@@ -7,6 +7,9 @@ struct Discovered {
     project: Project,
     provider: Option<Arc<dyn ProjectProvider>>,
     navigation: navigation::Navigation,
+    configured: configured::Configured,
+    /// Problems with stored configurations, to report once opened.
+    problems: Vec<String>,
 }
 
 /// Resolves what the user typed: `~` is the home directory and relative paths
@@ -55,6 +58,7 @@ impl ProjectWorkspace {
         }
         let directory = PathBuf::from(text.trim());
         let providers = self.registry.providers();
+        let local_state = self.local_state.clone();
         let cancellation = task::Cancellation::default();
         let publication = Arc::new(AtomicU8::new(0));
         let generation = {
@@ -159,10 +163,32 @@ impl ProjectWorkspace {
                         |provider| provider.logical_roots(&project),
                     );
                     let navigation = navigation::Navigation::new(&project, &config, suggested);
+                    let facts = match &provider {
+                        Some(provider) => provider.configuration_facts(&project, &mut |spec| {
+                            task::capture_with_cancel(
+                                spec,
+                                MAX_DISCOVERY_BYTES,
+                                DISCOVERY_TIMEOUT,
+                                &cancellation,
+                            )
+                        })?,
+                        None => serde_json::Value::Null,
+                    };
+                    let text = config::ProjectConfig::read_text(&directory)?;
+                    let (configured, problems) = configured::Configured::open(
+                        &config,
+                        text,
+                        &project,
+                        provider.as_deref(),
+                        facts,
+                        local_state.as_deref(),
+                    );
                     Ok(Discovered {
                         project,
                         provider,
                         navigation,
+                        configured,
+                        problems,
                     })
                 })();
                 let _ = inbox.post_blocking(Box::new(move |cx| {
@@ -215,6 +241,8 @@ impl ProjectWorkspace {
                 project,
                 provider,
                 navigation,
+                configured,
+                problems,
             }) => {
                 let existing = std::iter::once(&state.active)
                     .chain(state.others.values())
@@ -245,6 +273,9 @@ impl ProjectWorkspace {
                 );
                 cx.shell.trace_mut().record("project.opened", &project.name);
                 cx.shell.set_status(message);
+                for problem in problems {
+                    cx.shell.output().append(problem, Tone::Warning);
+                }
                 state.next_id += 1;
                 let id = state.next_id;
                 let next = Session {
@@ -255,12 +286,15 @@ impl ProjectWorkspace {
                         provider,
                     }),
                     selected: Some(format!("p{id}/project")),
+                    configured,
                     ..Session::default()
                 };
                 let previous = std::mem::replace(&mut state.active, next);
                 if previous.current.is_some() {
                     state.others.insert(previous.id, previous);
                 }
+                drop(state);
+                self.configurations_changed(cx);
             }
             Err(reason) => {
                 let message = format!("Cannot open {}: {reason}", directory.display());

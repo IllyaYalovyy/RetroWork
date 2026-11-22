@@ -82,7 +82,11 @@ process protocol.
 A front end:
 
 - draws `platform.contributions()` (menus, toolbar, dock tabs) and
-  `platform.shell()` (documents, active views, status);
+  `platform.shell()` (documents, active views, status); a command with
+  choices (`platform.command_choices`) is drawn as a selector on the toolbar
+  and as marked items in menus, and a view at `ViewLocation::Dialog` opens in
+  a modal dialog when shown and reports its closing with
+  `platform.close_dialog()`;
 - asks providers for content with `view_content` and `document_content`;
 - reports input as `platform.execute(command, args)` or
   `platform.view_event(target, event)`;
@@ -137,7 +141,11 @@ uses. A build tool contributes only a `ProjectProvider`, registered with the
 | `parse_discovery(output)` → `Project` (units, targets) | packages and their targets |
 | `logical_roots(project)` → categorized paths | conventional roots plus workspace manifest and lockfile |
 | `availability(project, action, scope)` → enabled or reason | validates the selection without constructing a process |
-| `plan(project, action, scope, options)` → tool invocation | `cargo build\|run\|test [-p … --bin …] --message-format=json` |
+| `plan(project, request)` → tool invocation | `cargo build\|run\|test [-p … --bin …] [profile, features, target, Cargo arguments] --message-format=json [-- arguments]` |
+| `default_build_configurations(project)` | Debug (dev) and Release (release) |
+| `configuration_facts(project, query)` → facts, on the discovery worker | custom profiles of the workspace manifest, `rustc --print target-list` |
+| `build_settings(project, facts)` → dialog fields | profile, features, all features, no default features, target triple, Cargo arguments |
+| `check_build_configuration(project, facts, configuration)` | names checked against metadata and facts |
 | `interpret(line)` → output lines and diagnostics | `compiler-message` JSON to located diagnostics |
 
 Providers are pure: they describe invocations and read output, and never
@@ -146,10 +154,26 @@ the same methods; the scope (project, unit, target) and actions are
 not Cargo-specific. Ninja proves this with real `ninja -t targets all`
 discovery, Build/Run/Test and its custom `ninja.clean` action. Shared actions
 have common IDs; custom IDs belong to a provider namespace and automatically
-contribute commands/menu items. Options are decoded and validated by each
-provider at execution; Cargo supports profiles, features, release builds,
-explicit workspace builds/tests and program/test arguments. There is no
-launch-configuration UI yet.
+contribute commands/menu items.
+
+Build and run configurations are part of the Projects contract. A
+`BuildConfiguration` has a name, environment variables and provider-owned
+settings; a `RunConfiguration` names a launchable target, its arguments,
+working directory and environment, and may pin a build configuration. Every
+action starts in one place, `ProjectWorkspace::launch`: it rereads the shared
+file, checks the configurations, gives the build configuration and working
+directory to `plan` in a `Request`, adds the environment and writes the
+configuration name and the command line to Build Output. Shared
+configurations are `[[build]]` and `[[run]]` tables of `.retrowork/project.toml`,
+written with `toml_edit` so hand edits and comments stay; a file with errors
+leaves the last valid set in effect. Active choices and values of this machine
+are a TOML file per project in the folder given to
+`ProjectsModule::with_local_state`. The dialog is a Projects view at
+`ViewLocation::Dialog`; the toolbar selectors and Run menu items are commands
+with choices. Other modules read the configuration in effect with
+`build_configuration_at` and observe changes with `observe_configurations`;
+the Rust module restarts rust-analyzer when the options it derives change.
+Providers without build settings, such as Ninja, have no configurations.
 
 The current session is separate from pending discovery. Its tree stays visible
 while another directory is discovered; actions wait for discovery to finish.

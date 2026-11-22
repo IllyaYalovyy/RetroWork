@@ -83,14 +83,33 @@ Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
 line.
 
-For Cargo projects, the *Cargo* tab next to *Projects* chooses the target,
-profile, features and program or test arguments these actions use, and shows
-the resulting `cargo` commands. Double-click a choice; select an argument
-line, type into the field above and press Enter. *Test Results* lists each
-test with its result and output; double-click a failure's `at` line to open
-its source. Rerun Tests (`Shift+F6`) repeats the selected test, suite or the
-whole run, and Rerun Failed Tests (`Ctrl+Shift+F6`) the failures, in the same
-package and with the same options.
+Every action uses the active *build configuration*. Cargo projects start with
+Debug and Release; the *Build Configuration* selector on the toolbar and the
+Run menu switch between them. A build configuration holds the Cargo profile
+(dev, release or a custom profile from the workspace manifest), features, all
+features, no default features, a target triple, extra Cargo arguments and
+environment variables. A *run configuration* names a binary, example or test
+to launch, its arguments, working directory and environment, and may pin a
+build configuration; Run (`F6`) launches the one chosen in the *Run
+Configuration* selector, or the target selected in Projects when *Selected
+target* is chosen. Run > Edit Configurations… (`Alt+Shift+F10`) opens a dialog
+that creates, duplicates, renames, edits and deletes them: double-click an
+item to choose or switch it, or select it, type into the field above and
+press Enter. Each value says where it is stored: `[shared]` values go to
+`.retrowork/project.toml`, which can also be edited by hand; `[this machine]`
+values (machine paths and secret environment values) and the active choices
+stay in the application's state folder. Build Output shows the configuration
+and the command line it runs. Names of profiles, features and target triples
+are checked against the workspace manifest, `cargo metadata` and `rustc
+--print target-list`; a hand-edited file with errors is reported and the last
+valid configurations stay in effect. Ninja projects have no build
+configurations.
+
+*Test Results* lists each test with its result and output; double-click a
+failure's `at` line to open its source. Rerun Tests (`Shift+F6`) repeats the
+selected test, suite or the whole run, and Rerun Failed Tests
+(`Ctrl+Shift+F6`) the failures, in the same package and with the same
+arguments and run configuration.
 
 In Rust files of Cargo projects, rust-analyzer's errors and warnings are
 underlined in the editor and listed in *Problems* with the build's. The Go
@@ -99,7 +118,9 @@ Symbols (`Ctrl+Shift+O`) for the symbol at the cursor. A single definition
 opens at once, also in another package or project; other results are listed
 in *Navigation*, where selecting one opens the file at that place. A result
 whose file was edited since it was found is marked outdated and does not
-open.
+open. rust-analyzer analyses with the features, target triple and environment
+of the active build configuration; switching it restarts rust-analyzer, which
+gets the open files again with their unsaved text.
 
 Language help appears only when you ask for it from the Code menu. Complete
 (`Ctrl+Space`), Signature Help (`Ctrl+Shift+Space`), Show Documentation

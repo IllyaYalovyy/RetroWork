@@ -178,12 +178,9 @@ impl HeldEnd {
 pub(crate) struct TestRun {
     /// The task that produces this run's events.
     pub(crate) generation: u64,
-    /// Scope and options of the run, so a rerun runs the same tests in the
-    /// same project whatever is selected now.
-    pub(crate) scope: Scope,
-    pub(crate) options: serde_json::Value,
-    /// The options before single tests were chosen for a rerun.
-    pub(crate) base: serde_json::Value,
+    /// What the run launched, so a rerun runs the same tests in the same
+    /// project whatever is selected now.
+    pub(crate) launch: crate::actions::Launch,
     title: String,
     command: String,
     suites: Vec<Suite>,
@@ -209,15 +206,11 @@ impl TestRun {
         generation: u64,
         title: String,
         command: String,
-        scope: Scope,
-        options: serde_json::Value,
-        base: serde_json::Value,
+        launch: crate::actions::Launch,
     ) -> Self {
         Self {
             generation,
-            scope,
-            options,
-            base,
+            launch,
             title,
             command,
             suites: Vec::new(),
@@ -537,7 +530,7 @@ impl TestRun {
             .filter(|first| chosen.iter().all(|(suite, _)| suite == first));
         if let Some(suite) = one_suite
             && let Some(scope) = &self.suites[suite].scope
-            && within(scope, &self.scope)
+            && within(scope, &self.launch.scope)
         {
             return Ok(Selection {
                 scope: scope.clone(),
@@ -564,7 +557,7 @@ impl TestRun {
             }
         }
         Ok(Selection {
-            scope: self.scope.clone(),
+            scope: self.launch.scope.clone(),
             tests,
         })
     }
@@ -756,14 +749,21 @@ impl ViewProvider for TestResultsView {
 mod tests {
     use super::*;
 
+    fn launch(scope: Scope) -> crate::actions::Launch {
+        crate::actions::Launch {
+            scope,
+            arguments: Vec::new(),
+            base: Vec::new(),
+            run: None,
+        }
+    }
+
     fn run() -> TestRun {
         TestRun::new(
             1,
             "Test app".into(),
             "tool test".into(),
-            Scope::Project,
-            serde_json::Value::Null,
-            serde_json::Value::Null,
+            launch(Scope::Project),
         )
     }
 
@@ -1280,9 +1280,7 @@ mod tests {
             2,
             "Test core".into(),
             String::new(),
-            Scope::Unit("core".into()),
-            serde_json::Value::Null,
-            serde_json::Value::Null,
+            launch(Scope::Unit("core".into())),
         );
         event(
             &mut narrow,
@@ -1394,14 +1392,7 @@ mod tests {
                 "no result  y",
             ]
         );
-        let mut empty = TestRun::new(
-            2,
-            "Test x".into(),
-            String::new(),
-            Scope::Project,
-            serde_json::Value::Null,
-            serde_json::Value::Null,
-        );
+        let mut empty = TestRun::new(2, "Test x".into(), String::new(), launch(Scope::Project));
         empty.finish(TaskOutcome::Signalled(9));
         assert_eq!(
             labels(&empty.tree(Path::new("/")))[0],

@@ -3,7 +3,7 @@
 use super::*;
 
 impl Workbench {
-    pub(super) fn render_content(
+    pub(in crate::workbench) fn render_content(
         &mut self,
         prefix: String,
         target: ViewTarget,

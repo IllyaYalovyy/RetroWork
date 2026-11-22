@@ -5,6 +5,7 @@
 //! GPUI's hit testing and key dispatch, is turned into a platform command or a
 //! [`ViewEvent`], and the next frame draws whatever the platform then reports.
 
+mod dialog_view;
 mod discard;
 mod paths;
 mod recovery;
@@ -82,7 +83,7 @@ struct ListState {
     seen_selected: Option<usize>,
 }
 
-/// Creates the input fields of docked views whose content declares one, and
+/// Creates the input fields of docked and dialog views whose content declares one, and
 /// reports Enter in each to its view.
 fn create_view_inputs(
     platform: &Platform,
@@ -91,7 +92,11 @@ fn create_view_inputs(
     cx: &mut Context<Workbench>,
 ) -> BTreeMap<ViewId, Entity<InputState>> {
     let mut inputs = BTreeMap::new();
-    for location in [ViewLocation::Left, ViewLocation::Bottom] {
+    for location in [
+        ViewLocation::Left,
+        ViewLocation::Bottom,
+        ViewLocation::Dialog,
+    ] {
         for spec in platform.contributions().views(location) {
             let Some(ViewContent::Tree(TreeModel {
                 input: Some(model), ..
@@ -105,6 +110,7 @@ fn create_view_inputs(
                 state
             });
             let view = spec.id.clone();
+            let clear = model.clear_on_submit;
             subscriptions.push(cx.subscribe_in(
                 &input,
                 window,
@@ -119,12 +125,15 @@ fn create_view_inputs(
                         }
                     ) {
                         let text = input.read(cx).value().to_string();
-                        this.view_event(
+                        let accepted = this.view_event(
                             &ViewTarget::View(view.clone()),
                             ViewEvent::InputSubmitted(text),
                             window,
                             cx,
                         );
+                        if accepted && clear {
+                            input.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
                     }
                 },
             ));
@@ -397,19 +406,21 @@ impl Workbench {
         self.after_change(window, cx);
     }
 
-    /// Routes native plugin control input to its provider and refreshes the window.
+    /// Routes view input to its provider and refreshes the window. Returns
+    /// whether the provider accepted the event.
     pub fn view_event(
         &mut self,
         target: &ViewTarget,
         event: ViewEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.shutdown.is_some() {
-            return;
+            return false;
         }
-        let _ = self.platform.view_event(target, event);
+        let accepted = self.platform.view_event(target, event).is_ok();
         self.after_change(window, cx);
+        accepted
     }
 
     fn on_run_command(&mut self, action: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -577,6 +588,8 @@ impl Workbench {
             self.confirm_discard(request, window, cx);
         } else if let Some(offer) = self.platform.take_recovery_offer() {
             self.offer_recovery(offer, window, cx);
+        } else if let Some(view) = self.platform.shell().active_view(ViewLocation::Dialog) {
+            self.show_dialog_view(view.clone(), window, cx);
         }
         cx.notify();
     }

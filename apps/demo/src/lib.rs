@@ -31,7 +31,8 @@ Options:
   --samples                  Enable the optional log and native-view demonstrations
   --packages <DIR>            Directory of packages to load
                               [default: $RETROWORK_PACKAGES, otherwise none]
-  --state-dir <DIR>           Directory for persisted state and crash recovery
+  --state-dir <DIR>           Directory for persisted state, crash recovery and
+                              the local configuration choices of projects
                               [default: $XDG_STATE_HOME/retrowork-demo]
   --no-state                  Do not restore or save state or unsaved changes
   --window-size <W>x<H>       Initial window size in logical pixels [default: 1200x780]
@@ -156,7 +157,9 @@ pub fn build_platform(options: &Options) -> Platform {
     let mut builder = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(EditorModule)
-        .module(ProjectsModule)
+        .module(ProjectsModule::with_local_state(
+            (options.state_dir.as_ref()).map(|directory| directory.join("projects")),
+        ))
         .module(FileFinderModule)
         .module(CargoModule)
         .module(retrowork_ninja::NinjaModule)

@@ -10,12 +10,15 @@
 //! - Test runs also report each test's result, captured output and failure
 //!   place, read from the test harness's output, and can be narrowed to
 //!   chosen tests for a rerun.
-//! - The **Cargo** view (left dock) chooses the target, profile, features and
-//!   program and test arguments these actions use.
+//! - Every Cargo project starts with the build configurations Debug and
+//!   Release. The Cargo part of a build configuration, [`CargoSettings`],
+//!   holds the profile, features, target triple and extra Cargo arguments
+//!   that every action uses; they are checked against the project's
+//!   metadata before anything runs.
 
-mod configuration;
+mod settings;
 mod test_output;
-pub use configuration::VIEW_CONFIGURATION;
+pub use settings::CargoSettings;
 
 use std::{
     collections::BTreeSet,
@@ -25,13 +28,12 @@ use std::{
 };
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, Tone, ViewId,
-    ViewLocation,
+    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, Tone,
     task::{Captured, OutputLine, ProcessSpec, Stream, TaskOutcome},
 };
 use retrowork_projects::{
-    ActionId, Diagnostic, Interpretation, Location, Project, ProjectProvider, ProjectRegistry,
-    ProjectWorkspace, Scope, Severity, Target, TargetKind, Unit,
+    ActionId, BuildConfiguration, Diagnostic, Interpretation, Location, Project, ProjectProvider,
+    ProjectRegistry, Request, Scope, SettingField, Severity, Target, TargetKind, Unit,
 };
 use semver::Version;
 use serde_json::Value;
@@ -100,17 +102,10 @@ fn parse_unit(package: &Value) -> Result<Unit, String> {
         })
         .collect::<Result<_, String>>()?;
     targets.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
-    // `default` is on unless disabled, so it is not offered as a choice.
     let mut features: Vec<String> = package
         .get("features")
         .and_then(Value::as_object)
-        .map(|features| {
-            features
-                .keys()
-                .filter(|name| *name != "default")
-                .cloned()
-                .collect()
-        })
+        .map(|features| features.keys().cloned().collect())
         .unwrap_or_default();
     features.sort();
     Ok(Unit {
@@ -248,65 +243,14 @@ fn find_target<'a>(project: &'a Project, unit: &str, id: &str) -> Result<&'a Tar
         .ok_or_else(|| format!("package `{unit}` has no target `{id}`"))
 }
 
-/// Options of a Cargo action, as its command arguments carry them.
-#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
-struct CargoOptions {
-    release: bool,
-    /// A named profile; excludes `release`.
-    profile: Option<String>,
-    /// Acts on every workspace member; needs project scope and not Run.
-    workspace: bool,
-    /// Features to enable, as `name` or `package/name`.
-    features: Vec<String>,
-    /// Program arguments for Run, test harness arguments for Test.
-    arguments: Vec<String>,
-}
-impl CargoOptions {
-    /// Validates supported options before constructing an invocation.
-    fn parse(value: &Value, action: &ActionId) -> Result<Self, String> {
-        let options: Self = if value.is_null() {
-            Self::default()
-        } else {
-            serde_json::from_value(value.clone())
-                .map_err(|error| format!("invalid Cargo options: {error}"))?
-        };
-        if options.release && options.profile.is_some() {
-            return Err("choose release or profile, not both".into());
-        }
-        if options.workspace && *action == ActionId::RUN {
-            return Err("Cargo Run requires one runnable target".into());
-        }
-        if !options.arguments.is_empty() && *action == ActionId::BUILD {
-            return Err("Build does not accept program arguments".into());
-        }
-        let valid_name = |value: &str| {
-            !value.is_empty()
-                && value.len() <= 256
-                && !value.starts_with('-')
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-/?.".contains(&byte))
-        };
-        if options
-            .profile
-            .as_ref()
-            .is_some_and(|profile| !valid_name(profile))
-            || options.features.len() > 128
-            || options.features.iter().any(|feature| !valid_name(feature))
-        {
-            return Err("invalid Cargo profile or feature name".into());
-        }
-        if options.arguments.len() > 128
-            || options
-                .arguments
-                .iter()
-                .any(|argument| argument.len() > 8192 || argument.contains('\0'))
-        {
-            return Err("too many or oversized program arguments".into());
-        }
-        Ok(options)
+/// Checks program or test harness arguments: bounded and without NUL.
+fn check_arguments(arguments: &[String]) -> Result<(), String> {
+    if arguments.len() > 128
+        || (arguments.iter()).any(|argument| argument.len() > 8192 || argument.contains('\0'))
+    {
+        return Err("too many or oversized program arguments".into());
     }
+    Ok(())
 }
 
 impl ProjectProvider for CargoProvider {
@@ -451,20 +395,25 @@ impl ProjectProvider for CargoProvider {
         Ok(())
     }
 
-    fn plan(
-        &self,
-        project: &Project,
-        action: &ActionId,
-        scope: &Scope,
-        options: &Value,
-    ) -> Result<ProcessSpec, String> {
+    fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String> {
+        let Request {
+            action,
+            scope,
+            arguments,
+            build,
+            working_directory,
+            facts,
+        } = *request;
         self.availability(project, action, scope)?;
-        let options = CargoOptions::parse(options, action)?;
-        if options.workspace && *scope != Scope::Project {
-            return Err("whole-workspace configuration requires project scope".into());
+        if !arguments.is_empty() && *action == ActionId::BUILD {
+            return Err("Build does not accept program arguments".into());
         }
-        let subcommand = action.as_str();
-        let mut args = vec![subcommand.to_owned()];
+        check_arguments(arguments)?;
+        let settings = match build {
+            Some(build) => CargoSettings::of(build)?,
+            None => CargoSettings::default(),
+        };
+        let mut args = vec![action.as_str().to_owned()];
         match scope {
             Scope::Project => {}
             Scope::Unit(unit) => {
@@ -481,28 +430,56 @@ impl ProjectProvider for CargoProvider {
                 }
             }
         }
-        if options.workspace {
-            args.push("--workspace".into());
-        }
-        if options.release {
-            args.push("--release".into());
-        }
-        if let Some(profile) = options.profile {
-            args.push(format!("--profile={profile}"));
-        }
-        if !options.features.is_empty() {
-            args.push(format!("--features={}", options.features.join(",")));
-        }
+        args.extend(settings.options());
         args.extend([
             "--message-format=json".to_owned(),
             "--color".to_owned(),
             "never".to_owned(),
         ]);
-        if !options.arguments.is_empty() {
+        let cwd = match working_directory {
+            // Cargo starts test executables in their package's folder, so a
+            // runner changes directory before starting each of them. It is
+            // set for the exact target triple, which takes precedence over
+            // the `cfg` runners a user may have instead of conflicting, and
+            // the command names that triple, so a target chosen in Cargo's
+            // own configuration cannot start the tests without the runner.
+            Some(directory) if *action == ActionId::TEST => {
+                let triple = settings::target_triple(&settings, facts).map_err(|reason| {
+                    let name = build.map_or("", |build| build.name.as_str());
+                    format!(
+                        "build configuration `{name}`: tests cannot start in {}: {reason}",
+                        directory.display()
+                    )
+                })?;
+                if settings.target.is_none() {
+                    args.push(format!("--target={triple}"));
+                }
+                let quoted = |text: &str| toml::Value::String(text.to_owned()).to_string();
+                // Written without spaces, so the command line reads as typed.
+                let runner: Vec<String> = ["env", "-C", &directory.to_string_lossy()]
+                    .map(quoted)
+                    .to_vec();
+                args.push(format!(
+                    "--config=target.{}.runner=[{}]",
+                    quoted(&triple),
+                    runner.join(",")
+                ));
+                project.root.clone()
+            }
+            // Cargo runs a program in its own working directory and finds the
+            // workspace from there, so it is given the manifest.
+            Some(directory) => {
+                let manifest = project.root.join("Cargo.toml");
+                args.push(format!("--manifest-path={}", manifest.display()));
+                directory.to_owned()
+            }
+            None => project.root.clone(),
+        };
+        if !arguments.is_empty() {
             args.push("--".into());
-            args.extend(options.arguments);
+            args.extend(arguments.iter().cloned());
         }
-        let mut spec = ProcessSpec::new(CARGO, &project.root).args(args);
+        let mut spec = ProcessSpec::new(CARGO, cwd).args(args);
         // Test results follow Cargo's suite lines only when both streams
         // keep their order.
         spec.merge_output = *action == ActionId::TEST;
@@ -544,30 +521,48 @@ impl ProjectProvider for CargoProvider {
 
     fn select_tests(
         &self,
-        options: &Value,
-        scope: &Scope,
+        arguments: &[String],
+        _scope: &Scope,
         tests: &[String],
-    ) -> Result<Value, String> {
-        let mut options = CargoOptions::parse(options, &ActionId::TEST)?;
-        // A package or target scope selects what runs by itself.
-        if *scope != Scope::Project {
-            options.workspace = false;
-        }
+    ) -> Result<Vec<String>, String> {
         // The harness runs a test matching any filter, so the run's own
         // filters are replaced, not extended.
-        options.arguments = without_filters(options.arguments);
+        let mut arguments = without_filters(arguments.to_vec());
         // The harness cannot match documentation tests by exact name, so a
         // selection with one of them matches names by substring.
         let exact = !tests.iter().any(|name| test_output::is_doc_test(name))
-            && !options
-                .arguments
-                .iter()
-                .any(|argument| argument == "--exact");
-        options.arguments.extend(tests.iter().cloned());
+            && !arguments.iter().any(|argument| argument == "--exact");
+        arguments.extend(tests.iter().cloned());
         if exact {
-            options.arguments.push("--exact".into());
+            arguments.push("--exact".into());
         }
-        serde_json::to_value(options).map_err(|error| error.to_string())
+        check_arguments(&arguments)?;
+        Ok(arguments)
+    }
+
+    fn default_build_configurations(&self, _project: &Project) -> Vec<BuildConfiguration> {
+        settings::defaults()
+    }
+
+    fn configuration_facts(
+        &self,
+        project: &Project,
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Result<Value, String> {
+        settings::facts(project, query)
+    }
+
+    fn build_settings(&self, project: &Project, facts: &Value) -> Vec<SettingField> {
+        settings::fields(project, facts)
+    }
+
+    fn check_build_configuration(
+        &self,
+        project: &Project,
+        facts: &Value,
+        configuration: &BuildConfiguration,
+    ) -> Result<(), String> {
+        settings::check(project, facts, configuration)
     }
 }
 
@@ -596,8 +591,7 @@ fn without_filters(arguments: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Registers [`CargoProvider`] with the Projects module and contributes the
-/// Cargo view.
+/// Registers [`CargoProvider`] with the Projects module.
 #[derive(Default)]
 pub struct CargoModule;
 
@@ -613,24 +607,7 @@ impl Module for CargoModule {
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let registry: Rc<ProjectRegistry> = cx.require_service()?;
-        registry.register(cx, Arc::new(CargoProvider))?;
-        Self::contribute_view(cx)
-    }
-}
-
-impl CargoModule {
-    /// Contributes the Cargo view, which configures projects of the provider
-    /// with id `cargo`. A module that registers its own variant of
-    /// [`CargoProvider`] calls this instead of activating [`CargoModule`].
-    pub fn contribute_view(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
-        cx.view(
-            ViewId::literal(VIEW_CONFIGURATION),
-            "Cargo",
-            ViewLocation::Left,
-            20,
-            Rc::new(configuration::ConfigurationView::new(workspace)),
-        )
+        registry.register(cx, Arc::new(CargoProvider))
     }
 }
 
@@ -641,49 +618,51 @@ mod tests {
 
     use super::*;
 
+    fn words(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
     #[test]
     fn chosen_tests_are_selected_by_exact_name_except_documentation_tests() {
-        let select = |options: Value, tests: &[&str]| {
-            let tests: Vec<String> = tests.iter().map(|test| (*test).to_owned()).collect();
-            CargoProvider.select_tests(&options, &Scope::Project, &tests)
+        let select = |arguments: &[&str], tests: &[&str]| {
+            CargoProvider.select_tests(&words(arguments), &Scope::Project, &words(tests))
         };
         assert_eq!(
-            select(
-                json!({"release": true, "arguments": ["--nocapture"]}),
-                &["a", "b"]
-            ),
-            Ok(
-                json!({"release": true, "profile": null, "workspace": false, "features": [], "arguments": ["--nocapture", "a", "b", "--exact"]})
-            )
+            select(&["--nocapture"], &["a", "b"]),
+            Ok(words(&["--nocapture", "a", "b", "--exact"]))
         );
+        assert_eq!(select(&["--exact"], &["a"]), Ok(words(&["--exact", "a"])));
         assert_eq!(
-            select(json!({"arguments": ["--exact"]}), &["a"]).unwrap()["arguments"],
-            json!(["--exact", "a"])
+            select(&[], &["a", "src/lib.rs - f (line 3)"]),
+            Ok(words(&["a", "src/lib.rs - f (line 3)"]))
         );
-        assert_eq!(
-            select(Value::Null, &["a", "src/lib.rs - f (line 3)"]).unwrap()["arguments"],
-            json!(["a", "src/lib.rs - f (line 3)"])
-        );
-        assert!(
-            select(json!({"unknown": 1}), &["a"])
-                .unwrap_err()
-                .contains("invalid Cargo options")
-        );
+        let many: Vec<String> = (0..200).map(|n| n.to_string()).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(select(&[], &many).is_err());
     }
 
     #[test]
     fn a_rerun_replaces_the_run_filters_and_keeps_harness_options() {
-        let options = json!({"workspace": true, "arguments": [
-            "a", "b", "--exact", "--skip", "x", "--test-threads", "2",
-            "--color=never", "-Z", "unstable-options", "--format", "pretty",
-        ]});
-        let tests = ["a".to_owned()];
+        let arguments = words(&[
+            "a",
+            "b",
+            "--exact",
+            "--skip",
+            "x",
+            "--test-threads",
+            "2",
+            "--color=never",
+            "-Z",
+            "unstable-options",
+            "--format",
+            "pretty",
+        ]);
         let rerun = CargoProvider
-            .select_tests(&options, &Scope::Project, &tests)
+            .select_tests(&arguments, &Scope::Project, &words(&["a"]))
             .unwrap();
         assert_eq!(
-            rerun["arguments"],
-            json!([
+            rerun,
+            words(&[
                 "--exact",
                 "--skip",
                 "x",
@@ -697,12 +676,6 @@ mod tests {
                 "a"
             ])
         );
-        assert_eq!(rerun["workspace"], json!(true));
-        // A narrower scope cannot keep the whole-workspace choice.
-        let narrowed = CargoProvider
-            .select_tests(&options, &Scope::Unit("app".into()), &tests)
-            .unwrap();
-        assert_eq!(narrowed["workspace"], json!(false));
     }
 
     fn project() -> Project {
@@ -745,10 +718,33 @@ mod tests {
         }
     }
 
+    fn plan(
+        action: &ActionId,
+        scope: &Scope,
+        arguments: &[String],
+        build: Option<&BuildConfiguration>,
+    ) -> Result<ProcessSpec, String> {
+        let request = Request {
+            action,
+            scope,
+            arguments,
+            build,
+            working_directory: None,
+            facts: &Value::Null,
+        };
+        CargoProvider.plan(&project(), &request)
+    }
+
     fn args(action: ActionId, scope: Scope) -> Result<Vec<String>, String> {
-        CargoProvider
-            .plan(&project(), &action, &scope, &Value::Null)
-            .map(|spec| spec.args)
+        plan(&action, &scope, &[], None).map(|spec| spec.args)
+    }
+
+    fn configuration(settings: Value) -> BuildConfiguration {
+        BuildConfiguration {
+            name: "Custom".into(),
+            environment: Default::default(),
+            settings: settings.as_object().unwrap().clone(),
+        }
     }
 
     fn target(kind: TargetKind, name: &str) -> Scope {
@@ -769,55 +765,154 @@ mod tests {
     }
 
     #[test]
-    fn configuration_is_validated_before_process_construction() {
-        let spec = CargoProvider.plan(&project(), &ActionId::RUN, &Scope::Project, &json!({"release": true, "features": ["app/fast"], "arguments": ["--flag", "two words"]})).unwrap();
+    fn build_settings_and_arguments_shape_the_command() {
+        let release = configuration(json!({
+            "profile": "release",
+            "features": ["app/fast"],
+            "no-default-features": true,
+            "target": "x86_64-unknown-linux-gnu",
+            "cargo-arguments": ["--locked"],
+        }));
+        let spec = plan(
+            &ActionId::RUN,
+            &Scope::Project,
+            &words(&["--flag", "two words"]),
+            Some(&release),
+        )
+        .unwrap();
         assert_eq!(
             spec.args,
-            [
+            words(&[
                 "run",
                 "--release",
                 "--features=app/fast",
+                "--no-default-features",
+                "--target=x86_64-unknown-linux-gnu",
+                "--locked",
                 "--message-format=json",
                 "--color",
                 "never",
                 "--",
                 "--flag",
                 "two words"
-            ]
+            ])
         );
-        for options in [
-            json!({"unknown": true}),
-            json!({"release": true, "profile": "dev"}),
-            json!({"features": ["--bad"]}),
-            json!({"profile": ""}),
-            json!({"arguments": ["arg"]}),
-        ] {
+        let custom = configuration(json!({"profile": "profiling", "all-features": true}));
+        let spec = plan(&ActionId::BUILD, &Scope::Project, &[], Some(&custom)).unwrap();
+        assert_eq!(
+            spec.args,
+            expect(&["build", "--profile=profiling", "--all-features"])
+        );
+        // An explicit dev profile is kept: Cargo would otherwise test with
+        // its test profile.
+        let debug = configuration(json!({"profile": "dev"}));
+        let spec = plan(&ActionId::TEST, &Scope::Project, &[], Some(&debug)).unwrap();
+        assert_eq!(spec.args, expect(&["test", "--profile=dev"]));
+        let unset = configuration(json!({}));
+        let spec = plan(&ActionId::TEST, &Scope::Project, &[], Some(&unset)).unwrap();
+        assert_eq!(spec.args, expect(&["test"]));
+        // A program that runs elsewhere names the workspace manifest.
+        let host = json!({ "host": "x86_64-unknown-linux-gnu" });
+        let elsewhere = Request {
+            action: &ActionId::RUN,
+            scope: &Scope::Project,
+            arguments: &[],
+            build: None,
+            working_directory: Some(Path::new("/data")),
+            facts: &host,
+        };
+        let spec = CargoProvider.plan(&project(), &elsewhere).unwrap();
+        assert_eq!(spec.cwd, Path::new("/data"));
+        // Run names no target of its own.
+        assert!(!spec.args.iter().any(|arg| arg.starts_with("--target")));
+        // Tests run from Cargo in the workspace, and a runner for the exact
+        // target triple starts each test executable in the directory. The
+        // command names the host triple, so Cargo cannot pick another.
+        let test = Request {
+            action: &ActionId::TEST,
+            ..elsewhere
+        };
+        let tested = CargoProvider.plan(&project(), &test).unwrap();
+        assert_eq!(tested.cwd, Path::new("/work"));
+        assert_eq!(
+            tested.args,
+            expect(&["test"])
+                .into_iter()
+                .chain([
+                    "--target=x86_64-unknown-linux-gnu".to_owned(),
+                    r#"--config=target."x86_64-unknown-linux-gnu".runner=["env","-C","/data"]"#
+                        .to_owned()
+                ])
+                .collect::<Vec<_>>()
+        );
+        // Without a directory, Test and Build name no target.
+        for action in [&ActionId::TEST, &ActionId::BUILD] {
+            let plain = Request {
+                action,
+                working_directory: None,
+                ..test
+            };
+            let planned = CargoProvider.plan(&project(), &plain).unwrap();
             assert!(
-                CargoProvider
-                    .plan(&project(), &ActionId::BUILD, &Scope::Project, &options)
-                    .is_err()
+                !planned.args.iter().any(|arg| arg.starts_with("--target")),
+                "{:?}",
+                planned.args
             );
         }
-        assert!(
+        // A configuration's own triple names the runner's target.
+        let wasm = configuration(json!({ "target": "wasm32-wasip1" }));
+        let tested = CargoProvider
+            .plan(
+                &project(),
+                &Request {
+                    build: Some(&wasm),
+                    ..test
+                },
+            )
+            .unwrap();
+        assert!(tested.args.contains(
+            &r#"--config=target."wasm32-wasip1".runner=["env","-C","/data"]"#.to_owned()
+        ));
+        let targets: Vec<&String> = (tested.args.iter())
+            .filter(|arg| arg.starts_with("--target"))
+            .collect();
+        assert_eq!(targets, ["--target=wasm32-wasip1"]);
+        // Without a known host triple the tests do not start.
+        let unknown = json!({ "host_error": "rustc -vV failed: gone" });
+        let debug = configuration(json!({ "profile": "dev" }));
+        assert_eq!(
             CargoProvider
                 .plan(
                     &project(),
-                    &ActionId::RUN,
-                    &Scope::Project,
-                    &json!({"workspace": true})
+                    &Request {
+                        build: Some(&debug),
+                        facts: &unknown,
+                        ..test
+                    }
                 )
-                .is_err()
+                .unwrap_err(),
+            "build configuration `Custom`: tests cannot start in /data: the host target triple is unknown: rustc -vV failed: gone"
         );
-        let spec = CargoProvider
-            .plan(
-                &project(),
-                &ActionId::BUILD,
-                &Scope::Project,
-                &json!({"workspace": true, "profile": "dev"}),
-            )
-            .unwrap();
-        assert!(spec.args.contains(&"--workspace".to_owned()));
-        assert!(spec.args.contains(&"--profile=dev".to_owned()));
+        assert!(
+            spec.args
+                .contains(&"--manifest-path=/work/Cargo.toml".to_owned())
+        );
+        assert!(
+            plan(&ActionId::BUILD, &Scope::Project, &words(&["arg"]), None)
+                .unwrap_err()
+                .contains("does not accept program arguments")
+        );
+        assert!(
+            plan(&ActionId::RUN, &Scope::Project, &words(&["a\0b"]), None)
+                .unwrap_err()
+                .contains("oversized")
+        );
+        let unreadable = configuration(json!({"unknown": true}));
+        assert!(
+            plan(&ActionId::BUILD, &Scope::Project, &[], Some(&unreadable))
+                .unwrap_err()
+                .contains("invalid Cargo setting")
+        );
         assert!(
             CargoProvider
                 .availability(
@@ -830,6 +925,216 @@ mod tests {
     }
 
     #[test]
+    fn build_settings_are_checked_against_the_project() {
+        let facts = json!({
+            "profiles": ["profiling"],
+            "targets": ["x86_64-unknown-linux-gnu"],
+        });
+        let check = |settings: Value| {
+            CargoProvider.check_build_configuration(&project(), &facts, &configuration(settings))
+        };
+        assert_eq!(check(json!({"profile": "dev"})), Ok(()));
+        assert_eq!(
+            check(json!({
+                "profile": "profiling",
+                "features": ["app/fast", "fast"],
+                "target": "x86_64-unknown-linux-gnu",
+                "cargo-arguments": ["--locked", "-j", "2", "-j2", "--target-dir=out", "-v"],
+            })),
+            Ok(())
+        );
+        // `default` is valid only for a package that declares it.
+        for feature in ["default", "app/default"] {
+            assert_eq!(
+                check(json!({"features": [feature]})).unwrap_err(),
+                format!("unknown feature `{feature}`; no package declares it")
+            );
+        }
+        let mut with_default = project();
+        with_default.units[0].features.insert(0, "default".into());
+        for feature in ["default", "app/default"] {
+            assert_eq!(
+                CargoProvider.check_build_configuration(
+                    &with_default,
+                    &facts,
+                    &configuration(json!({"features": [feature]}))
+                ),
+                Ok(())
+            );
+        }
+        let fields = CargoProvider.build_settings(&with_default, &facts);
+        assert_eq!(
+            fields[1].kind,
+            retrowork_projects::SettingKind::AnyOf(words(&["app/fast"]))
+        );
+        // Extra arguments cannot set what the settings and the planner own.
+        for (argument, option) in [
+            ("--profile=missing", "--profile"),
+            ("--profile", "--profile"),
+            ("--release", "--release"),
+            ("-r", "--release"),
+            ("-qr", "--release"),
+            ("--features=app/fast", "--features"),
+            ("-F", "--features"),
+            ("-Fapp/fast", "--features"),
+            ("--all-features", "--all-features"),
+            ("--no-default-features", "--no-default-features"),
+            ("--target=wasm32-unknown-unknown", "--target"),
+            ("--manifest-path=x/Cargo.toml", "--manifest-path"),
+            ("--message-format=short", "--message-format"),
+            ("--color=always", "--color"),
+            ("--", "--"),
+        ] {
+            let error =
+                check(json!({"cargo-arguments": ["--offline", argument, "x"]})).unwrap_err();
+            assert!(
+                error.starts_with(&format!(
+                    "Cargo argument `{argument}` sets `{option}`; use "
+                )),
+                "{argument}: {error}"
+            );
+        }
+        assert!(check(json!({"cargo-arguments": ["a\0b"]})).is_err());
+        assert_eq!(
+            check(json!({"profile": "fastest"})).unwrap_err(),
+            "unknown profile `fastest`; the workspace has bench, dev, profiling, release, test"
+        );
+        for feature in ["app/slow", "slow", "other/fast"] {
+            assert_eq!(
+                check(json!({"features": [feature]})).unwrap_err(),
+                format!("unknown feature `{feature}`; no package declares it")
+            );
+        }
+        assert_eq!(
+            check(json!({"target": "mips-unknown-nowhere"})).unwrap_err(),
+            "unknown target triple `mips-unknown-nowhere`"
+        );
+        assert!(check(json!({"cargo-arguments": ["--"]})).is_err());
+        assert!(check(json!({"profile": 3})).is_err());
+        let unknown_targets =
+            json!({"targets_error": "rustc --print target-list failed: no rustc"});
+        assert_eq!(
+            CargoProvider
+                .check_build_configuration(
+                    &project(),
+                    &unknown_targets,
+                    &configuration(json!({"target": "x86_64-unknown-linux-gnu"}))
+                )
+                .unwrap_err(),
+            "cannot check target triple `x86_64-unknown-linux-gnu`: rustc --print target-list failed: no rustc"
+        );
+    }
+
+    #[test]
+    fn every_project_starts_with_debug_and_release() {
+        let defaults = CargoProvider.default_build_configurations(&project());
+        let names: Vec<&str> = defaults.iter().map(|build| build.name.as_str()).collect();
+        assert_eq!(names, ["Debug", "Release"]);
+        assert_eq!(defaults[0].settings["profile"], "dev");
+        assert_eq!(defaults[1].settings["profile"], "release");
+        let fields = CargoProvider.build_settings(&project(), &json!({"profiles": ["profiling"]}));
+        let keys: Vec<&str> = fields.iter().map(|field| field.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "profile",
+                "features",
+                "all-features",
+                "no-default-features",
+                "target",
+                "cargo-arguments"
+            ]
+        );
+        assert_eq!(
+            fields[0].kind,
+            retrowork_projects::SettingKind::OneOf(words(&[
+                "bench",
+                "dev",
+                "profiling",
+                "release",
+                "test"
+            ]))
+        );
+        assert_eq!(
+            fields[1].kind,
+            retrowork_projects::SettingKind::AnyOf(words(&["app/fast"]))
+        );
+    }
+
+    #[test]
+    fn facts_name_the_manifest_profiles_and_the_compiler_targets() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[workspace]\n[profile.profiling]\ninherits = \"release\"\n",
+        )
+        .unwrap();
+        let project = Project {
+            root: directory.path().to_owned(),
+            ..project()
+        };
+        let mut asked = Vec::new();
+        let facts = CargoProvider
+            .configuration_facts(&project, &mut |spec| {
+                asked.push(spec.command_line());
+                let stdout = match spec.args[0].as_str() {
+                    "-vV" => "rustc 1.90.0\nhost: x86_64-unknown-linux-gnu\n",
+                    _ => "a-b-c\nx86_64-unknown-linux-gnu\n",
+                };
+                Ok(captured(stdout, TaskOutcome::Exited(0), ""))
+            })
+            .unwrap();
+        assert_eq!(asked, ["rustc --print target-list", "rustc -vV"]);
+        assert_eq!(
+            facts,
+            json!({
+                "profiles": ["profiling"],
+                "targets": ["a-b-c", "x86_64-unknown-linux-gnu"],
+                "targets_error": null,
+                "host": "x86_64-unknown-linux-gnu",
+                "host_error": null,
+            })
+        );
+        let silent = CargoProvider
+            .configuration_facts(&project, &mut |_| {
+                Ok(captured("rustc 1.90.0\n", TaskOutcome::Exited(0), ""))
+            })
+            .unwrap();
+        assert_eq!(silent["host_error"], "rustc -vV names no host");
+        let failed = CargoProvider
+            .configuration_facts(&project, &mut |_| {
+                Ok(captured("", TaskOutcome::Exited(1), "no toolchain"))
+            })
+            .unwrap();
+        assert_eq!(
+            failed["targets_error"],
+            "rustc --print target-list failed: no toolchain"
+        );
+        assert_eq!(failed["host_error"], "rustc -vV failed: no toolchain");
+        let missing = CargoProvider
+            .configuration_facts(&project, &mut |_| Err("not found".into()))
+            .unwrap();
+        assert_eq!(
+            missing["targets_error"],
+            "rustc --print target-list failed: not found"
+        );
+        std::fs::write(directory.path().join("Cargo.toml"), "[broken").unwrap();
+        assert!(
+            CargoProvider
+                .configuration_facts(&project, &mut |_| Err("unused".into()))
+                .unwrap_err()
+                .contains("cannot read Cargo.toml")
+        );
+        std::fs::remove_file(directory.path().join("Cargo.toml")).unwrap();
+        assert!(
+            CargoProvider
+                .configuration_facts(&project, &mut |_| Err("unused".into()))
+                .unwrap_err()
+                .contains("cannot read")
+        );
+    }
+
+    #[test]
     fn metadata_becomes_a_sorted_project() {
         let metadata = json!({
             "workspace_root": "/work",
@@ -838,6 +1143,7 @@ mod tests {
                 { "id": "non-member" },
                 {
                     "id": "id:zeta", "name": "zeta", "version": "1.0.0",
+                    "features": { "x": [], "default": ["x"] },
                     "manifest_path": "/work/zeta/Cargo.toml",
                     "targets": [
                         { "name": "zeta", "kind": ["bin"], "src_path": "/work/zeta/src/main.rs" },
@@ -870,6 +1176,10 @@ mod tests {
             .map(|unit| unit.name.as_str())
             .collect();
         assert_eq!(names, ["alpha", "zeta"]);
+        // A declared `default` feature is kept, so configurations can be
+        // checked against it.
+        assert_eq!(project.units[1].features, ["default", "x"]);
+        assert!(project.units[0].features.is_empty());
         let kinds: Vec<String> = project.units[1]
             .targets
             .iter()
@@ -1021,18 +1331,14 @@ mod tests {
             .unwrap_err()
             .contains("has no package")
         );
-        let spec = CargoProvider
-            .plan(&project(), &ActionId::BUILD, &Scope::Project, &Value::Null)
-            .unwrap();
+        let spec = plan(&ActionId::BUILD, &Scope::Project, &[], None).unwrap();
         assert_eq!(
             (spec.program.as_str(), spec.cwd.as_path()),
             (CARGO, Path::new("/work"))
         );
         // Only test runs merge Cargo's status lines with the program output.
         assert!(!spec.merge_output);
-        let test = CargoProvider
-            .plan(&project(), &ActionId::TEST, &Scope::Project, &Value::Null)
-            .unwrap();
+        let test = plan(&ActionId::TEST, &Scope::Project, &[], None).unwrap();
         assert!(test.merge_output);
     }
 

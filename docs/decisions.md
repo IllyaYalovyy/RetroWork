@@ -184,15 +184,13 @@ built plugins before the APIs settle; it is not a stable API.
 
 Status: accepted, 2026-11-21.
 
-**Decision.** The Cargo view edits the options that Cargo's Build, Run and
-Test commands already accept (`release`, `profile`, `workspace`, `features`,
-`arguments`) and stores them per project in the Projects workspace, so the
-toolbar, menu and shortcuts use them. Typed program and test arguments are
-split with [shlex](https://docs.rs/shlex), which follows POSIX shell quoting
-and was already in the dependency tree; the arguments then reach Cargo as
-separate argv entries, never through a shell. Profiles are dev, release or a
-typed name, because `cargo metadata` does not list profiles; features come
-from `cargo metadata`.
+**Decision.** Cargo's profile, features, target triple and extra arguments
+come from the active build configuration (see
+[Build and run configurations](#build-and-run-configurations)); the earlier
+Cargo view and its per-action options were removed. Typed program and test
+arguments are split with [shlex](https://docs.rs/shlex), which follows POSIX
+shell quoting and was already in the dependency tree; the arguments then
+reach Cargo as separate argv entries, never through a shell.
 
 Test results are read from the stable human-readable output of the Rust test
 harness and Cargo's `Running` and `Doc-tests` lines. The harness's JSON
@@ -245,3 +243,79 @@ contribute one yet. One task runs at a time. Discovery uses
 code; builds of projects with dependencies may need the network, and Build,
 Run and Test execute project code (build scripts, procedural macros, the
 program, its tests).
+
+## Build and run configurations
+
+Status: accepted, 2026-11-21.
+
+**Decision.** Named build and run configurations are part of the Projects
+contract; the build settings inside a build configuration belong to the
+provider. The shared ones are `[[build]]` and `[[run]]` tables of the existing
+`.retrowork/project.toml`, read with the existing `toml` and `serde` reader.
+
+- **Writing: `toml_edit` 0.25.** Writing the file back with `toml` would drop
+  comments and reorder what people wrote by hand. `toml_edit` keeps both; the
+  dialog changes only values that differ and keeps the table of a renamed
+  configuration. It is used without its serde feature, with the `parse` and
+  `display` features only; the version was already in the dependency tree.
+- **Checking names.** Features are checked against `cargo metadata`. Cargo
+  metadata has no profiles or targets, so profiles are the built-in ones plus
+  the `[profile]` table of the workspace manifest, which is where Cargo reads
+  custom profiles, and target triples come from `rustc --print target-list`,
+  which runs once when a project opens. A configuration with a target triple
+  that cannot be checked is refused rather than guessed. Profiles that only
+  `.cargo/config.toml` defines are not offered.
+- **Cargo options.** An explicit profile is always passed, `dev` as
+  `--profile=dev`, because without it `cargo test` uses Cargo's `test`
+  profile. Extra Cargo arguments may not set what the settings or the
+  planner own (`--profile`, `--release`/`-r`, `--features`/`-F`,
+  `--all-features`, `--no-default-features`, `--target`, `--manifest-path`,
+  `--message-format`, `--color`, `--`), in any of Cargo's spellings; the
+  error names the setting to use instead. `default` is a valid feature only
+  for a package that declares it, and is not offered as a choice.
+- **Working directory of a run.** Cargo runs a program in its own working
+  directory, so Run starts Cargo in the configured directory with
+  `--manifest-path`. Cargo starts test executables in their package's
+  folder whatever its own directory is, so Test keeps Cargo in the workspace
+  and passes `--config=target."TRIPLE".runner=["env","-C",DIR]`, which
+  starts each test executable in the directory. TRIPLE is the
+  configuration's target triple, or the host triple that `rustc -vV`
+  reports when the project opens; if neither is known, the test is refused
+  with the configuration's name and the reason. The command always names
+  TRIPLE with `--target`, so such a test run builds for the build
+  configuration's target, or the host when it names none: a target set
+  only in Cargo configuration (`build.target`) or `CARGO_BUILD_TARGET` is
+  not used for it, and its artifacts go under `target/TRIPLE/`. To test
+  another target there, set it in the build configuration. A runner for the exact
+  triple takes precedence over `target.'cfg(..)'.runner` settings, where a
+  second `cfg` runner would make Cargo refuse to run. For that run the
+  user's own runner is replaced, not combined: the `directories` fixture's
+  `cfg(unix)` runner starts the test without a run configuration and does
+  not start it with one. Building with `--no-run` and launching the
+  executables ourselves was not chosen: it would bypass Cargo's test
+  listing, output order and doc tests. Limits: the user's runner is not
+  used for such runs, `env -C` needs GNU coreutils 8.28 or later, and doc
+  tests still run in the package folder.
+- **Dialog and selectors: gpui-component 0.10.** The dialog is the
+  library's modal `Dialog`; it hosts the view's content, which reuses the
+  workbench's tree and text field rendering. The toolbar selectors are the
+  library's `Button` with `DropdownMenu`, whose items carry the automation
+  probes. The platform describes them without toolkit types: a view docked at
+  `ViewLocation::Dialog`, and commands with `CommandDefinition::choices`,
+  which menus show as marked items.
+- **Local state.** The active choices, environment values of this machine
+  and absolute working directories live in the application's state folder,
+  one TOML file per project named by the SHA-256 digest of its root, using
+  `sha2`, which was already a dependency for recovery digests. They never
+  enter the shared file, and the dialog marks every value `[shared]` or
+  `[this machine]`.
+- **Rust analysis.** rust-analyzer is reconfigured by restarting it with new
+  initialization options, which the language server module already does
+  with open documents and unsaved text. Restarting only servers whose
+  options changed keeps switches between equivalent configurations free.
+
+**Limits.** The dialog edits one value at a time through a tree and a text
+field rather than a form. File reads and writes are bounded to 64 KiB and
+happen on the UI thread. Ninja has no build settings, so its projects have no
+configurations.
+

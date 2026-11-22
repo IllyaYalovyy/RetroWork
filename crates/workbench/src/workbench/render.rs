@@ -1,7 +1,27 @@
 //! Workbench layout and chrome.
 
 use super::*;
+use gpui::component::{
+    Disableable as _,
+    button::Button,
+    menu::{DropdownMenu as _, PopupMenuItem},
+};
+use retrowork_platform::Choice;
 mod content;
+
+/// What one clickable row of an open menu shows and runs.
+struct MenuRow {
+    element_id: String,
+    /// The contributed control recorded as operated when the row is clicked.
+    control: String,
+    title: String,
+    /// The shortcut shown at the right; empty for none.
+    chord: String,
+    command: CommandId,
+    args: Option<Value>,
+    /// Why the command cannot run now, if it cannot.
+    disabled: Option<String>,
+}
 
 impl Workbench {
     fn render_menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -68,7 +88,8 @@ impl Workbench {
     fn render_open_menu(&self, left: f32, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let menu = self.open_menu.clone()?;
         let contributions = self.platform.contributions();
-        let items = contributions.menu_items(&menu).into_iter().map(|item| {
+        let mut rows = Vec::new();
+        for item in contributions.menu_items(&menu) {
             let element_id = format!("menu.{menu}.{}", item.id);
             let chord = contributions
                 .chord_for(&item.command, item.args.as_ref())
@@ -78,39 +99,59 @@ impl Workbench {
             let disabled = self
                 .platform
                 .command_disabled_reason(&command, args.as_ref());
-            div()
-                .id(eid(element_id.clone()))
-                .relative()
-                .h(px(24.))
-                .px_3()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_6()
-                .hover(|style| style.bg(selection()).text_color(selection_text()))
-                // The backdrop closes the menu on mouse down; an item must
-                // survive until its click completes.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener({
-                    let control = element_id.clone();
-                    move |this, _: &ClickEvent, window, cx| {
-                        this.activated(&control);
-                        this.execute(&command, args.as_ref(), window, cx);
-                    }
-                }))
-                .when_some(disabled.clone(), |style, reason| {
-                    style
-                        .text_color(text_muted())
-                        .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
-                })
-                .child(item.title.clone())
-                .child(div().text_color(text_muted()).child(chord))
-                .child(
-                    Probe::new(element_id, Role::MenuItem, item.title.clone())
-                        .disabled_reason(disabled)
-                        .element(&self.frame),
-                )
-        });
+            let Some(choices) = self.platform.command_choices(&command) else {
+                rows.push(self.menu_row(
+                    MenuRow {
+                        element_id: element_id.clone(),
+                        control: element_id,
+                        title: item.title.clone(),
+                        chord,
+                        command,
+                        args,
+                        disabled,
+                    },
+                    cx,
+                ));
+                continue;
+            };
+            // A choosing command lists its choices under its title; the
+            // selected one is marked.
+            let current = (choices.iter().find(|choice| choice.selected))
+                .map(|choice| choice.label.clone())
+                .unwrap_or_default();
+            rows.push(
+                div()
+                    .relative()
+                    .h(px(22.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .text_color(text_muted())
+                    .child(item.title.clone())
+                    .child(
+                        Probe::new(element_id.clone(), Role::MenuItem, item.title.clone())
+                            .value(current)
+                            .disabled_reason(disabled.clone())
+                            .element(&self.frame),
+                    )
+                    .into_any_element(),
+            );
+            for choice in choices {
+                let mark = if choice.selected { "✓" } else { " " };
+                rows.push(self.menu_row(
+                    MenuRow {
+                        element_id: format!("{element_id}.{}", choice.id),
+                        control: element_id.clone(),
+                        title: format!("{mark}  {}", choice.label),
+                        chord: String::new(),
+                        command: command.clone(),
+                        args: Some(choice.args),
+                        disabled: disabled.clone(),
+                    },
+                    cx,
+                ));
+            }
+        }
         Some(
             div()
                 .id("menu-backdrop")
@@ -138,9 +179,53 @@ impl Workbench {
                         .border_1()
                         .border_color(border())
                         .shadow_md()
-                        .children(items),
+                        .children(rows),
                 ),
         )
+    }
+
+    /// One clickable row of an open menu. Clicking it records its control as
+    /// operated and runs its command with its arguments.
+    fn menu_row(&self, row: MenuRow, cx: &mut Context<Self>) -> AnyElement {
+        let MenuRow {
+            element_id,
+            control,
+            title,
+            chord,
+            command,
+            args,
+            disabled,
+        } = row;
+        div()
+            .id(eid(element_id.clone()))
+            .relative()
+            .h(px(24.))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_6()
+            .hover(|style| style.bg(selection()).text_color(selection_text()))
+            // The backdrop closes the menu on mouse down; an item must
+            // survive until its click completes.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.activated(&control);
+                this.execute(&command, args.as_ref(), window, cx);
+            }))
+            .when_some(disabled.clone(), |style, reason| {
+                style
+                    .text_color(text_muted())
+                    .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
+            })
+            .child(title.clone())
+            .child(div().text_color(text_muted()).child(chord))
+            .child(
+                Probe::new(element_id, Role::MenuItem, title)
+                    .disabled_reason(disabled)
+                    .element(&self.frame),
+            )
+            .into_any_element()
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -155,6 +240,11 @@ impl Workbench {
                 let disabled = self
                     .platform
                     .command_disabled_reason(&command, args.as_ref());
+                if let Some(choices) = self.platform.command_choices(&command) {
+                    return self
+                        .render_selector(element_id, &item.title, command, choices, disabled, cx)
+                        .into_any_element();
+                }
                 div()
                     .id(eid(element_id.clone()))
                     .relative()
@@ -186,6 +276,7 @@ impl Workbench {
                             .disabled_reason(disabled)
                             .element(&self.frame),
                     )
+                    .into_any_element()
             });
         div()
             .h(px(TOOLBAR_HEIGHT))
@@ -197,6 +288,75 @@ impl Workbench {
             .border_b_1()
             .border_color(border())
             .children(items)
+    }
+
+    /// A toolbar button of a choosing command: it shows the selected choice
+    /// and opens the component library's dropdown menu of all of them.
+    /// Picking one runs the command with that choice's arguments.
+    fn render_selector(
+        &self,
+        element_id: String,
+        title: &str,
+        command: CommandId,
+        choices: Vec<Choice>,
+        disabled: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current = (choices.iter().find(|choice| choice.selected))
+            .map_or_else(|| title.to_owned(), |choice| choice.label.clone());
+        let owner = cx.weak_entity();
+        let frame = Rc::clone(&self.frame);
+        let control = element_id.clone();
+        let button = Button::new(eid(element_id.clone()))
+            .xsmall()
+            .outline()
+            .label(format!("{current} ▾"))
+            .disabled(disabled.is_some())
+            .dropdown_menu(move |menu, _, _| {
+                choices.iter().fold(menu, |menu, choice| {
+                    let id = format!("{control}.{}", choice.id);
+                    let label = choice.label.clone();
+                    let frame = Rc::clone(&frame);
+                    let (owner, command, args) =
+                        (owner.clone(), command.clone(), choice.args.clone());
+                    let control = control.clone();
+                    let selected = choice.selected;
+                    menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            div().relative().child(label.clone()).child(
+                                Probe::new(id.clone(), Role::MenuItem, label.clone())
+                                    .selected(selected)
+                                    .element(&frame),
+                            )
+                        })
+                        .checked(selected)
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.activated(&control);
+                                this.execute(&command, Some(&args), window, cx);
+                            });
+                        }),
+                    )
+                })
+            });
+        div()
+            .id(eid(format!("{element_id}.selector")))
+            .relative()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().text_color(text_muted()).child(format!("{title}:")))
+            .child(
+                div().relative().child(button).child(
+                    Probe::new(element_id, Role::Button, title.to_owned())
+                        .value(current)
+                        .disabled_reason(disabled.clone())
+                        .element(&self.frame),
+                ),
+            )
+            .when_some(disabled, |style, reason| {
+                style.tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
+            })
     }
 
     fn tab(&self, element_id: String, title: &str, selected: bool) -> Stateful<Div> {

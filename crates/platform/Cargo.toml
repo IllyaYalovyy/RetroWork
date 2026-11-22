@@ -12,6 +12,8 @@ rustix = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Shell quoting of displayed command lines.
+shlex = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 tempfile = { workspace = true }

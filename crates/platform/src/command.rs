@@ -65,12 +65,29 @@ impl CommandError {
 pub type CommandAvailability =
     Rc<dyn Fn(&Shell, &ServiceAccess<'_>, Option<&Value>) -> Result<(), String>>;
 
+/// One value a command can run with, offered by a selector control.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    /// Stable among the command's choices; part of the control ids.
+    pub id: String,
+    pub label: String,
+    /// The arguments the command runs with when this is chosen.
+    pub args: Value,
+    /// Whether this is the value in effect.
+    pub selected: bool,
+}
+
+/// Lists the values a command can currently run with. Called while rendering
+/// controls, so it must be cheap and must not change application state.
+pub type CommandChoices = Rc<dyn Fn(&Shell, &ServiceAccess<'_>) -> Vec<Choice>>;
+
 /// One command registration, including its execution and availability policy.
 pub struct CommandDefinition {
     pub(crate) id: CommandId,
     pub(crate) title: String,
     pub(crate) handler: CommandHandler,
     pub(crate) availability: Option<CommandAvailability>,
+    pub(crate) choices: Option<CommandChoices>,
 }
 impl CommandDefinition {
     /// Defines a command that is available unless a predicate is added.
@@ -84,6 +101,7 @@ impl CommandDefinition {
             title: title.into(),
             handler: Rc::new(handler),
             availability: None,
+            choices: None,
         }
     }
     /// Adds a cheap, side-effect-free availability check.
@@ -94,6 +112,16 @@ impl CommandDefinition {
         self.availability = Some(Rc::new(check));
         self
     }
+    /// Makes the command a choice among values: toolbar buttons and menu
+    /// items that run it show the values `list` returns, mark the selected
+    /// one, and run the command with the arguments of the one picked.
+    pub fn choices(
+        mut self,
+        list: impl Fn(&Shell, &ServiceAccess<'_>) -> Vec<Choice> + 'static,
+    ) -> Self {
+        self.choices = Some(Rc::new(list));
+        self
+    }
 }
 
 /// A command and all policies committed with it during activation.
@@ -101,4 +129,5 @@ pub(crate) struct RegisteredCommand {
     pub(crate) spec: CommandSpec,
     pub(crate) handler: CommandHandler,
     pub(crate) availability: Option<CommandAvailability>,
+    pub(crate) choices: Option<CommandChoices>,
 }

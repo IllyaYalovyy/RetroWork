@@ -107,17 +107,17 @@ impl ProcessSpec {
         self
     }
 
-    /// The invocation as a user would type it, for display.
+    /// The invocation as a user would type it into a POSIX shell, which
+    /// splits it back into the same program and arguments.
     pub fn command_line(&self) -> String {
-        std::iter::once(self.program.as_str())
-            .chain(self.args.iter().map(String::as_str))
-            .map(|part| {
-                if part.is_empty() || part.contains(char::is_whitespace) {
-                    format!("'{part}'")
-                } else {
-                    part.to_owned()
-                }
-            })
+        let program = shlex::try_quote(&self.program)
+            .map_or_else(|_| self.program.clone(), |quoted| quoted.into_owned());
+        std::iter::once(program)
+            .chain(
+                self.args
+                    .iter()
+                    .map(|argument| shell_word(argument).into_owned()),
+            )
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -131,6 +131,21 @@ impl ProcessSpec {
         command.envs(&self.env);
         command
     }
+}
+
+/// `word` as a POSIX shell reads it back as one argument after the command
+/// name. Words of letters, digits and `+-./:@]_=,%` mean nothing special
+/// there and stay as they are, so `--features=a,b` reads as typed; every
+/// other word is quoted by shlex. A word with a NUL character, which no
+/// process can receive, is returned unchanged.
+pub fn shell_word(word: &str) -> std::borrow::Cow<'_, str> {
+    let plain = !word.is_empty()
+        && (word.bytes())
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+-./:@]_=,%".contains(&byte));
+    if plain {
+        return std::borrow::Cow::Borrowed(word);
+    }
+    shlex::try_quote(word).unwrap_or(std::borrow::Cow::Borrowed(word))
 }
 
 /// Which pipe a line came from.
@@ -1094,6 +1109,30 @@ mod tests {
     fn command_line_quotes_only_what_needs_it() {
         let spec = ProcessSpec::new("cargo", "/tmp").args(["run", "--", "two words", ""]);
         assert_eq!(spec.command_line(), "cargo run -- 'two words' ''");
+        let plain = ProcessSpec::new("cargo", "/tmp").args(["--features=a,b", "-j", "50%"]);
+        assert_eq!(plain.command_line(), "cargo --features=a,b -j 50%");
+    }
+
+    #[test]
+    fn a_shell_splits_the_command_line_back_into_the_arguments() {
+        let arguments = [
+            "two words",
+            "it's",
+            "say \"hi\"",
+            "$HOME",
+            "*",
+            "",
+            "--config=target.\"x86_64-unknown-linux-gnu\".runner=[\"env\",\"-C\",\"/a dir\"]",
+            "--features=a,b",
+            "a\tb\nc",
+            "~/file",
+            "NAME=value",
+        ];
+        let spec = ProcessSpec::new("my tool", "/tmp").args(arguments);
+        let mut expected = vec!["my tool".to_owned()];
+        expected.extend(arguments.map(str::to_owned));
+        assert_eq!(shlex::split(&spec.command_line()), Some(expected));
+        assert_eq!(shell_word("a\0b"), "a\0b");
     }
 
     #[test]

@@ -63,14 +63,26 @@ impl Module for FakeAdapter {
                 extensions: vec!["fake".into()],
                 program: self.program.clone(),
                 args: self.args.clone(),
-                initialization_options: json!({ "mode": "test" }),
+                // The mode is what `project.fake` says, `test` when empty.
+                initialization_options: Rc::new(|root| {
+                    let mode = fs::read_to_string(root.join("project.fake")).unwrap_or_default();
+                    let mode = if mode.is_empty() { "test" } else { mode.trim() };
+                    json!({ "mode": mode })
+                }),
                 root: fake_root,
                 start_timeout: self.start_timeout,
                 install_hint: "Install the fake.".into(),
             },
-        )
+        )?;
+        cx.command(CommandId::literal(RECONFIGURE), "Reconfigure", move |cx| {
+            servers.reconfigure(cx);
+            Ok(())
+        })
     }
 }
+
+/// Restarts the fake servers whose options changed.
+const RECONFIGURE: &str = "test.reconfigure";
 
 /// A project folder with a fake source, a text file and the server's log.
 struct Project {
@@ -118,10 +130,12 @@ impl Project {
             .build()
     }
 
-    /// Every message the fake servers received, in order.
+    /// Every message the fake servers received, in order. A line the fake is
+    /// still writing has no newline yet; it is left for a later read.
     fn received(&self) -> Vec<Value> {
-        fs::read_to_string(self.log())
-            .unwrap_or_default()
+        let text = fs::read_to_string(self.log()).unwrap_or_default();
+        let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+        complete
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -407,6 +421,45 @@ fn documents_open_change_move_and_close_with_growing_versions() {
         assert!(Instant::now() < deadline, "no orderly stop: {steps:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn reconfiguring_restarts_only_servers_whose_options_changed() {
+    let project = Project::new();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    edit(&mut platform, id, "unsaved");
+    // Unchanged options leave the process alone.
+    execute(&mut platform, RECONFIGURE);
+    assert_eq!(state(&platform), Some(ServerState::Ready));
+    assert_eq!(servers(&platform).servers()[0].restarts, 0);
+
+    fs::write(project.file("project.fake"), "release").unwrap();
+    execute(&mut platform, RECONFIGURE);
+    assert_eq!(servers(&platform).servers()[0].restarts, 1);
+    settle(&mut platform, "the new process is ready", |platform| {
+        state(platform) == Some(ServerState::Ready)
+    });
+    settle_log(&mut platform, &project, "the document is reopened", |log| {
+        let processes = processes(log);
+        processes.len() == 2 && steps(&processes[1]).contains(&"textDocument/didOpen".to_owned())
+    });
+    let processes = processes(&project.received());
+    assert_eq!(
+        processes[1][0]["params"]["initializationOptions"],
+        json!({ "mode": "release" })
+    );
+    let reopened = (processes[1].iter())
+        .find(|message| message["method"] == "textDocument/didOpen")
+        .unwrap();
+    assert_eq!(reopened["params"]["textDocument"]["text"], "unsaved");
+    let output = platform.shell().output().lines();
+    assert!(
+        output
+            .iter()
+            .any(|line| line.text.contains("its settings changed")),
+        "{output:?}"
+    );
 }
 
 #[test]
@@ -751,7 +804,7 @@ impl Module for DuplicateAdapter {
                 extensions: vec!["fake".into()],
                 program: FAKE.into(),
                 args: Vec::new(),
-                initialization_options: Value::Null,
+                initialization_options: Rc::new(|_| Value::Null),
                 root: fake_root,
                 start_timeout: Duration::from_secs(1),
                 install_hint: String::new(),
@@ -1626,7 +1679,7 @@ fn platform_with_problems(project: &Project, flags: &[&str]) -> Platform {
     args.extend(flags.iter().map(|flag| (*flag).to_owned()));
     Platform::builder()
         .module(EditorModule)
-        .module(retrowork_projects::ProjectsModule)
+        .module(retrowork_projects::ProjectsModule::default())
         .module(LanguageServerModule)
         .module(FakeAdapter {
             program: FAKE.into(),

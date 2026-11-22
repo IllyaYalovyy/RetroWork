@@ -5,8 +5,8 @@ use retrowork_platform::{
     task::{Captured, OutputLine, ProcessSpec, TaskOutcome},
 };
 use retrowork_projects::{
-    ActionDefinition, ActionId, Interpretation, Project, ProjectProvider, ProjectRegistry, Scope,
-    Target, TargetKind, Unit,
+    ActionDefinition, ActionId, Interpretation, Project, ProjectProvider, ProjectRegistry, Request,
+    Scope, Target, TargetKind, Unit,
 };
 use std::{path::Path, sync::Arc};
 
@@ -119,16 +119,16 @@ impl ProjectProvider for NinjaProvider {
         }
         Ok(())
     }
-    fn plan(
-        &self,
-        project: &Project,
-        action: &ActionId,
-        scope: &Scope,
-        options: &serde_json::Value,
-    ) -> Result<ProcessSpec, String> {
+    fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String> {
+        let Request {
+            action,
+            scope,
+            arguments,
+            ..
+        } = *request;
         self.availability(project, action, scope)?;
-        if !options.is_null() && options.as_object().is_none_or(|object| !object.is_empty()) {
-            return Err("Ninja actions accept no options yet".into());
+        if !arguments.is_empty() {
+            return Err("Ninja actions accept no arguments".into());
         }
         let mut args = Vec::new();
         match action.as_str() {

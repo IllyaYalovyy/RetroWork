@@ -62,7 +62,7 @@ fn rust_files_are_analysed_with_their_nearest_cargo_package() {
 
 #[test]
 fn rust_analyzer_never_runs_project_code() {
-    let spec = rust_analyzer();
+    let spec = rust_analyzer(|_| None);
     assert_eq!(
         (
             spec.name.as_str(),
@@ -72,7 +72,7 @@ fn rust_analyzer_never_runs_project_code() {
         ("rust-analyzer", "rust", "rust-analyzer")
     );
     assert_eq!(spec.extensions, ["rs"]);
-    let options = &spec.initialization_options;
+    let options = (spec.initialization_options)(Path::new("/work"));
     assert_eq!(options["cargo"]["buildScripts"]["enable"], false);
     assert_eq!(options["procMacro"]["enable"], false);
     assert_eq!(options["checkOnSave"], false);
@@ -85,6 +85,7 @@ fn rust_analyzer_never_runs_project_code() {
 fn platform() -> Platform {
     Platform::builder()
         .module(EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
         .module(LanguageServerModule)
         .module(RustModule)
         .build()
@@ -553,4 +554,44 @@ fn rust_analyzer_renames_across_open_packages_and_the_rename_is_undone_together(
         .execute(&CommandId::new(COMMAND_UNDO_EDIT).unwrap(), None)
         .unwrap();
     assert_eq!((text(&platform, main), text(&platform, lib)), original);
+}
+
+#[test]
+fn analysis_takes_features_target_and_environment_from_the_build_configuration() {
+    let configuration = |settings: Value| retrowork_projects::BuildConfiguration {
+        name: "Release".into(),
+        environment: [("RUST_LOG".to_owned(), "info".to_owned())].into(),
+        settings: settings.as_object().unwrap().clone(),
+    };
+    let listed = configuration(json!({
+        "profile": "release",
+        "features": ["checks/fixed"],
+        "no-default-features": true,
+        "target": "x86_64-unknown-linux-gnu",
+    }));
+    let options = retrowork_rust::analysis_options(Some(&listed));
+    assert_eq!(options["cargo"]["features"], json!(["checks/fixed"]));
+    assert_eq!(options["cargo"]["noDefaultFeatures"], true);
+    assert_eq!(options["cargo"]["target"], "x86_64-unknown-linux-gnu");
+    assert_eq!(options["cargo"]["extraEnv"], json!({ "RUST_LOG": "info" }));
+    assert_eq!(options["cargo"]["buildScripts"]["enable"], false);
+    let all = configuration(json!({ "all-features": true }));
+    assert_eq!(
+        retrowork_rust::analysis_options(Some(&all))["cargo"]["features"],
+        "all"
+    );
+    // Without a configuration, or with unreadable settings, Cargo's defaults apply.
+    let defaults = retrowork_rust::analysis_options(None);
+    assert_eq!(defaults["cargo"]["features"], json!([]));
+    assert_eq!(defaults["cargo"]["target"], Value::Null);
+    let unreadable = configuration(json!({ "unknown": 1 }));
+    assert_eq!(
+        retrowork_rust::analysis_options(Some(&unreadable))["cargo"]["features"],
+        json!([])
+    );
+    let spec = rust_analyzer(move |_| Some(listed.clone()));
+    assert_eq!(
+        (spec.initialization_options)(Path::new("/work"))["cargo"]["target"],
+        "x86_64-unknown-linux-gnu"
+    );
 }

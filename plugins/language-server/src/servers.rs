@@ -178,6 +178,8 @@ impl Accepts {
 struct Server {
     spec: Rc<ServerSpec>,
     root: PathBuf,
+    /// The initialization options the current process started with.
+    options: Value,
     /// Identifies the current process. Events of an earlier one are ignored.
     generation: u64,
     state: ServerState,
@@ -540,6 +542,38 @@ impl LanguageServers {
         finish(replies, cx);
     }
 
+    /// Restarts each server whose initialization options for its root
+    /// differ from those its process started with, such as after the build
+    /// configuration of its project changed. The new process gets the open
+    /// documents again with their current, possibly unsaved, text.
+    pub fn reconfigure(&self, cx: &mut CommandContext<'_>) {
+        let mut replies = Vec::new();
+        {
+            let mut state = self.state.borrow_mut();
+            if state.closed {
+                return;
+            }
+            for index in 0..state.servers.len() {
+                let server = &state.servers[index];
+                if (server.spec.initialization_options)(&server.root) == server.options {
+                    continue;
+                }
+                let reason = format!("{} was reconfigured", server.label());
+                cx.shell.output().append(
+                    format!("Restarting {}: its settings changed", server.label()),
+                    Tone::Muted,
+                );
+                cx.shell
+                    .trace_mut()
+                    .record("language-server.reconfigured", server.label());
+                replies.extend(stop(&mut state.servers[index], &reason));
+                state.servers[index].restarts += 1;
+                start(&mut state, index, &self.inbox, cx.shell.output());
+            }
+        }
+        finish(replies, cx);
+    }
+
     /// Whether any server has been started, for the restart command.
     pub(crate) fn any(&self) -> bool {
         !self.state.borrow().servers.is_empty()
@@ -725,6 +759,7 @@ impl LanguageServers {
         state.servers.push(Server {
             spec,
             root,
+            options: Value::Null,
             generation: 0,
             state: ServerState::Starting,
             connection: None,
@@ -854,6 +889,7 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     let server = &mut state.servers[index];
     server.generation = generation;
     server.state = ServerState::Starting;
+    server.options = (server.spec.initialization_options)(&server.root);
     server.accepts = Accepts::default();
     server.encoding = Encoding::default();
     server.jam_reported = false;
@@ -868,7 +904,7 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     let initialize = lsp_server::Request::new(
         id.clone(),
         Initialize::METHOD.into(),
-        initialize_params(&server.spec, &server.root, root_uri),
+        initialize_params(&server.root, root_uri, server.options.clone()),
     );
     let process =
         ProcessSpec::new(&server.spec.program, &server.root).args(server.spec.args.iter().cloned());
@@ -996,7 +1032,7 @@ fn answer(
     }
 }
 
-fn initialize_params(spec: &ServerSpec, root: &Path, root_uri: Uri) -> InitializeParams {
+fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializeParams {
     let name = root.file_name().map_or_else(
         || root.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -1007,7 +1043,7 @@ fn initialize_params(spec: &ServerSpec, root: &Path, root_uri: Uri) -> Initializ
             uri: root_uri,
             name,
         }]),
-        initialization_options: Some(spec.initialization_options.clone()),
+        initialization_options: Some(options),
         capabilities: ClientCapabilities {
             text_document: Some(TextDocumentClientCapabilities {
                 synchronization: Some(TextDocumentSyncClientCapabilities {

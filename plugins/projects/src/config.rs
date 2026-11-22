@@ -50,7 +50,7 @@ pub struct LogicalRoot {
 }
 
 /// Shared metadata; build manifests remain authoritative for build behavior.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub version: u32,
@@ -58,6 +58,13 @@ pub struct ProjectConfig {
     pub provider: String,
     #[serde(default)]
     pub roots: Vec<LogicalRoot>,
+    /// Named build configurations, as `[[build]]` tables; read by the
+    /// configurations module.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build: Vec<toml::Table>,
+    /// Named run configurations, as `[[run]]` tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<toml::Table>,
 }
 impl ProjectConfig {
     /// Constructs metadata for a newly discovered project.
@@ -67,6 +74,8 @@ impl ProjectConfig {
             name,
             provider,
             roots,
+            build: Vec::new(),
+            run: Vec::new(),
         }
     }
 
@@ -105,8 +114,22 @@ impl ProjectConfig {
         Ok(())
     }
 
-    /// Reads bounded metadata. Missing metadata directs the user to Import Project.
+    /// Reads and checks bounded metadata. Missing metadata directs the user
+    /// to Import Project.
     pub fn load(directory: &Path) -> Result<Self, String> {
+        Self::parse(&Self::read_text(directory)?)
+    }
+
+    /// Reads and checks metadata from the text of a configuration file.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let config: Self =
+            toml::from_str(text).map_err(|e| format!("invalid project configuration: {e}"))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// The text of the configuration file in `directory`, at most 64 KiB.
+    pub fn read_text(directory: &Path) -> Result<String, String> {
         let path = directory.join(CONFIG_PATH);
         let file = fs::File::open(&path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -122,10 +145,7 @@ impl ProjectConfig {
         if text.len() as u64 > MAX_BYTES {
             return Err("project configuration is too large".into());
         }
-        let config: Self =
-            toml::from_str(&text).map_err(|e| format!("invalid project configuration: {e}"))?;
-        config.validate()?;
-        Ok(config)
+        Ok(text)
     }
 
     /// Atomically publishes an import without replacing existing configuration.

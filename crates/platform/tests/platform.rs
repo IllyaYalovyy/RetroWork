@@ -1154,3 +1154,93 @@ fn document_observers_see_every_turn_until_shutdown() {
     assert!(open(&mut platform, "d").is_err());
     assert_eq!(watcher.0.borrow().len(), turns, "no turns after shutdown");
 }
+
+#[test]
+fn choosing_commands_list_their_values_and_dialog_views_open_and_close() {
+    let chosen = Rc::new(RefCell::new(String::from("one")));
+    let (listed, handled) = (Rc::clone(&chosen), Rc::clone(&chosen));
+    let mut platform = Platform::builder()
+        .module(module("test.choices", &[], move |cx| {
+            let (listed, handled) = (Rc::clone(&listed), Rc::clone(&handled));
+            cx.register_command(
+                retrowork_platform::CommandDefinition::new(
+                    command("test.choose"),
+                    "Choose",
+                    move |cx| {
+                        *handled.borrow_mut() = cx.string_arg("name")?.to_owned();
+                        cx.shell.show_view(ViewId::literal("test.dialog"));
+                        Ok(())
+                    },
+                )
+                .choices(move |_, _| {
+                    ["one", "two"]
+                        .map(|name| retrowork_platform::Choice {
+                            id: name.into(),
+                            label: name.to_uppercase(),
+                            args: json!({ "name": name }),
+                            selected: *listed.borrow() == name,
+                        })
+                        .to_vec()
+                }),
+            )?;
+            cx.view(
+                ViewId::literal("test.dialog"),
+                "Dialog",
+                ViewLocation::Dialog,
+                0,
+                Rc::new(Blank),
+            )
+        }))
+        .build();
+    let selected = |platform: &Platform| -> Vec<(String, bool)> {
+        (platform
+            .command_choices(&command("test.choose"))
+            .unwrap()
+            .into_iter())
+        .map(|choice| (choice.label, choice.selected))
+        .collect()
+    };
+    assert_eq!(
+        selected(&platform),
+        [("ONE".into(), true), ("TWO".into(), false)]
+    );
+    assert_eq!(
+        platform.command_choices(&command(COMMAND_CLEAR_OUTPUT)),
+        None
+    );
+    assert_eq!(platform.command_choices(&command("test.unknown")), None);
+
+    // Running a choice opens the dialog view; closing it is traced once.
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&command("test.choose"), Some(&json!({ "name": "two" })))
+        .unwrap();
+    assert_eq!(
+        selected(&platform),
+        [("ONE".into(), false), ("TWO".into(), true)]
+    );
+    assert_eq!(
+        platform.shell().active_view(ViewLocation::Dialog),
+        Some(&ViewId::literal("test.dialog"))
+    );
+    assert!(
+        platform
+            .view_content(&ViewId::literal("test.dialog"))
+            .is_some()
+    );
+    platform.close_dialog();
+    platform.close_dialog();
+    assert_eq!(platform.shell().active_view(ViewLocation::Dialog), None);
+    let closed: Vec<String> = trace_kinds(&platform, mark)
+        .into_iter()
+        .filter(|kind| kind.starts_with("view."))
+        .collect();
+    assert_eq!(
+        closed,
+        ["view.activated test.dialog", "view.closed test.dialog"]
+    );
+    // Dialogs are never docked or restored.
+    assert_eq!(ViewLocation::Dialog.as_str(), "dialog");
+    assert_eq!(ViewLocation::parse("dialog"), None);
+    assert_eq!(platform.persisted_state().active_views.get("dialog"), None);
+}

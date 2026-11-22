@@ -69,6 +69,8 @@ syn = { version = "2.0.119", default-features = false, features = ["full", "pars
 tempfile = "3.27"
 thiserror = "2.0.12"
 toml = "0.8.23"
+# Writes `.retrowork/project.toml` while keeping its comments and layout.
+toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display"] }
 # File paths as `file:` URIs for language servers.
 url = "2.5.8"
 x11rb = { version = "0.13.2", features = ["xtest"] }
