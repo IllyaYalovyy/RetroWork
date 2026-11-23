@@ -229,8 +229,8 @@ impl ViewRenderers {
     }
 }
 
-/// Provides native rendering before UI plugins activate, and the Settings
-/// document.
+/// Provides native rendering before UI plugins activate, the Settings
+/// document and the theme setting.
 pub struct WorkbenchModule;
 impl Module for WorkbenchModule {
     fn manifest(&self) -> ModuleManifest {
@@ -239,6 +239,8 @@ impl Module for WorkbenchModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let renderers = Rc::new(ViewRenderers::default());
         crate::settings_view::contribute(cx, &renderers)?;
+        let theme = crate::theme::register_setting(cx)?;
+        cx.provide(Rc::new(theme))?;
         cx.provide(renderers)
     }
 }

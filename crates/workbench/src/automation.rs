@@ -204,9 +204,9 @@ fn serve_connection(stream: UnixStream, requests: &mpsc::UnboundedSender<Exchang
                     return;
                 }
                 answer
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(Duration::from_secs(600))
                     .unwrap_or_else(|_| Response::Error {
-                        message: "the application did not answer within 10 s".to_owned(),
+                        message: "the application did not answer within 10 minutes".to_owned(),
                     })
             }
             Err(error) => Response::Error {

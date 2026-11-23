@@ -13,11 +13,12 @@
 
 use super::*;
 use gpui::component::{
+    ActiveTheme as _,
     highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity},
-    input::{Editor, EditorState, InputEditsEvent, Position, RopeExt},
+    input::{Editor, EditorState, InputEditsEvent, Position, RopeExt, TabSize},
 };
 use retrowork_platform::{
-    Reveal, Severity, SourceModel, TextPoint,
+    Indentation, Reveal, Severity, SourceModel, TextPoint,
     document_session::{Diagnostic, DocumentSession},
 };
 use std::sync::Arc;
@@ -28,6 +29,8 @@ pub(super) struct SourceEditor {
     text: Arc<str>,
     language: Option<&'static str>,
     reveal: Option<Reveal>,
+    /// The indentation the editor was last given.
+    indentation: Option<Indentation>,
     /// How many session replacements the editor has shown.
     replacements: u64,
     /// The diagnostics in the editor and the session revision they were
@@ -99,12 +102,26 @@ impl Workbench {
                 text: Arc::from(""),
                 language: None,
                 reveal: None,
+                indentation: None,
                 replacements: 0,
                 diagnostics: None,
                 _observation: observation,
                 _edits: edits,
             }
         });
+        if editor.indentation != Some(model.style.indentation) {
+            let Indentation { width, tabs, .. } = model.style.indentation;
+            editor.input.update(cx, |input, cx| {
+                input.set_tab_size(
+                    TabSize {
+                        tab_size: width,
+                        hard_tabs: tabs,
+                    },
+                    cx,
+                )
+            });
+            editor.indentation = Some(model.style.indentation);
+        }
         if editor.language != model.language {
             editor.input.update(cx, |input, cx| {
                 input.set_highlighter(model.language.unwrap_or_default(), cx)
@@ -192,6 +209,19 @@ impl Workbench {
         if !language.is_empty() {
             status = format!("{status} · {language}");
         }
+        let indentation = model.style.indentation.to_string();
+        status = format!("{status} · {indentation}");
+        // What the editor laid out, not what was asked for.
+        let font = format!(
+            "{} {}px, rows {}px",
+            if model.style.font_family.is_empty() {
+                cx.theme().mono_font_family.to_string()
+            } else {
+                model.style.font_family.clone()
+            },
+            model.style.font_size,
+            state.line_height().map_or(0., f32::from)
+        );
         div()
             .flex()
             .flex_col()
@@ -203,6 +233,10 @@ impl Workbench {
                     .min_h_0()
                     .child(
                         Editor::new(&editor.input)
+                            .when(!model.style.font_family.is_empty(), |editor| {
+                                editor.font_family(model.style.font_family.clone())
+                            })
+                            .text_size(px(model.style.font_size as f32))
                             .readonly(model.editing.is_none())
                             .appearance(false)
                             .bordered(false)
@@ -246,6 +280,16 @@ impl Workbench {
                             },
                         )
                         .element(&self.frame),
+                    )
+                    .child(
+                        Probe::new("doc.indentation", Role::Text, "Indentation")
+                            .value(indentation)
+                            .element(&self.frame),
+                    )
+                    .child(
+                        Probe::new("doc.font", Role::Text, "Font")
+                            .value(font)
+                            .element(&self.frame),
                     )
                     .child(
                         Probe::new("doc.selection", Role::Text, "Selected text")
@@ -354,6 +398,7 @@ mod tests {
                 reveal: None,
                 message: String::new(),
                 language: Some("rust"),
+                style: Default::default(),
             })
         }
     }
@@ -444,6 +489,7 @@ mod tests {
                 reveal: None,
                 message: String::new(),
                 language: None,
+                style: Default::default(),
             })
         }
         fn session(&self) -> Option<DocumentSession> {

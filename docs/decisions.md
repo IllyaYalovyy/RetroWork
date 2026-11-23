@@ -296,6 +296,67 @@ has no earlier valid values, so an invalid one applies nothing. Files are read
 on the UI thread, bounded to 1 MiB, and only if they are regular files. While a
 settings folder is missing, its nearest existing ancestor is watched.
 
+## Editor and appearance settings
+
+Status: implemented, 2026-11-22.
+
+**Decision.** Font, indentation and theme are ordinary settings
+(`editor.font-family`, `editor.font-size`, `editor.tab-width`,
+`editor.insert-spaces`, `workbench.theme`), so they use the shared settings
+files, validation, precedence and live reload. The editor reads them for each
+document; the workbench reads the theme.
+
+- **Theme: gpui-component 0.10.0's theme (already a dependency).** The
+  workbench calls `Theme::change` for light and dark and
+  `Theme::sync_system_appearance` for `system`, and watches
+  `Window::observe_window_appearance` to follow the desktop. Its two bundled
+  themes, including their syntax highlight themes, are used as they are. The
+  workbench's colour helpers now read that theme instead of fixed light
+  values; a per-frame copy in a thread-local avoids passing a context into
+  about two hundred drawing calls. No theme file format or theme engine was
+  added, which means no custom themes; the library's registry would take
+  them if a later task wants them.
+- **Indentation in the editor: the widget's `set_tab_size`.** The editor
+  widget already inserts a tab or spaces for Tab and after `{` from its tab
+  size, so the integration is one call per change, with no custom key
+  handling.
+- **`.editorconfig`: `ec4rs` 1.2 (Apache-2.0).** It implements the
+  EditorConfig file search, `root = true`, section globs and the
+  `indent_size = tab` fallbacks, which would otherwise be a second parser to
+  keep correct. The 2.0 release candidate was not chosen because the task
+  pins 1.2 and 2.0 is not final. It was chosen over `editorconfig-rs`
+  bindings and hand parsing because it is pure Rust, small and returns
+  typed properties. RetroWork does the file lookup itself and hands each
+  file's text to ec4rs's `ConfigParser`, because `properties_of` opens every
+  ancestor `.editorconfig` with a blocking open and no size limit, which a
+  FIFO or a huge file would turn into a frozen window.
+- **`rustfmt.toml`: `toml` 0.8 (already a dependency).** Only `tab_spaces` and
+  `hard_tabs` are read from a parsed table. The nearest `rustfmt.toml` or
+  `.rustfmt.toml` in the file's folder or above it is used, as rustfmt does,
+  and `rustfmt.toml` wins in one folder. Calling `rustfmt --print-config`
+  was not chosen: it needs the tool installed, starts a process per file
+  and also merges settings that do not concern indentation.
+- **Precedence.** `rustfmt.toml`, then `.editorconfig`, then the settings,
+  for each of width and tabs separately. For Rust files rustfmt.toml is what
+  `cargo fmt` enforces, and rustfmt ignores `.editorconfig`, so it must win
+  for the editor to agree with the formatter.
+- **Where the files are read.** On the UI thread. Each `.editorconfig`,
+  `rustfmt.toml` and `.rustfmt.toml` is opened without blocking and must be a
+  regular file of at most 64 KiB, or it is ignored with a warning in Output.
+  Reading happens when a document loads, reloads or changes its name, and when an indentation file
+  is saved in RetroWork; the result is cached because documents are asked
+  for their content every frame. A change by another program is not noticed
+  until the document loads again. Watching the files would add one watch per
+  folder tree for a rare change.
+- **Fonts.** The font family is passed to the text style of the editor; GPUI
+  falls back to another font when it is not installed, so no font enumeration
+  was added.
+
+**Limits.** Only light, dark and system exist; values are edited in the
+settings files. A real desktop appearance switch is followed through GPUI but
+was not exercised in the native session. Only indentation is taken from
+`.editorconfig` and `rustfmt.toml`.
+
 ## Build and run configurations
 
 Status: accepted, 2026-11-21.

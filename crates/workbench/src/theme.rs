@@ -1,8 +1,20 @@
-//! Colours and metrics of the workbench: a light, dense desktop look in the
-//! spirit of NetBeans' default theme.
+//! Colours and metrics of the workbench.
+//!
+//! The colours come from the component library's theme, so the workbench is
+//! light or dark with the rest of the library's controls. The library's theme
+//! needs an application context to read, and drawing code asks for colours
+//! deep inside element builders where none is at hand, so the colours are
+//! copied once per frame by [`use_theme`] into this thread's [`Palette`].
+//! GPUI draws on one thread, so the copy is the one the frame uses.
 
-use gpui::{Rgba, rgb};
-use retrowork_platform::Tone;
+use std::cell::Cell;
+
+use gpui::{
+    App, Rgba,
+    component::{ActiveTheme as _, Colorize as _, Theme, ThemeMode},
+};
+use retrowork_platform::{ActivationContext, ActivationError, SettingDefinition, Tone};
+use serde::{Deserialize, Serialize};
 
 pub(crate) const MENU_BAR_HEIGHT: f32 = 24.;
 pub(crate) const TOOLBAR_HEIGHT: f32 = 32.;
@@ -13,46 +25,149 @@ pub(crate) const LEFT_DOCK_WIDTH: f32 = 230.;
 pub(crate) const BOTTOM_DOCK_HEIGHT: f32 = 190.;
 pub(crate) const FONT_SIZE: f32 = 13.;
 
+/// Key of the setting that picks the theme.
+pub const THEME_SETTING: &str = "workbench.theme";
+
+/// Which theme the workbench uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    Light,
+    Dark,
+    /// Light or dark as the desktop is, following it while the program runs.
+    System,
+}
+
+impl ThemeChoice {
+    /// Makes the component library's theme the one chosen. Without a window
+    /// to ask, `System` reads the application's idea of the desktop theme.
+    pub(crate) fn apply(self, window: Option<&mut gpui::Window>, cx: &mut App) {
+        match self {
+            ThemeChoice::Light => Theme::change(ThemeMode::Light, window, cx),
+            ThemeChoice::Dark => Theme::change(ThemeMode::Dark, window, cx),
+            ThemeChoice::System => Theme::sync_system_appearance(window, cx),
+        }
+    }
+}
+
+/// Registers [`THEME_SETTING`] and returns the handle that reads it.
+pub(crate) fn register_setting(
+    cx: &mut ActivationContext<'_>,
+) -> Result<retrowork_platform::Setting<ThemeChoice>, ActivationError> {
+    cx.setting(SettingDefinition::new(
+        THEME_SETTING,
+        ThemeChoice::default(),
+        "Colour theme: \"light\", \"dark\", or \"system\" to follow the desktop.",
+    ))
+}
+
+/// The colours one frame draws with.
+#[derive(Clone, Copy)]
+struct Palette {
+    chrome: Rgba,
+    chrome_dark: Rgba,
+    surface: Rgba,
+    stripe: Rgba,
+    border: Rgba,
+    border_light: Rgba,
+    text: Rgba,
+    text_muted: Rgba,
+    hover: Rgba,
+    selection: Rgba,
+    selection_text: Rgba,
+    accent: Rgba,
+    info: Rgba,
+    warning: Rgba,
+    error: Rgba,
+}
+
+impl Palette {
+    fn of(theme: &Theme) -> Self {
+        // A tone is the theme's signal colour pulled toward the text colour, so
+        // it stays readable on the surface in both light and dark themes.
+        let tone = |signal: gpui::Hsla| signal.mix(theme.foreground, 0.6).into();
+        Self {
+            chrome: theme.tab_bar.into(),
+            chrome_dark: theme.secondary.into(),
+            surface: theme.background.into(),
+            stripe: theme.list_even.opacity(1.).into(),
+            border: theme.border.into(),
+            border_light: theme.border.opacity(0.5).into(),
+            text: theme.foreground.into(),
+            text_muted: theme.muted_foreground.into(),
+            hover: theme.list_hover.into(),
+            selection: theme.primary.into(),
+            selection_text: theme.primary_foreground.into(),
+            accent: theme.link.into(),
+            info: tone(theme.info),
+            warning: tone(theme.warning),
+            error: tone(theme.danger),
+        }
+    }
+}
+
+thread_local! {
+    static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
+}
+
+/// Copies the component library's current theme colours for this frame.
+pub(crate) fn use_theme(cx: &App) {
+    let palette = Palette::of(cx.theme());
+    PALETTE.set(Some(palette));
+}
+
+fn palette() -> Palette {
+    PALETTE
+        .get()
+        .unwrap_or_else(|| Palette::of(&Theme::default()))
+}
+
 pub(crate) fn chrome() -> Rgba {
-    rgb(0xf0f0f0)
+    palette().chrome
 }
 pub(crate) fn chrome_dark() -> Rgba {
-    rgb(0xe2e2e2)
+    palette().chrome_dark
 }
 pub(crate) fn surface() -> Rgba {
-    rgb(0xffffff)
+    palette().surface
+}
+/// The background of every other row of a table.
+pub(crate) fn stripe() -> Rgba {
+    palette().stripe
 }
 pub(crate) fn border() -> Rgba {
-    rgb(0xb4b4b4)
+    palette().border
 }
 pub(crate) fn border_light() -> Rgba {
-    rgb(0xd9d9d9)
+    palette().border_light
 }
 pub(crate) fn text() -> Rgba {
-    rgb(0x1c1c1c)
+    palette().text
 }
 pub(crate) fn text_muted() -> Rgba {
-    rgb(0x6b6b6b)
+    palette().text_muted
 }
 pub(crate) fn hover() -> Rgba {
-    rgb(0xdce7f7)
+    palette().hover
 }
 pub(crate) fn selection() -> Rgba {
-    rgb(0x3169c6)
+    palette().selection
 }
 pub(crate) fn selection_text() -> Rgba {
-    rgb(0xffffff)
+    palette().selection_text
 }
 pub(crate) fn accent() -> Rgba {
-    rgb(0x3169c6)
+    palette().accent
 }
 
 pub(crate) fn tone(tone: Tone) -> Rgba {
+    let palette = palette();
     match tone {
-        Tone::Normal => text(),
-        Tone::Muted => text_muted(),
-        Tone::Info => rgb(0x1a56b0),
-        Tone::Warning => rgb(0x8a5a00),
-        Tone::Error => rgb(0xb3261e),
+        Tone::Normal => palette.text,
+        Tone::Muted => palette.text_muted,
+        Tone::Info => palette.info,
+        Tone::Warning => palette.warning,
+        Tone::Error => palette.error,
     }
 }

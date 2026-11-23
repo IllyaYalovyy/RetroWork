@@ -27,7 +27,7 @@
 //! - `--open-close-only`: ask for `didOpen` and `didClose` but no changes;
 //! - `--crash-on-change`: exit with status 3 at the first change, after an
 //!   error line;
-//! - `--pause-reading MS`: stop reading for MS milliseconds after `initialized`;
+//! - `--pause-reading FILE`: stop reading after `initialized` until FILE exists;
 //! - `--garbage`: write a malformed message after `initialized`;
 //! - `--talk`: after `initialized`, show an error message and ask the client
 //!   for its configuration;
@@ -72,7 +72,7 @@ struct Options {
     no_sync: bool,
     open_close_only: bool,
     crash_on_change: bool,
-    pause_reading: Option<u64>,
+    pause_reading: Option<String>,
     garbage: bool,
     talk: bool,
     jam: Option<String>,
@@ -100,7 +100,7 @@ fn options() -> Options {
             "--no-sync" => options.no_sync = true,
             "--open-close-only" => options.open_close_only = true,
             "--crash-on-change" => options.crash_on_change = true,
-            "--pause-reading" => options.pause_reading = number(args.next()),
+            "--pause-reading" => options.pause_reading = args.next(),
             "--garbage" => options.garbage = true,
             "--talk" => options.talk = true,
             "--jam" => options.jam = args.next(),
@@ -323,8 +323,10 @@ fn main() {
                         print!("nonsense\r\n\r\n");
                         io::stdout().flush().unwrap();
                     }
-                    if let Some(ms) = options.pause_reading {
-                        std::thread::sleep(Duration::from_millis(ms));
+                    if let Some(resume) = &options.pause_reading {
+                        while !Path::new(resume).exists() {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                     }
                     if let Some(trigger) = &options.jam {
                         while !Path::new(trigger).exists() {

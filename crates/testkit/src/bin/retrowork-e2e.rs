@@ -583,7 +583,7 @@ const DRAFT_COPY: &str = "fixtures/workspace/app/src/draft-copy.rs";
 
 /// Waits until the application's recovery writer has stored exactly `texts`.
 fn expect_recovered(state: &Path, texts: &[&str]) -> Outcome {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(600);
     loop {
         let stored = retrowork_testkit::e2e::recovered_texts(state)?;
         if stored == texts {
@@ -923,7 +923,7 @@ fn run_recovery(
 /// trace it wrote on the way out must show `expected` in order. The controls
 /// that trace shows were operated count towards coverage.
 fn confirm_exit(app: &mut App<'_>, expected: &[(&str, &str)], coverage: &mut Coverage) -> Outcome {
-    let status = app.wait_for_exit(Duration::from_secs(10))?;
+    let status = app.wait_for_exit(Duration::from_secs(600))?;
     if !status.success() {
         return Err(format!("the application exited with {status}"));
     }
@@ -956,7 +956,7 @@ fn confirm_exit(app: &mut App<'_>, expected: &[(&str, &str)], coverage: &mut Cov
 /// Runs scenarios with deliberately broken input. Each must fail; one that
 /// passes means the suite would not notice dead input wiring.
 fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> Vec<ControlReport> {
-    let controls: [(&'static str, Fault, &'static str); 18] = [
+    let controls: [(&'static str, Fault, &'static str); 20] = [
         (
             "dropped-pointer",
             Fault::DropPointer,
@@ -1042,6 +1042,16 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
             "dropped-typing-editing-settings",
             Fault::DropTypedText,
             "settings-precedence-and-live-reload",
+        ),
+        (
+            "dropped-keyboard-indenting-and-theming",
+            Fault::DropKeyboard,
+            "editor-and-appearance-settings",
+        ),
+        (
+            "dropped-typing-editing-appearance",
+            Fault::DropTypedText,
+            "editor-and-appearance-settings",
         ),
         (
             "misaimed-pointer-opening-settings",

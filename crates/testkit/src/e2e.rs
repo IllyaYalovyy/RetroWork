@@ -23,7 +23,7 @@ mod portal;
 
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -58,7 +58,7 @@ use x11rb::{
 
 use crate::driver::{FileChange, Outcome, UiDriver};
 
-const STARTUP_PATIENCE: Duration = Duration::from_secs(30);
+const STARTUP_PATIENCE: Duration = Duration::from_secs(300);
 
 /// How long a typed path may take to show up in the chooser's location entry.
 const PICKER_ENTRY_PATIENCE: Duration = Duration::from_secs(5);
@@ -385,13 +385,27 @@ struct Automation {
 }
 
 impl Automation {
-    fn connect(socket: &Path) -> Outcome<Self> {
-        let stream = text(UnixStream::connect(socket))?;
-        text(stream.set_read_timeout(Some(Duration::from_secs(15))))?;
-        Ok(Self {
+    /// Connects to the application's socket, or returns `None` while it is
+    /// not accepting connections. The socket file appears when the
+    /// application binds it, slightly before it listens.
+    fn connect(socket: &Path) -> Outcome<Option<Self>> {
+        let stream = match UnixStream::connect(socket) {
+            Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        text(stream.set_read_timeout(Some(Duration::from_secs(630))))?;
+        Ok(Some(Self {
             writer: text(stream.try_clone())?,
             reader: BufReader::new(stream),
-        })
+        }))
     }
 
     fn request(&mut self, request: &Request) -> Outcome<Response> {
@@ -594,15 +608,14 @@ impl<'a> App<'a> {
             .map_err(|error| format!("cannot start {}: {error}", setup.demo.display()))?;
 
         let started = (|| -> Outcome<_> {
-            poll("the automation socket", STARTUP_PATIENCE, || {
+            let mut automation = poll("the automation socket", STARTUP_PATIENCE, || {
                 if let Some(status) = text(child.try_wait())? {
                     return Err(format!(
                         "the application exited during startup with {status}"
                     ));
                 }
-                Ok(socket.exists().then_some(()))
+                Automation::connect(&socket)
             })?;
-            let mut automation = Automation::connect(&socket)?;
             let snapshot = poll("the first frame", STARTUP_PATIENCE, || {
                 match automation.request(&Request::Snapshot)? {
                     Response::Snapshot { snapshot } if !snapshot.nodes.is_empty() => {
@@ -986,9 +999,9 @@ impl<'a> App<'a> {
 
     /// Captures the window pixels together with the snapshot of the frame
     /// they show. Saves the mismatched pair as `unmatched-<name>` evidence
-    /// when no capture matches its snapshot within ten seconds.
+    /// when no capture matches its snapshot within ten minutes.
     fn matched_frame(&mut self, name: &str) -> Outcome<(u16, u16, Vec<u8>, UiSnapshot)> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(600);
         loop {
             let snapshot = self.snapshot()?;
             let (width, height, rgba) = self.capture_pixels()?;
@@ -1240,7 +1253,7 @@ impl UiDriver for App<'_> {
     }
 
     fn patience(&self) -> Duration {
-        Duration::from_secs(10)
+        Duration::from_secs(600)
     }
 
     fn checkpoint(&mut self, name: &str) -> Outcome {

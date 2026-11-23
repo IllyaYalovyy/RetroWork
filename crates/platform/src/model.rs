@@ -225,6 +225,84 @@ pub struct SourceModel {
     /// Language the front end highlights the text as, such as `"rust"`.
     /// `None` shows plain text.
     pub language: Option<&'static str>,
+    /// The font and indentation the editor uses.
+    pub style: SourceStyle,
+}
+
+/// Where the indentation of a source document comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndentationOrigin {
+    /// The editor settings.
+    #[default]
+    Settings,
+    /// An `.editorconfig` file that applies to the document.
+    EditorConfig,
+    /// The `rustfmt.toml` or `.rustfmt.toml` file of the document's package.
+    Rustfmt,
+}
+
+impl IndentationOrigin {
+    /// The file or setting that decided, e.g. `.editorconfig`.
+    pub fn label(self) -> &'static str {
+        match self {
+            IndentationOrigin::Settings => "settings",
+            IndentationOrigin::EditorConfig => ".editorconfig",
+            IndentationOrigin::Rustfmt => "rustfmt.toml",
+        }
+    }
+}
+
+/// What one Tab key press and one level of automatic indent insert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indentation {
+    /// Columns per level; also how wide a tab character is drawn.
+    pub width: usize,
+    /// Insert a tab character instead of `width` spaces.
+    pub tabs: bool,
+    pub origin: IndentationOrigin,
+}
+
+impl Default for Indentation {
+    fn default() -> Self {
+        Self {
+            width: 4,
+            tabs: false,
+            origin: IndentationOrigin::Settings,
+        }
+    }
+}
+
+impl std::fmt::Display for Indentation {
+    /// Text for a status line, e.g. `Spaces: 4 (rustfmt.toml)`.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = if self.tabs { "Tabs" } else { "Spaces" };
+        write!(
+            formatter,
+            "{kind}: {} ({})",
+            self.width,
+            self.origin.label()
+        )
+    }
+}
+
+/// How the editor draws and indents one source document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceStyle {
+    /// Font family of the text; empty uses the theme's monospace font.
+    pub font_family: String,
+    /// Font size in pixels.
+    pub font_size: u32,
+    pub indentation: Indentation,
+}
+
+impl Default for SourceStyle {
+    fn default() -> Self {
+        Self {
+            font_family: String::new(),
+            font_size: 13,
+            indentation: Indentation::default(),
+        }
+    }
 }
 
 /// Content of a name/value list, such as a record's fields.
@@ -368,5 +446,19 @@ mod tests {
             .map(|(depth, node)| (depth, node.id.as_str()))
             .collect();
         assert_eq!(visible, [(0, "open"), (1, "a"), (1, "closed"), (0, "b")]);
+    }
+
+    #[test]
+    fn indentation_reads_as_a_status_line_item_with_its_origin() {
+        let mut indentation = Indentation::default();
+        assert_eq!(indentation.to_string(), "Spaces: 4 (settings)");
+        indentation.tabs = true;
+        indentation.width = 2;
+        indentation.origin = IndentationOrigin::Rustfmt;
+        assert_eq!(indentation.to_string(), "Tabs: 2 (rustfmt.toml)");
+        indentation.origin = IndentationOrigin::EditorConfig;
+        assert_eq!(indentation.to_string(), "Tabs: 2 (.editorconfig)");
+        assert_eq!(SourceStyle::default().font_size, 13);
+        assert!(SourceStyle::default().font_family.is_empty());
     }
 }

@@ -18,6 +18,7 @@ pub mod settings_view;
 mod theme;
 mod workbench;
 
+pub use theme::{THEME_SETTING, ThemeChoice};
 pub use workbench::{KEY_CONTEXT, RunCommand, Workbench, init, open_workbench};
 
 /// Native plugin view registration and rendering.

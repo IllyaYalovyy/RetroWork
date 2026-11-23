@@ -1520,6 +1520,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "ec4rs"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b31a881d38439026e3d5dd938ab20328d36e23caca8fd5981c42e4b677f5842"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6007,11 +6013,14 @@ dependencies = [
 name = "retrowork-editor"
 version = "0.1.0"
 dependencies = [
+ "ec4rs",
  "notify",
  "retrowork-platform",
+ "rustix",
  "semver",
  "serde_json",
  "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]

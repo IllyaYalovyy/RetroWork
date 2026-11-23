@@ -233,6 +233,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "editor-and-appearance-settings",
+        proves: "the Settings document lists the editor and theme settings; Tab and Enter insert the indentation in effect in a Rust source and the status line names it; a saved settings file switches the workbench and the open editor to the dark theme, a larger font and tab characters at once, with syntax and diagnostic colours drawn in both themes; an .editorconfig and a rustfmt.toml take precedence over the settings for the file; \"system\" follows the desktop and an invalid theme is refused",
+        run: editor_and_appearance_settings,
+        native_only: true,
+    },
+    Scenario {
         name: "project-cancel",
         proves: "Stop ends a running program from the toolbar, the menu and the keyboard",
         run: project_cancel,
@@ -2976,9 +2982,14 @@ const RESULT_LIMIT: &str = "doc.setting.file-finder.result-limit";
 /// The core setting that needs a restart, in the Settings document.
 const RESTORE_DOCUMENTS: &str = "doc.setting.workbench.restore-documents";
 
-/// Waits until the Settings document lists `id` with a value containing `part`.
+/// Waits until the Settings document lists `id` with a value containing
+/// `part`. The list draws only the settings that fit, so the search field
+/// first narrows it to the setting's key.
 fn expect_setting(ui: &mut Ui<'_>, id: &str, part: &str) -> Outcome {
     ui.expect_selected(SETTINGS_TAB, true)?;
+    ui.click("doc.search")?;
+    ui.press("ctrl-a")?;
+    ui.type_text(id.strip_prefix("doc.setting.").unwrap_or(id))?;
     ui.expect_text_contains(id, part)
 }
 
@@ -3047,8 +3058,7 @@ fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("settings-filtered")?;
     ui.press("ctrl-a")?;
     ui.press("backspace")?;
-    ui.expect_present(RESULT_LIMIT)?;
-    ui.expect_present(RESTORE_DOCUMENTS)?;
+    ui.expect_present("doc.setting.editor.font-family")?;
 
     // The user file opens with every setting described; saved edits apply.
     edit_settings_file(
@@ -3146,4 +3156,178 @@ fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
     ui.click(&project_node("project"))?;
     expect_setting(ui, RESULT_LIMIT, "2 (project file)")?;
     ui.checkpoint("active-project-followed")
+}
+
+/// The theme setting in the Settings document.
+const THEME_SETTING_ROW: &str = "doc.setting.workbench.theme";
+
+/// A pixel of the dark theme's surfaces.
+fn dark_surface([red, green, blue]: [u8; 3]) -> bool {
+    red < 50 && green < 50 && blue < 50
+}
+
+/// A pixel of the light theme's surfaces.
+fn light_surface([red, green, blue]: [u8; 3]) -> bool {
+    red > 235 && green > 235 && blue > 235
+}
+
+/// Saves the active source under `path`, which names a new file of the
+/// project, and waits until the editor shows the file as saved.
+fn save_source_as(ui: &mut Ui<'_>, path: &str) -> Outcome {
+    ui.press("ctrl-shift-s")?;
+    ui.choose_save_path(Some(path))?;
+    ui.expect_text("doc.save-state", "Saved")
+}
+
+/// Replaces the active source's text with `text`, which opens a block, and
+/// checks that Enter and then Tab insert `after_enter` and `after_tab`.
+pub fn indent_after_brace(
+    ui: &mut Ui<'_>,
+    text: &str,
+    after_enter: &str,
+    after_tab: &str,
+) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text(text)?;
+    ui.press("enter")?;
+    ui.expect_text("doc.source", after_enter)?;
+    ui.press("tab")?;
+    ui.expect_text("doc.source", after_tab)
+}
+
+fn editor_and_appearance_settings(ui: &mut Ui<'_>) -> Outcome {
+    // The Settings document lists every new setting with its default.
+    ui.click("menu.file")?;
+    ui.click("menu.file.settings")?;
+    ui.expect_selected(SETTINGS_TAB, true)?;
+    ui.checkpoint("settings-listed")?;
+    expect_setting(ui, "doc.setting.editor.font-family", "\"\" (default)")?;
+    expect_setting(ui, "doc.setting.editor.font-size", "13 (default)")?;
+    expect_setting(ui, "doc.setting.editor.tab-width", "4 (default)")?;
+    expect_setting(ui, "doc.setting.editor.insert-spaces", "true (default)")?;
+    expect_setting(ui, THEME_SETTING_ROW, "\"light\" (default)")?;
+
+    // A Rust source with the defaults: four spaces, the light theme.
+    let main = open_workspace_main(ui)?;
+    let main_tab = format!("doc.tab.projects.source:{main}");
+    ui.expect_text("doc.indentation", "Spaces: 4 (settings)")?;
+    ui.expect_text_contains("doc.font", "13px, rows 20px")?;
+    ui.expect_text("status.theme", "light")?;
+    let mark = ui.trace_mark()?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-end")?;
+    ui.press("enter")?;
+    ui.press("tab")?;
+    ui.expect_text("doc.source", "    ")?;
+    ui.expect_trace(mark, &[("ui.key_down", "enter"), ("ui.key_down", "tab")])?;
+    ui.expect_text_contains("doc.position", "Spaces: 4 (settings)")?;
+    ui.checkpoint("default-indentation")?;
+
+    // Syntax colours and a rust-analyzer error in the light theme.
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    // The file's own keywords and strings are coloured, so little is typed
+    // while rust-analyzer analyses each change.
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.type_text("mod missing;")?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_text_contains("doc.diagnostics", "Error 1:1 unresolved module")
+    })?;
+    ui.click(PROBLEMS_TAB)?;
+    row_where(ui, PROBLEM_ROW, |cells| {
+        cells.starts_with("error\tunresolved module")
+    })?;
+    ui.expect_painted("doc.source", "keywords", true, keyword_colour)?;
+    ui.expect_painted("doc.source", "strings", true, string_colour)?;
+    ui.expect_painted("doc.source", "a light surface", true, light_surface)?;
+    ui.checkpoint("light-syntax-and-diagnostics")?;
+
+    // A saved settings file changes the workbench and the open editor at once.
+    ui.press("ctrl-alt-p")?;
+    edit_settings_file(
+        ui,
+        "doc.open-user",
+        "# RetroWork user settings.",
+        &[
+            "[workbench]",
+            "theme = \"dark\"",
+            "[editor]",
+            "font-size = 18",
+            "tab-width = 2",
+            "insert-spaces = false",
+        ],
+    )?;
+    ui.expect_text("status.theme", "dark")?;
+    ui.expect_painted("doc.source", "a dark surface", true, dark_surface)?;
+    ui.click(&main_tab)?;
+    ui.expect_text("doc.indentation", "Tabs: 2 (settings)")?;
+    ui.expect_text_contains("doc.font", "18px, rows 27px")?;
+    ui.expect_text_contains("doc.diagnostics", "Error 1:1 unresolved module")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-end")?;
+    ui.press("tab")?;
+    ui.expect_text_contains("doc.source", "\t")?;
+    ui.checkpoint("dark-syntax-and-diagnostics")?;
+    ui.press("ctrl-alt-p")?;
+    expect_setting(ui, THEME_SETTING_ROW, "\"dark\" (user file)")?;
+    expect_setting(ui, "doc.setting.editor.tab-width", "2 (user file)")?;
+    ui.checkpoint("dark-settings")?;
+
+    // An .editorconfig for the file takes precedence over the settings: its
+    // width and spaces, in the file's new name.
+    ui.click(&main_tab)?;
+    ui.change_file(
+        "fixtures/workspace/app/.editorconfig",
+        FileChange::Write("root = true\n\n[*.rs]\nindent_style = space\nindent_size = 3\n"),
+    )?;
+    save_source_as(ui, "fixtures/workspace/app/src/second.rs")?;
+    ui.expect_text("doc.indentation", "Spaces: 3 (.editorconfig)")?;
+    indent_after_brace(ui, "fn g() {", "   ", "      ")?;
+    ui.expect_text_contains("doc.position", "Spaces: 3 (.editorconfig)")?;
+    ui.checkpoint("editorconfig-indentation")?;
+
+    // A rustfmt.toml takes precedence over both.
+    ui.change_file(
+        "fixtures/workspace/app/rustfmt.toml",
+        FileChange::Write("hard_tabs = true\ntab_spaces = 2\n"),
+    )?;
+    save_source_as(ui, "fixtures/workspace/app/src/third.rs")?;
+    ui.expect_text("doc.indentation", "Tabs: 2 (rustfmt.toml)")?;
+    indent_after_brace(ui, "fn h() {", "\t", "\t\t")?;
+    let (code_tab, _) = selected_document(ui, "projects.source")?;
+    ui.checkpoint("rustfmt-indentation")?;
+
+    // The theme follows the desktop, which the test session reports as light.
+    ui.press("ctrl-alt-p")?;
+    edit_settings_file(
+        ui,
+        "doc.open-user",
+        // The open file keeps its cursor on the line last typed.
+        "insert-spaces = false",
+        &["[workbench]", "theme = \"system\""],
+    )?;
+    ui.expect_text("status.theme", "light")?;
+    ui.expect_painted("doc.source", "a light surface", true, light_surface)?;
+    ui.click(&code_tab)?;
+    ui.checkpoint("system-theme")?;
+
+    // An invalid theme is refused whole and the theme in effect stays.
+    ui.press("ctrl-alt-p")?;
+    edit_settings_file(
+        ui,
+        "doc.open-user",
+        "theme = \"system\"",
+        &["[workbench]", "theme = \"purple\""],
+    )?;
+    ui.click(BOTTOM_OUTPUT)?;
+    ui.expect_output_contains("Settings file not applied")?;
+    ui.expect_output_contains("workbench.theme")?;
+    ui.press("ctrl-alt-p")?;
+    ui.expect_text_contains("doc.problem.0", "workbench.theme")?;
+    ui.expect_text("status.theme", "light")?;
+    ui.checkpoint("invalid-theme-refused")
 }

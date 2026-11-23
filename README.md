@@ -99,6 +99,22 @@ are read only at start-up say so and can be set only in the user file, because
 they are read before any project opens. Settings files are shared configuration:
 keep secrets and machine-local values out of them.
 
+Appearance and editing are settings too. `workbench.theme` is `"light"` (the
+default), `"dark"` or `"system"`, which follows the desktop's light or dark
+choice; the whole workbench, the editor and the syntax colours change when the
+file is saved. `editor.font-family` (empty uses the theme's monospace font),
+`editor.font-size` (6 to 72 pixels), `editor.tab-width` (1 to 16 columns) and
+`editor.insert-spaces` (`false` indents with tab characters) apply to every
+open editor at once. They decide what Tab and automatic indent after `{` insert.
+For a file, a `rustfmt.toml` (Rust files only: `tab_spaces`, `hard_tabs`) and
+then an `.editorconfig` (`indent_style`, `indent_size`, `tab_width`) take
+precedence over these two indentation settings, part by part. The status line
+under the editor names the indentation in effect and where it came from, for
+example `Spaces: 4 (rustfmt.toml)`. Those two files are read when a file opens
+or is saved under a new name and when one of them is saved in RetroWork; a
+change made by another program applies after the document is reloaded or
+reopened. A font family that is not installed is replaced by another font.
+
 Every action uses the active *build configuration*. Cargo projects start with
 Debug and Release; the *Build Configuration* selector on the toolbar and the
 Run menu switch between them. A build configuration holds the Cargo profile

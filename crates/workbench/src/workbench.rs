@@ -33,17 +33,17 @@ use gpui::{
     },
     div,
     prelude::FluentBuilder as _,
-    px, rgb, uniform_list,
+    px, uniform_list,
 };
 use retrowork_platform::{
-    CommandId, FocusTarget, InputModel, MenuId, Platform, PropertyModel, TableModel, TextLine,
-    TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget,
+    CommandId, FocusTarget, InputModel, MenuId, Platform, PropertyModel, Setting, TableModel,
+    TextLine, TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget,
 };
 use serde_json::Value;
 
 use crate::{
     semantics::{Probe, Role, SharedFrame, UiSnapshot},
-    theme::{self, *},
+    theme::{self, ThemeChoice, *},
 };
 
 /// Key context of the workbench root. Module key bindings are bound in it.
@@ -191,6 +191,10 @@ pub struct Workbench {
     pub(crate) automation_enabled: bool,
     source_editors: HashMap<retrowork_platform::DocumentId, sources::SourceEditor>,
     native_focus: HashMap<String, FocusHandle>,
+    /// The theme setting, once the workbench module has registered it.
+    theme_setting: Option<Rc<Setting<ThemeChoice>>>,
+    /// The theme choice the component library was last set to.
+    applied_theme: Option<ThemeChoice>,
 }
 
 impl Workbench {
@@ -330,11 +334,22 @@ impl Workbench {
                 })
                 .is_err()
         });
-        let mut subscriptions = vec![filter_edits, keystrokes, shutdown];
+        let workbench = cx.weak_entity();
+        let appearance = window.observe_window_appearance(move |window, cx| {
+            let _ = workbench.update(cx, |this, cx| {
+                // The desktop matters only to a workbench that follows it.
+                if this.applied_theme == Some(ThemeChoice::System) {
+                    this.applied_theme = None;
+                    this.apply_theme(Some(window), cx);
+                }
+            });
+        });
+        let mut subscriptions = vec![filter_edits, keystrokes, shutdown, appearance];
         let view_inputs = create_view_inputs(&platform, &mut subscriptions, window, cx);
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let workbench_theme_setting = platform.services().get::<Setting<ThemeChoice>>();
         let mut workbench = Self {
             active_document: platform
                 .shell()
@@ -356,7 +371,10 @@ impl Workbench {
             automation_enabled: false,
             source_editors: HashMap::new(),
             native_focus: HashMap::new(),
+            theme_setting: workbench_theme_setting,
+            applied_theme: None,
         };
+        workbench.apply_theme(Some(window), cx);
         workbench.sync_filter_input(window, cx);
         // Offers recovered changes once the window can show a dialog.
         cx.defer_in(window, |this, window, cx| this.after_change(window, cx));
@@ -524,8 +542,24 @@ impl Workbench {
         }));
     }
 
+    /// Sets the component library's theme from the theme setting, when the
+    /// setting changed since the theme was last set. The library repaints
+    /// every window.
+    fn apply_theme(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let choice = self
+            .theme_setting
+            .as_ref()
+            .map_or_else(ThemeChoice::default, |setting| setting.get());
+        if self.applied_theme == Some(choice) {
+            return;
+        }
+        self.applied_theme = Some(choice);
+        choice.apply(window, cx);
+    }
+
     /// Applies what the platform asked of the front end after any change.
     pub(crate) fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_theme(Some(window), cx);
         if self.dialog_open {
             cx.notify();
             return;

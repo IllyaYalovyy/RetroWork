@@ -47,6 +47,8 @@ retrowork-workbench = { path = "crates/workbench" }
 # `gpui::` paths and the kit re-exports all of GPUI at its root.
 gpui = { package = "gpui-kit", version = "=0.10.0" }
 
+# Reads `.editorconfig` files for the indentation of a source file.
+ec4rs = "1.2"
 futures = "0.3.34"
 # Language Server Protocol message framing and types.
 lsp-server = "0.10.0"

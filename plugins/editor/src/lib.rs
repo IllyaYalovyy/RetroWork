@@ -10,7 +10,15 @@
 //! - detection of changes made to open files by other programs: clean documents
 //!   follow the file, and edited ones keep their text and show the conflict;
 //! - restoration of unsaved text that the platform recovered after an
-//!   interrupted session.
+//!   interrupted session;
+//! - the settings `editor.font-family`, `editor.font-size`,
+//!   `editor.tab-width` and `editor.insert-spaces`. The font and the
+//!   indentation of each source reach the front end in its
+//!   [`SourceStyle`](retrowork_platform::SourceStyle). A `rustfmt.toml` or
+//!   `.editorconfig` value for the file takes precedence over the indentation
+//!   settings. Those files are read when a document loads and when an
+//!   indentation file is saved in the editor, not when another program
+//!   changes them.
 //!
 //! One background worker reads, watches and writes files, so the UI thread
 //! never waits on the disk. Its queue is bounded; a full queue rejects the
@@ -21,6 +29,8 @@
 
 mod commands;
 mod document;
+mod indentation;
+mod settings;
 mod watch;
 
 use std::{path::Path, rc::Rc};
@@ -82,8 +92,9 @@ impl Module for EditorModule {
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let style_of = settings::EditorSettings::register(cx)?.style_of();
         let factory = Rc::new(
-            document::SourceFactory::new()
+            document::SourceFactory::new(style_of)
                 .map_err(|error| ActivationError::new(error.to_string()))?,
         );
         cx.manage(factory.clone());

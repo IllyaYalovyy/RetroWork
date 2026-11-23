@@ -3,12 +3,14 @@
 
 use crate::{
     DOCUMENT_SOURCE, MAX_SOURCE_BYTES,
+    indentation::{FileIndentation, is_config_file},
+    settings::StyleOf,
     watch::{Pending, Watch, Watches},
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentFactory, DocumentId, Inbox, ModuleResource, NativeValue,
-    OpenedDocument, ResourceChange, Reveal, Shell, SourceModel, Tone, ViewContent, ViewEvent,
-    ViewProvider,
+    OpenedDocument, ResourceChange, Reveal, Shell, SourceModel, SourceStyle, Tone, ViewContent,
+    ViewEvent, ViewProvider,
     document_file::{self, Disk, DocumentFile},
     document_session::{
         DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent,
@@ -74,6 +76,11 @@ struct DiskObserved;
 #[derive(Clone, Debug, PartialEq)]
 struct ReadFinished;
 
+/// Tells every source document to read its indentation files again, because
+/// one of them was saved.
+#[derive(Clone, Debug, PartialEq)]
+struct IndentationFileSaved;
+
 /// File work shared by all source documents; only the worker performs I/O.
 enum Job {
     /// Watched files changed; the worker rereads them before its next job.
@@ -122,6 +129,7 @@ fn deliver_path(document: DocumentId, event: PathEvent, cx: &mut CommandContext<
 
 /// Serializes reads and saves through a bounded queue without blocking the UI.
 pub(crate) struct SourceFactory {
+    style_of: StyleOf,
     sender: RefCell<Option<Arc<mpsc::SyncSender<Job>>>>,
     watches: RefCell<Option<Rc<Watches<Observer>>>>,
     watch_error: Option<String>,
@@ -197,7 +205,7 @@ fn next_job(
 }
 
 impl SourceFactory {
-    pub(crate) fn new() -> io::Result<Self> {
+    pub(crate) fn new(style_of: StyleOf) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Job>(16);
         let sender = Arc::new(sender);
         let wake_sender = Arc::downgrade(&sender);
@@ -259,6 +267,9 @@ impl SourceFactory {
                                     cx.shell.set_status(&message);
                                     cx.shell.output().append(message, Tone::Error);
                                 }
+                                if completed.succeeded() && is_config_file(&path) {
+                                    broadcast(IndentationFileSaved, cx);
+                                }
                                 if let Some(change) = change {
                                     cx.shell
                                         .finish_resource_change(change, completed.succeeded());
@@ -299,6 +310,7 @@ impl SourceFactory {
                 }
             })?;
         Ok(Self {
+            style_of,
             sender: RefCell::new(Some(sender)),
             watches: RefCell::new(watches),
             watch_error,
@@ -344,6 +356,7 @@ impl DocumentFactory for SourceFactory {
             );
         }
         let document = SourceDocument::new(
+            Rc::clone(&self.style_of),
             self.sender
                 .borrow()
                 .as_ref()
@@ -460,6 +473,10 @@ impl Monitor {
 
 /// Holds loaded text and a navigation request that may arrive before the read completes.
 struct SourceDocument {
+    style_of: StyleOf,
+    /// What the indentation files decided for the file at the path, read
+    /// again after a load or when one of those files is saved.
+    indentation: RefCell<Option<(PathBuf, FileIndentation)>>,
     pending: Cell<Option<&'static str>>,
     reload_revision: Cell<Option<u64>>,
     delivery: Arc<Delivery>,
@@ -477,8 +494,10 @@ struct SourceDocument {
     recovered: RefCell<Option<RecoveredText>>,
 }
 impl SourceDocument {
-    fn new(sender: Weak<mpsc::SyncSender<Job>>, monitor: Monitor) -> Self {
+    fn new(style_of: StyleOf, sender: Weak<mpsc::SyncSender<Job>>, monitor: Monitor) -> Self {
         Self {
+            style_of,
+            indentation: RefCell::new(None),
             pending: Cell::new(None),
             reload_revision: Cell::new(None),
             delivery: Arc::new(Mutex::new(None)),
@@ -499,6 +518,7 @@ impl SourceDocument {
     /// a reload replaces its baseline. Does nothing while the read is pending.
     fn apply_delivery(&self, shell: &Shell) {
         if let Some(result) = self.delivery.lock().unwrap().take() {
+            self.indentation.take();
             if let Some(revision) = self.reload_revision.take() {
                 self.pending.set(None);
                 let session = self
@@ -555,6 +575,7 @@ impl ViewProvider for SourceDocument {
         ViewContent::Source(SourceModel {
             text: lines,
             language: path.as_deref().and_then(language),
+            style: self.style(path.as_deref(), shell),
             editing,
             reveal: self.reveal.get(),
             message: self.hint.borrow().clone(),
@@ -583,6 +604,10 @@ impl ViewProvider for SourceDocument {
             }
             if event.get::<DiskObserved>().is_some() {
                 self.apply_observation(cx);
+                return Ok(());
+            }
+            if event.get::<IndentationFileSaved>().is_some() {
+                self.indentation.take();
                 return Ok(());
             }
             if event.get::<ReadFinished>().is_some() {
@@ -638,6 +663,24 @@ impl ViewProvider for SourceDocument {
 }
 
 impl SourceDocument {
+    /// The font and indentation of the file at `path`. Its configuration
+    /// files are read once and their problems written to Output.
+    fn style(&self, path: Option<&Path>, shell: &Shell) -> SourceStyle {
+        let Some(path) = path else {
+            return (self.style_of)(&FileIndentation::default());
+        };
+        let mut cached = self.indentation.borrow_mut();
+        if cached.as_ref().is_none_or(|(known, _)| known != path) {
+            let found = FileIndentation::read(path);
+            for problem in &found.problems {
+                shell.output().append(problem, Tone::Warning);
+            }
+            *cached = Some((path.to_owned(), found));
+        }
+        let (_, found) = cached.as_ref().expect("read above");
+        (self.style_of)(found)
+    }
+
     /// Installs recovered text once the first read has finished, which
     /// reports the outcome to the platform through the session, and writes it
     /// in Output. Text the session rejects, or a document that cannot be
@@ -907,6 +950,15 @@ impl SourceDocument {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The style of documents whose settings are all at their defaults.
+    fn default_style() -> StyleOf {
+        Rc::new(|file| SourceStyle {
+            indentation: file.apply(4, false),
+            ..SourceStyle::default()
+        })
+    }
+
     #[test]
     fn load_errors_include_the_path() {
         let path = Path::new("/nonexistent-retrowork-source");
@@ -931,7 +983,11 @@ mod tests {
         let error = read_file(&admitted).unwrap_err();
         assert!(error.contains("now resolves to"), "{error}");
 
-        let document = SourceDocument::new(Weak::new(), Monitor::new(None, Inbox::default()));
+        let document = SourceDocument::new(
+            default_style(),
+            Weak::new(),
+            Monitor::new(None, Inbox::default()),
+        );
         *document.delivery.lock().unwrap() = Some(read_file(&admitted));
         let ViewContent::Source(model) = document.content(&Shell::default()) else {
             panic!("source")
@@ -962,7 +1018,11 @@ mod tests {
 
     #[test]
     fn read_only_documents_report_each_disk_problem_once_and_recover() {
-        let document = SourceDocument::new(Weak::new(), Monitor::new(None, Inbox::default()));
+        let document = SourceDocument::new(
+            default_style(),
+            Weak::new(),
+            Monitor::new(None, Inbox::default()),
+        );
         *document.text.borrow_mut() = Arc::from("shown");
         let unreadable = || Disk::Unreadable("too big".into());
         assert!(matches!(
@@ -992,7 +1052,7 @@ mod tests {
             cx: &mut CommandContext<'_>,
         ) -> Result<OpenedDocument, CommandError> {
             let monitor = Monitor::new(Some(Rc::downgrade(&self.watches)), cx.services.inbox());
-            let document = Rc::new(SourceDocument::new(Weak::new(), monitor));
+            let document = Rc::new(SourceDocument::new(default_style(), Weak::new(), monitor));
             let file = DocumentFile::open(resource, MAX_SOURCE_BYTES)
                 .map_err(|error| CommandError::failed(error.to_string()))?;
             *document.text.borrow_mut() = file.text();
@@ -1140,7 +1200,11 @@ mod tests {
 
     #[test]
     fn closing_a_document_releases_its_buffer_and_pending_delivery() {
-        let document = SourceDocument::new(Weak::new(), Monitor::new(None, Inbox::default()));
+        let document = SourceDocument::new(
+            default_style(),
+            Weak::new(),
+            Monitor::new(None, Inbox::default()),
+        );
         let buffer = Arc::downgrade(&document.text.borrow());
         let delivery = Arc::downgrade(&document.delivery);
         drop(document);

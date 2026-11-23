@@ -757,6 +757,7 @@ fn document_filter_submission_keeps_workbench_shortcuts_working(cx: &mut TestApp
                     reveal: None,
                     message: String::new(),
                     language: None,
+                    style: Default::default(),
                 });
             }
             ViewContent::Table(TableModel {
@@ -913,6 +914,7 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
             }),
             message: String::new(),
             language: None,
+            style: Default::default(),
         };
         let mut driver = Headless::launch(
             cx,
@@ -989,6 +991,7 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
         }),
         message: String::new(),
         language: None,
+        style: Default::default(),
     };
     let mut driver = Headless::launch(
         cx,
@@ -1985,4 +1988,162 @@ fn commands_act_on_the_cursor_the_editor_shows(cx: &mut TestAppContext) {
     session.set_cursor(retrowork_platform::TextPoint::new(1, 1));
     driver.frame();
     assert_eq!(session.cursor(), retrowork_platform::TextPoint::new(2, 5));
+}
+
+/// Opens each of `files` as a source document in a platform that has the
+/// editor and the workbench's settings, reading user settings from `settings`.
+fn editing_platform(settings: &Path, files: &[&Path]) -> Platform {
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .user_settings(settings)
+        .build();
+    for path in files {
+        platform.shell_mut().open_document(
+            retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+            path.to_str().unwrap(),
+        );
+        platform
+            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+            .unwrap();
+    }
+    platform
+}
+
+#[gpui::test]
+fn tab_and_enter_insert_the_indentation_in_effect(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    fs::write(&settings, "[editor]\ntab-width = 2\n").unwrap();
+    let project = directory.path().join("project");
+    let hard = project.join("hard");
+    let wide = project.join("wide");
+    fs::create_dir_all(&hard).unwrap();
+    fs::create_dir_all(&wide).unwrap();
+    fs::write(hard.join("rustfmt.toml"), "hard_tabs = true\n").unwrap();
+    fs::write(wide.join(".editorconfig"), "[*.rs]\nindent_size = 3\n").unwrap();
+    let files = [
+        project.join("plain.rs"),
+        hard.join("hard.rs"),
+        wide.join("wide.rs"),
+    ];
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let platform = editing_platform(&settings, &files.each_ref().map(|file| file.as_path()));
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let tab = |file: &Path| format!("doc.tab.projects.source:{}", file.display());
+
+    // The settings: two spaces. Enter after a brace indents one level and
+    // Tab adds another.
+    ui.click(&tab(&files[0])).unwrap();
+    ui.expect_text("doc.indentation", "Spaces: 2 (settings)")
+        .unwrap();
+    scenarios::indent_after_brace(&mut ui, "fn f() {", "  ", "    ").unwrap();
+    ui.expect_text_contains("doc.position", "Spaces: 2 (settings)")
+        .unwrap();
+
+    // A rustfmt.toml that asks for hard tabs overrides the spaces setting.
+    ui.click(&tab(&files[1])).unwrap();
+    ui.expect_text("doc.indentation", "Tabs: 2 (rustfmt.toml)")
+        .unwrap();
+    scenarios::indent_after_brace(&mut ui, "fn f() {", "\t", "\t\t").unwrap();
+
+    // An .editorconfig width overrides the setting's width.
+    ui.click(&tab(&files[2])).unwrap();
+    ui.expect_text("doc.indentation", "Spaces: 3 (.editorconfig)")
+        .unwrap();
+    scenarios::indent_after_brace(&mut ui, "fn f() {", "   ", "      ").unwrap();
+}
+
+/// Waits for `condition`, which depends on a settings file being read in the
+/// background.
+fn wait_until(driver: &mut Headless, what: &str, condition: impl Fn(&mut Headless) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !condition(driver) {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+        driver.frame();
+    }
+}
+
+fn theme_is_dark(driver: &mut Headless) -> bool {
+    driver.cx.read(|cx| {
+        use gpui::component::ActiveTheme as _;
+        cx.theme().is_dark()
+    })
+}
+
+#[gpui::test]
+fn the_theme_font_and_tab_width_settings_apply_to_open_editors_without_restart(
+    cx: &mut TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    let file = directory.path().join("main.rs");
+    fs::write(&file, "fn main() {}\n").unwrap();
+    let platform = editing_platform(&settings, &[&file]);
+    let mut driver = Headless::launch(cx, platform);
+    Ui::new(&mut driver)
+        .expect_text("doc.indentation", "Spaces: 4 (settings)")
+        .unwrap();
+    assert!(!theme_is_dark(&mut driver), "the default theme is light");
+    let rows = |driver: &mut Headless| {
+        let snapshot = driver.snapshot().unwrap();
+        snapshot.text("doc.font").unwrap().to_owned()
+    };
+    let default_rows = rows(&mut driver);
+    assert!(default_rows.contains("13px, rows 20px"), "{default_rows}");
+    let light_chrome = driver.cx.read(|cx| {
+        use gpui::component::ActiveTheme as _;
+        cx.theme().tab_bar
+    });
+
+    fs::write(
+        &settings,
+        "[workbench]\ntheme = \"dark\"\n\n[editor]\nfont-size = 20\nfont-family = \"Noto Sans Mono\"\ntab-width = 8\ninsert-spaces = false\n",
+    )
+    .unwrap();
+    wait_until(&mut driver, "the dark theme applies", theme_is_dark);
+    wait_until(&mut driver, "the editor settings apply", |driver| {
+        rows(driver).contains("Noto Sans Mono 20px, rows 30px")
+    });
+    Ui::new(&mut driver)
+        .expect_text("doc.indentation", "Tabs: 8 (settings)")
+        .unwrap();
+    let dark_chrome = driver.cx.read(|cx| {
+        use gpui::component::ActiveTheme as _;
+        cx.theme().tab_bar
+    });
+    assert_ne!(light_chrome, dark_chrome);
+
+    // A value the setting refuses leaves everything as it was.
+    fs::write(&settings, "[workbench]\ntheme = \"purple\"\n").unwrap();
+    wait_until(&mut driver, "the file is refused", |driver| {
+        driver.cx.read(|cx| {
+            !driver
+                .workbench
+                .read(cx)
+                .platform()
+                .settings()
+                .problems()
+                .is_empty()
+        })
+    });
+    assert!(theme_is_dark(&mut driver));
+
+    // Following the system, which the test window reports as light.
+    fs::write(&settings, "[workbench]\ntheme = \"system\"\n").unwrap();
+    wait_until(&mut driver, "the theme follows the system", |driver| {
+        !theme_is_dark(driver)
+    });
+    fs::write(&settings, "[workbench]\ntheme = \"dark\"\n").unwrap();
+    wait_until(&mut driver, "the dark theme applies again", theme_is_dark);
+    fs::write(&settings, "[workbench]\ntheme = \"light\"\n").unwrap();
+    wait_until(&mut driver, "the light theme applies", |driver| {
+        !theme_is_dark(driver)
+    });
 }

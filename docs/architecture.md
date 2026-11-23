@@ -263,6 +263,44 @@ editing session, file access and recovery records it builds on are the
 platform's `DocumentSession`, `DocumentFile` and recovery store, which the
 workbench editor shares.
 
+The editor registers `editor.font-family`, `editor.font-size`,
+`editor.tab-width` and `editor.insert-spaces`. Each source document reports
+them in `SourceModel::style`, a `SourceStyle` of font family, font size and an
+`Indentation` (width, tabs or spaces, and its `IndentationOrigin`). Reading
+the settings on each request makes a saved settings file reach open documents
+without a restart. The indentation of a file is decided part by part
+(width, tabs) by the first of: `rustfmt.toml` or `.rustfmt.toml` found in the
+file's folder or above it (Rust files only; `tab_spaces`, `hard_tabs`, read
+with `toml`), the `.editorconfig` files that apply (read with `ec4rs`;
+`indent_style`, `indent_size`, `tab_width`, including `indent_size = tab`),
+and the settings. Widths outside 1 to 16 are ignored or shortened. These
+files are read on the UI thread. Each is opened without blocking and must be a
+regular file of at most 64 KiB, otherwise it is ignored with a warning in the
+Output and skipped (the lookup goes on to the alternate name and the
+folders above); RetroWork does the bounded lookup and ec4rs parses the text. They are
+read when a document loads or reloads, when its path changes, and when any `.editorconfig`, `rustfmt.toml`
+or `.rustfmt.toml` is saved in the editor; the result is cached between. A
+change made by another program to one of those files is not noticed until the
+document loads again. A file that cannot be parsed is reported once in the
+Output and the next source applies.
+
+The workbench hands the indentation to the editor widget with `set_tab_size`,
+so the widget's own Tab and automatic indent insert it, and the font to its
+text style. The status line shows `Spaces: N (origin)` or `Tabs: N (origin)`.
+
+## Appearance
+
+The workbench module registers `workbench.theme` (`"light"`, the default,
+`"dark"` or `"system"`). The workbench applies it through GPUI Kit's theme
+(`Theme::change`, and `Theme::sync_system_appearance` for `"system"`), at start
+and after every change the platform reports, and again when the window reports
+that the desktop appearance changed. The library repaints every window. The
+workbench's own colours (`crates/workbench/src/theme.rs`) are read from that
+theme once per frame, so chrome, lists, text tones, the Settings layout, the
+editor and its syntax highlighting all switch together. There is no theme file
+format, palette editor or other theme engine in RetroWork; only the two themes
+that the library ships are available.
+
 ## Language servers
 
 `plugins/language-server` (module `retrowork.language-server`) is the

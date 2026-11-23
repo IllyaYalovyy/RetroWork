@@ -135,6 +135,23 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "settings",
     },
+    Subject {
+        scenario: "editor-and-appearance-settings",
+        control: "dropped-keyboard-indenting-and-theming",
+        checkpoints: &[
+            "settings-listed",
+            "default-indentation",
+            "light-syntax-and-diagnostics",
+            "dark-syntax-and-diagnostics",
+            "dark-settings",
+            "editorconfig-indentation",
+            "rustfmt-indentation",
+            "system-theme",
+            "invalid-theme-refused",
+            "final",
+        ],
+        prefix: "appearance",
+    },
 ];
 
 /// The parts of a checkpoint, by the suffix after its name.

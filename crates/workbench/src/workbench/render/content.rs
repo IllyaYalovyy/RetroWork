@@ -288,7 +288,7 @@ impl Workbench {
                                         this.bg(selection()).text_color(selection_text())
                                     } else {
                                         this.text_color(theme::tone(row.tone))
-                                            .when(index % 2 == 1, |this| this.bg(rgb(0xf6f8fb)))
+                                            .when(index % 2 == 1, |this| this.bg(stripe()))
                                             .hover(|style| style.bg(hover()))
                                     }
                                 })

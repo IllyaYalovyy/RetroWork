@@ -35,6 +35,13 @@ access.
   and its last valid values stay. File > Settings… (Ctrl+Alt+P) lists every
   setting with value, source and description, filters them, and opens either
   file in the editor. See [Settings](#settings).
+- Editor and appearance settings: `editor.font-family`, `editor.font-size`,
+  `editor.tab-width`, `editor.insert-spaces` and `workbench.theme` (`light`,
+  `dark`, `system`) apply to the open editors and the whole workbench when the
+  settings file is saved. Tab and automatic indent insert the indentation in
+  effect; a `rustfmt.toml` (Rust files) and then an `.editorconfig` take
+  precedence over the two indentation settings, and the status line shows the
+  result and its origin. See [Editor and appearance](#editor-and-appearance).
 - File finding is the File Finder module (`plugins/file-finder`). Ctrl+P opens
   Find File, a fuzzy search across every open project; see
   [File Finder plugin](#file-finder-plugin).
@@ -165,6 +172,58 @@ access.
   `dropped-typing-editing-settings` and `misaimed-pointer-opening-settings`
   must fail it. The settings code is in the line-coverage scope of the
   platform. No performance run was made.
+
+### Editor and appearance
+
+- **Settings.** `editor.font-family` (empty: the theme's monospace font),
+  `editor.font-size` (6–72, default 13), `editor.tab-width` (1–16, default 4),
+  `editor.insert-spaces` (default true) and `workbench.theme` (default
+  `light`). Values come from the user and project settings files like every
+  setting and apply to open editors at once; the project file may set them.
+- **Indentation.** The widget's own Tab key and automatic indent (Enter after
+  a `{`) insert one level: spaces or a tab character. For a file, part by part
+  (width and tab/space): `rustfmt.toml` or `.rustfmt.toml` in its folder or
+  above it (Rust files; `tab_spaces`, `hard_tabs`), then `.editorconfig`
+  (`indent_style`, `indent_size`, `tab_width`, read with `ec4rs`), then the
+  settings. The status line under the editor ends with `Spaces: 4 (settings)`,
+  `Tabs: 2 (rustfmt.toml)` and similar; the automation probe is
+  `doc.indentation`, and `doc.font` reports the family, size and row height the
+  editor laid out.
+- **Theme.** The workbench is light or dark with the component library's two
+  themes, or follows the desktop (`system`). The status bar shows the theme in
+  effect (`status.theme`). Syntax highlighting, diagnostics underlines and the
+  Output, Problems and status tones use the theme's colours; tones are mixed
+  toward the text colour for contrast.
+- **Limits.** Only the library's light and dark themes exist; there is no
+  theme file, colour editor or per-language font. Values are changed by
+  editing the settings files, as for every setting. `.editorconfig` and
+  `rustfmt.toml` are read when a document loads or changes its name and when one
+  of them is saved in RetroWork; another program's change to them applies after
+  the document loads again. Each of these files, and `.rustfmt.toml`, is opened
+  without blocking and must be a regular file of at most 64 KiB; any other
+  (a FIFO, a larger file) is ignored with a warning in Output. Their parts
+  other than indentation are ignored
+  (`end_of_line`, `charset`, `max_width` and the like). A value outside 1–16
+  columns in them is ignored or shortened. A font family that is not installed
+  is replaced by the text system's fallback font without a message. `system`
+  follows what GPUI reports for the window; a real desktop switch was not
+  exercised in the native test session, which reports light.
+- **Tests.** `plugins/editor` unit and integration tests cover every
+  precedence, malformed and oversized files, live settings and re-reading after
+  an indentation file is saved. `crates/testkit/tests/headless.rs` types Tab
+  and Enter through GPUI's key dispatch for settings, `.editorconfig` and
+  `rustfmt.toml` and applies theme, font and tab width from a changed
+  settings file. The native XTEST scenario `editor-and-appearance-settings`
+  lists the settings, indents with real keys in a Rust source, saves a
+  settings file in the editor to switch to the dark theme, 18 px and tab
+  characters, checks syntax and rust-analyzer error colours in both themes in
+  screenshots, writes an `.editorconfig` and a `rustfmt.toml` and saves the
+  file under new names to see them take precedence, follows `system`, and
+  refuses an invalid theme. Its negative controls
+  `dropped-keyboard-indenting-and-theming` and
+  `dropped-typing-editing-appearance` must fail it. The editor's code is in the
+  line-coverage scope; the workbench is covered by the headless and native
+  suites. No performance run was made.
 
 ### Build and run configurations
 

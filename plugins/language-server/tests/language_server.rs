@@ -750,9 +750,10 @@ fn a_crashed_server_ends_its_requests_and_starts_again_with_current_text() {
 #[test]
 fn a_server_that_stops_reading_delays_changes_without_losing_the_latest_text() {
     let project = Project::new();
-    // The pause must outlast all the edits, also on a busy machine, or the
-    // server would catch up in between and the warning would repeat.
-    let mut platform = project.platform(&["--pause-reading", "6000"]);
+    // The server reads nothing until the file exists, so it cannot catch up
+    // between the edits, however busy the machine is, and repeat the warning.
+    let resume = project.directory.path().join("resume");
+    let mut platform = project.platform(&["--pause-reading", &resume.display().to_string()]);
     let id = open_ready(&mut platform, &project);
     let large = "x".repeat(256 * 1024);
     let edits = 100;
@@ -762,6 +763,7 @@ fn a_server_that_stops_reading_delays_changes_without_losing_the_latest_text() {
     }
     let warning = "is not reading its input; document changes are sent when it catches up.";
     assert_eq!(output(&platform).matches(warning).count(), 1);
+    fs::write(&resume, "").unwrap();
 
     let last = format!("{edits}{large}");
     settle_log(&mut platform, &project, "the latest text", |log| {

@@ -11,8 +11,8 @@ use std::{
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_platform::{
-    CommandError, CommandId, DocumentId, DocumentKind, Platform, ViewContent, ViewTarget,
-    document_session::DocumentSession,
+    CommandError, CommandId, DocumentId, DocumentKind, Indentation, IndentationOrigin, Platform,
+    ViewContent, ViewTarget, document_session::DocumentSession,
 };
 
 /// An application with the editor as its only module besides the platform core.
@@ -1455,4 +1455,148 @@ fn opened_sources_have_their_session_before_they_are_drawn() {
         .map(|document| document.provider.session().unwrap().text().to_string())
         .collect();
     assert_eq!(texts, ["first\nsecond\nthird\nfourth\n", "tool source\n"]);
+}
+
+/// The style a source document asks the front end for.
+fn style_of(platform: &Platform, id: DocumentId) -> retrowork_platform::SourceStyle {
+    match platform.document_content(id) {
+        Some(ViewContent::Source(model)) => model.style,
+        _ => panic!("source"),
+    }
+}
+
+fn indentation(width: usize, tabs: bool, origin: IndentationOrigin) -> Indentation {
+    Indentation {
+        width,
+        tabs,
+        origin,
+    }
+}
+
+#[test]
+fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
+    use retrowork_editor::COMMAND_SAVE;
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    let project = directory.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let (main, notes) = (project.join("main.rs"), project.join("notes.txt"));
+    fs::write(&main, "fn main() {}\n").unwrap();
+    fs::write(&notes, "notes\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .user_settings(&settings)
+        .build();
+
+    // Defaults: four spaces and the theme's monospace font.
+    let main_id = open_source(&mut platform, &main);
+    let style = style_of(&platform, main_id);
+    assert_eq!(style, retrowork_platform::SourceStyle::default());
+
+    // A saved settings file applies to the open document at once.
+    fs::write(
+        &settings,
+        "[editor]\nfont-family = \"Fira Code\"\nfont-size = 16\ntab-width = 2\ninsert-spaces = false\n",
+    )
+    .unwrap();
+    settle(&mut platform, "the settings apply", |p| {
+        style_of(p, main_id).font_size == 16
+    });
+    let style = style_of(&platform, main_id);
+    assert_eq!(style.font_family, "Fira Code");
+    assert_eq!(
+        style.indentation,
+        indentation(2, true, IndentationOrigin::Settings)
+    );
+
+    // An out-of-range value rejects the file and the last valid values stay.
+    fs::write(&settings, "[editor]\nfont-size = 3\ntab-width = 40\n").unwrap();
+    settle(&mut platform, "the values are refused", |p| {
+        p.settings().problems().len() == 2
+    });
+    let reasons: Vec<_> = platform
+        .settings()
+        .problems()
+        .into_iter()
+        .map(|problem| problem.reason)
+        .collect();
+    assert!(
+        reasons.iter().any(|r| r.contains("between 6 and 72")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|r| r.contains("between 1 and 16")),
+        "{reasons:?}"
+    );
+    assert_eq!(style_of(&platform, main_id).font_size, 16);
+
+    // rustfmt.toml decides for Rust files, .editorconfig for all files, and
+    // each part left open comes from the next source.
+    fs::write(&settings, "[editor]\ntab-width = 3\n").unwrap();
+    fs::write(project.join("rustfmt.toml"), "hard_tabs = false\n").unwrap();
+    fs::write(
+        project.join(".editorconfig"),
+        "root = true\n[*]\nindent_size = 8\n",
+    )
+    .unwrap();
+    let notes_id = open_source(&mut platform, &notes);
+    let other = project.join("other.rs");
+    fs::write(&other, "").unwrap();
+    let other_id = open_source(&mut platform, &other);
+    assert_eq!(
+        style_of(&platform, notes_id).indentation,
+        indentation(8, false, IndentationOrigin::EditorConfig)
+    );
+    assert_eq!(
+        style_of(&platform, other_id).indentation,
+        indentation(8, false, IndentationOrigin::Rustfmt)
+    );
+    // The first document read its files before they existed, and keeps that
+    // until an indentation file is saved or it loads again.
+    settle(&mut platform, "settings apply", |p| {
+        style_of(p, main_id).indentation.width == 3
+    });
+    assert_eq!(
+        style_of(&platform, main_id).indentation.origin,
+        IndentationOrigin::Settings
+    );
+
+    // Saving an indentation file in the editor makes every document read them again.
+    let config_id = open_source(&mut platform, &project.join(".editorconfig"));
+    replace_text(
+        &mut platform,
+        config_id,
+        "root = true\n[*]\nindent_size = 5\n",
+    );
+    platform.activate_document(config_id);
+    execute(&mut platform, COMMAND_SAVE).unwrap();
+    settle(&mut platform, "the new width reaches every document", |p| {
+        [main_id, notes_id, other_id]
+            .iter()
+            .all(|id| style_of(p, *id).indentation.width == 5)
+    });
+    assert_eq!(
+        style_of(&platform, main_id).indentation.origin,
+        IndentationOrigin::Rustfmt
+    );
+
+    // A file that cannot be read is reported once and the settings apply.
+    fs::write(project.join("rustfmt.toml"), "hard_tabs = [").unwrap();
+    let broken = project.join("broken.rs");
+    fs::write(&broken, "").unwrap();
+    let broken_id = open_source(&mut platform, &broken);
+    assert!(output_mentions(&platform, "Ignoring"));
+    assert_eq!(
+        style_of(&platform, broken_id).indentation.origin,
+        IndentationOrigin::EditorConfig
+    );
+    let _ = style_of(&platform, broken_id);
+    let reported = platform
+        .shell()
+        .output()
+        .lines()
+        .iter()
+        .filter(|line| line.text.contains("Ignoring"))
+        .count();
+    assert_eq!(reported, 1);
 }

@@ -2,7 +2,7 @@
 
 use super::*;
 use gpui::component::{
-    Disableable as _,
+    ActiveTheme as _, Disableable as _,
     button::Button,
     menu::{DropdownMenu as _, PopupMenuItem},
 };
@@ -567,8 +567,9 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_status_bar(&self) -> impl IntoElement {
+    fn render_status_bar(&self, cx: &App) -> impl IntoElement {
         let status = self.platform.shell().status().to_owned();
+        let theme = cx.theme().mode.name();
         let modules = self.platform.modules();
         let active = modules.iter().filter(|module| module.is_active()).count();
         let modules = if active == modules.len() {
@@ -600,8 +601,9 @@ impl Workbench {
                     .flex_none()
                     .pl_3()
                     .text_color(text_muted())
-                    .child(modules.clone())
-                    .child(Probe::new("status.modules", Role::Text, modules).element(&self.frame)),
+                    .child(format!("{modules} · {theme} theme"))
+                    .child(Probe::new("status.modules", Role::Text, modules).element(&self.frame))
+                    .child(Probe::new("status.theme", Role::Text, theme).element(&self.frame)),
             )
     }
 }
@@ -614,6 +616,7 @@ impl Focusable for Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use_theme(cx);
         // The popup is placed under its title, whose position the previous
         // frame recorded.
         let menu_left = {
@@ -715,7 +718,7 @@ impl Render for Workbench {
                         ),
                 ),
             )
-            .child(self.render_status_bar())
+            .child(self.render_status_bar(cx))
             .children(self.render_open_menu(menu_left, cx))
             .when(self.automation_enabled, |element| {
                 element.child(crate::semantics::frame_marker(&self.frame))
