@@ -1,0 +1,882 @@
+//! Settings through the public API: how a module registers them, how the
+//! files are layered and checked, and how changes reach a running platform.
+
+use std::{
+    cell::RefCell,
+    fs,
+    path::Path,
+    rc::Rc,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use retrowork_platform::{
+    ActivationContext, ActivationError, INBOX_CAPACITY, Module, ModuleManifest, ModuleState,
+    PersistedState, Platform, Setting, SettingDefinition, SettingEntry, SettingSource, StateStore,
+    core::SETTING_RESTORE_DOCUMENTS,
+    settings::{MAX_SETTINGS_BYTES, PROJECT_SETTINGS_FILE},
+    state::{PersistedDocument, STATE_SCHEMA_VERSION},
+};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+type Activate = Box<dyn Fn(&mut ActivationContext<'_>) -> Result<(), ActivationError>>;
+
+struct TestModule {
+    id: &'static str,
+    activate: Activate,
+}
+
+impl Module for TestModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(self.id, self.id, Version::new(1, 0, 0))
+    }
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        (self.activate)(cx)
+    }
+}
+
+fn module(
+    id: &'static str,
+    activate: impl Fn(&mut ActivationContext<'_>) -> Result<(), ActivationError> + 'static,
+) -> TestModule {
+    TestModule {
+        id,
+        activate: Box::new(activate),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Mode {
+    Fast,
+    Thorough,
+}
+
+/// The handles a sample module registers.
+#[derive(Default)]
+struct Handles {
+    limit: Option<Setting<u32>>,
+    mode: Option<Setting<Mode>>,
+    program: Option<Setting<String>>,
+}
+
+/// A module with a checked number, an enumeration, a text that needs a
+/// restart and a user-only text, and the handles it got.
+fn sample() -> (TestModule, Rc<RefCell<Handles>>) {
+    let handles = Rc::new(RefCell::new(Handles::default()));
+    let kept = Rc::clone(&handles);
+    let module = module("sample", move |cx| {
+        let limit = cx.setting(
+            SettingDefinition::new("sample.limit", 200, "Most results shown.").check(|value| {
+                if (1..=1000).contains(value) {
+                    Ok(())
+                } else {
+                    Err("must be between 1 and 1000".into())
+                }
+            }),
+        )?;
+        let mode = cx.setting(SettingDefinition::new(
+            "sample.mode",
+            Mode::Fast,
+            "How hard to look.",
+        ))?;
+        let program = cx.setting(
+            SettingDefinition::new("tools.program", "tool".to_owned(), "Program to start.")
+                .restart_required(),
+        )?;
+        cx.setting(
+            SettingDefinition::new("tools.editor", "vi".to_owned(), "Editor to start.").user_only(),
+        )?;
+        *kept.borrow_mut() = Handles {
+            limit: Some(limit),
+            mode: Some(mode),
+            program: Some(program),
+        };
+        Ok(())
+    });
+    (module, handles)
+}
+
+struct Fixture {
+    folder: tempfile::TempDir,
+    platform: Platform,
+    handles: Rc<RefCell<Handles>>,
+}
+
+impl Fixture {
+    /// Starts a platform whose user file has `user` (none if `None`).
+    fn start(user: Option<&str>) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir_all(folder.path().join("config")).unwrap();
+        fs::create_dir_all(folder.path().join("project/.retrowork")).unwrap();
+        if let Some(text) = user {
+            fs::write(folder.path().join("config/settings.toml"), text).unwrap();
+        }
+        Self::launch(folder)
+    }
+
+    /// Starts a platform on the files of `folder`, as far as they exist.
+    fn launch(folder: tempfile::TempDir) -> Self {
+        let (sample, handles) = sample();
+        let platform = Platform::builder()
+            .module(sample)
+            .user_settings(folder.path().join("config/settings.toml"))
+            .build();
+        Self {
+            folder,
+            platform,
+            handles,
+        }
+    }
+
+    fn user_file(&self) -> std::path::PathBuf {
+        self.folder.path().join("config/settings.toml")
+    }
+
+    fn project(&self) -> std::path::PathBuf {
+        self.folder.path().join("project")
+    }
+
+    fn project_file(&self) -> std::path::PathBuf {
+        self.project().join(PROJECT_SETTINGS_FILE)
+    }
+
+    fn open_project(&mut self) {
+        let settings = self.platform.settings();
+        settings.set_project(Some(&self.project()), self.platform.shell_mut());
+    }
+
+    fn limit(&self) -> u32 {
+        self.handles.borrow().limit.as_ref().unwrap().get()
+    }
+
+    fn entry(&self, key: &str) -> SettingEntry {
+        (self.platform.settings().entries().into_iter())
+            .find(|entry| entry.key == key)
+            .unwrap_or_else(|| panic!("no setting {key}"))
+    }
+
+    fn output(&self) -> String {
+        let lines = self.platform.shell().output().lines();
+        lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Pumps the platform until `done` holds, as a front end does when the
+    /// watcher wakes it.
+    fn pump_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(self) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            self.platform.wait(Duration::from_millis(50));
+            self.platform.pump();
+        }
+    }
+}
+
+#[test]
+fn defaults_apply_without_files_and_are_documented() {
+    let fixture = Fixture::start(None);
+    assert_eq!(fixture.limit(), 200);
+    let entries = fixture.platform.settings().entries();
+    let keys: Vec<_> = entries.iter().map(|entry| entry.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "sample.limit",
+            "sample.mode",
+            "tools.editor",
+            "tools.program",
+            SETTING_RESTORE_DOCUMENTS
+        ]
+    );
+    let limit = fixture.entry("sample.limit");
+    assert_eq!(limit.owner.as_str(), "sample");
+    assert_eq!(limit.description, "Most results shown.");
+    assert_eq!(
+        (limit.value.as_str(), limit.default.as_str()),
+        ("200", "200")
+    );
+    assert_eq!(limit.source, SettingSource::Default);
+    assert!(!limit.restart_required && limit.pending.is_none());
+    assert_eq!(fixture.entry("sample.mode").value, "\"fast\"");
+    let program = fixture.entry("tools.program");
+    assert!(program.restart_required && program.user_only);
+    let editor = fixture.entry("tools.editor");
+    assert!(!editor.restart_required && editor.user_only);
+    assert!(fixture.platform.settings().problems().is_empty());
+    assert_eq!(
+        fixture.platform.settings().file(SettingSource::User),
+        Some(fixture.user_file())
+    );
+    assert_eq!(
+        fixture.platform.settings().file(SettingSource::Project),
+        None
+    );
+    assert_eq!(
+        fixture.platform.settings().file(SettingSource::Default),
+        None
+    );
+}
+
+#[test]
+fn project_file_overrides_user_file_which_overrides_defaults() {
+    let mut fixture = Fixture::start(Some("[sample]\nlimit = 50\nmode = \"thorough\"\n"));
+    assert_eq!(fixture.limit(), 50);
+    assert_eq!(fixture.entry("sample.limit").source, SettingSource::User);
+    assert_eq!(
+        fixture.handles.borrow().mode.as_ref().unwrap().get(),
+        Mode::Thorough
+    );
+
+    fs::write(fixture.project_file(), "# shared\n[sample]\nlimit = 7\n").unwrap();
+    fixture.open_project();
+    assert_eq!(fixture.limit(), 7);
+    let limit = fixture.entry("sample.limit");
+    assert_eq!(
+        (limit.value.as_str(), limit.source),
+        ("7", SettingSource::Project)
+    );
+    // A value the project leaves alone still comes from the user file.
+    assert_eq!(fixture.entry("sample.mode").source, SettingSource::User);
+    assert_eq!(
+        fixture.platform.settings().file(SettingSource::Project),
+        Some(fixture.project_file())
+    );
+
+    // Opening the same project again reads nothing new.
+    let revision = fixture.platform.settings().revision();
+    fixture.open_project();
+    assert_eq!(fixture.platform.settings().revision(), revision);
+
+    let settings = fixture.platform.settings();
+    settings.set_project(None, fixture.platform.shell_mut());
+    assert_eq!(fixture.limit(), 50);
+    assert_eq!(settings.file(SettingSource::Project), None);
+}
+
+#[test]
+fn an_invalid_file_is_rejected_whole_and_reports_file_key_and_reason() {
+    let mut fixture = Fixture::start(Some(
+        "[sample]\nlimit = 5000\nmode = \"fast\"\ncolour = \"red\"\n[other]\nkey = 1\n",
+    ));
+    // Start-up went on; the file's valid mode is not applied either.
+    assert!((fixture.platform.modules().iter()).all(|report| report.state == ModuleState::Active));
+    assert_eq!(fixture.limit(), 200);
+    assert_eq!(fixture.entry("sample.mode").source, SettingSource::Default);
+    let problems: Vec<_> = fixture
+        .platform
+        .settings()
+        .problems()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let file = fixture.user_file().display().to_string();
+    assert_eq!(
+        problems,
+        [
+            format!("{file}: other.key: unknown setting"),
+            format!("{file}: sample.colour: unknown setting"),
+            format!("{file}: sample.limit: must be between 1 and 1000"),
+        ]
+    );
+    let output = fixture.output();
+    assert!(
+        output.contains(&format!(
+            "Settings file not applied: {file}: sample.limit: must be between 1 and 1000"
+        )),
+        "{output}"
+    );
+    assert!(output.contains("The last valid settings of"), "{output}");
+
+    // A valid project file applies while the user file stays rejected.
+    fs::write(fixture.project_file(), "[sample]\nlimit = 9\n").unwrap();
+    fixture.open_project();
+    assert_eq!(fixture.limit(), 9);
+    assert_eq!(fixture.platform.settings().problems().len(), 3);
+}
+
+#[test]
+fn the_last_valid_values_stay_when_a_file_becomes_invalid() {
+    let mut fixture = Fixture::start(None);
+    fs::write(fixture.project_file(), "[sample]\nlimit = 40\n").unwrap();
+    fixture.open_project();
+    assert_eq!(fixture.limit(), 40);
+    let settings = fixture.platform.settings();
+    let project = fixture.project_file().display().to_string();
+    for (text, problem) in [
+        (
+            "[sample]\nlimit = \"many\"\n",
+            format!("{project}: sample.limit: invalid type: string \"many\", expected u32"),
+        ),
+        (
+            "[sample]\nlimit = 3\nmode = \"slow\"\n",
+            format!(
+                "{project}: sample.mode: unknown variant `slow`, expected `fast` or `thorough`"
+            ),
+        ),
+        (
+            "[sample]\nlimit = 3\n\nlimit = = 4\n",
+            format!("{project}: line 4: invalid string\nexpected `\"`, `'`"),
+        ),
+        (
+            "limit = 3\n",
+            format!(
+                "{project}: limit: unknown setting; write settings as `name = value` inside their `[section]` table"
+            ),
+        ),
+        (
+            "[tools]\nprogram = \"other\"\n",
+            format!(
+                "{project}: tools.program: needs a restart and is read before a project opens, so it can be set only in the user settings file"
+            ),
+        ),
+        (
+            "[tools]\neditor = \"other\"\n",
+            format!("{project}: tools.editor: can be set only in the user settings file"),
+        ),
+    ] {
+        fs::write(fixture.project_file(), text).unwrap();
+        settings.reload(fixture.platform.shell_mut());
+        assert_eq!(fixture.limit(), 40, "{text}");
+        let problems: Vec<_> = settings
+            .problems()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+        assert!(problems[0].starts_with(&problem), "{text}: {problems:?}");
+        assert_eq!(fixture.entry("sample.limit").source, SettingSource::Project);
+    }
+
+    // The same problem is reported once, however often the file is read.
+    let reports = fixture
+        .output()
+        .matches("tools.editor: can be set only")
+        .count();
+    settings.reload(fixture.platform.shell_mut());
+    assert_eq!(
+        fixture
+            .output()
+            .matches("tools.editor: can be set only")
+            .count(),
+        reports
+    );
+
+    // Fixing the file applies it and clears the problems.
+    fs::write(fixture.project_file(), "[sample]\nlimit = 41\n").unwrap();
+    settings.reload(fixture.platform.shell_mut());
+    assert_eq!(fixture.limit(), 41);
+    assert!(settings.problems().is_empty());
+    assert!(
+        fixture
+            .output()
+            .contains(&format!("Settings applied from {project}"))
+    );
+
+    // Removing the file returns to the user values and the defaults.
+    fs::remove_file(fixture.project_file()).unwrap();
+    settings.reload(fixture.platform.shell_mut());
+    assert_eq!(fixture.limit(), 200);
+}
+
+#[test]
+fn oversized_and_unreadable_files_are_rejected() {
+    let mut fixture = Fixture::start(Some("[sample]\nlimit = 60\n"));
+    let settings = fixture.platform.settings();
+    let mut large = String::from("[sample]\nlimit = 61\n");
+    large.push_str(&"#".repeat(MAX_SETTINGS_BYTES as usize));
+    fs::write(fixture.user_file(), large).unwrap();
+    settings.reload(fixture.platform.shell_mut());
+    assert_eq!(fixture.limit(), 60);
+    assert_eq!(
+        settings.problems()[0].to_string(),
+        format!("{}: is larger than 1024 KiB", fixture.user_file().display())
+    );
+
+    fs::remove_file(fixture.user_file()).unwrap();
+    fs::create_dir(fixture.user_file()).unwrap();
+    settings.reload(fixture.platform.shell_mut());
+    assert_eq!(fixture.limit(), 60);
+    let problem = &settings.problems()[0];
+    assert_eq!(
+        (problem.file.as_path(), problem.key.as_deref()),
+        (fixture.user_file().as_path(), None)
+    );
+    assert!(problem.reason.starts_with("cannot be read:"), "{problem}");
+}
+
+#[test]
+fn edits_to_the_files_apply_while_running() {
+    let mut fixture = Fixture::start(None);
+    fixture.open_project();
+    fs::write(fixture.user_file(), "[sample]\nlimit = 11\n").unwrap();
+    fixture.pump_until("the user file", |fixture| fixture.limit() == 11);
+    assert_eq!(fixture.entry("sample.limit").source, SettingSource::User);
+
+    // Editors often save by renaming a new file over the old one.
+    let replacement = fixture.project().join(".retrowork/settings.toml.new");
+    fs::write(&replacement, "[sample]\nlimit = 12\n").unwrap();
+    fs::rename(&replacement, fixture.project_file()).unwrap();
+    fixture.pump_until("the project file", |fixture| fixture.limit() == 12);
+    assert_eq!(fixture.entry("sample.limit").source, SettingSource::Project);
+
+    fs::write(fixture.project_file(), "[sample]\nlimit = 0\n").unwrap();
+    fixture.pump_until("the rejection", |fixture| {
+        !fixture.platform.settings().problems().is_empty()
+    });
+    assert_eq!(fixture.limit(), 12);
+
+    fs::remove_file(fixture.project_file()).unwrap();
+    fixture.pump_until("the removal", |fixture| fixture.limit() == 11);
+    assert!(fixture.platform.settings().problems().is_empty());
+}
+
+#[test]
+fn settings_that_need_a_restart_keep_their_start_up_value() {
+    let mut fixture = Fixture::start(Some("[tools]\nprogram = \"first\"\n"));
+    let program = || fixture.handles.borrow().program.as_ref().unwrap().get();
+    assert_eq!(program(), "first");
+    fs::write(fixture.user_file(), "[tools]\nprogram = \"second\"\n").unwrap();
+    let settings = fixture.platform.settings();
+    settings.reload(fixture.platform.shell_mut());
+    let program = || fixture.handles.borrow().program.as_ref().unwrap().get();
+    assert_eq!(program(), "first");
+    let entry = fixture.entry("tools.program");
+    assert_eq!(entry.value, "\"first\"");
+    assert_eq!(entry.source, SettingSource::User);
+    assert_eq!(entry.pending.as_deref(), Some("\"second\""));
+}
+
+#[test]
+fn create_file_writes_a_documented_template_once() {
+    let mut fixture = Fixture::start(None);
+    let settings = fixture.platform.settings();
+    assert_eq!(
+        settings.create_file(SettingSource::Project, fixture.platform.shell_mut()),
+        Err("no project is open".into())
+    );
+    assert_eq!(
+        settings.create_file(SettingSource::Default, fixture.platform.shell_mut()),
+        Err("no user settings file is configured".into())
+    );
+
+    fs::remove_dir(fixture.folder.path().join("config")).unwrap();
+    let file = settings
+        .create_file(SettingSource::User, fixture.platform.shell_mut())
+        .unwrap();
+    assert_eq!(file, fixture.user_file());
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("# RetroWork user settings."), "{text}");
+    for part in [
+        "# [sample]\n# Most results shown.\n# limit = 200\n",
+        "# How hard to look.\n# mode = \"fast\"\n",
+        "# [tools]\n# Editor to start.\n# editor = \"vi\"\n# Program to start.\n# Takes effect after a restart.\n# program = \"tool\"\n",
+        "# Do not put passwords, tokens or other secrets here.",
+    ] {
+        assert!(text.contains(part), "{part:?} in\n{text}");
+    }
+    // A template changes nothing until a line is uncommented.
+    settings.reload(fixture.platform.shell_mut());
+    assert!(settings.problems().is_empty());
+    assert_eq!(fixture.limit(), 200);
+
+    // The new folder is watched.
+    fs::write(&file, "[sample]\nlimit = 3\n").unwrap();
+    fixture.pump_until("the created file", |fixture| fixture.limit() == 3);
+    let settings = fixture.platform.settings();
+    assert_eq!(
+        settings.create_file(SettingSource::User, fixture.platform.shell_mut()),
+        Ok(file.clone())
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "[sample]\nlimit = 3\n");
+
+    fixture.open_project();
+    let project = settings
+        .create_file(SettingSource::Project, fixture.platform.shell_mut())
+        .unwrap();
+    let text = fs::read_to_string(project).unwrap();
+    assert!(text.starts_with("# RetroWork project settings"), "{text}");
+    assert!(
+        !text.contains("[tools]"),
+        "user-only settings and those that need a restart are left out: {text}"
+    );
+    assert!(!text.contains(SETTING_RESTORE_DOCUMENTS), "{text}");
+
+    fs::remove_dir_all(fixture.project()).unwrap();
+    fs::write(fixture.project(), "not a folder").unwrap();
+    let error = settings
+        .create_file(SettingSource::Project, fixture.platform.shell_mut())
+        .unwrap_err();
+    assert!(error.starts_with("cannot create"), "{error}");
+}
+
+#[test]
+fn registration_rejects_bad_definitions_and_leaves_nothing_behind() {
+    fn rejects(
+        definition: impl Fn(&mut ActivationContext<'_>) -> Result<(), ActivationError> + 'static,
+    ) -> String {
+        let platform = Platform::builder()
+            .module(module("first", |cx| {
+                cx.setting(SettingDefinition::new("shared.key", 1, "Taken."))
+                    .map(drop)
+            }))
+            .module(module("second", definition))
+            .build();
+        assert_eq!(
+            (platform.settings().entries().iter())
+                .filter(|entry| entry.owner.as_str() == "second")
+                .count(),
+            0
+        );
+        match &platform.modules()[2].state {
+            ModuleState::Rejected(reason) => reason.to_string(),
+            other => panic!("second module is {other:?}"),
+        }
+    }
+    for (key, reason) in [
+        ("nosection", "is not `section.name`"),
+        ("Upper.case", "is not `section.name`"),
+        ("a.b.c", "is not `section.name`"),
+        ("a.-b", "is not `section.name`"),
+        ("shared.key", "setting `shared.key` is already registered"),
+    ] {
+        let rejected = rejects(move |cx| {
+            cx.setting(SettingDefinition::new(key, 1, "Some."))
+                .map(drop)
+        });
+        assert!(rejected.contains(reason), "{key}: {rejected}");
+    }
+    let rejected = rejects(|cx| cx.setting(SettingDefinition::new("a.b", 1, " ")).map(drop));
+    assert!(rejected.contains("has no description"), "{rejected}");
+    let rejected = rejects(|cx| {
+        cx.setting(SettingDefinition::new("a.b", (), "Nothing."))
+            .map(drop)
+    });
+    assert!(rejected.contains("is not a TOML value"), "{rejected}");
+    let rejected = rejects(|cx| {
+        cx.setting(
+            SettingDefinition::new("a.b", 0, "Positive.").check(|value| {
+                if *value > 0 {
+                    Ok(())
+                } else {
+                    Err("must be positive".into())
+                }
+            }),
+        )
+        .map(drop)
+    });
+    assert!(
+        rejected.contains("is refused: must be positive"),
+        "{rejected}"
+    );
+    let rejected = rejects(|cx| {
+        cx.setting(SettingDefinition::new("a.b", 1, "Once."))?;
+        cx.setting(SettingDefinition::new("a.b", 1, "Twice."))
+            .map(drop)
+    });
+    assert!(rejected.contains("duplicate"), "{rejected}");
+    // A module that fails after registering leaves no setting behind.
+    let rejected = rejects(|cx| {
+        cx.setting(SettingDefinition::new("a.b", 1, "Kept only on success."))?;
+        Err(ActivationError::new("later failure"))
+    });
+    assert!(rejected.contains("later failure"), "{rejected}");
+}
+
+#[test]
+fn restore_documents_off_opens_no_saved_documents() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = StateStore::new(folder.path().join("state.json"));
+    let mut saved = PersistedState {
+        schema: STATE_SCHEMA_VERSION,
+        ..PersistedState::default()
+    };
+    saved.documents.push(PersistedDocument {
+        kind: "missing.kind".into(),
+        resource: "r".into(),
+        state: None,
+    });
+    store.save(&saved).unwrap();
+    let user = folder.path().join("settings.toml");
+
+    let platform = Platform::builder()
+        .state_store(StateStore::new(folder.path().join("state.json")))
+        .user_settings(&user)
+        .build();
+    assert!(
+        platform
+            .shell()
+            .output()
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("missing.kind"))
+    );
+
+    fs::write(&user, "[workbench]\nrestore-documents = false\n").unwrap();
+    let platform = Platform::builder()
+        .state_store(StateStore::new(folder.path().join("state.json")))
+        .user_settings(&user)
+        .build();
+    assert!(
+        !platform
+            .shell()
+            .output()
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("missing.kind"))
+    );
+    let trace = platform.shell().trace().since(0);
+    assert!(
+        trace
+            .iter()
+            .any(|event| event.kind == "state.documents_skipped")
+    );
+    assert_eq!(
+        (platform.settings().entries().into_iter())
+            .find(|entry| entry.key == SETTING_RESTORE_DOCUMENTS)
+            .map(|entry| (entry.value, entry.source)),
+        Some(("false".to_owned(), SettingSource::User))
+    );
+}
+
+#[test]
+fn a_relative_user_file_is_watched_by_its_absolute_path() {
+    let platform = Platform::builder()
+        .user_settings(Path::new("relative/settings.toml"))
+        .build();
+    let file = platform.settings().file(SettingSource::User).unwrap();
+    assert!(file.is_absolute() && file.ends_with("relative/settings.toml"));
+}
+
+impl Fixture {
+    /// Pumps until no completion arrives for a while and returns how many
+    /// rounds that took. Fails if work never stops.
+    fn settle(&mut self) -> usize {
+        for round in 0..20 {
+            if !self.platform.wait(Duration::from_millis(300)) {
+                return round;
+            }
+            self.platform.pump();
+        }
+        panic!("settings reads never stopped");
+    }
+
+    fn applied(&self) -> usize {
+        (self.platform.shell().trace().since(0).iter())
+            .filter(|event| event.kind == "settings.applied")
+            .count()
+    }
+}
+
+#[test]
+fn reading_a_changed_file_causes_no_further_reads() {
+    let mut fixture = Fixture::start(None);
+    fs::write(fixture.user_file(), "[sample]\nlimit = 21\n").unwrap();
+    fixture.pump_until("the edit", |fixture| fixture.limit() == 21);
+    fixture.settle();
+    let applied = fixture.applied();
+    let revision = fixture.platform.settings().revision();
+    // Reading opens the file; that alone must not queue another read.
+    fixture
+        .platform
+        .settings()
+        .reload(fixture.platform.shell_mut());
+    assert_eq!(fixture.settle(), 0, "a read queued another read");
+    assert_eq!(fixture.applied(), applied);
+    assert_eq!(fixture.platform.settings().revision(), revision);
+    assert_eq!(fixture.limit(), 21);
+}
+
+#[test]
+fn folders_created_or_recreated_while_running_are_followed() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir(folder.path().join("project")).unwrap();
+    let mut fixture = Fixture::launch(folder);
+    let config = fixture.folder.path().join("config");
+
+    // A fresh profile: the folder and the file appear while running.
+    fs::create_dir_all(config.join("unused")).unwrap();
+    fs::write(fixture.user_file(), "[sample]\nlimit = 31\n").unwrap();
+    fixture.pump_until("the new user folder", |fixture| fixture.limit() == 31);
+    fs::remove_dir_all(&config).unwrap();
+    fixture.pump_until("the removed user folder", |fixture| fixture.limit() == 200);
+    fs::create_dir(&config).unwrap();
+    fs::write(fixture.user_file(), "[sample]\nlimit = 32\n").unwrap();
+    fixture.pump_until("the recreated user folder", |fixture| fixture.limit() == 32);
+
+    // The project has no `.retrowork` folder yet.
+    fixture.open_project();
+    let retrowork = fixture.project().join(".retrowork");
+    fs::create_dir(&retrowork).unwrap();
+    fs::write(fixture.project_file(), "[sample]\nlimit = 33\n").unwrap();
+    fixture.pump_until("the new project folder", |fixture| fixture.limit() == 33);
+    fs::remove_dir_all(&retrowork).unwrap();
+    fixture.pump_until("the removed project folder", |fixture| {
+        fixture.limit() == 32
+    });
+    fs::create_dir(&retrowork).unwrap();
+    fs::write(fixture.project_file(), "[sample]\nlimit = 34\n").unwrap();
+    fixture.pump_until("the recreated project folder", |fixture| {
+        fixture.limit() == 34
+    });
+    assert_eq!(fixture.entry("sample.limit").source, SettingSource::Project);
+}
+
+#[test]
+fn a_save_while_the_inbox_is_full_is_applied_once_it_drains() {
+    let mut fixture = Fixture::start(None);
+    let inbox = fixture.platform.services().inbox().clone();
+    for _ in 0..INBOX_CAPACITY {
+        assert!(inbox.try_post(Box::new(|_| {})).is_ok());
+    }
+    fs::write(fixture.user_file(), "[sample]\nlimit = 41\n").unwrap();
+    // Let the watcher see the save while there is no room.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fixture.limit(), 200);
+    fixture.pump_until("the save", |fixture| fixture.limit() == 41);
+}
+
+#[test]
+fn settings_that_need_a_restart_take_effect_at_the_next_start_and_not_from_projects() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir_all(folder.path().join("config")).unwrap();
+    fs::create_dir_all(folder.path().join("project/.retrowork")).unwrap();
+    let project_text = "[tools]\nprogram = \"from-project\"\n";
+    fs::write(
+        folder.path().join("project/.retrowork/settings.toml"),
+        project_text,
+    )
+    .unwrap();
+    let program = |fixture: &Fixture| fixture.handles.borrow().program.as_ref().unwrap().get();
+    let rejected = |fixture: &Fixture| {
+        let problems = fixture.platform.settings().problems();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].file, fixture.project_file());
+        assert_eq!(problems[0].key.as_deref(), Some("tools.program"));
+        assert!(
+            problems[0].reason.contains("needs a restart"),
+            "{}",
+            problems[0]
+        );
+    };
+
+    let mut first = Fixture::launch(folder);
+    first.open_project();
+    rejected(&first);
+    assert_eq!(program(&first), "tool");
+    fs::write(first.user_file(), "[tools]\nprogram = \"second\"\n").unwrap();
+    first.platform.settings().reload(first.platform.shell_mut());
+    assert_eq!(program(&first), "tool");
+    assert_eq!(
+        first.entry("tools.program").pending.as_deref(),
+        Some("\"second\"")
+    );
+
+    let Fixture {
+        folder, platform, ..
+    } = first;
+    drop(platform);
+    let mut second = Fixture::launch(folder);
+    second.open_project();
+    rejected(&second);
+    assert_eq!(program(&second), "second");
+    let entry = second.entry("tools.program");
+    assert_eq!((entry.source, entry.pending), (SettingSource::User, None));
+}
+
+#[test]
+fn a_fifo_as_settings_file_does_not_block_start_up() {
+    let folder = tempfile::tempdir().unwrap();
+    let fifo = folder.path().join("settings.toml");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let started = fifo.clone();
+    std::thread::spawn(move || {
+        let platform = Platform::builder().user_settings(&started).build();
+        let restore = (platform.settings().entries().into_iter())
+            .find(|entry| entry.key == SETTING_RESTORE_DOCUMENTS)
+            .map(|entry| entry.source);
+        let _ = sender.send((platform.settings().problems(), restore));
+    });
+    let (problems, restore) = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("start-up returned");
+    assert_eq!(restore, Some(SettingSource::Default));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(
+        problems[0].to_string(),
+        format!(
+            "{}: cannot be read: it is not a regular file",
+            fifo.display()
+        )
+    );
+}
+
+#[test]
+fn edits_made_just_after_start_or_a_project_switch_are_applied() {
+    // Start-up has placed the watches when it returns.
+    let mut fixture = Fixture::start(None);
+    fs::write(fixture.user_file(), "[sample]\nlimit = 51\n").unwrap();
+    fixture.pump_until("the edit after start-up", |fixture| fixture.limit() == 51);
+
+    fixture.open_project();
+    fs::write(fixture.project_file(), "[sample]\nlimit = 52\n").unwrap();
+    fixture.pump_until("the edit after the switch", |fixture| fixture.limit() == 52);
+
+    // The user file stays watched across switches.
+    fs::write(fixture.user_file(), "[sample]\nlimit = 53\n").unwrap();
+    let settings = fixture.platform.settings();
+    settings.set_project(None, fixture.platform.shell_mut());
+    fixture.pump_until("the user edit around a switch", |fixture| {
+        fixture.limit() == 53
+    });
+    fixture.open_project();
+    fixture.settle();
+    fs::remove_file(fixture.project_file()).unwrap();
+    fs::write(fixture.user_file(), "[sample]\nlimit = 54\n").unwrap();
+    fixture.pump_until("the user edit after a switch", |fixture| {
+        fixture.limit() == 54
+    });
+}
+
+#[test]
+fn changing_watches_while_the_inbox_is_full_does_not_wait_for_it() {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut fixture = Fixture::start(None);
+        let inbox = fixture.platform.services().inbox().clone();
+        for _ in 0..INBOX_CAPACITY {
+            assert!(inbox.try_post(Box::new(|_| {})).is_ok());
+        }
+        fs::write(fixture.user_file(), "[sample]\nlimit = 61\n").unwrap();
+        // Let the watcher see the save and leave its read waiting for room.
+        std::thread::sleep(Duration::from_millis(500));
+        fixture.open_project();
+        let settings = fixture.platform.settings();
+        settings
+            .create_file(SettingSource::Project, fixture.platform.shell_mut())
+            .unwrap();
+        let _ = sender.send("watches changed");
+        fixture.pump_until("the save", |fixture| fixture.limit() == 61);
+        let _ = sender.send("save applied");
+    });
+    for step in ["watches changed", "save applied"] {
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(15)),
+            Ok(step),
+            "waited for: {step}"
+        );
+    }
+}

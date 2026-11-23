@@ -14,6 +14,7 @@
 
 pub mod automation;
 pub mod semantics;
+pub mod settings_view;
 mod theme;
 mod workbench;
 

@@ -2244,3 +2244,45 @@ fn a_change_that_cannot_be_stored_leaves_both_files_and_what_is_in_effect() {
             .contains("active-build = \"Slowest\"")
     );
 }
+
+#[test]
+fn the_active_project_provides_the_project_settings_file() {
+    use retrowork_platform::{SettingSource, settings::PROJECT_SETTINGS_FILE};
+    let first = project("echo first");
+    let second = project("echo second");
+    let mut platform = platform();
+    let project_file = |platform: &Platform| platform.settings().file(SettingSource::Project);
+    assert_eq!(project_file(&platform), None);
+    open(&mut platform, first.path());
+    let first_file = workspace(&platform)
+        .project()
+        .unwrap()
+        .root
+        .join(PROJECT_SETTINGS_FILE);
+    assert_eq!(project_file(&platform), Some(first_file.clone()));
+    open(&mut platform, second.path());
+    let second_file = workspace(&platform)
+        .project()
+        .unwrap()
+        .root
+        .join(PROJECT_SETTINGS_FILE);
+    assert_eq!(project_file(&platform), Some(second_file.clone()));
+
+    // Selecting an item of the other project makes it the active one.
+    platform
+        .view_event(&view(VIEW_TREE), ViewEvent::TreeSelect("p1/project".into()))
+        .unwrap();
+    assert_eq!(project_file(&platform), Some(first_file.clone()));
+    platform
+        .view_event(&view(VIEW_TREE), ViewEvent::TreeToggle("p2/project".into()))
+        .unwrap();
+    assert_eq!(project_file(&platform), Some(second_file));
+
+    // Opening a project that is already open activates it.
+    open(&mut platform, first.path());
+    assert_eq!(project_file(&platform), Some(first_file.clone()));
+
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    assert_eq!(project_file(&platform), None);
+}

@@ -252,6 +252,30 @@ Only the host drains the queue and installs its waker.
 
 Register a `CommandDefinition` through `ActivationContext::register_command`, adding its predicate with `available_when`. Identity, title, handler and availability commit together. The `command` convenience method remains available for commands without a predicate. Checks must be cheap and pure. The workbench shows the reason on unavailable controls, and command dispatch enforces it for shortcuts and queued calls too. Availability checks do not replace validation of arguments inside a handler.
 
+## Settings
+
+Register a setting with `ActivationContext::setting` and a
+`SettingDefinition`: a `section.name` key in lowercase letters, digits and
+hyphens, a typed default and a description. The type is anything `serde` can
+read from and write to TOML. `check` refuses values that have the right type
+but are not acceptable, with the reason; `restart_required` marks a setting
+that is read only at start-up, which also keeps it out of project files
+because start-up comes before any project opens; `user_only` keeps it out of
+project files. The
+returned `Setting<T>` reads the value in effect with `get`, so read it where
+the value is used and a saved change applies without a restart. A setting has
+its default while modules activate; the files are read once every module is
+active. Registration is staged like other contributions and is removed when
+the module stops. Do not register secrets or machine-local state as settings;
+keep them in the application's state folder.
+
+People write `name = value` inside the `[section]` table of the user file or of
+the active project's `.retrowork/settings.toml`. The project file overrides the
+user file, which overrides the default. A file with any unknown key, wrong
+type, refused value or syntax error is not applied at all; its last valid
+values stay in effect and the Output names the file, key and reason. File >
+Settings… lists every setting with its value, source and description.
+
 ## Logical projects and source documents
 
 Projects owns `.retrowork/project.toml`, Import/Open/Close, and multiple independent

@@ -56,11 +56,33 @@ struct ScopedView {
     owner: WeakEntity<Workbench>,
     frame: SharedFrame,
 }
+/// Records controls of one view from callbacks that run after
+/// [`ViewRenderer::render`] returns, such as the item renderers a component
+/// library calls while it lays out.
+#[derive(Clone)]
+pub struct Observer {
+    prefix: String,
+    frame: SharedFrame,
+}
+impl Observer {
+    /// Observes actual bounds and the control's state during layout.
+    pub fn observe(&self, mut control: Control) -> impl IntoElement + use<> {
+        control.id = format!("{}.{}", self.prefix, control.id);
+        control.element(&self.frame)
+    }
+}
+
 impl<E: Clone + std::fmt::Debug + PartialEq + 'static> ViewContext<'_, E> {
     /// Observes actual bounds and the declared control's state during layout.
-    pub fn observe(&self, mut control: Control) -> impl IntoElement + use<E> {
-        control.id = format!("{}.{}", self.raw.prefix, control.id);
-        control.element(&self.raw.frame)
+    pub fn observe(&self, control: Control) -> impl IntoElement + use<E> {
+        self.observer().observe(control)
+    }
+    /// An observer for controls drawn by callbacks that outlive this call.
+    pub fn observer(&self) -> Observer {
+        Observer {
+            prefix: self.raw.prefix.clone(),
+            frame: self.raw.frame.clone(),
+        }
     }
     /// Retains keyboard focus identity across frames of this view.
     pub fn focus_handle(&mut self, id: &str) -> FocusHandle {
@@ -207,13 +229,16 @@ impl ViewRenderers {
     }
 }
 
-/// Provides native rendering before UI plugins activate.
+/// Provides native rendering before UI plugins activate, and the Settings
+/// document.
 pub struct WorkbenchModule;
 impl Module for WorkbenchModule {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled(MODULE_ID, "Workbench", semver::Version::new(0, 1, 0))
     }
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        cx.provide(Rc::new(ViewRenderers::default()))
+        let renderers = Rc::new(ViewRenderers::default());
+        crate::settings_view::contribute(cx, &renderers)?;
+        cx.provide(renderers)
     }
 }

@@ -83,6 +83,22 @@ Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
 line.
 
+File > Settings… (`Ctrl+Alt+P`) lists every setting with its value in effect,
+where it came from (default, user file or project file) and what it does; type
+in its search field to filter. *Open User Settings File* and *Open Project
+Settings File* open the files in the editor, creating them with every setting
+described in comments. Settings are TOML: `result-limit = 50` inside
+`[file-finder]` sets `file-finder.result-limit`. The project's
+`.retrowork/settings.toml` overrides the user file
+(`$XDG_CONFIG_HOME/retrowork-demo/settings.toml`, or the file given with
+`--settings`), which overrides the defaults; with several projects open, the
+active one's file applies. Saved changes apply at once. A file with an unknown
+key or an invalid value is not applied; the Output and the Settings document
+name the file, key and reason, and the last valid values stay. Settings that
+are read only at start-up say so and can be set only in the user file, because
+they are read before any project opens. Settings files are shared configuration:
+keep secrets and machine-local values out of them.
+
 Every action uses the active *build configuration*. Cargo projects start with
 Debug and Release; the *Build Configuration* selector on the toolbar and the
 Run menu switch between them. A build configuration holds the Cargo profile
@@ -204,8 +220,8 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 
 | Path | Contents |
 |---|---|
-| `crates/platform` | Toolkit-independent kernel: modules, dependency validation, commands, contributions, view models, shell state, persistence, packages, process plugins. |
-| `crates/workbench` | GPUI presentation: the workbench window, the semantic element registry and the opt-in automation channel. |
+| `crates/platform` | Toolkit-independent kernel: modules, dependency validation, commands, contributions, view models, shell state, persistence, settings, packages, process plugins. |
+| `crates/workbench` | GPUI presentation: the workbench window, the Settings document, the semantic element registry and the opt-in automation channel. |
 | `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk and `open_source`. |
 | `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the Go menu and the Navigation view. |

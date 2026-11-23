@@ -119,6 +119,22 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "rust-configuration",
     },
+    Subject {
+        scenario: "settings-precedence-and-live-reload",
+        control: "dropped-typing-editing-settings",
+        checkpoints: &[
+            "settings-listed",
+            "settings-filtered",
+            "user-value-applied",
+            "project-value-applied",
+            "find-file-limited",
+            "invalid-file-rejected",
+            "restart-pending",
+            "active-project-followed",
+            "final",
+        ],
+        prefix: "settings",
+    },
 ];
 
 /// The parts of a checkpoint, by the suffix after its name.

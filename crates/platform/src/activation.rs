@@ -11,6 +11,7 @@ use std::{
     rc::Rc,
 };
 
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
@@ -24,7 +25,20 @@ use crate::{
     model::ViewProvider,
     module::{ActivationError, ModuleManifest},
     services::{Inbox, ModuleResource, Services},
+    settings::{Setting, SettingDefinition, Settings},
 };
+
+/// Removes a committed setting when its module stops.
+struct SettingRegistration {
+    settings: Rc<Settings>,
+    key: String,
+}
+
+impl ModuleResource for SettingRegistration {
+    fn shutdown(&self) {
+        self.settings.remove(&self.key);
+    }
+}
 
 /// An extension contributed to a point, with its contributor.
 pub struct ContributedExtension<'a> {
@@ -409,6 +423,34 @@ impl<'a> ActivationContext<'a> {
         self.staged
             .document_observers
             .push((self.manifest.id.clone(), observer));
+    }
+
+    /// Registers a typed setting and returns the handle that reads its value
+    /// in effect. Fails for a malformed or taken key, an empty description,
+    /// or a default that is not a TOML value or that its own check refuses.
+    pub fn setting<T>(
+        &mut self,
+        definition: SettingDefinition<T>,
+    ) -> Result<Setting<T>, ActivationError>
+    where
+        T: Clone + Serialize + DeserializeOwned + 'static,
+    {
+        let settings = self
+            .services
+            .get::<Settings>()
+            .expect("the platform registers the settings service");
+        let (key, commit, handle) = settings
+            .prepare(&self.manifest.id, definition)
+            .map_err(ActivationError::new)?;
+        self.stage_registration(
+            ModuleId::literal(CORE_MODULE_ID),
+            &format!("setting:{key}"),
+            move || {
+                commit();
+                Rc::new(SettingRegistration { settings, key })
+            },
+        )?;
+        Ok(handle)
     }
 
     /// Checks references between staged and existing contributions.

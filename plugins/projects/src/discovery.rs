@@ -255,7 +255,9 @@ impl ProjectWorkspace {
                     .map(|session| session.id);
                 if let Some(id) = existing {
                     state.activate(id).expect("the existing session was found");
+                    drop(state);
                     cx.shell.set_status("Project is already open");
+                    self.follow_project_settings(cx);
                     return;
                 }
                 let message = format!(

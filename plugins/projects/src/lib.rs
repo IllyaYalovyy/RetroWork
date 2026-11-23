@@ -59,7 +59,7 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, Dependency, MenuId, Module, ModuleId, ModuleManifest, Shell, TableColumn,
+    CommandId, Dependency, MenuId, Module, ModuleId, ModuleManifest, Settings, Shell, TableColumn,
     TableModel, TableRow, TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent,
     ViewEvent, ViewId, ViewLocation, ViewProvider,
     core::MENU_FILE,

@@ -66,6 +66,9 @@ const PICKER_ENTRY_PATIENCE: Duration = Duration::from_secs(5);
 /// How many times the path is typed before the chooser is reported as stuck.
 const PICKER_ATTEMPTS: u32 = 3;
 const WINDOW_SIZE: (u16, u16) = (1200, 780);
+/// The application's user settings file, relative to its working directory,
+/// where scenarios can change it as another program would.
+pub const USER_SETTINGS: &str = "config/settings.toml";
 const SERVER_SIZE: (u16, u16) = (1280, 860);
 
 fn text<T, E: std::fmt::Display>(result: Result<T, E>) -> Outcome<T> {
@@ -548,6 +551,9 @@ impl<'a> App<'a> {
             .arg(&setup.packages)
             .arg("--state-dir")
             .arg(state_dir)
+            // Never the settings of the person running the tests.
+            .arg("--settings")
+            .arg(evidence.join(USER_SETTINGS))
             .arg("--automation-socket")
             .arg(&socket)
             .arg("--exit-report")

@@ -28,6 +28,7 @@ use crate::{
     },
     resolve::resolve,
     services::Services,
+    settings::{Setting, Settings},
     shell::{Document, DocumentId, Shell, ShellRequest},
     state::{LoadOutcome, PersistedDocument, PersistedState, STATE_SCHEMA_VERSION, StateStore},
 };
@@ -50,6 +51,7 @@ pub struct PlatformBuilder {
     modules: Vec<Box<dyn Module>>,
     store: Option<StateStore>,
     recovery: Option<PathBuf>,
+    user_settings: Option<PathBuf>,
 }
 
 impl PlatformBuilder {
@@ -86,12 +88,21 @@ impl PlatformBuilder {
         self
     }
 
-    /// Resolves dependencies, activates accepted modules in order and
-    /// restores persisted state.
+    /// Reads the user's settings from `file` once every module is active
+    /// and whenever it changes. The file need not exist.
+    pub fn user_settings(mut self, file: impl Into<PathBuf>) -> Self {
+        self.user_settings = Some(file.into());
+        self
+    }
+
+    /// Resolves dependencies, activates accepted modules in order, reads
+    /// the settings files and restores persisted state.
     pub fn build(self) -> Platform {
-        let shell = Shell::default();
+        let mut shell = Shell::default();
+        let restore_documents = Rc::default();
         let mut modules: Vec<Box<dyn Module>> = vec![Box::new(CoreModule {
             output: Rc::clone(shell.output()),
+            restore_documents: Rc::clone(&restore_documents),
         })];
         modules.extend(self.modules);
 
@@ -114,6 +125,14 @@ impl PlatformBuilder {
             std::any::TypeId::of::<ModuleDirectory>(),
             Rc::clone(&directory) as Rc<dyn std::any::Any>,
         );
+        let settings = Rc::new(Settings::new(self.user_settings));
+        let core = crate::ModuleId::literal(crate::core::CORE_MODULE_ID);
+        services.insert_erased(
+            core.clone(),
+            std::any::TypeId::of::<Settings>(),
+            Rc::clone(&settings) as Rc<dyn std::any::Any>,
+        );
+        services.manage(core.clone(), Rc::clone(&settings) as _);
         let mut contributions = Contributions::default();
 
         // The core module (index 0) defines the menus and views every other
@@ -192,6 +211,8 @@ impl PlatformBuilder {
             })
             .collect();
         directory.set(reports.clone());
+        settings.start(&mut shell, services.access(Some(&core)).inbox());
+        let restore_documents = restore_documents.take();
 
         let mut platform = Platform {
             modules: reports,
@@ -203,6 +224,7 @@ impl PlatformBuilder {
             last_save_error: None,
             recovery: Recovery::default(),
             shutting_down: Cell::new(false),
+            restore_documents,
         };
         platform.report_modules();
         for location in [ViewLocation::Left, ViewLocation::Bottom] {
@@ -330,6 +352,8 @@ pub struct Platform {
     last_save_error: Option<String>,
     recovery: Recovery,
     shutting_down: Cell<bool>,
+    /// The core setting that decides whether `restore_state` reopens documents.
+    restore_documents: Option<Setting<bool>>,
 }
 
 impl Platform {
@@ -351,6 +375,13 @@ impl Platform {
     /// The services modules offer each other, and the inbox.
     pub fn services(&self) -> &Services {
         &self.services
+    }
+
+    /// The registered settings and their values in effect.
+    pub fn settings(&self) -> Rc<Settings> {
+        self.services
+            .get::<Settings>()
+            .expect("the platform registers the settings service")
     }
 
     /// Documents, active views, status, output and trace.
@@ -1180,7 +1211,16 @@ impl Platform {
 
         let mut restored = 0;
         let mut active = None;
-        for (position, document) in state.documents.iter().enumerate() {
+        let documents = if self.restore_documents.as_ref().is_none_or(Setting::get) {
+            &state.documents[..]
+        } else {
+            self.shell.trace_mut().record(
+                "state.documents_skipped",
+                crate::core::SETTING_RESTORE_DOCUMENTS,
+            );
+            &[]
+        };
+        for (position, document) in documents.iter().enumerate() {
             let opened = DocumentKind::new(&document.kind)
                 .map_err(|error| CommandError::Failed(error.to_string()))
                 .and_then(|kind| self.open_document(&kind, &document.resource));

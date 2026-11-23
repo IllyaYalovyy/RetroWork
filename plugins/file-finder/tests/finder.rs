@@ -437,3 +437,47 @@ fn nested_projects_both_follow_changes_and_survive_the_other_closing() {
     query(&mut platform, document, "later");
     until(&mut platform, document, |t| has_row(t, "inner/later.rs"));
 }
+
+#[test]
+fn the_result_limit_setting_lists_fewer_files_as_soon_as_it_changes() {
+    let root = project("alpha");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        write(root.path(), name);
+    }
+    let mut platform = platform();
+    open_project(&mut platform, root.path());
+    let document = finder(&mut platform);
+    let all = until(&mut platform, document, |t| t.rows.len() == 3);
+    assert!(!all.summary.contains("shown"), "{}", all.summary);
+
+    // The open project's settings file is watched by the platform.
+    let settings = root.path().join(".retrowork/settings.toml");
+    fs::write(&settings, "[file-finder]\nresult-limit = 2\n").unwrap();
+    let limited = until(&mut platform, document, |t| t.rows.len() == 2);
+    assert!(
+        limited.summary.contains("3 of 3 files"),
+        "{}",
+        limited.summary
+    );
+    assert!(
+        limited.summary.contains("| first 2 shown"),
+        "{}",
+        limited.summary
+    );
+    for _ in 0..3 {
+        command(&mut platform, "finder.next").unwrap();
+    }
+    assert_eq!(table(&platform, document).selected, Some(1));
+
+    // A refused value leaves the last valid one in effect.
+    fs::write(&settings, "[file-finder]\nresult-limit = 201\n").unwrap();
+    settle(&mut platform, "the value is refused", |platform| {
+        !platform.settings().problems().is_empty()
+    });
+    assert_eq!(table(&platform, document).rows.len(), 2);
+    assert!(
+        platform.settings().problems()[0]
+            .reason
+            .contains("must be between 1 and 200")
+    );
+}

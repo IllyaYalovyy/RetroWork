@@ -406,8 +406,18 @@ impl ProjectWorkspace {
 
     /// Tells every observer that configurations may have changed.
     pub(crate) fn configurations_changed(&self, cx: &mut CommandContext<'_>) {
+        self.follow_project_settings(cx);
         for observer in self.observers.values() {
             observer(cx);
+        }
+    }
+
+    /// Makes the active project's settings file the platform's project
+    /// settings, or none when no project is open.
+    pub(crate) fn follow_project_settings(&self, cx: &mut CommandContext<'_>) {
+        if let Some(settings) = cx.services.get::<Settings>() {
+            let root = self.project().map(|project| project.root.clone());
+            settings.set_project(root.as_deref(), cx.shell);
         }
     }
 }

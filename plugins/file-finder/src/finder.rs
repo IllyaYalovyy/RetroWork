@@ -26,7 +26,7 @@ use std::{
 };
 
 /// Most matches copied to the UI per query.
-const RESULT_LIMIT: usize = 200;
+pub(crate) const RESULT_LIMIT: usize = 200;
 /// Longest query used, in characters.
 const MAX_QUERY: usize = 1024;
 /// How long a change waits for others before it is applied, so that a burst

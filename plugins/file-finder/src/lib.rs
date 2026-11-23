@@ -34,8 +34,8 @@ use finder::{Finder, Results};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
     DocumentFactory, DocumentKind, FilterModel, FocusTarget, MenuId, Module, ModuleManifest,
-    ModuleResource, OpenedDocument, Shell, TableColumn, TableModel, TableRow, TextPoint, Tone,
-    ViewContent, ViewEvent, ViewProvider, core::MENU_TOOLS,
+    ModuleResource, OpenedDocument, Setting, SettingDefinition, Shell, TableColumn, TableModel,
+    TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewProvider, core::MENU_TOOLS,
 };
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
@@ -44,6 +44,8 @@ use semver::Version;
 pub const MODULE_ID: &str = "retrowork.file-finder";
 /// Document kind of the Find File document.
 pub const DOCUMENT_FINDER: &str = "finder.files";
+/// The setting that limits how many matching files are listed.
+pub const SETTING_RESULT_LIMIT: &str = "file-finder.result-limit";
 
 /// Opens the Find File document and focuses its filter.
 pub const COMMAND_FIND: &str = "finder.find";
@@ -104,8 +106,23 @@ impl Module for FileFinderModule {
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let limit = cx.setting(
+            SettingDefinition::new(
+                SETTING_RESULT_LIMIT,
+                finder::RESULT_LIMIT,
+                "Most matching files Find File lists.",
+            )
+            .check(|limit| {
+                if (1..=finder::RESULT_LIMIT).contains(limit) {
+                    Ok(())
+                } else {
+                    Err(format!("must be between 1 and {}", finder::RESULT_LIMIT))
+                }
+            }),
+        )?;
         let search = Search(Rc::new(Inner {
             workspace: cx.require_service::<ProjectWorkspace>()?,
+            limit,
             state: RefCell::new(State::default()),
         }));
         cx.document_factory(
@@ -132,7 +149,10 @@ struct State {
     include_generated: bool,
     query: String,
     results: Arc<Results>,
+    /// The listed files: the first results, as many as the limit allows.
     rows: Rc<Vec<TableRow>>,
+    /// The limit `rows` was built with.
+    shown_limit: usize,
     selected: usize,
     /// A file is being checked before it opens; only one at a time.
     opening: bool,
@@ -140,6 +160,9 @@ struct State {
 
 struct Inner {
     workspace: Rc<ProjectWorkspace>,
+    /// How many matching files are listed; read on every draw, so a changed
+    /// setting applies at once.
+    limit: Setting<usize>,
     state: RefCell<State>,
 }
 
@@ -168,7 +191,7 @@ impl Search {
 
     fn step(&self, delta: isize) -> Result<(), CommandError> {
         let mut state = self.0.state.borrow_mut();
-        let last = state.results.files.len().saturating_sub(1);
+        let last = state.rows.len().saturating_sub(1);
         state.selected = state.selected.saturating_add_signed(delta).min(last);
         Ok(())
     }
@@ -324,7 +347,7 @@ fn row(file: &Candidate) -> TableRow {
     }
 }
 
-fn summary(results: &Results, projects: usize, include_generated: bool) -> String {
+fn summary(results: &Results, shown: usize, projects: usize, include_generated: bool) -> String {
     if results.busy {
         return "Updating…".into();
     }
@@ -339,6 +362,9 @@ fn summary(results: &Results, projects: usize, include_generated: bool) -> Strin
             "excluded"
         },
     );
+    if (shown as u32) < results.matched {
+        text.push_str(&format!(" | first {shown} shown"));
+    }
     if results.truncated {
         text.push_str(" | LIMIT REACHED");
     }
@@ -354,16 +380,17 @@ impl ViewProvider for Search {
         let mut state = self.0.state.borrow_mut();
         let projects = self.sync(&state);
         let results = state.finder.as_ref().map(Finder::poll).unwrap_or_default();
-        if !Arc::ptr_eq(&results, &state.results) {
-            if results.files != state.results.files {
-                state.rows = Rc::new(results.files.iter().map(row).collect());
-            }
+        let limit = self.0.limit.get();
+        let changed = !Arc::ptr_eq(&results, &state.results);
+        if (changed && results.files != state.results.files) || limit != state.shown_limit {
+            state.rows = Rc::new(results.files.iter().take(limit).map(row).collect());
+            state.shown_limit = limit;
+        }
+        if changed {
             state.results = results;
-            if !state.results.busy {
-                state.selected = state
-                    .selected
-                    .min(state.results.files.len().saturating_sub(1));
-            }
+        }
+        if !state.results.busy {
+            state.selected = state.selected.min(state.rows.len().saturating_sub(1));
         }
         let state = &*state;
         ViewContent::Table(TableModel {
@@ -387,7 +414,12 @@ impl ViewProvider for Search {
                 text: state.query.clone(),
                 placeholder: "Find file · Alt+↓/↑ selects · Enter opens".into(),
             }),
-            summary: summary(&state.results, projects, state.include_generated),
+            summary: summary(
+                &state.results,
+                state.rows.len(),
+                projects,
+                state.include_generated,
+            ),
         })
     }
 

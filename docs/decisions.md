@@ -244,6 +244,58 @@ code; builds of projects with dependencies may need the network, and Build,
 Run and Test execute project code (build scripts, procedural macros, the
 program, its tests).
 
+## Settings
+
+Status: implemented, 2026-11-22.
+
+**Decision.** Settings are typed values that modules register with the
+platform. They are read from a user TOML file and from the active project's
+`.retrowork/settings.toml`, in that order of increasing precedence over the
+defaults, and the Settings document shows them.
+
+- **Reading: `serde` with `toml` 0.8.** Both were already used for
+  `.retrowork/project.toml`. A file is parsed into a `toml::Table`; each value
+  is deserialized into the setting's Rust type with `toml::Value::try_into`, so
+  type errors carry `serde`'s reason. No schema library was added: the Rust
+  type and an optional check closure are the schema.
+- **Writing: none, so no `toml_edit`.** Values are changed by editing the
+  file in the editor, which keeps whatever people wrote. The only write is
+  creating a missing file once, with `create_new`, containing comments that
+  describe every setting; an existing file is never rewritten. If a later
+  feature writes values, it must use `toml_edit` 0.25, as the configurations
+  dialog does.
+- **Live reload: `notify` 8.2.** Already used by the Editor and File Finder;
+  the platform now depends on it too. The folders holding the files are
+  watched non-recursively, which also sees atomic replacement. Events are
+  coalesced into one pending read on the UI thread.
+- **View: GPUI Kit's `setting` module (gpui-component 0.10.0).** The
+  `Settings` layout gives the sidebar, groups, item layout and the search
+  filter; values are drawn as read-only `SettingField::render` elements with
+  the source and restart notes. Its editable fields are not used, because
+  editing goes through the file. The layout keeps its search field private, so
+  tests locate it by an observed region over the sidebar header, which the
+  view sizes explicitly.
+- **Precedence across projects.** With several projects open, the active
+  project's file applies; merging the files of all open projects would make
+  one project's settings change another's behaviour.
+- **What belongs in settings.** Configuration a person writes. Machine-local
+  state (open documents, active configurations, machine paths of run
+  configurations) stays in the existing state files and is not duplicated;
+  `user_only` keeps per-person settings out of shared project files. Settings
+  files are not a place for secrets, and the created files say so.
+
+- **Restart and projects.** Values of settings that need a restart are fixed
+  when the files are first read, before any project opens, so a project value
+  could never take effect. Such settings are therefore user-only, and a
+  project file that sets one is rejected with that reason.
+
+**Limits.** Settings have their defaults while modules activate. A setting
+read only at start-up reports a newer value as pending until restart, and can
+be set only in the user file. A file reread after the active project changed
+has no earlier valid values, so an invalid one applies nothing. Files are read
+on the UI thread, bounded to 1 MiB, and only if they are regular files. While a
+settings folder is missing, its nearest existing ancestor is watched.
+
 ## Build and run configurations
 
 Status: accepted, 2026-11-21.

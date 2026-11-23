@@ -26,6 +26,15 @@ access.
   Disk, external-change detection and recovered-text restoration, and needs
   no other module. Projects keeps discovery, actions, Build Output and Problems
   and opens files through the editor's `open_source`.
+- Settings are typed values that modules register with the platform, with a
+  default and a description. They are read from the user settings file
+  (`--settings`, by default `$XDG_CONFIG_HOME/retrowork-demo/settings.toml`)
+  and the active project's `.retrowork/settings.toml`; the project file
+  overrides the user file, which overrides the default. Saved changes apply
+  while running; an invalid file is rejected whole with file, key and reason,
+  and its last valid values stay. File > Settings… (Ctrl+Alt+P) lists every
+  setting with value, source and description, filters them, and opens either
+  file in the editor. See [Settings](#settings).
 - File finding is the File Finder module (`plugins/file-finder`). Ctrl+P opens
   Find File, a fuzzy search across every open project; see
   [File Finder plugin](#file-finder-plugin).
@@ -97,6 +106,65 @@ access.
   This establishes X-server image correspondence, not physical display timing.
 
 ## Evidence
+
+### Settings
+
+- **Registration.** `ActivationContext::setting` takes a
+  `SettingDefinition<T>`: a `section.name` key, a typed default, a description,
+  and optionally a check, `restart_required` and `user_only`. Malformed or
+  taken keys, empty descriptions and defaults that are not TOML values or fail
+  their own check reject the module; a module that fails later leaves no
+  setting behind. Bundled settings: `file-finder.result-limit` (Find File
+  lists at most this many matches, 1–200, default 200, applied on the next
+  draw) and `workbench.restore-documents` (reopen the last session's
+  documents, default true, needs a restart, user file only).
+- **Files and precedence.** Default, then the user file, then the active
+  project's `.retrowork/settings.toml`. The project file follows Projects:
+  opening, closing and selecting another project's tree item switch it.
+  `Settings::entries` gives each setting's value in effect, its source
+  (default, user file, project file), default, description and any value
+  pending a restart.
+- **Checking.** A file with an unknown key, a top-level key, a value of the
+  wrong type, a refused value, a user-only setting or one that needs a restart
+  in a project file, a syntax error, more than 1 MiB, a path that is not a
+  regular file (such as a FIFO, which never blocks start-up) or a read error
+  is not applied at all. The last valid
+  values of that file stay in effect; each problem is reported once with file,
+  key and reason in the Output and the Settings document. Start-up continues
+  with defaults.
+- **Live changes.** A `notify` watch on the folders of both files, or on their
+  nearest existing ancestors while they are missing, rereads them after each
+  change, including atomic replacement and folders created, removed or
+  recreated while running. Opening and reading are ignored, so a read causes no
+  further reads; bursts are coalesced into one read on the UI thread, and a
+  change made while the inbox is full is read once it drains. A setting that
+  needs a restart keeps its start-up value, shows "Restart required: VALUE
+  applies after a restart" and can be set only in the user file, because it is
+  read before any project opens.
+- **Settings document.** File > Settings… and Ctrl+Alt+P open it. It uses GPUI
+  Kit's settings layout with one group per module and its search field, which
+  matches key, description, value, source and module. Open User Settings File
+  and Open Project Settings File create a missing file with every applicable
+  setting described in comments, then open it in the editor; Open Project
+  Settings File is disabled without a project. Values are changed only by
+  editing the files; nothing rewrites them.
+- **What stays out.** Open documents, active configurations and machine
+  values stay in the existing state files. The created files say not to store
+  secrets; no setting holds one.
+- **Tests.** `crates/platform/tests/settings.rs` covers registration,
+  precedence, every rejection, live reload through the watcher, that a read
+  causes no further reads, folders created and recreated while running, a
+  save while the inbox is full, restart values across two starts, a FIFO as
+  settings file, created files and `workbench.restore-documents`;
+  `plugins/file-finder` and `plugins/projects` tests cover the result limit
+  and the active project's file. The native XTEST scenario
+  `settings-precedence-and-live-reload` opens the document by menu and
+  shortcut, filters it, edits both files in the editor and saves them, checks
+  Find File's limit, an externally written invalid file, a pending restart
+  value and the switch between two projects. Its negative controls
+  `dropped-typing-editing-settings` and `misaimed-pointer-opening-settings`
+  must fail it. The settings code is in the line-coverage scope of the
+  platform. No performance run was made.
 
 ### Build and run configurations
 
@@ -752,6 +820,11 @@ prove semantic clarity.
   A filesystem call
   already in progress cannot be forcibly cancelled; a timed-out shutdown write
   may finish later. State directories assume one live application owner.
+- Settings have their defaults while modules activate. Only the active
+  project's settings file applies; when the active project changes its file is
+  read anew, so an invalid file applies nothing. Settings that need a restart
+  cannot be set per project. The search field's text is not reported to
+  automation.
 - Line coverage measures platform, Editor, Projects, Cargo, Ninja, Language
   Servers, Rust and the two log plugins, excluding the workbench, application,
   test kit and the fake language server.

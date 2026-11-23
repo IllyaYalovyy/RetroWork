@@ -1,7 +1,7 @@
 //! The core module: menus, the Output view and the commands every
 //! application built on the platform has.
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use semver::Version;
 
@@ -12,6 +12,7 @@ use crate::{
     id::{CommandId, MenuId, ViewId},
     model::{TextModel, Tone, ViewContent, ViewProvider},
     module::{ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleState},
+    settings::{Setting, SettingDefinition},
     shell::{OutputLog, Shell},
 };
 
@@ -42,10 +43,15 @@ pub const COMMAND_CLEAR_OUTPUT: &str = "output.clear";
 /// Writes every module and its state to the Output (Help > List Modules).
 pub const COMMAND_LIST_MODULES: &str = "workbench.list-modules";
 
+/// Whether the documents of the last session open again at start-up.
+pub const SETTING_RESTORE_DOCUMENTS: &str = "workbench.restore-documents";
+
 /// The module every platform starts with. It shares the shell's
-/// [`OutputLog`] so that its Output view shows what handlers append.
+/// [`OutputLog`] so that its Output view shows what handlers append, and
+/// hands the platform the settings it registers.
 pub(crate) struct CoreModule {
     pub(crate) output: Rc<OutputLog>,
+    pub(crate) restore_documents: Rc<RefCell<Option<Setting<bool>>>>,
 }
 
 struct OutputView(Rc<OutputLog>);
@@ -70,6 +76,16 @@ impl Module for CoreModule {
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let restore = cx.setting(
+            SettingDefinition::new(
+                SETTING_RESTORE_DOCUMENTS,
+                true,
+                "Reopen the documents of the last session at start-up.",
+            )
+            .restart_required()
+            .user_only(),
+        )?;
+        *self.restore_documents.borrow_mut() = Some(restore);
         cx.menu(MenuId::literal(MENU_FILE), "File", 0)?;
         cx.menu(MenuId::literal(MENU_VIEW), "View", 100)?;
         cx.menu(MenuId::literal(MENU_TOOLS), "Tools", 200)?;

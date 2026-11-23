@@ -482,6 +482,70 @@ Discovery (`cargo metadata --no-deps`) reads manifests and does not build or
 execute project code. Build, Run and Test do: Cargo runs build scripts and
 procedural macros, and Run and Test execute the program and its tests.
 
+## Settings
+
+`retrowork_platform::settings` holds typed settings. A module registers each
+one with `ActivationContext::setting`: a `section.name` key, a typed default
+that `serde` writes to TOML, a description and optional checks. Registration
+is staged and committed with the module, and removed when it stops. The
+`Settings` service is core-owned, so every module can read it.
+
+The value in effect comes from the default, then the user file given to
+`PlatformBuilder::user_settings` (the demo's `--settings`, by default
+`$XDG_CONFIG_HOME/retrowork-demo/settings.toml`), then the project file
+`.retrowork/settings.toml` of the active project. Projects sets the project
+folder with `Settings::set_project` when a project opens, closes or becomes
+active through its tree; with several open projects only the active one's file
+applies. `Settings::entries` reports every setting's value in effect, source,
+default and documentation.
+
+The files are read once every module is active, so values are defaults during
+activation. Each file is read with a 1 MiB limit, parsed with `toml` and
+checked as a whole: every key must be registered, every value must
+deserialize to the setting's type with `serde` and pass its check, and a
+`user_only` setting may not appear in a project file. A setting that needs a
+restart is always `user_only`, because its value is fixed at start-up, before
+any project opens. The file is opened without blocking and read only if it is
+a regular file, so a FIFO or a folder at that path is a problem, not a hang.
+Any problem rejects the
+file; its values from the last valid read stay in effect and each problem is
+reported with file, key and reason in the Output, once per distinct set of
+problems, and in `Settings::problems`. A missing file is valid and empty.
+Start-up never fails because of a settings file. A project file is read anew
+when the active project changes, so an invalid file of a newly active project
+applies nothing.
+
+A `notify` watcher on the folder that holds each file, or on its nearest
+existing ancestor while that folder is missing, reacts to events that can
+change a file or one of its folders: creation, modification, removal, a closed
+write, and lost events. Opening and reading are ignored, so the reads that
+follow a change cause no further reads. Events only set a pending flag and post
+one completion; it moves the watches to the folders that exist now, then
+rereads the files on the UI thread, so a burst of events costs one read and a
+folder created, removed or recreated while running is followed. The watches
+are placed before the files are read, at start-up and on a project switch, so
+a change made around a read is not missed. A folder that vanished or refuses a
+watch passes to its parent; after each watch the path is checked again, and a
+folder that appeared meanwhile below the watched one is watched instead, so
+its creation cannot slip between the check and the watch. New watches are
+placed before unneeded ones are removed, so coverage never lapses. The watcher's own thread never waits,
+because changing watches waits for it: when the inbox is full, one helper
+thread waits for room instead of dropping the read; the flag stays set until
+the read runs, and closing the inbox at shutdown ends the wait.
+Settings that need a restart keep the value they had when the files were first
+read; a later value is reported as pending.
+
+The Settings document (`workbench.settings`, File > Settings…, Ctrl+Alt+P)
+belongs to the workbench module. It draws GPUI Kit's `setting::Settings`
+layout with one group per module; the layout's own search field filters by
+key, description, value, source and module. Its buttons create a missing file
+with every applicable setting described in comments (a new file only, never a
+rewrite) and open it as an Editor `projects.source` document, so values are
+changed by editing the file. Nothing writes setting values programmatically.
+The layout does not expose its search field, so the automation probe for it
+covers the sidebar header that holds the field; the field's text is not
+reported.
+
 ## Persistence
 
 State (open documents and their filters, active document, active views) is

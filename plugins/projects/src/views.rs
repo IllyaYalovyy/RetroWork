@@ -87,6 +87,19 @@ impl ViewProvider for TreeView {
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let handled = self.handle_tree(event, cx);
+        // Selecting another project's item makes that project active.
+        self.0.follow_project_settings(cx);
+        handled
+    }
+}
+
+impl TreeView {
+    fn handle_tree(
+        &self,
+        event: ViewEvent,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         match event {
             ViewEvent::InputSubmitted(text) => self.0.open(&text, false, cx),
             // Folders toggle on click; they are also what the user selects to

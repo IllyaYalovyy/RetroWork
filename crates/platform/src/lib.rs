@@ -14,6 +14,8 @@
 //!   trace ([`shell`]).
 //! - **Persistence**: crash-safe state storage ([`state`]) and recovery of
 //!   unsaved document text after an interrupted session ([`recovery`]).
+//! - **Settings**: typed settings with defaults, read from a user and a
+//!   project TOML file and applied when the files change ([`settings`]).
 //! - **Packages**: declarative and process packages loaded from disk
 //!   ([`package`], [`external`]).
 //!
@@ -28,6 +30,7 @@
 //! | Following open documents as they change | [`ActivationContext::observe_documents`] |
 //! | An API for other modules | [`ActivationContext::provide`] / [`ActivationContext::require_service`] |
 //! | A data hook other modules and packages can fill | [`ActivationContext::extension_point`] |
+//! | A setting people can change in a settings file | [`ActivationContext::setting`] |
 //! | Background work | [`Inbox::post_blocking`] from the worker thread |
 //!
 //! A front end drives the platform through [`Platform::execute`],
@@ -54,6 +57,7 @@ mod registry;
 pub mod resolve;
 pub use registry::Registry;
 pub mod services;
+pub mod settings;
 pub mod shell;
 pub mod state;
 pub mod task;
@@ -79,6 +83,9 @@ pub use platform::{Platform, PlatformBuilder, RecoveryOffer, RefusedDraft, ViewT
 pub use services::{
     Completion, INBOX_CAPACITY, Inbox, ModuleResource, PostError, RejectedCompletion,
     ServiceAccess, Services,
+};
+pub use settings::{
+    Setting, SettingDefinition, SettingEntry, SettingProblem, SettingSource, Settings,
 };
 pub use shell::{
     Document, DocumentId, FocusTarget, FolderRequest, OutputLog, PathRequest, ResourceChange,

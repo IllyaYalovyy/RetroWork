@@ -35,6 +35,8 @@ Options:
                               the local configuration choices of projects
                               [default: $XDG_STATE_HOME/retrowork-demo]
   --no-state                  Do not restore or save state or unsaved changes
+  --settings <FILE>           The user settings file, read at start and whenever it changes
+                              [default: $XDG_CONFIG_HOME/retrowork-demo/settings.toml]
   --window-size <W>x<H>       Initial window size in logical pixels [default: 1200x780]
   --automation-socket <PATH>  Serve the UI automation channel on this Unix socket.
                               For tests: lets a local process observe the window
@@ -50,6 +52,8 @@ pub struct Options {
     pub samples: bool,
     pub packages: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
+    /// The user settings file; `None` uses only defaults and project settings.
+    pub settings: Option<PathBuf>,
     pub window_size: (f32, f32),
     pub automation_socket: Option<PathBuf>,
     pub exit_report: Option<PathBuf>,
@@ -62,6 +66,7 @@ impl Default for Options {
             samples: false,
             packages: None,
             state_dir: None,
+            settings: None,
             window_size: (1200., 780.),
             automation_socket: None,
             exit_report: None,
@@ -75,6 +80,7 @@ impl Default for Options {
 pub struct Environment {
     pub packages: Option<OsString>,
     pub xdg_state_home: Option<OsString>,
+    pub xdg_config_home: Option<OsString>,
     pub home: Option<OsString>,
 }
 
@@ -84,6 +90,7 @@ impl Environment {
         Self {
             packages: std::env::var_os("RETROWORK_PACKAGES"),
             xdg_state_home: std::env::var_os("XDG_STATE_HOME"),
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
             home: std::env::var_os("HOME"),
         }
     }
@@ -95,14 +102,8 @@ impl Options {
         args: impl IntoIterator<Item = String>,
         environment: &Environment,
     ) -> Result<Self, String> {
-        let mut options = Options {
-            packages: environment
-                .packages
-                .as_ref()
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from),
-            state_dir: environment
-                .xdg_state_home
+        let base = |variable: &Option<OsString>, below_home: &str| {
+            variable
                 .as_ref()
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
@@ -111,9 +112,19 @@ impl Options {
                         .home
                         .as_ref()
                         .filter(|value| !value.is_empty())
-                        .map(|home| Path::new(home).join(".local/state"))
+                        .map(|home| Path::new(home).join(below_home))
                 })
-                .map(|base| base.join("retrowork-demo")),
+                .map(|base| base.join("retrowork-demo"))
+        };
+        let mut options = Options {
+            packages: environment
+                .packages
+                .as_ref()
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            state_dir: base(&environment.xdg_state_home, ".local/state"),
+            settings: base(&environment.xdg_config_home, ".config")
+                .map(|folder| folder.join("settings.toml")),
             ..Options::default()
         };
         let mut args = args.into_iter();
@@ -126,6 +137,7 @@ impl Options {
                 "--packages" => options.packages = Some(value("--packages")?.into()),
                 "--state-dir" => options.state_dir = Some(value("--state-dir")?.into()),
                 "--no-state" => options.state_dir = None,
+                "--settings" => options.settings = Some(value("--settings")?.into()),
                 "--automation-socket" => {
                     options.automation_socket = Some(value("--automation-socket")?.into());
                 }
@@ -152,7 +164,7 @@ impl Options {
 }
 
 /// Builds the platform of the demo: bundled modules, then packages from
-/// disk, then persisted state.
+/// disk, then the user settings file and persisted state.
 pub fn build_platform(options: &Options) -> Platform {
     let mut builder = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
@@ -178,6 +190,9 @@ pub fn build_platform(options: &Options) -> Platform {
         for package in packages {
             builder = builder.module(package);
         }
+    }
+    if let Some(file) = &options.settings {
+        builder = builder.user_settings(file);
     }
     if let Some(directory) = &options.state_dir {
         builder = builder
@@ -240,9 +255,11 @@ mod tests {
         assert_eq!(options.state_dir, None, "no HOME, nowhere to save");
         assert_eq!(options.window_size, (1200., 780.));
 
+        assert_eq!(options.settings, None);
         let environment = Environment {
             packages: Some("/opt/pkgs".into()),
             xdg_state_home: None,
+            xdg_config_home: None,
             home: Some("/home/u".into()),
         };
         let options = parse(&[], &environment).unwrap();
@@ -251,14 +268,21 @@ mod tests {
             options.state_dir,
             Some("/home/u/.local/state/retrowork-demo".into())
         );
+        assert_eq!(
+            options.settings,
+            Some("/home/u/.config/retrowork-demo/settings.toml".into())
+        );
 
         let environment = Environment {
             xdg_state_home: Some("/state".into()),
+            xdg_config_home: Some("/config".into()),
             ..environment
         };
+        let options = parse(&[], &environment).unwrap();
+        assert_eq!(options.state_dir, Some("/state/retrowork-demo".into()));
         assert_eq!(
-            parse(&[], &environment).unwrap().state_dir,
-            Some("/state/retrowork-demo".into())
+            options.settings,
+            Some("/config/retrowork-demo/settings.toml".into())
         );
     }
 
@@ -267,6 +291,7 @@ mod tests {
         let environment = Environment {
             packages: Some("/opt/pkgs".into()),
             xdg_state_home: Some("/state".into()),
+            xdg_config_home: Some("/config".into()),
             home: None,
         };
         let options = parse(
@@ -275,6 +300,8 @@ mod tests {
                 "p",
                 "--state-dir",
                 "s",
+                "--settings",
+                "user.toml",
                 "--window-size",
                 "900x600",
                 "--automation-socket",
@@ -291,6 +318,7 @@ mod tests {
                 samples: false,
                 packages: Some("p".into()),
                 state_dir: Some("s".into()),
+                settings: Some("user.toml".into()),
                 window_size: (900., 600.),
                 automation_socket: Some("/tmp/a.sock".into()),
                 exit_report: Some("/tmp/exit.json".into()),
