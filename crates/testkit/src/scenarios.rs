@@ -834,7 +834,8 @@ pub const PROBLEMS_TAB: &str = "dock.bottom.tab.projects.problems";
 /// scratch in every scenario.
 const CARGO_PATIENCE: Duration = Duration::from_secs(180);
 
-fn project_node(node: &str) -> String {
+/// Element id of `node` in the first project of the Projects tree.
+pub fn project_node(node: &str) -> String {
     format!("view.projects.tree.node.p1/{node}")
 }
 
@@ -1150,6 +1151,69 @@ pub fn open_workspace_main(ui: &mut Ui<'_>) -> Outcome<String> {
     ui.expect_text_contains("doc.source", "fn main() {")?;
     let (tab, _) = selected_document(ui, "projects.source")?;
     Ok(tab["doc.tab.projects.source:".len()..].to_owned())
+}
+
+/// Element id of the File > Recent Projects item; its entries add `.<n>`.
+pub const RECENT_PROJECTS: &str = "menu.file.recent-projects";
+
+/// Opens `fixtures/<directory>` with Ctrl+O and the system picker and waits
+/// until the status says the project named `name` opened.
+pub fn open_project(ui: &mut Ui<'_>, directory: &str, name: &str) -> Outcome {
+    ui.press("ctrl-o")?;
+    ui.choose_folder(Some(&format!("fixtures/{directory}")))?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_text_contains("status.message", &format!("Opened {name} ("))
+    })
+}
+
+/// Waits until the projects of the last session have reopened and the
+/// status says `summary`.
+pub fn expect_restored_projects(ui: &mut Ui<'_>, summary: &str) -> Outcome {
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_text("status.message", summary)
+    })
+}
+
+/// Chooses the File > Recent Projects entry of `fixtures/<directory>` by
+/// pointer, checks that the click reached the command, and waits until the
+/// status contains `status`.
+pub fn reopen_recent(ui: &mut Ui<'_>, directory: &str, status: &str) -> Outcome {
+    ui.click("menu.file")?;
+    let suffix = format!("/fixtures/{directory}");
+    let entries = format!("{RECENT_PROJECTS}.");
+    let snapshot = ui.wait_for(
+        &format!("a Recent Projects entry for {directory}"),
+        |snapshot| {
+            (snapshot.with_prefix(&entries).iter()).any(|entry| entry.label.ends_with(&suffix))
+        },
+    )?;
+    let entry = (snapshot.with_prefix(&entries).into_iter())
+        .find(|entry| entry.label.ends_with(&suffix))
+        .map(|entry| entry.id.clone())
+        .expect("the condition found it");
+    let mark = ui.trace_mark()?;
+    ui.click(&entry)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", RECENT_PROJECTS),
+            ("command.executed", "projects.open-recent"),
+        ],
+    )?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_text_contains("status.message", status)
+    })
+}
+
+/// The ids of the source document tabs from left to right.
+pub fn source_tabs(ui: &mut Ui<'_>) -> Outcome<Vec<String>> {
+    const PREFIX: &str = "doc.tab.projects.source:";
+    let snapshot = ui.wait_for("a drawn window", |_| true)?;
+    let mut tabs: Vec<_> = (snapshot.with_prefix(PREFIX).into_iter())
+        .filter(|tab| !tab.id.ends_with(".close"))
+        .collect();
+    tabs.sort_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x));
+    Ok(tabs.into_iter().map(|tab| tab.id.clone()).collect())
 }
 
 /// Replaces the text of the active source document by typing `text`.

@@ -37,10 +37,12 @@ mod discovery;
 pub mod model;
 mod navigation;
 mod registry;
+mod session;
 mod testing;
 mod views;
 pub use configurations::RunConfiguration;
 pub use registry::ProjectRegistry;
+pub use session::MAX_RECENT_PROJECTS;
 use views::{OutputView, ProblemsView, TreeView};
 #[cfg(test)]
 use {actions::summary, discovery::resolve_directory};
@@ -59,9 +61,9 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, Dependency, MenuId, Module, ModuleId, ModuleManifest, Settings, Shell, TableColumn,
-    TableModel, TableRow, TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewProvider,
+    CommandId, Dependency, MenuId, Module, ModuleId, ModuleManifest, SessionState, Settings, Shell,
+    TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
     core::MENU_FILE,
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
@@ -92,6 +94,9 @@ pub const MENU_RUN: &str = "run";
 pub const COMMAND_OPEN: &str = "projects.open";
 /// Imports a folder into a configured project.
 pub const COMMAND_IMPORT: &str = "projects.import";
+/// Opens the recent project in the `directory` argument, or removes it from
+/// the list when it is no longer a project.
+pub const COMMAND_OPEN_RECENT: &str = "projects.open-recent";
 /// Closes the selected project without deleting files.
 pub const COMMAND_CLOSE: &str = "projects.close";
 /// Builds the selected scope.
@@ -224,6 +229,10 @@ struct State {
     pending: Option<Discovery>,
     next_discovery: u64,
     open_error: Option<String>,
+    /// Projects of the last session that are still being reopened.
+    restoring: Option<session::Restoring>,
+    /// Recently opened project directories, newest first.
+    recent: Vec<PathBuf>,
 }
 impl State {
     fn activate(&mut self, id: u64) -> Result<(), CommandError> {
@@ -316,6 +325,8 @@ impl ProjectWorkspace {
                 pending: None,
                 next_discovery: 0,
                 open_error: None,
+                restoring: None,
+                recent: Vec::new(),
             }),
         }
     }
@@ -505,6 +516,7 @@ impl Module for ProjectsModule {
         let workspace = Rc::new(ProjectWorkspace::new(registry, self.local_state.clone()));
         cx.provide(Rc::clone(&workspace))?;
         cx.manage(workspace.clone());
+        cx.session_state(workspace.clone())?;
 
         cx.view(
             ViewId::literal(VIEW_TREE),
@@ -565,6 +577,7 @@ impl Module for ProjectsModule {
             )?;
         }
         cx.key_binding("ctrl-o", CommandId::literal(COMMAND_OPEN), None)?;
+        ProjectWorkspace::contribute_recent(cx, &workspace)?;
         cx.command(CommandId::literal(COMMAND_CLOSE), "Close Project", {
             let workspace = workspace.clone();
             move |cx| {

@@ -187,7 +187,11 @@ User workflows are written once in `crates/testkit/src/scenarios.rs` and run
 by both the headless and the native driver. A scenario can only send raw
 input (click a position, press a chord, type text) and observe the window
 (element snapshot, trace). It cannot call commands or handlers, so it passes
-only if input travels the real route.
+only if input travels the real route. The native driver sends the motion and
+button events of one click or double click together and then waits once for
+the X server: GPUI counts a press towards a double click only when it handles
+it within 400 ms of the previous one, so presses sent one round trip apart
+could be split by a slow frame on a busy host and arrive as two single clicks.
 
 Scenarios find controls by semantic id and click the centre of their visible
 part. They wait for observable conditions with a deadline, never for a fixed
@@ -303,6 +307,33 @@ pointer input, pointer input 60 px off the divider and dropped keyboard input
 must each fail `dock-layout-controls`. The platform's `layout` tests cover
 limits, commands, saving and the fallback for an outdated or damaged layout.
 
+The native `session-restore-across-restart` scenario starts the demo three
+times over one state directory. The first instance opens a Cargo project and
+two plain projects with Ctrl+O and the system picker, opens three files from
+the Projects tree, moves the cursor of two tabs with the keyboard, selects a
+target and exits through File > Exit. The runner then deletes one project
+folder and one open file. The second instance must show the remaining tabs in
+the same order with the same active tab and cursors, the selected target in
+the active project, and Output lines naming the skipped project and file; it
+closes a project and reopens it through File > Recent Projects, then chooses
+the deleted project there and checks that it is removed. The third instance
+starts with `--no-restore`, must show no tabs and no project, and reopens a
+project from Recent Projects. Each instance's state file is kept, and the
+project configuration files must be unchanged at the end. The controls
+`dropped-pointer-reopening-a-recent-project` and
+`misaimed-pointer-reopening-a-recent-project` (24 px, one menu row) must fail
+to reopen a recent project in a `--no-restore` start. The gate's
+`retrowork-evidence` step requires the scenario to pass and the dropped-pointer
+control to be detected, and exports the checkpoints `before-exit`, `restored`,
+`recent-projects`, `empty-start` and `recent-project-in-empty-start`, each
+with its screenshot, snapshot and trace, together with each instance's state
+file and exit report and the control's `after` checkpoint, as
+`session-restore-*` files. Checkpoints of a restarted instance carry its name
+first, such as `second-01-restored.png`.
+
+Every other native scenario starts with its own new state directory, so no
+scenario restores the session of another.
+
 ## Control coverage
 
 The native runner asks the application for every contributed control (menu
@@ -377,7 +408,11 @@ Production folder selection uses GPUI's platform API and the user's desktop port
 Headless tests inspect the GPUI prompt options and simulate cancellation; they
 do not claim to exercise an OS dialog. Native tests start the installed D-Bus,
 xdg-desktop-portal and GTK portal backend on the private test display. XTEST types
-paths into the real system chooser and confirms or cancels it. No chooser UI or
+paths into the real system chooser and confirms or cancels it. Before
+confirming, the capture must show the location entry focused and holding text;
+a busy portal can drop the typed keys, and confirming an empty entry would
+choose the folder on screen, the home folder, so the keys are sent again
+instead. No chooser UI or
 portal response is implemented by RetroWork. Missing portal prerequisites fail the
 gate. The test bus and services are stopped with the test server.
 

@@ -275,15 +275,24 @@ impl XServer {
     }
 
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Outcome {
-        text(self.connection.xtest_fake_input(
-            kind,
-            detail,
-            x11rb::CURRENT_TIME,
-            self.root,
-            x,
-            y,
-            0,
-        ))?;
+        self.fake_together(&[(kind, detail, x, y)])
+    }
+
+    /// Sends `events`, each `(kind, detail, x, y)`, and waits once for the
+    /// server to have generated all of them, so the application receives them
+    /// back to back.
+    fn fake_together(&self, events: &[(u8, u8, i16, i16)]) -> Outcome {
+        for &(kind, detail, x, y) in events {
+            text(self.connection.xtest_fake_input(
+                kind,
+                detail,
+                x11rb::CURRENT_TIME,
+                self.root,
+                x,
+                y,
+                0,
+            ))?;
+        }
         self.sync()
     }
 
@@ -502,6 +511,26 @@ fn location_entry_has_focus(rgba: &[u8], width: u16) -> bool {
     })
 }
 
+/// Whether a chooser capture shows text in its location entry.
+///
+/// The test portal draws the entry's text dark on a light field, across the
+/// middle of the chooser's top band. A typed absolute path leaves well over a
+/// thousand such pixels there; an empty entry with its thin, lighter cursor
+/// leaves none. Without this check, keys lost by a busy portal would confirm
+/// the folder the chooser shows, which is the home folder.
+fn location_entry_has_text(rgba: &[u8], width: u16) -> bool {
+    let width = usize::from(width);
+    let columns = width / 6..width * 5 / 6;
+    let dark: usize = (rgba.chunks(width * 4).take(48))
+        .map(|row| {
+            (columns.clone())
+                .filter(|&x| row[x * 4..x * 4 + 3].iter().all(|&channel| channel < 110))
+                .count()
+        })
+        .sum();
+    dark >= 100
+}
+
 /// An OS picker ready for confirmation; owned by one running test application.
 pub struct PathSelection {
     kind: &'static str,
@@ -552,6 +581,18 @@ impl<'a> App<'a> {
         evidence: &Path,
         tag: &str,
     ) -> Outcome<Self> {
+        Self::launch_with(server, setup, state_dir, evidence, tag, &[])
+    }
+
+    /// Like [`Self::launch`], with `extra` appended to the command line.
+    pub fn launch_with(
+        server: &'a XServer,
+        setup: &Setup,
+        state_dir: &Path,
+        evidence: &Path,
+        tag: &str,
+        extra: &[&str],
+    ) -> Outcome<Self> {
         text(fs::create_dir_all(evidence))?;
         let fixtures = evidence.join("fixtures");
         if !fixtures.exists() && setup.fixtures.is_dir() {
@@ -577,6 +618,7 @@ impl<'a> App<'a> {
             .arg(evidence.join(format!("{tag}.exit-report.json")))
             .arg("--window-size")
             .arg(format!("{}x{}", WINDOW_SIZE.0, WINDOW_SIZE.1))
+            .args(extra)
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
                 &server
@@ -799,8 +841,8 @@ impl<'a> App<'a> {
     }
 
     /// Types `path` into the chooser's location entry and waits until the
-    /// entry is on screen with the keyboard focus. The chooser may start in
-    /// another view or drop the first keys while a cold portal is still
+    /// entry is on screen with the keyboard focus and shows text. The chooser
+    /// may start in another view or drop keys while a cold portal is still
     /// busy; the keys are then sent again. After `PICKER_ATTEMPTS` tries the
     /// error names the screenshot of the chooser's last state.
     fn enter_path(&mut self, dialog: xproto::Window, trace: u64, path: &str) -> Outcome {
@@ -813,9 +855,11 @@ impl<'a> App<'a> {
             self.key("ctrl-a")?;
             self.text(&self.evidence.join(path).display().to_string())?;
             // Captures of the chooser lag behind the keys, so look until the entry appears.
-            let shown = poll("the location entry", PICKER_ENTRY_PATIENCE, || {
+            let shown = poll("the typed location entry", PICKER_ENTRY_PATIENCE, || {
                 let (width, _, pixels) = self.dialog_pixels(dialog)?;
-                Ok(location_entry_has_focus(&pixels, width).then_some(()))
+                Ok((location_entry_has_focus(&pixels, width)
+                    && location_entry_has_text(&pixels, width))
+                .then_some(()))
             });
             if shown.is_ok() {
                 return Ok(());
@@ -825,7 +869,7 @@ impl<'a> App<'a> {
             self.screenshots.push(file.clone());
             if attempt == PICKER_ATTEMPTS {
                 return Err(format!(
-                    "the system chooser never showed the location entry for `{path}` after {PICKER_ATTEMPTS} attempts; its last state is `{file}`"
+                    "the system chooser never showed `{path}` typed into its location entry after {PICKER_ATTEMPTS} attempts; its last state is `{file}`"
                 ));
             }
         }
@@ -1158,12 +1202,16 @@ impl UiDriver for App<'_> {
                 .map(drop),
             InputBackend::XTest => {
                 let (x, y) = self.device(x, y);
-                self.server.fake(MOTION_NOTIFY_EVENT, 0, x, y)?;
+                // GPUI counts a press towards a double click only when it
+                // handles it within 400 ms of the previous one. Sent apart, a
+                // busy application can draw a frame between the presses and
+                // see two single clicks.
+                let mut events = vec![(MOTION_NOTIFY_EVENT, 0, x, y)];
                 for _ in 0..count {
-                    self.server.fake(BUTTON_PRESS_EVENT, 1, x, y)?;
-                    self.server.fake(BUTTON_RELEASE_EVENT, 1, x, y)?;
+                    events.push((BUTTON_PRESS_EVENT, 1, x, y));
+                    events.push((BUTTON_RELEASE_EVENT, 1, x, y));
                 }
-                Ok(())
+                self.server.fake_together(&events)
             }
         }
     }
@@ -1440,7 +1488,7 @@ pub fn recovered_texts(state: &Path) -> Outcome<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::location_entry_has_focus;
+    use super::{location_entry_has_focus, location_entry_has_text};
 
     const WIDTH: u16 = 120;
 
@@ -1462,6 +1510,30 @@ mod tests {
             &capture(Some([53, 132, 228])),
             WIDTH
         ));
+    }
+
+    /// A light chooser with dark glyph pixels in every other column of rows
+    /// 12 to 27 between `from` and `to`, like typed text in the entry.
+    fn typed(from: usize, to: usize) -> Vec<u8> {
+        let mut rgba = capture(Some([53, 132, 228]));
+        for y in 12..28 {
+            for x in (from..to).step_by(2) {
+                let at = (y * usize::from(WIDTH) + x) * 4;
+                rgba[at..at + 3].copy_from_slice(&[30, 30, 30]);
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn typed_text_is_seen_and_an_empty_entry_or_a_lone_cursor_is_not() {
+        assert!(location_entry_has_text(&typed(20, 100), WIDTH));
+        assert!(!location_entry_has_text(
+            &capture(Some([53, 132, 228])),
+            WIDTH
+        ));
+        // A cursor-sized mark is not text.
+        assert!(!location_entry_has_text(&typed(30, 32), WIDTH));
     }
 
     #[test]

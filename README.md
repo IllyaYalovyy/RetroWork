@@ -82,6 +82,20 @@ are supported in the [project configuration](docs/project-workspace.md).
 Double-click a file to edit text with line numbers, selection, copying
 and keyboard navigation.
 
+The next start brings back the last session: the open projects, the open
+source files in their tab order, the active tab, the cursor of each file, the
+active project and the item selected in each project's tree. Projects reopen
+in the background after the window appears. A project or file that no longer
+exists or cannot be read is skipped and named in Output; restoring only opens
+projects, so it never imports, creates or changes one. File > Recent Projects
+lists the last ten projects opened; choosing one opens it again, and one that
+no longer exists is removed from the list. `--no-restore` starts with an empty
+window and keeps the recent projects. The session is saved in the state
+directory (`--state-dir`, by default `$XDG_STATE_HOME/retrowork-demo`), never
+in a project, and is local to this machine. A start interrupted by a crash
+brings back the last saved session, and unsaved text is offered separately
+for restoring into the same tabs.
+
 Select a package or target under *Build Targets*,
 then Build (`F11`), Run (`F6`), Test (`Alt+F6`) or Stop (`Ctrl+F2`) from the
 Run menu or toolbar. *Build Output* streams the tool's output with its state;

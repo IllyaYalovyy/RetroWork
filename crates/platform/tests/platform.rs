@@ -6,8 +6,8 @@ use std::{cell::RefCell, fs, rc::Rc, time::Duration};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
     DocumentFactory, DocumentKind, Extension, MenuId, Module, ModuleId, ModuleManifest,
-    ModuleState, OpenedDocument, Platform, RejectReason, Shell, StateStore, TextModel, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget,
+    ModuleState, OpenedDocument, Platform, RejectReason, SessionState, Shell, StateStore,
+    TextModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget,
     core::{
         COMMAND_CLEAR_OUTPUT, COMMAND_CLOSE_DOCUMENT, COMMAND_EXIT, COMMAND_LIST_MODULES,
         MENU_TOOLS, VIEW_OUTPUT,
@@ -397,6 +397,22 @@ impl DocumentFactory for NoteFactory {
             provider: Rc::new(Note(RefCell::default())),
         })
     }
+    /// Marks the title, so tests can tell which way a document was opened.
+    fn open_restored(
+        &self,
+        resource: &str,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
+        let mut opened = self.open(resource, cx)?;
+        opened.title.push_str(" (restored)");
+        Ok(opened)
+    }
+    fn check_restore(&self, resource: &str) -> Result<(), String> {
+        match resource.strip_prefix("gone-") {
+            Some(_) => Err(format!("{resource} no longer exists")),
+            None => Ok(()),
+        }
+    }
 }
 
 fn notes_platform(store: Option<StateStore>) -> Platform {
@@ -519,6 +535,17 @@ fn session_is_restored_after_a_restart() {
         ]
     );
     assert_eq!(platform.shell().active_document().unwrap().resource, "b");
+    let titles: Vec<_> = (platform.shell().documents().iter())
+        .map(|document| document.title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        ["A (restored)", "B (restored)", "C (restored)"],
+        "restoring opens through `open_restored`"
+    );
+    open(&mut platform, "d").unwrap();
+    assert_eq!(platform.shell().active_document().unwrap().title, "D");
+    platform.close_document(platform.shell().active_document().unwrap().id);
     assert_eq!(
         platform
             .shell()
@@ -560,6 +587,141 @@ fn session_is_restored_after_a_restart() {
         VIEW_OUTPUT,
         "an unknown saved view falls back to the default"
     );
+}
+
+/// A module's session: a list of names. Restoring opens the first one as a
+/// note and records what it received.
+#[derive(Default)]
+struct Names {
+    names: RefCell<Vec<String>>,
+    restored: RefCell<Vec<(Value, bool)>>,
+}
+
+impl SessionState for Names {
+    fn save(&self) -> Value {
+        json!(*self.names.borrow())
+    }
+    fn restore(&self, saved: &Value, reopen: bool, cx: &mut CommandContext<'_>) {
+        self.restored.borrow_mut().push((saved.clone(), reopen));
+        *self.names.borrow_mut() = serde_json::from_value(saved.clone()).unwrap_or_default();
+        if let (true, Some(first)) = (reopen, self.names.borrow().first()) {
+            cx.shell
+                .open_document(DocumentKind::literal("notes.note"), first.clone());
+        }
+    }
+}
+
+fn names_platform(path: &std::path::Path, names: &Rc<Names>, empty: bool) -> Platform {
+    let names = Rc::clone(names);
+    let mut builder = Platform::builder()
+        .module(module("notes", &[], |cx| {
+            cx.document_factory(DocumentKind::literal("notes.note"), Rc::new(NoteFactory))?;
+            cx.command(command("notes.open"), "Open", |cx| {
+                let resource = cx.string_arg("resource")?.to_owned();
+                cx.shell
+                    .open_document(DocumentKind::literal("notes.note"), resource);
+                Ok(())
+            })
+        }))
+        .module(module("names", &["notes"], move |cx| {
+            cx.session_state(names.clone())
+        }))
+        .state_store(StateStore::new(path));
+    if empty {
+        builder = builder.start_empty();
+    }
+    let platform = builder.build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    platform
+}
+
+fn saved(path: &std::path::Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn module_sessions_come_back_and_unreadable_documents_are_named() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.json");
+    let names = Rc::new(Names::default());
+    {
+        let mut platform = names_platform(&path, &names, false);
+        assert!(names.restored.borrow().is_empty(), "nothing was saved yet");
+        open(&mut platform, "a").unwrap();
+        open(&mut platform, "b").unwrap();
+        // Changed without a platform turn: only the shutdown snapshot has it.
+        *names.names.borrow_mut() = vec!["c".into(), "late".into()];
+    }
+    assert_eq!(saved(&path)["modules"]["names"], json!(["c", "late"]));
+
+    let mut file = saved(&path);
+    file["documents"][0]["resource"] = json!("gone-a");
+    file["modules"]["unloaded.module"] = json!({ "kept": true });
+    fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let names = Rc::new(Names::default());
+    {
+        let mut platform = names_platform(&path, &names, false);
+        assert_eq!(*names.restored.borrow(), [(json!(["c", "late"]), true)]);
+        assert_eq!(
+            open_documents(&platform)
+                .into_iter()
+                .map(|(resource, _)| resource)
+                .collect::<Vec<_>>(),
+            ["b", "c"],
+            "the skipped document is gone and the module reopened its own"
+        );
+        assert_eq!(
+            output(&platform),
+            ["Could not reopen notes.note `gone-a`: gone-a no longer exists"]
+        );
+        assert_eq!(
+            platform.shell().status(),
+            "Restored 1 documents; 1 could not be reopened (see Output)"
+        );
+        assert!(
+            platform
+                .shell()
+                .trace()
+                .since(0)
+                .iter()
+                .any(|event| event.kind == "state.document_skipped" && event.detail == "gone-a")
+        );
+        platform
+            .execute(&command(COMMAND_CLEAR_OUTPUT), None)
+            .unwrap();
+        platform
+            .persistence()
+            .unwrap()
+            .flush(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            saved(&path)["modules"]["unloaded.module"],
+            json!({ "kept": true }),
+            "a module that is not loaded keeps its session"
+        );
+    }
+
+    let names = Rc::new(Names::default());
+    let platform = names_platform(&path, &names, true);
+    assert!(platform.shell().documents().is_empty(), "an empty start");
+    assert_eq!(*names.restored.borrow(), [(json!(["c", "late"]), false)]);
+    drop(platform);
+    assert_eq!(
+        saved(&path)["modules"]["names"],
+        json!(["c", "late"]),
+        "an empty start keeps what the module remembers"
+    );
+}
+
+#[test]
+fn a_module_keeps_one_session_state() {
+    let platform = Platform::builder()
+        .module(module("twice", &[], |cx| {
+            cx.session_state(Rc::new(Names::default()))?;
+            cx.session_state(Rc::new(Names::default()))
+        }))
+        .build();
+    assert!(rejection(&platform, "twice").contains("already keeps a session state"));
 }
 
 #[test]

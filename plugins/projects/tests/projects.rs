@@ -2286,3 +2286,294 @@ fn the_active_project_provides_the_project_settings_file() {
     execute(&mut platform, COMMAND_CLOSE).unwrap();
     assert_eq!(project_file(&platform), None);
 }
+
+/// An application whose state, recent projects included, lives in `state`.
+/// An `empty` one starts without the last session's projects.
+fn restarted(state: &Path, empty: bool) -> Platform {
+    let mut builder = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(FakeModule)
+        .state_store(retrowork_platform::StateStore::new(
+            state.join("state.json"),
+        ));
+    if empty {
+        builder = builder.start_empty();
+    }
+    let mut platform = builder.build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    settle(&mut platform, "the last session is reopened", |platform| {
+        !workspace(platform).is_discovering()
+    });
+    platform
+}
+
+fn roots(platform: &Platform) -> Vec<PathBuf> {
+    workspace(platform)
+        .open_projects()
+        .into_iter()
+        .map(|project| project.root)
+        .collect()
+}
+
+fn output_lines(platform: &Platform) -> Vec<String> {
+    let lines = platform.shell().output().lines();
+    lines.iter().map(|line| line.text.clone()).collect()
+}
+
+fn canonical(directory: &tempfile::TempDir) -> PathBuf {
+    directory.path().canonicalize().unwrap()
+}
+
+fn open_recent(platform: &mut Platform, directory: &Path) {
+    platform
+        .execute(
+            &command(retrowork_projects::COMMAND_OPEN_RECENT),
+            Some(&serde_json::json!({ "directory": directory })),
+        )
+        .unwrap();
+    settle(platform, "the recent project is open", |platform| {
+        !workspace(platform).is_discovering()
+    });
+}
+
+#[test]
+fn open_projects_their_selection_and_the_active_one_come_back_after_a_restart() {
+    let first = project("echo first\n");
+    let second = project("echo second\n");
+    let state = tempfile::tempdir().unwrap();
+    let configuration = first.path().join(".retrowork/project.toml");
+    let written = fs::read(&configuration).unwrap();
+    {
+        let mut platform = restarted(state.path(), false);
+        open(&mut platform, first.path());
+        open(&mut platform, second.path());
+        view_select(&mut platform, "p2/unit:core");
+        view_select(&mut platform, "p1/target:core:bin:tool");
+    }
+
+    let platform = restarted(state.path(), false);
+    assert_eq!(roots(&platform), [canonical(&first), canonical(&second)]);
+    let projects = workspace(&platform);
+    assert_eq!(projects.project().unwrap().root, canonical(&first));
+    assert_eq!(
+        projects.scope(),
+        Scope::Target {
+            unit: "core".into(),
+            target: "bin:tool".into()
+        }
+    );
+    assert_eq!(
+        tree(&platform).selected.as_deref(),
+        Some("p1/target:core:bin:tool")
+    );
+    assert_eq!(platform.shell().status(), "Restored 2 projects");
+    assert_eq!(
+        projects.recent_projects(),
+        [canonical(&second), canonical(&first)],
+        "reopening does not reorder the recent projects"
+    );
+    drop((projects, platform));
+    assert_eq!(
+        fs::read(&configuration).unwrap(),
+        written,
+        "restoring never writes the project's configuration"
+    );
+
+    // The other project's selection was kept too.
+    let mut platform = restarted(state.path(), false);
+    view_select(&mut platform, "p2/project");
+    assert_eq!(tree(&platform).selected.as_deref(), Some("p2/project"));
+    drop(platform);
+    let platform = restarted(state.path(), false);
+    assert_eq!(
+        workspace(&platform).project().unwrap().root,
+        canonical(&second)
+    );
+}
+
+#[test]
+fn projects_that_are_gone_or_unconfigured_are_skipped_and_named_without_importing() {
+    let kept = project("echo kept\n");
+    let removed = project("echo removed\n");
+    let unconfigured = project("echo unconfigured\n");
+    let state = tempfile::tempdir().unwrap();
+    {
+        let mut platform = restarted(state.path(), false);
+        for directory in [&kept, &removed, &unconfigured] {
+            open(&mut platform, directory.path());
+        }
+        view_select(&mut platform, "p1/unit:core");
+    }
+    let removed_root = canonical(&removed);
+    let unconfigured_root = canonical(&unconfigured);
+    fs::remove_dir_all(&removed_root).unwrap();
+    fs::remove_dir_all(unconfigured_root.join(".retrowork")).unwrap();
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.path().join("state.json")).unwrap()).unwrap();
+    file["modules"][retrowork_projects::MODULE_ID]["open"][0]["selected"] =
+        serde_json::json!("unit:gone");
+    fs::write(
+        state.path().join("state.json"),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+
+    let mut platform = restarted(state.path(), false);
+    assert_eq!(roots(&platform), [canonical(&kept)]);
+    let output = output_lines(&platform);
+    for (root, reason) in [
+        (&removed_root, "is not a directory"),
+        (&unconfigured_root, "has no RetroWork configuration"),
+    ] {
+        let prefix = format!(
+            "Could not reopen project {} from the last session: ",
+            root.display()
+        );
+        assert!(
+            output
+                .iter()
+                .any(|line| line.starts_with(&prefix) && line.contains(reason)),
+            "{root:?} {reason}: {output:?}"
+        );
+    }
+    assert!(
+        output.iter().any(
+            |line| line == "The item `unit:gone` selected in the last session no longer exists"
+        )
+    );
+    assert_eq!(
+        platform.shell().status(),
+        "Restored 1 project; 2 could not be reopened (see Output)"
+    );
+    assert!(
+        !unconfigured_root.join(".retrowork").exists(),
+        "restoring never imports a folder"
+    );
+    assert!(!removed_root.exists(), "restoring never creates a folder");
+
+    // Choosing a recent project that is gone removes it and says so.
+    let recent = workspace(&platform).recent_projects();
+    assert_eq!(recent.len(), 3);
+    for root in [&removed_root, &unconfigured_root] {
+        open_recent(&mut platform, root);
+        assert!(
+            platform
+                .shell()
+                .status()
+                .contains("it was removed from Recent Projects")
+        );
+    }
+    assert!(output_lines(&platform).iter().any(|line| line
+        == &format!(
+            "{} is no longer a configured project; it was removed from Recent Projects",
+            unconfigured_root.display()
+        )));
+    assert_eq!(workspace(&platform).recent_projects(), [canonical(&kept)]);
+    assert!(!unconfigured_root.join(".retrowork").exists());
+}
+
+#[test]
+fn recent_projects_are_bounded_reopen_a_closed_project_and_survive_an_empty_start() {
+    let directories: Vec<_> = (0..retrowork_projects::MAX_RECENT_PROJECTS + 2)
+        .map(|_| project("echo ok\n"))
+        .collect();
+    let state = tempfile::tempdir().unwrap();
+    let mut platform = restarted(state.path(), false);
+    assert!(
+        platform
+            .command_disabled_reason(&command(retrowork_projects::COMMAND_OPEN_RECENT), None)
+            .is_some_and(|reason| reason.contains("no project was opened yet"))
+    );
+    for directory in &directories {
+        open(&mut platform, directory.path());
+        execute(&mut platform, COMMAND_CLOSE).unwrap();
+    }
+    let newest: Vec<_> = directories.iter().rev().map(canonical).collect();
+    assert_eq!(
+        workspace(&platform).recent_projects(),
+        newest[..retrowork_projects::MAX_RECENT_PROJECTS]
+    );
+    let listed = platform
+        .command_choices(&command(retrowork_projects::COMMAND_OPEN_RECENT))
+        .unwrap();
+    assert_eq!(listed.len(), retrowork_projects::MAX_RECENT_PROJECTS);
+    assert_eq!(listed[1].label, newest[1].display().to_string());
+    assert_eq!(
+        listed[1].args,
+        serde_json::json!({ "directory": newest[1] })
+    );
+
+    open_recent(&mut platform, &newest[1]);
+    assert_eq!(roots(&platform), [newest[1].clone()]);
+    assert_eq!(workspace(&platform).recent_projects()[0], newest[1]);
+    drop(platform);
+
+    let platform = restarted(state.path(), true);
+    assert!(roots(&platform).is_empty(), "an empty start opens nothing");
+    assert_eq!(workspace(&platform).recent_projects()[0], newest[1]);
+    drop(platform);
+    let platform = restarted(state.path(), false);
+    assert!(
+        roots(&platform).is_empty(),
+        "the empty session was the last one"
+    );
+    assert_eq!(workspace(&platform).recent_projects()[0], newest[1]);
+}
+
+#[test]
+fn stopping_a_restore_leaves_the_rest_closed_and_unreadable_sessions_start_empty() {
+    let slow = project("echo slow\n");
+    fs::write(
+        slow.path().join("discovery.sh"),
+        "sleep 30; cat fake.project\n",
+    )
+    .unwrap();
+    let other = project("echo other\n");
+    let state = tempfile::tempdir().unwrap();
+    let saved = serde_json::json!({
+        "schema": 1,
+        "modules": { retrowork_projects::MODULE_ID: {
+            "open": [{ "root": slow.path() }, { "root": other.path() }],
+            "recent": [other.path(), other.path(), slow.path()],
+        } },
+    });
+    fs::write(state.path().join("state.json"), saved.to_string()).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(FakeModule)
+        .state_store(retrowork_platform::StateStore::new(
+            state.path().join("state.json"),
+        ))
+        .build();
+    assert!(
+        workspace(&platform).is_discovering(),
+        "the first frame does not wait"
+    );
+    assert_eq!(
+        workspace(&platform).recent_projects(),
+        [other.path(), slow.path()],
+        "duplicates are dropped"
+    );
+    execute(&mut platform, COMMAND_STOP).unwrap();
+    settle(&mut platform, "discovery stopped", |platform| {
+        !workspace(platform).is_discovering()
+    });
+    assert!(roots(&platform).is_empty());
+    assert!(
+        output_lines(&platform)
+            .iter()
+            .any(|line| line == "Stopped reopening the last session; 2 projects stay closed")
+    );
+    drop(platform);
+
+    let saved = serde_json::json!({
+        "schema": 1,
+        "modules": { retrowork_projects::MODULE_ID: { "open": 7 } },
+    });
+    fs::write(state.path().join("state.json"), saved.to_string()).unwrap();
+    let platform = restarted(state.path(), false);
+    assert!(roots(&platform).is_empty());
+    assert!(workspace(&platform).recent_projects().is_empty());
+}

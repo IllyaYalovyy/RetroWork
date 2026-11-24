@@ -140,6 +140,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 }
                 println!("{:<44} {}", PERSISTENCE, PERSISTENCE_PROVES);
                 println!("{:<44} {}", RECOVERY, RECOVERY_PROVES);
+                println!("{:<44} {}", SESSION, SESSION_PROVES);
                 return Ok(None);
             }
             "--input" => {
@@ -161,6 +162,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         && scenarios::find(only).is_none()
         && only != PERSISTENCE
         && only != RECOVERY
+        && only != SESSION
     {
         return Err(format!("no scenario `{only}`; see --list"));
     }
@@ -260,6 +262,12 @@ fn run(args: Args) -> Outcome<bool> {
     if wanted(RECOVERY) {
         let mut seen = Coverage::default();
         let report = run_recovery(&server, &setup, &artifacts, &mut seen);
+        coverage.merge(seen, report.status == "passed");
+        reports.push(report);
+    }
+    if wanted(SESSION) {
+        let mut seen = Coverage::default();
+        let report = run_session(&server, &setup, &artifacts, &mut seen);
         coverage.merge(seen, report.status == "passed");
         reports.push(report);
     }
@@ -919,6 +927,292 @@ fn run_recovery(
     )
 }
 
+const SESSION: &str = "session-restore-across-restart";
+const SESSION_PROVES: &str = "after File > Exit the next start reopens both projects, the source tabs in their order, the active tab, each cursor, the active project and its selected target; a deleted project and a deleted file are skipped and named in Output; File > Recent Projects reopens a closed project and removes a deleted one; --no-restore starts with an empty window and keeps the recent projects; no project configuration is written";
+
+/// The source tab, line and column a session leaves its cursor at.
+type Cursor = (String, usize, usize);
+
+/// Moves the cursor of the active source document to `line` and `column`
+/// with the keyboard and checks the position the editor shows.
+fn move_cursor(ui: &mut Ui<'_>, line: usize, column: usize) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    for _ in 1..line {
+        ui.press("down")?;
+    }
+    for _ in 1..column {
+        ui.press("right")?;
+    }
+    ui.expect_text_contains("doc.position", &format!("Ln {line}, Col {column}"))
+}
+
+/// Checks that the tab of each cursor shows the cursor where it was left,
+/// ending on the first tab.
+fn expect_cursors(ui: &mut Ui<'_>, cursors: &[Cursor]) -> Outcome {
+    for (tab, line, column) in cursors.iter().rev() {
+        ui.click(tab)?;
+        ui.expect_selected(tab, true)?;
+        ui.expect_text_contains("doc.position", &format!("Ln {line}, Col {column}"))?;
+    }
+    Ok(())
+}
+
+/// Keeps a copy of the state file as `<tag>.state.json`.
+fn keep_state(state: &Path, directory: &Path, tag: &str, evidence: &mut Vec<String>) -> Outcome {
+    let file = format!("{tag}.state.json");
+    io(
+        fs::copy(state.join("state.json"), directory.join(&file)),
+        "cannot keep the state file",
+    )?;
+    evidence.push(file);
+    Ok(())
+}
+
+/// The exit a user makes through File > Exit, as the exit report records it.
+const MENU_EXIT: [(&str, &str); 3] = [
+    ("ui.mouse_down", ""),
+    ("ui.activate", "menu.file.exit"),
+    ("command.executed", "workbench.exit"),
+];
+
+/// The exit a user makes with Ctrl+Q, as the exit report records it.
+const KEY_EXIT: [(&str, &str); 3] = [
+    ("ui.key_down", "ctrl-q"),
+    ("ui.activate", "key.ctrl-q"),
+    ("command.executed", "workbench.exit"),
+];
+
+fn run_session(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    coverage: &mut Coverage,
+) -> ScenarioReport {
+    let started = Instant::now();
+    let directory = artifacts.join(SESSION);
+    let state = directory.join("state");
+    let fixtures = directory.join("fixtures");
+    let mut evidence = Vec::new();
+    let outcome = (|| {
+        let mut app = App::launch(server, setup, &state, &directory, "first")?;
+        let configurations = ["workspace", "finder-alpha"]
+            .map(|name| fixtures.join(name).join(".retrowork/project.toml"));
+        let written = configurations
+            .iter()
+            .map(|path| io(fs::read(path), "cannot read a project configuration"))
+            .collect::<Outcome<Vec<_>>>()?;
+        let cursors = instance(
+            &mut app,
+            &directory,
+            "first",
+            &mut evidence,
+            coverage,
+            |ui| {
+                scenarios::open_project(ui, "workspace", "workspace")?;
+                ui.double_click(&scenarios::project_node("target:app:bin:app"))?;
+                ui.expect_text_contains("doc.source", "fn main() {")?;
+                ui.double_click(&scenarios::project_node("target:greeter:lib:greeter"))?;
+                ui.expect_text_contains("doc.source", "pub fn greeting")?;
+                move_cursor(ui, 2, 5)?;
+                let tabs = scenarios::source_tabs(ui)?;
+                let [main, greeter] = <[String; 2]>::try_from(tabs)
+                    .map_err(|tabs| format!("expected two source tabs, found {tabs:?}"))?;
+                ui.click(&main)?;
+                move_cursor(ui, 2, 9)?;
+                scenarios::open_project(ui, "finder-alpha", "alpha")?;
+                ui.click("view.projects.tree.node.p2/file:src")?;
+                ui.double_click("view.projects.tree.node.p2/file:src/reader.rs")?;
+                ui.expect_text("doc.source", "alpha source")?;
+                scenarios::open_project(ui, "finder-beta", "beta")?;
+                ui.click(&main)?;
+                ui.click(&scenarios::project_node("target:app:bin:app"))?;
+                ui.expect_selected(&scenarios::project_node("target:app:bin:app"), true)?;
+                ui.checkpoint("before-exit")?;
+                ui.click("menu.file")?;
+                ui.click("menu.file.exit")?;
+                Ok(vec![(main, 2, 9), (greeter, 2, 5)])
+            },
+        )?;
+        confirm_exit(&mut app, &MENU_EXIT, coverage)?;
+        keep_state(&state, &directory, "first", &mut evidence)?;
+        let beta = io(
+            fs::canonicalize(fixtures.join("finder-beta")),
+            "cannot find the beta project",
+        )?;
+        let reader = io(
+            fs::canonicalize(fixtures.join("finder-alpha/src/reader.rs")),
+            "cannot find the alpha source",
+        )?;
+        io(fs::remove_dir_all(&beta), "cannot delete the beta project")?;
+        io(fs::remove_file(&reader), "cannot delete the alpha source")?;
+
+        let mut app = App::launch(server, setup, &state, &directory, "second")?;
+        instance(
+            &mut app,
+            &directory,
+            "second",
+            &mut evidence,
+            coverage,
+            |ui| {
+                ui.expect_trace(
+                    0,
+                    &[(
+                        "project.restored",
+                        "Restored 2 projects; 1 could not be reopened (see Output)",
+                    )],
+                )?;
+                let tabs = scenarios::source_tabs(ui)?;
+                let expected: Vec<_> = cursors.iter().map(|(tab, ..)| tab.clone()).collect();
+                if tabs != expected {
+                    return Err(format!("the source tabs are {tabs:?}, not {expected:?}"));
+                }
+                ui.expect_selected(&expected[0], true)?;
+                ui.expect_selected(&scenarios::project_node("target:app:bin:app"), true)?;
+                ui.expect_present("view.projects.tree.node.p2/project")?;
+                ui.expect_absent("view.projects.tree.node.p3/project")?;
+                ui.click(BOTTOM_OUTPUT)?;
+                ui.expect_output_contains(&format!(
+                    "Could not reopen project {} from the last session",
+                    beta.display()
+                ))?;
+                ui.expect_output_contains(&format!(
+                    "`{}`: the file no longer exists",
+                    reader.display()
+                ))?;
+                expect_cursors(ui, &cursors)?;
+                ui.checkpoint("restored")?;
+
+                ui.click("view.projects.tree.node.p2/project")?;
+                ui.click("menu.file")?;
+                ui.click("menu.file.close-project")?;
+                ui.expect_absent("view.projects.tree.node.p2/project")?;
+                scenarios::reopen_recent(ui, "finder-alpha", "Opened alpha (")?;
+                ui.expect_present("view.projects.tree.node.p3/project")?;
+                scenarios::reopen_recent(
+                    ui,
+                    "finder-beta",
+                    "no longer exists; it was removed from Recent Projects",
+                )?;
+                ui.click("menu.file")?;
+                let entries = ui.expect_count(&format!("{}.", scenarios::RECENT_PROJECTS), 2)?;
+                if (entries.with_prefix(scenarios::RECENT_PROJECTS).iter())
+                    .any(|entry| entry.label.ends_with("/finder-beta"))
+                {
+                    return Err("the deleted project is still a recent project".into());
+                }
+                ui.checkpoint("recent-projects")?;
+                ui.press("escape")?;
+                ui.expect_absent(scenarios::RECENT_PROJECTS)?;
+                ui.press("ctrl-q")
+            },
+        )?;
+        confirm_exit(&mut app, &KEY_EXIT, coverage)?;
+        keep_state(&state, &directory, "second", &mut evidence)?;
+
+        let mut app = App::launch_with(
+            server,
+            setup,
+            &state,
+            &directory,
+            "third",
+            &["--no-restore"],
+        )?;
+        instance(
+            &mut app,
+            &directory,
+            "third",
+            &mut evidence,
+            coverage,
+            |ui| {
+                ui.click(scenarios::PROJECTS_TAB)?;
+                ui.expect_text(
+                    "view.projects.tree.empty",
+                    "Use File > Import Project or Open Project.",
+                )?;
+                ui.expect_count("doc.tab.", 0)?;
+                ui.checkpoint("empty-start")?;
+                scenarios::reopen_recent(ui, "workspace", "Opened workspace (")?;
+                ui.expect_present(&scenarios::project_node("unit:app"))?;
+                ui.checkpoint("recent-project-in-empty-start")?;
+                ui.press("ctrl-q")
+            },
+        )?;
+        confirm_exit(&mut app, &KEY_EXIT, coverage)?;
+        keep_state(&state, &directory, "third", &mut evidence)?;
+        for (path, bytes) in configurations.iter().zip(written) {
+            if io(fs::read(path), "cannot read a project configuration")? != bytes {
+                return Err(format!("{} was changed", path.display()));
+            }
+        }
+        Ok(())
+    })();
+    finish(
+        SESSION,
+        SESSION_PROVES,
+        started,
+        outcome,
+        evidence,
+        &directory,
+    )
+}
+
+/// Leaves two recent projects behind, then reopens one through broken
+/// pointer input in a start with `--no-restore`. The reopening must fail.
+fn session_control(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    name: &'static str,
+    fault: Fault,
+) -> ControlReport {
+    let directory = artifacts.join("negative-controls").join(name);
+    let state = directory.join("state");
+    let result = (|| {
+        let mut app = App::launch(server, setup, &state, &directory, "first")?;
+        {
+            let mut ui = Ui::new(&mut app);
+            scenarios::open_project(&mut ui, "finder-alpha", "alpha")?;
+            scenarios::open_project(&mut ui, "finder-beta", "beta")?;
+            ui.press("ctrl-q")?;
+        }
+        let status = app.wait_for_exit(Duration::from_secs(600))?;
+        if !status.success() {
+            return Err(format!("the application exited with {status}"));
+        }
+        let mut app = App::launch_with(
+            server,
+            setup,
+            &state,
+            &directory,
+            "second",
+            &["--no-restore"],
+        )?;
+        let outcome = {
+            let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
+            scenarios::reopen_recent(&mut Ui::new(&mut broken), "finder-beta", "Opened beta (")
+        };
+        let _ = app.screenshot("after");
+        Ok::<_, String>(outcome)
+    })();
+    let (detected, failure) = match result {
+        Ok(Err(failure)) => (true, Some(failure)),
+        Ok(Ok(())) => (false, None),
+        Err(error) => (false, Some(format!("could not run: {error}"))),
+    };
+    println!(
+        "  {} negative control {name} ({fault:?} in {SESSION})",
+        if detected { "PASS" } else { "FAIL" }
+    );
+    ControlReport {
+        name,
+        fault: format!("{fault:?}"),
+        scenario: SESSION,
+        detected,
+        failure: failure.map(|text| text.lines().next().unwrap_or_default().to_owned()),
+    }
+}
+
 /// Waits for the application to quit by itself after the user asked it to,
 /// then checks its exit report: the process must exit with success, and the
 /// trace it wrote on the way out must show `expected` in order. The controls
@@ -1130,6 +1424,20 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
         reports.push(recovery_control(
             server, setup, artifacts, name, fault, control,
         ));
+    }
+    for (name, fault) in [
+        (
+            "dropped-pointer-reopening-a-recent-project",
+            Fault::DropPointer,
+        ),
+        (
+            "misaimed-pointer-reopening-a-recent-project",
+            // One menu row lower: the File menu does not open, or the
+            // neighbouring entry is chosen.
+            Fault::MisaimPointer { dx: 0., dy: 24. },
+        ),
+    ] {
+        reports.push(session_control(server, setup, artifacts, name, fault));
     }
     reports
 }

@@ -18,7 +18,7 @@ use crate::{
     command::{CommandContext, CommandError, CommandSpec},
     contribution::{
         Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord, MenuItem, MenuSpec,
-        ToolbarItem, ViewLocation, ViewSpec,
+        SessionState, ToolbarItem, ViewLocation, ViewSpec,
     },
     core::CORE_MODULE_ID,
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
@@ -423,6 +423,20 @@ impl<'a> ActivationContext<'a> {
         self.staged
             .document_observers
             .push((self.manifest.id.clone(), observer));
+    }
+
+    /// Saves `state` with the session and hands it back at the next start.
+    /// Fails if this module already registered one.
+    pub fn session_state(&mut self, state: Rc<dyn SessionState>) -> Result<(), ActivationError> {
+        if self.staged.session_states.contains_key(&self.manifest.id) {
+            return Err(ActivationError::new(
+                "the module already keeps a session state",
+            ));
+        }
+        self.staged
+            .session_states
+            .insert(self.manifest.id.clone(), state);
+        Ok(())
     }
 
     /// Registers a typed setting and returns the handle that reads its value

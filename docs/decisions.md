@@ -479,3 +479,30 @@ configurations.
 **Limits.** A dock cannot be dragged closed; hiding is a command. The layout
 is per machine and not per project, and the window size is not saved.
 
+
+## Session restore and recent projects
+
+- **No new library or tool.** The session is part of the existing
+  `state.json`, written by the existing background writer with atomic
+  replacement, and read with the existing `serde` and `serde_json`. The
+  recent projects are a choosing command, which the workbench already draws
+  as menu rows; no menu or list component was added.
+- **Modules keep their own part.** `SessionState` lets a module save a JSON
+  value next to the documents and receive it at the next start. Projects uses
+  it for open projects, selections, the active project and recent projects.
+  This keeps project knowledge out of the platform and needs no second file,
+  writer or schema number: a new field with a default leaves older state
+  files readable. A separate file under the Projects local-state folder was
+  not used, because it would need its own atomic writer, shutdown flush and
+  `--no-state` handling, all of which the state file already has.
+- **Reopening is opening.** Restored projects go through the ordinary Open
+  path on the discovery worker, one at a time, so the first frame does not
+  wait for a build tool and the same validation applies. Import is never used,
+  so a folder that lost its configuration is skipped rather than configured.
+- **Cursors are document state.** A source document saves its cursor through
+  the existing `ViewProvider::persisted_state`; the editor is moved there
+  with the existing reveal request, so no new editor integration was needed.
+- **Desktop recent-file lists are not used.** The freedesktop recently-used
+  list is shared by all applications and has no notion of a configured
+  project; the list here holds only RetroWork projects and lives with the
+  session.

@@ -53,6 +53,7 @@ pub struct PlatformBuilder {
     store: Option<StateStore>,
     recovery: Option<PathBuf>,
     user_settings: Option<PathBuf>,
+    start_empty: bool,
 }
 
 impl PlatformBuilder {
@@ -78,6 +79,14 @@ impl PlatformBuilder {
     /// every change.
     pub fn state_store(mut self, store: StateStore) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Starts without the documents and projects of the last session. The
+    /// state is still read, so the layout and what modules keep across
+    /// sessions, such as recently used projects, stay, and it is still saved.
+    pub fn start_empty(mut self) -> Self {
+        self.start_empty = true;
         self
     }
 
@@ -226,6 +235,8 @@ impl PlatformBuilder {
             recovery: Recovery::default(),
             shutting_down: Cell::new(false),
             restore_documents,
+            retained_sessions: BTreeMap::new(),
+            restoring: RestoredDocuments::default(),
         };
         platform.report_modules();
         for location in [ViewLocation::Left, ViewLocation::Bottom] {
@@ -234,7 +245,7 @@ impl PlatformBuilder {
                 platform.shell.set_active_view(location, first);
             }
         }
-        platform.restore_state();
+        platform.restore_state(!self.start_empty);
         if let Some(store) = platform.store.take()
             && !store.is_read_only()
         {
@@ -355,6 +366,19 @@ pub struct Platform {
     shutting_down: Cell<bool>,
     /// The core setting that decides whether `restore_state` reopens documents.
     restore_documents: Option<Setting<bool>>,
+    /// Saved sessions of modules that are not loaded, kept for a later start.
+    retained_sessions: BTreeMap<String, Value>,
+    /// The documents reopened from the last session.
+    restoring: RestoredDocuments,
+}
+
+/// The documents reopened from the last session and how many came back.
+#[derive(Default)]
+struct RestoredDocuments {
+    /// Reopened documents whose content is still loading.
+    loading: Vec<DocumentId>,
+    restored: usize,
+    skipped: usize,
 }
 
 impl Platform {
@@ -537,7 +561,7 @@ impl Platform {
                     resource,
                     event,
                 } => {
-                    let index = self.open_document(&kind, &resource)?;
+                    let index = self.open_document(&kind, &resource, false)?;
                     if let Some(event) = event {
                         let provider = Rc::clone(&self.shell.documents()[index].provider);
                         let owner = self.shell.documents()[index].owner.clone();
@@ -567,10 +591,13 @@ impl Platform {
         Ok(())
     }
 
+    /// Opens `resource` as a document of `kind`, or activates it when it is
+    /// open. `restoring` documents reopen the last session.
     fn open_document(
         &mut self,
         kind: &DocumentKind,
         resource: &str,
+        restoring: bool,
     ) -> Result<usize, CommandError> {
         let (owner, factory) = self
             .contributions
@@ -586,14 +613,16 @@ impl Platform {
             self.shell.activate_document(index);
             return Ok(index);
         }
-        let opened = factory.open(
-            resource,
-            &mut CommandContext {
-                shell: &mut self.shell,
-                services: self.services.access(Some(&owner)),
-                args: None,
-            },
-        )?;
+        let mut cx = CommandContext {
+            shell: &mut self.shell,
+            services: self.services.access(Some(&owner)),
+            args: None,
+        };
+        let opened = if restoring {
+            factory.open_restored(resource, &mut cx)
+        } else {
+            factory.open(resource, &mut cx)
+        }?;
         let index = self.shell.push_document(Document {
             id: DocumentId(0),
             kind: kind.clone(),
@@ -777,6 +806,15 @@ impl Platform {
                 })
                 .collect(),
             layout: serde_json::to_value(self.shell.layout()).ok(),
+            modules: self
+                .retained_sessions
+                .clone()
+                .into_iter()
+                .chain(
+                    (self.contributions.session_states.iter())
+                        .map(|(owner, state)| (owner.to_string(), state.save())),
+                )
+                .collect(),
         }
     }
 
@@ -803,6 +841,13 @@ impl Platform {
     /// Closes the completion inbox and returns the handle for a final state flush.
     /// The front end must stop accepting input before calling this.
     pub fn begin_shutdown(&self) -> Option<crate::Persistence> {
+        if !self.shutting_down.get() {
+            // Cursor moves reach documents without a platform turn, and
+            // modules forget their sessions when they stop.
+            if let Some(writer) = &self.state_writer {
+                writer.submit(self.persisted_state());
+            }
+        }
         if !self.shutting_down.replace(true) {
             self.services.reader().close();
             self.services.shutdown();
@@ -810,16 +855,19 @@ impl Platform {
         self.persistence()
     }
 
-    /// Ends a turn: tells document observers, then saves state and
-    /// recovery text that changed.
+    /// Ends a turn: closes restored documents that failed to load, tells
+    /// document observers, then saves state and recovery text that changed.
     fn save_if_changed(&mut self) {
+        self.close_failed_restores();
         if !self.shutting_down.get() {
             for (_, observer) in &self.contributions.document_observers {
                 observer.documents_changed(&self.shell);
             }
         }
         self.finish_exports();
-        if let Some(writer) = &self.state_writer {
+        if let Some(writer) = &self.state_writer
+            && !self.shutting_down.get()
+        {
             writer.submit(self.persisted_state());
             let error = writer.error();
             report_write_error(
@@ -1065,7 +1113,7 @@ impl Platform {
         let result = DocumentKind::new(&stored.kind)
             .map_err(|error| CommandError::Failed(error.to_string()))
             .and_then(|kind| {
-                self.open_document(&kind, &stored.resource)
+                self.open_document(&kind, &stored.resource, false)
                     .inspect_err(|error| {
                         refused = stored.keyed.then(|| error.to_string());
                     })
@@ -1185,10 +1233,15 @@ impl Platform {
         }
     }
 
-    fn restore_state(&mut self) {
+    /// Reopens the documents of the last session unless `reopen` is false,
+    /// and hands each module its saved session. Documents that can no
+    /// longer be opened are skipped and named in the Output; one whose
+    /// content later fails to load is closed the same way at the end of the
+    /// turn that reports it.
+    fn restore_state(&mut self, reopen: bool) {
         let Some(store) = &mut self.store else { return };
         let path = store.path().display().to_string();
-        let state = match store.load() {
+        let mut state = match store.load() {
             Ok(LoadOutcome::Fresh) => return,
             Ok(LoadOutcome::Loaded(state)) => state,
             Ok(LoadOutcome::Quarantined { moved_to, reason }) => {
@@ -1223,9 +1276,13 @@ impl Platform {
             }
         };
 
-        let mut restored = 0;
         let mut active = None;
-        let documents = if self.restore_documents.as_ref().is_none_or(Setting::get) {
+        let documents = if !reopen {
+            self.shell
+                .trace_mut()
+                .record("state.documents_skipped", "empty start");
+            &[]
+        } else if self.restore_documents.as_ref().is_none_or(Setting::get) {
             &state.documents[..]
         } else {
             self.shell.trace_mut().record(
@@ -1237,26 +1294,25 @@ impl Platform {
         for (position, document) in documents.iter().enumerate() {
             let opened = DocumentKind::new(&document.kind)
                 .map_err(|error| CommandError::Failed(error.to_string()))
-                .and_then(|kind| self.open_document(&kind, &document.resource));
+                .and_then(|kind| {
+                    self.check_restore(&kind, &document.resource)?;
+                    self.open_document(&kind, &document.resource, true)
+                });
             match opened {
                 Ok(index) => {
+                    let opened = &self.shell.documents()[index];
                     if let Some(saved) = &document.state {
-                        self.shell.documents()[index].provider.restore_state(saved);
+                        opened.provider.restore_state(saved);
                     }
+                    self.restoring.loading.push(opened.id);
                     if state.active_document == Some(position) {
                         active = Some(index);
                     }
-                    restored += 1;
+                    self.restoring.restored += 1;
                 }
                 Err(error) => {
                     self.shell.requests.clear();
-                    self.shell.output().append(
-                        format!(
-                            "Could not reopen {} `{}`: {error}",
-                            document.kind, document.resource
-                        ),
-                        Tone::Warning,
-                    );
+                    self.skip_document(&document.kind, &document.resource, &error.to_string());
                 }
             }
         }
@@ -1276,15 +1332,107 @@ impl Platform {
                 self.shell.set_active_view(location, view);
             }
         }
+        self.shell.trace_mut().record(
+            "state.restored",
+            format!("{} documents", self.restoring.restored),
+        );
+        self.show_restore_status();
+        if let Some(saved) = &state.layout {
+            self.restore_layout(saved);
+        }
+        let mut sessions = std::mem::take(&mut state.modules);
+        for (owner, module) in self.contributions.session_states.clone() {
+            if let Some(saved) = sessions.remove(owner.as_str()) {
+                module.restore(
+                    &saved,
+                    reopen,
+                    &mut CommandContext {
+                        shell: &mut self.shell,
+                        services: self.services.access(Some(&owner)),
+                        args: None,
+                    },
+                );
+            }
+        }
+        if let Err(error) = self.drain_requests() {
+            self.report_failure("Restoring the session failed", &error);
+        }
+        self.retained_sessions = sessions;
+    }
+
+    /// Names a document of the last session that cannot come back, and counts it.
+    fn skip_document(&mut self, kind: &str, resource: &str, reason: &str) {
+        self.restoring.skipped += 1;
         self.shell
             .trace_mut()
-            .record("state.restored", format!("{restored} documents"));
-        if restored > 0 {
+            .record("state.document_skipped", resource);
+        self.shell.output().append(
+            format!("Could not reopen {kind} `{resource}`: {reason}"),
+            Tone::Warning,
+        );
+    }
+
+    /// Says in the status bar how many documents of the last session came back.
+    fn show_restore_status(&mut self) {
+        let RestoredDocuments {
+            restored, skipped, ..
+        } = self.restoring;
+        if skipped > 0 {
+            self.shell.set_status(format!(
+                "Restored {restored} documents; {skipped} could not be reopened (see Output)"
+            ));
+        } else if restored > 0 {
             self.shell
                 .set_status(format!("Restored {restored} documents"));
         }
-        if let Some(saved) = &state.layout {
-            self.restore_layout(saved);
+    }
+
+    /// Closes the documents of the last session whose first load failed,
+    /// names each in Output and corrects the restore status. Documents that
+    /// loaded or were closed are no longer followed.
+    fn close_failed_restores(&mut self) {
+        if self.restoring.loading.is_empty() {
+            return;
+        }
+        let mut failed = Vec::new();
+        self.restoring.loading.retain(|&id| {
+            match self
+                .shell
+                .document(id)
+                .map(|document| document.provider.loaded())
+            {
+                Some(None) => true,
+                Some(Some(Err(reason))) => {
+                    failed.push((id, reason));
+                    false
+                }
+                Some(Some(Ok(()))) | None => false,
+            }
+        });
+        if failed.is_empty() {
+            return;
+        }
+        for (id, reason) in failed {
+            let Some(index) = self.shell.document_index(id) else {
+                continue;
+            };
+            let document = &self.shell.documents()[index];
+            let (kind, resource) = (document.kind.to_string(), document.resource.clone());
+            if self.shell.close_document(index) {
+                self.restoring.restored -= 1;
+                self.skip_document(&kind, &resource, &reason);
+            }
+        }
+        self.show_restore_status();
+    }
+
+    /// Asks the factory of `kind` whether `resource` can come back.
+    fn check_restore(&self, kind: &DocumentKind, resource: &str) -> Result<(), CommandError> {
+        match self.contributions.document_factories.get(kind) {
+            Some((_, factory)) => factory
+                .check_restore(resource)
+                .map_err(CommandError::Failed),
+            None => Ok(()),
         }
     }
 

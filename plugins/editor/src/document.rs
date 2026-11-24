@@ -9,17 +9,19 @@ use crate::{
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentFactory, DocumentId, Inbox, ModuleResource, NativeValue,
-    OpenedDocument, ResourceChange, Reveal, Shell, SourceModel, SourceStyle, Tone, ViewContent,
-    ViewEvent, ViewProvider,
+    OpenedDocument, ResourceChange, Reveal, Shell, SourceModel, SourceStyle, TextPoint, Tone,
+    ViewContent, ViewEvent, ViewProvider,
     document_file::{self, Disk, DocumentFile},
     document_session::{
         DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent,
     },
     recovery::RecoveredText,
 };
+use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    io,
+    collections::VecDeque,
+    fs, io,
     path::{Path, PathBuf},
     rc::{Rc, Weak as RcWeak},
     sync::{
@@ -85,6 +87,8 @@ struct IndentationFileSaved;
 enum Job {
     /// Watched files changed; the worker rereads them before its next job.
     Changed,
+    /// A document was opened; its first load waits in the [`Loads`] list.
+    Opened,
     Load(Load),
     Prepare {
         document: DocumentId,
@@ -127,10 +131,61 @@ fn deliver_path(document: DocumentId, event: PathEvent, cx: &mut CommandContext<
     }
 }
 
+/// How many jobs the worker's queue holds, and how many first loads an
+/// ordinary open may leave waiting.
+const QUEUE_CAPACITY: usize = 16;
+
+/// First loads of opened documents, in the order they were opened. The worker
+/// takes one only when its bounded queue is empty, so a save, a new path or a
+/// reload waits at most for the read in progress. Ordinary opens leave at most
+/// [`QUEUE_CAPACITY`] loads waiting and are refused as busy beyond that;
+/// documents reopened from the last session may exceed it, bounded by the
+/// saved session. Loads of closed documents are dropped when a load is added.
+type Loads = Arc<Mutex<VecDeque<Load>>>;
+
+/// Adds `load` to the waiting first loads after dropping those of closed
+/// documents. With a `limit`, refuses it when that many already wait.
+fn admit(
+    loads: &Mutex<VecDeque<Load>>,
+    load: Load,
+    limit: Option<usize>,
+) -> Result<(), CommandError> {
+    let mut loads = loads.lock().unwrap();
+    loads.retain(|waiting| waiting.delivery.strong_count() > 0);
+    if limit.is_some_and(|limit| loads.len() >= limit) {
+        return Err(CommandError::failed(
+            "source loader is busy or unavailable; try again",
+        ));
+    }
+    loads.push_back(load);
+    Ok(())
+}
+
+/// The worker's next job: one already in the bounded queue, then the oldest
+/// waiting first load, otherwise the next job to arrive.
+fn take_job(
+    receiver: &mpsc::Receiver<Job>,
+    loads: &Mutex<VecDeque<Load>>,
+    recovering: bool,
+) -> Result<Job, mpsc::RecvTimeoutError> {
+    match receiver.try_recv() {
+        Ok(job) => return Ok(job),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            return Err(mpsc::RecvTimeoutError::Disconnected);
+        }
+        Err(mpsc::TryRecvError::Empty) => {}
+    }
+    if let Some(load) = loads.lock().unwrap().pop_front() {
+        return Ok(Job::Load(load));
+    }
+    next_job(receiver, recovering)
+}
+
 /// Serializes reads and saves through a bounded queue without blocking the UI.
 pub(crate) struct SourceFactory {
     style_of: StyleOf,
     sender: RefCell<Option<Arc<mpsc::SyncSender<Job>>>>,
+    loads: Loads,
     watches: RefCell<Option<Rc<Watches<Observer>>>>,
     watch_error: Option<String>,
     watch_error_reported: Cell<bool>,
@@ -206,7 +261,7 @@ fn next_job(
 
 impl SourceFactory {
     pub(crate) fn new(style_of: StyleOf) -> io::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel::<Job>(16);
+        let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
         let sender = Arc::new(sender);
         let wake_sender = Arc::downgrade(&sender);
         let watches = Watches::new(Arc::new(move || {
@@ -222,6 +277,8 @@ impl SourceFactory {
         let pending = watches.as_ref().map(|watches| watches.pending());
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
+        let loads = Loads::default();
+        let worker_loads = Arc::clone(&loads);
         std::thread::Builder::new()
             .name("source-files".into())
             .spawn(move || {
@@ -230,7 +287,7 @@ impl SourceFactory {
                         report_changes(pending, &worker_cancelled, notify_sources);
                     }
                     let recovering = pending.as_ref().is_some_and(Pending::is_recovering);
-                    let job = match next_job(&receiver, recovering) {
+                    let job = match take_job(&receiver, &worker_loads, recovering) {
                         Ok(job) => job,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -239,7 +296,7 @@ impl SourceFactory {
                         break;
                     }
                     let load = match job {
-                        Job::Changed => continue,
+                        Job::Changed | Job::Opened => continue,
                         Job::Load(load) => load,
                         Job::Prepare {
                             document,
@@ -312,6 +369,7 @@ impl SourceFactory {
         Ok(Self {
             style_of,
             sender: RefCell::new(Some(sender)),
+            loads,
             watches: RefCell::new(watches),
             watch_error,
             watch_error_reported: Cell::new(false),
@@ -331,19 +389,13 @@ impl Drop for SourceFactory {
         self.shutdown();
     }
 }
-impl DocumentFactory for SourceFactory {
-    fn identify(&self, resource: &str) -> Result<String, CommandError> {
-        let path = document_file::identity(Path::new(resource));
-        path.to_str().map(str::to_owned).ok_or_else(|| {
-            CommandError::failed(format!(
-                "cannot open {resource}: its resolved path is not valid UTF-8, so it has no document key"
-            ))
-        })
-    }
-
-    fn open(
+impl SourceFactory {
+    /// Creates a source document and leaves its first load waiting for the
+    /// worker, refused as busy when `limit` loads already wait.
+    fn open_source(
         &self,
         resource: &str,
+        limit: Option<usize>,
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
         let path = PathBuf::from(resource);
@@ -367,17 +419,19 @@ impl DocumentFactory for SourceFactory {
                 cx.services.inbox(),
             ),
         );
-        self.sender
-            .borrow()
-            .as_ref()
-            .ok_or_else(|| CommandError::failed("source loader is closed"))?
-            .try_send(Job::Load(Load {
-                document: None,
-                path: path.clone(),
-                delivery: Arc::downgrade(&document.delivery),
-                inbox: cx.services.inbox(),
-            }))
-            .map_err(|_| CommandError::failed("source loader is busy or unavailable; try again"))?;
+        let closed = || CommandError::failed("source loader is closed");
+        let sender = self.sender.borrow().clone().ok_or_else(closed)?;
+        let load = Load {
+            document: None,
+            path: path.clone(),
+            delivery: Arc::downgrade(&document.delivery),
+            inbox: cx.services.inbox(),
+        };
+        admit(&self.loads, load, limit)?;
+        // A full queue means the worker is busy; it takes the load after its current job.
+        if let Err(mpsc::TrySendError::Disconnected(_)) = sender.try_send(Job::Opened) {
+            return Err(closed());
+        }
         Ok(OpenedDocument {
             title: path.file_name().map_or_else(
                 || resource.to_owned(),
@@ -385,6 +439,49 @@ impl DocumentFactory for SourceFactory {
             ),
             provider: Rc::new(document),
         })
+    }
+}
+impl DocumentFactory for SourceFactory {
+    fn identify(&self, resource: &str) -> Result<String, CommandError> {
+        let path = document_file::identity(Path::new(resource));
+        path.to_str().map(str::to_owned).ok_or_else(|| {
+            CommandError::failed(format!(
+                "cannot open {resource}: its resolved path is not valid UTF-8, so it has no document key"
+            ))
+        })
+    }
+
+    fn open(
+        &self,
+        resource: &str,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
+        self.open_source(resource, Some(QUEUE_CAPACITY), cx)
+    }
+
+    /// Opens without the limit on waiting loads: the saved session bounds them.
+    fn open_restored(
+        &self,
+        resource: &str,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
+        self.open_source(resource, None, cx)
+    }
+
+    /// Refuses a file that no longer exists, is not a regular file, or
+    /// cannot be opened for reading. Reads metadata and opens the file, but
+    /// reads none of its contents.
+    fn check_restore(&self, resource: &str) -> Result<(), String> {
+        let metadata = fs::metadata(resource).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => "the file no longer exists".to_owned(),
+            _ => format!("the file cannot be read: {error}"),
+        })?;
+        if !metadata.is_file() {
+            return Err("it is not a regular file".to_owned());
+        }
+        fs::File::open(resource)
+            .map(drop)
+            .map_err(|error| format!("the file cannot be read: {error}"))
     }
 }
 
@@ -492,6 +589,8 @@ struct SourceDocument {
     path: RefCell<Option<PathBuf>>,
     /// Text from an interrupted session, waiting for the file to load.
     recovered: RefCell<Option<RecoveredText>>,
+    /// The cursor of the last session, until an editing session holds it.
+    restored_cursor: Cell<Option<TextPoint>>,
 }
 impl SourceDocument {
     fn new(style_of: StyleOf, sender: Weak<mpsc::SyncSender<Job>>, monitor: Monitor) -> Self {
@@ -510,6 +609,7 @@ impl SourceDocument {
             monitor,
             path: RefCell::new(None),
             recovered: RefCell::new(None),
+            restored_cursor: Cell::new(None),
         }
     }
 }
@@ -550,7 +650,11 @@ impl SourceDocument {
                             *self.path.borrow_mut() = Some(file.path().to_owned());
                             *self.hint.borrow_mut() = READ_ONLY.into();
                         } else {
-                            *self.editing.borrow_mut() = Some(DocumentSession::new(file));
+                            let session = DocumentSession::new(file);
+                            if let Some(cursor) = self.restored_cursor.take() {
+                                session.set_cursor(cursor);
+                            }
+                            *self.editing.borrow_mut() = Some(session);
                             *self.hint.borrow_mut() = String::new();
                         }
                     }
@@ -583,6 +687,43 @@ impl ViewProvider for SourceDocument {
     }
     fn session(&self) -> Option<DocumentSession> {
         self.editing.borrow().clone()
+    }
+    /// Loading until the first read is installed; then loaded, unless that
+    /// read failed, whose reason the document shows.
+    fn loaded(&self) -> Option<Result<(), String>> {
+        if self.editing.borrow().is_some() || self.path.borrow().is_some() {
+            return Some(Ok(()));
+        }
+        let hint = self.hint.borrow();
+        (*hint != LOADING).then(|| Err(hint.clone()))
+    }
+    /// Saves the cursor: the editor's, or the restored one until the file
+    /// has loaded as an editable document.
+    fn persisted_state(&self) -> Option<Value> {
+        let cursor = (self.editing.borrow().as_ref())
+            .map(DocumentSession::cursor)
+            .or(self.restored_cursor.get())?;
+        Some(json!({ "cursor": { "line": cursor.line, "column": cursor.column } }))
+    }
+    /// Moves the cursor to the saved place once the text is shown. A value
+    /// that is not a cursor is ignored.
+    fn restore_state(&self, state: &Value) {
+        let number = |key| {
+            (state["cursor"][key].as_u64())
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value > 0)
+        };
+        let (Some(line), Some(column)) = (number("line"), number("column")) else {
+            return;
+        };
+        let point = TextPoint::new(line, column);
+        match self.editing.borrow().as_ref() {
+            Some(session) => session.set_cursor(point),
+            None => self.restored_cursor.set(Some(point)),
+        }
+        let serial = self.serial.get() + 1;
+        self.serial.set(serial);
+        self.reveal.set(Some(Reveal { point, serial }));
     }
     fn can_close(&self) -> Result<(), retrowork_platform::CloseError> {
         if let Some(reason) = self.pending.get() {
@@ -957,6 +1098,83 @@ mod tests {
             indentation: file.apply(4, false),
             ..SourceStyle::default()
         })
+    }
+
+    /// A first load of `path` whose document is alive while `delivery` is.
+    fn load(path: &str, delivery: &Arc<Delivery>) -> Load {
+        Load {
+            document: None,
+            path: path.into(),
+            delivery: Arc::downgrade(delivery),
+            inbox: Inbox::default(),
+        }
+    }
+
+    #[test]
+    fn a_queued_job_is_taken_before_loads_opened_after_it() {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let loads = Mutex::new(VecDeque::new());
+        let alive = Arc::new(Delivery::default());
+        let document = serde_json::from_value::<DocumentId>(json!(7)).unwrap();
+        sender
+            .send(Job::Prepare {
+                document,
+                path: "/new.rs".into(),
+                inbox: Inbox::default(),
+            })
+            .unwrap();
+        for n in 0..3 {
+            admit(&loads, load(&format!("/{n}.rs"), &alive), None).unwrap();
+        }
+        let taken = |job| match job {
+            Ok(Job::Prepare { path, .. }) => format!("prepare {}", path.display()),
+            Ok(Job::Load(load)) => format!("load {}", load.path.display()),
+            Ok(_) => "another job".into(),
+            Err(error) => format!("{error:?}"),
+        };
+        assert_eq!(taken(take_job(&receiver, &loads, false)), "prepare /new.rs");
+        for n in 0..3 {
+            assert_eq!(
+                taken(take_job(&receiver, &loads, false)),
+                format!("load /{n}.rs")
+            );
+        }
+        drop(sender);
+        assert_eq!(taken(take_job(&receiver, &loads, false)), "Disconnected");
+    }
+
+    #[test]
+    fn ordinary_opens_are_refused_when_full_and_closed_documents_leave_no_load() {
+        let loads = Mutex::new(VecDeque::new());
+        let alive = Arc::new(Delivery::default());
+        for n in 0..QUEUE_CAPACITY {
+            admit(
+                &loads,
+                load(&format!("/{n}.rs"), &alive),
+                Some(QUEUE_CAPACITY),
+            )
+            .unwrap();
+        }
+        let refused = admit(&loads, load("/late.rs", &alive), Some(QUEUE_CAPACITY));
+        assert!(
+            refused.unwrap_err().to_string().contains("busy"),
+            "an ordinary open past the limit is refused"
+        );
+        admit(&loads, load("/restored.rs", &alive), None).unwrap();
+        assert_eq!(loads.lock().unwrap().len(), QUEUE_CAPACITY + 1);
+
+        // Documents opened and closed while the worker reads leave nothing.
+        drop(alive);
+        for n in 0..QUEUE_CAPACITY * 4 {
+            let closed = Arc::new(Delivery::default());
+            admit(
+                &loads,
+                load(&format!("/closed-{n}.rs"), &closed),
+                Some(QUEUE_CAPACITY),
+            )
+            .unwrap();
+        }
+        assert_eq!(loads.lock().unwrap().len(), 1);
     }
 
     #[test]

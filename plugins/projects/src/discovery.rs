@@ -212,6 +212,10 @@ impl ProjectWorkspace {
         }
     }
 
+    /// Installs a finished discovery as a new session, or reports why it
+    /// failed. A discovery that reopens a project of the last session
+    /// restores its selection, is reported as skipped when it fails, and
+    /// starts the next one.
     fn discovered(
         &self,
         generation: u64,
@@ -229,82 +233,106 @@ impl ProjectWorkspace {
         }
         let cancelled = state.pending.as_ref().unwrap().cancellation.is_cancelled();
         state.pending = None;
+        drop(state);
+        let restoring = self.restoring_selection();
         if cancelled {
             cx.shell.set_status("Project discovery cancelled");
             cx.shell
                 .trace_mut()
                 .record("project.cancelled", directory.display().to_string());
+            self.stop_restoring(cx);
             return;
         }
-        match result {
-            Ok(Discovered {
-                project,
-                provider,
-                navigation,
-                configured,
-                problems,
-            }) => {
-                let existing = std::iter::once(&state.active)
-                    .chain(state.others.values())
-                    .find(|session| {
-                        session
-                            .current
-                            .as_ref()
-                            .is_some_and(|current| current.project.root == project.root)
-                    })
-                    .map(|session| session.id);
-                if let Some(id) = existing {
-                    state.activate(id).expect("the existing session was found");
-                    drop(state);
-                    cx.shell.set_status("Project is already open");
-                    self.follow_project_settings(cx);
-                    return;
-                }
-                let message = format!(
-                    "Opened {} ({} {}, {})",
-                    project.name,
-                    project.units.len(),
-                    if project.units.len() == 1 {
-                        "unit"
-                    } else {
-                        "units"
-                    },
-                    provider
-                        .as_ref()
-                        .map_or("Files", |provider| provider.name())
-                );
-                cx.shell.trace_mut().record("project.opened", &project.name);
-                cx.shell.set_status(message);
-                for problem in problems {
-                    cx.shell.output().append(problem, Tone::Warning);
-                }
-                state.next_id += 1;
-                let id = state.next_id;
-                let next = Session {
-                    navigation,
-                    id,
-                    current: Some(ProjectSession {
-                        project: Arc::new(project),
-                        provider,
-                    }),
-                    selected: Some(format!("p{id}/project")),
-                    configured,
-                    ..Session::default()
-                };
-                let previous = std::mem::replace(&mut state.active, next);
-                if previous.current.is_some() {
-                    state.others.insert(previous.id, previous);
-                }
-                drop(state);
-                self.configurations_changed(cx);
-            }
-            Err(reason) => {
+        match (result, restoring) {
+            (Ok(discovered), restoring) => self.install(discovered, restoring, cx),
+            (Err(reason), Some(_)) => self.skip_restored(&directory, &reason, cx),
+            (Err(reason), None) => {
                 let message = format!("Cannot open {}: {reason}", directory.display());
                 cx.shell.trace_mut().record("project.failed", &message);
                 cx.shell.output().append(&message, Tone::Error);
                 cx.shell.set_status(message.clone());
-                state.open_error = Some(message);
+                self.state.borrow_mut().open_error = Some(message);
             }
         }
+        self.restore_next(cx);
+    }
+
+    /// Makes a discovered project the active session, or activates the
+    /// session that already has its directory. `restoring` holds the saved
+    /// selection when the project comes from the last session; other opens
+    /// put the project first in the recent projects.
+    fn install(
+        &self,
+        discovered: Discovered,
+        restoring: Option<Option<String>>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let Discovered {
+            project,
+            provider,
+            navigation,
+            configured,
+            problems,
+        } = discovered;
+        if restoring.is_none() {
+            self.remember(&project.root);
+        }
+        let mut state = self.state.borrow_mut();
+        let existing = std::iter::once(&state.active)
+            .chain(state.others.values())
+            .find(|session| {
+                session
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.project.root == project.root)
+            })
+            .map(|session| session.id);
+        if let Some(id) = existing {
+            state.activate(id).expect("the existing session was found");
+            drop(state);
+            cx.shell.set_status("Project is already open");
+            self.follow_project_settings(cx);
+            return;
+        }
+        let message = format!(
+            "Opened {} ({} {}, {})",
+            project.name,
+            project.units.len(),
+            if project.units.len() == 1 {
+                "unit"
+            } else {
+                "units"
+            },
+            provider
+                .as_ref()
+                .map_or("Files", |provider| provider.name())
+        );
+        cx.shell.trace_mut().record("project.opened", &project.name);
+        cx.shell.set_status(message);
+        for problem in problems {
+            cx.shell.output().append(problem, Tone::Warning);
+        }
+        state.next_id += 1;
+        let id = state.next_id;
+        let next = Session {
+            navigation,
+            id,
+            current: Some(ProjectSession {
+                project: Arc::new(project),
+                provider,
+            }),
+            selected: Some(format!("p{id}/project")),
+            configured,
+            ..Session::default()
+        };
+        let previous = std::mem::replace(&mut state.active, next);
+        if previous.current.is_some() {
+            state.others.insert(previous.id, previous);
+        }
+        drop(state);
+        if let Some(selected) = restoring {
+            self.restored(id, selected, cx);
+        }
+        self.configurations_changed(cx);
     }
 }

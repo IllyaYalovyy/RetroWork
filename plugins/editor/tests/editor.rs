@@ -1426,6 +1426,246 @@ fn tabs_drafts_and_commands_saved_by_the_earlier_projects_editor_still_work() {
 }
 
 #[test]
+fn cursors_come_back_and_files_that_cannot_be_read_are_skipped() {
+    use retrowork_platform::TextPoint;
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = sources();
+    let state = directory.path().join("state");
+    let main = directory.path().join("main.src").canonicalize().unwrap();
+    let tool = directory.path().join("tool.src").canonicalize().unwrap();
+    let gone = directory.path().join("gone.src");
+    let secret = directory.path().join("secret.src");
+    fs::write(&gone, "soon deleted\n").unwrap();
+    fs::write(&secret, "soon unreadable\n").unwrap();
+    let id_of = |platform: &Platform, path: &Path| {
+        platform
+            .shell()
+            .documents()
+            .iter()
+            .find(|document| document.resource == path.to_str().unwrap())
+            .map(|document| document.id)
+    };
+
+    let mut platform = restoring_platform(&state);
+    let main_id = open_source(&mut platform, &main);
+    for path in [&tool, &gone, &secret] {
+        open_source(&mut platform, path);
+    }
+    let tool_id = id_of(&platform, &tool).unwrap();
+    platform.activate_document(main_id);
+    // The editor reports cursor moves straight to the session, without a
+    // platform turn; the snapshot taken at shutdown still has them.
+    session_of(&platform, main_id).set_cursor(TextPoint::new(3, 2));
+    session_of(&platform, tool_id).set_cursor(TextPoint::new(1, 5));
+    drop(platform);
+    fs::remove_file(&gone).unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable_anyway = fs::File::open(&secret).is_ok();
+
+    let mut platform = restoring_platform(&state);
+    let mut expected = vec![main.clone(), tool.clone()];
+    if readable_anyway {
+        expected.push(secret.canonicalize().unwrap());
+    }
+    let resources: Vec<_> = (platform.shell().documents().iter())
+        .map(|document| Path::new(&document.resource).to_owned())
+        .collect();
+    assert_eq!(resources, expected, "the readable files reopen in order");
+    assert_eq!(
+        platform.shell().active_document().unwrap().id,
+        id_of(&platform, &main).unwrap()
+    );
+    assert!(output_mentions(
+        &platform,
+        &format!(
+            "Could not reopen projects.source `{}`: the file no longer exists",
+            directory
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("gone.src")
+                .display()
+        )
+    ));
+    if !readable_anyway {
+        assert!(output_mentions(
+            &platform,
+            "secret.src`: the file cannot be read"
+        ));
+    }
+    let main_id = id_of(&platform, &main).unwrap();
+    let tool_id = id_of(&platform, &tool).unwrap();
+    let Some(ViewContent::Source(model)) = platform.document_content(main_id) else {
+        panic!("source")
+    };
+    assert_eq!(
+        model.reveal.map(|reveal| reveal.point),
+        Some(TextPoint::new(3, 2))
+    );
+    settle(&mut platform, "both sources loaded", |p| {
+        shown_sessions(p).len() >= 2
+    });
+    assert_eq!(
+        session_of(&platform, main_id).cursor(),
+        TextPoint::new(3, 2)
+    );
+    assert_eq!(
+        session_of(&platform, tool_id).cursor(),
+        TextPoint::new(1, 5)
+    );
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(platform);
+    let saved = fs::read_to_string(state.join("state.json")).unwrap();
+    assert!(
+        saved.contains("\"line\": 3") && saved.contains("\"column\": 5"),
+        "an unchanged cursor is saved again: {saved}"
+    );
+}
+
+/// The resources of the open documents, in tab order.
+fn tab_resources(platform: &Platform) -> Vec<String> {
+    let documents = platform.shell().documents().iter();
+    documents
+        .map(|document| document.resource.clone())
+        .collect()
+}
+
+/// The resources of the documents in the saved state file, in order.
+fn saved_resources(state: &Path) -> Vec<String> {
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("state.json")).unwrap()).unwrap();
+    (saved["documents"].as_array().unwrap().iter())
+        .map(|document| document["resource"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_session_larger_than_the_loader_queue_comes_back_whole() {
+    use retrowork_platform::TextPoint;
+    let directory = sources();
+    let state = directory.path().join("state");
+    // A large first file keeps the loader reading while the rest are submitted.
+    let large = directory.path().join("large.src");
+    fs::write(
+        &large,
+        "x".repeat(retrowork_editor::MAX_SOURCE_BYTES as usize - 1),
+    )
+    .unwrap();
+    let mut paths = vec![large.canonicalize().unwrap()];
+    for n in 0..40 {
+        let path = directory.path().join(format!("file-{n:02}.src"));
+        fs::write(&path, format!("line one\nline two of {n}\n")).unwrap();
+        paths.push(path.canonicalize().unwrap());
+    }
+    let mut platform = restoring_platform(&state);
+    for path in &paths {
+        open_source(&mut platform, path);
+    }
+    let last = platform.shell().documents()[paths.len() - 1].id;
+    session_of(&platform, last).set_cursor(TextPoint::new(2, 4));
+    let active = platform.shell().documents()[30].id;
+    platform.activate_document(active);
+    drop(platform);
+    let expected: Vec<String> = (paths.iter())
+        .map(|path| path.to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(saved_resources(&state), expected);
+
+    let mut platform = restoring_platform(&state);
+    assert_eq!(
+        tab_resources(&platform),
+        expected,
+        "every tab is back in order"
+    );
+    assert_eq!(
+        platform.shell().active_document().unwrap().resource,
+        expected[30]
+    );
+    assert_eq!(platform.shell().status(), "Restored 41 documents");
+    assert!(
+        !output_mentions(&platform, "Could not reopen"),
+        "nothing is skipped"
+    );
+    platform
+        .persistence()
+        .unwrap()
+        .flush(Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(
+        saved_resources(&state),
+        expected,
+        "a state saved while the files load keeps every document"
+    );
+    settle(&mut platform, "every source loaded", |p| {
+        shown_sessions(p).len() == expected.len()
+    });
+    let last = platform.shell().documents()[expected.len() - 1].id;
+    assert_eq!(session_of(&platform, last).cursor(), TextPoint::new(2, 4));
+    assert_eq!(tab_resources(&platform), expected);
+}
+
+#[test]
+fn a_restored_source_that_fails_to_load_is_closed_and_named() {
+    let directory = sources();
+    let state = directory.path().join("state");
+    let main = directory.path().join("main.src").canonicalize().unwrap();
+    let tool = directory.path().join("tool.src").canonicalize().unwrap();
+    let large = directory.path().join("large.src");
+    fs::write(&large, "fits\n").unwrap();
+    let large = large.canonicalize().unwrap();
+    let mut platform = restoring_platform(&state);
+    for path in [&main, &tool, &large] {
+        open_source(&mut platform, path);
+    }
+    let tool_id = platform.shell().documents()[1].id;
+    platform.activate_document(tool_id);
+    drop(platform);
+    fs::write(&tool, [0xff, 0xfe, b'\n']).unwrap();
+    fs::write(
+        &large,
+        "x".repeat(retrowork_editor::MAX_SOURCE_BYTES as usize + 1),
+    )
+    .unwrap();
+
+    let mut platform = restoring_platform(&state);
+    settle(&mut platform, "the failed sources are closed", |p| {
+        p.shell().documents().len() == 1
+    });
+    assert_eq!(tab_resources(&platform), [main.to_str().unwrap()]);
+    assert_eq!(
+        platform.shell().active_document().unwrap().resource,
+        main.to_str().unwrap(),
+        "a neighbour of the closed active tab is active"
+    );
+    for (path, reason) in [(&tool, "not UTF-8"), (&large, "byte limit")] {
+        let prefix = format!("Could not reopen projects.source `{}`: ", path.display());
+        assert!(
+            (platform.shell().output().lines().iter())
+                .any(|line| line.text.starts_with(&prefix) && line.text.contains(reason)),
+            "{path:?} {reason}"
+        );
+        assert!(platform.shell().trace().since(0).iter().any(|event| {
+            event.kind == "state.document_skipped" && event.detail == path.to_str().unwrap()
+        }));
+    }
+    assert_eq!(
+        platform.shell().status(),
+        "Restored 1 documents; 2 could not be reopened (see Output)"
+    );
+    drop(platform);
+    assert_eq!(saved_resources(&state), [main.to_str().unwrap()]);
+
+    // A file opened by hand keeps its tab and shows why it cannot load.
+    let mut platform = restoring_platform(&state);
+    let id = open_source(&mut platform, &tool);
+    let Some(ViewContent::Source(model)) = platform.document_content(id) else {
+        panic!("source")
+    };
+    assert!(model.message.contains("not UTF-8"), "{}", model.message);
+    assert_eq!(platform.shell().documents().len(), 2);
+}
+
+#[test]
 fn opened_sources_have_their_session_before_they_are_drawn() {
     let directory = sources();
     let mut platform = platform();

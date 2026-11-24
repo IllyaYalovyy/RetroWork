@@ -21,6 +21,15 @@ access.
   Discard; restored text returns to the same document, and text for files
   changed meanwhile is restored as a conflict that Save refuses. Each live
   instance owns its recovery file through an OS lock.
+- Starting again brings back the last session: open projects, open source
+  files in tab order, the active tab, each file's cursor, the active project
+  and the item selected in each project's tree. Projects reopen in the
+  background after the first frame. Projects and files that no longer exist
+  or cannot be read are skipped and named in Output; restoring only opens
+  projects and never imports, creates or changes one. File > Recent Projects
+  lists up to ten recently opened projects, reopens one, and removes an entry
+  whose folder or configuration is gone. `--no-restore` starts with an empty
+  window and keeps the recent projects. See [Session restore](#session-restore).
 - The left and bottom docks are resized by dragging the divider between a
   dock and the documents. Each stays between a least size and the smaller of
   a most size and 60% of the window (left 140–640 px wide, bottom 70–480 px
@@ -125,6 +134,74 @@ access.
   This establishes X-server image correspondence, not physical display timing.
 
 ## Evidence
+
+### Session restore
+
+- **Where it is kept.** The platform's state file in the state directory
+  (`state.json`), local to the machine and never inside a project. Modules
+  add their part through `SessionState`; Projects keeps the open project
+  directories in opening order, each tree's selected item, the active project
+  and the recent projects (at most 10, newest first, duplicates dropped).
+  Source documents keep their cursor. A snapshot is also submitted when
+  shutdown begins, before modules stop, so cursor moves without a platform
+  turn are saved.
+- **Reopening.** Tabs reopen before the first frame in their saved order;
+  the editor checks only metadata and that the file opens for reading, and
+  reads the files on its worker in the same order. First loads wait in a list
+  that the worker reads from only when its queue of saves and reloads is
+  empty. Restored tabs open through `DocumentFactory::open_restored`, which
+  is not limited, so any number of tabs come back and none is refused as busy;
+  an ordinary open is refused as busy while 16 first loads already wait.
+  Projects reopen one at a
+  time through the discovery worker with Open, then the saved active project
+  becomes active again and the status says `Restored N projects`, adding how
+  many could not be reopened. A saved selection that no longer exists is
+  reported and the project item is selected instead.
+- **What is skipped.** A missing, non-regular or unreadable file and a folder
+  that is gone or has no configuration are skipped and named in Output. A
+  reopened file whose first load fails, for example because it is no longer
+  UTF-8 or exceeds the 4 MiB limit, is closed when the load reports, named in
+  Output with the reason, left out of the next saved session, and taken off
+  the restored count in the status; a neighbouring tab becomes active. A file
+  opened by hand that fails to load keeps its tab and shows why. Stop
+  during the restore leaves the remaining projects closed and says how many.
+  A saved session that cannot be read is treated as empty.
+- **Empty start.** `--no-restore` (`PlatformBuilder::start_empty`) opens no
+  documents or projects, keeps the recent projects and saves the empty
+  session as usual, so the next start begins empty too.
+- **Crash recovery.** Unsaved text stays in the recovery file. Restoring a
+  draft opens its document by key, so a tab the session reopened receives the
+  text without a second tab; a draft whose file the session skipped stays
+  offered.
+- **Tests.** `crates/platform/tests/platform.rs` covers module sessions, a
+  module that is not loaded, the shutdown snapshot, skipped documents and an
+  empty start; `plugins/editor/tests/editor.rs` covers cursors of active and
+  inactive tabs, missing and unreadable files, a session of 41 tabs behind a
+  4 MiB first file, and files that stopped loading;
+  `plugins/projects/tests/projects.rs`
+  covers projects, selections and the active project across restarts,
+  skipped and unconfigured folders that are never imported, the configuration
+  file left byte for byte, Stop during a restore, unreadable sessions, the
+  bounded recent list and removal of entries that are gone; `apps/demo`
+  covers `--no-restore`. The native XTEST workflow
+  `session-restore-across-restart` opens a Cargo project, two plain projects
+  and three files by keyboard and pointer, leaves cursors in two tabs and a
+  target selected, exits through File > Exit, deletes one project and one
+  file, and checks tabs, order, active tab, cursors, selection, the skipped
+  items in Output, Recent Projects (reopen and removal) and a `--no-restore`
+  start. It keeps screenshots, frame snapshots, traces and each instance's
+  state file. The negative controls
+  `dropped-pointer-reopening-a-recent-project` and
+  `misaimed-pointer-reopening-a-recent-project` must fail. `retrowork-evidence`
+  fails unless the scenario passed, the dropped-pointer control was detected
+  and the five checkpoints `before-exit`, `restored`, `recent-projects`,
+  `empty-start` and `recent-project-in-empty-start` each have a screenshot,
+  snapshot and trace; it exports them, the state files and exit reports of the
+  three instances and the control's `after` checkpoint as `session-restore-*`.
+- **Limits.** While projects reopen, Open Project reports that discovery is
+  running and Recent Projects is disabled. Window size, collapsed tree
+  folders, editor scroll positions and selections other than the cursor are
+  not restored. Only one instance should use a state directory at a time.
 
 ### Settings
 
@@ -876,8 +953,7 @@ prove semantic clarity.
 - Native plugins are statically linked and trusted. There is no hot-unload or
   panic-rollback contract. Process protocol 0 has no request cancellation or
   sandbox and cannot supply views.
-- Refresh, cross-restart project restoration and launch
-  configuration UI remain future features. Document IDs identify one live
+- Refresh and launch configuration UI remain future features. Document IDs identify one live
   platform lifetime; provider IDs do not yet define refresh reconciliation.
 - A dock cannot be dragged closed, tabs cannot be moved between docks, and the window size is not saved. Save As overwrite confirmation, language features
   that use the language server (diagnostics, completion, navigation, progress),

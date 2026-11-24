@@ -597,8 +597,9 @@ reported.
 
 ## Persistence
 
-State (open documents and their filters, active document, active views) is
-one JSON file. Saves write a uniquely named temporary file, fsync it and
+State (open documents with the state each keeps, such as a filter or a
+cursor, active document, active views, dock layout and module sessions) is
+one JSON file in the state directory, local to the machine. Saves write a uniquely named temporary file, fsync it and
 rename it over the target, then fsync the directory on Unix. A file that
 cannot be read is moved aside, never deleted; a file from a newer schema is
 left untouched and the session does not save over it.
@@ -617,6 +618,55 @@ further writes after the active filesystem call returns. OS filesystem calls
 cannot be forcibly cancelled, so a timed-out write may finish afterward.
 Startup state loading remains synchronous. One live application owns a state
 directory; cross-process locking is not implemented.
+
+### Session restore
+
+The platform reopens the saved documents in their order and activates the
+saved one before the first frame. Each document factory can refuse a saved
+resource through `DocumentFactory::check_restore`; the editor refuses a file
+that is missing, is not a regular file or cannot be opened for reading. It
+looks at metadata and opens the file but reads nothing on the UI thread. A
+refused or failing document is skipped and named in Output, and the status
+counts it. The editor's worker takes first loads from a list in the order the
+documents opened, but only when its bounded queue of saves, new paths and
+reloads is empty, so those wait at most for the read in progress. The platform
+opens restored documents through `DocumentFactory::open_restored`; the editor
+lets those exceed the list's limit, bounded by the saved session, so
+restoring any number of tabs never finds the loader busy. An ordinary open is
+refused as busy while 16 first loads wait, and adding a load first drops those
+of closed documents. The platform follows each reopened document through
+`ViewProvider::loaded` until its first load reports. One that failed, such as
+a file that is no longer UTF-8 or has grown past the size limit, is closed at
+the end of that turn, named in Output and taken off the restored count, so it
+is not saved again. A document the user opens keeps its tab and shows the
+reason instead. A source document saves its cursor; until its file has loaded it
+keeps the restored one, and the editor moves there once the text is shown.
+
+Modules keep their own part of the session through `SessionState`, registered
+with `ActivationContext::session_state`. `save` runs after every turn and once
+more when shutdown begins, before modules stop, so a cursor moved without a
+platform turn is saved too. `restore` receives the saved value once after
+every module is active. A value of a module that is not loaded stays in the
+file for a later start. `PlatformBuilder::start_empty` (the demo's
+`--no-restore`) opens no documents and tells modules not to reopen anything;
+they keep only what outlasts a session, and the empty session is saved as
+usual.
+
+Projects saves the open project directories in opening order, the item
+selected in each tree, the active project and up to ten recent projects. It
+reopens them one at a time through the ordinary discovery worker, so the
+first frame never waits for a build tool. Reopening uses Open, never Import:
+a folder without its configuration is skipped and nothing is written into a
+project. While projects reopen, Open Project reports that discovery is
+running and File > Recent Projects is disabled; Stop ends the restore and the
+remaining projects stay closed. File > Recent Projects is a choosing command;
+an entry whose folder or configuration is gone is removed when chosen.
+
+Session restore and crash recovery stay separate. The state file says which
+tabs were open; the recovery file holds unsaved text. Restoring a draft opens
+its document by its key, so a tab that the session already reopened receives
+the text and no second tab appears. A draft whose file is gone stays offered
+even though the session skipped the file.
 
 ### Crash recovery
 

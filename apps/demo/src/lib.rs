@@ -35,6 +35,9 @@ Options:
                               the local configuration choices of projects
                               [default: $XDG_STATE_HOME/retrowork-demo]
   --no-state                  Do not restore or save state or unsaved changes
+  --no-restore                Start with an empty window instead of the last
+                              session's projects and documents; this session is
+                              saved as usual and recent projects are kept
   --settings <FILE>           The user settings file, read at start and whenever it changes
                               [default: $XDG_CONFIG_HOME/retrowork-demo/settings.toml]
   --window-size <W>x<H>       Initial window size in logical pixels [default: 1200x780]
@@ -52,6 +55,8 @@ pub struct Options {
     pub samples: bool,
     pub packages: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
+    /// Whether the last session's projects and documents are reopened.
+    pub restore: bool,
     /// The user settings file; `None` uses only defaults and project settings.
     pub settings: Option<PathBuf>,
     pub window_size: (f32, f32),
@@ -66,6 +71,7 @@ impl Default for Options {
             samples: false,
             packages: None,
             state_dir: None,
+            restore: true,
             settings: None,
             window_size: (1200., 780.),
             automation_socket: None,
@@ -137,6 +143,7 @@ impl Options {
                 "--packages" => options.packages = Some(value("--packages")?.into()),
                 "--state-dir" => options.state_dir = Some(value("--state-dir")?.into()),
                 "--no-state" => options.state_dir = None,
+                "--no-restore" => options.restore = false,
                 "--settings" => options.settings = Some(value("--settings")?.into()),
                 "--automation-socket" => {
                     options.automation_socket = Some(value("--automation-socket")?.into());
@@ -198,6 +205,9 @@ pub fn build_platform(options: &Options) -> Platform {
         builder = builder
             .state_store(StateStore::new(directory.join("state.json")))
             .recovery_directory(directory);
+    }
+    if !options.restore {
+        builder = builder.start_empty();
     }
     let platform = builder.build();
     for problem in problems {
@@ -318,6 +328,7 @@ mod tests {
                 samples: false,
                 packages: Some("p".into()),
                 state_dir: Some("s".into()),
+                restore: true,
                 settings: Some("user.toml".into()),
                 window_size: (900., 600.),
                 automation_socket: Some("/tmp/a.sock".into()),
@@ -330,6 +341,31 @@ mod tests {
             None
         );
         assert!(parse(&["-h"], &environment).unwrap().help);
+        assert!(!parse(&["--no-restore"], &environment).unwrap().restore);
+    }
+
+    #[test]
+    fn no_restore_starts_empty_and_keeps_the_saved_session() {
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join("file.txt");
+        std::fs::write(&file, "text\n").unwrap();
+        let saved = serde_json::json!({
+            "schema": 1,
+            "documents": [{ "kind": retrowork_editor::DOCUMENT_SOURCE, "resource": file }],
+        });
+        std::fs::write(state.path().join("state.json"), saved.to_string()).unwrap();
+        let options = |restore| Options {
+            state_dir: Some(state.path().into()),
+            restore,
+            ..Options::default()
+        };
+        assert_eq!(build_platform(&options(true)).shell().documents().len(), 1);
+        assert!(
+            build_platform(&options(false))
+                .shell()
+                .documents()
+                .is_empty()
+        );
     }
 
     #[test]

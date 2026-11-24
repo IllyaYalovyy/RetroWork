@@ -384,6 +384,14 @@ pub trait ViewProvider {
         None
     }
 
+    /// Whether a document's content has loaded: `None` while it is still
+    /// loading, `Some(Err(reason))` when it could not be loaded. A document
+    /// reopened from the last session that fails to load is closed and named
+    /// in the Output. The default is loaded.
+    fn loaded(&self) -> Option<Result<(), String>> {
+        Some(Ok(()))
+    }
+
     /// State to persist across restarts, for documents. `None` persists nothing.
     fn persisted_state(&self) -> Option<Value> {
         None

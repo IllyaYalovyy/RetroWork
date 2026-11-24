@@ -67,7 +67,7 @@ pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
 pub use command::{Choice, CommandContext, CommandDefinition, CommandError, CommandSpec};
 pub use contribution::{
     Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord, MenuItem, MenuSpec,
-    OpenedDocument, ToolbarItem, ViewLocation, ViewSpec,
+    OpenedDocument, SessionState, ToolbarItem, ViewLocation, ViewSpec,
 };
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};

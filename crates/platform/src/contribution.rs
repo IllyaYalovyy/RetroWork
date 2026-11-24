@@ -123,6 +123,46 @@ pub trait DocumentFactory {
         resource: &str,
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError>;
+
+    /// Opens the document `resource` while the last session is restored,
+    /// when every saved document opens at once. A factory that limits how
+    /// much opening work may wait can let these exceed the limit; they are
+    /// bounded by the saved session. The default is [`Self::open`].
+    fn open_restored(
+        &self,
+        resource: &str,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
+        self.open(resource, cx)
+    }
+
+    /// Says why the document `resource` names cannot come back when the last
+    /// session is restored, for example because its file no longer exists or
+    /// cannot be read. The platform skips such a document and names it in a
+    /// message. Runs on the UI thread before the first frame, so it may look
+    /// at metadata but must not read contents. The default accepts every
+    /// resource.
+    fn check_restore(&self, resource: &str) -> Result<(), String> {
+        let _ = resource;
+        Ok(())
+    }
+}
+
+/// Keeps a module's part of the session across restarts, such as the
+/// projects it has open. The platform stores it in its state file, which is
+/// local to this machine, next to the open documents.
+pub trait SessionState {
+    /// The module's session as it is now. Called after every turn of the
+    /// platform and once more at shutdown, so it must be cheap.
+    fn save(&self) -> Value;
+
+    /// Receives what [`Self::save`] returned at the end of the last session,
+    /// once, after every module is active and the documents are reopened.
+    /// When `reopen` is false the session starts empty and the module keeps
+    /// only what outlasts a session, such as a list of recently used items.
+    /// Must tolerate any value, which may come from another version, and must
+    /// not block: slow work goes to a worker thread.
+    fn restore(&self, saved: &Value, reopen: bool, cx: &mut CommandContext<'_>);
 }
 
 /// Follows the open documents for a module that mirrors them elsewhere, such
@@ -259,6 +299,7 @@ pub struct Contributions {
     pub(crate) document_factories: BTreeMap<DocumentKind, (ModuleId, Rc<dyn DocumentFactory>)>,
     pub(crate) extension_points: BTreeMap<String, (ModuleId, ExtensionPointHandler)>,
     pub(crate) document_observers: Vec<(ModuleId, Rc<dyn DocumentObserver>)>,
+    pub(crate) session_states: BTreeMap<ModuleId, Rc<dyn SessionState>>,
 }
 
 impl Contributions {
@@ -342,6 +383,7 @@ impl Contributions {
         self.document_factories.extend(staged.document_factories);
         self.extension_points.extend(staged.extension_points);
         self.document_observers.extend(staged.document_observers);
+        self.session_states.extend(staged.session_states);
     }
 
     pub(crate) fn view_provider(&self, id: &ViewId) -> Option<&Rc<dyn ViewProvider>> {

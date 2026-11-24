@@ -4,11 +4,14 @@
 //! The native report names what each scenario saved. For each scenario in
 //! [`SUBJECTS`], the scenario must have passed, the checkpoints reviewers
 //! inspect must be among those named, and every named checkpoint screenshot
-//! must exist with its state snapshot and event trace. Its dropped-input
-//! negative control must have been detected and have saved its `after`
-//! checkpoint, whose number depends on the screenshots taken before it. The line-coverage summary must exist. Other screenshots and
-//! records a scenario names, such as the system file chooser's screenshot
-//! and the whole run's event trace, are copied when they exist.
+//! must exist with its state snapshot and event trace. A scenario that
+//! restarts the application names its checkpoints with the instance first,
+//! such as `second-01-restored.png`. Its dropped-input negative control must
+//! have been detected and have saved its `after` checkpoint, whose number
+//! depends on the screenshots taken before it. The line-coverage summary must
+//! exist. Other screenshots and records a scenario names, such as the system
+//! file chooser's screenshot, the whole run's event trace and the state file
+//! each instance left, are copied when they exist.
 
 use std::{
     fs, io,
@@ -167,6 +170,18 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "docks",
     },
+    Subject {
+        scenario: "session-restore-across-restart",
+        control: "dropped-pointer-reopening-a-recent-project",
+        checkpoints: &[
+            "before-exit",
+            "restored",
+            "recent-projects",
+            "empty-start",
+            "recent-project-in-empty-start",
+        ],
+        prefix: "session-restore",
+    },
 ];
 
 /// The parts of a checkpoint, by the suffix after its name.
@@ -251,7 +266,9 @@ fn collect_subject(
     for file in &evidence {
         if let Some((stem, _)) = checkpoint(file) {
             require_parts(&folder, stem, &format!("{prefix}-"), files, problems);
-        } else if (file.ends_with(".png") || file.ends_with(".json")) && folder.join(file).is_file()
+        } else if (file.ends_with(".png") || file.ends_with(".json"))
+            && !is_checkpoint_part(file)
+            && folder.join(file).is_file()
         {
             files.push(Export {
                 source: folder.join(file),
@@ -302,13 +319,29 @@ fn named<'a>(entries: &'a Value, name: &str) -> Option<&'a Value> {
     (entries.as_array()?.iter()).find(|entry| entry["name"].as_str() == Some(name))
 }
 
-/// For a checkpoint screenshot such as `07-references-listed.png`, its stem
-/// and its name without the number.
+/// For a checkpoint screenshot such as `07-references-listed.png`, or
+/// `second-01-restored.png` from a named instance, its stem and its name
+/// without the instance and the number.
 fn checkpoint(name: &str) -> Option<(&str, &str)> {
     let stem = name.strip_suffix(".png")?;
-    let (number, checkpoint) = stem.split_once('-')?;
-    (number.len() == 2 && number.bytes().all(|byte| byte.is_ascii_digit()))
-        .then_some((stem, checkpoint))
+    let mut rest = stem;
+    loop {
+        let (segment, after) = rest.split_once('-')?;
+        if segment.len() == 2 && segment.bytes().all(|byte| byte.is_ascii_digit()) {
+            return (!after.is_empty()).then_some((stem, after));
+        }
+        rest = after;
+    }
+}
+
+/// Whether `name` is the snapshot or trace of a checkpoint, which is
+/// exported with its screenshot.
+fn is_checkpoint_part(name: &str) -> bool {
+    PARTS[1..].iter().any(|part| {
+        (name.strip_suffix(part))
+            .and_then(|stem| stem.strip_suffix('.'))
+            .is_some_and(|stem| checkpoint(&format!("{stem}.png")).is_some())
+    })
 }
 
 /// Requires the screenshot, snapshot and trace of checkpoint `stem` in
@@ -422,6 +455,113 @@ mod tests {
         ] {
             assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
         }
+    }
+
+    /// The session subject, whose checkpoints carry an instance name.
+    fn session() -> &'static Subject {
+        SUBJECTS
+            .iter()
+            .find(|subject| subject.scenario == "session-restore-across-restart")
+            .unwrap()
+    }
+
+    /// Renames the session checkpoints as a restarting scenario names them,
+    /// listing each part and the instances' state files, as its report does.
+    fn tag_session_checkpoints(directory: &tempfile::TempDir) {
+        let subject = session();
+        let folder = directory.path().join("e2e").join(subject.scenario);
+        let mut evidence = vec![
+            "first.state.json".to_owned(),
+            "second.exit-report.json".to_owned(),
+        ];
+        fs::write(folder.join("first.state.json"), "x").unwrap();
+        fs::write(folder.join("second.exit-report.json"), "x").unwrap();
+        for (index, checkpoint) in subject.checkpoints.iter().enumerate() {
+            let stem = format!("{:02}-{checkpoint}", index + 2);
+            let tagged = format!("second-{stem}");
+            for part in PARTS {
+                fs::rename(
+                    folder.join(format!("{stem}.{part}")),
+                    folder.join(format!("{tagged}.{part}")),
+                )
+                .unwrap();
+                evidence.push(format!("{tagged}.{part}"));
+            }
+        }
+        let path = directory.path().join("e2e/report.json");
+        let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let entry = (report["scenarios"].as_array_mut().unwrap().iter_mut())
+            .find(|entry| entry["name"] == subject.scenario)
+            .unwrap();
+        entry["evidence"] = serde_json::json!(evidence);
+        fs::write(&path, report.to_string()).unwrap();
+    }
+
+    #[test]
+    fn checkpoints_of_a_named_instance_are_exported_once_with_their_state_files() {
+        let directory = bundle();
+        tag_session_checkpoints(&directory);
+        let files = check(&directory).unwrap();
+        let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "names are unique: {names:?}");
+        for name in [
+            "session-restore-second-03-restored.png",
+            "session-restore-second-03-restored.snapshot.json",
+            "session-restore-second-06-recent-project-in-empty-start.trace.json",
+            "session-restore-first.state.json",
+            "session-restore-second.exit-report.json",
+            "session-restore-negative-control-01-after.png",
+        ] {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+        let subject = session();
+        let session_files = names
+            .iter()
+            .filter(|name| name.starts_with("session-restore-"))
+            .count();
+        assert_eq!(session_files, subject.checkpoints.len() * 3 + 2 + 3);
+
+        for missing in [
+            "second-02-before-exit.png",
+            "second-04-recent-projects.snapshot.json",
+            "second-05-empty-start.trace.json",
+        ] {
+            let directory = bundle();
+            tag_session_checkpoints(&directory);
+            let folder = directory.path().join("e2e").join(subject.scenario);
+            fs::remove_file(folder.join(missing)).unwrap();
+            let problems = check(&directory).unwrap_err();
+            assert!(
+                problems.iter().any(|problem| problem.ends_with(missing)),
+                "{missing}: {problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_names_need_a_two_digit_number_and_a_name() {
+        assert_eq!(
+            checkpoint("07-references-listed.png"),
+            Some(("07-references-listed", "references-listed"))
+        );
+        assert_eq!(
+            checkpoint("redirect-edit-01-draft.png"),
+            Some(("redirect-edit-01-draft", "draft"))
+        );
+        for name in [
+            "system-picker-20.png",
+            "first-system-picker-21.png",
+            "01-.png",
+            "07-final.trace.json",
+        ] {
+            assert_eq!(checkpoint(name), None, "{name}");
+        }
+        assert!(is_checkpoint_part("second-01-restored.snapshot.json"));
+        assert!(!is_checkpoint_part("second.snapshot.json"));
+        assert!(!is_checkpoint_part("first.state.json"));
     }
 
     #[test]

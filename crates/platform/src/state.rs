@@ -62,6 +62,10 @@ pub struct PersistedState {
         skip_serializing_if = "Option::is_none"
     )]
     pub layout: Option<Value>,
+    /// The session of each module that keeps one, by module id. A module
+    /// that is not loaded keeps its entry until it is loaded again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modules: BTreeMap<String, Value>,
 }
 
 /// Reads a field that is present as `Some`, even when its value is `null`.
@@ -270,6 +274,10 @@ mod tests {
             active_document: Some(0),
             active_views: BTreeMap::from([("bottom".into(), "output".into())]),
             layout: Some(serde_json::json!({ "version": 1 })),
+            modules: BTreeMap::from([(
+                "sample.projects".into(),
+                serde_json::json!({ "open": ["/work/app"] }),
+            )]),
         }
     }
 
