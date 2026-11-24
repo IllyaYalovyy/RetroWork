@@ -432,3 +432,50 @@ field rather than a form. File reads and writes are bounded to 64 KiB and
 happen on the UI thread. Ninja has no build settings, so its projects have no
 configurations.
 
+## Resizable docks and the saved layout
+
+- **Resizing: the `resizable` module of gpui-component 0.10.** The left and
+  bottom docks are `resizable_panel`s in an `h_resizable` and a `v_resizable`
+  group. The library owns the divider's hit area, cursor, drag, size limits
+  and its look; the workbench only passes sizes in and reads them when a drag
+  ends. No second library was added. The dock panels are `fixed`, so a window
+  resize keeps their size. A hidden dock is left out of its group, and the
+  groups' identity includes a counter that changes whenever a command or a
+  restart changes the layout, so the library measures again from the new sizes
+  instead of keeping the positions of a group of another shape.
+- **Not used: the `dock` module of gpui-component 0.10.** Its `DockArea` owns
+  the tab strips, the panels as entities, tab dragging and its own saved
+  layout. The workbench docks views that modules contribute as data, draws
+  their tabs itself with stable semantic ids that the UI tests and the control
+  coverage gate rely on, and saves the active view with the session. Using
+  `DockArea` would mean a second description of every view and tab, a
+  `Panel` entity per view that cannot reach the workbench's content rendering,
+  and the loss of those ids, to gain tab rearrangement that the workbench does
+  not offer. The part that matters here, resizing, is the `resizable` module the
+  dock itself is built on.
+- **Layout state is platform state.** The size and visibility of each dock
+  live in the shell (`DockLayout`), so View commands and shortcuts work the
+  same for every front end and are testable without a window. The front end
+  reports a size when a drag ends. Sizes are kept between a fixed range and
+  60% of the window; the platform enforces the fixed range and the front end
+  the rest, through the library's size ranges.
+- **Saved with the session, but read separately.** The layout is a field of
+  `state.json` next to the active views, so it lives in the state folder of
+  the machine and needs no new file or dependency. It carries its own
+  version and is read loosely: a layout that is of another version, cannot be
+  read or holds an impossible size gives the default layout and a warning in
+  Output and the status bar, and the documents of the session still come back.
+  A new field with a default keeps older state files readable, so the state
+  schema number stays at 1.
+- **Shortcuts.** Ctrl+B and Ctrl+J hide and show the left and bottom docks,
+  Ctrl+0 resets the layout. Showing a view of a hidden dock shows the dock.
+
+- **Tab rows scroll.** A dock can be narrower than its tabs, so each row of
+  tabs (left dock, bottom dock, documents) is a GPUI scrolling row with a
+  scroll handle. The library's `TabBar` was not used: it would replace the
+  workbench's tab elements, close buttons and semantic probes to gain what
+  `overflow_x_scroll` and `ScrollHandle::scroll_to_item` already give.
+
+**Limits.** A dock cannot be dragged closed; hiding is a command. The layout
+is per machine and not per project, and the window size is not saved.
+

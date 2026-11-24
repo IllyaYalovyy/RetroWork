@@ -18,6 +18,7 @@ use crate::{
     core::CoreModule,
     document_file::DocumentFile,
     id::{CommandId, DocumentKind, ViewId},
+    layout::DockLayout,
     model::{Tone, ViewContent, ViewEvent},
     module::{
         Module, ModuleDirectory, ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
@@ -671,8 +672,20 @@ impl Platform {
             return false;
         };
         self.shell.set_active_view(location, view.clone());
+        self.shell.set_dock_visible(location, true);
         self.save_if_changed();
         true
+    }
+
+    /// Records the size a front end gave the dock at `location`, once the
+    /// user has finished resizing it. The size is kept within the dock's
+    /// limits and saved with the session.
+    pub fn set_dock_size(&mut self, location: ViewLocation, size: f32) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.set_dock_size(location, size);
+        self.save_if_changed();
     }
 
     /// Closes the dialog opened by showing a view of [`ViewLocation::Dialog`].
@@ -763,6 +776,7 @@ impl Platform {
                         .map(|view| (location.as_str().to_owned(), view.to_string()))
                 })
                 .collect(),
+            layout: serde_json::to_value(self.shell.layout()).ok(),
         }
     }
 
@@ -1268,6 +1282,24 @@ impl Platform {
         if restored > 0 {
             self.shell
                 .set_status(format!("Restored {restored} documents"));
+        }
+        if let Some(saved) = &state.layout {
+            self.restore_layout(saved);
+        }
+    }
+
+    /// Uses the saved dock layout, or keeps the default and says why.
+    fn restore_layout(&mut self, saved: &Value) {
+        match DockLayout::restore(saved) {
+            Ok(layout) => self.shell.set_layout(layout),
+            Err(reason) => {
+                let message = format!(
+                    "The saved dock layout was not used ({reason}); the default layout is shown."
+                );
+                self.shell.set_status(&message);
+                self.shell.output().append(message, Tone::Warning);
+                self.shell.trace_mut().record("layout.rejected", reason);
+            }
         }
     }
 }

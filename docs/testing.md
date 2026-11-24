@@ -291,6 +291,18 @@ detected. The headless suite also replaces Log Statistics with a stand-in
 whose handler does nothing or whose shortcut runs another command, and removes a package's
 menu items; the affected scenarios must fail at the expected step.
 
+The `dock-layout-controls` scenario runs headless and native. It drags each
+dock's divider with the pointer, past both limits, hides, shows and resets
+the docks with View menu items and with Ctrl+B, Ctrl+J and Ctrl+0, turns the mouse wheel over a tab row to reach the last tab of each dock at
+its limits, and reads
+every size from the `dock.left` and `dock.bottom` bounds in the semantic
+snapshot. The native `persistence-across-restart` scenario resizes both docks,
+brings the Projects view forward and hides the left dock, then checks after the
+restart that the sizes, the hidden dock and the front view came back. Dropped
+pointer input, pointer input 60 px off the divider and dropped keyboard input
+must each fail `dock-layout-controls`. The platform's `layout` tests cover
+limits, commands, saving and the fallback for an outdated or damaged layout.
+
 ## Control coverage
 
 The native runner asks the application for every contributed control (menu

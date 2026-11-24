@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::{
     contribution::ViewLocation,
     id::{CommandId, DocumentKind, ModuleId, ViewId},
+    layout::DockLayout,
     model::{TextLine, Tone, ViewEvent, ViewProvider},
 };
 
@@ -223,6 +224,7 @@ pub struct Shell {
     documents: Vec<Document>,
     active_document: Option<usize>,
     active_views: BTreeMap<ViewLocation, ViewId>,
+    layout: DockLayout,
     status: String,
     output: Rc<OutputLog>,
     trace: Trace,
@@ -243,6 +245,7 @@ impl Default for Shell {
             documents: Vec::new(),
             active_document: None,
             active_views: BTreeMap::new(),
+            layout: DockLayout::default(),
             status: "Ready".to_owned(),
             output: Rc::default(),
             trace: Trace::new(Trace::DEFAULT_CAPACITY),
@@ -581,6 +584,35 @@ impl Shell {
             self.trace.record("view.activated", view.as_str());
             self.active_views.insert(location, view);
         }
+    }
+
+    /// Size and visibility of the docks.
+    pub fn layout(&self) -> &DockLayout {
+        &self.layout
+    }
+
+    /// Replaces the layout. Records `layout.changed` when it differs.
+    pub(crate) fn set_layout(&mut self, layout: DockLayout) {
+        if self.layout != layout {
+            self.layout = layout;
+            self.trace.record("layout.changed", layout.to_string());
+        }
+    }
+
+    /// Shows or hides the dock at `location`. Records `layout.changed` when
+    /// that changes it.
+    pub(crate) fn set_dock_visible(&mut self, location: ViewLocation, visible: bool) {
+        let mut layout = self.layout;
+        layout.set_visible(location, visible);
+        self.set_layout(layout);
+    }
+
+    /// Sets the size of the dock at `location`, within its limits. Records
+    /// `layout.changed` when that changes it.
+    pub(crate) fn set_dock_size(&mut self, location: ViewLocation, size: f32) {
+        let mut layout = self.layout;
+        layout.set_size(location, size);
+        self.set_layout(layout);
     }
 
     /// Closes the dialog that shows a view, if one is open.

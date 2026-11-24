@@ -23,7 +23,7 @@ use gpui::{
     Action, AnyElement, AnyWindowHandle, App, AppContext as _, ClickEvent, Context, DispatchPhase,
     Div, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     KeyBinding, KeyBindingContextPredicate, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, ScrollStrategy, SharedString, Stateful,
+    ParentElement as _, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, WindowOptions, canvas,
     component::{
@@ -36,8 +36,9 @@ use gpui::{
     px, uniform_list,
 };
 use retrowork_platform::{
-    CommandId, FocusTarget, InputModel, MenuId, Platform, PropertyModel, Setting, TableModel,
-    TextLine, TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget,
+    CommandId, DockLayout, FocusTarget, InputModel, MenuId, Platform, PropertyModel, Setting,
+    TableModel, TextLine, TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewTarget,
 };
 use serde_json::Value;
 
@@ -81,6 +82,13 @@ struct ListState {
     scroll: UniformListScrollHandle,
     seen_len: usize,
     seen_selected: Option<usize>,
+}
+
+/// Scroll position of one row of tabs and the tab last scrolled into view.
+#[derive(Default)]
+struct TabStrip {
+    scroll: ScrollHandle,
+    shown: Option<String>,
 }
 
 /// Creates the input fields of docked and dialog views whose content declares one, and
@@ -183,6 +191,8 @@ pub struct Workbench {
     /// Scroll state of each virtualized list, by element id prefix, so that
     /// lists in different views and documents scroll independently.
     lists: HashMap<String, ListState>,
+    /// The left dock, bottom dock and document tab rows, by name.
+    tab_strips: HashMap<String, TabStrip>,
     /// Input fields of docked views that declare one, created once.
     view_inputs: BTreeMap<ViewId, Entity<InputState>>,
     _subscriptions: Vec<Subscription>,
@@ -195,6 +205,11 @@ pub struct Workbench {
     theme_setting: Option<Rc<Setting<ThemeChoice>>>,
     /// The theme choice the component library was last set to.
     applied_theme: Option<ThemeChoice>,
+    /// The dock layout the panels were last built for.
+    seen_layout: DockLayout,
+    /// Counts layout changes made by commands or a restart. It is part of
+    /// the panel groups' identity, so each such change starts them afresh.
+    dock_epoch: u64,
 }
 
 impl Workbench {
@@ -351,6 +366,7 @@ impl Workbench {
         focus.focus(window, cx);
         let workbench_theme_setting = platform.services().get::<Setting<ThemeChoice>>();
         let mut workbench = Self {
+            seen_layout: *platform.shell().layout(),
             active_document: platform
                 .shell()
                 .active_document()
@@ -364,6 +380,7 @@ impl Workbench {
             filter_input,
             frame: SharedFrame::default(),
             lists: HashMap::new(),
+            tab_strips: HashMap::new(),
             view_inputs,
             _subscriptions: subscriptions,
             _pump: pump,
@@ -373,6 +390,7 @@ impl Workbench {
             native_focus: HashMap::new(),
             theme_setting: workbench_theme_setting,
             applied_theme: None,
+            dock_epoch: 0,
         };
         workbench.apply_theme(Some(window), cx);
         workbench.sync_filter_input(window, cx);
@@ -466,7 +484,7 @@ impl Workbench {
     }
 
     /// Ids of every control modules contributed to this window: menu items,
-    /// toolbar buttons, dock tabs and shortcuts (`key.<chord>`).
+    /// toolbar buttons, dock tabs, dock dividers and shortcuts (`key.<chord>`).
     pub fn inventory(&self) -> Vec<String> {
         let contributions = self.platform.contributions();
         let mut controls = Vec::new();
@@ -485,9 +503,12 @@ impl Workbench {
                 .map(|item| format!("toolbar.{}", item.id)),
         );
         for location in [ViewLocation::Left, ViewLocation::Bottom] {
+            let views = contributions.views(location);
+            if !views.is_empty() {
+                controls.push(format!("dock.{}.divider", location.as_str()));
+            }
             controls.extend(
-                contributions
-                    .views(location)
+                views
                     .into_iter()
                     .map(|view| format!("dock.{}.tab.{}", location.as_str(), view.id)),
             );

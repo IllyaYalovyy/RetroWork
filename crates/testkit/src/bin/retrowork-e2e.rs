@@ -472,8 +472,7 @@ fn run_shared(
 }
 
 const PERSISTENCE: &str = "persistence-across-restart";
-const PERSISTENCE_PROVES: &str =
-    "File > Exit ends the process cleanly and the next start restores tabs, filter and panel";
+const PERSISTENCE_PROVES: &str = "File > Exit ends the process cleanly and the next start restores tabs, filter, panel, dock sizes, hidden docks and the view in front of each dock";
 
 fn run_persistence(
     server: &XServer,
@@ -500,6 +499,7 @@ fn run_persistence(
                 ui.expect_text("doc.summary", "2 of 12 records")?;
                 ui.click(BOTTOM_STATISTICS)?;
                 ui.expect_selected(BOTTOM_STATISTICS, true)?;
+                scenarios::arrange_docks(&mut ui)?;
                 ui.checkpoint("before-exit")?;
                 // Leave through the menu, like a user.
                 ui.click("menu.file")?;
@@ -536,6 +536,7 @@ fn run_persistence(
             ui.expect_selected(BOTTOM_STATISTICS, true)?;
             ui.expect_text("view.logstats.statistics.prop.shown", "2 of 12")?;
             ui.expect_text("status.message", "Restored 2 documents")?;
+            scenarios::expect_arranged_docks(&mut ui)?;
             ui.checkpoint("restored")?;
             // And the keyboard shortcut ends this instance.
             ui.press("ctrl-q")
@@ -956,7 +957,7 @@ fn confirm_exit(app: &mut App<'_>, expected: &[(&str, &str)], coverage: &mut Cov
 /// Runs scenarios with deliberately broken input. Each must fail; one that
 /// passes means the suite would not notice dead input wiring.
 fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> Vec<ControlReport> {
-    let controls: [(&'static str, Fault, &'static str); 20] = [
+    let controls: [(&'static str, Fault, &'static str); 23] = [
         (
             "dropped-pointer",
             Fault::DropPointer,
@@ -1052,6 +1053,22 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
             "dropped-typing-editing-appearance",
             Fault::DropTypedText,
             "editor-and-appearance-settings",
+        ),
+        (
+            "dropped-pointer-resizing-docks",
+            Fault::DropPointer,
+            "dock-layout-controls",
+        ),
+        (
+            "misaimed-pointer-resizing-docks",
+            // 60 px to the right of the divider is inside the documents, not on the divider.
+            Fault::MisaimPointer { dx: 60., dy: 0. },
+            "dock-layout-controls",
+        ),
+        (
+            "dropped-keyboard-toggling-docks",
+            Fault::DropKeyboard,
+            "dock-layout-controls",
         ),
         (
             "misaimed-pointer-opening-settings",

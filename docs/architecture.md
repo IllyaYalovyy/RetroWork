@@ -92,7 +92,18 @@ A front end:
   `platform.view_event(target, event)`;
 - calls `platform.pump()` when the inbox waker fires, so background results
   are applied on the UI thread;
-- honours `shell.take_focus_request()` and `shell.quit_requested()`.
+- honours `shell.take_focus_request()` and `shell.quit_requested()`;
+- draws the docks the way `shell.layout()` says (size and visibility of the
+  left and bottom docks) and reports a finished resize with
+  `platform.set_dock_size(location, size)`. The View commands that hide, show
+  and reset the docks run in the platform. The layout is saved in the state
+  file with the active views and read back loosely, so an outdated or damaged
+  layout gives the default layout and a message, never a lost session.
+  The workbench draws the docks in the component library's resizable panels
+  and observes each shown dock as `dock.left` or `dock.bottom`. Rows of tabs
+  are plain scrolling rows (not the library's `TabBar`, which would replace
+  the workbench's tab elements and their semantic ids); the selected tab is
+  scrolled into view when the selection changes.
 
 ## Workbench and test observation
 

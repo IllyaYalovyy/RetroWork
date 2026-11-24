@@ -14,9 +14,9 @@ use crate::driver::{FileChange, Outcome, UiDriver};
 /// The one thing a [`Sabotage`] driver breaks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fault {
-    /// Pointer clicks are not delivered at all.
+    /// Pointer clicks and drags are not delivered at all.
     DropPointer,
-    /// Pointer clicks land this many pixels away from where they were aimed.
+    /// Pointer clicks and drags land this many pixels away from where they were aimed.
     MisaimPointer { dx: f32, dy: f32 },
     /// Key chords and typed text are not delivered.
     DropKeyboard,
@@ -62,6 +62,26 @@ impl UiDriver for Sabotage<'_> {
             Fault::DropPointer => Ok(()),
             Fault::MisaimPointer { dx, dy } => self.inner.pointer_click(x + dx, y + dy, count),
             Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_click(x, y, count),
+        }
+    }
+
+    fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome {
+        match self.fault {
+            Fault::DropPointer => Ok(()),
+            Fault::MisaimPointer { dx, dy } => self
+                .inner
+                .pointer_drag((from.0 + dx, from.1 + dy), (to.0 + dx, to.1 + dy)),
+            Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_drag(from, to),
+        }
+    }
+
+    fn pointer_scroll(&mut self, at: (f32, f32), notches: i32) -> Outcome {
+        match self.fault {
+            Fault::DropPointer => Ok(()),
+            Fault::MisaimPointer { dx, dy } => {
+                self.inner.pointer_scroll((at.0 + dx, at.1 + dy), notches)
+            }
+            Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_scroll(at, notches),
         }
     }
 

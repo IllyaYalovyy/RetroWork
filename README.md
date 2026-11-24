@@ -12,6 +12,11 @@ platform, a GPUI workbench, a build-tool independent Projects module with a
 Cargo and Ninja providers, log plugins, a declarative and an out-of-process plugin, a
 demo application, and the test, coverage and performance gates. See [docs/architecture.md](docs/architecture.md).
 
+The left and bottom docks resize by dragging their dividers. View > Left
+Dock (Ctrl+B), Bottom Dock (Ctrl+J) and Reset Layout (Ctrl+0) hide, show and
+reset them, and the sizes, visibility and front views come back after a
+restart. Tab rows that do not fit scroll with the mouse wheel.
+
 Current behavior and acceptance evidence: [status](docs/status.md).
 Refactoring decisions: [foundation review](docs/refactoring-review.md).
 

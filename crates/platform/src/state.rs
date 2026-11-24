@@ -52,6 +52,21 @@ pub struct PersistedState {
     /// Active view id per dock location (`left`, `bottom`).
     #[serde(default)]
     pub active_views: BTreeMap<String, String>,
+    /// The dock layout as [`crate::DockLayout`] serializes it. Kept loose so
+    /// that a layout that cannot be used does not cost the session its
+    /// documents. A missing field is a session saved before layouts existed;
+    /// any value that is present, `null` included, must be a usable layout.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub layout: Option<Value>,
+}
+
+/// Reads a field that is present as `Some`, even when its value is `null`.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// What [`StateStore::load`] found.
@@ -254,6 +269,7 @@ mod tests {
             }],
             active_document: Some(0),
             active_views: BTreeMap::from([("bottom".into(), "output".into())]),
+            layout: Some(serde_json::json!({ "version": 1 })),
         }
     }
 
@@ -264,6 +280,21 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_null_layout_is_present_and_a_missing_one_is_not() {
+        let read = |text: &str| serde_json::from_str::<PersistedState>(text).unwrap();
+        assert_eq!(
+            read(r#"{"schema":1,"layout":null}"#).layout,
+            Some(Value::Null)
+        );
+        assert_eq!(read(r#"{"schema":1}"#).layout, None);
+        let none = PersistedState {
+            schema: 1,
+            ..PersistedState::default()
+        };
+        assert!(!serde_json::to_string(&none).unwrap().contains("layout"));
     }
 
     #[test]

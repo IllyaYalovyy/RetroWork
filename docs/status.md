@@ -21,6 +21,18 @@ access.
   Discard; restored text returns to the same document, and text for files
   changed meanwhile is restored as a conflict that Save refuses. Each live
   instance owns its recovery file through an OS lock.
+- The left and bottom docks are resized by dragging the divider between a
+  dock and the documents. Each stays between a least size and the smaller of
+  a most size and 60% of the window (left 140–640 px wide, bottom 70–480 px
+  high). View > Left Dock (Ctrl+B), View > Bottom Dock (Ctrl+J) and View >
+  Reset Layout (Ctrl+0) hide, show and reset them; showing a view of a hidden
+  dock shows the dock. Sizes, visibility and the front view of each dock are
+  saved in the state folder and come back after a restart. A saved layout of
+  another version, or one that cannot be read, is replaced by the default
+  layout with a message in Output and the status bar. The library's resizable
+  panels do the resizing; see the decisions for why its dock module is not
+  used. Tabs keep their width: a row of tabs that does not fit scrolls
+  sideways with the mouse wheel, and a selected tab is scrolled into view.
 - Source editing is the Editor module (`plugins/editor`), separate from
   Projects. It owns source documents, Save, Save As, Save All, Reload from
   Disk, external-change detection and recovered-text restoration, and needs
@@ -867,7 +879,7 @@ prove semantic clarity.
 - Refresh, cross-restart project restoration and launch
   configuration UI remain future features. Document IDs identify one live
   platform lifetime; provider IDs do not yet define refresh reconciliation.
-- Dock sizes remain fixed. Save As overwrite confirmation, language features
+- A dock cannot be dragged closed, tabs cannot be moved between docks, and the window size is not saved. Save As overwrite confirmation, language features
   that use the language server (diagnostics, completion, navigation, progress),
   debugger and coverage UI are not implemented. Each
   package of a Cargo workspace gets its own rust-analyzer, and each of them

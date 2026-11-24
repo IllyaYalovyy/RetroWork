@@ -12,8 +12,8 @@ use std::{fs, path::Path, rc::Rc, time::Duration};
 
 use gpui::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, KeyUpEvent, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext,
-    WindowBounds, WindowOptions, point, px, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
 };
 use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
@@ -128,6 +128,65 @@ impl UiDriver for Headless {
                 click_count,
             });
         }
+        self.frame();
+        Ok(())
+    }
+
+    fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome {
+        let at = |(x, y): (f32, f32)| point(px(x), px(y));
+        let modifiers = Modifiers::default();
+        self.frame();
+        self.events().simulate_event(MouseMoveEvent {
+            position: at(from),
+            pressed_button: None,
+            modifiers,
+        });
+        self.frame();
+        self.events().simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at(from),
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        for step in 1..=4 {
+            let share = step as f32 / 4.;
+            let position = at((
+                from.0 + (to.0 - from.0) * share,
+                from.1 + (to.1 - from.1) * share,
+            ));
+            self.frame();
+            self.events().simulate_event(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            });
+        }
+        self.frame();
+        self.events().simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at(to),
+            modifiers,
+            click_count: 1,
+        });
+        self.frame();
+        Ok(())
+    }
+
+    fn pointer_scroll(&mut self, at: (f32, f32), notches: i32) -> Outcome {
+        let position = point(px(at.0), px(at.1));
+        self.frame();
+        self.events().simulate_event(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        self.frame();
+        self.events().simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -(notches as f32))),
+            ..ScrollEvent::default()
+        });
         self.frame();
         Ok(())
     }
@@ -266,6 +325,7 @@ scenario_tests! {
     record_detail => "record-detail",
     command_error_is_visible => "command-error-is-visible",
     contributed_controls_reach_their_commands => "contributed-controls-reach-their-commands",
+    dock_layout_controls => "dock-layout-controls",
 }
 
 #[gpui::test]
@@ -384,6 +444,7 @@ fn session_is_restored_into_the_window_after_a_restart(cx: &mut TestAppContext) 
         ui.click(scenarios::BOTTOM_STATISTICS).unwrap();
         ui.expect_selected(scenarios::BOTTOM_STATISTICS, true)
             .unwrap();
+        scenarios::arrange_docks(&mut ui).unwrap();
         let persistence = first.cx.read(|cx| {
             first
                 .workbench
@@ -411,6 +472,7 @@ fn session_is_restored_into_the_window_after_a_restart(cx: &mut TestAppContext) 
         .unwrap();
     ui.expect_text("status.message", "Restored 2 documents")
         .unwrap();
+    scenarios::expect_arranged_docks(&mut ui).unwrap();
     // The other document kept its own, empty filter.
     ui.click(TAB_API).unwrap();
     ui.expect_text("doc.filter", "").unwrap();
@@ -468,6 +530,17 @@ fn broken_pointer_delivery_fails_the_pointer_scenarios(cx: &mut TestAppContext) 
             "`menu.help` selected = true",
         ),
         (Fault::DropPointer, "record-detail", "selected = true"),
+        (
+            Fault::DropPointer,
+            "dock-layout-controls",
+            "`dock.left` to be 350 wide",
+        ),
+        (
+            // 60 px inside the documents is not the divider.
+            Fault::MisaimPointer { dx: 60., dy: 0. },
+            "dock-layout-controls",
+            "`dock.left` to be 350 wide",
+        ),
     ] {
         let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
         let mut broken = Sabotage::new(&mut driver, fault, patience);
@@ -490,6 +563,7 @@ fn broken_keyboard_delivery_fails_the_keyboard_scenarios(cx: &mut TestAppContext
             "declarative-package-contributions",
             "level:warn level:error",
         ),
+        ("dock-layout-controls", "`dock.left` to be absent"),
     ] {
         let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
         let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, patience);

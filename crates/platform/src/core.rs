@@ -10,6 +10,7 @@ use crate::{
     command::CommandError,
     contribution::ViewLocation,
     id::{CommandId, MenuId, ViewId},
+    layout::DockLayout,
     model::{TextModel, Tone, ViewContent, ViewProvider},
     module::{ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleState},
     settings::{Setting, SettingDefinition},
@@ -40,6 +41,13 @@ pub const COMMAND_CLOSE_DOCUMENT: &str = "workbench.close-document";
 pub const COMMAND_SHOW_OUTPUT: &str = "output.show";
 /// Empties the Output view (View > Clear Output, Ctrl+L).
 pub const COMMAND_CLEAR_OUTPUT: &str = "output.clear";
+/// Shows or hides the left dock (View > Left Dock, Ctrl+B).
+pub const COMMAND_TOGGLE_LEFT_DOCK: &str = "view.toggle-left-dock";
+/// Shows or hides the bottom dock (View > Bottom Dock, Ctrl+J).
+pub const COMMAND_TOGGLE_BOTTOM_DOCK: &str = "view.toggle-bottom-dock";
+/// Restores the default size and visibility of both docks (View > Reset
+/// Layout, Ctrl+0).
+pub const COMMAND_RESET_LAYOUT: &str = "view.reset-layout";
 /// Writes every module and its state to the Output (Help > List Modules).
 pub const COMMAND_LIST_MODULES: &str = "workbench.list-modules";
 
@@ -171,6 +179,65 @@ impl Module for CoreModule {
             910,
         )?;
         cx.key_binding("ctrl-l", CommandId::literal(COMMAND_CLEAR_OUTPUT), None)?;
+
+        for (command, name, item, location, chord, order) in [
+            (
+                COMMAND_TOGGLE_LEFT_DOCK,
+                "Left Dock",
+                "toggle-left-dock",
+                ViewLocation::Left,
+                "ctrl-b",
+                100,
+            ),
+            (
+                COMMAND_TOGGLE_BOTTOM_DOCK,
+                "Bottom Dock",
+                "toggle-bottom-dock",
+                ViewLocation::Bottom,
+                "ctrl-j",
+                110,
+            ),
+        ] {
+            cx.command(CommandId::literal(command), name, move |cx| {
+                let visible = cx
+                    .shell
+                    .layout()
+                    .dock(location)
+                    .is_some_and(|dock| dock.visible);
+                cx.shell.set_dock_visible(location, !visible);
+                let state = if visible { "hidden" } else { "shown" };
+                cx.shell.set_status(format!("{name} {state}"));
+                Ok(())
+            })?;
+            cx.menu_item(
+                MenuId::literal(MENU_VIEW),
+                item,
+                name,
+                CommandId::literal(command),
+                None,
+                order,
+            )?;
+            cx.key_binding(chord, CommandId::literal(command), None)?;
+        }
+
+        cx.command(
+            CommandId::literal(COMMAND_RESET_LAYOUT),
+            "Reset Layout",
+            |cx| {
+                cx.shell.set_layout(DockLayout::default());
+                cx.shell.set_status("Layout reset");
+                Ok(())
+            },
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_VIEW),
+            "reset-layout",
+            "Reset Layout",
+            CommandId::literal(COMMAND_RESET_LAYOUT),
+            None,
+            120,
+        )?;
+        cx.key_binding("ctrl-0", CommandId::literal(COMMAND_RESET_LAYOUT), None)?;
 
         cx.command(
             CommandId::literal(COMMAND_LIST_MODULES),

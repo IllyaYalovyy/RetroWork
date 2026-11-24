@@ -94,6 +94,9 @@ fn poll<T>(
     }
 }
 
+/// Pointer moves between the press and the release of a drag.
+const DRAG_STEPS: usize = 8;
+
 /// How pointer and key input reaches the application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputBackend {
@@ -1159,6 +1162,56 @@ impl UiDriver for App<'_> {
                 for _ in 0..count {
                     self.server.fake(BUTTON_PRESS_EVENT, 1, x, y)?;
                     self.server.fake(BUTTON_RELEASE_EVENT, 1, x, y)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome {
+        match self.input {
+            InputBackend::Injected => self
+                .automation
+                .request(&Request::Inject {
+                    event: InjectedInput::Drag { from, to },
+                })
+                .map(drop),
+            InputBackend::XTest => {
+                let (x, y) = self.device(from.0, from.1);
+                self.server.fake(MOTION_NOTIFY_EVENT, 0, x, y)?;
+                self.server.fake(BUTTON_PRESS_EVENT, 1, x, y)?;
+                for step in 1..=DRAG_STEPS {
+                    let share = step as f32 / DRAG_STEPS as f32;
+                    let (x, y) = self.device(
+                        from.0 + (to.0 - from.0) * share,
+                        from.1 + (to.1 - from.1) * share,
+                    );
+                    self.server.fake(MOTION_NOTIFY_EVENT, 0, x, y)?;
+                    // Let the application draw, as it would between a person's moves.
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let (x, y) = self.device(to.0, to.1);
+                self.server.fake(BUTTON_RELEASE_EVENT, 1, x, y)
+            }
+        }
+    }
+
+    fn pointer_scroll(&mut self, at: (f32, f32), notches: i32) -> Outcome {
+        match self.input {
+            InputBackend::Injected => self
+                .automation
+                .request(&Request::Inject {
+                    event: InjectedInput::Scroll { at, notches },
+                })
+                .map(drop),
+            InputBackend::XTest => {
+                let (x, y) = self.device(at.0, at.1);
+                self.server.fake(MOTION_NOTIFY_EVENT, 0, x, y)?;
+                // X11 reports the wheel as buttons 4 (away from the user) and 5 (toward).
+                let button = if notches > 0 { 5 } else { 4 };
+                for _ in 0..notches.unsigned_abs() {
+                    self.server.fake(BUTTON_PRESS_EVENT, button, x, y)?;
+                    self.server.fake(BUTTON_RELEASE_EVENT, button, x, y)?;
                 }
                 Ok(())
             }

@@ -2,11 +2,13 @@
 
 use super::*;
 use gpui::component::{
-    ActiveTheme as _, Disableable as _,
+    ActiveTheme as _, Disableable as _, ResizableState,
     button::Button,
+    h_resizable,
     menu::{DropdownMenu as _, PopupMenuItem},
+    resizable_panel, v_resizable,
 };
-use retrowork_platform::Choice;
+use retrowork_platform::{Choice, DockLayout};
 mod content;
 
 /// What one clickable row of an open menu shows and runs.
@@ -364,6 +366,7 @@ impl Workbench {
             .id(eid(element_id.clone()))
             .relative()
             .h_full()
+            .flex_none()
             .px_3()
             .flex()
             .items_center()
@@ -395,8 +398,22 @@ impl Workbench {
             )
     }
 
-    fn tab_strip(&self) -> Div {
+    /// The row of tabs named `key`. Tabs keep their width; what does not fit
+    /// scrolls sideways with the mouse wheel. `selected` is the position and
+    /// element id of the selected tab, which is scrolled into view when it
+    /// changes, so that a restored or keyboard-selected tab can be seen.
+    fn tab_strip(&mut self, key: &str, selected: Option<(usize, &str)>) -> Stateful<Div> {
+        let strip = self.tab_strips.entry(key.to_owned()).or_default();
+        if let Some((position, id)) = selected
+            && strip.shown.as_deref() != Some(id)
+        {
+            strip.scroll.scroll_to_item(position);
+            strip.shown = Some(id.to_owned());
+        }
         div()
+            .id(eid(format!("tabs.{key}")))
+            .track_scroll(&strip.scroll)
+            .overflow_x_scroll()
             .h(px(TAB_STRIP_HEIGHT))
             .flex_none()
             .flex()
@@ -419,8 +436,10 @@ impl Workbench {
             .map(|view| (view.id.clone(), view.title.clone()))
             .collect();
         let active = self.platform.shell().active_view(location).cloned();
+        let selected = (views.iter().position(|(id, _)| Some(id) == active.as_ref()))
+            .zip(active.as_ref().map(ViewId::as_str));
         let tabs = self
-            .tab_strip()
+            .tab_strip(location.as_str(), selected)
             .children(views.into_iter().map(|(id, title)| {
                 let selected = active.as_ref() == Some(&id);
                 self.tab(
@@ -478,42 +497,46 @@ impl Workbench {
                 )
             })
             .collect();
-        let tabs =
-            self.tab_strip()
-                .children(documents.into_iter().map(|(index, element_id, title)| {
-                    let close_id = format!("{element_id}.close");
-                    self.tab(element_id, &title, active == Some(index))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            if this.shutdown.is_some() {
-                                return;
-                            }
-                            this.platform.activate_document(index);
-                            this.after_change(window, cx);
-                        }))
-                        .child(
-                            div()
-                                .id(eid(close_id.clone()))
-                                .relative()
-                                .px_1()
-                                .rounded(px(2.))
-                                .text_color(text_muted())
-                                .hover(|style| style.bg(chrome_dark()).text_color(text()))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    // Do not let the tab under the button activate.
-                                    cx.stop_propagation();
-                                    if this.shutdown.is_some() {
-                                        return;
-                                    }
-                                    this.platform.close_document(index);
-                                    this.after_change(window, cx);
-                                }))
-                                .child("×")
-                                .child(
-                                    Probe::new(close_id, Role::Button, format!("Close {title}"))
-                                        .element(&self.frame),
-                                ),
-                        )
-                }));
+        let selected = (documents
+            .iter()
+            .position(|(index, ..)| Some(*index) == active))
+        .map(|position| (position, documents[position].1.as_str()));
+        let tabs = self
+            .tab_strip("doc", selected)
+            .children(documents.into_iter().map(|(index, element_id, title)| {
+                let close_id = format!("{element_id}.close");
+                self.tab(element_id, &title, active == Some(index))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if this.shutdown.is_some() {
+                            return;
+                        }
+                        this.platform.activate_document(index);
+                        this.after_change(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .id(eid(close_id.clone()))
+                            .relative()
+                            .px_1()
+                            .rounded(px(2.))
+                            .text_color(text_muted())
+                            .hover(|style| style.bg(chrome_dark()).text_color(text()))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                // Do not let the tab under the button activate.
+                                cx.stop_propagation();
+                                if this.shutdown.is_some() {
+                                    return;
+                                }
+                                this.platform.close_document(index);
+                                this.after_change(window, cx);
+                            }))
+                            .child("×")
+                            .child(
+                                Probe::new(close_id, Role::Button, format!("Close {title}"))
+                                    .element(&self.frame),
+                            ),
+                    )
+            }));
         let content =
             match active.and_then(|index| Some((index, self.platform.document_content(index)?))) {
                 Some((index, content)) => self.render_content(
@@ -608,6 +631,112 @@ impl Workbench {
     }
 }
 
+impl Workbench {
+    /// The left dock, the documents and the bottom dock, each dock in a
+    /// resizable panel of the component library. A hidden dock is left out.
+    fn render_docks(
+        &mut self,
+        layout: DockLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_views =
+            |this: &Self, location| !this.platform.contributions().views(location).is_empty();
+        let show_left = layout.left.visible && has_views(self, ViewLocation::Left);
+        let show_bottom = layout.bottom.visible && has_views(self, ViewLocation::Bottom);
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let height = f32::from(viewport.height) - CHROME_HEIGHT;
+        let epoch = self.dock_epoch;
+
+        let center = self.render_center(window, cx).into_any_element();
+        let column = if show_bottom {
+            let (least, most) = DockLayout::limits(ViewLocation::Bottom, height);
+            let bottom = self.dock_panel(ViewLocation::Bottom, window, cx);
+            v_resizable(("dock-rows", epoch))
+                .on_resize(self.dock_resized(ViewLocation::Bottom, 1, cx))
+                .child(
+                    // The documents keep what the bottom dock may not take.
+                    resizable_panel()
+                        .size_range(px((height - most).max(MIN_DOCUMENT_SIZE))..Pixels::MAX)
+                        .child(center),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(layout.bottom.size.clamp(least, most)))
+                        .size_range(px(least)..px(most))
+                        .fixed()
+                        .child(bottom),
+                )
+                .into_any_element()
+        } else {
+            center
+        };
+        if !show_left {
+            return column;
+        }
+        let (least, most) = DockLayout::limits(ViewLocation::Left, width);
+        let left = self.dock_panel(ViewLocation::Left, window, cx);
+        h_resizable(("dock-columns", epoch))
+            .on_resize(self.dock_resized(ViewLocation::Left, 0, cx))
+            .child(
+                resizable_panel()
+                    .size(px(layout.left.size.clamp(least, most)))
+                    .size_range(px(least)..px(most))
+                    .fixed()
+                    .child(left),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px((width - most).max(MIN_DOCUMENT_SIZE))..Pixels::MAX)
+                    .child(column),
+            )
+            .into_any_element()
+    }
+
+    /// A dock with its views, observed as `dock.<location>` so that its
+    /// laid-out size can be read from the semantic snapshot.
+    fn dock_panel(
+        &mut self,
+        location: ViewLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = location.as_str();
+        div()
+            .relative()
+            .size_full()
+            .child(self.render_dock(location, window, cx))
+            .child(
+                Probe::new(format!("dock.{name}"), Role::Dock, format!("{name} dock"))
+                    .element(&self.frame),
+            )
+            .into_any_element()
+    }
+
+    /// What happens when the user lets go of a dock's divider: the dock's
+    /// panel (number `panel` of its group) tells the platform its new size.
+    fn dock_resized(
+        &self,
+        location: ViewLocation,
+        panel: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(&Entity<ResizableState>, &mut Window, &mut App) + 'static {
+        let owner = cx.weak_entity();
+        move |state, _, cx| {
+            let Some(size) = state.read(cx).sizes().get(panel).copied() else {
+                return;
+            };
+            let _ = owner.update(cx, |this, cx| {
+                this.activated(&format!("dock.{}.divider", location.as_str()));
+                this.platform.set_dock_size(location, f32::from(size));
+                this.seen_layout = *this.platform.shell().layout();
+                cx.notify();
+            });
+        }
+    }
+}
+
 impl Focusable for Workbench {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -637,21 +766,14 @@ impl Render for Workbench {
             left.unwrap_or(0.)
         };
 
-        let has_left_dock = !self
-            .platform
-            .contributions()
-            .views(ViewLocation::Left)
-            .is_empty();
-        let left_dock = has_left_dock.then(|| {
-            div()
-                .w(px(LEFT_DOCK_WIDTH))
-                .flex_none()
-                .border_r_1()
-                .border_color(border())
-                .child(self.render_dock(ViewLocation::Left, window, cx))
-        });
-        let center = self.render_center(window, cx);
-        let bottom_dock = self.render_dock(ViewLocation::Bottom, window, cx);
+        let layout = *self.platform.shell().layout();
+        if layout != self.seen_layout {
+            // A command or a restart changed the layout: panels measured
+            // for the old one must start again from the new sizes.
+            self.seen_layout = layout;
+            self.dock_epoch += 1;
+        }
+        let docks = self.render_docks(layout, window, cx);
 
         div()
             .id("workbench")
@@ -700,24 +822,7 @@ impl Render for Workbench {
             .text_size(px(FONT_SIZE))
             .child(self.render_menu_bar(cx))
             .child(self.render_toolbar(cx))
-            .child(
-                div().flex_1().min_h_0().flex().children(left_dock).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(div().flex_1().min_h_0().child(center))
-                        .child(
-                            div()
-                                .h(px(BOTTOM_DOCK_HEIGHT))
-                                .flex_none()
-                                .border_t_1()
-                                .border_color(border())
-                                .child(bottom_dock),
-                        ),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(docks))
             .child(self.render_status_bar(cx))
             .children(self.render_open_menu(menu_left, cx))
             .when(self.automation_enabled, |element| {

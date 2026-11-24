@@ -34,12 +34,16 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     AnyWindowHandle, App, Context, Entity, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window, point, px,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    Window, point, px,
 };
 use retrowork_platform::TraceEvent;
 use serde::{Deserialize, Serialize};
 
 use crate::{semantics::UiSnapshot, workbench::Workbench};
+
+/// Pointer moves between the press and the release of an injected drag.
+const DRAG_STEPS: usize = 8;
 
 /// Longest accepted request line, in bytes.
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -66,6 +70,10 @@ pub enum Request {
 pub enum InjectedInput {
     /// Move, press and release the left button at a window position.
     Click { x: f32, y: f32, count: usize },
+    /// Press the left button at `from`, move to `to` and release it.
+    Drag { from: (f32, f32), to: (f32, f32) },
+    /// Turn the mouse wheel `notches` steps with the pointer at `at`.
+    Scroll { at: (f32, f32), notches: i32 },
     /// Press and release a key chord such as `ctrl-shift-s`.
     Key { keystroke: String },
     /// Type text into the focused element, one character at a time.
@@ -304,6 +312,76 @@ fn inject(event: InjectedInput, window: &mut Window, cx: &mut App) -> Result<(),
                     cx,
                 );
             }
+        }
+        InjectedInput::Drag { from, to } => {
+            let modifiers = Modifiers::default();
+            let at = |(x, y): (f32, f32)| point(px(x), px(y));
+            let mut moves = vec![(from, None)];
+            moves.extend((1..=DRAG_STEPS).map(|step| {
+                let share = step as f32 / DRAG_STEPS as f32;
+                let along = |a: f32, b: f32| a + (b - a) * share;
+                (
+                    (along(from.0, to.0), along(from.1, to.1)),
+                    Some(MouseButton::Left),
+                )
+            }));
+            for (index, (place, pressed_button)) in moves.into_iter().enumerate() {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: at(place),
+                        pressed_button,
+                        modifiers,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                if index == 0 {
+                    window.dispatch_event(
+                        MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: at(from),
+                            modifiers,
+                            click_count: 1,
+                            first_mouse: false,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                }
+            }
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: at(to),
+                    modifiers,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+        InjectedInput::Scroll { at, notches } => {
+            let position = point(px(at.0), px(at.1));
+            let modifiers = Modifiers::default();
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Lines(point(0., -(notches as f32))),
+                    modifiers,
+                    ..ScrollEvent::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
         }
         InjectedInput::Key { keystroke } => {
             let parsed = parse_keystroke(&keystroke, cx)?;

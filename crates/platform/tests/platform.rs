@@ -104,7 +104,7 @@ fn failed_activation_leaves_nothing_behind_and_takes_dependents_with_it() {
         .module(module("broken", &[], |cx| {
             cx.command(command("broken.run"), "Run", |_| Ok(()))?;
             cx.menu_item(tools(), "run", "Run", command("broken.run"), None, 0)?;
-            cx.key_binding("ctrl-b", command("broken.run"), None)?;
+            cx.key_binding("ctrl-shift-y", command("broken.run"), None)?;
             cx.view(
                 ViewId::literal("broken.view"),
                 "Broken",
@@ -147,7 +147,7 @@ fn failed_activation_leaves_nothing_behind_and_takes_dependents_with_it() {
         contributions
             .key_bindings()
             .iter()
-            .all(|binding| binding.chord.as_str() != "ctrl-b")
+            .all(|binding| binding.chord.as_str() != "ctrl-shift-y")
     );
     assert!(platform.services().get::<u32>().is_none());
 

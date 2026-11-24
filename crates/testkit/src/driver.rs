@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use retrowork_platform::TraceEvent;
-use retrowork_workbench::semantics::{UiNode, UiSnapshot};
+use retrowork_workbench::semantics::{Rect, UiNode, UiSnapshot};
 
 /// Success, or a message that says what was expected and what was seen.
 pub type Outcome<T = ()> = Result<T, String>;
@@ -31,6 +31,15 @@ pub trait UiDriver {
     /// Presses and releases the left button `count` times at a position in
     /// window-relative logical pixels.
     fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome;
+
+    /// Presses the left button at `from`, moves to `to` and releases it, as
+    /// a person drags. Positions are window-relative logical pixels.
+    fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome;
+
+    /// Turns the mouse wheel `notches` steps with the pointer at `at`, in
+    /// window-relative logical pixels. Positive steps scroll forward (wheel
+    /// down); negative steps scroll back.
+    fn pointer_scroll(&mut self, at: (f32, f32), notches: i32) -> Outcome;
 
     /// Presses a chord such as `ctrl-shift-s`, `f5` or `escape`.
     fn key(&mut self, chord: &str) -> Outcome;
@@ -208,6 +217,18 @@ impl<'a> Ui<'a> {
         self.driver.pointer_click(x, y, 1)
     }
 
+    /// Drags from one window position to another, for edges that are not
+    /// elements, such as the divider of a dock.
+    pub fn drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome {
+        self.driver.pointer_drag(from, to)
+    }
+
+    /// Turns the mouse wheel `notches` steps with the pointer at a window
+    /// position, for areas that are not elements, such as a row of tabs.
+    pub fn scroll_at(&mut self, at: (f32, f32), notches: i32) -> Outcome {
+        self.driver.pointer_scroll(at, notches)
+    }
+
     /// Presses a key chord such as `ctrl-f`.
     pub fn press(&mut self, chord: &str) -> Outcome {
         self.driver.key(chord)
@@ -250,6 +271,32 @@ impl<'a> Ui<'a> {
             snapshot.find(id).is_some_and(|node| node.focused)
         })
         .map(drop)
+    }
+
+    /// Waits until element `id` is laid out `expected` logical pixels wide
+    /// (or high, if `high`), give or take a pixel and a half, and returns
+    /// its bounds then.
+    pub fn expect_extent(&mut self, id: &str, high: bool, expected: f32) -> Outcome<Rect> {
+        let extent = |node: &UiNode| {
+            if high {
+                node.bounds.height
+            } else {
+                node.bounds.width
+            }
+        };
+        let what = if high { "high" } else { "wide" };
+        let snapshot = self.wait_for(&format!("`{id}` to be {expected} {what}"), |snapshot| {
+            snapshot
+                .find(id)
+                .is_some_and(|node| (extent(node) - expected).abs() <= 1.5)
+        })?;
+        Ok(snapshot.find(id).expect("condition checked it").bounds)
+    }
+
+    /// The size of the window in logical pixels.
+    pub fn window_size(&mut self) -> Outcome<(f32, f32)> {
+        let snapshot = self.driver.snapshot()?;
+        Ok((snapshot.width, snapshot.height))
     }
 
     /// Waits until element `id` is drawn.

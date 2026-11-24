@@ -20,9 +20,12 @@ pub(crate) const MENU_BAR_HEIGHT: f32 = 24.;
 pub(crate) const TOOLBAR_HEIGHT: f32 = 32.;
 pub(crate) const TAB_STRIP_HEIGHT: f32 = 24.;
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 22.;
+/// Height of the menu bar, toolbar and status bar together: what the docks
+/// and the documents do not share.
+pub const CHROME_HEIGHT: f32 = MENU_BAR_HEIGHT + TOOLBAR_HEIGHT + STATUS_BAR_HEIGHT;
 pub(crate) const ROW_HEIGHT: f32 = 20.;
-pub(crate) const LEFT_DOCK_WIDTH: f32 = 230.;
-pub(crate) const BOTTOM_DOCK_HEIGHT: f32 = 190.;
+/// The least a dock may leave of the window for the documents, in logical pixels.
+pub(crate) const MIN_DOCUMENT_SIZE: f32 = 120.;
 pub(crate) const FONT_SIZE: f32 = 13.;
 
 /// Key of the setting that picks the theme.

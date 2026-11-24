@@ -152,6 +152,21 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "appearance",
     },
+    Subject {
+        scenario: "dock-layout-controls",
+        control: "dropped-pointer-resizing-docks",
+        checkpoints: &[
+            "docks-at-default-size",
+            "docks-resized",
+            "last-bottom-tab-reached",
+            "docks-at-their-limits",
+            "left-dock-hidden",
+            "both-docks-hidden",
+            "layout-reset",
+            "final",
+        ],
+        prefix: "docks",
+    },
 ];
 
 /// The parts of a checkpoint, by the suffix after its name.

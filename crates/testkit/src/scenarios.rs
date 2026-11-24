@@ -8,7 +8,11 @@
 
 use std::time::Duration;
 
-use retrowork_workbench::semantics::UiSnapshot;
+use retrowork_platform::{DockLayout, ViewLocation};
+use retrowork_workbench::{
+    CHROME_HEIGHT,
+    semantics::{Rect, UiSnapshot},
+};
 
 use crate::driver::{FileChange, Outcome, Ui};
 
@@ -134,6 +138,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "contributed-controls-reach-their-commands",
         proves: "the remaining menu items, toolbar buttons, shortcuts and dock tabs do what they say",
         run: contributed_controls_reach_their_commands,
+        native_only: false,
+    },
+    Scenario {
+        name: "dock-layout-controls",
+        proves: "dragging a dock's divider resizes it within its limits; View menu items and shortcuts hide, show and reset the docks",
+        run: dock_layout_controls,
         native_only: false,
     },
     Scenario {
@@ -2594,6 +2604,225 @@ fn contributed_controls_reach_their_commands(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_absent(TAB_AUTH)?;
     ui.expect_present("doc.empty")?;
     ui.checkpoint("end")
+}
+
+/// The edge between the left dock and the documents, as a point to press on.
+fn left_divider(dock: &Rect) -> (f32, f32) {
+    (dock.x + dock.width, dock.y + dock.height / 2.)
+}
+
+/// The edge between the documents and the bottom dock, as a point to press on.
+fn bottom_divider(dock: &Rect) -> (f32, f32) {
+    (dock.x + dock.width / 2., dock.y)
+}
+
+/// Brings the last tab of the dock `location` (`left` or `bottom`) into
+/// view with the mouse wheel over its row of tabs, and selects it with the
+/// pointer. Returns whether the tab lay partly or wholly outside the dock
+/// before the wheel turned.
+fn reach_last_tab(ui: &mut Ui<'_>, location: &str) -> Outcome<bool> {
+    let dock = ui.visible(&format!("dock.{location}"))?.bounds;
+    let prefix = format!("dock.{location}.tab.");
+    let snapshot = ui.wait_for("the tabs of the dock", |snapshot| {
+        !snapshot.with_prefix(&prefix).is_empty()
+    })?;
+    let last = snapshot
+        .with_prefix(&prefix)
+        .last()
+        .map(|tab| tab.id.clone());
+    let last = last.expect("the condition checked for tabs");
+    let fits = |snapshot: &UiSnapshot| {
+        snapshot.find(&last).is_some_and(|tab| {
+            tab.visible
+                .is_some_and(|seen| seen.width >= tab.bounds.width - 0.5)
+        })
+    };
+    let strip = (dock.x + dock.width / 2., dock.y + 12.);
+    let mut clipped = None;
+    for _ in 0..8 {
+        let snapshot = ui.wait_for(&format!("`{last}` to be drawn"), |snapshot| {
+            snapshot.find(&last).is_some()
+        })?;
+        let whole = fits(&snapshot);
+        clipped.get_or_insert(!whole);
+        if whole {
+            break;
+        }
+        ui.scroll_at(strip, 3)?;
+    }
+    ui.wait_for(&format!("`{last}` to fit in the dock"), fits)?;
+    ui.click(&last)?;
+    ui.expect_selected(&last, true)?;
+    Ok(clipped.unwrap_or(false))
+}
+
+/// Resizes both docks with the pointer, hides, shows and resets them with
+/// View menu items and shortcuts, and reads every size from the snapshot.
+pub fn dock_layout_controls(ui: &mut Ui<'_>) -> Outcome {
+    let (width, height) = ui.window_size()?;
+    let default = DockLayout::default();
+    let (least_left, most_left) = DockLayout::limits(ViewLocation::Left, width);
+    let (least_bottom, most_bottom) =
+        DockLayout::limits(ViewLocation::Bottom, height - CHROME_HEIGHT);
+
+    let left = ui.expect_extent("dock.left", false, default.left.size)?;
+    let bottom = ui.expect_extent("dock.bottom", true, default.bottom.size)?;
+    ui.checkpoint("docks-at-default-size")?;
+
+    // Dragging a divider moves it with the pointer.
+    let mark = ui.trace_mark()?;
+    let (x, y) = left_divider(&left);
+    ui.drag((x, y), (x + 120., y))?;
+    let left = ui.expect_extent("dock.left", false, default.left.size + 120.)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("ui.activate", "dock.left.divider"),
+            ("layout.changed", "left"),
+        ],
+    )?;
+    let (x, y) = bottom_divider(&bottom);
+    ui.drag((x, y), (x, y - 100.))?;
+    let bottom = ui.expect_extent("dock.bottom", true, default.bottom.size + 100.)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "dock.bottom.divider"),
+            ("layout.changed", "bottom"),
+        ],
+    )?;
+    ui.checkpoint("docks-resized")?;
+
+    // Far past either end, a dock stops at its limit.
+    let (x, y) = left_divider(&left);
+    ui.drag((x, y), (width - 5., y))?;
+    let left = ui.expect_extent("dock.left", false, most_left)?;
+    // A wide left dock leaves the bottom tabs little room; the last one is
+    // still reachable by scrolling their row.
+    if !reach_last_tab(ui, "bottom")? {
+        return Err("the bottom dock's last tab fits beside a left dock at its limit".into());
+    }
+    ui.checkpoint("last-bottom-tab-reached")?;
+    let (x, y) = left_divider(&left);
+    ui.drag((x, y), (2., y))?;
+    ui.expect_extent("dock.left", false, least_left)?;
+    reach_last_tab(ui, "left")?;
+    let (x, y) = bottom_divider(&bottom);
+    ui.drag((x, y), (x, 1.))?;
+    let bottom = ui.expect_extent("dock.bottom", true, most_bottom)?;
+    let (x, y) = bottom_divider(&bottom);
+    ui.drag((x, y), (x, height - 1.))?;
+    ui.expect_extent("dock.bottom", true, least_bottom)?;
+    ui.checkpoint("docks-at-their-limits")?;
+
+    // The View menu hides and shows each dock; the size comes back.
+    let mark = ui.trace_mark()?;
+    choose(ui, "view", "toggle-left-dock")?;
+    ui.expect_absent("dock.left")?;
+    ui.expect_absent("dock.left.tab.logs.sources")?;
+    ui.expect_text("status.message", "Left Dock hidden")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "menu.view.toggle-left-dock"),
+            ("layout.changed", "left 140 hidden"),
+        ],
+    )?;
+    ui.checkpoint("left-dock-hidden")?;
+    choose(ui, "view", "toggle-left-dock")?;
+    ui.expect_extent("dock.left", false, least_left)?;
+    ui.expect_text("status.message", "Left Dock shown")?;
+    choose(ui, "view", "toggle-bottom-dock")?;
+    ui.expect_absent("dock.bottom")?;
+    ui.expect_text("status.message", "Bottom Dock hidden")?;
+    choose(ui, "view", "toggle-bottom-dock")?;
+    ui.expect_extent("dock.bottom", true, least_bottom)?;
+
+    // The same with shortcuts.
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-b")?;
+    ui.expect_absent("dock.left")?;
+    ui.press("ctrl-j")?;
+    ui.expect_absent("dock.bottom")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "ctrl-b"),
+            ("ui.activate", "key.ctrl-b"),
+            ("ui.key_down", "ctrl-j"),
+            ("ui.activate", "key.ctrl-j"),
+        ],
+    )?;
+    ui.checkpoint("both-docks-hidden")?;
+    // Showing a view of a hidden dock shows the dock.
+    ui.press("ctrl-4")?;
+    ui.expect_extent("dock.bottom", true, least_bottom)?;
+    ui.expect_selected(BOTTOM_OUTPUT, true)?;
+    ui.press("ctrl-b")?;
+    ui.expect_extent("dock.left", false, least_left)?;
+
+    // Reset Layout restores the default sizes and shows both docks.
+    choose(ui, "view", "reset-layout")?;
+    ui.expect_extent("dock.left", false, default.left.size)?;
+    ui.expect_extent("dock.bottom", true, default.bottom.size)?;
+    ui.expect_text("status.message", "Layout reset")?;
+    let left = ui.visible("dock.left")?.bounds;
+    let (x, y) = left_divider(&left);
+    ui.drag((x, y), (x + 60., y))?;
+    ui.expect_extent("dock.left", false, default.left.size + 60.)?;
+    ui.press("ctrl-j")?;
+    ui.expect_absent("dock.bottom")?;
+    ui.press("ctrl-0")?;
+    ui.expect_extent("dock.left", false, default.left.size)?;
+    ui.expect_extent("dock.bottom", true, default.bottom.size)?;
+    ui.expect_trace(
+        mark,
+        &[("ui.key_down", "ctrl-0"), ("ui.activate", "key.ctrl-0")],
+    )?;
+    ui.checkpoint("layout-reset")
+}
+
+/// How far [`arrange_docks`] drags each divider.
+const ARRANGED_LEFT_GAIN: f32 = 90.;
+const ARRANGED_BOTTOM_GAIN: f32 = 60.;
+
+/// Leaves the docks the way [`expect_arranged_docks`] looks for after a
+/// restart: the Projects view in front of the left dock, which is hidden
+/// after both docks were made larger with the pointer.
+pub fn arrange_docks(ui: &mut Ui<'_>) -> Outcome {
+    let default = DockLayout::default();
+    ui.click(PROJECTS_TAB)?;
+    ui.expect_selected(PROJECTS_TAB, true)?;
+    let left = ui.visible("dock.left")?.bounds;
+    let (x, y) = left_divider(&left);
+    ui.drag((x, y), (x + ARRANGED_LEFT_GAIN, y))?;
+    ui.expect_extent("dock.left", false, default.left.size + ARRANGED_LEFT_GAIN)?;
+    let bottom = ui.visible("dock.bottom")?.bounds;
+    let (x, y) = bottom_divider(&bottom);
+    ui.drag((x, y), (x, y - ARRANGED_BOTTOM_GAIN))?;
+    ui.expect_extent(
+        "dock.bottom",
+        true,
+        default.bottom.size + ARRANGED_BOTTOM_GAIN,
+    )?;
+    ui.press("ctrl-b")?;
+    ui.expect_absent("dock.left")
+}
+
+/// Checks the layout [`arrange_docks`] left behind: the sizes, the hidden
+/// left dock and the view in front of it.
+pub fn expect_arranged_docks(ui: &mut Ui<'_>) -> Outcome {
+    let default = DockLayout::default();
+    ui.expect_absent("dock.left")?;
+    ui.expect_extent(
+        "dock.bottom",
+        true,
+        default.bottom.size + ARRANGED_BOTTOM_GAIN,
+    )?;
+    ui.press("ctrl-b")?;
+    ui.expect_extent("dock.left", false, default.left.size + ARRANGED_LEFT_GAIN)?;
+    ui.expect_selected(PROJECTS_TAB, true)
 }
 
 fn process_plugin_action(ui: &mut Ui<'_>) -> Outcome {
