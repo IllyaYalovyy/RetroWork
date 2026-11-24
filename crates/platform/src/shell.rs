@@ -113,6 +113,12 @@ pub enum FocusTarget {
     ViewInput(ViewId),
     /// The editor of the active source document, with its cursor unchanged.
     DocumentEditor,
+    /// The search field of the active source document's find bar.
+    DocumentFind,
+    /// The search field of the active source document's find and replace bar.
+    DocumentReplace,
+    /// The line field of the active source document's go-to-line bar.
+    DocumentGoToLine,
 }
 
 /// One entry of the semantic event trace.

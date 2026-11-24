@@ -9,10 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
+use retrowork_editor::{
+    COMMAND_FIND, COMMAND_GO_TO_LINE, COMMAND_REPLACE, DOCUMENT_SOURCE, EditorModule, MENU_EDIT,
+};
 use retrowork_platform::{
-    CommandError, CommandId, DocumentId, DocumentKind, Indentation, IndentationOrigin, Platform,
-    ViewContent, ViewTarget, document_session::DocumentSession,
+    CommandError, CommandId, DocumentId, DocumentKind, FocusTarget, Indentation, IndentationOrigin,
+    MenuId, Platform, ViewContent, ViewTarget, document_session::DocumentSession,
 };
 
 /// An application with the editor as its only module besides the platform core.
@@ -1779,6 +1781,10 @@ fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
         "root = true\n[*]\nindent_size = 8\n",
     )
     .unwrap();
+    // Documents opened before the new settings are read would take the old ones.
+    settle(&mut platform, "settings apply", |p| {
+        style_of(p, main_id).indentation.width == 3
+    });
     let notes_id = open_source(&mut platform, &notes);
     let other = project.join("other.rs");
     fs::write(&other, "").unwrap();
@@ -1793,9 +1799,6 @@ fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
     );
     // The first document read its files before they existed, and keeps that
     // until an indentation file is saved or it loads again.
-    settle(&mut platform, "settings apply", |p| {
-        style_of(p, main_id).indentation.width == 3
-    });
     assert_eq!(
         style_of(&platform, main_id).indentation.origin,
         IndentationOrigin::Settings
@@ -1839,4 +1842,173 @@ fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
         .filter(|line| line.text.contains("Ignoring"))
         .count();
     assert_eq!(reported, 1);
+}
+
+#[test]
+fn the_edit_menu_offers_find_replace_and_go_to_line_by_keyboard() {
+    let platform = platform();
+    let contributions = platform.contributions();
+    let items: Vec<_> = contributions
+        .menu_items(&MenuId::literal(MENU_EDIT))
+        .iter()
+        .map(|item| (item.id.to_string(), item.command.to_string()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("find".to_owned(), COMMAND_FIND.to_owned()),
+            ("replace".to_owned(), COMMAND_REPLACE.to_owned()),
+            ("go-to-line".to_owned(), COMMAND_GO_TO_LINE.to_owned()),
+        ]
+    );
+    let chords: Vec<_> = [COMMAND_FIND, COMMAND_REPLACE, COMMAND_GO_TO_LINE]
+        .into_iter()
+        .map(|id| {
+            contributions
+                .chord_for(&command(id), None)
+                .unwrap()
+                .as_str()
+        })
+        .collect();
+    assert_eq!(chords, ["ctrl-f", "ctrl-h", "ctrl-g"]);
+}
+
+#[test]
+fn search_commands_wait_for_a_source_and_ask_the_front_end_for_its_bar() {
+    let directory = sources();
+    let mut platform = platform();
+    for id in [COMMAND_FIND, COMMAND_REPLACE, COMMAND_GO_TO_LINE] {
+        let reason = platform.command_disabled_reason(&command(id), None);
+        assert_eq!(reason.as_deref(), Some("No document is open"), "{id}");
+        assert!(execute(&mut platform, id).is_err());
+    }
+    assert_eq!(platform.shell_mut().take_focus_request(), None);
+    open_source(&mut platform, &directory.path().join("main.src"));
+    for (id, target) in [
+        (COMMAND_FIND, FocusTarget::DocumentFind),
+        (COMMAND_REPLACE, FocusTarget::DocumentReplace),
+        (COMMAND_GO_TO_LINE, FocusTarget::DocumentGoToLine),
+    ] {
+        assert_eq!(platform.command_disabled_reason(&command(id), None), None);
+        execute(&mut platform, id).unwrap();
+        assert_eq!(platform.shell_mut().take_focus_request(), Some(target));
+    }
+}
+
+#[test]
+fn a_read_only_source_can_be_searched_but_not_replaced() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = sources();
+    let path = directory.path().join("tool.src");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut platform = platform();
+    open_source(&mut platform, &path);
+    assert_eq!(
+        platform.command_disabled_reason(&command(COMMAND_FIND), None),
+        None
+    );
+    assert_eq!(
+        platform.command_disabled_reason(&command(COMMAND_GO_TO_LINE), None),
+        None
+    );
+    assert_eq!(
+        platform
+            .command_disabled_reason(&command(COMMAND_REPLACE), None)
+            .as_deref(),
+        Some("This source is read-only; it can be searched but not changed")
+    );
+    assert!(execute(&mut platform, COMMAND_REPLACE).is_err());
+    assert_eq!(platform.shell_mut().take_focus_request(), None);
+    execute(&mut platform, COMMAND_FIND).unwrap();
+    assert_eq!(
+        platform.shell_mut().take_focus_request(),
+        Some(FocusTarget::DocumentFind)
+    );
+}
+
+/// A document of another kind, whose content is plain text.
+struct Notes;
+
+impl retrowork_platform::ViewProvider for Notes {
+    fn content(&self, _: &retrowork_platform::Shell) -> ViewContent {
+        ViewContent::Text(retrowork_platform::TextModel::default())
+    }
+}
+
+impl retrowork_platform::DocumentFactory for Notes {
+    fn open(
+        &self,
+        resource: &str,
+        _: &mut retrowork_platform::CommandContext<'_>,
+    ) -> Result<retrowork_platform::OpenedDocument, CommandError> {
+        Ok(retrowork_platform::OpenedDocument {
+            title: resource.to_owned(),
+            provider: std::rc::Rc::new(Notes),
+        })
+    }
+}
+
+struct NotesModule;
+
+impl retrowork_platform::Module for NotesModule {
+    fn manifest(&self) -> retrowork_platform::ModuleManifest {
+        retrowork_platform::ModuleManifest::bundled(
+            "test.notes",
+            "Notes",
+            semver::Version::new(1, 0, 0),
+        )
+    }
+    fn activate(
+        &self,
+        cx: &mut retrowork_platform::ActivationContext<'_>,
+    ) -> Result<(), retrowork_platform::ActivationError> {
+        cx.document_factory(DocumentKind::literal("test.notes"), std::rc::Rc::new(Notes))
+    }
+}
+
+#[test]
+fn search_commands_refuse_a_document_that_is_not_a_source() {
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(NotesModule)
+        .build();
+    platform
+        .shell_mut()
+        .open_document(DocumentKind::literal("test.notes"), "notes");
+    execute(
+        &mut platform,
+        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
+    )
+    .unwrap();
+    for id in [COMMAND_FIND, COMMAND_REPLACE, COMMAND_GO_TO_LINE] {
+        let reason = platform.command_disabled_reason(&command(id), None);
+        assert_eq!(
+            reason.as_deref(),
+            Some("The active document is not a source file"),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn search_commands_wait_while_a_source_loads() {
+    let directory = sources();
+    let mut platform = platform();
+    platform.shell_mut().open_document(
+        DocumentKind::literal(DOCUMENT_SOURCE),
+        directory.path().join("main.src").to_str().unwrap(),
+    );
+    execute(
+        &mut platform,
+        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
+    )
+    .unwrap();
+    // The file may have loaded already; while it has not, the reason says so.
+    if let Some(reason) = platform.command_disabled_reason(&command(COMMAND_FIND), None) {
+        assert_eq!(reason, "Source is not loaded");
+    }
+    settle(&mut platform, "find available", |p| {
+        p.command_disabled_reason(&command(COMMAND_FIND), None)
+            .is_none()
+    });
 }

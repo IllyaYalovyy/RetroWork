@@ -351,6 +351,20 @@ impl Contributions {
             .map(|binding| &binding.chord)
     }
 
+    /// The other bindings of the chord that `command` with `args` is bound
+    /// to, in registration order.
+    pub fn shared_bindings(&self, command: &CommandId, args: Option<&Value>) -> Vec<&KeyBinding> {
+        let Some(chord) = self.chord_for(command, args) else {
+            return Vec::new();
+        };
+        (self.key_bindings.iter())
+            .filter(|binding| {
+                &binding.chord == chord
+                    && !(&binding.command == command && binding.args.as_ref() == args)
+            })
+            .collect()
+    }
+
     /// Views docked at `location`, in display order.
     pub fn views(&self, location: ViewLocation) -> Vec<&ViewSpec> {
         let mut views: Vec<&ViewSpec> = self

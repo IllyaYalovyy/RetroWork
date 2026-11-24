@@ -506,3 +506,52 @@ is per machine and not per project, and the window size is not saved.
   list is shared by all applications and has no notion of a configured
   project; the list here holds only RetroWork projects and lives with the
   session.
+
+
+## Find, Replace and Go to Line
+
+- **Search engine: the editor component's own search (gpui-component 0.10.0,
+  `input/search.rs`), plus the `regex` crate.** A search without the whole-word
+  and regular-expression options uses the component's search session for
+  matching, highlighting, counting, stepping and replacing, driven with
+  `set_search_query`, `next_search_match`, `previous_search_match`,
+  `replace_current_search_match` and `replace_all_search_matches`. The
+  component's matcher is a literal, ASCII case-insensitive scan with no
+  whole-word or regular-expression mode, and its panel cannot be extended, so
+  those two options use the `regex` crate (already in `Cargo.lock` through the
+  component library; now a direct dependency of `retrowork-platform`, version
+  1.13, default features, Apache-2.0 or MIT). Its compiled size is limited, so a
+  typed expression cannot use much memory, and it never backtracks, so a typed
+  expression cannot hang the window. No other search or regular-expression
+  library was added.
+- **`regex-automata` 0.4.18, for measuring.** The regex crate's `expand` builds
+  a whole replacement before its size can be known, so one match with a large
+  capture referenced a thousand times could allocate gigabytes. The bar builds
+  the expansion with `regex_automata::util::interpolate`, the routine the regex
+  crate itself uses for the same template syntax, and does not copy a capture
+  that would pass the size limit. It is already in `Cargo.lock` as the regex
+  crate's engine and becomes a direct dependency of `retrowork-platform`
+  without new code or features; it is not a second regular-expression library.
+  Writing a template parser here would duplicate its rules.
+- **Own bar, not the component's panel.** The panel offers case only, so the
+  workbench draws a bar with plain GPUI elements and component buttons and
+  inputs, with stable semantic ids (`doc.find.*`, `doc.goto.*`). The component's
+  panel is turned off with `searchable(false)`; otherwise it would take Ctrl+F
+  and Ctrl+H first. The component documents this route: a custom search UI
+  drives the session without the panel.
+- **Whole-word and regular-expression matches are not highlighted.** The
+  component draws only the matches of its own session, which cannot be given
+  ranges. The bar selects the current match instead. Extending the component or
+  drawing highlights in the workbench was not worth a second highlighting path.
+- **Replacement is an edit of the editor.** Replace and Replace All call the
+  editor's own methods, so the edit reaches the document through the same event
+  as typing; no replacement path was added to the document session.
+- **Shared chords.** Ctrl+F was already Logs' Focus Filter, and a chord could be
+  bound once. A chord may now be shared; at a key press the first binding whose
+  command is available runs. This keeps Ctrl+F meaning Find in the document
+  that is open, instead of moving either shortcut. Focus Filter gained an
+  availability check (a log is active), which it needs for the key to go on to
+  Find.
+- **Go to Line is written here.** The component has no go-to-line (it only moves
+  the cursor with `set_cursor_position`), so the parsing and bounds checks are a
+  small function in `text_search` with unit tests.

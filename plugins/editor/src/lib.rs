@@ -7,6 +7,10 @@
 //!   without one. Every alias of a file opens the same document;
 //! - **Save**, **Save As…**, **Save All** and **Reload from Disk** in the File
 //!   menu, bound to Ctrl+S, Ctrl+Shift+S and Ctrl+Alt+S for the first three;
+//! - **Find**, **Replace** and **Go to Line** in an Edit menu, bound to Ctrl+F,
+//!   Ctrl+H and Ctrl+G. They ask the front end for the bar above the editor,
+//!   which searches the text and changes it as the user's own edits. Find and
+//!   Go to Line also serve read-only sources; Replace does not;
 //! - detection of changes made to open files by other programs: clean documents
 //!   follow the file, and edited ones keep their text and show the conflict;
 //! - restoration of unsaved text that the platform recovered after an
@@ -61,6 +65,16 @@ pub const COMMAND_SAVE_AS: &str = "projects.save-as";
 pub const COMMAND_SAVE_ALL: &str = "projects.save-all";
 /// Rereads the active source from disk after the user agrees to discard edits.
 pub const COMMAND_RELOAD: &str = "projects.reload";
+
+/// Shows the find bar of the active source document.
+pub const COMMAND_FIND: &str = "editor.find";
+/// Shows the find bar with its replacement field.
+pub const COMMAND_REPLACE: &str = "editor.replace";
+/// Shows the bar that moves the cursor to a line, or a line and column.
+pub const COMMAND_GO_TO_LINE: &str = "editor.go-to-line";
+
+/// The Edit menu, which the Editor module adds.
+pub const MENU_EDIT: &str = "edit";
 
 /// Largest file opened or saved, in bytes.
 pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
@@ -125,6 +139,7 @@ impl Module for EditorModule {
         for definition in commands {
             cx.register_command(definition)?;
         }
+        register_search(cx)?;
         let items = [
             (COMMAND_SAVE, "save", "Save", Some("ctrl-s"), 90),
             (
@@ -158,4 +173,46 @@ impl Module for EditorModule {
         }
         Ok(())
     }
+}
+
+/// Adds the Edit menu with Find, Replace and Go to Line.
+fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    cx.menu(MenuId::literal(MENU_EDIT), "Edit", 50)?;
+    let commands = [
+        CommandDefinition::new(CommandId::literal(COMMAND_FIND), "Find", commands::find)
+            .available_when(|shell, _, _| commands::can_search(shell)),
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_REPLACE),
+            "Replace",
+            commands::replace,
+        )
+        .available_when(|shell, _, _| commands::can_replace(shell)),
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_GO_TO_LINE),
+            "Go to Line",
+            commands::go_to_line,
+        )
+        .available_when(|shell, _, _| commands::can_search(shell)),
+    ];
+    for definition in commands {
+        cx.register_command(definition)?;
+    }
+    let items = [
+        (COMMAND_FIND, "find", "Find", "ctrl-f", 10),
+        (COMMAND_REPLACE, "replace", "Replace", "ctrl-h", 20),
+        (COMMAND_GO_TO_LINE, "go-to-line", "Go to Line", "ctrl-g", 30),
+    ];
+    for (command, item, title, key, order) in items {
+        let command = CommandId::literal(command);
+        cx.menu_item(
+            MenuId::literal(MENU_EDIT),
+            item,
+            title,
+            command.clone(),
+            None,
+            order,
+        )?;
+        cx.key_binding(key, command, None)?;
+    }
+    Ok(())
 }

@@ -338,8 +338,10 @@ impl<'a> ActivationContext<'a> {
         Ok(())
     }
 
-    /// Binds `chord` to `command`. A chord can be bound once; the module that
-    /// registers it first keeps it and the later registration fails.
+    /// Binds `chord` to `command`. Commands that are never available at the
+    /// same time can share a chord; the one that is available when the key is
+    /// pressed runs. Binding the same command and arguments to a chord twice
+    /// fails.
     pub fn key_binding(
         &mut self,
         chord: &str,
@@ -353,7 +355,9 @@ impl<'a> ActivationContext<'a> {
             .key_bindings
             .iter()
             .chain(&self.staged.key_bindings)
-            .find(|binding| binding.chord == chord)
+            .find(|binding| {
+                binding.chord == chord && binding.command == command && binding.args == args
+            })
         {
             return Err(ActivationError::new(format!(
                 "key `{chord}` is already bound to `{}` by `{}`",

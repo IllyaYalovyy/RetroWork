@@ -1409,6 +1409,20 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
         })
         .collect();
     reports.push(stale_frame_control(server, setup, artifacts));
+    for (name, fault) in [
+        (
+            "dropped-keyboard-finding-and-replacing",
+            Fault::DropKeyboard,
+        ),
+        ("dropped-pointer-finding-and-replacing", Fault::DropPointer),
+        (
+            "misaimed-pointer-in-the-find-bar",
+            // 40 px lower is below the bar's buttons, inside the editor text.
+            Fault::MisaimPointer { dx: 0., dy: 40. },
+        ),
+    ] {
+        reports.push(find_control(server, setup, artifacts, name, fault));
+    }
     for (name, fault, control) in [
         (
             "dropped-pointer-restoring-recovered-text",
@@ -1440,6 +1454,71 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
         reports.push(session_control(server, setup, artifacts, name, fault));
     }
     reports
+}
+
+/// What the find controls' failures must name: the bar or the editor's state.
+const FIND_STATE: [&str; 6] = [
+    "doc.find.",
+    "doc.goto.",
+    "doc.source",
+    "doc.save-state",
+    "doc.position",
+    "doc.selection",
+];
+
+/// Opens a source and its find bar with working input, then steps through the
+/// matches with broken input. Only a failure that names the bar or the
+/// editor's state counts: one before the bar, such as a project that did not
+/// open, would not show that find input is checked.
+fn find_control(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    name: &'static str,
+    fault: Fault,
+) -> ControlReport {
+    const SCENARIO: &str = "find-replace-and-go-to-line";
+    let directory = artifacts.join("negative-controls").join(name);
+    let result = (|| {
+        let mut app = App::launch(server, setup, &directory.join("state"), &directory, "app")?;
+        {
+            let mut ui = Ui::new(&mut app);
+            scenarios::open_workspace_main(&mut ui)?;
+            scenarios::prepare_find_source(&mut ui)?;
+            ui.press("ctrl-f")?;
+            ui.expect_focused("doc.find.query")?;
+            ui.type_text("red")?;
+            ui.expect_text("doc.find.count", "1/7")?;
+        }
+        let outcome = {
+            let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
+            scenarios::step_through_matches(&mut Ui::new(&mut broken))
+        };
+        let _ = app.screenshot("after");
+        Ok::<_, String>(outcome)
+    })();
+    let (detected, failure) = match result {
+        Ok(Err(failure)) => {
+            let first = failure.lines().next().unwrap_or_default().to_owned();
+            (
+                FIND_STATE.iter().any(|part| first.contains(part)),
+                Some(first),
+            )
+        }
+        Ok(Ok(())) => (false, None),
+        Err(error) => (false, Some(format!("could not run: {error}"))),
+    };
+    println!(
+        "  {} negative control {name} ({fault:?} in {SCENARIO})",
+        if detected { "PASS" } else { "FAIL" }
+    );
+    ControlReport {
+        name,
+        fault: format!("{fault:?}"),
+        scenario: SCENARIO,
+        detected,
+        failure,
+    }
 }
 
 /// Leaves recovered text behind with a forced termination, then answers the

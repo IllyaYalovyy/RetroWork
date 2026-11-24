@@ -156,6 +156,19 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "appearance",
     },
     Subject {
+        scenario: "find-replace-and-go-to-line",
+        control: "dropped-keyboard-finding-and-replacing",
+        checkpoints: &[
+            "found-text",
+            "regular-expression-found",
+            "invalid-expression-reported",
+            "replaced-all",
+            "go-to-line-refused",
+            "final",
+        ],
+        prefix: "find-replace",
+    },
+    Subject {
         scenario: "dock-layout-controls",
         control: "dropped-pointer-resizing-docks",
         checkpoints: &[

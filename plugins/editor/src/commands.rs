@@ -1,16 +1,19 @@
-//! The editor's commands: Save, Save As, Save All and Reload from Disk.
+//! The editor's commands: Save, Save As, Save All, Reload from Disk, Find,
+//! Replace and Go to Line.
 //!
-//! Each command acts on the active source document or on the document named by
-//! a `document` argument, and hands the work to that document so its worker
-//! performs all file access.
+//! The file commands act on the active source document or on the document
+//! named by a `document` argument, and hand the work to that document so its
+//! worker performs all file access. The search commands only ask the front end
+//! to show its bar for the active source; the text is searched and changed
+//! there, as the user's own edits.
 
 use crate::{
     COMMAND_SAVE_AS, DOCUMENT_SOURCE,
     document::{PathEvent, Reload},
 };
 use retrowork_platform::{
-    CloseError, CommandContext, CommandError, CommandId, Document, DocumentId, NativeValue,
-    SavePathRequest, Shell, Tone, ViewContent, ViewEvent,
+    CloseError, CommandContext, CommandError, CommandId, Document, DocumentId, FocusTarget,
+    NativeValue, SavePathRequest, Shell, SourceModel, Tone, ViewContent, ViewEvent,
     document_session::{DocumentSession, SourceEvent},
 };
 use std::path::Path;
@@ -161,4 +164,50 @@ pub(crate) fn save_as(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         });
         Ok(())
     }
+}
+
+/// The loaded model of the active source document, which may be read-only.
+fn active_source(shell: &Shell) -> Result<SourceModel, String> {
+    let document = shell.active_document().ok_or("No document is open")?;
+    if document.kind.as_str() != DOCUMENT_SOURCE {
+        return Err("The active document is not a source file".into());
+    }
+    match document.provider.content(shell) {
+        ViewContent::Source(model) => Ok(model),
+        _ => Err("Source is not loaded".into()),
+    }
+}
+
+/// Find and Go to Line work on every loaded source, also a read-only one.
+pub(crate) fn can_search(shell: &Shell) -> Result<(), String> {
+    active_source(shell).map(|_| ())
+}
+
+/// Replace needs a source that accepts edits.
+pub(crate) fn can_replace(shell: &Shell) -> Result<(), String> {
+    match active_source(shell)?.editing {
+        Some(_) => Ok(()),
+        None => Err("This source is read-only; it can be searched but not changed".into()),
+    }
+}
+
+/// Shows the find bar, with its focus in the search field.
+pub(crate) fn find(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    can_search(cx.shell).map_err(CommandError::failed)?;
+    cx.shell.request_focus(FocusTarget::DocumentFind);
+    Ok(())
+}
+
+/// Shows the find bar with its replacement field.
+pub(crate) fn replace(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    can_replace(cx.shell).map_err(CommandError::failed)?;
+    cx.shell.request_focus(FocusTarget::DocumentReplace);
+    Ok(())
+}
+
+/// Shows the line field of the go-to-line bar.
+pub(crate) fn go_to_line(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    can_search(cx.shell).map_err(CommandError::failed)?;
+    cx.shell.request_focus(FocusTarget::DocumentGoToLine);
+    Ok(())
 }

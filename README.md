@@ -213,6 +213,22 @@ file name and refuses existing destinations. It keeps the same tab and undo
 history, leaves the original untouched, and sends later saves to the new path.
 Crash recovery and confirmed overwrite through Save As are not implemented yet.
 
+**Edit → Find** (**Ctrl+F**) and **Edit → Replace** (**Ctrl+H**) show a bar above
+the active source: a search field, toggles for case, whole word and regular
+expression (`Aa`, `W`, `.*`), previous and next buttons (Enter and Shift+Enter
+in the field do the same), and the number of matches with the current one,
+such as `2/7`. Replace adds a replacement field with Replace, which replaces
+the current match and moves on, and Replace All, which is one undo step; a
+regular expression's replacement may use `$1`. Escape or the close button hides
+the bar and returns the keyboard to the editor. Replace is offered only for
+editable sources; a read-only file can be searched. **Edit → Go to Line**
+(**Ctrl+G**) takes `line` or `line:column`, counted from 1, and refuses values
+outside the document with a message in the bar. Limits: a search covers the
+active document only, the bar remembers one query per document, matches of
+whole-word and regular-expression searches are selected one at a time rather
+than highlighted, and Replace and Replace All refuse a result larger than 4 MiB; see [docs/status.md](docs/status.md). In a log, **Ctrl+F**
+still moves to the filter field.
+
 **File → Reload from Disk** rereads an editable source without closing its tab.
 Unsaved edits require explicit discard confirmation. A successful reload clears
 undo history and adopts the disk contents as the saved baseline. Failed reads
@@ -257,7 +273,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 |---|---|
 | `crates/platform` | Toolkit-independent kernel: modules, dependency validation, commands, contributions, view models, shell state, persistence, settings, packages, process plugins. |
 | `crates/workbench` | GPUI presentation: the workbench window, the Settings document, the semantic element registry and the opt-in automation channel. |
-| `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk and `open_source`. |
+| `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line and `open_source`. |
 | `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the Go menu and the Navigation view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo packages. |

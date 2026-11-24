@@ -220,7 +220,8 @@ fn conflicting_ids_and_keys_reject_the_module_activated_later() {
         }))
         .module(module("c-key", &[], |cx| {
             cx.command(command("c-key.run"), "Run", |_| Ok(()))?;
-            cx.key_binding("shift-ctrl-k", command("c-key.run"), None)
+            cx.key_binding("shift-ctrl-j", command("c-key.run"), None)?;
+            cx.key_binding("ctrl-shift-j", command("c-key.run"), None)
         }))
         .module(module("d-bad-key", &[], |cx| {
             cx.command(command("d-bad-key.run"), "Run", |_| Ok(()))?;
@@ -230,9 +231,37 @@ fn conflicting_ids_and_keys_reject_the_module_activated_later() {
     assert_eq!(state(&platform, "a-first"), &ModuleState::Active);
     assert!(rejection(&platform, "b-second").contains("already registered by `a-first`"));
     assert!(
-        rejection(&platform, "c-key").contains("`ctrl-shift-k` is already bound to `shared.run`")
+        rejection(&platform, "c-key").contains("`ctrl-shift-j` is already bound to `c-key.run`")
     );
     assert!(rejection(&platform, "d-bad-key").contains("would intercept ordinary typing"));
+}
+
+#[test]
+fn commands_can_share_a_chord() {
+    let platform = Platform::builder()
+        .module(module("first", &[], |cx| {
+            cx.command(command("first.run"), "Run", |_| Ok(()))?;
+            cx.key_binding("ctrl-shift-k", command("first.run"), None)
+        }))
+        .module(module("second", &[], |cx| {
+            cx.command(command("second.run"), "Run", |_| Ok(()))?;
+            cx.key_binding("ctrl-shift-k", command("second.run"), None)?;
+            cx.key_binding("ctrl-shift-l", command("second.run"), None)
+        }))
+        .build();
+    assert_eq!(state(&platform, "first"), &ModuleState::Active);
+    assert_eq!(state(&platform, "second"), &ModuleState::Active);
+    let contributions = platform.contributions();
+    let shared = |name: &'static str| {
+        let others = contributions.shared_bindings(&command(name), None);
+        others
+            .iter()
+            .map(|binding| binding.command.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shared("first.run"), ["second.run"]);
+    assert_eq!(shared("second.run"), ["first.run"]);
+    assert!(shared("unbound.run").is_empty());
 }
 
 fn with_extensions(mut module: TestModule, values: &[Value]) -> TestModule {

@@ -62,6 +62,7 @@ pub mod settings;
 pub mod shell;
 pub mod state;
 pub mod task;
+pub mod text_search;
 
 pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
 pub use command::{Choice, CommandContext, CommandDefinition, CommandError, CommandSpec};

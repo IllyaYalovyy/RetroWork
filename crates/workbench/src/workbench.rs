@@ -7,6 +7,7 @@
 
 mod dialog_view;
 mod discard;
+mod find;
 mod paths;
 mod recovery;
 mod render;
@@ -463,6 +464,10 @@ impl Workbench {
         if self.path_prompt.is_some() || self.dialog_open {
             return;
         }
+        if self.yields_chord(action) {
+            cx.propagate();
+            return;
+        }
         let shortcut = self
             .platform
             .contributions()
@@ -472,6 +477,22 @@ impl Workbench {
             self.activated(&shortcut);
         }
         self.execute(&action.command, action.args.as_ref(), window, cx);
+    }
+
+    /// Whether `action` cannot run now while a command sharing its chord can.
+    /// The key press then goes on to that command's binding.
+    fn yields_chord(&self, action: &RunCommand) -> bool {
+        let args = action.args.as_ref();
+        let unavailable = |command: &CommandId, args| {
+            self.platform
+                .command_disabled_reason(command, args)
+                .is_some()
+        };
+        unavailable(&action.command, args)
+            && (self.platform.contributions())
+                .shared_bindings(&action.command, args)
+                .into_iter()
+                .any(|other| !unavailable(&other.command, other.args.as_ref()))
     }
 
     /// Records that the user operated a contributed control. The UI coverage
@@ -622,6 +643,11 @@ impl Workbench {
                 if let Some(editor) = editor {
                     editor.input.update(cx, |input, cx| input.focus(window, cx));
                 }
+            }
+            Some(FocusTarget::DocumentFind) => self.open_bar(find::BarMode::Find, window, cx),
+            Some(FocusTarget::DocumentReplace) => self.open_bar(find::BarMode::Replace, window, cx),
+            Some(FocusTarget::DocumentGoToLine) => {
+                self.open_bar(find::BarMode::GoToLine, window, cx)
             }
             Some(FocusTarget::ViewInput(view)) => {
                 if let Some(input) = self.view_inputs.get(&view) {

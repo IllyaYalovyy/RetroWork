@@ -28,6 +28,11 @@
 //! | `doc.tab.<kind>:<resource>` (`.close`) | document tab and its close button |
 //! | `doc.filter` | filter field of the active document; value is its text |
 //! | `doc.summary` | summary line of the active document |
+//! | `doc.find.query`, `doc.find.replacement` | search and replacement fields of a source's bar; value is the text |
+//! | `doc.find.case`, `.word`, `.regex` | option toggles of the bar; selected while on |
+//! | `doc.find.previous`, `.next`, `.replace`, `.replace-all`, `.close` | buttons of the bar |
+//! | `doc.find.count`, `doc.find.message` | the current match and the number of matches, such as `2/7`; what the last action found wrong or did |
+//! | `doc.goto.line`, `.go`, `.close`, `.message` | line field, button, close button and message of the go-to-line bar |
 //! | `doc.row.<n>` | table row of the active document; value is its cells joined by tabs |
 //! | `doc.empty` | placeholder when no document is open |
 //! | `status.message`, `status.modules` | status bar texts |

@@ -57,6 +57,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "find-replace-and-go-to-line",
+        proves: "Edit > Find, Replace and Go to Line and their shortcuts open the bar above a source; typing, Enter, Shift+Enter, the option toggles and the next and previous buttons find text by case, whole word and regular expression and count the matches; an invalid expression is reported without changing the document; Replace and Replace All edit the document as one undo step each; Go to Line moves the cursor and refuses values outside the document; Escape and the close buttons return focus to the editor",
+        run: find_replace_and_go_to_line,
+        native_only: true,
+    },
+    Scenario {
         name: "rust-syntax-highlighting",
         proves: "Rust sources are coloured by syntax, recoloured as incomplete code is typed, and plain text stays uncoloured",
         run: rust_syntax_highlighting,
@@ -1102,6 +1108,173 @@ fn source_edit_save_and_close(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.source", "second saved together!")?;
     ui.expect_text("doc.save-state", "Saved")?;
     ui.checkpoint("reloaded-without-stale-undo")
+}
+
+/// The text the find scenario searches: three lines with `red` in seven places.
+const FIND_LINES: [&str; 3] = ["red green red", "Red RED redo", "green red_x red"];
+
+/// Replaces the active source's text with `lines`, one per line.
+fn type_lines(ui: &mut Ui<'_>, lines: &[&str]) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            ui.press("enter")?;
+        }
+        ui.type_text(line)?;
+    }
+    ui.expect_text("doc.save-state", "Modified")
+}
+
+/// Replaces the active source's text with three short lines and saves it.
+pub fn prepare_find_source(ui: &mut Ui<'_>) -> Outcome {
+    type_lines(ui, &FIND_LINES)?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")
+}
+
+/// With the find bar showing seven matches of `red` and the first current,
+/// steps through them with Enter, Shift+Enter and the buttons.
+pub fn step_through_matches(ui: &mut Ui<'_>) -> Outcome {
+    ui.expect_text("doc.selection", "red")?;
+    ui.press("enter")?;
+    ui.expect_text("doc.find.count", "2/7")?;
+    ui.press("shift-enter")?;
+    ui.expect_text("doc.find.count", "1/7")?;
+    ui.click("doc.find.next")?;
+    ui.expect_text("doc.find.count", "2/7")?;
+    ui.click("doc.find.previous")?;
+    ui.expect_text("doc.find.count", "1/7")
+}
+
+/// Replaces the text of the find field, which must have the keyboard.
+fn type_query(ui: &mut Ui<'_>, query: &str) -> Outcome {
+    ui.press("ctrl-a")?;
+    ui.type_text(query)
+}
+
+/// Moves the cursor with Ctrl+G and checks the status line names `place`.
+fn go_to(ui: &mut Ui<'_>, typed: &str, place: &str, line: &str) -> Outcome {
+    ui.press("ctrl-g")?;
+    ui.expect_focused("doc.goto.line")?;
+    type_query(ui, typed)?;
+    ui.press("enter")?;
+    ui.expect_absent("doc.goto.line")?;
+    ui.expect_text_contains("doc.position", place)?;
+    ui.expect_text("doc.source", line)
+}
+
+fn find_replace_and_go_to_line(ui: &mut Ui<'_>) -> Outcome {
+    open_workspace_main(ui)?;
+    find_and_replace_in_active_source(ui)
+}
+
+/// Runs the find, replace and go-to-line workflow in the active editable
+/// source, whose text it replaces and saves.
+pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
+    prepare_find_source(ui)?;
+
+    // Edit > Find, case-insensitive text: seven matches.
+    ui.click("menu.edit")?;
+    ui.click("menu.edit.find")?;
+    ui.expect_focused("doc.find.query")?;
+    ui.expect_absent("doc.find.replacement")?;
+    ui.type_text("red")?;
+    ui.expect_text("doc.find.count", "1/7")?;
+    step_through_matches(ui)?;
+    ui.checkpoint("found-text")?;
+    ui.press("escape")?;
+    ui.expect_absent("doc.find.query")?;
+    ui.expect_focused("doc.source")?;
+    ui.press("ctrl-f")?;
+    ui.expect_focused("doc.find.query")?;
+    ui.expect_text("doc.find.query", "red")?;
+
+    // Case, whole word and regular expression change what matches.
+    ui.click("doc.find.case")?;
+    ui.expect_selected("doc.find.case", true)?;
+    ui.expect_text("doc.find.count", "1/5")?;
+    ui.click("doc.find.word")?;
+    ui.expect_selected("doc.find.word", true)?;
+    ui.expect_text("doc.find.count", "1/3")?;
+    ui.click("doc.find.next")?;
+    ui.expect_text("doc.find.count", "2/3")?;
+    ui.expect_text("doc.selection", "red")?;
+    ui.click("doc.find.word")?;
+    ui.click("doc.find.regex")?;
+    ui.expect_selected("doc.find.regex", true)?;
+    ui.click("doc.find.query")?;
+    type_query(ui, "gr(e+)n")?;
+    ui.expect_text("doc.find.count", "1/2")?;
+    ui.expect_text("doc.selection", "green")?;
+    ui.checkpoint("regular-expression-found")?;
+    type_query(ui, "(open")?;
+    ui.expect_text_contains("doc.find.message", "Invalid regular expression")?;
+    ui.expect_text("doc.find.count", "0/0")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.checkpoint("invalid-expression-reported")?;
+
+    // Edit > Replace and Replace All edit the document.
+    ui.press("escape")?;
+    ui.click("menu.edit")?;
+    ui.click("menu.edit.replace")?;
+    ui.expect_present("doc.find.replacement")?;
+    ui.click("doc.find.regex")?;
+    ui.click("doc.find.case")?;
+    ui.click("doc.find.query")?;
+    type_query(ui, "red")?;
+    ui.expect_text("doc.find.count", "1/7")?;
+    ui.click("doc.find.replacement")?;
+    ui.type_text("X")?;
+    ui.click("doc.find.replace")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.expect_text("doc.find.message", "Replaced 1 match")?;
+    ui.expect_text_contains("doc.find.count", "/6")?;
+    ui.click("doc.find.replace-all")?;
+    ui.expect_text("doc.find.message", "Replaced 6 matches")?;
+    ui.expect_text("doc.find.count", "0/0")?;
+    ui.checkpoint("replaced-all")?;
+    go_to(ui, "1:1", "Ln 1, Col 1", "X green X")?;
+    go_to(ui, "2", "Ln 2, Col 1", "X X Xo")?;
+    go_to(ui, "3:3", "Ln 3, Col 3", "green X_x X")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+
+    // Replace All is one undo step, and Replace another.
+    ui.press("ctrl-z")?;
+    go_to(ui, "3", "Ln 3, Col 1", "green red_x red")?;
+    go_to(ui, "1", "Ln 1, Col 1", "X green red")?;
+    ui.press("ctrl-z")?;
+    go_to(ui, "1", "Ln 1, Col 1", "red green red")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+
+    // Edit > Go to Line refuses places outside the document.
+    ui.click("menu.edit")?;
+    ui.click("menu.edit.go-to-line")?;
+    ui.expect_focused("doc.goto.line")?;
+    ui.type_text("99")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("doc.goto.message", "Line 99 is outside the document")?;
+    type_query(ui, "2:99")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("doc.goto.message", "Column 99 is outside line 2")?;
+    type_query(ui, "two")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("doc.goto.message", "Enter a line number")?;
+    ui.checkpoint("go-to-line-refused")?;
+    ui.click("doc.goto.line")?;
+    type_query(ui, "3:7")?;
+    ui.click("doc.goto.go")?;
+    ui.expect_absent("doc.goto.line")?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 7")?;
+    ui.press("ctrl-g")?;
+    ui.expect_focused("doc.goto.line")?;
+    ui.click("doc.goto.close")?;
+    ui.expect_absent("doc.goto.line")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-h")?;
+    ui.expect_present("doc.find.replacement")?;
+    ui.click("doc.find.close")?;
+    ui.expect_absent("doc.find.query")
 }
 
 /// The light theme's keyword colour, #0433ff, where a glyph covers the pixel.

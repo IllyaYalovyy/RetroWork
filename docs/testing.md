@@ -331,6 +331,26 @@ file and exit report and the control's `after` checkpoint, as
 `session-restore-*` files. Checkpoints of a restarted instance carry its name
 first, such as `second-01-restored.png`.
 
+The native `find-replace-and-go-to-line` scenario opens a source and operates
+Edit > Find, Replace and Go to Line by menu and by Ctrl+F, Ctrl+H and Ctrl+G.
+It types text, steps through matches with Enter, Shift+Enter and the previous
+and next buttons, toggles case, whole word and regular expression and reads the
+match count, enters an invalid expression and checks the document stays
+saved, runs Replace and Replace All and reads the changed lines with Go to
+Line, undoes each with one Ctrl+Z, and enters line numbers and columns outside
+the document. Escape and the close buttons must return the keyboard to the
+editor. The same workflow runs headless against a plain text file, and a second
+headless test checks that a read-only file offers search and Go to Line but
+not Replace; others cover a Replace All result over 4 MiB on both search
+routes and the columns of lines with carriage returns. The three native
+negative controls open the source and the find bar with working input, then
+drop the keyboard, drop the pointer or aim it 40 px lower while the matches are
+stepped through; each must fail with a message naming the bar or the editor's
+state, not the setup. The evidence step
+exports its checkpoints `found-text`, `regular-expression-found`,
+`invalid-expression-reported`, `replaced-all` and `go-to-line-refused` as
+`find-replace-*` files.
+
 Every other native scenario starts with its own new state directory, so no
 scenario restores the session of another.
 

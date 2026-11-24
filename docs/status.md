@@ -47,6 +47,14 @@ access.
   Disk, external-change detection and recovered-text restoration, and needs
   no other module. Projects keeps discovery, actions, Build Output and Problems
   and opens files through the editor's `open_source`.
+- Edit > Find (Ctrl+F), Replace (Ctrl+H) and Go to Line (Ctrl+G) work on the
+  active source document, through a bar above its editor. Search covers case,
+  whole word and regular expression, steps with Enter, Shift+Enter or the
+  buttons, and counts matches; Replace and Replace All change the text as the
+  user's own edits, so the document becomes modified and Replace All is one
+  undo step. Read-only sources offer search and Go to Line only. Escape closes
+  the bar and returns focus to the editor. See
+  [Find, Replace and Go to Line](#find-replace-and-go-to-line).
 - Settings are typed values that modules register with the platform, with a
   default and a description. They are read from the user settings file
   (`--settings`, by default `$XDG_CONFIG_HOME/retrowork-demo/settings.toml`)
@@ -605,6 +613,61 @@ Headless and native UI tests are described in
 [testing.md](testing.md#language-servers-in-ui-tests). `rust-analyzer` is a
 build prerequisite. Coverage now includes `retrowork-language-server` and
 `retrowork-rust`, excluding the fake server.
+
+### Find, Replace and Go to Line
+
+The Editor module contributes an Edit menu with Find (Ctrl+F), Replace
+(Ctrl+H) and Go to Line (Ctrl+G). Each command only asks the workbench for a
+bar above the active source's editor (`FocusTarget::DocumentFind`,
+`DocumentReplace`, `DocumentGoToLine`); Find and Go to Line are available for
+every loaded source, Replace only for one with an editing session.
+
+- **Search.** A search without whole-word and regular-expression options is
+  the editor component's own: `set_search_query` finds and highlights the
+  matches, `next_search_match` and `previous_search_match` step, the session
+  gives the count, and `replace_current_search_match` and
+  `replace_all_search_matches` replace. Whole-word and regular-expression
+  searches are compiled by `retrowork_platform::text_search::Pattern` (the
+  `regex` crate); the bar selects the current match in the editor and changes
+  the text with the editor's `replace` and `replace_all`. In regular-expression
+  mode the replacement expands `$1` and `${name}`.
+- **Editing path.** Both routes edit through the editor, which reports the edit
+  to the document like typing: the document becomes modified, and one Replace
+  All is one undo step. An invalid regular expression is reported in the bar
+  (`Invalid regular expression: unclosed group`) and nothing is replaced.
+- **Go to Line.** `line` or `line:column` counted from 1; the column counts
+  characters. A value outside the document keeps the bar open and says which
+  number is outside (`Line 99 is outside the document, which has 3 lines`).
+- **Shared Ctrl+F.** Logs binds Ctrl+F to Focus Filter. A chord may now be bound
+  to several commands; the one available when the key is pressed runs. Focus
+  Filter is available while a log is active, Find while a source is.
+
+**Limits.** The search is of the active document only, with no search across
+files. Matches of whole-word and regular-expression searches are not
+highlighted; the current one is selected. A whole-word or regular-expression
+search lists at most 100,000 matches (the count then ends with `+`, even when
+there are exactly that many); Replace All still replaces every match, and
+the component's own search counts them all. Replace All refuses, with a message
+in the bar and the text untouched, a result larger than 4 MiB, the size of the
+largest source the editor opens, or larger than a document that is over
+that already; so does a single Replace. Each is measured before the text
+changes, and a capture referenced many times in a replacement is not copied past
+the limit. Go to Line counts a final carriage return with no line feed after it
+as a character. A
+whole word is a match with no letter, digit or underscore on either side, also
+when the query itself starts or ends with a symbol, such as `C++`. Go to Line
+counts a carriage return in the middle of a line as a character and the one of
+a CRLF line break as part of the break. The component's own search is ASCII
+case-insensitive, and its built-in panel is turned off because it has no
+whole-word or regular-expression option. Selected text does not seed the
+query. The native scenario `find-replace-and-go-to-line` covers all
+controls with XTEST input; it does not cover a read-only source natively, which
+the headless test `a_read_only_source_offers_find_but_not_replace` and the editor
+tests cover. Its negative controls are `dropped-keyboard-finding-and-replacing`,
+`dropped-pointer-finding-and-replacing` and `misaimed-pointer-in-the-find-bar`.
+Each opens the source and the find bar with working input and then breaks the
+input while the matches are stepped through; a failure counts only when it names
+the bar or the editor's state.
 
 ### Editor separated from Projects
 

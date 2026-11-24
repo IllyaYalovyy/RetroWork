@@ -11,7 +11,7 @@
 //! whose text has since changed. Closing the document drops the editor and
 //! with it the parser, its tree and any pending parse.
 
-use super::*;
+use super::{find::SearchBar, *};
 use gpui::component::{
     ActiveTheme as _,
     highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity},
@@ -26,6 +26,8 @@ use std::sync::Arc;
 /// Editor state retained only while its document remains open.
 pub(super) struct SourceEditor {
     pub(super) input: Entity<EditorState>,
+    /// Find, Replace and Go to Line.
+    pub(super) bar: SearchBar,
     text: Arc<str>,
     language: Option<&'static str>,
     reveal: Option<Reveal>,
@@ -58,6 +60,10 @@ impl Workbench {
                 EditorState::new(window, cx)
                     .line_number(true)
                     .soft_wrap(false)
+                    // The component's search panel has no whole-word or
+                    // regular-expression option; the workbench's bar drives
+                    // its search engine instead and takes the shortcuts.
+                    .searchable(false)
             });
             let mut previous = None;
             let edits = cx.subscribe_in(
@@ -65,6 +71,7 @@ impl Workbench {
                 window,
                 move |this, _, event: &InputEditsEvent, window, cx| {
                     if let Some((_, text)) = event.edits().last() {
+                        this.refresh_search(id, false, cx);
                         this.view_event(
                             &ViewTarget::Document(id),
                             retrowork_platform::document_session::SourceEvent::Edited(text.clone())
@@ -99,6 +106,7 @@ impl Workbench {
             });
             SourceEditor {
                 input,
+                bar: SearchBar::new(id, window, cx),
                 text: Arc::from(""),
                 language: None,
                 reveal: None,
@@ -149,11 +157,13 @@ impl Workbench {
             }
             editor.reveal = model.reveal;
         }
+        editor.bar.set_editable(model.editing.is_some());
         if let Some(session) = &model.editing {
             editor.show_replacement(session, window, cx);
             editor.show_diagnostics(session, cx);
         }
         let state = editor.input.read(cx);
+        let bar = editor.bar.view(id, state);
         let position = state.cursor_position();
         // Commands act on the session's cursor; it must be the one shown, also
         // when a reveal moved the editor before the session existed or
@@ -222,10 +232,13 @@ impl Workbench {
             model.style.font_size,
             state.line_height().map_or(0., f32::from)
         );
+        let bar = bar.map(|view| Self::render_bar(&self.frame, view, window, cx));
         div()
             .flex()
             .flex_col()
             .size_full()
+            .on_action(cx.listener(Self::on_escape(id)))
+            .children(bar)
             .child(
                 div()
                     .relative()
@@ -370,7 +383,7 @@ impl SourceEditor {
 }
 
 /// The editor's zero-based position of a one-based point.
-fn editor_position(point: TextPoint) -> Position {
+pub(super) fn editor_position(point: TextPoint) -> Position {
     Position::new(
         point.line.saturating_sub(1) as u32,
         point.column.saturating_sub(1) as u32,

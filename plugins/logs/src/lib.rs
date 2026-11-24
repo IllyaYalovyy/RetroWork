@@ -21,10 +21,11 @@ use std::{
 };
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
-    DocumentKind, FilterModel, FocusTarget, MenuId, Module, ModuleId, ModuleManifest,
-    OpenedDocument, PropertyModel, Shell, TableColumn, TableModel, TableRow, Tone, TreeModel,
-    TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_VIEW,
+    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
+    DocumentFactory, DocumentKind, FilterModel, FocusTarget, MenuId, Module, ModuleId,
+    ModuleManifest, OpenedDocument, PropertyModel, Shell, TableColumn, TableModel, TableRow, Tone,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    core::MENU_VIEW,
 };
 use semver::Version;
 use serde_json::{Value, json};
@@ -664,15 +665,28 @@ impl Module for LogsModule {
 
         cx.menu(MenuId::literal(MENU_FILTERS), "Filters", 150)?;
 
-        cx.command(CommandId::literal(COMMAND_FILTER_FOCUS), "Focus Filter", {
-            let workspace = Rc::clone(&workspace);
-            move |cx| {
-                workspace.require_active(cx.shell)?;
-                cx.shell.request_focus(FocusTarget::DocumentFilter);
-                cx.shell.set_status("Type to filter records");
-                Ok(())
-            }
-        })?;
+        // Available only while a log is active, so the shortcut, which other
+        // modules share, goes to them when it is not.
+        cx.register_command(
+            CommandDefinition::new(CommandId::literal(COMMAND_FILTER_FOCUS), "Focus Filter", {
+                let workspace = Rc::clone(&workspace);
+                move |cx| {
+                    workspace.require_active(cx.shell)?;
+                    cx.shell.request_focus(FocusTarget::DocumentFilter);
+                    cx.shell.set_status("Type to filter records");
+                    Ok(())
+                }
+            })
+            .available_when({
+                let workspace = Rc::clone(&workspace);
+                move |shell, _, _| {
+                    workspace
+                        .require_active(shell)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                }
+            }),
+        )?;
         cx.menu_item(
             MenuId::literal(MENU_VIEW),
             "focus-filter",

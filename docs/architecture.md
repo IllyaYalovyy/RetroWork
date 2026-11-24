@@ -299,6 +299,34 @@ The workbench hands the indentation to the editor widget with `set_tab_size`,
 so the widget's own Tab and automatic indent insert it, and the font to its
 text style. The status line shows `Spaces: N (origin)` or `Tabs: N (origin)`.
 
+### Find, Replace and Go to Line
+
+The editor contributes the Edit menu and the commands `editor.find`,
+`editor.replace` and `editor.go-to-line`, bound to Ctrl+F, Ctrl+H and Ctrl+G.
+A command only checks that the active document is a source (for Replace, one
+with an editing session) and queues a `FocusTarget`; the workbench shows the
+bar of that document's editor (`workbench/find.rs`) and focuses its field. The
+bar holds the query, replacement and line fields, the options and the matches
+of a pattern search; closing it keeps them for the next time.
+
+`SearchOptions`, `Pattern` and `locate` in `platform::text_search` are the
+toolkit-independent part: they compile a whole-word or regular-expression
+query with the `regex` crate, list at most 100,000 non-empty matches, expand a
+replacement (refusing a Replace or Replace All result over 4 MiB, a check the bar also
+makes for the component's own search before it changes the text; a capture is
+not copied past the limit), and read and check `line` or `line:column`. A query with neither
+option is not compiled here: the bar drives the editor component's own search
+session instead (matches, highlights, count, stepping and replacement), and
+leaves its built-in panel off (`searchable(false)`) so the shortcuts reach the
+commands. Replacement always goes through the editor's edit methods, whose edit
+event reaches the document session like typing, so there is no second route
+to the text and undo is the editor's.
+
+Key bindings may share a chord. The workbench runs the binding's command when
+it is available and otherwise lets the key go on to another binding of the same
+chord whose command is (`Workbench::yields_chord`); Ctrl+F is Find in a source
+and Focus Filter in a log.
+
 ## Appearance
 
 The workbench module registers `workbench.theme` (`"light"`, the default,

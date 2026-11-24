@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 # Watches the settings files for changes.
 notify = { workspace = true }
+regex = { workspace = true }
+regex-automata = { workspace = true }
 ropey = { workspace = true }
 rustix = { workspace = true }
 semver = { workspace = true }

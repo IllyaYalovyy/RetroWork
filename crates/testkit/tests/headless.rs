@@ -2221,3 +2221,188 @@ fn the_theme_font_and_tab_width_settings_apply_to_open_editors_without_restart(
         !theme_is_dark(driver)
     });
 }
+
+/// A platform whose only source document is `path`.
+fn platform_with_source(path: &Path) -> Platform {
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(LogsModule)
+        .build();
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    platform
+}
+
+#[gpui::test]
+fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, "one two\nTwo two three\nthree_two two\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "one two").unwrap();
+    scenarios::find_and_replace_in_active_source(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn a_read_only_source_offers_find_but_not_replace(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, "one two\nTwo two three\nthree_two two\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.save-state", "Read-only file").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-h").unwrap();
+    ui.expect_text_contains("status.message", "read-only")
+        .unwrap();
+    ui.expect_absent("doc.find.replacement").unwrap();
+    ui.click("menu.edit").unwrap();
+    let replace = ui.visible("menu.edit.replace").unwrap();
+    assert!(
+        replace
+            .disabled_reason
+            .is_some_and(|reason| reason.contains("read-only")),
+        "Replace must say why it is unavailable"
+    );
+    ui.press("escape").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-f").unwrap();
+    ui.expect_focused("doc.find.query").unwrap();
+    ui.type_text("two").unwrap();
+    ui.expect_text("doc.find.count", "1/5").unwrap();
+    ui.expect_absent("doc.find.replacement").unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_focused("doc.source").unwrap();
+    ui.press("ctrl-g").unwrap();
+    ui.type_text("3:4").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text_contains("doc.position", "Ln 3, Col 4")
+        .unwrap();
+    ui.expect_text("doc.save-state", "Read-only file").unwrap();
+}
+
+#[gpui::test]
+fn go_to_line_counts_columns_like_the_editor_with_carriage_returns(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    // Line 1 holds a lone carriage return; line 2 ends in CRLF.
+    fs::write(&path, b"a\rb\nab\r\nz").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_present("doc.source").unwrap();
+    ui.click("doc.source").unwrap();
+    for (typed, place) in [("1:4", "Ln 1, Col 4"), ("2:3", "Ln 2, Col 3")] {
+        ui.press("ctrl-g").unwrap();
+        ui.type_text(typed).unwrap();
+        ui.press("enter").unwrap();
+        ui.expect_absent("doc.goto.line").unwrap();
+        ui.expect_text_contains("doc.position", place).unwrap();
+    }
+    for (typed, refused) in [
+        ("1:5", "Column 5 is outside line 1"),
+        ("2:4", "Column 4 is outside line 2"),
+    ] {
+        ui.press("ctrl-g").unwrap();
+        ui.type_text(typed).unwrap();
+        ui.press("enter").unwrap();
+        ui.expect_text_contains("doc.goto.message", refused)
+            .unwrap();
+        ui.press("escape").unwrap();
+    }
+}
+
+#[gpui::test]
+fn replace_all_refuses_a_result_larger_than_a_source_may_be(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("big.txt");
+    // 3.3 MB; replacing each line's ten letters by twenty would exceed 4 MiB.
+    fs::write(&path, "aaaaaaaaaa\n".repeat(300_000)).unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "aaaaaaaaaa").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-h").unwrap();
+    ui.type_text("aaaaaaaaaa").unwrap();
+    ui.click("doc.find.replacement").unwrap();
+    ui.type_text("bbbbbbbbbbbbbbbbbbbb").unwrap();
+    // The editor component's own search, then a regular expression.
+    for regex in [false, true] {
+        if regex {
+            ui.click("doc.find.regex").unwrap();
+            ui.click("doc.find.query").unwrap();
+            ui.press("ctrl-a").unwrap();
+            ui.type_text("a{10}").unwrap();
+        }
+        ui.expect_text_contains("doc.find.count", "1/").unwrap();
+        ui.click("doc.find.replace-all").unwrap();
+        ui.expect_text_contains("doc.find.message", "larger than 4 MiB")
+            .unwrap();
+        ui.expect_text("doc.save-state", "Saved").unwrap();
+        ui.expect_text("doc.source", "aaaaaaaaaa").unwrap();
+    }
+}
+
+#[gpui::test]
+fn go_to_line_counts_a_carriage_return_that_ends_the_text(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    // No line feed follows the carriage return, so it is a character.
+    fs::write(&path, b"ab\r").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_present("doc.source").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-g").unwrap();
+    ui.type_text("1:4").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text_contains("doc.position", "Ln 1, Col 4")
+        .unwrap();
+    ui.press("ctrl-g").unwrap();
+    ui.type_text("1:5").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text_contains("doc.goto.message", "Column 5 is outside line 1")
+        .unwrap();
+}
+
+#[gpui::test]
+fn replace_refuses_a_result_larger_than_a_source_may_be(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("full.txt");
+    // Two bytes below the 4 MiB limit: a longer replacement for `Z` cannot fit.
+    let text = format!("{}Z\n", "aaaaaaaaaa\n".repeat(381_300));
+    fs::write(&path, text).unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "aaaaaaaaaa").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-h").unwrap();
+    ui.type_text("Z").unwrap();
+    ui.click("doc.find.replacement").unwrap();
+    ui.type_text("bbbbbbbbbb").unwrap();
+    // The editor component's own search, then a regular expression.
+    for regex in [false, true] {
+        if regex {
+            ui.click("doc.find.regex").unwrap();
+        }
+        ui.expect_text("doc.find.count", "1/1").unwrap();
+        ui.click("doc.find.replace").unwrap();
+        ui.expect_text_contains("doc.find.message", "Replace would make")
+            .unwrap();
+        ui.expect_text("doc.save-state", "Saved").unwrap();
+        ui.expect_text("doc.selection", "Z").unwrap();
+    }
+}
