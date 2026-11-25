@@ -55,6 +55,13 @@ access.
   undo step. Read-only sources offer search and Go to Line only. Escape closes
   the bar and returns focus to the editor. See
   [Find, Replace and Go to Line](#find-replace-and-go-to-line).
+- Edit > Toggle Comment (Ctrl+Shift+C), Indent (Alt+Shift+Right), Outdent
+  (Alt+Shift+Left), Duplicate Line (Ctrl+Shift+Down), Move Line Up and Down
+  (Alt+Shift+Up and Down) and Delete Line (Ctrl+E) change the cursor line or
+  every selected line of an editable source as one undo step. In Rust the
+  editor closes brackets and double quotes, keeps indentation on Enter and marks
+  the bracket matching the one at the cursor. See
+  [Line editing and bracket matching](#line-editing-and-bracket-matching).
 - Settings are typed values that modules register with the platform, with a
   default and a description. They are read from the user settings file
   (`--settings`, by default `$XDG_CONFIG_HOME/retrowork-demo/settings.toml`)
@@ -669,6 +676,80 @@ Each opens the source and the find bar with working input and then breaks the
 input while the matches are stepped through; a failure counts only when it names
 the bar or the editor's state.
 
+### Line editing and bracket matching
+
+The Editor module adds seven commands to the Edit menu (`editor.toggle-comment`,
+`editor.indent`, `editor.outdent`, `editor.duplicate-line`,
+`editor.move-line-up`, `editor.move-line-down`, `editor.delete-line`). A
+command checks that the active source accepts edits (and, for Toggle Comment,
+that the language has a known line-comment token) and queues a `LineCommand`;
+the workbench applies it to the editor, so the edit reaches the document like
+typing, and the document becomes modified.
+
+- **Lines.** The commands act on the lines the selection touches; a selection
+  ending at the start of a line leaves that line out. Indent and Outdent are
+  the editor component's block commands (its `Indent` and `Outdent` actions),
+  run on the selection without the line it only ends before. The others are computed by `platform::line_edit` as one replacement of a
+  range of text: `Duplicate` selects the copy below, `MoveUp` and `MoveDown`
+  swap the lines with their neighbour and keep the selection on them, and
+  `Delete` puts the caret on the same column of the line that takes the place
+  (the line above after the last one). Moving past the first or last line, or
+  commenting only blank lines, changes nothing and says why in the status bar.
+- **Toggle Comment.** The token is `//` for Rust, taken from the document's
+  language. Lines are commented at their shallowest common indentation, as
+  `// text`, blank lines are skipped, and indentation is kept. When every
+  non-blank line already starts with the token, the token and one space are
+  removed. A caret or selection edge in a removed token moves to where the text
+  closes up. A document of another language, such as a settings file, disables
+  the command with the reason "This document's language has no known
+  line-comment syntax"; a read-only source disables all seven.
+- **Shortcuts.** They are the NetBeans ones. Alt+Shift+arrows were the
+  editor component's select-by-word (Left, Right) and add-cursor (Up, Down)
+  keys, so the workbench binds each module shortcut also in the code editor's
+  key context, where it takes precedence; Ctrl+Shift+Left and Right still
+  select by word. A line command acts on the main selection only.
+- **Brackets and quotes in Rust.** The editor component's auto-close, step-over
+  and smart indent are reused; only the Rust configuration is set. `(`, `[`,
+  `{` and `"` insert their closer in code (not in strings or comments) when
+  the next character is a closer, a separator, a blank or the end of the text;
+  a typed closer steps over an inserted one. `'` is not paired because it
+  begins lifetimes and labels. Enter keeps the line's indentation, adds a level
+  after an opening bracket, and between `{` and `}` opens a middle line and
+  leaves the closer on its own line.
+- **Bracket matching.** The editor component has no bracket matching, so
+  `platform::brackets::matching_bracket` scans the text for the bracket just
+  before the cursor, or else the one just after it, and its partner. It skips
+  line and nested block comments, strings, raw strings, character literals and
+  lifetimes. The workbench fills the two brackets' backgrounds with a range
+  decoration of the editor and reports the pair in the `doc.brackets` element
+  as `line:column line:column` (opening, then closing), empty when there is
+  none. The pair is looked for again when the cursor or the text changes.
+
+**Limits.** Only `()`, `[]` and `{}` match, and only in Rust. A document over
+1 MiB shows no match, and the text is copied for a search only when a bracket
+is next to the cursor. Unbalanced code shows no match for the unbalanced
+bracket. The line comment is the only comment form; there is no block comment
+toggle, and a doc comment `///` counts as a comment, so toggling it leaves `/`. Outdent removes one whole level only from a line that starts with one,
+and Indent also indents blank lines, as the editor component does. Line
+commands use the main selection; extra cursors are left alone. A line break is
+`\n` or `\r\n`, and a break a command adds is the first one the text uses.
+Alt+Shift+Left and Right no longer select by word. The shortcuts take the key even where the
+command is unavailable (a read-only source), which then reports why in the
+status bar.
+
+The native scenario `line-editing-and-brackets` operates every item of the
+menu with the pointer and every shortcut, on single lines and on a selection,
+reads the text back after each step, undoes a three-line comment with one
+Ctrl+Z, refuses Move Line Down on the last line, types Rust with brackets,
+quotes, a lifetime and a character literal that holds a bracket, moves the
+cursor over brackets, and saves the document as a text file to see Toggle
+Comment refused. Its negative controls are `dropped-keyboard-editing-lines`,
+`dropped-pointer-editing-lines` and `misaimed-pointer-in-the-edit-menu`; each
+prepares the source with working input and then breaks it while the lines are
+indented and commented, and counts only a failure that names the Edit menu or
+the editor's state. Headless tests run the same workflow, the refusal for a
+text file, and the refusal in a read-only source.
+
 ### Editor separated from Projects
 
 The source document factory, its file worker and watches, and the Save, Save
@@ -1035,7 +1116,8 @@ prove semantic clarity.
   read anew, so an invalid file applies nothing. Settings that need a restart
   cannot be set per project. The search field's text is not reported to
   automation.
-- Line coverage measures platform, Editor, Projects, Cargo, Ninja, Language
+- Line coverage measures platform (including line editing and bracket
+  matching), Editor, Projects, Cargo, Ninja, Language
   Servers, Rust and the two log plugins, excluding the workbench, application,
   test kit and the fake language server.
 

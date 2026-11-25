@@ -229,6 +229,36 @@ whole-word and regular-expression searches are selected one at a time rather
 than highlighted, and Replace and Replace All refuse a result larger than 4 MiB; see [docs/status.md](docs/status.md). In a log, **Ctrl+F**
 still moves to the filter field.
 
+The Edit menu also has line commands, with the shortcuts of NetBeans, that act on
+the cursor line or on every selected line (a selection that ends at the start of
+a line leaves that line out). Each is one edit, so one **Ctrl+Z** reverts it:
+
+| Command | Shortcut |
+| --- | --- |
+| Toggle Comment | Ctrl+Shift+C |
+| Indent / Outdent | Alt+Shift+Right / Alt+Shift+Left |
+| Duplicate Line (the copy goes below and is selected) | Ctrl+Shift+Down |
+| Move Line Up / Move Line Down | Alt+Shift+Up / Alt+Shift+Down |
+| Delete Line | Ctrl+E |
+
+Toggle Comment puts `// ` at the shallowest indentation of the lines, or takes
+the marker out when every non-blank line has it; indentation is kept. It is
+offered for Rust, whose line comment is `//`, and a document of any other kind
+disables it and says why. Every line command needs a source that accepts
+edits. Indent and Outdent use the editor component's own commands, so Outdent
+removes one level only from a line that starts with a whole level (the Tab
+width), and Indent adds a level to blank lines too. The shortcuts replace the
+component's Alt+Shift+arrow keys (select by word, add a cursor above or below)
+in a code editor; Ctrl+Shift+Left and Right still select by word. In Rust,
+typing `(`, `[`, `{` or `"` before a blank, the end of the line or a closing
+character inserts the closing one, and typing that closer steps over it;
+a single quote is never paired, as it often starts a lifetime. **Enter** keeps the
+indentation of the line, adds a level after an opening bracket and puts the
+closing bracket on its own line when Enter is pressed between a pair. The
+bracket next to the cursor and its partner get a background; brackets in
+comments, strings and character literals do not count, and a document over
+1 MiB is not scanned. See [docs/status.md](docs/status.md).
+
 **File → Reload from Disk** rereads an editable source without closing its tab.
 Unsaved edits require explicit discard confirmation. A successful reload clears
 undo history and adopts the disk contents as the saved baseline. Failed reads
@@ -273,7 +303,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 |---|---|
 | `crates/platform` | Toolkit-independent kernel: modules, dependency validation, commands, contributions, view models, shell state, persistence, settings, packages, process plugins. |
 | `crates/workbench` | GPUI presentation: the workbench window, the Settings document, the semantic element registry and the opt-in automation channel. |
-| `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line and `open_source`. |
+| `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line, the line commands and `open_source`. |
 | `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the Go menu and the Navigation view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo packages. |

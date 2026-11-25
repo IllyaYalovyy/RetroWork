@@ -169,6 +169,19 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "find-replace",
     },
     Subject {
+        scenario: "line-editing-and-brackets",
+        control: "dropped-keyboard-editing-lines",
+        checkpoints: &[
+            "indented-and-commented",
+            "lines-moved",
+            "lines-duplicated-and-deleted",
+            "brackets-matched",
+            "comment-refused-without-token",
+            "final",
+        ],
+        prefix: "line-editing",
+    },
+    Subject {
         scenario: "dock-layout-controls",
         control: "dropped-pointer-resizing-docks",
         checkpoints: &[

@@ -322,6 +322,31 @@ commands. Replacement always goes through the editor's edit methods, whose edit
 event reaches the document session like typing, so there is no second route
 to the text and undo is the editor's.
 
+### Line commands and bracket matching
+
+The editor contributes seven line commands to the Edit menu. A command checks
+that the active source accepts edits (Toggle Comment also that the language's
+line-comment token is known, `//` for Rust) and queues a
+`platform::LineCommand` on the shell (`Shell::request_line_command`), the way
+find queues a `FocusTarget`. After the command, the workbench takes the request
+(`workbench/lines.rs`), focuses the active source's editor and either sends the
+editor component's own `Indent` or `Outdent` action, or reads the text and
+selection, asks `LineEdit::apply` (`platform::line_edit`) for one
+`TextChange`, and applies it with the editor's `replace`, so the document
+session sees the edit as typing and the editor's history holds one step. The
+selection is set again afterwards with its direction.
+
+`platform::brackets::matching_bracket` finds the bracket pair at the cursor in
+Rust text. The workbench (`sources.rs`) calls it when the cursor or the text
+changes, draws the pair with a range decoration of the editor and publishes it
+as the `doc.brackets` element. Auto-closing, stepping over a closer and
+indentation on Enter are the component's; the workbench only sets Rust's pairs
+(`configure_rust`), leaving out the single quote.
+
+Module key bindings are bound in the `Workbench` key context and, so that they
+take precedence over the editor component's own keys, also in the code editor's
+`Input && mode == editor` context.
+
 Key bindings may share a chord. The workbench runs the binding's command when
 it is available and otherwise lets the key go on to another binding of the same
 chord whose command is (`Workbench::yields_chord`); Ctrl+F is Find in a source

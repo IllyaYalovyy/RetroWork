@@ -8,6 +8,7 @@
 mod dialog_view;
 mod discard;
 mod find;
+mod lines;
 mod paths;
 mod recovery;
 mod render;
@@ -51,6 +52,11 @@ use crate::{
 /// Key context of the workbench root. Module key bindings are bound in it.
 pub const KEY_CONTEXT: &str = "Workbench";
 
+/// Key context of a code editor. Module key bindings are bound in it too, so
+/// they win over the editor component's own keys for the same chord: Alt+Shift
+/// with an arrow key moves lines instead of selecting words or adding a cursor.
+const EDITOR_KEY_CONTEXT: &str = "Input && mode == editor";
+
 /// GPUI action carrying a platform command. Key bindings contributed by
 /// modules dispatch this through GPUI's keymap.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -64,6 +70,7 @@ pub struct RunCommand {
 pub fn init(cx: &mut App) {
     gpui::init(cx);
     Theme::change(ThemeMode::Light, None, cx);
+    sources::configure_rust(cx);
 }
 
 /// Opens a window showing `platform`.
@@ -218,34 +225,41 @@ impl Workbench {
     /// key input in the trace, and runs background completions when the
     /// platform's inbox wakes it.
     pub fn new(platform: Platform, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let context = Rc::new(
-            KeyBindingContextPredicate::parse(KEY_CONTEXT)
-                .expect("the key context is a valid name"),
-        );
+        let contexts: Vec<_> = [KEY_CONTEXT, EDITOR_KEY_CONTEXT]
+            .into_iter()
+            .map(|context| {
+                Rc::new(
+                    KeyBindingContextPredicate::parse(context)
+                        .expect("the key context is a valid name"),
+                )
+            })
+            .collect();
         let mut bindings = Vec::new();
         for binding in platform.contributions().key_bindings() {
             let action = RunCommand {
                 command: binding.command.clone(),
                 args: binding.args.clone(),
             };
-            match KeyBinding::load(
-                binding.chord.as_str(),
-                Box::new(action),
-                Some(Rc::clone(&context)),
-                false,
-                None,
-                cx,
-            ) {
-                Ok(loaded) => bindings.push(loaded),
-                // The platform validated the chord; say so if GPUI disagrees
-                // rather than dropping the shortcut silently.
-                Err(error) => platform.shell().output().append(
-                    format!(
-                        "Shortcut `{}` of `{}` is not usable: {error}",
-                        binding.chord, binding.owner
+            for context in &contexts {
+                match KeyBinding::load(
+                    binding.chord.as_str(),
+                    Box::new(action.clone()),
+                    Some(Rc::clone(context)),
+                    false,
+                    None,
+                    cx,
+                ) {
+                    Ok(loaded) => bindings.push(loaded),
+                    // The platform validated the chord; say so if GPUI disagrees
+                    // rather than dropping the shortcut silently.
+                    Err(error) => platform.shell().output().append(
+                        format!(
+                            "Shortcut `{}` of `{}` is not usable: {error}",
+                            binding.chord, binding.owner
+                        ),
+                        Tone::Warning,
                     ),
-                    Tone::Warning,
-                ),
+                }
             }
         }
         cx.bind_keys(bindings);
@@ -559,7 +573,8 @@ impl Workbench {
         }
     }
 
-    /// Stops accepting input and waits for persistence before asking GPUI to quit.
+    /// Stops accepting input and waits up to ten seconds, which a busy disk
+    /// may need, for persistence before asking GPUI to quit.
     fn begin_quit(&mut self, cx: &mut Context<Self>) {
         if self.shutdown.is_some() {
             return;
@@ -574,7 +589,7 @@ impl Workbench {
             cx.background_executor()
                 .spawn(async move {
                     if let Some(writer) = persistence
-                        && let Err(error) = writer.shutdown(std::time::Duration::from_secs(2))
+                        && let Err(error) = writer.shutdown(std::time::Duration::from_secs(10))
                     {
                         eprintln!("State flush failed: {error}");
                     }
@@ -612,6 +627,9 @@ impl Workbench {
         }
         if let Some(request) = self.platform.shell_mut().take_path_request() {
             self.choose_path(request, window, cx);
+        }
+        if let Some(command) = self.platform.shell_mut().take_line_command() {
+            self.run_line_command(command, window, cx);
         }
         let active = self
             .platform

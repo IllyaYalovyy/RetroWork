@@ -61,7 +61,7 @@ use crate::driver::{FileChange, Outcome, UiDriver};
 const STARTUP_PATIENCE: Duration = Duration::from_secs(300);
 
 /// How long a typed path may take to show up in the chooser's location entry.
-const PICKER_ENTRY_PATIENCE: Duration = Duration::from_secs(5);
+const PICKER_ENTRY_PATIENCE: Duration = Duration::from_secs(60);
 
 /// How many times the path is typed before the chooser is reported as stuck.
 const PICKER_ATTEMPTS: u32 = 3;

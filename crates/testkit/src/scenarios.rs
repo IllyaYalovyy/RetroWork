@@ -63,6 +63,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "line-editing-and-brackets",
+        proves: "Edit > Toggle Comment, Indent, Outdent, Duplicate Line, Move Line Up, Move Line Down and Delete Line and their NetBeans shortcuts change the cursor line or every selected line, each as one undo step; Toggle Comment keeps indentation and is refused with a reason where the language has no line comment; in Rust, typing a bracket or quote, Enter and a lifetime behave predictably and the bracket matching the one at the cursor is marked",
+        run: line_editing_and_brackets,
+        native_only: true,
+    },
+    Scenario {
         name: "rust-syntax-highlighting",
         proves: "Rust sources are coloured by syntax, recoloured as incomplete code is typed, and plain text stays uncoloured",
         run: rust_syntax_highlighting,
@@ -838,7 +844,7 @@ pub const PROBLEMS_TAB: &str = "dock.bottom.tab.projects.problems";
 
 /// How long a step that waits for Cargo may take. Fixtures build from
 /// scratch in every scenario.
-const CARGO_PATIENCE: Duration = Duration::from_secs(180);
+const CARGO_PATIENCE: Duration = Duration::from_secs(600);
 
 /// Element id of `node` in the first project of the Projects tree.
 pub fn project_node(node: &str) -> String {
@@ -1275,6 +1281,209 @@ pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_present("doc.find.replacement")?;
     ui.click("doc.find.close")?;
     ui.expect_absent("doc.find.query")
+}
+
+/// The text the line commands start from.
+const LINE_TEXT: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
+
+/// Replaces the active source's text with four short lines.
+pub fn prepare_line_source(ui: &mut Ui<'_>) -> Outcome {
+    type_lines(ui, &LINE_TEXT)
+}
+
+/// Chooses an item of the Edit menu with the pointer.
+fn choose_edit(ui: &mut Ui<'_>, item: &str) -> Outcome {
+    ui.click("menu.edit")?;
+    ui.click(&format!("menu.edit.{item}"))?;
+    ui.expect_absent(&format!("menu.edit.{item}"))?;
+    ui.expect_focused("doc.source")
+}
+
+/// Selects everything to read the source's text, then returns to its start.
+fn expect_document(ui: &mut Ui<'_>, text: &str) -> Outcome {
+    ui.press("ctrl-a")?;
+    ui.expect_text("doc.selection", text)?;
+    ui.press("ctrl-home")
+}
+
+/// With the editor on the cursor line, checks that line and its number.
+fn expect_line(ui: &mut Ui<'_>, number: usize, text: &str) -> Outcome {
+    ui.expect_text("doc.source", text)?;
+    ui.expect_text_contains("doc.position", &format!("Ln {number}, "))
+}
+
+/// Indent, Outdent and Toggle Comment on the second line of the four lines,
+/// by menu and by shortcut.
+pub fn indent_and_comment_lines(ui: &mut Ui<'_>) -> Outcome {
+    expect_document(ui, &LINE_TEXT.join("\n"))?;
+    ui.press("down")?;
+    choose_edit(ui, "indent")?;
+    expect_line(ui, 2, "    beta")?;
+    ui.press("ctrl-shift-c")?;
+    expect_line(ui, 2, "    // beta")?;
+    choose_edit(ui, "toggle-comment")?;
+    expect_line(ui, 2, "    beta")?;
+    ui.press("ctrl-shift-c")?;
+    expect_line(ui, 2, "    // beta")?;
+    ui.press("alt-shift-left")?;
+    expect_line(ui, 2, "// beta")?;
+    ui.press("alt-shift-right")?;
+    expect_line(ui, 2, "    // beta")?;
+    choose_edit(ui, "outdent")?;
+    expect_line(ui, 2, "// beta")?;
+    ui.checkpoint("indented-and-commented")
+}
+
+/// Move Line Down and Up by shortcut and menu, from the commented second line
+/// to the bottom and back, which the last line refuses.
+pub fn move_lines(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("alt-shift-down")?;
+    expect_line(ui, 3, "// beta")?;
+    choose_edit(ui, "move-line-down")?;
+    expect_line(ui, 4, "// beta")?;
+    ui.press("alt-shift-down")?;
+    ui.expect_text_contains("status.message", "Already at the last line")?;
+    expect_line(ui, 4, "// beta")?;
+    ui.press("alt-shift-up")?;
+    expect_line(ui, 3, "// beta")?;
+    choose_edit(ui, "move-line-up")?;
+    expect_line(ui, 2, "// beta")?;
+    expect_document(ui, "alpha\n// beta\ngamma\ndelta")?;
+    ui.checkpoint("lines-moved")
+}
+
+/// Toggle Comment on three selected lines, which one undo reverts.
+pub fn comment_selected_lines(ui: &mut Ui<'_>) -> Outcome {
+    for _ in 0..3 {
+        ui.press("shift-down")?;
+    }
+    ui.press("ctrl-shift-c")?;
+    ui.expect_text("doc.selection", "// alpha\n// // beta\n// gamma\n")?;
+    ui.press("ctrl-z")?;
+    expect_document(ui, "alpha\n// beta\ngamma\ndelta")
+}
+
+/// Duplicate Line by shortcut and menu, then Delete Line on one line and on a
+/// selection of two, which one undo restores.
+pub fn duplicate_and_delete_lines(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("ctrl-shift-down")?;
+    expect_line(ui, 2, "alpha")?;
+    ui.press("down")?;
+    choose_edit(ui, "duplicate-line")?;
+    expect_line(ui, 4, "// beta")?;
+    expect_document(ui, "alpha\nalpha\n// beta\n// beta\ngamma\ndelta")?;
+    for _ in 0..3 {
+        ui.press("down")?;
+    }
+    ui.press("ctrl-e")?;
+    expect_line(ui, 4, "gamma")?;
+    ui.press("shift-down")?;
+    ui.press("shift-down")?;
+    ui.expect_text("doc.selection", "gamma\ndelta")?;
+    choose_edit(ui, "delete-line")?;
+    expect_line(ui, 3, "// beta")?;
+    expect_document(ui, "alpha\nalpha\n// beta")?;
+    ui.press("ctrl-z")?;
+    expect_document(ui, "alpha\nalpha\n// beta\ngamma\ndelta")?;
+    ui.checkpoint("lines-duplicated-and-deleted")
+}
+
+/// Every line command on the four lines, by menu, shortcut and selection.
+pub fn edit_lines(ui: &mut Ui<'_>) -> Outcome {
+    prepare_line_source(ui)?;
+    indent_and_comment_lines(ui)?;
+    ui.press("ctrl-home")?;
+    ui.press("down")?;
+    move_lines(ui)?;
+    comment_selected_lines(ui)?;
+    duplicate_and_delete_lines(ui)
+}
+
+/// Types a small Rust function and checks what the brackets, quotes and Enter
+/// do on the way, then the matching bracket the cursor marks.
+pub fn type_rust_and_match_brackets(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("fn main(")?;
+    ui.expect_text("doc.source", "fn main()")?;
+    ui.type_text(")")?;
+    ui.expect_text("doc.source", "fn main()")?;
+    ui.expect_text_contains("doc.position", "Col 10")?;
+    ui.type_text(" {")?;
+    ui.expect_text("doc.source", "fn main() {}")?;
+    ui.press("enter")?;
+    expect_line(ui, 2, "    ")?;
+    ui.expect_text_contains("doc.position", "Col 5")?;
+    ui.type_text("let s = \"x")?;
+    ui.expect_text("doc.source", "    let s = \"x\"")?;
+    ui.type_text("\";")?;
+    ui.expect_text("doc.source", "    let s = \"x\";")?;
+    ui.press("enter")?;
+    expect_line(ui, 3, "    ")?;
+    ui.type_text("let r: &'a str;")?;
+    ui.expect_text("doc.source", "    let r: &'a str;")?;
+    ui.press("enter")?;
+    ui.type_text("let c = ')';")?;
+    ui.expect_text("doc.source", "    let c = ')';")?;
+    expect_document(
+        ui,
+        "fn main() {\n    let s = \"x\";\n    let r: &'a str;\n    let c = ')';\n}",
+    )?;
+    ui.expect_text("doc.brackets", "")?;
+    ui.press("end")?;
+    ui.expect_text("doc.brackets", "1:11 5:1")?;
+    ui.checkpoint("brackets-matched")?;
+    ui.press("home")?;
+    for _ in 0..8 {
+        ui.press("right")?;
+    }
+    ui.expect_text("doc.brackets", "1:8 1:9")?;
+    ui.press("right")?;
+    ui.expect_text("doc.brackets", "1:8 1:9")?;
+    ui.press("right")?;
+    ui.expect_text("doc.brackets", "1:11 5:1")?;
+    ui.press("right")?;
+    ui.press("right")?;
+    ui.expect_text("doc.brackets", "")?;
+    ui.press("ctrl-end")?;
+    ui.expect_text("doc.brackets", "1:11 5:1")?;
+    // A bracket inside a character literal is not code.
+    ui.press("ctrl-g")?;
+    ui.type_text("4:15")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("doc.position", "Ln 4, Col 15")?;
+    ui.expect_text("doc.brackets", "")
+}
+
+/// Edit > Toggle Comment and its shortcut give the reason a document without a
+/// line comment token cannot be commented, and leave the text alone.
+pub fn refuse_comment_without_token(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("menu.edit")?;
+    ui.wait_for(
+        "Toggle Comment refused without a comment token",
+        |snapshot| {
+            snapshot
+                .find("menu.edit.toggle-comment")
+                .and_then(|node| node.disabled_reason.as_ref())
+                .is_some_and(|reason| reason.contains("no known line-comment syntax"))
+        },
+    )?;
+    ui.press("escape")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-shift-c")?;
+    ui.expect_text_contains("status.message", "no known line-comment syntax")
+}
+
+fn line_editing_and_brackets(ui: &mut Ui<'_>) -> Outcome {
+    open_workspace_main(ui)?;
+    edit_lines(ui)?;
+    type_rust_and_match_brackets(ui)?;
+    ui.press("ctrl-shift-s")?;
+    ui.choose_save_path(Some("fixtures/workspace/app/src/notes.txt"))?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_text("doc.language", "")?;
+    refuse_comment_without_token(ui)?;
+    ui.checkpoint("comment-refused-without-token")
 }
 
 /// The light theme's keyword colour, #0433ff, where a glyph covers the pixel.

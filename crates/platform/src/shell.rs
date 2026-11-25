@@ -14,6 +14,7 @@ use crate::{
     contribution::ViewLocation,
     id::{CommandId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
+    line_edit::LineCommand,
     model::{TextLine, Tone, ViewEvent, ViewProvider},
 };
 
@@ -236,6 +237,7 @@ pub struct Shell {
     trace: Trace,
     quit_requested: bool,
     focus_request: Option<FocusTarget>,
+    line_command: Option<LineCommand>,
     pub(crate) requests: VecDeque<ShellRequest>,
 }
 
@@ -257,6 +259,7 @@ impl Default for Shell {
             trace: Trace::new(Trace::DEFAULT_CAPACITY),
             quit_requested: false,
             focus_request: None,
+            line_command: None,
             requests: VecDeque::new(),
         }
     }
@@ -665,6 +668,18 @@ impl Shell {
     /// Returns and clears the pending focus request. Called by the front end.
     pub fn take_focus_request(&mut self) -> Option<FocusTarget> {
         self.focus_request.take()
+    }
+
+    /// Asks the front end to carry out `command` on the active source's
+    /// selected lines, as the user's own edit. A later request replaces one
+    /// the front end has not yet taken.
+    pub fn request_line_command(&mut self, command: LineCommand) {
+        self.line_command = Some(command);
+    }
+
+    /// Returns and clears the pending line command. Called by the front end.
+    pub fn take_line_command(&mut self) -> Option<LineCommand> {
+        self.line_command.take()
     }
 }
 

@@ -10,11 +10,14 @@ use std::{
 };
 
 use retrowork_editor::{
-    COMMAND_FIND, COMMAND_GO_TO_LINE, COMMAND_REPLACE, DOCUMENT_SOURCE, EditorModule, MENU_EDIT,
+    COMMAND_DELETE_LINE, COMMAND_DUPLICATE_LINE, COMMAND_FIND, COMMAND_GO_TO_LINE, COMMAND_INDENT,
+    COMMAND_MOVE_LINE_DOWN, COMMAND_MOVE_LINE_UP, COMMAND_OUTDENT, COMMAND_REPLACE,
+    COMMAND_TOGGLE_COMMENT, DOCUMENT_SOURCE, EditorModule, MENU_EDIT,
 };
 use retrowork_platform::{
     CommandError, CommandId, DocumentId, DocumentKind, FocusTarget, Indentation, IndentationOrigin,
-    MenuId, Platform, ViewContent, ViewTarget, document_session::DocumentSession,
+    LineCommand, LineEdit, MenuId, Platform, ViewContent, ViewTarget,
+    document_session::DocumentSession,
 };
 
 /// An application with the editor as its only module besides the platform core.
@@ -1859,6 +1862,22 @@ fn the_edit_menu_offers_find_replace_and_go_to_line_by_keyboard() {
             ("find".to_owned(), COMMAND_FIND.to_owned()),
             ("replace".to_owned(), COMMAND_REPLACE.to_owned()),
             ("go-to-line".to_owned(), COMMAND_GO_TO_LINE.to_owned()),
+            (
+                "toggle-comment".to_owned(),
+                COMMAND_TOGGLE_COMMENT.to_owned()
+            ),
+            ("indent".to_owned(), COMMAND_INDENT.to_owned()),
+            ("outdent".to_owned(), COMMAND_OUTDENT.to_owned()),
+            (
+                "duplicate-line".to_owned(),
+                COMMAND_DUPLICATE_LINE.to_owned()
+            ),
+            ("move-line-up".to_owned(), COMMAND_MOVE_LINE_UP.to_owned()),
+            (
+                "move-line-down".to_owned(),
+                COMMAND_MOVE_LINE_DOWN.to_owned()
+            ),
+            ("delete-line".to_owned(), COMMAND_DELETE_LINE.to_owned()),
         ]
     );
     let chords: Vec<_> = [COMMAND_FIND, COMMAND_REPLACE, COMMAND_GO_TO_LINE]
@@ -2011,4 +2030,117 @@ fn search_commands_wait_while_a_source_loads() {
         p.command_disabled_reason(&command(COMMAND_FIND), None)
             .is_none()
     });
+}
+
+const LINE_COMMANDS: [(&str, LineCommand, &str); 6] = [
+    (COMMAND_INDENT, LineCommand::Indent, "alt-shift-right"),
+    (COMMAND_OUTDENT, LineCommand::Outdent, "alt-shift-left"),
+    (
+        COMMAND_DUPLICATE_LINE,
+        LineCommand::Edit(LineEdit::Duplicate),
+        "ctrl-shift-down",
+    ),
+    (
+        COMMAND_MOVE_LINE_UP,
+        LineCommand::Edit(LineEdit::MoveUp),
+        "alt-shift-up",
+    ),
+    (
+        COMMAND_MOVE_LINE_DOWN,
+        LineCommand::Edit(LineEdit::MoveDown),
+        "alt-shift-down",
+    ),
+    (
+        COMMAND_DELETE_LINE,
+        LineCommand::Edit(LineEdit::Delete),
+        "ctrl-e",
+    ),
+];
+
+#[test]
+fn line_commands_have_the_netbeans_shortcuts() {
+    let platform = platform();
+    let contributions = platform.contributions();
+    let mut keys = vec![(COMMAND_TOGGLE_COMMENT, "ctrl-shift-c")];
+    keys.extend(LINE_COMMANDS.iter().map(|(id, _, key)| (*id, *key)));
+    for (id, key) in keys {
+        let chord = contributions.chord_for(&command(id), None).unwrap();
+        assert_eq!(chord.as_str(), key, "{id}");
+    }
+}
+
+#[test]
+fn line_commands_wait_for_an_editable_source_and_ask_the_front_end_to_run() {
+    let directory = sources();
+    let mut platform = platform();
+    let all = || {
+        LINE_COMMANDS
+            .iter()
+            .map(|(id, _, _)| *id)
+            .chain([COMMAND_TOGGLE_COMMENT])
+    };
+    for id in all() {
+        let reason = platform.command_disabled_reason(&command(id), None);
+        assert_eq!(reason.as_deref(), Some("No document is open"), "{id}");
+        assert!(execute(&mut platform, id).is_err());
+    }
+    assert_eq!(platform.shell_mut().take_line_command(), None);
+    open_source(&mut platform, &directory.path().join("main.src"));
+    for (id, line_command, _) in LINE_COMMANDS {
+        assert_eq!(platform.command_disabled_reason(&command(id), None), None);
+        execute(&mut platform, id).unwrap();
+        assert_eq!(platform.shell_mut().take_line_command(), Some(line_command));
+        assert_eq!(platform.shell_mut().take_line_command(), None);
+    }
+}
+
+#[test]
+fn toggle_comment_uses_the_comment_token_of_the_language() {
+    let directory = sources();
+    let rust = directory.path().join("lib.rs");
+    fs::write(&rust, "fn main() {}\n").unwrap();
+    let mut platform = platform();
+    open_source(&mut platform, &directory.path().join("main.src"));
+    let reason = platform.command_disabled_reason(&command(COMMAND_TOGGLE_COMMENT), None);
+    assert_eq!(
+        reason.as_deref(),
+        Some("This document's language has no known line-comment syntax")
+    );
+    assert!(execute(&mut platform, COMMAND_TOGGLE_COMMENT).is_err());
+    assert_eq!(platform.shell_mut().take_line_command(), None);
+    open_source(&mut platform, &rust);
+    assert_eq!(
+        platform.command_disabled_reason(&command(COMMAND_TOGGLE_COMMENT), None),
+        None
+    );
+    execute(&mut platform, COMMAND_TOGGLE_COMMENT).unwrap();
+    assert_eq!(
+        platform.shell_mut().take_line_command(),
+        Some(LineCommand::Edit(LineEdit::ToggleComment("//")))
+    );
+}
+
+#[test]
+fn a_read_only_source_refuses_every_line_command() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = sources();
+    let path = directory.path().join("tool.rs");
+    fs::write(&path, "fn main() {}\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut platform = platform();
+    open_source(&mut platform, &path);
+    let all = LINE_COMMANDS
+        .iter()
+        .map(|(id, _, _)| *id)
+        .chain([COMMAND_TOGGLE_COMMENT]);
+    for id in all {
+        let reason = platform.command_disabled_reason(&command(id), None);
+        assert_eq!(
+            reason.as_deref(),
+            Some("This source is read-only; line commands change the text"),
+            "{id}"
+        );
+        assert!(execute(&mut platform, id).is_err());
+    }
+    assert_eq!(platform.shell_mut().take_line_command(), None);
 }

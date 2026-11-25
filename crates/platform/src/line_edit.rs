@@ -1,0 +1,615 @@
+//! Commands on whole lines of a source: toggling comments, duplicating,
+//! moving and deleting lines.
+//!
+//! Indenting and outdenting are the editor component's own commands, so they
+//! are only named here. Each edit below is computed from the text and the
+//! selection and comes back as one replacement of a contiguous range, which
+//! the front end applies as a single undo step.
+//!
+//! A command acts on the lines the selection touches. A selection that ends
+//! at the start of a line does not include that line. A line break is `\n` or
+//! `\r\n`; a break that a command adds is the first one the text uses.
+
+use std::ops::Range;
+
+/// A line command the front end carries out in the active source's editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineCommand {
+    /// Adds one level of indentation to the selected lines.
+    Indent,
+    /// Removes one level of indentation from the selected lines.
+    Outdent,
+    /// A command whose result [`LineEdit::apply`] computes.
+    Edit(LineEdit),
+}
+
+/// A command on the selected lines that [`LineEdit::apply`] computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEdit {
+    /// Comments the lines with the given line-comment token, or removes the
+    /// token when every non-blank line already starts with it.
+    ToggleComment(&'static str),
+    /// Copies the lines below themselves and selects the copy.
+    Duplicate,
+    /// Swaps the lines with the line above.
+    MoveUp,
+    /// Swaps the lines with the line below.
+    MoveDown,
+    /// Removes the lines.
+    Delete,
+}
+
+/// The replacement of one range of text and the selection to show afterwards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextChange {
+    /// The bytes of the old text that are replaced.
+    pub range: Range<usize>,
+    pub replacement: String,
+    /// The selection in the new text.
+    pub selection: Range<usize>,
+}
+
+impl LineEdit {
+    /// Computes the change this command makes to the lines `selection` touches
+    /// in `text`. The offsets are byte offsets on character boundaries.
+    ///
+    /// Fails with a reason, in a few words, when there is nothing to change:
+    /// moving past either end, commenting only blank lines, or an offset that
+    /// is not inside the text.
+    pub fn apply(self, text: &str, selection: Range<usize>) -> Result<TextChange, &'static str> {
+        let valid = selection.start <= selection.end
+            && text.is_char_boundary(selection.start)
+            && text.is_char_boundary(selection.end);
+        if !valid {
+            return Err("The selection is not inside the text");
+        }
+        let lines = Lines::of(text, &selection);
+        match self {
+            LineEdit::ToggleComment(token) => toggle_comment(text, &lines, &selection, token),
+            LineEdit::Duplicate => Ok(duplicate(text, &lines, &selection)),
+            LineEdit::MoveUp => move_up(text, &lines, &selection),
+            LineEdit::MoveDown => move_down(text, &lines, &selection),
+            LineEdit::Delete => Ok(delete(text, &lines, &selection)),
+        }
+    }
+}
+
+/// The lines a selection touches, as the bytes from the start of the first to
+/// the end of the last, without the line break that follows.
+struct Lines {
+    start: usize,
+    end: usize,
+}
+
+impl Lines {
+    fn of(text: &str, selection: &Range<usize>) -> Self {
+        let last = if ends_before_line(text, selection) {
+            selection.end - break_len_before(text, selection.end)
+        } else {
+            selection.end
+        };
+        Self {
+            start: line_start(text, selection.start),
+            end: line_end(text, last),
+        }
+    }
+}
+
+/// Whether the selection ends at the start of a line after its first line.
+fn ends_before_line(text: &str, selection: &Range<usize>) -> bool {
+    selection.end > selection.start && text[..selection.end].ends_with('\n')
+}
+
+/// The offset where the line containing `offset` starts.
+fn line_start(text: &str, offset: usize) -> usize {
+    text[..offset].rfind('\n').map_or(0, |index| index + 1)
+}
+
+/// The offset where the break that ends the line containing `offset` starts,
+/// or the end of the text.
+fn line_end(text: &str, offset: usize) -> usize {
+    match text[offset..].find('\n') {
+        Some(index) if index > 0 && text.as_bytes()[offset + index - 1] == b'\r' => {
+            offset + index - 1
+        }
+        Some(index) => offset + index,
+        None => text.len(),
+    }
+}
+
+/// The length of the break that starts at `end`, which is a line end; 0 at
+/// the end of the text.
+fn break_len(text: &str, end: usize) -> usize {
+    if text[end..].starts_with("\r\n") {
+        2
+    } else {
+        usize::from(text[end..].starts_with('\n'))
+    }
+}
+
+/// The length of the break that ends just before `start`, a line start after
+/// the first line.
+fn break_len_before(text: &str, start: usize) -> usize {
+    if text[..start].ends_with("\r\n") {
+        2
+    } else {
+        1
+    }
+}
+
+/// The break that commands add: the first one in `text`.
+fn line_break(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(index) if index > 0 && text.as_bytes()[index - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// The leading spaces and tabs of `line`.
+fn indentation(line: &str) -> &str {
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+/// The lines of `block` that hold more than whitespace, with the offset in
+/// `block` where each starts.
+fn code_lines(block: &str) -> Vec<(usize, &str)> {
+    let mut offset = 0;
+    let mut lines = Vec::new();
+    for line in block.split('\n') {
+        let content = line.strip_suffix('\r').unwrap_or(line);
+        if !content.trim().is_empty() {
+            lines.push((offset, content));
+        }
+        offset += line.len() + 1;
+    }
+    lines
+}
+
+/// An insertion or removal at `at`; `removed` bytes are replaced by `inserted`.
+struct Splice<'a> {
+    at: usize,
+    removed: usize,
+    inserted: &'a str,
+}
+
+fn toggle_comment(
+    text: &str,
+    lines: &Lines,
+    selection: &Range<usize>,
+    token: &'static str,
+) -> Result<TextChange, &'static str> {
+    let block = &text[lines.start..lines.end];
+    let code = code_lines(block);
+    if code.is_empty() {
+        return Err("The selected lines are blank");
+    }
+    let commented = |line: &str| line[indentation(line).len()..].starts_with(token);
+    let marker = format!("{token} ");
+    let splices: Vec<Splice> = if code.iter().all(|(_, line)| commented(line)) {
+        (code.iter())
+            .map(|(offset, line)| {
+                let indent = indentation(line).len();
+                let after = &line[indent + token.len()..];
+                Splice {
+                    at: lines.start + offset + indent,
+                    removed: token.len() + usize::from(after.starts_with(' ')),
+                    inserted: "",
+                }
+            })
+            .collect()
+    } else {
+        let common = common_indentation(code.iter().map(|(_, line)| indentation(line)));
+        (code.iter())
+            .map(|(offset, _)| Splice {
+                at: lines.start + offset + common,
+                removed: 0,
+                inserted: &marker,
+            })
+            .collect()
+    };
+    let replacement = splice(text, lines.start..lines.end, &splices);
+    Ok(TextChange {
+        range: lines.start..lines.end,
+        replacement,
+        selection: shifted(&splices, selection.start, !selection.is_empty())
+            ..shifted(&splices, selection.end, false),
+    })
+}
+
+/// The byte length of the leading whitespace all of `indents` share.
+fn common_indentation<'a>(mut indents: impl Iterator<Item = &'a str>) -> usize {
+    let Some(first) = indents.next() else {
+        return 0;
+    };
+    indents.fold(first.len(), |shared, indent| {
+        let same = first
+            .bytes()
+            .zip(indent.bytes())
+            .take_while(|(a, b)| a == b);
+        shared.min(same.count())
+    })
+}
+
+/// `text[range]` with every splice applied. Splices are in order, inside `range`.
+fn splice(text: &str, range: Range<usize>, splices: &[Splice]) -> String {
+    let mut result = String::with_capacity(range.len() + splices.len() * 4);
+    let mut from = range.start;
+    for change in splices {
+        result.push_str(&text[from..change.at]);
+        result.push_str(change.inserted);
+        from = change.at + change.removed;
+    }
+    result.push_str(&text[from..range.end]);
+    result
+}
+
+/// Where the old `offset` is after `splices`. An offset inside removed text
+/// moves to the end of what replaced it. One at an insertion follows it, unless
+/// it is `sticky`, as the start of a selection is, and stays before it.
+fn shifted(splices: &[Splice], offset: usize, sticky: bool) -> usize {
+    let mut delta = 0isize;
+    for change in splices {
+        let end = change.at + change.removed;
+        if offset > end || (offset == end && !(sticky && change.removed == 0)) {
+            delta += change.inserted.len() as isize - change.removed as isize;
+        } else if offset > change.at {
+            return (change.at + change.inserted.len()).wrapping_add_signed(delta);
+        } else {
+            break;
+        }
+    }
+    offset.wrapping_add_signed(delta)
+}
+
+fn duplicate(text: &str, lines: &Lines, selection: &Range<usize>) -> TextChange {
+    let block = &text[lines.start..lines.end];
+    let line_break = line_break(text);
+    let shift = block.len() + line_break.len();
+    TextChange {
+        range: lines.end..lines.end,
+        replacement: format!("{line_break}{block}"),
+        selection: selection.start + shift..selection.end + shift,
+    }
+}
+
+fn move_up(
+    text: &str,
+    lines: &Lines,
+    selection: &Range<usize>,
+) -> Result<TextChange, &'static str> {
+    if lines.start == 0 {
+        return Err("Already at the first line");
+    }
+    let above_end = lines.start - break_len_before(text, lines.start);
+    let above_start = line_start(text, above_end);
+    let above = &text[above_start..above_end];
+    let line_break = &text[above_end..lines.start];
+    let block = &text[lines.start..lines.end];
+    let shift = above.len() + line_break.len();
+    // A selection that ended at the start of the next line now ends at the
+    // start of the line after the moved ones, which the same break precedes.
+    let moved = |offset: usize| {
+        if offset > lines.end {
+            above_start + block.len() + line_break.len()
+        } else {
+            offset - shift
+        }
+    };
+    Ok(TextChange {
+        range: above_start..lines.end,
+        replacement: format!("{block}{line_break}{above}"),
+        selection: moved(selection.start)..moved(selection.end),
+    })
+}
+
+fn move_down(
+    text: &str,
+    lines: &Lines,
+    selection: &Range<usize>,
+) -> Result<TextChange, &'static str> {
+    let below_start = lines.end + break_len(text, lines.end);
+    if below_start == lines.end {
+        return Err("Already at the last line");
+    }
+    let below_end = line_end(text, below_start);
+    let below = &text[below_start..below_end];
+    let line_break = &text[lines.end..below_start];
+    let shift = below.len() + line_break.len();
+    // A selection that ended at the start of the next line now ends where the
+    // line that followed the moved ones ended, after its own break, if any.
+    let moved = |offset: usize| {
+        if offset > lines.end {
+            below_end + break_len(text, below_end)
+        } else {
+            offset + shift
+        }
+    };
+    Ok(TextChange {
+        range: lines.start..below_end,
+        replacement: format!("{below}{line_break}{}", &text[lines.start..lines.end]),
+        selection: moved(selection.start)..moved(selection.end),
+    })
+}
+
+fn delete(text: &str, lines: &Lines, selection: &Range<usize>) -> TextChange {
+    let column = text[line_start(text, selection.start)..selection.start]
+        .chars()
+        .count();
+    // The caret goes to the same column of the line that takes the place of
+    // the deleted ones, or of the line above when they were the last.
+    let below_start = lines.end + break_len(text, lines.end);
+    let (range, neighbour) = if below_start > lines.end {
+        let below_end = line_end(text, below_start);
+        (
+            lines.start..below_start,
+            Some((lines.start, below_start..below_end)),
+        )
+    } else if lines.start > 0 {
+        let above_end = lines.start - break_len_before(text, lines.start);
+        let above_start = line_start(text, above_end);
+        (
+            above_end..lines.end,
+            Some((above_start, above_start..above_end)),
+        )
+    } else {
+        (0..text.len(), None)
+    };
+    let caret = neighbour.map_or(0, |(start, line)| {
+        let line = &text[line];
+        start
+            + line
+                .char_indices()
+                .nth(column)
+                .map_or(line.len(), |(index, _)| index)
+    });
+    TextChange {
+        range,
+        replacement: String::new(),
+        selection: caret..caret,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text after applying `edit` to the selection marked in `marked`
+    /// with `|` for a caret or `[`…`]` for a range, with the new selection
+    /// marked the same way.
+    fn run(edit: LineEdit, marked: &str) -> Result<String, &'static str> {
+        let (text, selection) = unmark(marked);
+        let change = edit.apply(&text, selection)?;
+        let mut result = text.clone();
+        result.replace_range(change.range.clone(), &change.replacement);
+        assert!(
+            change.selection.end <= result.len(),
+            "selection stays inside"
+        );
+        Ok(mark(&result, &change.selection))
+    }
+
+    fn unmark(marked: &str) -> (String, Range<usize>) {
+        let mut text = String::new();
+        let (mut start, mut end) = (None, None);
+        for character in marked.chars() {
+            match character {
+                '|' => {
+                    start = Some(text.len());
+                    end = start;
+                }
+                '[' => start = Some(text.len()),
+                ']' => end = Some(text.len()),
+                other => text.push(other),
+            }
+        }
+        (text, start.unwrap()..end.unwrap())
+    }
+
+    fn mark(text: &str, selection: &Range<usize>) -> String {
+        let mut marked = text.to_owned();
+        if selection.is_empty() {
+            marked.insert(selection.start, '|');
+        } else {
+            marked.insert(selection.end, ']');
+            marked.insert(selection.start, '[');
+        }
+        marked
+    }
+
+    const COMMENT: LineEdit = LineEdit::ToggleComment("//");
+
+    #[test]
+    fn commenting_keeps_indentation_and_the_caret_in_place() {
+        assert_eq!(
+            run(COMMENT, "fn f() {\n    let |x = 1;\n}").unwrap(),
+            "fn f() {\n    // let |x = 1;\n}"
+        );
+    }
+
+    #[test]
+    fn commenting_lines_uses_the_shallowest_indentation() {
+        assert_eq!(
+            run(COMMENT, "[    a\n        b\n\n    c]").unwrap(),
+            "[    // a\n    //     b\n\n    // c]"
+        );
+    }
+
+    #[test]
+    fn lines_with_different_indentation_characters_are_commented_at_the_start() {
+        assert_eq!(run(COMMENT, "[\ta\n  b]").unwrap(), "[// \ta\n//   b]");
+    }
+
+    #[test]
+    fn a_selection_ending_at_a_line_start_leaves_that_line_alone() {
+        assert_eq!(run(COMMENT, "[a\nb\n]c").unwrap(), "[// a\n// b\n]c");
+    }
+
+    #[test]
+    fn commenting_twice_removes_the_token_and_one_space() {
+        let commented = run(COMMENT, "[a\n  b\n]").unwrap();
+        assert_eq!(commented, "[// a\n//   b\n]");
+        assert_eq!(run(COMMENT, &commented).unwrap(), "[a\n  b\n]");
+        assert_eq!(run(COMMENT, "|//tight").unwrap(), "|tight");
+        assert_eq!(run(COMMENT, "//|  wide").unwrap(), "| wide");
+        assert_eq!(run(COMMENT, "  // |x").unwrap(), "  |x");
+    }
+
+    #[test]
+    fn a_mixed_selection_is_commented_and_blank_lines_stay_blank() {
+        assert_eq!(
+            run(COMMENT, "[// a\nb\n  \nc]").unwrap(),
+            "[// // a\n// b\n  \n// c]"
+        );
+    }
+
+    #[test]
+    fn blank_lines_cannot_be_commented() {
+        assert_eq!(
+            run(COMMENT, "[\n  \n]"),
+            Err("The selected lines are blank")
+        );
+    }
+
+    #[test]
+    fn a_caret_inside_a_removed_token_lands_where_the_text_closes_up() {
+        assert_eq!(run(COMMENT, "/|/ a").unwrap(), "|a");
+    }
+
+    #[test]
+    fn duplicating_selects_the_copy() {
+        assert_eq!(
+            run(LineEdit::Duplicate, "a\nb|c\nd").unwrap(),
+            "a\nbc\nb|c\nd"
+        );
+        assert_eq!(
+            run(LineEdit::Duplicate, "[a\nb]\nc").unwrap(),
+            "a\nb\n[a\nb]\nc"
+        );
+        assert_eq!(run(LineEdit::Duplicate, "a|").unwrap(), "a\na|");
+        assert_eq!(run(LineEdit::Duplicate, "[a\n]b").unwrap(), "a\n[a\n]b");
+    }
+
+    #[test]
+    fn moving_up_swaps_with_the_line_above_and_keeps_the_selection() {
+        assert_eq!(run(LineEdit::MoveUp, "a\nb|c\nd").unwrap(), "b|c\na\nd");
+        assert_eq!(
+            run(LineEdit::MoveUp, "a\n[b\nc]\nd").unwrap(),
+            "[b\nc]\na\nd"
+        );
+        assert_eq!(run(LineEdit::MoveUp, "a\n[b\n]c").unwrap(), "[b\n]a\nc");
+        assert_eq!(run(LineEdit::MoveUp, "x\ny|").unwrap(), "y|\nx");
+        assert_eq!(
+            run(LineEdit::MoveUp, "|a\nb"),
+            Err("Already at the first line")
+        );
+    }
+
+    #[test]
+    fn moving_down_swaps_with_the_line_below_and_keeps_the_selection() {
+        assert_eq!(run(LineEdit::MoveDown, "a|\nb\nc").unwrap(), "b\na|\nc");
+        assert_eq!(
+            run(LineEdit::MoveDown, "[a\nb]\nc\nd").unwrap(),
+            "c\n[a\nb]\nd"
+        );
+        assert_eq!(run(LineEdit::MoveDown, "[a\n]b\nc").unwrap(), "b\n[a\n]c");
+        assert_eq!(run(LineEdit::MoveDown, "[a\n]b").unwrap(), "b\n[a]");
+        assert_eq!(
+            run(LineEdit::MoveDown, "a\nb|"),
+            Err("Already at the last line")
+        );
+    }
+
+    #[test]
+    fn a_selection_ending_at_a_line_start_follows_moved_lines_across_mixed_breaks() {
+        let up = LineEdit::MoveUp;
+        assert_eq!(run(up, "a\n[b\r\n]c").unwrap(), "[b\n]a\r\nc");
+        assert_eq!(run(up, "a\r\n[b\n]c").unwrap(), "[b\r\n]a\nc");
+        assert_eq!(run(up, "a\n[b\r\nc\r\n]d").unwrap(), "[b\r\nc\n]a\r\nd");
+        let down = LineEdit::MoveDown;
+        assert_eq!(run(down, "[a\r\n]b\nc").unwrap(), "b\r\n[a\n]c");
+        assert_eq!(run(down, "[a\n]b\r\nc").unwrap(), "b\n[a\r\n]c");
+        assert_eq!(run(down, "[a\r\n]b").unwrap(), "b\r\n[a]");
+        assert_eq!(run(down, "[a\r\nb\n]c\r\nd").unwrap(), "c\n[a\r\nb\r\n]d");
+    }
+
+    #[test]
+    fn deleting_keeps_the_column_on_the_line_that_takes_its_place() {
+        assert_eq!(
+            run(LineEdit::Delete, "ab\ncd|e\nfghi").unwrap(),
+            "ab\nfg|hi"
+        );
+        assert_eq!(run(LineEdit::Delete, "[a\nb]\nxy").unwrap(), "|xy");
+        assert_eq!(run(LineEdit::Delete, "a\nb\n[c\n]").unwrap(), "a\nb\n|");
+    }
+
+    #[test]
+    fn deleting_the_last_line_goes_to_the_line_above() {
+        assert_eq!(run(LineEdit::Delete, "ab\ncd|").unwrap(), "ab|");
+        assert_eq!(run(LineEdit::Delete, "abc\nd|").unwrap(), "a|bc");
+        assert_eq!(run(LineEdit::Delete, "only|").unwrap(), "|");
+    }
+
+    #[test]
+    fn columns_count_characters_not_bytes() {
+        assert_eq!(run(LineEdit::Delete, "é|x\nüüü\nabc").unwrap(), "ü|üü\nabc");
+    }
+
+    #[test]
+    fn a_crlf_break_is_one_break_when_moving_lines() {
+        assert_eq!(run(LineEdit::MoveUp, "a\r\n|b").unwrap(), "|b\r\na");
+        assert_eq!(
+            run(LineEdit::MoveUp, "a\r\nb|\r\nc").unwrap(),
+            "b|\r\na\r\nc"
+        );
+        assert_eq!(run(LineEdit::MoveDown, "|a\r\nb").unwrap(), "b\r\n|a");
+        assert_eq!(
+            run(LineEdit::MoveDown, "[a\r\n]b\r\nc").unwrap(),
+            "b\r\n[a\r\n]c"
+        );
+        assert_eq!(
+            run(LineEdit::MoveDown, "a\r\nb|"),
+            Err("Already at the last line")
+        );
+    }
+
+    #[test]
+    fn a_crlf_break_is_one_break_when_duplicating_lines() {
+        assert_eq!(run(LineEdit::Duplicate, "a\r\nb|").unwrap(), "a\r\nb\r\nb|");
+        assert_eq!(
+            run(LineEdit::Duplicate, "a\r\n|b\r\nc").unwrap(),
+            "a\r\nb\r\n|b\r\nc"
+        );
+        // A break added to a text that starts with a bare line feed is one.
+        assert_eq!(
+            run(LineEdit::Duplicate, "a|\nb\r\n").unwrap(),
+            "a\na|\nb\r\n"
+        );
+    }
+
+    #[test]
+    fn a_crlf_break_is_one_break_when_deleting_lines() {
+        assert_eq!(run(LineEdit::Delete, "a\r\nb|").unwrap(), "a|");
+        assert_eq!(run(LineEdit::Delete, "a\r\n|b\r\nc").unwrap(), "a\r\n|c");
+        assert_eq!(run(LineEdit::Delete, "[a\r\n]b").unwrap(), "|b");
+        assert_eq!(run(LineEdit::Delete, "x\r\nab|\r\n").unwrap(), "x\r\n|");
+    }
+
+    #[test]
+    fn a_crlf_break_is_not_part_of_a_commented_line() {
+        assert_eq!(
+            run(COMMENT, "[a\r\n  \r\nb]").unwrap(),
+            "[// a\r\n  \r\n// b]"
+        );
+        assert_eq!(run(COMMENT, "[a\r\n]b").unwrap(), "[// a\r\n]b");
+        assert_eq!(run(COMMENT, "[// a\r\n// b]").unwrap(), "[a\r\nb]");
+    }
+
+    #[test]
+    fn offsets_outside_the_text_are_refused() {
+        let message = Err("The selection is not inside the text");
+        assert_eq!(LineEdit::Delete.apply("é", 1..1).map(drop), message);
+        assert_eq!(LineEdit::Delete.apply("a", 0..2).map(drop), message);
+        let reversed = Range { start: 1, end: 0 };
+        assert_eq!(LineEdit::Delete.apply("a", reversed).map(drop), message);
+    }
+}

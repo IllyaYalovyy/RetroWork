@@ -1409,19 +1409,43 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
         })
         .collect();
     reports.push(stale_frame_control(server, setup, artifacts));
-    for (name, fault) in [
+    for (control, name, fault) in [
         (
+            &FIND_CONTROL,
             "dropped-keyboard-finding-and-replacing",
             Fault::DropKeyboard,
         ),
-        ("dropped-pointer-finding-and-replacing", Fault::DropPointer),
         (
+            &FIND_CONTROL,
+            "dropped-pointer-finding-and-replacing",
+            Fault::DropPointer,
+        ),
+        (
+            &FIND_CONTROL,
             "misaimed-pointer-in-the-find-bar",
             // 40 px lower is below the bar's buttons, inside the editor text.
             Fault::MisaimPointer { dx: 0., dy: 40. },
         ),
+        (
+            &LINES_CONTROL,
+            "dropped-keyboard-editing-lines",
+            Fault::DropKeyboard,
+        ),
+        (
+            &LINES_CONTROL,
+            "dropped-pointer-editing-lines",
+            Fault::DropPointer,
+        ),
+        (
+            &LINES_CONTROL,
+            "misaimed-pointer-in-the-edit-menu",
+            // One menu row lower: another item, or none, takes the click.
+            Fault::MisaimPointer { dx: 0., dy: 24. },
+        ),
     ] {
-        reports.push(find_control(server, setup, artifacts, name, fault));
+        reports.push(source_control(
+            server, setup, artifacts, control, name, fault,
+        ));
     }
     for (name, fault, control) in [
         (
@@ -1456,43 +1480,71 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
     reports
 }
 
-/// What the find controls' failures must name: the bar or the editor's state.
-const FIND_STATE: [&str; 6] = [
-    "doc.find.",
-    "doc.goto.",
-    "doc.source",
-    "doc.save-state",
-    "doc.position",
-    "doc.selection",
-];
+/// A negative control for a scenario that works in the active source: the
+/// source is opened and set up with working input, then the steps run with
+/// broken input.
+struct SourceControl {
+    scenario: &'static str,
+    /// Parts of the ids a failure must name. A failure before the steps, such
+    /// as a project that did not open, would not show that input is checked.
+    named: &'static [&'static str],
+    /// Brings the source to where the steps start.
+    prepare: fn(&mut Ui<'_>) -> Outcome,
+    steps: fn(&mut Ui<'_>) -> Outcome,
+}
 
-/// Opens a source and its find bar with working input, then steps through the
-/// matches with broken input. Only a failure that names the bar or the
-/// editor's state counts: one before the bar, such as a project that did not
-/// open, would not show that find input is checked.
-fn find_control(
+/// The controls of the find scenario: the bar and the editor's state.
+const FIND_CONTROL: SourceControl = SourceControl {
+    scenario: "find-replace-and-go-to-line",
+    named: &[
+        "doc.find.",
+        "doc.goto.",
+        "doc.source",
+        "doc.save-state",
+        "doc.position",
+        "doc.selection",
+    ],
+    prepare: |ui| {
+        scenarios::prepare_find_source(ui)?;
+        ui.press("ctrl-f")?;
+        ui.expect_focused("doc.find.query")?;
+        ui.type_text("red")?;
+        ui.expect_text("doc.find.count", "1/7")
+    },
+    steps: scenarios::step_through_matches,
+};
+
+/// The controls of the line editing scenario: the Edit menu and the text.
+const LINES_CONTROL: SourceControl = SourceControl {
+    scenario: "line-editing-and-brackets",
+    named: &["menu.edit.", "doc.source", "doc.position", "doc.selection"],
+    prepare: scenarios::prepare_line_source,
+    steps: scenarios::indent_and_comment_lines,
+};
+
+/// Opens a source, prepares it with working input, then runs the control's
+/// steps with broken input. Only a failure that names one of the control's
+/// parts counts.
+fn source_control(
     server: &XServer,
     setup: &Setup,
     artifacts: &Path,
+    control: &SourceControl,
     name: &'static str,
     fault: Fault,
 ) -> ControlReport {
-    const SCENARIO: &str = "find-replace-and-go-to-line";
+    let scenario = control.scenario;
     let directory = artifacts.join("negative-controls").join(name);
     let result = (|| {
         let mut app = App::launch(server, setup, &directory.join("state"), &directory, "app")?;
         {
             let mut ui = Ui::new(&mut app);
             scenarios::open_workspace_main(&mut ui)?;
-            scenarios::prepare_find_source(&mut ui)?;
-            ui.press("ctrl-f")?;
-            ui.expect_focused("doc.find.query")?;
-            ui.type_text("red")?;
-            ui.expect_text("doc.find.count", "1/7")?;
+            (control.prepare)(&mut ui)?;
         }
         let outcome = {
             let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
-            scenarios::step_through_matches(&mut Ui::new(&mut broken))
+            (control.steps)(&mut Ui::new(&mut broken))
         };
         let _ = app.screenshot("after");
         Ok::<_, String>(outcome)
@@ -1501,7 +1553,7 @@ fn find_control(
         Ok(Err(failure)) => {
             let first = failure.lines().next().unwrap_or_default().to_owned();
             (
-                FIND_STATE.iter().any(|part| first.contains(part)),
+                control.named.iter().any(|part| first.contains(part)),
                 Some(first),
             )
         }
@@ -1509,13 +1561,13 @@ fn find_control(
         Err(error) => (false, Some(format!("could not run: {error}"))),
     };
     println!(
-        "  {} negative control {name} ({fault:?} in {SCENARIO})",
+        "  {} negative control {name} ({fault:?} in {scenario})",
         if detected { "PASS" } else { "FAIL" }
     );
     ControlReport {
         name,
         fault: format!("{fault:?}"),
-        scenario: SCENARIO,
+        scenario,
         detected,
         failure,
     }

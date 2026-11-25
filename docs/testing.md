@@ -331,6 +331,28 @@ file and exit report and the control's `after` checkpoint, as
 `session-restore-*` files. Checkpoints of a restarted instance carry its name
 first, such as `second-01-restored.png`.
 
+The native `line-editing-and-brackets` scenario opens a Rust source, replaces
+its text with four lines and operates every line command from the Edit menu
+with the pointer and from its shortcut: Indent, Toggle Comment (the indentation
+must stay) and Outdent on one line, Move Line Down and Up (and the refusal on
+the last line), Toggle Comment on three selected lines undone by one Ctrl+Z,
+Duplicate Line, and Delete Line on one line and on two selected lines undone by
+one Ctrl+Z. Each step reads the cursor line and its number; the checkpoints that read the whole text with Select All (after the moves, the selected-lines comment and its undo, and the duplicates and deletes) are the ones that would show an unintended edit elsewhere. It then
+types a Rust function, checking the closing bracket and quote, stepping over
+them, the indentation Enter keeps, an unpaired lifetime quote and a bracket
+inside a character literal, and reads the `doc.brackets` element while moving
+the cursor over brackets. It saves the document as a text file and checks that
+Toggle Comment is disabled with its reason. The same workflow runs headless
+against a Rust file, with further headless tests for a text file and for a
+read-only source, and one that runs Indent and Outdent on a selection that ends at the
+start of a line, forward and reversed, and checks that the next line is untouched. The three native negative controls
+(`dropped-keyboard-editing-lines`, `dropped-pointer-editing-lines` and
+`misaimed-pointer-in-the-edit-menu`, 24 px) must fail with a message naming the
+Edit menu or the editor's state. The evidence step exports the checkpoints
+`indented-and-commented`, `lines-moved`, `lines-duplicated-and-deleted`,
+`brackets-matched` and `comment-refused-without-token` as `line-editing-*`
+files.
+
 The native `find-replace-and-go-to-line` scenario opens a source and operates
 Edit > Find, Replace and Go to Line by menu and by Ctrl+F, Ctrl+H and Ctrl+G.
 It types text, steps through matches with Enter, Shift+Enter and the previous

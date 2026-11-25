@@ -13,12 +13,17 @@
 
 use super::{find::SearchBar, *};
 use gpui::component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Rope,
     highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity},
-    input::{Editor, EditorState, InputEditsEvent, Position, RopeExt, TabSize},
+    input::{
+        AutoClosingPair, Editor, EditorState, InputEditsEvent, Position, RangeDecoration,
+        RangeDecorationCollection, RangeDecorationStyle, RopeExt, SyntaxContext, TabSize,
+        language_config::LanguageConfig, set_language_config,
+    },
 };
 use retrowork_platform::{
     Indentation, Reveal, Severity, SourceModel, TextPoint,
+    brackets::{MAX_SCANNED_BYTES, matching_bracket},
     document_session::{Diagnostic, DocumentSession},
 };
 use std::sync::Arc;
@@ -38,9 +43,27 @@ pub(super) struct SourceEditor {
     /// The diagnostics in the editor and the session revision they were
     /// placed for.
     diagnostics: Option<(Rc<[Diagnostic]>, u64)>,
+    brackets: BracketMatch,
     _observation: Subscription,
     _edits: Subscription,
 }
+/// Whether a bracket is just before or just after `cursor`.
+fn next_to_bracket(text: &Rope, cursor: usize) -> bool {
+    // Brackets are ASCII, so a byte of a longer character never matches.
+    let bracket = |byte: Option<u8>| byte.is_some_and(|byte| b"()[]{}".contains(&byte));
+    bracket(text.bytes_at(cursor).prev()) || bracket(text.bytes_at(cursor).next())
+}
+
+/// The brackets the editor marks as a pair, with what they were found for.
+#[derive(Default)]
+struct BracketMatch {
+    marks: Option<RangeDecorationCollection>,
+    /// The cursor the pair was found for; cleared when the text changes.
+    cursor: Option<usize>,
+    /// Byte offsets of the opening and closing bracket.
+    pair: Option<(usize, usize)>,
+}
+
 impl Workbench {
     /// Keeps editor cursor, selection and scrolling independent of streaming output.
     pub(super) fn render_source(
@@ -71,6 +94,9 @@ impl Workbench {
                 window,
                 move |this, _, event: &InputEditsEvent, window, cx| {
                     if let Some((_, text)) = event.edits().last() {
+                        if let Some(editor) = this.source_editors.get_mut(&id) {
+                            editor.brackets.cursor = None;
+                        }
                         this.refresh_search(id, false, cx);
                         this.view_event(
                             &ViewTarget::Document(id),
@@ -113,6 +139,7 @@ impl Workbench {
                 indentation: None,
                 replacements: 0,
                 diagnostics: None,
+                brackets: BracketMatch::default(),
                 _observation: observation,
                 _edits: edits,
             }
@@ -135,6 +162,8 @@ impl Workbench {
                 input.set_highlighter(model.language.unwrap_or_default(), cx)
             });
             editor.language = model.language;
+            // The same text and cursor may now be, or no longer be, Rust.
+            editor.brackets.cursor = None;
         }
         if !Arc::ptr_eq(&editor.text, &model.text) {
             editor.input.update(cx, |input, cx| {
@@ -146,6 +175,7 @@ impl Workbench {
                 input.set_readonly(model.editing.is_none(), cx);
             });
             editor.text = model.text.clone();
+            editor.brackets.cursor = None;
             editor.reveal = None;
             editor.replacements = model.editing.as_ref().map_or(0, |s| s.replacements());
         }
@@ -162,6 +192,7 @@ impl Workbench {
             editor.show_replacement(session, window, cx);
             editor.show_diagnostics(session, cx);
         }
+        let matched = editor.show_brackets(model.language, cx);
         let state = editor.input.read(cx);
         let bar = editor.bar.view(id, state);
         let position = state.cursor_position();
@@ -313,6 +344,11 @@ impl Workbench {
                         Probe::new("doc.diagnostics", Role::Text, "Diagnostics")
                             .value(diagnostics)
                             .element(&self.frame),
+                    )
+                    .child(
+                        Probe::new("doc.brackets", Role::Text, "Matching brackets")
+                            .value(matched)
+                            .element(&self.frame),
                     ),
             )
             .into_any_element()
@@ -334,6 +370,7 @@ impl SourceEditor {
             return;
         }
         self.replacements = count;
+        self.brackets.cursor = None;
         let text = session.text().to_string();
         let cursor = session.replacement_cursor();
         self.input.update(cx, |input, cx| {
@@ -342,6 +379,61 @@ impl SourceEditor {
             let cursor = cursor.map_or(kept, editor_position);
             input.set_cursor_position(cursor, window, cx);
         });
+    }
+
+    /// Marks the bracket at the cursor and its partner in Rust sources, and
+    /// returns their `line:column` places, or an empty string when the cursor
+    /// is not at a matched bracket. The pair is looked for again only after the
+    /// cursor or the text moved.
+    fn show_brackets(&mut self, language: Option<&str>, cx: &mut Context<Workbench>) -> String {
+        let state = self.input.read(cx);
+        let cursor = state.cursor();
+        if self.brackets.cursor != Some(cursor) {
+            self.brackets.cursor = Some(cursor);
+            let pair = match state.text() {
+                // Nothing is copied unless a bracket is next to the cursor.
+                text if language == Some("rust")
+                    && text.len() <= MAX_SCANNED_BYTES
+                    && next_to_bracket(text, cursor) =>
+                {
+                    matching_bracket(&text.to_string(), cursor)
+                }
+                _ => None,
+            };
+            if pair != self.brackets.pair {
+                self.brackets.pair = pair;
+                self.mark_brackets(pair, cx);
+            }
+        }
+        let Some((open, close)) = self.brackets.pair else {
+            return String::new();
+        };
+        let text = self.input.read(cx).text();
+        let place = |offset| {
+            let position = text.offset_to_position(offset);
+            format!("{}:{}", position.line + 1, position.character + 1)
+        };
+        format!("{} {}", place(open), place(close))
+    }
+
+    /// Fills the background of the two brackets of `pair`, or clears the marks.
+    fn mark_brackets(&mut self, pair: Option<(usize, usize)>, cx: &mut Context<Workbench>) {
+        let marks = self.brackets.marks.get_or_insert_with(|| {
+            self.input.update(cx, |input, cx| {
+                input.create_range_decorations_collection(Vec::new(), cx)
+            })
+        });
+        let color = cx.theme().primary.opacity(0.35);
+        let decorations = pair
+            .into_iter()
+            .flat_map(|(open, close)| [open, close])
+            .map(|at| {
+                RangeDecoration::new(at..at + 1)
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            })
+            .collect();
+        marks.set(decorations, cx);
     }
 
     /// Places the session's diagnostics in the editor when they or the text
@@ -380,6 +472,30 @@ impl SourceEditor {
         });
         self.diagnostics = Some(current);
     }
+}
+
+/// Sets how the editor closes brackets and quotes in Rust.
+///
+/// Parentheses, square and curly brackets and double quotes are closed in code
+/// when the next character is a closer, a separator, a blank or the end, and
+/// typing the closer then steps over it. Single quotes are not paired: in Rust
+/// they mostly begin a lifetime or a label, and pairing them there would
+/// insert a stray quote.
+pub(super) fn configure_rust(cx: &mut App) {
+    let pair = |open, close| {
+        AutoClosingPair::new(open, close).not_in([SyntaxContext::String, SyntaxContext::Comment])
+    };
+    let pairs = [
+        pair("(", ")"),
+        pair("[", "]"),
+        pair("{", "}"),
+        pair("\"", "\""),
+    ];
+    set_language_config(
+        "rust",
+        LanguageConfig::default().auto_closing_pairs(pairs),
+        cx,
+    );
 }
 
 /// The editor's zero-based position of a one-based point.
@@ -449,6 +565,19 @@ mod tests {
     /// leaves a background parse pending.
     fn large_source() -> Arc<str> {
         Arc::from("fn item() -> &'static str { \"é\" }\n".repeat(10_000))
+    }
+
+    /// Only a bracket right before or after the cursor counts, also next to
+    /// multi-byte characters and at either end of the text.
+    #[test]
+    fn a_bracket_is_looked_for_only_next_to_the_cursor() {
+        let text = Rope::from_str("é(x)é");
+        let found: Vec<_> = [0, 2, 3, 4, 5, 7]
+            .into_iter()
+            .map(|cursor| next_to_bracket(&text, cursor))
+            .collect();
+        assert_eq!(found, [false, true, true, true, true, false]);
+        assert!(!next_to_bracket(&Rope::from_str(""), 0));
     }
 
     /// The editor's highlighter keeps colouring the rest of a file around a
@@ -611,6 +740,97 @@ mod tests {
             cursor(cx),
             ("hello there world".into(), Position::new(0, 5))
         );
+    }
+
+    /// A read-only source whose language the test changes, as Save As does
+    /// when it gives a file another extension.
+    #[derive(Clone)]
+    struct Switchable(Arc<str>, Rc<std::cell::Cell<Option<&'static str>>>);
+    impl ViewProvider for Switchable {
+        fn content(&self, _: &Shell) -> ViewContent {
+            ViewContent::Source(SourceModel {
+                text: self.0.clone(),
+                editing: None,
+                reveal: None,
+                message: String::new(),
+                language: self.1.get(),
+                style: Default::default(),
+            })
+        }
+    }
+    impl DocumentFactory for Switchable {
+        fn open(
+            &self,
+            _: &str,
+            _: &mut CommandContext<'_>,
+        ) -> Result<OpenedDocument, CommandError> {
+            Ok(OpenedDocument {
+                title: "any".into(),
+                provider: Rc::new(self.clone()),
+            })
+        }
+    }
+    impl Module for Switchable {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled(
+                "test.switchable",
+                "Switchable",
+                semver::Version::new(0, 1, 0),
+            )
+        }
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.document_factory(
+                DocumentKind::literal("test.switchable"),
+                Rc::new(self.clone()),
+            )
+        }
+    }
+
+    /// A change of language with the cursor and the text unchanged marks the
+    /// brackets in Rust and clears them in anything else.
+    #[gpui::test]
+    fn brackets_follow_a_change_of_language_under_a_still_cursor(cx: &mut TestAppContext) {
+        let language = Rc::new(std::cell::Cell::new(None));
+        let platform = Platform::builder()
+            .module(Switchable(Arc::from("(a)"), language.clone()))
+            .build();
+        let (window, workbench) = cx.update(|cx| {
+            crate::init(cx);
+            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
+        });
+        let run = |cx: &mut TestAppContext, change: &dyn Fn(&mut Workbench)| {
+            cx.update_window(window, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    change(workbench);
+                    workbench.after_change(window, cx);
+                })
+            })
+            .unwrap();
+            draw(cx, window);
+        };
+        let pair = |cx: &mut TestAppContext| {
+            workbench.read_with(cx, |workbench, _| {
+                let (_, editor) = workbench.source_editors.iter().next().unwrap();
+                editor.brackets.pair
+            })
+        };
+        run(cx, &|workbench| {
+            workbench
+                .platform
+                .shell_mut()
+                .open_document(DocumentKind::literal("test.switchable"), "any");
+            workbench
+                .platform
+                .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+                .unwrap();
+        });
+        assert_eq!(pair(cx), None, "plain text has no brackets to match");
+        language.set(Some("rust"));
+        run(cx, &|_| {});
+        assert_eq!(pair(cx), Some((0, 2)));
+        language.set(None);
+        run(cx, &|_| {});
+        assert_eq!(pair(cx), None);
     }
 
     #[gpui::test]

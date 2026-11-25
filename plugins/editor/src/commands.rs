@@ -1,11 +1,12 @@
 //! The editor's commands: Save, Save As, Save All, Reload from Disk, Find,
-//! Replace and Go to Line.
+//! Replace, Go to Line and the line commands.
 //!
 //! The file commands act on the active source document or on the document
 //! named by a `document` argument, and hand the work to that document so its
 //! worker performs all file access. The search commands only ask the front end
 //! to show its bar for the active source; the text is searched and changed
-//! there, as the user's own edits.
+//! there, as the user's own edits. The line commands do the same: they ask the
+//! front end to change the selected lines of the active editable source.
 
 use crate::{
     COMMAND_SAVE_AS, DOCUMENT_SOURCE,
@@ -13,7 +14,8 @@ use crate::{
 };
 use retrowork_platform::{
     CloseError, CommandContext, CommandError, CommandId, Document, DocumentId, FocusTarget,
-    NativeValue, SavePathRequest, Shell, SourceModel, Tone, ViewContent, ViewEvent,
+    LineCommand, LineEdit, NativeValue, SavePathRequest, Shell, SourceModel, Tone, ViewContent,
+    ViewEvent,
     document_session::{DocumentSession, SourceEvent},
 };
 use std::path::Path;
@@ -209,5 +211,45 @@ pub(crate) fn replace(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
 pub(crate) fn go_to_line(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     can_search(cx.shell).map_err(CommandError::failed)?;
     cx.shell.request_focus(FocusTarget::DocumentGoToLine);
+    Ok(())
+}
+
+/// A source that accepts edits, which the line commands change.
+fn editable_source(shell: &Shell) -> Result<SourceModel, String> {
+    let model = active_source(shell)?;
+    match model.editing {
+        Some(_) => Ok(model),
+        None => Err("This source is read-only; line commands change the text".into()),
+    }
+}
+
+/// The token that starts a line comment in `language`, if the editor knows it.
+fn line_comment(language: Option<&str>) -> Option<&'static str> {
+    match language? {
+        "rust" => Some("//"),
+        _ => None,
+    }
+}
+
+/// Toggle Comment needs an editable source in a language with a line comment.
+pub(crate) fn toggle_comment(shell: &Shell) -> Result<LineCommand, String> {
+    let model = editable_source(shell)?;
+    let token = line_comment(model.language)
+        .ok_or("This document's language has no known line-comment syntax")?;
+    Ok(LineCommand::Edit(LineEdit::ToggleComment(token)))
+}
+
+/// The other line commands need only an editable source.
+pub(crate) fn line_edit(shell: &Shell, command: LineCommand) -> Result<LineCommand, String> {
+    editable_source(shell).map(|_| command)
+}
+
+/// Asks the front end for the line command that `resolve` allows now.
+pub(crate) fn run_line_command(
+    cx: &mut CommandContext<'_>,
+    resolve: impl FnOnce(&Shell) -> Result<LineCommand, String>,
+) -> Result<(), CommandError> {
+    let command = resolve(cx.shell).map_err(CommandError::failed)?;
+    cx.shell.request_line_command(command);
     Ok(())
 }

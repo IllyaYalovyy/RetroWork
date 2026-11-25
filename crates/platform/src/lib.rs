@@ -38,6 +38,7 @@
 //! [`Platform::contributions`] and [`Platform::shell`] describe.
 
 pub mod activation;
+pub mod brackets;
 pub mod command;
 pub mod contribution;
 pub mod core;
@@ -46,6 +47,7 @@ pub mod document_session;
 pub mod external;
 pub mod id;
 pub mod layout;
+pub mod line_edit;
 pub mod model;
 pub mod module;
 mod native;
@@ -72,6 +74,7 @@ pub use contribution::{
 };
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};
+pub use line_edit::{LineCommand, LineEdit, TextChange};
 pub use model::{
     CloseError, FilterModel, Indentation, IndentationOrigin, InputModel, PropertyModel, Reveal,
     Severity, SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextLine, TextModel,

@@ -11,6 +11,12 @@
 //!   Ctrl+H and Ctrl+G. They ask the front end for the bar above the editor,
 //!   which searches the text and changes it as the user's own edits. Find and
 //!   Go to Line also serve read-only sources; Replace does not;
+//! - the line commands of the Edit menu: **Toggle Comment**, **Indent**,
+//!   **Outdent**, **Duplicate Line**, **Move Line Up**, **Move Line Down** and
+//!   **Delete Line**, with the shortcuts of NetBeans. Each acts on the cursor
+//!   line or on every selected line, as one edit that one undo reverts, and
+//!   only on a source that accepts edits. Toggle Comment also needs a
+//!   language whose line-comment token is known, which is `//` for Rust;
 //! - detection of changes made to open files by other programs: clean documents
 //!   follow the file, and edited ones keep their text and show the conflict;
 //! - restoration of unsaved text that the platform recovered after an
@@ -40,8 +46,8 @@ mod watch;
 use std::{path::Path, rc::Rc};
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandDefinition, CommandId, DocumentKind, MenuId, Module,
-    ModuleManifest, Shell, TextPoint, ViewEvent, core::MENU_FILE,
+    ActivationContext, ActivationError, CommandDefinition, CommandId, DocumentKind, LineCommand,
+    LineEdit, MenuId, Module, ModuleManifest, Shell, TextPoint, ViewEvent, core::MENU_FILE,
 };
 use semver::Version;
 
@@ -72,6 +78,21 @@ pub const COMMAND_FIND: &str = "editor.find";
 pub const COMMAND_REPLACE: &str = "editor.replace";
 /// Shows the bar that moves the cursor to a line, or a line and column.
 pub const COMMAND_GO_TO_LINE: &str = "editor.go-to-line";
+
+/// Comments the selected lines with the language's line comment, or removes it.
+pub const COMMAND_TOGGLE_COMMENT: &str = "editor.toggle-comment";
+/// Adds one level of indentation to the selected lines.
+pub const COMMAND_INDENT: &str = "editor.indent";
+/// Removes one level of indentation from the selected lines.
+pub const COMMAND_OUTDENT: &str = "editor.outdent";
+/// Copies the selected lines below themselves.
+pub const COMMAND_DUPLICATE_LINE: &str = "editor.duplicate-line";
+/// Swaps the selected lines with the line above.
+pub const COMMAND_MOVE_LINE_UP: &str = "editor.move-line-up";
+/// Swaps the selected lines with the line below.
+pub const COMMAND_MOVE_LINE_DOWN: &str = "editor.move-line-down";
+/// Removes the selected lines.
+pub const COMMAND_DELETE_LINE: &str = "editor.delete-line";
 
 /// The Edit menu, which the Editor module adds.
 pub const MENU_EDIT: &str = "edit";
@@ -140,6 +161,7 @@ impl Module for EditorModule {
             cx.register_command(definition)?;
         }
         register_search(cx)?;
+        register_line_commands(cx)?;
         let items = [
             (COMMAND_SAVE, "save", "Save", Some("ctrl-s"), 90),
             (
@@ -204,6 +226,91 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
     ];
     for (command, item, title, key, order) in items {
         let command = CommandId::literal(command);
+        cx.menu_item(
+            MenuId::literal(MENU_EDIT),
+            item,
+            title,
+            command.clone(),
+            None,
+            order,
+        )?;
+        cx.key_binding(key, command, None)?;
+    }
+    Ok(())
+}
+
+/// How a line command finds out whether it may run, and what to ask the front
+/// end for.
+type Resolve = fn(&Shell) -> Result<LineCommand, String>;
+
+/// Adds the line commands to the Edit menu after the search commands.
+fn register_line_commands(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    let commands: [(&str, &str, &str, &str, i32, Resolve); 7] = [
+        (
+            COMMAND_TOGGLE_COMMENT,
+            "toggle-comment",
+            "Toggle Comment",
+            "ctrl-shift-c",
+            40,
+            commands::toggle_comment,
+        ),
+        (
+            COMMAND_INDENT,
+            "indent",
+            "Indent",
+            "alt-shift-right",
+            50,
+            |shell| commands::line_edit(shell, LineCommand::Indent),
+        ),
+        (
+            COMMAND_OUTDENT,
+            "outdent",
+            "Outdent",
+            "alt-shift-left",
+            60,
+            |shell| commands::line_edit(shell, LineCommand::Outdent),
+        ),
+        (
+            COMMAND_DUPLICATE_LINE,
+            "duplicate-line",
+            "Duplicate Line",
+            "ctrl-shift-down",
+            70,
+            |shell| commands::line_edit(shell, LineCommand::Edit(LineEdit::Duplicate)),
+        ),
+        (
+            COMMAND_MOVE_LINE_UP,
+            "move-line-up",
+            "Move Line Up",
+            "alt-shift-up",
+            80,
+            |shell| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveUp)),
+        ),
+        (
+            COMMAND_MOVE_LINE_DOWN,
+            "move-line-down",
+            "Move Line Down",
+            "alt-shift-down",
+            90,
+            |shell| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveDown)),
+        ),
+        (
+            COMMAND_DELETE_LINE,
+            "delete-line",
+            "Delete Line",
+            "ctrl-e",
+            100,
+            |shell| commands::line_edit(shell, LineCommand::Edit(LineEdit::Delete)),
+        ),
+    ];
+    for (id, item, title, key, order, resolve) in commands {
+        let command = CommandId::literal(id);
+        cx.register_command(
+            CommandDefinition::new(command.clone(), title, move |cx| {
+                commands::run_line_command(cx, resolve)
+            })
+            .available_when(move |shell, _, _| resolve(shell).map(|_| ())),
+        )?;
         cx.menu_item(
             MenuId::literal(MENU_EDIT),
             item,

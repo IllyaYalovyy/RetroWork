@@ -555,3 +555,39 @@ is per machine and not per project, and the window size is not saved.
 - **Go to Line is written here.** The component has no go-to-line (it only moves
   the cursor with `set_cursor_position`), so the parsing and bounds checks are a
   small function in `text_search` with unit tests.
+
+
+## Line editing and bracket matching
+
+No library or tool was added. The choices, with what was reused:
+
+- **Indent and Outdent are the editor component's.** Its block `Indent` and
+  `Outdent` actions (gpui-component 0.10.0, `input/editor/indent.rs`) indent
+  every selected line as one undo step and keep the selection. The workbench
+  sends them to the focused editor instead of editing the text itself.
+- **Auto-close, step-over and Enter indentation are the component's.** Only
+  the Rust language configuration is set (`set_language_config`): the
+  component's default also pairs the single quote, which would insert a stray
+  quote in every lifetime. No other editing rule was written.
+- **Toggle Comment, Duplicate, Move and Delete are written here.** The
+  component has no such commands (checked in its action list and the
+  `EditorState` methods). They are small pure functions over the text and the
+  selection (`platform::line_edit`), unit tested, and applied through the
+  editor's `replace` so the component records one undo step and reports one edit.
+  A multi-edit helper of the component (`replace_text_in_ranges`) is not public.
+- **Comment token from the language.** The editor module's language is the
+  file extension (`rust` for `.rs`); a small match maps it to `//`. A comment
+  token table from a library would hold hundreds of languages this editor does
+  not highlight.
+- **Bracket matching is written here.** The component neither matches brackets
+  nor exposes its syntax tree (the highlighter is private to the editor state),
+  so a scan skips comments, strings, raw strings, character literals and
+  lifetimes. A Rust tokenizer such as `proc_macro2` fails on the whole text when
+  one bracket is missing, which is the normal state while typing, so it was not
+  added. The pair is drawn with the component's range decoration, not with a new
+  painting path.
+- **NetBeans shortcuts win over the component's keys.** Alt+Shift with an arrow
+  key is select-by-word or add-cursor in the component. Binding every module
+  shortcut in the code editor's key context too lets the module's binding take
+  precedence; unbinding the component's keys one by one would need a list that
+  follows its releases.

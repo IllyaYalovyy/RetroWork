@@ -2251,6 +2251,128 @@ fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn line_commands_and_bracket_matching_work_by_keyboard_and_pointer(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("main.rs");
+    fs::write(&path, "fn main() {}\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "fn main()").unwrap();
+    scenarios::edit_lines(&mut ui).unwrap();
+    scenarios::type_rust_and_match_brackets(&mut ui).unwrap();
+}
+
+/// Selects the first of three Rust lines, which reads `text`, with Shift+Down
+/// from its start, or with Shift+Up from the start of the second line. The
+/// selection then ends at the start of a line, and the caret is at its end or,
+/// when `reversed`, at its start.
+fn select_first_line(ui: &mut Ui<'_>, reversed: bool, text: &str) {
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    if reversed {
+        ui.press("down").unwrap();
+        ui.press("shift-up").unwrap();
+    } else {
+        ui.press("shift-down").unwrap();
+    }
+    ui.expect_text("doc.selection", text).unwrap();
+}
+
+/// Indent and Outdent leave a line alone that the selection only ends before,
+/// keep the selection on the same text and its direction, and are one undo each.
+#[gpui::test]
+fn indent_and_outdent_skip_the_line_a_selection_ends_before(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("main.rs");
+    fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "alpha").unwrap();
+    let document = |ui: &mut Ui<'_>, text: &str| {
+        ui.press("ctrl-a").unwrap();
+        ui.expect_text("doc.selection", text).unwrap();
+    };
+    for reversed in [false, true] {
+        select_first_line(&mut ui, reversed, "alpha\n");
+        ui.press("alt-shift-right").unwrap();
+        // The selection keeps its text, and so its end at the start of line 2.
+        ui.expect_text("doc.selection", "alpha\n").unwrap();
+        document(&mut ui, "    alpha\nbeta\ngamma\n");
+        select_first_line(&mut ui, reversed, "    alpha\n");
+        ui.press("alt-shift-left").unwrap();
+        ui.expect_text("doc.selection", "alpha\n").unwrap();
+        // Shift+Down moves the caret: from the end of the selection it adds
+        // the next line, from the start it shrinks the selection to nothing.
+        ui.press("shift-down").unwrap();
+        let moved = if reversed { "" } else { "alpha\nbeta\n" };
+        ui.expect_text("doc.selection", moved).unwrap();
+        document(&mut ui, "alpha\nbeta\ngamma\n");
+        // One undo reverts the Outdent and one more the Indent.
+        ui.press("ctrl-z").unwrap();
+        document(&mut ui, "    alpha\nbeta\ngamma\n");
+        ui.press("ctrl-z").unwrap();
+        document(&mut ui, "alpha\nbeta\ngamma\n");
+        ui.expect_text("doc.save-state", "Saved").unwrap();
+    }
+}
+
+#[gpui::test]
+fn toggle_comment_is_refused_for_a_document_without_a_comment_token(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, "one\ntwo\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "one").unwrap();
+    scenarios::refuse_comment_without_token(&mut ui).unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    // The other line commands do not need a comment token.
+    ui.press("ctrl-e").unwrap();
+    ui.expect_text("doc.source", "two").unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+}
+
+#[gpui::test]
+fn a_read_only_source_refuses_the_line_commands(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("main.rs");
+    fs::write(&path, "one\ntwo\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.save-state", "Read-only file").unwrap();
+    ui.click("menu.edit").unwrap();
+    for item in [
+        "toggle-comment",
+        "indent",
+        "outdent",
+        "duplicate-line",
+        "move-line-up",
+        "move-line-down",
+        "delete-line",
+    ] {
+        let node = ui.visible(&format!("menu.edit.{item}")).unwrap();
+        assert!(
+            node.disabled_reason
+                .is_some_and(|reason| reason.contains("read-only")),
+            "{item} must say why it is unavailable"
+        );
+    }
+    ui.press("escape").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-e").unwrap();
+    ui.expect_text_contains("status.message", "read-only")
+        .unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.expect_text("doc.selection", "one\ntwo\n").unwrap();
+}
+
+#[gpui::test]
 fn a_read_only_source_offers_find_but_not_replace(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;
     cx.background_executor.allow_parking();
