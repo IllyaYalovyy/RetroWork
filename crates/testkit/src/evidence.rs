@@ -1,5 +1,5 @@
-//! The evidence of a full gate run that reviewers inspect: which files it
-//! must hold, and copying them out of the reusable `target` directory.
+//! The evidence of a full gate run: which files it must hold, and which of
+//! them are copied out of the reusable `target` directory for review.
 //!
 //! The native report names what each scenario saved. For each scenario in
 //! [`SUBJECTS`], the scenario must have passed, the checkpoints reviewers
@@ -9,18 +9,31 @@
 //! such as `second-01-restored.png`. Its dropped-input negative control must
 //! have been detected and have saved its `after` checkpoint, whose number
 //! depends on the screenshots taken before it. The line-coverage summary must
-//! exist. Other screenshots and records a scenario names, such as the system
-//! file chooser's screenshot, the whole run's event trace and the state file
-//! each instance left, are copied when they exist.
+//! exist.
+//!
+//! Only the scenarios in [`UNDER_REVIEW`] have their files exported, together
+//! with other screenshots and records they name when those exist, such as the
+//! system file chooser's screenshot, the whole run's event trace and the state
+//! file each instance left. The report and the coverage summary are always
+//! exported. A file with the same bytes as one already exported is not copied
+//! again. Files already in the export directory that the export does not
+//! overwrite count toward its budget, and an export that would leave the
+//! directory over [`MAX_FILES`] or [`MAX_BYTES`] is refused before anything
+//! is copied. The export directory may hold only regular files; an export
+//! into one holding a directory, a symbolic link or another kind of entry is
+//! refused before anything is copied. The list under review may be empty,
+//! leaving only the report and the summary.
 
 use std::{
-    fs, io,
+    fmt,
+    fs::{self, File},
+    io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
 };
 
 use serde_json::Value;
 
-/// A scenario whose evidence is exported, with its negative control.
+/// A scenario whose evidence is required, with its negative control.
 pub struct Subject {
     pub scenario: &'static str,
     /// Its negative control with dropped keyboard or pointer input.
@@ -31,7 +44,7 @@ pub struct Subject {
     pub prefix: &'static str,
 }
 
-/// The scenarios whose evidence is exported.
+/// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
         scenario: "rust-analyzer-diagnostics-and-navigation",
@@ -210,6 +223,25 @@ pub const SUBJECTS: &[Subject] = &[
     },
 ];
 
+/// The scenarios of [`SUBJECTS`] whose files are exported for review.
+///
+/// Each change replaces this list with the scenarios it adds or alters, so the
+/// export holds only what reviewers of that change inspect. Evidence of every
+/// other subject is still required but stays in the end-to-end directory.
+pub const UNDER_REVIEW: &[&str] = &["find-replace-and-go-to-line", "line-editing-and-brackets"];
+
+// The supervisor archives at most 256 files per check and 1 GiB per attempt,
+// and an attempt can pass the gate several times. These limits keep each
+// export well inside both.
+
+/// The most files one export may hold.
+pub const MAX_FILES: usize = 120;
+
+/// The most bytes one export may hold.
+pub const MAX_BYTES: u64 = 96 * MIB;
+
+const MIB: u64 = 1024 * 1024;
+
 /// The parts of a checkpoint, by the suffix after its name.
 const PARTS: [&str; 3] = ["png", "snapshot.json", "trace.json"];
 
@@ -220,9 +252,16 @@ pub struct Export {
     pub name: String,
 }
 
-/// The files to export from the end-to-end evidence in `e2e` and the
-/// coverage summary at `coverage`, or every problem found with them.
-pub fn collect(e2e: &Path, coverage: &Path) -> Result<Vec<Export>, Vec<String>> {
+/// Checks the end-to-end evidence in `e2e` and the coverage summary at
+/// `coverage`, and returns the files to export: the report, the files of the
+/// scenarios named in `under_review` and the summary. Returns every problem
+/// found instead when evidence of any subject is missing or `under_review`
+/// names a scenario that is not a subject.
+pub fn collect(
+    e2e: &Path,
+    coverage: &Path,
+    under_review: &[&str],
+) -> Result<Vec<Export>, Vec<String>> {
     let mut problems = Vec::new();
     let mut files = Vec::new();
     let report_path = e2e.join("report.json");
@@ -238,8 +277,17 @@ pub fn collect(e2e: &Path, coverage: &Path) -> Result<Vec<Export>, Vec<String>> 
         name: "e2e-report.json".into(),
     });
 
+    for name in under_review {
+        if !SUBJECTS.iter().any(|subject| subject.scenario == *name) {
+            problems.push(format!("{name} is under review but is not a subject"));
+        }
+    }
     for subject in SUBJECTS {
-        collect_subject(&report, e2e, subject, &mut files, &mut problems);
+        let mut subject_files = Vec::new();
+        collect_subject(&report, e2e, subject, &mut subject_files, &mut problems);
+        if under_review.contains(&subject.scenario) {
+            files.append(&mut subject_files);
+        }
     }
 
     if coverage.is_file() {
@@ -331,13 +379,204 @@ fn after_checkpoint(folder: &Path) -> Option<String> {
         .map(|name| name.trim_end_matches(".png").to_owned())
 }
 
-/// Copies `files` into `folder` as regular files with their export names.
-pub fn export(files: &[Export], folder: &Path) -> io::Result<()> {
-    fs::create_dir_all(folder)?;
-    for file in files {
-        fs::copy(&file.source, folder.join(&file.name))?;
+/// The files an export copies, after duplicates were left out.
+#[derive(Debug)]
+pub struct Plan {
+    /// Each file to copy, with its size in bytes.
+    pub files: Vec<(Export, u64)>,
+    /// Each file left out as `(name, kept)`: its bytes equal those of the
+    /// copied file named `kept`.
+    pub duplicates: Vec<(String, String)>,
+}
+
+impl Plan {
+    /// The total size of the files to copy.
+    pub fn bytes(&self) -> u64 {
+        self.files.iter().map(|(_, size)| size).sum()
     }
-    Ok(())
+
+    /// Why the plan, together with the `existing` files it leaves in the
+    /// export directory, exceeds [`MAX_FILES`] or [`MAX_BYTES`], with the
+    /// five largest of them, or `None` within both.
+    fn over_budget(&self, existing: &[(String, u64)]) -> Option<String> {
+        let planned = (self.files.iter()).map(|(file, size)| (file.name.as_str(), *size));
+        let mut all: Vec<(&str, u64)> = planned
+            .chain(existing.iter().map(|(name, size)| (name.as_str(), *size)))
+            .collect();
+        let (count, bytes) = (all.len(), all.iter().map(|(_, size)| size).sum::<u64>());
+        if count <= MAX_FILES && bytes <= MAX_BYTES {
+            return None;
+        }
+        all.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        let mut message = format!(
+            "{count} files, {bytes} bytes ({}) to export; the limit is \
+             {MAX_FILES} files and {MAX_BYTES} bytes ({}).\n",
+            mebibytes(bytes),
+            mebibytes(MAX_BYTES)
+        );
+        if !existing.is_empty() {
+            let existing_bytes: u64 = existing.iter().map(|(_, size)| size).sum();
+            message.push_str(&format!(
+                "Already in the export directory: {} of them, {existing_bytes} bytes ({}).\n",
+                existing.len(),
+                mebibytes(existing_bytes)
+            ));
+        }
+        message.push_str("Largest files:\n");
+        for (name, size) in all.into_iter().take(5) {
+            message.push_str(&format!("  {} {name}\n", mebibytes(size)));
+        }
+        message.push_str(
+            "Shorten UNDER_REVIEW, the list of scenarios under review in \
+             crates/testkit/src/evidence.rs, or reduce screenshot size.",
+        );
+        Some(message)
+    }
+}
+
+/// Why an export did not happen.
+#[derive(Debug)]
+pub enum ExportError {
+    /// The files exceed the budget; nothing was copied.
+    OverBudget(String),
+    /// The export directory holds an entry that is not a regular file;
+    /// nothing was copied.
+    Destination(String),
+    /// A file could not be read or copied.
+    Io(io::Error),
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OverBudget(message) | Self::Destination(message) => {
+                write!(formatter, "refused: {message}")
+            }
+            Self::Io(error) => write!(formatter, "cannot export: {error}"),
+        }
+    }
+}
+
+impl From<io::Error> for ExportError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Leaves out files whose bytes equal an earlier one's, checks the rest
+/// against the budget and, with `into`, copies them there as regular files
+/// with their export names. A file already in `into` with an export name is
+/// replaced by a new file, not written into. Other regular files already in
+/// `into` count toward the budget and are left in place. When
+/// `into` holds anything but regular files, or the export is over the budget,
+/// nothing is copied.
+pub fn export(files: Vec<Export>, into: Option<&Path>) -> Result<Plan, ExportError> {
+    let plan = plan(files)?;
+    let existing = match into {
+        Some(folder) => left_in(folder, &plan)?,
+        None => Vec::new(),
+    };
+    if let Some(message) = plan.over_budget(&existing) {
+        return Err(ExportError::OverBudget(message));
+    }
+    if let Some(folder) = into {
+        fs::create_dir_all(folder)?;
+        for (file, _) in &plan.files {
+            let target = folder.join(&file.name);
+            // An existing file may be linked under another name, which must
+            // keep its bytes and the size the budget counted.
+            match fs::remove_file(&target) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+            fs::copy(&file.source, target)?;
+        }
+    }
+    Ok(plan)
+}
+
+/// The names and sizes of the regular files in `folder` that `plan` does not
+/// overwrite. A missing folder holds none. Refuses a folder holding any other
+/// kind of entry, because a directory would hide files from the budget and a
+/// symbolic link would redirect a copy outside the folder.
+fn left_in(folder: &Path, plan: &Plan) -> Result<Vec<(String, u64)>, ExportError> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut existing = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        // `file_type` does not follow symbolic links.
+        let kind = entry.file_type()?;
+        if !kind.is_file() {
+            let what = if kind.is_dir() {
+                "a directory"
+            } else if kind.is_symlink() {
+                "a symbolic link"
+            } else {
+                "not a regular file"
+            };
+            return Err(ExportError::Destination(format!(
+                "{} is {what}; the export directory may hold only regular files",
+                entry.path().display()
+            )));
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !plan.files.iter().any(|(file, _)| file.name == name) {
+            existing.push((name, entry.metadata()?.len()));
+        }
+    }
+    Ok(existing)
+}
+
+/// `files` with their sizes, without the files whose bytes equal an earlier
+/// one's. Only files of equal size are compared, through [`same_bytes`].
+fn plan(files: Vec<Export>) -> io::Result<Plan> {
+    let mut plan = Plan {
+        files: Vec::new(),
+        duplicates: Vec::new(),
+    };
+    'files: for file in files {
+        let size = fs::metadata(&file.source)?.len();
+        for (kept, kept_size) in &plan.files {
+            if *kept_size == size && same_bytes(&kept.source, &file.source)? {
+                plan.duplicates.push((file.name, kept.name.clone()));
+                continue 'files;
+            }
+        }
+        plan.files.push((file, size));
+    }
+    Ok(plan)
+}
+
+/// How many bytes [`same_bytes`] holds of each file at a time.
+const CHUNK: usize = 64 * 1024;
+
+/// Whether the files at `a` and `b` hold the same bytes. Reads both in
+/// chunks of [`CHUNK`] bytes and stops at the first difference.
+fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let mut a = BufReader::with_capacity(CHUNK, File::open(a)?);
+    let mut b = BufReader::with_capacity(CHUNK, File::open(b)?);
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let length = left.len().min(right.len());
+        if length == 0 {
+            return Ok(left.is_empty() && right.is_empty());
+        }
+        if left[..length] != right[..length] {
+            return Ok(false);
+        }
+        a.consume(length);
+        b.consume(length);
+    }
+}
+
+/// `bytes` in mebibytes with one decimal, such as `1.5 MiB`.
+pub fn mebibytes(bytes: u64) -> String {
+    let tenths = bytes * 10 / MIB;
+    format!("{}.{} MiB", tenths / 10, tenths % 10)
 }
 
 /// The entry of `entries` with `name`.
@@ -396,6 +635,11 @@ fn require_parts(
 mod tests {
     use super::*;
 
+    /// Writes a file whose bytes, its path, differ from every other file's.
+    fn write(path: &Path) {
+        fs::write(path, path.to_string_lossy().as_bytes()).unwrap();
+    }
+
     /// A complete bundle as a passing gate leaves it.
     fn bundle() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
@@ -413,13 +657,13 @@ mod tests {
             for (index, checkpoint) in subject.checkpoints.iter().enumerate() {
                 let stem = format!("{:02}-{checkpoint}", index + 2);
                 for part in PARTS {
-                    fs::write(folder.join(format!("{stem}.{part}")), "x").unwrap();
+                    write(&folder.join(format!("{stem}.{part}")));
                 }
                 evidence.push(format!("{stem}.png"));
             }
-            fs::write(folder.join("system-picker-20.png"), "x").unwrap();
+            write(&folder.join("system-picker-20.png"));
             for part in PARTS {
-                fs::write(control.join(format!("01-after.{part}")), "x").unwrap();
+                write(&control.join(format!("01-after.{part}")));
             }
             scenarios.push(serde_json::json!({
                 "name": subject.scenario, "status": "passed", "evidence": evidence,
@@ -435,11 +679,37 @@ mod tests {
         directory
     }
 
-    fn check(directory: &tempfile::TempDir) -> Result<Vec<Export>, Vec<String>> {
+    /// Every subject's scenario, all under review.
+    fn all() -> Vec<&'static str> {
+        SUBJECTS.iter().map(|subject| subject.scenario).collect()
+    }
+
+    fn check_reviewing(
+        directory: &tempfile::TempDir,
+        under_review: &[&str],
+    ) -> Result<Vec<Export>, Vec<String>> {
         collect(
             &directory.path().join("e2e"),
             &directory.path().join("summary.txt"),
+            under_review,
         )
+    }
+
+    fn check(directory: &tempfile::TempDir) -> Result<Vec<Export>, Vec<String>> {
+        check_reviewing(directory, &all())
+    }
+
+    /// The names of the regular files in `folder`, sorted.
+    fn listed(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = (fs::read_dir(folder).unwrap())
+            .map(|entry| {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file());
+                entry.file_name().to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
     }
 
     /// The files one subject exports: its checkpoints of 3 parts, the
@@ -449,23 +719,19 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_bundle_is_exported_as_flat_uniquely_named_files() {
+    fn a_bundle_within_budget_is_exported_as_flat_uniquely_named_files() {
         let directory = bundle();
-        let files = check(&directory).unwrap();
-        // The report, the subjects' files and the coverage summary.
-        let subjects: usize = SUBJECTS.iter().map(exported_by).sum();
+        let reviewed = &SUBJECTS[..2];
+        let under_review: Vec<&str> = reviewed.iter().map(|subject| subject.scenario).collect();
+        let files = check_reviewing(&directory, &under_review).unwrap();
+        // The report, the reviewed subjects' files and the coverage summary.
+        let subjects: usize = reviewed.iter().map(exported_by).sum();
         assert_eq!(files.len(), 1 + subjects + 1);
         let into = directory.path().join("artifacts");
-        export(&files, &into).unwrap();
-        let mut names: Vec<String> = (fs::read_dir(&into).unwrap())
-            .map(|entry| {
-                let entry = entry.unwrap();
-                assert!(entry.file_type().unwrap().is_file());
-                entry.file_name().to_string_lossy().into_owned()
-            })
-            .collect();
-        names.sort();
-        assert_eq!(names.len(), files.len(), "names are unique");
+        let plan = export(files, Some(&into)).unwrap();
+        assert!(plan.duplicates.is_empty(), "{:?}", plan.duplicates);
+        let names = listed(&into);
+        assert_eq!(names.len(), 1 + subjects + 1, "names are unique");
         for name in [
             "e2e-report.json",
             "coverage-summary.txt",
@@ -476,11 +742,322 @@ mod tests {
             "rust-assistance-03-signature-shown.png",
             "rust-assistance-06-code-actions-listed.trace.json",
             "rust-assistance-negative-control-01-after.png",
-            "cargo-tests-negative-control-01-after.png",
-            "cargo-tests-05-failed-test-rerun.png",
         ] {
             assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
         }
+    }
+
+    #[test]
+    fn a_scenario_outside_the_review_list_is_checked_but_not_exported() {
+        let reviewed = &SUBJECTS[0];
+        let directory = bundle();
+        let names: Vec<String> = check_reviewing(&directory, &[reviewed.scenario])
+            .unwrap()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        assert_eq!(names.len(), 1 + exported_by(reviewed) + 1, "{names:?}");
+        for subject in &SUBJECTS[1..] {
+            let prefix = format!("{}-", subject.prefix);
+            assert!(
+                !names.iter().any(|name| name.starts_with(&prefix)),
+                "{prefix} in {names:?}"
+            );
+        }
+
+        let other = &SUBJECTS[1];
+        let folder = directory.path().join("e2e").join(other.scenario);
+        fs::remove_file(folder.join("09-completions-listed.snapshot.json")).unwrap();
+        let problems = check_reviewing(&directory, &[reviewed.scenario]).unwrap_err();
+        assert!(problems[0].ends_with("09-completions-listed.snapshot.json"));
+
+        let problems = check_reviewing(&bundle(), &["no-such-scenario"]).unwrap_err();
+        assert_eq!(
+            problems,
+            ["no-such-scenario is under review but is not a subject"]
+        );
+        check_reviewing(&bundle(), UNDER_REVIEW).expect("the review list names subjects");
+    }
+
+    #[test]
+    fn an_empty_review_list_exports_only_the_report_and_the_summary() {
+        let directory = bundle();
+        let files = check_reviewing(&directory, &[]).unwrap();
+        let into = directory.path().join("artifacts");
+        export(files, Some(&into)).unwrap();
+        assert_eq!(listed(&into), ["coverage-summary.txt", "e2e-report.json"]);
+
+        let folder = directory.path().join("e2e").join(SUBJECTS[1].scenario);
+        fs::remove_file(folder.join("09-completions-listed.snapshot.json")).unwrap();
+        let problems = check_reviewing(&directory, &[]).unwrap_err();
+        assert!(problems[0].ends_with("09-completions-listed.snapshot.json"));
+    }
+
+    /// `count` files of distinct bytes in a new `files` folder of `directory`.
+    fn distinct_files(directory: &Path, count: usize) -> Vec<Export> {
+        let folder = directory.join("files");
+        fs::create_dir_all(&folder).unwrap();
+        (0..count)
+            .map(|index| {
+                let source = folder.join(format!("{index:03}.png"));
+                write(&source);
+                Export {
+                    source,
+                    name: format!("export-{index:03}.png"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_export_of_one_file_over_the_count_limit_copies_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let into = directory.path().join("artifacts");
+        let files = distinct_files(directory.path(), MAX_FILES + 1);
+        let Err(ExportError::OverBudget(message)) = export(files.clone(), Some(&into)) else {
+            panic!("{} files were accepted", MAX_FILES + 1);
+        };
+        assert!(!into.exists(), "nothing is copied");
+        assert!(
+            message.starts_with(&format!("{} files, ", MAX_FILES + 1)),
+            "{message}"
+        );
+        assert!(message.contains("Shorten UNDER_REVIEW"), "{message}");
+        assert_eq!(
+            message.matches("\n  ").count(),
+            5,
+            "five largest: {message}"
+        );
+
+        let plan = export(files[..MAX_FILES].to_vec(), Some(&into)).unwrap();
+        assert_eq!(plan.files.len(), MAX_FILES);
+        assert_eq!(listed(&into).len(), MAX_FILES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_leaves_its_hard_links_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let into = directory.path().join("artifacts");
+        fs::create_dir_all(&into).unwrap();
+        let files = distinct_files(directory.path(), 2);
+        fs::write(into.join("other.txt"), "earlier").unwrap();
+        fs::hard_link(into.join("other.txt"), into.join(&files[0].name)).unwrap();
+        export(files.clone(), Some(&into)).unwrap();
+        assert_eq!(fs::read(into.join("other.txt")).unwrap(), b"earlier");
+        assert_eq!(
+            fs::read(into.join(&files[0].name)).unwrap(),
+            fs::read(&files[0].source).unwrap()
+        );
+        assert_eq!(
+            listed(&into),
+            ["export-000.png", "export-001.png", "other.txt"]
+        );
+    }
+
+    #[test]
+    fn files_left_in_the_export_directory_count_toward_the_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let into = directory.path().join("artifacts");
+        fs::create_dir_all(&into).unwrap();
+        let earlier = into.join("earlier.png");
+        fs::write(&earlier, "kept").unwrap();
+        let files = distinct_files(directory.path(), MAX_FILES);
+        let Err(ExportError::OverBudget(message)) = export(files.clone(), Some(&into)) else {
+            panic!("{} files were accepted", MAX_FILES + 1);
+        };
+        assert!(
+            message.starts_with(&format!("{} files, ", MAX_FILES + 1)),
+            "{message}"
+        );
+        assert!(
+            message.contains("\nAlready in the export directory: 1 of them, 4 bytes (0.0 MiB).\n"),
+            "{message}"
+        );
+        assert_eq!(listed(&into), ["earlier.png"], "nothing new is copied");
+        assert_eq!(
+            fs::read(&earlier).unwrap(),
+            b"kept",
+            "old files are untouched"
+        );
+
+        // A rerun overwrites its own names, which do not count twice.
+        fs::remove_file(&earlier).unwrap();
+        export(files.clone(), Some(&into)).unwrap();
+        export(files, Some(&into)).unwrap();
+        assert_eq!(listed(&into).len(), MAX_FILES);
+    }
+
+    /// One small export file with the name `coverage-summary.txt`.
+    fn summary_export(directory: &Path) -> Vec<Export> {
+        let source = directory.join("summary.txt");
+        fs::write(&source, "TOTAL").unwrap();
+        vec![Export {
+            source,
+            name: "coverage-summary.txt".into(),
+        }]
+    }
+
+    #[test]
+    fn an_export_directory_holding_a_directory_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let into = directory.path().join("artifacts");
+        let nested = into.join("previous");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("trace.json"), "earlier").unwrap();
+        let Err(ExportError::Destination(message)) =
+            export(summary_export(directory.path()), Some(&into))
+        else {
+            panic!("an export directory holding a directory was accepted");
+        };
+        assert!(
+            message.ends_with(
+                "previous is a directory; the export directory may hold only regular files"
+            ),
+            "{message}"
+        );
+        assert_eq!(fs::read(nested.join("trace.json")).unwrap(), b"earlier");
+        let entries: Vec<_> = fs::read_dir(&into).unwrap().collect();
+        assert_eq!(entries.len(), 1, "nothing is copied");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_directory_holding_a_symbolic_link_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = directory.path().join("outside.txt");
+        fs::write(&outside, "original").unwrap();
+        for link in ["coverage-summary.txt", "unplanned.txt"] {
+            let into = directory.path().join(format!("artifacts-{link}"));
+            fs::create_dir_all(&into).unwrap();
+            std::os::unix::fs::symlink(&outside, into.join(link)).unwrap();
+            let Err(ExportError::Destination(message)) =
+                export(summary_export(directory.path()), Some(&into))
+            else {
+                panic!("an export directory holding the link {link} was accepted");
+            };
+            assert!(
+                message.contains(&format!("{link} is a symbolic link")),
+                "{message}"
+            );
+            assert_eq!(
+                fs::read(&outside).unwrap(),
+                b"original",
+                "the link target is untouched"
+            );
+            let entries: Vec<_> = fs::read_dir(&into).unwrap().collect();
+            assert_eq!(entries.len(), 1, "nothing is copied");
+        }
+    }
+
+    #[test]
+    fn an_export_of_one_byte_over_the_size_limit_copies_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let into = directory.path().join("artifacts");
+        // A sparse file has the limit's size without using that much disk.
+        let large = directory.path().join("large.png");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_BYTES)
+            .unwrap();
+        let small = directory.path().join("small.txt");
+        fs::write(&small, "x").unwrap();
+        let files = vec![
+            Export {
+                source: large,
+                name: "large.png".into(),
+            },
+            Export {
+                source: small,
+                name: "small.txt".into(),
+            },
+        ];
+        let Err(ExportError::OverBudget(message)) = export(files.clone(), Some(&into)) else {
+            panic!("{} bytes were accepted", MAX_BYTES + 1);
+        };
+        assert!(!into.exists(), "nothing is copied");
+        assert!(
+            message.starts_with(&format!("2 files, {} bytes (96.0 MiB)", MAX_BYTES + 1)),
+            "{message}"
+        );
+        assert!(
+            message.contains("\n  96.0 MiB large.png\n  0.0 MiB small.txt\n"),
+            "{message}"
+        );
+        assert!(message.contains("reduce screenshot size"), "{message}");
+
+        let plan = export(files[..1].to_vec(), None).unwrap();
+        assert_eq!(plan.bytes(), MAX_BYTES, "the limit itself is accepted");
+    }
+
+    #[test]
+    fn files_of_equal_bytes_are_exported_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let into = directory.path().join("artifacts");
+        let source = |name: &str, bytes: &str| {
+            let path = directory.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            Export {
+                source: path,
+                name: format!("export-{name}"),
+            }
+        };
+        let files = vec![
+            source("09-step.png", "same"),
+            source("10-final.png", "same"),
+            source("other.png", "else"),
+            source("app.trace.json", "same"),
+        ];
+        let plan = export(files, Some(&into)).unwrap();
+        assert_eq!(
+            plan.duplicates,
+            [
+                (
+                    "export-10-final.png".to_owned(),
+                    "export-09-step.png".to_owned()
+                ),
+                (
+                    "export-app.trace.json".to_owned(),
+                    "export-09-step.png".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(listed(&into), ["export-09-step.png", "export-other.png"]);
+        assert_eq!(plan.bytes(), 8);
+    }
+
+    #[test]
+    fn files_longer_than_one_chunk_are_compared_to_their_last_byte() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = vec![7u8; 2 * CHUNK + 1];
+        let mut last_differs = bytes.clone();
+        *last_differs.last_mut().unwrap() = 8;
+        let mut files = Vec::new();
+        for (name, content) in [
+            ("a.png", &bytes),
+            ("b.png", &last_differs),
+            ("c.png", &bytes),
+        ] {
+            let source = directory.path().join(name);
+            fs::write(&source, content).unwrap();
+            files.push(Export {
+                source,
+                name: name.into(),
+            });
+        }
+        let plan = export(files, None).unwrap();
+        let kept: Vec<&str> = (plan.files.iter())
+            .map(|(file, _)| file.name.as_str())
+            .collect();
+        assert_eq!(kept, ["a.png", "b.png"]);
+        assert_eq!(plan.duplicates, [("c.png".to_owned(), "a.png".to_owned())]);
+    }
+
+    #[test]
+    fn sizes_are_shown_in_mebibytes_with_one_decimal() {
+        assert_eq!(mebibytes(0), "0.0 MiB");
+        assert_eq!(mebibytes(MIB * 3 / 2), "1.5 MiB");
+        assert_eq!(mebibytes(MAX_BYTES), "96.0 MiB");
     }
 
     /// The session subject, whose checkpoints carry an instance name.
@@ -500,8 +1077,8 @@ mod tests {
             "first.state.json".to_owned(),
             "second.exit-report.json".to_owned(),
         ];
-        fs::write(folder.join("first.state.json"), "x").unwrap();
-        fs::write(folder.join("second.exit-report.json"), "x").unwrap();
+        write(&folder.join("first.state.json"));
+        write(&folder.join("second.exit-report.json"));
         for (index, checkpoint) in subject.checkpoints.iter().enumerate() {
             let stem = format!("{:02}-{checkpoint}", index + 2);
             let tagged = format!("second-{stem}");
@@ -594,7 +1171,7 @@ mod tests {
     fn a_control_screenshot_numbered_after_a_chooser_screenshot_is_found() {
         let directory = bundle();
         let control = (directory.path().join("e2e/negative-controls")).join(SUBJECTS[0].control);
-        fs::write(control.join("system-picker-21.png"), "x").unwrap();
+        write(&control.join("system-picker-21.png"));
         for part in PARTS {
             fs::rename(
                 control.join(format!("01-after.{part}")),

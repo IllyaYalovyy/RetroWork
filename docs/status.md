@@ -150,6 +150,33 @@ access.
 
 ## Evidence
 
+### Bounded gate evidence
+
+- **What is exported.** `retrowork-evidence` still requires every scenario in
+  `SUBJECTS` to have passed, its inspected checkpoints to exist and its
+  negative control to have been detected. It copies the end-to-end report and
+  the coverage summary, and the files of the scenarios in `UNDER_REVIEW` only:
+  now `find-replace-and-go-to-line` and `line-editing-and-brackets`, the two
+  most recently added. A file with the same bytes as one already exported is
+  stored once, and the step names the file that stands for it.
+- **Budget.** An export over 120 files or 96 MiB is refused before anything is
+  copied, with the count, the total, the five largest files and what to
+  shorten. See [Evidence](testing.md#evidence).
+- **Measured.** In one passing gate run of this change on 2026-11-25 with
+  `KTASK_ARTIFACT_DIR` set, the step printed `46 files, 25.1 MiB` copied,
+  after leaving out five duplicate checkpoint files. The count moves by a few
+  files between runs because the number of byte-identical checkpoints varies;
+  both stay far below 120 files and 96 MiB.
+- **Tests.** Unit tests in `crates/testkit/src/evidence.rs` export a bundle
+  within budget, refuse one file over the count limit and one byte over the
+  size limit with nothing copied, refuse an export directory holding a
+  directory or a symbolic link, replace an existing export file without
+  changing its hard links, count files already in the export
+  directory toward the budget, store byte-identical files once (also when
+  longer than one comparison chunk), export only the report and the summary
+  for an empty review list, and check but do not export a scenario outside
+  the review list.
+
 ### Session restore
 
 - **Where it is kept.** The platform's state file in the state directory
@@ -211,8 +238,9 @@ access.
   fails unless the scenario passed, the dropped-pointer control was detected
   and the five checkpoints `before-exit`, `restored`, `recent-projects`,
   `empty-start` and `recent-project-in-empty-start` each have a screenshot,
-  snapshot and trace; it exports them, the state files and exit reports of the
-  three instances and the control's `after` checkpoint as `session-restore-*`.
+  snapshot and trace; while the scenario is under review it exports them, the
+  state files and exit reports of the three instances and the control's
+  `after` checkpoint as `session-restore-*`.
 - **Limits.** While projects reopen, Open Project reports that discovery is
   running and Recent Projects is disabled. Window size, collapsed tree
   folders, editor scroll positions and selections other than the cursor are
@@ -448,7 +476,7 @@ access.
   dropped-pointer controls in `crates/testkit/tests/headless.rs`; and the
   native XTEST scenario `cargo-configuration-and-test-results` with the
   `dropped-pointer-configuring-cargo` negative control, whose checkpoints are
-  exported as `cargo-tests-*` evidence. The workspace fixture gained a `fixed`
+  checked, and exported as `cargo-tests-*` evidence while under review. The workspace fixture gained a `fixed`
   feature in `checks`, a `profiling` profile, an argument, environment and
   directory echo in `slow` and a `slow` test that runs until stopped. The `test-names` fixture has `smoke` tests in three targets
   of one package and in a same-named target of another, for rerun
@@ -565,8 +593,8 @@ changed while it worked. The full gate ends with `retrowork-evidence`, which
 fails unless the native report shows the Rust scenario passed and its
 dropped-keyboard control detected, every checkpoint the report names has its
 screenshot, snapshot and trace, the inspected checkpoints are all named, and
-the coverage summary exists; it copies them into `$KTASK_ARTIFACT_DIR` when
-set.
+the coverage summary exists; it copies those of the scenarios under review
+into `$KTASK_ARTIFACT_DIR` when set.
 
 Tests: `plugins/language-server/tests/language_server.rs` adds eleven tests
 with new fake-server options (`--diagnose`, `--utf32`, `--answers`,

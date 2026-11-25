@@ -1,10 +1,12 @@
-//! Checks the evidence a full gate run left and exports it.
+//! Checks the evidence a full gate run left and exports it for review.
 //!
 //! Usage: `retrowork-evidence --e2e <DIR> --coverage <FILE> [--into <DIR>]`
 //!
-//! Exit status: 0 when every required file is present and, with `--into`,
-//! was copied there; 1 when evidence is missing or a copy failed; 2 for a
-//! command-line error. See `retrowork_testkit::evidence` for what is required.
+//! Exit status: 0 when every required file is present, the export is within
+//! its budget and, with `--into`, was copied there; 1 when evidence is
+//! missing, the export is over its budget or a copy failed; 2 for a
+//! command-line error. See `retrowork_testkit::evidence` for what is required
+//! and exported.
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -29,7 +31,7 @@ fn main() -> ExitCode {
         eprintln!("usage: retrowork-evidence --e2e <DIR> --coverage <FILE> [--into <DIR>]");
         return ExitCode::from(2);
     };
-    let files = match evidence::collect(&e2e, &coverage) {
+    let files = match evidence::collect(&e2e, &coverage, evidence::UNDER_REVIEW) {
         Ok(files) => files,
         Err(problems) => {
             for problem in problems {
@@ -38,28 +40,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let Some(into) = into else {
-        println!(
-            "retrowork-evidence: {} files present; no --into, nothing copied",
-            files.len()
-        );
-        return ExitCode::SUCCESS;
-    };
-    match evidence::export(&files, &into) {
-        Ok(()) => {
-            println!(
-                "retrowork-evidence: {} files copied to {}",
-                files.len(),
-                into.display()
-            );
-            ExitCode::SUCCESS
-        }
+    let plan = match evidence::export(files, into.as_deref()) {
+        Ok(plan) => plan,
         Err(error) => {
-            eprintln!(
-                "retrowork-evidence: cannot copy to {}: {error}",
-                into.display()
-            );
-            ExitCode::FAILURE
+            eprintln!("retrowork-evidence: {error}");
+            return ExitCode::FAILURE;
         }
+    };
+    for (name, kept) in &plan.duplicates {
+        println!("retrowork-evidence: {name} has the same bytes as {kept}; stored once as {kept}");
     }
+    let size = format!(
+        "{} files, {}",
+        plan.files.len(),
+        evidence::mebibytes(plan.bytes())
+    );
+    match into {
+        Some(into) => println!("retrowork-evidence: {size} copied to {}", into.display()),
+        None => println!("retrowork-evidence: {size} to export; no --into, nothing copied"),
+    }
+    ExitCode::SUCCESS
 }

@@ -168,7 +168,7 @@ requires dropped keyboard and pointer input to fail. The native scenarios
 `file-finder-search-and-open` and `file-finder-live-changes` in `retrowork-e2e`
 repeat it through XTEST with files changed by another program, and three negative
 controls drop keyboard and pointer input. Their evidence is in `target/e2e`, and
-the first scenario's checkpoints are exported with the gate's evidence. The module
+the evidence step checks the first scenario's checkpoints. The module
 is inside the line-coverage scope.
 
 On a shared desktop, prefer an isolated Xvfb display through
@@ -324,11 +324,11 @@ project configuration files must be unchanged at the end. The controls
 `misaimed-pointer-reopening-a-recent-project` (24 px, one menu row) must fail
 to reopen a recent project in a `--no-restore` start. The gate's
 `retrowork-evidence` step requires the scenario to pass and the dropped-pointer
-control to be detected, and exports the checkpoints `before-exit`, `restored`,
+control to be detected, and checks the checkpoints `before-exit`, `restored`,
 `recent-projects`, `empty-start` and `recent-project-in-empty-start`, each
 with its screenshot, snapshot and trace, together with each instance's state
-file and exit report and the control's `after` checkpoint, as
-`session-restore-*` files. Checkpoints of a restarted instance carry its name
+file and exit report and the control's `after` checkpoint, exported as
+`session-restore-*` files while the scenario is under review. Checkpoints of a restarted instance carry its name
 first, such as `second-01-restored.png`.
 
 The native `line-editing-and-brackets` scenario opens a Rust source, replaces
@@ -348,7 +348,7 @@ read-only source, and one that runs Indent and Outdent on a selection that ends 
 start of a line, forward and reversed, and checks that the next line is untouched. The three native negative controls
 (`dropped-keyboard-editing-lines`, `dropped-pointer-editing-lines` and
 `misaimed-pointer-in-the-edit-menu`, 24 px) must fail with a message naming the
-Edit menu or the editor's state. The evidence step exports the checkpoints
+Edit menu or the editor's state. The evidence step checks and exports the checkpoints
 `indented-and-commented`, `lines-moved`, `lines-duplicated-and-deleted`,
 `brackets-matched` and `comment-refused-without-token` as `line-editing-*`
 files.
@@ -369,7 +369,7 @@ negative controls open the source and the find bar with working input, then
 drop the keyboard, drop the pointer or aim it 40 px lower while the matches are
 stepped through; each must fail with a message naming the bar or the editor's
 state, not the setup. The evidence step
-exports its checkpoints `found-text`, `regular-expression-found`,
+checks and exports its checkpoints `found-text`, `regular-expression-found`,
 `invalid-expression-reported`, `replaced-all` and `go-to-line-refused` as
 `find-replace-*` files.
 
@@ -411,6 +411,39 @@ Unmatched capture timeouts retain explicitly named raw pixels, before/after
 snapshots and the trace for diagnosis; these are never accepted checkpoints.
 This correlates the X-server image with semantic evidence, not physical
 monitor presentation. Ordinary windows do not draw the automation marker.
+
+The gate's last step, `retrowork-evidence`, requires every scenario in
+`SUBJECTS` (`crates/testkit/src/evidence.rs`) to have passed, the checkpoints
+reviewers inspect to exist with their snapshot and trace, and its negative
+control to have been detected; it also requires the coverage summary. With
+`--into`, which the gate passes when `KTASK_ARTIFACT_DIR` is set, it exports
+for review:
+
+- `e2e-report.json` and `coverage-summary.txt`, always;
+- the checkpoints, other named screenshots and records, and the negative
+  control's `after` checkpoint of each scenario in `UNDER_REVIEW`, the short
+  list of scenarios under review in the same file. Each change replaces that
+  list with the scenarios it adds or alters. Evidence of other scenarios is
+  still checked but stays in `target/e2e`. A change that adds or alters no
+  scenario leaves the list empty, and only the report and the summary are
+  exported.
+
+A file whose bytes equal a file already exported in the same run is not copied
+again; the step prints which exported name stands for it, so a repeated final
+screenshot or whole-run trace is stored once. The export may hold at most
+`MAX_FILES` (120) files and `MAX_BYTES` (96 MiB). The supervisor archives at
+most 256 files per check and 1 GiB per attempt, and an attempt can pass the
+gate several times. Files already in the export directory that the export does
+not overwrite count toward the budget and are left in place; a file with an
+export name is replaced by a new file, so another name linked to it keeps its
+bytes. The export
+directory may hold only regular files: if it holds a directory, a symbolic link
+or any other kind of entry, the step copies nothing and fails, naming the
+entry. Over either limit
+the step copies nothing, fails, and prints the file count, the total size, how
+much of it was already in the directory, and the five largest files. Then shorten
+the list of scenarios under review or reduce screenshot size; do not raise the
+budget.
 
 The line gate measures platform, Projects, Cargo, Ninja, logs and log-stats
 with their own tests. It requires at least 90%; workbench, application and

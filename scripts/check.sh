@@ -63,7 +63,7 @@ cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --artifacts "$PWD
 step "Line coverage (platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs, log-stats; at least 90%)"
 bash scripts/coverage.sh
 
-step "Evidence: required files present, copied to \$KTASK_ARTIFACT_DIR when set"
+step "Evidence: required files present; those under review copied to \$KTASK_ARTIFACT_DIR when set, within budget"
 cargo run --locked -q -p retrowork-testkit --bin retrowork-evidence -- \
     --e2e target/e2e --coverage target/coverage/summary.txt \
     ${KTASK_ARTIFACT_DIR:+--into "$KTASK_ARTIFACT_DIR"}

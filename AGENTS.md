@@ -43,6 +43,13 @@ Every commit must use Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.c
 
 ktask runs the task queue. Its supervisor gives one task at a time to an agent, runs `bash scripts/check.sh`, has the change reviewed and creates the commit. An agent working on a task changes only what the task needs and does not commit, push, stash or manage tasks; work found outside the task is filed as a follow-up through the supervisor. Supervisor commits use the subject `ktask: task #N, attempt #M`; the commit-message rules above apply to commits made by hand. Do not edit the worktree by hand while a task is running, paused or waiting.
 
+## Resource use
+
+- Do not copy, clone or build a second copy of the workspace, and never point `CARGO_TARGET_DIR` into `TMPDIR`: the supervisor stops the task when `TMPDIR` passes its quota.
+- Keep temporary, debug and log files small and delete them before finishing.
+- Each change replaces the list of scenarios under review (`UNDER_REVIEW` in `crates/testkit/src/evidence.rs`) with its own.
+- When the evidence budget is exceeded, reduce what is exported instead of raising the budget.
+
 ## MVP scope
 
 The queue builds a Rust IDE MVP: edit, navigate and refactor Rust; build, run, test and debug with named build configurations; search; use Git and review changes; recover work after failures. Settings synchronization and multiple windows are out of scope: do not implement them or add abstractions for them.
