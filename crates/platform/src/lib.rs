@@ -54,6 +54,7 @@ pub mod model;
 pub mod module;
 mod native;
 pub mod package;
+mod palette;
 mod persistence;
 pub mod recovery;
 pub use native::{NativeModel, NativeProvider, NativeValue};
@@ -88,6 +89,7 @@ pub use module::{
     ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
 };
 pub use package::{Package, PackageError, load_packages};
+pub use palette::{PaletteCommand, matching_commands};
 pub use platform::{Platform, PlatformBuilder, RecoveryOffer, RefusedDraft, ViewTarget};
 pub use services::{
     Completion, INBOX_CAPACITY, Inbox, ModuleResource, PostError, RejectedCompletion,

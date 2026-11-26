@@ -365,6 +365,13 @@ impl Contributions {
         self.commands.values().map(|command| &command.spec)
     }
 
+    /// Whether `command` was registered as failing without arguments.
+    pub(crate) fn requires_arguments(&self, command: &CommandId) -> bool {
+        self.commands
+            .get(command)
+            .is_some_and(|command| command.requires_arguments)
+    }
+
     /// Menus in display order.
     pub fn menus(&self) -> Vec<&MenuSpec> {
         let mut menus: Vec<&MenuSpec> = self.menus.iter().collect();

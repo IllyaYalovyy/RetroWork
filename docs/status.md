@@ -21,6 +21,9 @@ access.
   Discard; restored text returns to the same document, and text for files
   changed meanwhile is restored as a conflict that Save refuses. Each live
   instance owns its recovery file through an OS lock.
+- Quitting waits up to ten minutes for a session save that is still running
+  and says so in the status bar; quitting again skips the wait and may lose
+  the latest session state.
 - Starting again brings back the last session: open projects, open source
   files in tab order, the active tab, each file's cursor, the active project
   and the item selected in each project's tree. Projects reopen in the
@@ -62,6 +65,11 @@ access.
   editor closes brackets and double quotes, keeps indentation on Enter and marks
   the bracket matching the one at the cursor. See
   [Line editing and bracket matching](#line-editing-and-bracket-matching).
+- Ctrl+Shift+P and View > Command Palette… open a palette of every registered
+  command with its menu path and shortcut, filtered by fuzzy matching. Enter
+  or a click runs the entry in the context that was active before; commands
+  that cannot run are shown with their reason and are refused. See
+  [Command palette](#command-palette).
 - Right-clicking a node in Projects, a test in Test Results, a row of
   Language Servers or a place in the editor opens a context menu of the
   commands that apply there: Open (files and targets with a source), Build,
@@ -169,7 +177,7 @@ access.
   `SUBJECTS` to have passed, its inspected checkpoints to exist and its
   negative control to have been detected. It copies the end-to-end report and
   the coverage summary, and the files of the scenarios in `UNDER_REVIEW` only:
-  now `context-menus`, the scenario of the most recent change. A file with the
+  now `command-palette`, the scenario of the most recent change. A file with the
   same bytes as one already exported is stored once, and the step names the
   file that stands for it.
 - **Budget.** An export over 120 files or 96 MiB is refused before anything is
@@ -717,6 +725,61 @@ tests cover. Its negative controls are `dropped-keyboard-finding-and-replacing`,
 Each opens the source and the find bar with working input and then breaks the
 input while the matches are stepped through; a failure counts only when it names
 the bar or the editor's state.
+
+### Command palette
+
+The core module registers Command Palette (View > Command Palette…,
+Ctrl+Shift+P). The palette lists every registered command: first what the
+menus offer, in menu order, as `Menu › Item`; then what context menus and the
+toolbar run with other arguments; then what only a shortcut runs, and last the
+commands nothing offers, both under their own names. Controls and shortcuts
+that run a command with the same arguments share one entry. A command with
+choices has one entry per choice, each available or not by its own arguments,
+and one disabled entry when it has none. Entries stay distinct when two
+choices share an id. The shortcut shown is the one bound
+to the command with the entry's arguments. The log commands, including Clear
+Filter, Reload Log and Summarize Levels, are unavailable while the active tab
+is not a log, in the palette as in menus and on the toolbar.
+
+Typing filters with Nucleo, the File Finder's matcher: letters in order, words
+in any order, case sensitive only with capitals, matched against the path and
+the registered name, best first. Up and Down move the highlight; Enter or a
+click closes the palette, gives the keyboard back to what had it, and runs the
+entry, so editor commands act on the same selection and cursor and a command
+that asks for the keyboard, such as Go to Line, still gets it. A command whose
+availability rule refuses is shown muted with the reason; Enter or a click
+leaves the palette open and says why in the status bar. Escape or a click
+outside closes without running anything. A palette opened from the View menu
+returns the keyboard to what had it before the menu opened, and one opened by
+shortcut over a context menu closes that menu first.
+
+**Limits.** Only registered commands are listed: the editor component's own
+keys (undo, redo, select all), the Menu key and Shift+F10, and the buttons
+inside views and dialogs are not commands. Arguments cannot be typed, so a
+command that needs them is offered only with the arguments a control or
+shortcut gives; without any it is listed as unavailable. A command without an availability
+rule is listed as ready and reports a failure when run, as from its menu.
+Recently used commands are not ranked first. The palette cannot be opened
+while another dialog is open, and like other dialogs it ignores the window's
+close button until it is closed. The list is built again on each frame while the
+palette is open, bounded by the number of registered commands and choices.
+
+The native scenario `command-palette` opens the workspace fixture's `main.rs`,
+opens the palette by shortcut and by menu, runs Toggle Comment from a fuzzy
+query, closes it with Escape from the editor and from the find field and
+checks that the keyboard comes back, opens it over the editor's context menu,
+sees Copy refused with its reason by Enter and click and Clear Filter refused
+by Enter because no log is active, copies and pastes through the palette, moves the highlight
+with the arrow keys, runs rows by pointer, hides and shows the bottom dock,
+runs Go to Line, and clicks the search field, types a query without a match
+and closes by a click outside. Its negative controls
+`dropped-keyboard-in-the-command-palette`,
+`dropped-typing-in-the-command-palette`,
+`dropped-pointer-in-the-command-palette` and
+`misaimed-pointer-in-the-command-palette` break input while rows are picked
+and count only a failure that names the palette or the editor's selection. The
+same workflow runs headless with dropped and misaimed input. Platform tests
+cover what is listed and how queries match.
 
 ### Context menus
 

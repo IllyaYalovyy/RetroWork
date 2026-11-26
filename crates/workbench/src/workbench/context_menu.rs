@@ -37,7 +37,9 @@ pub(super) struct ShownContextMenu {
     /// Window position of the menu's top-left corner.
     position: Point<Pixels>,
     /// Automation id of the menu, `context.<context name>`.
-    id: String,
+    pub(super) id: String,
+    /// What had the keyboard when the menu opened.
+    pub(super) previous: FocusHandle,
     _dismissed: Subscription,
 }
 
@@ -234,8 +236,9 @@ impl Workbench {
         let id = format!("context.{}", context.name());
         let previous = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
+        let context_focus = previous.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let menu = menu.action_context(previous).min_w(px(230.));
+            let menu = menu.action_context(context_focus).min_w(px(230.));
             let mut last_owner: Option<ModuleId> = None;
             rows.into_iter().fold(menu, |menu, row| {
                 let menu = match &last_owner {
@@ -259,6 +262,7 @@ impl Workbench {
             menu,
             position,
             id,
+            previous,
             _dismissed: dismissed,
         });
         cx.notify();

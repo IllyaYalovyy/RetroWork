@@ -108,6 +108,8 @@ pub struct ResourceChange {
 /// A place in the workbench that a command can ask to receive keyboard focus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FocusTarget {
+    /// The command palette, which the front end opens.
+    CommandPalette,
     /// The filter field of the active document.
     DocumentFilter,
     /// The input field of a docked view.

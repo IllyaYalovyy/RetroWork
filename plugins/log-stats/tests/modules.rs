@@ -361,6 +361,35 @@ fn commands_need_an_open_log_and_valid_arguments() {
 }
 
 #[test]
+fn the_palette_offers_log_commands_only_while_a_log_is_active() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut platform = platform(directory.path());
+    let reasons = |platform: &Platform| {
+        let commands = platform.palette_commands();
+        [
+            COMMAND_FILTER_FOCUS,
+            COMMAND_FILTER_CLEAR,
+            COMMAND_RELOAD,
+            COMMAND_SUMMARIZE,
+            COMMAND_FILTER_SET,
+        ]
+        .map(|id| {
+            let entry = (commands.iter())
+                .find(|entry| entry.command.as_str() == id)
+                .unwrap_or_else(|| panic!("{id} is not listed"));
+            entry.disabled.clone()
+        })
+    };
+    let no_log = Some("no log is open; select one in Sources first".to_owned());
+    assert_eq!(reasons(&platform), [(); 5].map(|()| no_log.clone()));
+
+    select_source(&mut platform, "web");
+    // Set Filter still needs a query, which nothing here gives.
+    let needs_query = Some("Needs arguments, which a menu item or control gives".to_owned());
+    assert_eq!(reasons(&platform), [None, None, None, None, needs_query]);
+}
+
+#[test]
 fn reload_shows_what_is_on_disk_now_and_a_vanished_file_is_reported() {
     let directory = tempfile::tempdir().unwrap();
     let mut platform = platform(directory.path());

@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use retrowork_logs::{FilteredRecords, LogWorkspace, record::Level};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandError, CommandId, Dependency, MenuId, Module,
+    ActivationContext, ActivationError, CommandDefinition, CommandId, Dependency, MenuId, Module,
     ModuleManifest, PropertyModel, Shell, Tone, ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{MENU_TOOLS, VIEW_OUTPUT},
 };
@@ -138,32 +138,34 @@ impl Module for LogStatsModule {
             Rc::new(StatisticsView(Rc::clone(&workspace))),
         )?;
 
-        cx.command(
-            CommandId::literal(COMMAND_SUMMARIZE),
-            "Summarize Levels",
-            move |cx| {
-                let document = workspace.active_document(cx.shell).ok_or_else(|| {
-                    CommandError::failed("no log is open; select one in Sources first")
-                })?;
-                let summary = Summary::of(&document.filtered());
-                let title = &document.source().title;
-                let output = cx.shell.output();
-                output.append(
-                    format!(
-                        "Summary of {title}: {} of {} records shown",
-                        summary.shown, summary.total
-                    ),
-                    Tone::Info,
-                );
-                output.append(format!("  Levels: {}", summary.levels_line()), Tone::Normal);
-                for (name, count) in &summary.top_components {
-                    output.append(format!("  {name}: {count}"), Tone::Normal);
-                }
-                cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
-                cx.shell
-                    .set_status(format!("Summarized {} records of {title}", summary.shown));
-                Ok(())
-            },
+        let available = workspace.needs_active_log();
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_SUMMARIZE),
+                "Summarize Levels",
+                move |cx| {
+                    let document = workspace.require_active(cx.shell)?;
+                    let summary = Summary::of(&document.filtered());
+                    let title = &document.source().title;
+                    let output = cx.shell.output();
+                    output.append(
+                        format!(
+                            "Summary of {title}: {} of {} records shown",
+                            summary.shown, summary.total
+                        ),
+                        Tone::Info,
+                    );
+                    output.append(format!("  Levels: {}", summary.levels_line()), Tone::Normal);
+                    for (name, count) in &summary.top_components {
+                        output.append(format!("  {name}: {count}"), Tone::Normal);
+                    }
+                    cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
+                    cx.shell
+                        .set_status(format!("Summarized {} records of {title}", summary.shown));
+                    Ok(())
+                },
+            )
+            .available_when(available),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_TOOLS),

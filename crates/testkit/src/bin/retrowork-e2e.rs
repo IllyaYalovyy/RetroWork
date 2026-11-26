@@ -1459,6 +1459,27 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
             // selection, or another item takes the click.
             Fault::MisaimPointer { dx: 0., dy: 24. },
         ),
+        (
+            &PALETTE_CONTROL,
+            "dropped-keyboard-in-the-command-palette",
+            Fault::DropKeyboard,
+        ),
+        (
+            &PALETTE_CONTROL,
+            "dropped-typing-in-the-command-palette",
+            Fault::DropTypedText,
+        ),
+        (
+            &PALETTE_CONTROL,
+            "dropped-pointer-in-the-command-palette",
+            Fault::DropPointer,
+        ),
+        (
+            &PALETTE_CONTROL,
+            "misaimed-pointer-in-the-command-palette",
+            // One palette row lower: another entry, or none, takes the click.
+            Fault::MisaimPointer { dx: 0., dy: 32. },
+        ),
     ] {
         reports.push(source_control(
             server, setup, artifacts, control, name, fault,
@@ -1552,6 +1573,14 @@ const CONTEXT_CONTROL: SourceControl = SourceControl {
     ],
     prepare: |ui| ui.click("doc.source"),
     steps: scenarios::cut_copy_and_paste_by_context_menu,
+};
+
+/// The controls of the command palette scenario: its field and rows.
+const PALETTE_CONTROL: SourceControl = SourceControl {
+    scenario: "command-palette",
+    named: &["palette.", "doc.selection"],
+    prepare: scenarios::prepare_line_source,
+    steps: scenarios::pick_palette_rows,
 };
 
 /// Opens a source, prepares it with working input, then runs the control's

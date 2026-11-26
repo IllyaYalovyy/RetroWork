@@ -238,6 +238,7 @@ impl<'a> ActivationContext<'a> {
                 handler: definition.handler,
                 availability: definition.availability,
                 choices: definition.choices,
+                requires_arguments: definition.requires_arguments,
             },
         );
         Ok(())

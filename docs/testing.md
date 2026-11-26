@@ -203,6 +203,8 @@ time. Ids:
 |---|---|
 | `menu.<menu>`, `menu.<menu>.<item>` | menu title, item of the open menu |
 | `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tree.<view>`, `list.<view>`) and its item |
+| `palette.query`, `palette.count`, `palette.empty` | command palette's search field (value is its text), count of matches and no-match hint |
+| `palette.item.<entry>` | palette row: label is the menu path, value the shortcut; selected while highlighted |
 | `doc.caret` | caret of the active source, where a right-click on that place aims |
 | `toolbar.<item>` | toolbar button |
 | `dock.<left\|bottom>.tab.<view>` | docked view tab |
@@ -375,6 +377,22 @@ steps and must fail with a message naming a context menu or the editor's
 state. The evidence step checks and exports its checkpoints as
 `context-menus-*` files. A headless test drives a test module's tree and list
 menus the same way, without Cargo or rust-analyzer.
+
+The native `command-palette` scenario opens the workspace's `main.rs` and
+operates the palette with the keyboard and pointer: `Ctrl+Shift+P`,
+View > Command Palette…, typing in the search field and a click on it, `Up`,
+`Down`, `Enter`, `Escape`, clicks on rows and a click outside. It checks the
+count of listed commands, that the palette replaces an open context menu, the
+first match with its menu path and shortcut,
+that commands run on the editor's selection and cursor, that a refused entry
+runs nothing, and which part has the keyboard after each close. Its negative
+controls (`dropped-keyboard-`, `dropped-typing-`, `dropped-pointer-` and
+`misaimed-pointer-in-the-command-palette`, 32 px) break input while rows are
+picked and must fail with a message naming the palette or the editor's
+selection. The evidence step checks and exports its checkpoints as
+`command-palette-*` files. A headless test runs the same workflow on a local
+file, another fails it with each of those faults, and a third checks that the
+demo's every registered command is listed.
 
 The native `find-replace-and-go-to-line` scenario opens a source and operates
 Edit > Find, Replace and Go to Line by menu and by Ctrl+F, Ctrl+H and Ctrl+G.

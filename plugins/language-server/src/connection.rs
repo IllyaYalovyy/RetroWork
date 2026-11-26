@@ -186,11 +186,11 @@ impl Connection {
                     let outcome = process.wait(STOP_GRACE);
                     process.kill();
                     let input = lock(&input_ended).take();
+                    // The kill ended the error output; wait for it to be read,
+                    // so the last line is not missed.
+                    let stderr = process.stderr_tail(STOP_GRACE);
                     deliver(Event::Exited(describe_end(
-                        stopped,
-                        outcome,
-                        input,
-                        &process.stderr_tail(),
+                        stopped, outcome, input, &stderr,
                     )));
                 }
             }),

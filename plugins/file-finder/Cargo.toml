@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 ignore = "0.4.34"
 notify.workspace = true
-nucleo = "0.5"
+nucleo = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }

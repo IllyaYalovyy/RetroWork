@@ -42,6 +42,13 @@ impl Workbench {
             .px_1()
             .border_b_1()
             .border_color(border_light())
+            // The press that opens a menu takes the keyboard; note what had
+            // it before, for the command palette to return it there.
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                if this.open_menu.is_none() {
+                    this.focus_before_menu = window.focused(cx);
+                }
+            }))
             .children(menus.into_iter().map(|(id, title)| {
                 let open = self.open_menu.as_ref() == Some(&id);
                 let element_id = format!("menu.{id}");

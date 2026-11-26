@@ -117,6 +117,30 @@ Closing the platform rejects commands and input, closes the inbox, then stops
 resources. Source loading and project tasks participate in this lifecycle.
 This is trusted native code, not panic rollback, isolation or hot unload.
 
+### Command palette
+
+The palette is a front end over the command registry; modules contribute
+nothing for it. `Platform::palette_commands` lists the entries (a command with
+the arguments of a menu item, context menu item, toolbar button, shortcut or
+choice, its menu path, shortcut and why it cannot run with those arguments),
+and `matching_commands` ranks them for a query with Nucleo. Both are toolkit-independent, in `crates/platform/src/palette.rs`. A
+command that cannot run without arguments declares it with
+`CommandDefinition::requires_arguments`.
+
+The core command `workbench.command-palette` asks the front end to open the
+palette with `FocusTarget::CommandPalette`. The workbench
+(`workbench/palette.rs`) shows the entries in the component library's
+`Command` list inside its modal dialog, with the library's own filtering off.
+Opening changes no platform state. Choosing an entry closes the dialog, which
+returns the keyboard to what had it, and runs the command through
+`Platform::execute` on the next frame, so availability, failures and focus
+requests behave as from a menu. The trace shows `dialog.opened palette`,
+`ui.activate palette.item.<entry>`, `dialog.closed palette` and, for a refused
+entry, `palette.refused`.
+
+Limits: the list holds registered commands only, arguments cannot be typed,
+and no usage history is kept.
+
 ## Module kinds
 
 | Kind | Code | Trust | Distribution today |
@@ -144,7 +168,8 @@ A front end:
   `platform.view_event(target, event)`;
 - calls `platform.pump()` when the inbox waker fires, so background results
   are applied on the UI thread;
-- honours `shell.take_focus_request()` and `shell.quit_requested()`;
+- honours `shell.take_focus_request()`, including the request to open the
+  command palette, and `shell.quit_requested()`;
 - draws the docks the way `shell.layout()` says (size and visibility of the
   left and bottom docks) and reports a finished resize with
   `platform.set_dock_size(location, size)`. The View commands that hide, show
@@ -435,7 +460,10 @@ only to enforce a 64 MiB message limit before allocating, because
 `lsp-server` sizes its buffer from the untrusted `Content-Length`. The process
 is a platform `task::Process`: its own process group, piped standard streams,
 the last 20 lines of error output kept for messages, and the group killed
-before the leader is reaped.
+before the leader is reaped. The error output is read on its own thread, so
+the report of a server's end first waits, up to the stop grace period, for
+that output to end; a process that left the group and still holds it can
+therefore delay the report and its last lines are then not waited for.
 
 The platform calls `DocumentObserver::documents_changed` after every turn. The
 service compares each open document's editing-session revision with what it
@@ -717,8 +745,14 @@ are suppressed separately from save progress. An explicit flush waits for
 the requested revision, a new failure, or its deadline.
 
 Normal File > Exit, the quit shortcut, and window close stop input and close
-the completion inbox before a background shutdown flush, with a two-second
-wait. The final GPUI quit hook has a shorter fallback wait within GPUI's
+the completion inbox before a background shutdown flush. A failed write ends
+that wait at once; a write still in progress is waited for up to ten minutes,
+because a busy disk can take longer than any short limit and quitting early
+loses the latest session. The window stays open, says that it is saving and
+ignores other input meanwhile; Exit, its shortcut or the close button pressed
+again quits without waiting, which may lose that latest state. The wait runs
+on its own thread, and `workbench.quit` in the trace says how it ended.
+The final GPUI quit hook has a shorter fallback wait within GPUI's
 200 ms shutdown allowance. Shutdown rejects new snapshots and prevents
 further writes after the active filesystem call returns. OS filesystem calls
 cannot be forcibly cancelled, so a timed-out write may finish afterward.

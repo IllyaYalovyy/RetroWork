@@ -498,7 +498,36 @@ pub const STDERR_TAIL_LINES: usize = 20;
 #[derive(Clone, Debug)]
 pub struct Process {
     group: Arc<Group>,
-    stderr: Arc<Mutex<VecDeque<String>>>,
+    stderr: Arc<ErrorTail>,
+}
+
+/// The error output a [`Process`] keeps while its reader thread fills it.
+#[derive(Debug, Default)]
+struct ErrorTail {
+    /// The last lines read, and whether the output has been read to its end.
+    read: Mutex<(VecDeque<String>, bool)>,
+    /// Notified once the output has ended.
+    ended: Condvar,
+}
+
+impl ErrorTail {
+    fn read(&self) -> std::sync::MutexGuard<'_, (VecDeque<String>, bool)> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads `output` to its end, keeping the last [`STDERR_TAIL_LINES`].
+    fn fill(&self, output: impl Read) {
+        let mut reader = BufReader::new(output);
+        while let Ok(Some(line)) = read_line(&mut reader, Stream::Stderr) {
+            let lines = &mut self.read().0;
+            if lines.len() == STDERR_TAIL_LINES {
+                lines.pop_front();
+            }
+            lines.push_back(line.text);
+        }
+        self.read().1 = true;
+        self.ended.notify_all();
+    }
 }
 
 impl Process {
@@ -511,20 +540,11 @@ impl Process {
             stdout.expect("stdout was piped"),
             stderr.expect("stderr was piped"),
         );
-        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let tail = Arc::new(ErrorTail::default());
         let kept = Arc::clone(&tail);
         thread::Builder::new()
             .name("process-stderr".into())
-            .spawn(move || {
-                let mut reader = BufReader::new(stderr);
-                while let Ok(Some(line)) = read_line(&mut reader, Stream::Stderr) {
-                    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                    if kept.len() == STDERR_TAIL_LINES {
-                        kept.pop_front();
-                    }
-                    kept.push_back(line.text);
-                }
-            })
+            .spawn(move || kept.fill(stderr))
             .map_err(|error| {
                 group.finish();
                 format!(
@@ -568,9 +588,18 @@ impl Process {
     }
 
     /// The last lines the tool wrote to its error output, oldest first.
-    pub fn stderr_tail(&self) -> Vec<String> {
-        let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
-        tail.iter().cloned().collect()
+    ///
+    /// The output is read on another thread, so this first waits up to
+    /// `limit` for it to end, which it does once the tool and everything
+    /// holding it has exited, as after [`Self::kill`]. A process that left
+    /// the group may hold it longer; then the lines read so far are returned.
+    pub fn stderr_tail(&self, limit: Duration) -> Vec<String> {
+        let (read, _) = self
+            .stderr
+            .ended
+            .wait_timeout_while(self.stderr.read(), limit, |(_, ended)| !*ended)
+            .unwrap_or_else(PoisonError::into_inner);
+        read.0.iter().cloned().collect()
     }
 }
 
@@ -944,14 +973,36 @@ mod tests {
             process.wait(Duration::from_secs(5)),
             Some(TaskOutcome::Exited(0))
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while process.stderr_tail().last().map(String::as_str) != Some("line30") {
-            assert!(Instant::now() < deadline, "{:?}", process.stderr_tail());
-            thread::sleep(Duration::from_millis(10));
-        }
-        let tail = process.stderr_tail();
+        let tail = process.stderr_tail(Duration::from_secs(30));
         assert_eq!(tail.len(), STDERR_TAIL_LINES);
         assert_eq!(tail[0], "line11");
+        assert_eq!(tail[STDERR_TAIL_LINES - 1], "line30");
+    }
+
+    #[test]
+    fn the_error_output_tail_waits_a_limited_time_for_the_output_to_end() {
+        let directory = tempfile::tempdir().unwrap();
+        // A writer outside the process group outlives the kill and holds the
+        // error output until it is released (or gives up after a while).
+        let script = "echo early >&2
+            setsid sh -c 'touch left; n=0
+                while [ ! -e release ] && [ $n -lt 6000 ]; do sleep 0.01; n=$((n+1)); done
+                echo late >&2' &
+            while [ ! -e left ]; do sleep 0.01; done";
+        let spec = ProcessSpec::new("/bin/sh", directory.path()).args(["-c", script]);
+        let (process, _stdin, _stdout) = Process::start(&spec).unwrap();
+        assert_eq!(
+            process.wait(Duration::from_secs(30)),
+            Some(TaskOutcome::Exited(0))
+        );
+        process.kill();
+        let held = process.stderr_tail(Duration::from_millis(50));
+        assert!(!held.contains(&"late".to_owned()), "{held:?}");
+        std::fs::write(directory.path().join("release"), "").unwrap();
+        assert_eq!(
+            process.stderr_tail(Duration::from_secs(30)),
+            ["early", "late"]
+        );
     }
 
     #[test]

@@ -88,6 +88,7 @@ pub struct CommandDefinition {
     pub(crate) handler: CommandHandler,
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
+    pub(crate) requires_arguments: bool,
 }
 impl CommandDefinition {
     /// Defines a command that is available unless a predicate is added.
@@ -102,7 +103,14 @@ impl CommandDefinition {
             handler: Rc::new(handler),
             availability: None,
             choices: None,
+            requires_arguments: false,
         }
+    }
+    /// Says that the command fails without arguments, so a control that
+    /// runs commands by name alone must not offer to run it bare.
+    pub fn requires_arguments(mut self) -> Self {
+        self.requires_arguments = true;
+        self
     }
     /// Adds a cheap, side-effect-free availability check.
     pub fn available_when(
@@ -130,4 +138,5 @@ pub(crate) struct RegisteredCommand {
     pub(crate) handler: CommandHandler,
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
+    pub(crate) requires_arguments: bool,
 }

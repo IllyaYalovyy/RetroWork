@@ -10,6 +10,7 @@ mod dialog_view;
 mod discard;
 mod find;
 mod lines;
+mod palette;
 mod paths;
 mod recovery;
 mod render;
@@ -19,6 +20,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
     rc::Rc,
+    time::Duration,
 };
 
 use futures::StreamExt as _;
@@ -41,7 +43,7 @@ use gpui::{
 use retrowork_platform::{
     CommandId, DockLayout, FocusTarget, InputModel, MenuId, Platform, PropertyModel, Setting,
     TableModel, TextLine, TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewTarget,
+    ViewTarget, core::COMMAND_EXIT,
 };
 use serde_json::Value;
 
@@ -49,6 +51,10 @@ use crate::{
     semantics::{Probe, Role, SharedFrame, UiSnapshot},
     theme::{self, ThemeChoice, *},
 };
+
+/// The longest a quit waits for a save of the session that is still running,
+/// unless the user asks to quit again.
+const QUIT_FLUSH_LIMIT: Duration = Duration::from_secs(600);
 
 /// Key context of the workbench root. Module key bindings are bound in it.
 pub const KEY_CONTEXT: &str = "Workbench";
@@ -196,6 +202,11 @@ pub struct Workbench {
     /// A modal dialog owns input until it has finished closing.
     dialog_open: bool,
     open_menu: Option<MenuId>,
+    /// What had the keyboard when the open menu was opened.
+    focus_before_menu: Option<FocusHandle>,
+    /// Where the command now running from a menu should find the keyboard
+    /// again, if it opens the command palette.
+    return_focus: Option<FocusHandle>,
     context_menu: Option<context_menu::ShownContextMenu>,
     /// The tree or list whose selected item the menu key acts on while the
     /// editor does not have the keyboard: the one the user pointed at last.
@@ -363,7 +374,9 @@ impl Workbench {
         window.on_window_should_close(cx, move |window, cx| {
             owner
                 .update(cx, |this, cx| {
-                    if !this.dialog_open && this.path_prompt.is_none() {
+                    if this.shutdown.is_some() {
+                        this.begin_quit(cx);
+                    } else if !this.dialog_open && this.path_prompt.is_none() {
                         this.platform.shell_mut().request_quit();
                         this.after_change(window, cx);
                     }
@@ -398,6 +411,8 @@ impl Workbench {
             path_prompt: None,
             dialog_open: false,
             open_menu: None,
+            focus_before_menu: None,
+            return_focus: None,
             context_menu: None,
             menu_target: None,
             filter_input,
@@ -457,12 +472,17 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.shutdown.is_some() {
+            // Only a repeated request to quit is still heard.
+            if command.as_str() == COMMAND_EXIT {
+                self.begin_quit(cx);
+            }
             return;
         }
-        self.open_menu = None;
+        self.return_focus = (self.open_menu.take()).and_then(|_| self.focus_before_menu.take());
         // A failure is already reported in Output, status and trace.
         let _ = self.platform.execute(command, args);
         self.after_change(window, cx);
+        self.return_focus = None;
     }
 
     /// Routes view input to its provider and refreshes the window. Returns
@@ -592,10 +612,17 @@ impl Workbench {
         }
     }
 
-    /// Stops accepting input and waits up to ten seconds, which a busy disk
-    /// may need, for persistence before asking GPUI to quit.
+    /// Stops accepting input and waits for persistence before asking GPUI to
+    /// quit. A failed write ends the wait at once. One still in progress is
+    /// waited for, up to [`QUIT_FLUSH_LIMIT`]: a busy disk can hold a save for
+    /// many seconds, and giving up loses the latest session. Meanwhile the
+    /// status says so, and calling this again, as Exit, its shortcut and the
+    /// window's close button then do, quits without waiting. Each way out is
+    /// traced as `workbench.quit`.
     fn begin_quit(&mut self, cx: &mut Context<Self>) {
         if self.shutdown.is_some() {
+            self.record_quit("without waiting");
+            cx.quit();
             return;
         }
         if let Some(reason) = self.platform.shell().close_blocker() {
@@ -604,18 +631,32 @@ impl Workbench {
             return;
         }
         let persistence = self.platform.begin_shutdown();
-        self.shutdown = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .spawn(async move {
-                    if let Some(writer) = persistence
-                        && let Err(error) = writer.shutdown(std::time::Duration::from_secs(10))
-                    {
-                        eprintln!("State flush failed: {error}");
-                    }
-                })
-                .await;
+        (self.platform.shell_mut())
+            .set_status("Saving the session; quit again to exit without waiting");
+        cx.notify();
+        // The wait blocks for as long as the disk does, so it has a thread of
+        // its own. Were the thread not started, the wait would end at once.
+        let (finished, wait) = futures::channel::oneshot::channel();
+        let _ = std::thread::Builder::new()
+            .name("quit-flush".into())
+            .spawn(move || {
+                let result = persistence.map_or(Ok(()), |writer| writer.shutdown(QUIT_FLUSH_LIMIT));
+                if let Err(error) = &result {
+                    eprintln!("State flush failed: {error}");
+                }
+                let _ = finished.send(result.is_ok());
+            });
+        self.shutdown = Some(cx.spawn(async move |this, cx| {
+            let saved = wait.await.unwrap_or(false);
+            let outcome = if saved { "saved" } else { "not saved" };
+            let _ = this.update(cx, |this, _| this.record_quit(outcome));
             cx.update(|cx| cx.quit());
         }));
+    }
+
+    /// Traces how the wait for persistence ended.
+    fn record_quit(&mut self, outcome: &str) {
+        (self.platform.shell_mut().trace_mut()).record("workbench.quit", outcome);
     }
 
     /// Sets the component library's theme from the theme setting, when the
@@ -641,7 +682,10 @@ impl Workbench {
             return;
         }
         if self.platform.shell().quit_requested() {
-            self.begin_quit(cx);
+            // Only the user's own repeated request ends a wait under way.
+            if self.shutdown.is_none() {
+                self.begin_quit(cx);
+            }
             return;
         }
         if let Some(request) = self.platform.shell_mut().take_path_request() {
@@ -670,6 +714,13 @@ impl Workbench {
             self.focus_requested_frame = Some(self.frame.borrow().frame);
         }
         match focus_request {
+            // The palette is modal: whatever else is pending waits for it
+            // to close.
+            Some(FocusTarget::CommandPalette) => {
+                self.show_palette(window, cx);
+                cx.notify();
+                return;
+            }
             Some(FocusTarget::DocumentFilter) => {
                 self.filter_input
                     .update(cx, |input, cx| input.focus(window, cx));

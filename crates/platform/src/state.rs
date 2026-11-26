@@ -95,6 +95,7 @@ pub enum LoadOutcome<T = PersistedState> {
 pub struct StateStore {
     path: PathBuf,
     read_only: bool,
+    before_save: Option<Box<dyn Fn() + Send>>,
 }
 
 impl StateStore {
@@ -103,7 +104,15 @@ impl StateStore {
         Self {
             path: path.into(),
             read_only: false,
+            before_save: None,
         }
+    }
+
+    /// Runs `hook` on the saving thread ahead of every save, so that a test
+    /// can hold a save as a stalled disk would.
+    pub fn before_save(mut self, hook: impl Fn() + Send + 'static) -> Self {
+        self.before_save = Some(Box::new(hook));
+        self
     }
 
     /// The file this store reads and replaces.
@@ -190,6 +199,9 @@ impl StateStore {
         if self.read_only {
             return Ok(false);
         }
+        if let Some(hook) = &self.before_save {
+            hook();
+        }
         let directory = self
             .path
             .parent()
@@ -262,6 +274,20 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_save_hook_runs_before_each_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let (seen, saves) = std::sync::mpsc::channel();
+        let watched = path.clone();
+        let store =
+            StateStore::new(&path).before_save(move || seen.send(watched.exists()).unwrap());
+        store.save(&sample()).unwrap();
+        store.save(&sample()).unwrap();
+        // Before the first save there is no file yet, before the second there is.
+        assert_eq!(saves.try_iter().collect::<Vec<_>>(), [false, true]);
+    }
 
     fn sample() -> PersistedState {
         PersistedState {

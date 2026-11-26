@@ -23,9 +23,9 @@ use std::{
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     DocumentFactory, DocumentKind, FilterModel, FocusTarget, MenuId, Module, ModuleId,
-    ModuleManifest, OpenedDocument, PropertyModel, Shell, TableColumn, TableModel, TableRow, Tone,
-    TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
-    core::MENU_VIEW,
+    ModuleManifest, OpenedDocument, PropertyModel, ServiceAccess, Shell, TableColumn, TableModel,
+    TableRow, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewProvider, core::MENU_VIEW,
 };
 use semver::Version;
 use serde_json::{Value, json};
@@ -283,9 +283,26 @@ impl LogWorkspace {
             .and_then(|document| self.document(&document.resource))
     }
 
-    fn require_active(&self, shell: &Shell) -> Result<Rc<LogDocument>, CommandError> {
+    /// The log shown in the active centre tab, or an error that says to open
+    /// one, for commands that work on it.
+    pub fn require_active(&self, shell: &Shell) -> Result<Rc<LogDocument>, CommandError> {
         self.active_document(shell)
             .ok_or_else(|| CommandError::failed("no log is open; select one in Sources first"))
+    }
+
+    /// The availability rule of a command that works on the active log: it is
+    /// refused, with the reason of [`Self::require_active`], while the active
+    /// tab is not a log.
+    pub fn needs_active_log(
+        self: &Rc<Self>,
+    ) -> impl Fn(&Shell, &ServiceAccess<'_>, Option<&Value>) -> Result<(), String> + 'static {
+        let workspace = Rc::clone(self);
+        move |shell, _, _| {
+            workspace
+                .require_active(shell)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        }
     }
 
     fn source(&self, id: &str) -> Option<LogSource> {
@@ -665,8 +682,9 @@ impl Module for LogsModule {
 
         cx.menu(MenuId::literal(MENU_FILTERS), "Filters", 150)?;
 
-        // Available only while a log is active, so the shortcut, which other
-        // modules share, goes to them when it is not.
+        // Commands on the active log are available only while there is one.
+        // Focus Filter's shortcut, which other modules share, then goes to
+        // them.
         cx.register_command(
             CommandDefinition::new(CommandId::literal(COMMAND_FILTER_FOCUS), "Focus Filter", {
                 let workspace = Rc::clone(&workspace);
@@ -677,15 +695,7 @@ impl Module for LogsModule {
                     Ok(())
                 }
             })
-            .available_when({
-                let workspace = Rc::clone(&workspace);
-                move |shell, _, _| {
-                    workspace
-                        .require_active(shell)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
-                }
-            }),
+            .available_when(workspace.needs_active_log()),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_VIEW),
@@ -697,26 +707,37 @@ impl Module for LogsModule {
         )?;
         cx.key_binding("ctrl-f", CommandId::literal(COMMAND_FILTER_FOCUS), None)?;
 
-        cx.command(CommandId::literal(COMMAND_FILTER_SET), "Set Filter", {
-            let workspace = Rc::clone(&workspace);
-            move |cx| {
-                let query = cx.string_arg("query")?.to_owned();
-                let document = workspace.require_active(cx.shell)?;
-                document.set_filter(&query);
-                cx.shell.set_status(document.summary());
-                Ok(())
-            }
-        })?;
+        let filtered = Rc::clone(&workspace);
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_FILTER_SET),
+                "Set Filter",
+                move |cx| {
+                    let query = cx.string_arg("query")?.to_owned();
+                    let document = filtered.require_active(cx.shell)?;
+                    document.set_filter(&query);
+                    cx.shell.set_status(document.summary());
+                    Ok(())
+                },
+            )
+            .requires_arguments()
+            .available_when(workspace.needs_active_log()),
+        )?;
 
-        cx.command(CommandId::literal(COMMAND_FILTER_CLEAR), "Clear Filter", {
-            let workspace = Rc::clone(&workspace);
-            move |cx| {
-                let document = workspace.require_active(cx.shell)?;
-                document.set_filter("");
-                cx.shell.set_status(document.summary());
-                Ok(())
-            }
-        })?;
+        let cleared = Rc::clone(&workspace);
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_FILTER_CLEAR),
+                "Clear Filter",
+                move |cx| {
+                    let document = cleared.require_active(cx.shell)?;
+                    document.set_filter("");
+                    cx.shell.set_status(document.summary());
+                    Ok(())
+                },
+            )
+            .available_when(workspace.needs_active_log()),
+        )?;
         cx.menu_item(
             MenuId::literal(MENU_FILTERS),
             "clear",
@@ -738,22 +759,27 @@ impl Module for LogsModule {
             None,
         )?;
 
-        cx.command(CommandId::literal(COMMAND_RELOAD), "Reload Log", {
-            let workspace = Rc::clone(&workspace);
-            move |cx| {
-                let document = workspace.require_active(cx.shell)?;
-                let records = read_records(document.source())?;
-                let message = format!(
-                    "Reloaded {} ({} records)",
-                    document.source().title,
-                    records.len()
-                );
-                document.set_records(records);
-                cx.shell.output().append(&message, Tone::Normal);
-                cx.shell.set_status(message);
-                Ok(())
-            }
-        })?;
+        let reloaded = Rc::clone(&workspace);
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_RELOAD),
+                "Reload Log",
+                move |cx| {
+                    let document = reloaded.require_active(cx.shell)?;
+                    let records = read_records(document.source())?;
+                    let message = format!(
+                        "Reloaded {} ({} records)",
+                        document.source().title,
+                        records.len()
+                    );
+                    document.set_records(records);
+                    cx.shell.output().append(&message, Tone::Normal);
+                    cx.shell.set_status(message);
+                    Ok(())
+                },
+            )
+            .available_when(workspace.needs_active_log()),
+        )?;
         cx.menu_item(
             MenuId::literal(MENU_VIEW),
             "reload-log",

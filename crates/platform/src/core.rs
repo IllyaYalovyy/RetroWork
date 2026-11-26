@@ -14,7 +14,7 @@ use crate::{
     model::{TextModel, Tone, ViewContent, ViewProvider},
     module::{ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleState},
     settings::{Setting, SettingDefinition},
-    shell::{OutputLog, Shell},
+    shell::{FocusTarget, OutputLog, Shell},
 };
 
 /// Id of the core module. Its commands may be referenced by any module
@@ -33,6 +33,8 @@ pub const MENU_HELP: &str = "help";
 /// Id of the Output view in the bottom dock.
 pub const VIEW_OUTPUT: &str = "output";
 
+/// Opens the command palette (View > Command Palette…, Ctrl+Shift+P).
+pub const COMMAND_PALETTE: &str = "workbench.command-palette";
 /// Asks the front end to quit (File > Exit, Ctrl+Q).
 pub const COMMAND_EXIT: &str = "workbench.exit";
 /// Closes the active document (File > Close, Ctrl+W).
@@ -106,6 +108,24 @@ impl Module for CoreModule {
             0,
             Rc::new(OutputView(Rc::clone(&self.output))),
         )?;
+
+        cx.command(
+            CommandId::literal(COMMAND_PALETTE),
+            "Command Palette",
+            |cx| {
+                cx.shell.request_focus(FocusTarget::CommandPalette);
+                Ok(())
+            },
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_VIEW),
+            "command-palette",
+            "Command Palette…",
+            CommandId::literal(COMMAND_PALETTE),
+            None,
+            0,
+        )?;
+        cx.key_binding("ctrl-shift-p", CommandId::literal(COMMAND_PALETTE), None)?;
 
         cx.command(CommandId::literal(COMMAND_EXIT), "Exit", |cx| {
             cx.shell.request_quit();

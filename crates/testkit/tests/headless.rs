@@ -8,7 +8,16 @@
 //!
 //! The scenarios are the same functions the end-to-end runner executes.
 
-use std::{fs, path::Path, rc::Rc, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use gpui::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, KeyUpEvent, Keystroke, Modifiers,
@@ -18,9 +27,9 @@ use gpui::{
 use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, MenuId, Module, ModuleManifest,
-    Package, Platform, PropertyModel, Shell, Tone, TraceEvent, ViewContent, ViewId, ViewLocation,
-    ViewProvider,
+    ActivationContext, ActivationError, CommandId, Dependency, LoadOutcome, MenuId, Module,
+    ModuleManifest, Package, Platform, PropertyModel, Shell, StateStore, Tone, TraceEvent,
+    ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{COMMAND_CLEAR_OUTPUT, MENU_TOOLS, VIEW_OUTPUT},
 };
 use retrowork_testkit::{
@@ -520,6 +529,99 @@ fn exit_shortcut_requests_quit(cx: &mut TestAppContext) {
     assert!(!quit_requested(&driver));
     driver.key("ctrl-q").unwrap();
     assert!(quit_requested(&driver));
+}
+
+/// The status while a quit waits for the session to be saved.
+const SAVING: &str = "Saving the session; quit again to exit without waiting";
+
+/// A window whose session saves wait while the returned flag is set, as on a
+/// stalled disk, and the file they write.
+fn held_window(
+    cx: &mut TestAppContext,
+    folder: &Path,
+) -> (Headless, Arc<AtomicBool>, std::path::PathBuf) {
+    let file = folder.join("state.json");
+    let held = Arc::new(AtomicBool::new(false));
+    let waits = Arc::clone(&held);
+    let store = StateStore::new(&file).before_save(move || {
+        while waits.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let platform = Platform::builder().state_store(store).build();
+    (Headless::launch(cx, platform), held, file)
+}
+
+/// Changes the session while saves are held, quits with `input` and checks
+/// that the window says it is saving and keeps waiting. Returns the trace
+/// mark taken before the quit.
+fn quit_while_saves_are_held(
+    window: &mut Headless,
+    held: &AtomicBool,
+    input: impl FnOnce(&mut Headless),
+) -> u64 {
+    held.store(true, Ordering::Release);
+    Ui::new(window).press("ctrl-b").unwrap();
+    let mark = Ui::new(window).trace_mark().unwrap();
+    input(window);
+    let mut ui = Ui::new(window);
+    ui.expect_text("status.message", SAVING).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    ui.expect_no_trace(mark, "workbench.quit").unwrap();
+    mark
+}
+
+#[gpui::test]
+fn a_quit_waits_for_a_slow_save_and_keeps_the_latest_session(cx: &mut TestAppContext) {
+    // The save and the wait for it run on their own threads.
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let (mut window, held, file) = held_window(cx, folder.path());
+    let mark = quit_while_saves_are_held(&mut window, &held, |window| {
+        window.key("ctrl-q").unwrap();
+    });
+    held.store(false, Ordering::Release);
+    Ui::new(&mut window)
+        .expect_trace(mark, &[("workbench.quit", "saved")])
+        .unwrap();
+    let LoadOutcome::Loaded(state) = StateStore::new(&file).load().unwrap() else {
+        panic!("no session was saved");
+    };
+    assert_eq!(state.layout.unwrap()["left"]["visible"], false);
+}
+
+/// A way the user asks the window to quit.
+type Quit = fn(&mut Headless);
+
+#[gpui::test]
+fn quitting_again_ends_the_wait_for_a_stalled_save(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let shortcut: Quit = |window| window.key("ctrl-q").unwrap();
+    let menu: Quit = |window| {
+        let mut ui = Ui::new(window);
+        ui.click("menu.file").unwrap();
+        ui.click("menu.file.exit").unwrap();
+    };
+    let close_button: Quit = |window| {
+        assert!(!window.events().simulate_close(), "the window must stay");
+        window.frame();
+    };
+    for (first, second) in [
+        (shortcut, menu),
+        (menu, close_button),
+        (close_button, shortcut),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut window, held, _) = held_window(cx, folder.path());
+        // Without a second request the wait goes on; the helper checks that.
+        let mark = quit_while_saves_are_held(&mut window, &held, first);
+        second(&mut window);
+        Ui::new(&mut window)
+            .expect_trace(mark, &[("workbench.quit", "without waiting")])
+            .unwrap();
+        // Lets the held save and its waiting thread finish.
+        held.store(false, Ordering::Release);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1990,12 +2092,24 @@ fn dropped_input_fails_the_file_finder_workflow(cx: &mut TestAppContext) {
 /// A window with the editor, Projects and Cargo, and a copy of the
 /// `workspace` fixture in `folder` already open.
 fn cargo_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    configured_cargo_window(cx, folder, "")
+}
+
+/// [`cargo_window`] with `configurations` added to the project's shared file.
+fn configured_cargo_window(
+    cx: &mut TestAppContext,
+    folder: &Path,
+    configurations: &str,
+) -> Headless {
     let fixture = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/projects/workspace"
     ));
     let workspace = folder.join("workspace");
     copy_dir(fixture, &workspace);
+    let shared = workspace.join(".retrowork/project.toml");
+    let written = fs::read_to_string(&shared).unwrap() + configurations;
+    fs::write(&shared, written).unwrap();
     let mut platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
@@ -2018,6 +2132,58 @@ fn cargo_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
         platform.pump();
     }
     Headless::launch(cx, platform)
+}
+
+/// A run configuration may be named like the id of the built-in "Selected
+/// target" choice; the palette must still tell their rows apart.
+#[gpui::test]
+fn palette_rows_stay_distinct_for_a_configuration_named_like_a_choice(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut window = configured_cargo_window(
+        cx,
+        folder.path(),
+        "\n[[run]]\nname = \"selected-target\"\nunit = \"app\"\ntarget = \"bin:app\"\n",
+    );
+    let mut ui = Ui::new(&mut window);
+    ui.allowing(Duration::from_secs(600), |ui| {
+        ui.expect_text(scenarios::RUN_SELECTOR, "Selected target")
+    })
+    .unwrap();
+    let built_in = "palette.item.projects.select-run-configuration~selected-target";
+    let configured = "palette.item.projects.select-run-configuration#1";
+    for (row, label, selected) in [
+        (configured, "selected-target", "selected-target"),
+        (built_in, "Selected target", "Selected target"),
+    ] {
+        ui.press("ctrl-shift-p").unwrap();
+        ui.type_text("run configuration").unwrap();
+        // Each snapshot is validated, so duplicate row ids fail here.
+        for (row, label) in [
+            (built_in, "Selected target"),
+            (configured, "selected-target"),
+        ] {
+            let path = format!("Run › Run Configuration: {label}");
+            ui.wait_for(&path, |snapshot| {
+                snapshot.find(row).is_some_and(|node| node.label == path)
+            })
+            .unwrap();
+        }
+        let mark = ui.trace_mark().unwrap();
+        ui.click(row).unwrap();
+        ui.expect_trace(
+            mark,
+            &[
+                ("ui.activate", row),
+                (
+                    "configuration.selected",
+                    &format!("Run configuration: {label}"),
+                ),
+            ],
+        )
+        .unwrap();
+        ui.expect_text(scenarios::RUN_SELECTOR, selected).unwrap();
+    }
 }
 
 #[gpui::test]
@@ -2276,6 +2442,75 @@ fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppCo
     let mut ui = Ui::new(&mut driver);
     ui.expect_text_contains("doc.source", "one two").unwrap();
     scenarios::find_and_replace_in_active_source(&mut ui).unwrap();
+}
+
+/// A window with an editable source named `main.rs` in `folder`.
+fn palette_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    let path = folder.join("main.rs");
+    fs::write(&path, "fn main() {}\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    Ui::new(&mut driver)
+        .expect_text_contains("doc.source", "fn main()")
+        .unwrap();
+    driver
+}
+
+#[gpui::test]
+fn command_palette_runs_commands_by_keyboard_and_pointer(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let mut driver = palette_window(cx, directory.path());
+    if let Err(error) = scenarios::run_commands_from_the_palette(&mut Ui::new(&mut driver)) {
+        panic!("the command palette workflow failed: {error}");
+    }
+}
+
+#[gpui::test]
+fn dropped_input_fails_the_command_palette(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    for (fault, expected) in [
+        (Fault::DropKeyboard, "`palette.query`"),
+        (Fault::DropTypedText, "`palette.query`"),
+        (Fault::DropPointer, "palette.item.editor.duplicate-line"),
+        // One row lower: another entry, or none, takes the click.
+        (
+            Fault::MisaimPointer { dx: 0., dy: 32. },
+            "palette.item.editor.duplicate-line",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut driver = palette_window(cx, directory.path());
+        scenarios::prepare_line_source(&mut Ui::new(&mut driver)).unwrap();
+        let mut broken = Sabotage::new(&mut driver, fault, Duration::from_millis(20));
+        expect_failure(
+            scenarios::pick_palette_rows(&mut Ui::new(&mut broken)),
+            expected,
+        );
+    }
+}
+
+#[gpui::test]
+fn command_palette_lists_every_registered_command(cx: &mut TestAppContext) {
+    let packages = sample_packages();
+    let platform = demo_platform(packages.path(), None);
+    let registered: Vec<_> = (platform.contributions().commands())
+        .map(|spec| spec.id.clone())
+        .collect();
+    let listed = platform.palette_commands();
+    for command in &registered {
+        assert!(
+            listed.iter().any(|entry| &entry.command == command),
+            "{command} is not listed"
+        );
+    }
+    let ids: std::collections::BTreeSet<_> = listed.iter().map(|entry| &entry.id).collect();
+    assert_eq!(ids.len(), listed.len(), "entry ids must be unique");
+    let total = listed.len();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.press("ctrl-shift-p").unwrap();
+    ui.expect_text("palette.count", &format!("{total} of {total} commands"))
+        .unwrap();
 }
 
 #[gpui::test]

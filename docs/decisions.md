@@ -592,6 +592,33 @@ No library or tool was added. The choices, with what was reused:
   precedence; unbinding the component's keys one by one would need a list that
   follows its releases.
 
+## Command palette
+
+No library was added. The palette uses the `command` module of gpui-component
+0.10.0, already a dependency through GPUI Kit, and Nucleo, already used by the
+File Finder. The Nucleo version moved to the workspace's dependencies so that
+the platform and the File Finder share it.
+
+- **The library's `Command` list and `Dialog` are the palette.** They give the
+  search field, keyboard navigation, scrolling, hover and click, and a modal
+  layer that returns the keyboard when it closes.
+- **The list's own filtering is off.** It matches substrings only.
+  `matching_commands` ranks with Nucleo's synchronous matcher and the same
+  case and normalization rules as the File Finder. The File Finder's
+  background worker is not shared: it indexes files, and a few hundred short
+  names are matched within one frame.
+- **Matching is in the platform.** It needs no toolkit there, and it is tested
+  and measured for coverage with the registry it reads.
+- **Unavailable entries are not `CommandItem::disabled`.** The component moves
+  its highlight past disabled items, so Enter on the best match of a query
+  would run a weaker one. The rows are drawn muted with the reason, can be
+  highlighted, and the workbench refuses to run them.
+- **Escape is handled before the list.** The component's Escape first clears
+  the query and closes only on a second press; the palette closes at once.
+- **Rows are custom content.** The component shows a shortcut only for a GPUI
+  action bound to a key and has no place for a reason, while RetroWork's
+  shortcuts and availability come from the command registry.
+
 ## Context menus
 
 No library or tool was added. The menus use the `menu` module of

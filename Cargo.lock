@@ -6093,6 +6093,7 @@ name = "retrowork-platform"
 version = "0.1.0"
 dependencies = [
  "notify",
+ "nucleo",
  "regex",
  "regex-automata",
  "ropey",

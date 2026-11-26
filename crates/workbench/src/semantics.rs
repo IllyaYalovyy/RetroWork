@@ -31,6 +31,9 @@
 //! | `doc.caret` | the caret of the active source, as the editor last laid it out |
 //! | `context.<context>` | the open context menu: `editor`, `tree.<view>` or `list.<view>` |
 //! | `context.<context>.<item>` | item of the open context menu |
+//! | `palette.query` | search field of the command palette; value is its text |
+//! | `palette.item.<entry>` | row of the command palette: label is the menu path, value the shortcut, selected while highlighted |
+//! | `palette.count`, `palette.empty` | count of matching commands; hint shown when none match |
 //! | `doc.find.query`, `doc.find.replacement` | search and replacement fields of a source's bar; value is the text |
 //! | `doc.find.case`, `.word`, `.regex` | option toggles of the bar; selected while on |
 //! | `doc.find.previous`, `.next`, `.replace`, `.replace-all`, `.close` | buttons of the bar |

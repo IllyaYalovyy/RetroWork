@@ -102,6 +102,19 @@ Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
 line.
 
+`Ctrl+Shift+P` (View > Command Palette…) lists every command with its menu
+path and shortcut. Type a few letters to narrow the list: they match in order,
+words match in any order, and capitals make the match case sensitive. `Up` and
+`Down` move the highlight, and `Enter` or a click runs the entry where you
+were, with the same document, selection and cursor. A command that cannot run
+now is shown muted with the reason and stays open if you try it. A command
+with choices, such as a build configuration or a recent project, has one entry
+for each choice, and so does each other set of arguments a control or shortcut
+runs a command with. `Escape` or a click outside closes the palette and gives the
+keyboard back. Only registered commands are listed: the editor's own keys,
+such as undo and select all, are not. A command without an availability rule is
+listed as ready and says why it did nothing, as from its menu.
+
 Right-click for the actions that apply where you click. A node in Projects
 offers Open (for files and targets with a source), Build, Run, Test and Close
 Project; a test in *Test Results* offers Rerun Tests and Rerun Failed Tests; a
