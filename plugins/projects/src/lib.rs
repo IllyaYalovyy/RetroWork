@@ -21,6 +21,10 @@
 //!   result, captured output and reported source location, and **Rerun
 //!   Tests** and **Rerun Failed Tests** (Run menu), which repeat that run's
 //!   project scope and options for the chosen tests;
+//! - context menus: **Open** (the selected file or target source), **Build**,
+//!   **Run**, **Test** and **Close Project** on Projects nodes, and **Rerun
+//!   Tests** and **Rerun Failed Tests** on Test Results nodes. The workbench
+//!   selects the node under the pointer first, so they act on it;
 //! - the [`ProjectRegistry`] service that build-tool plugins register a
 //!   [`ProjectProvider`] with.
 //!
@@ -61,9 +65,9 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, Dependency, MenuId, Module, ModuleId, ModuleManifest, SessionState, Settings, Shell,
-    TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode,
-    ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, SessionState,
+    Settings, Shell, TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint, Tone,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
     core::MENU_FILE,
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
@@ -97,6 +101,8 @@ pub const COMMAND_IMPORT: &str = "projects.import";
 /// Opens the recent project in the `directory` argument, or removes it from
 /// the list when it is no longer a project.
 pub const COMMAND_OPEN_RECENT: &str = "projects.open-recent";
+/// Opens the file or target source selected in Projects in the editor.
+pub const COMMAND_OPEN_ITEM: &str = "projects.open-item";
 /// Closes the selected project without deleting files.
 pub const COMMAND_CLOSE: &str = "projects.close";
 /// Builds the selected scope.
@@ -468,6 +474,43 @@ impl ProjectWorkspace {
     }
 }
 
+impl ProjectWorkspace {
+    /// The file that the item selected in Projects opens: a file of the
+    /// active project's folders, or the source of a target.
+    fn selected_source(&self) -> Result<PathBuf, String> {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let local = (session.selected.as_deref())
+            .and_then(|node| node.split_once('/'))
+            .map(|(_, local)| local)
+            .ok_or("Select a file in Projects")?;
+        let project = &session
+            .current
+            .as_ref()
+            .ok_or("No project is open")?
+            .project;
+        session
+            .navigation
+            .leaf(local)
+            .or_else(|| {
+                project.units.iter().find_map(|unit| {
+                    unit.targets
+                        .iter()
+                        .find(|target| target_node(&unit.id, target) == local)
+                        .and_then(|target| target.source.clone())
+                })
+            })
+            .ok_or_else(|| "The selected item is not a file".into())
+    }
+
+    /// Opens the item selected in Projects in the editor.
+    fn open_selected(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let file = self.selected_source().map_err(CommandError::Failed)?;
+        retrowork_editor::open_source(cx.shell, &file, TextPoint::default());
+        Ok(())
+    }
+}
+
 /// What the runner thread sends to the UI thread.
 enum Update {
     Output {
@@ -606,6 +649,35 @@ impl Module for ProjectsModule {
             None,
             2,
         )?;
+        let project_items = MenuContext::TreeNode(ViewId::literal(VIEW_TREE));
+        cx.context_menu_item(
+            project_items.clone(),
+            "close-project",
+            "Close Project",
+            CommandId::literal(COMMAND_CLOSE),
+            None,
+            40,
+        )?;
+        let opened = Rc::clone(&workspace);
+        cx.register_command(
+            CommandDefinition::new(CommandId::literal(COMMAND_OPEN_ITEM), "Open", move |cx| {
+                opened.open_selected(cx)
+            })
+            .available_when(|_, services, _| {
+                (services.get::<ProjectWorkspace>())
+                    .ok_or("project service unavailable")?
+                    .selected_source()
+                    .map(drop)
+            }),
+        )?;
+        cx.context_menu_item(
+            project_items.clone(),
+            "open",
+            "Open",
+            CommandId::literal(COMMAND_OPEN_ITEM),
+            None,
+            0,
+        )?;
 
         cx.menu(MenuId::literal(MENU_RUN), "Run", 160)?;
         let actions = [
@@ -650,6 +722,14 @@ impl Module for ProjectsModule {
                 None,
                 40 + order,
             )?;
+            cx.context_menu_item(
+                project_items.clone(),
+                item,
+                title,
+                CommandId::literal(command),
+                None,
+                10 + order,
+            )?;
             cx.key_binding(key, CommandId::literal(command), None)?;
         }
         let reruns = [
@@ -686,6 +766,14 @@ impl Module for ProjectsModule {
             )?;
             cx.menu_item(
                 MenuId::literal(MENU_RUN),
+                item,
+                title,
+                CommandId::literal(command),
+                None,
+                order,
+            )?;
+            cx.context_menu_item(
+                MenuContext::TreeNode(ViewId::literal(VIEW_TESTS)),
                 item,
                 title,
                 CommandId::literal(command),

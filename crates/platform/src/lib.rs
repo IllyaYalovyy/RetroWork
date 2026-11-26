@@ -6,8 +6,9 @@
 //!   document kinds ([`id`]).
 //! - **Modules**: manifests, dependency validation and transactional
 //!   activation ([`module`], [`resolve`], [`activation`]).
-//! - **Contributions**: commands, menus, toolbar items, key bindings, docked
-//!   views, document factories and extension points ([`contribution`]).
+//! - **Contributions**: commands, menus, context menus, toolbar items, key
+//!   bindings, docked views, document factories and extension points
+//!   ([`contribution`]).
 //! - **View models**: tree, table, text and property content with user events
 //!   ([`model`]).
 //! - **Shell state**: open documents, active views, status, output, event
@@ -25,6 +26,7 @@
 //! |---|---|
 //! | An action | [`ActivationContext::command`] |
 //! | A menu, menu item, toolbar button, shortcut | [`ActivationContext::menu`], [`ActivationContext::menu_item`], [`ActivationContext::toolbar_item`], [`ActivationContext::key_binding`] |
+//! | An item in the context menu of the editor, a tree node or a list row | [`ActivationContext::context_menu_item`] with a [`MenuContext`] |
 //! | A docked panel | [`ActivationContext::view`] with a [`ViewProvider`] |
 //! | A document type for the centre area | [`ActivationContext::document_factory`] |
 //! | Following open documents as they change | [`ActivationContext::observe_documents`] |
@@ -69,8 +71,9 @@ pub mod text_search;
 pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
 pub use command::{Choice, CommandContext, CommandDefinition, CommandError, CommandSpec};
 pub use contribution::{
-    Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord, MenuItem, MenuSpec,
-    OpenedDocument, SessionState, ToolbarItem, ViewLocation, ViewSpec,
+    ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
+    MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, ToolbarItem, ViewLocation,
+    ViewSpec,
 };
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};

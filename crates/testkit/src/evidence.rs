@@ -221,6 +221,28 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "session-restore",
     },
+    Subject {
+        scenario: "context-menus",
+        control: "misaimed-pointer-in-context-menus",
+        checkpoints: &[
+            "project-menu",
+            "pointed-package-tested",
+            "selected-package-built",
+            "file-opened",
+            "test-menu-by-keyboard",
+            "server-restarted",
+            "editor-menu",
+            "pasted-at-pointer",
+            "definition-by-context-menu",
+            "navigation-by-context-menu",
+            "assistance-by-context-menu",
+            "clicked-word-inside-selection",
+            "rename-undone-by-context-menu",
+            "project-closed",
+            "final",
+        ],
+        prefix: "context-menus",
+    },
 ];
 
 /// The scenarios of [`SUBJECTS`] whose files are exported for review.
@@ -228,7 +250,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &["find-replace-and-go-to-line", "line-editing-and-brackets"];
+pub const UNDER_REVIEW: &[&str] = &["context-menus"];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

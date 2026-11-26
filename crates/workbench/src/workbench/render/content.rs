@@ -1,6 +1,7 @@
 //! Native and built-in view content.
 
 use super::*;
+use retrowork_platform::MenuContext;
 
 impl Workbench {
     pub(in crate::workbench) fn render_content(
@@ -100,11 +101,16 @@ impl Workbench {
                 )
                 .into_any_element();
         }
+        let context = match &target {
+            ViewTarget::View(view) => Some(MenuContext::TreeNode(view.clone())),
+            ViewTarget::Document(_) => None,
+        };
         let rows = nodes.into_iter().map(|(depth, node)| {
             let selected = model.selected.as_deref() == Some(node.id.as_str());
             let element_id = format!("{prefix}.node.{}", node.id);
             let (node_id, is_folder) = (node.id.clone(), node.is_folder);
             let target = target.clone();
+            let clicked = context.clone();
             let marker = match (node.is_folder, node.expanded) {
                 (true, true) => "▾",
                 (true, false) => "▸",
@@ -127,6 +133,9 @@ impl Workbench {
                     }
                 })
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if let Some(context) = &clicked {
+                        this.pointed_at(context, window, cx);
+                    }
                     let event = if is_folder {
                         ViewEvent::TreeToggle(node_id.clone())
                     } else if event.click_count() > 1 {
@@ -136,6 +145,16 @@ impl Workbench {
                     };
                     this.view_event(&target, event, window, cx);
                 }))
+                .when_some(context.clone(), |row, context| {
+                    let node = node.id.clone();
+                    row.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            let select = ViewEvent::TreeSelect(node.clone());
+                            this.right_clicked(context.clone(), select, event.position, window, cx);
+                        }),
+                    )
+                })
                 .child(div().w(px(12.)).flex_none().child(marker))
                 .tooltip({
                     let label = node.label.clone();
@@ -266,6 +285,10 @@ impl Workbench {
                 Rc::new(columns.iter().map(|column| column.width).collect());
             let row_prefix = prefix.clone();
             let scroll = self.list(&prefix).scroll.clone();
+            let context = match &target {
+                ViewTarget::View(view) => Some(MenuContext::ListRow(view.clone())),
+                ViewTarget::Document(_) => None,
+            };
             uniform_list(
                 eid(format!("{prefix}.rows")),
                 rows.len(),
@@ -276,6 +299,7 @@ impl Workbench {
                             let is_selected = selected == Some(index);
                             let element_id = format!("{row_prefix}.row.{index}");
                             let target = target.clone();
+                            let clicked = context.clone();
                             div()
                                 .id(eid(element_id.clone()))
                                 .relative()
@@ -293,6 +317,9 @@ impl Workbench {
                                     }
                                 })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    if let Some(context) = &clicked {
+                                        this.pointed_at(context, window, cx);
+                                    }
                                     this.view_event(
                                         &target,
                                         ViewEvent::RowSelect(index),
@@ -300,6 +327,22 @@ impl Workbench {
                                         cx,
                                     );
                                 }))
+                                .when_some(context.clone(), |row, context| {
+                                    row.on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, window, cx| {
+                                                this.right_clicked(
+                                                    context.clone(),
+                                                    ViewEvent::RowSelect(index),
+                                                    event.position,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    )
+                                })
                                 .children(
                                     row.cells
                                         .iter()

@@ -195,8 +195,9 @@ cursor is.
 
 A Rust crate implementing `retrowork_platform::Module`, compiled into the
 application by adding it to the builder (`apps/demo/src/lib.rs`). It can use
-everything in `ActivationContext`: commands, menus, toolbar items,
-shortcuts, docked views, document factories, services and extension points.
+everything in `ActivationContext`: commands, menus, context menu items,
+toolbar items, shortcuts, docked views, document factories, services and
+extension points.
 It describes content with the platform's view models and never depends on
 GPUI. `plugins/log-stats` is an example built only on public APIs of the
 platform and the Log Explorer.

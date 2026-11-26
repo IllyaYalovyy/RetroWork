@@ -17,8 +17,8 @@ use serde_json::Value;
 use crate::{
     command::{CommandContext, CommandError, CommandSpec},
     contribution::{
-        Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord, MenuItem, MenuSpec,
-        SessionState, ToolbarItem, ViewLocation, ViewSpec,
+        ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
+        MenuContext, MenuItem, MenuSpec, SessionState, ToolbarItem, ViewLocation, ViewSpec,
     },
     core::CORE_MODULE_ID,
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
@@ -305,6 +305,44 @@ impl<'a> ActivationContext<'a> {
         Ok(())
     }
 
+    /// Adds an item that runs `command` with `args` to the context menu of
+    /// `context`. Items are shown by ascending `order`, then id; the
+    /// command's availability rule decides whether the item is enabled.
+    ///
+    /// `id` must be unique within the context. The command, and the view a
+    /// tree or list context names, may belong to this module, the core, or a
+    /// declared dependency; that is checked when activation finishes.
+    pub fn context_menu_item(
+        &mut self,
+        context: MenuContext,
+        id: &str,
+        title: &str,
+        command: CommandId,
+        args: Option<Value>,
+        order: i32,
+    ) -> Result<(), ActivationError> {
+        validate_item_id(id)?;
+        if (self.existing.context_menu_items.iter())
+            .chain(&self.staged.context_menu_items)
+            .any(|item| item.context == context && item.id == id)
+        {
+            return Err(ActivationError::new(format!(
+                "context menu `{}` already has an item `{id}`",
+                context.name()
+            )));
+        }
+        self.staged.context_menu_items.push(ContextMenuItem {
+            context,
+            id: id.to_owned(),
+            title: title.to_owned(),
+            command,
+            args,
+            order,
+            owner: self.manifest.id.clone(),
+        });
+        Ok(())
+    }
+
     /// Adds a toolbar button that runs `command` with `args`. Buttons are shown
     /// by ascending `order`, then id.
     pub fn toolbar_item(
@@ -473,9 +511,10 @@ impl<'a> ActivationContext<'a> {
 
     /// Checks references between staged and existing contributions.
     ///
-    /// A menu item, toolbar item or key binding may only refer to a command
-    /// owned by this module, by the core, or by a module this one declares a
-    /// dependency on. That keeps manifests honest: if the reference works,
+    /// A menu item, context menu item, toolbar item or key binding may only
+    /// refer to a command owned by this module, by the core, or by a module
+    /// this one declares a dependency on, and a context menu item only to a
+    /// view owned by one of them. That keeps manifests honest: if the reference works,
     /// removing the other module is guaranteed to reject this one instead of
     /// leaving a dead menu entry.
     ///
@@ -490,6 +529,8 @@ impl<'a> ActivationContext<'a> {
             .map(|dependency| &dependency.id)
             .chain([&self.manifest.id])
             .collect();
+        let allowed =
+            |owner: &ModuleId| allowed_owners.contains(owner) || owner.as_str() == CORE_MODULE_ID;
         let check_command = |what: &str, command: &CommandId| {
             let spec = self
                 .staged
@@ -498,7 +539,7 @@ impl<'a> ActivationContext<'a> {
                 .ok_or_else(|| {
                     ActivationError::new(format!("{what} refers to unknown command `{command}`"))
                 })?;
-            if allowed_owners.contains(&spec.owner) || spec.owner.as_str() == CORE_MODULE_ID {
+            if allowed(&spec.owner) {
                 Ok(())
             } else {
                 Err(ActivationError::new(format!(
@@ -515,6 +556,23 @@ impl<'a> ActivationContext<'a> {
                 )));
             }
             check_command(&format!("menu item `{}`", item.id), &item.command)?;
+        }
+        for item in &self.staged.context_menu_items {
+            let what = format!("context menu item `{}`", item.id);
+            if let Some(view) = item.context.view() {
+                let spec = (self.staged.view(view))
+                    .or_else(|| self.existing.view(view))
+                    .ok_or_else(|| {
+                        ActivationError::new(format!("{what} refers to unknown view `{view}`"))
+                    })?;
+                if !allowed(&spec.owner) {
+                    return Err(ActivationError::new(format!(
+                        "{what} refers to view `{view}` of `{}`, which is not a declared dependency",
+                        spec.owner
+                    )));
+                }
+            }
+            check_command(&what, &item.command)?;
         }
         for item in &self.staged.toolbar {
             check_command(&format!("toolbar item `{}`", item.id), &item.command)?;

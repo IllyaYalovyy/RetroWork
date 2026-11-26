@@ -10,13 +10,14 @@ use std::{
 };
 
 use retrowork_editor::{
-    COMMAND_DELETE_LINE, COMMAND_DUPLICATE_LINE, COMMAND_FIND, COMMAND_GO_TO_LINE, COMMAND_INDENT,
-    COMMAND_MOVE_LINE_DOWN, COMMAND_MOVE_LINE_UP, COMMAND_OUTDENT, COMMAND_REPLACE,
-    COMMAND_TOGGLE_COMMENT, DOCUMENT_SOURCE, EditorModule, MENU_EDIT,
+    COMMAND_COPY, COMMAND_CUT, COMMAND_DELETE_LINE, COMMAND_DUPLICATE_LINE, COMMAND_FIND,
+    COMMAND_GO_TO_LINE, COMMAND_INDENT, COMMAND_MOVE_LINE_DOWN, COMMAND_MOVE_LINE_UP,
+    COMMAND_OUTDENT, COMMAND_PASTE, COMMAND_REPLACE, COMMAND_TOGGLE_COMMENT, DOCUMENT_SOURCE,
+    EditorModule, MENU_EDIT,
 };
 use retrowork_platform::{
     CommandError, CommandId, DocumentId, DocumentKind, FocusTarget, Indentation, IndentationOrigin,
-    LineCommand, LineEdit, MenuId, Platform, ViewContent, ViewTarget,
+    LineCommand, LineEdit, MenuContext, MenuId, Platform, ViewContent, ViewTarget,
     document_session::DocumentSession,
 };
 
@@ -2137,10 +2138,96 @@ fn a_read_only_source_refuses_every_line_command() {
         let reason = platform.command_disabled_reason(&command(id), None);
         assert_eq!(
             reason.as_deref(),
-            Some("This source is read-only; line commands change the text"),
+            Some("This source is read-only; its text cannot be changed"),
             "{id}"
         );
         assert!(execute(&mut platform, id).is_err());
     }
     assert_eq!(platform.shell_mut().take_line_command(), None);
+}
+
+/// The clipboard commands, the line command each asks the front end for,
+/// and whether a read-only source allows it.
+const CLIPBOARD_COMMANDS: [(&str, LineCommand, bool); 3] = [
+    (COMMAND_CUT, LineCommand::Cut, false),
+    (COMMAND_COPY, LineCommand::Copy, true),
+    (COMMAND_PASTE, LineCommand::Paste, false),
+];
+
+#[test]
+fn the_editor_context_menu_offers_cut_copy_and_paste() {
+    let platform = platform();
+    let items: Vec<(&str, &str)> = (platform.contributions())
+        .context_menu_items(&MenuContext::Editor)
+        .into_iter()
+        .map(|item| (item.id.as_str(), item.command.as_str()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("cut", COMMAND_CUT),
+            ("copy", COMMAND_COPY),
+            ("paste", COMMAND_PASTE)
+        ]
+    );
+}
+
+#[test]
+fn clipboard_commands_ask_the_front_end_and_copy_also_serves_read_only_sources() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const SELECT_FIRST: &str = "Select the text to cut or copy first";
+    let directory = sources();
+    let mut platform = platform();
+    for (id, _, _) in CLIPBOARD_COMMANDS {
+        let reason = platform.command_disabled_reason(&command(id), None);
+        assert_eq!(reason.as_deref(), Some("No document is open"), "{id}");
+        assert!(execute(&mut platform, id).is_err());
+    }
+    let source = open_source(&mut platform, &directory.path().join("main.src"));
+    // Without selected text only Paste has something to do.
+    for (id, line_command, _) in CLIPBOARD_COMMANDS {
+        let reason = platform.command_disabled_reason(&command(id), None);
+        if line_command == LineCommand::Paste {
+            assert_eq!(reason, None);
+        } else {
+            assert_eq!(reason.as_deref(), Some(SELECT_FIRST), "{id}");
+            assert!(execute(&mut platform, id).is_err());
+            assert_eq!(platform.shell_mut().take_line_command(), None);
+        }
+    }
+    platform.shell_mut().set_text_selected(source, true);
+    for (id, line_command, _) in CLIPBOARD_COMMANDS {
+        assert_eq!(platform.command_disabled_reason(&command(id), None), None);
+        execute(&mut platform, id).unwrap();
+        assert_eq!(platform.shell_mut().take_line_command(), Some(line_command));
+    }
+
+    let path = directory.path().join("tool.rs");
+    fs::write(&path, "fn main() {}\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let read_only = open_source(&mut platform, &path);
+    // The selection belongs to the other document.
+    assert_eq!(
+        platform
+            .command_disabled_reason(&command(COMMAND_COPY), None)
+            .as_deref(),
+        Some(SELECT_FIRST)
+    );
+    platform.shell_mut().set_text_selected(read_only, true);
+    for (id, line_command, read_only) in CLIPBOARD_COMMANDS {
+        let reason = platform.command_disabled_reason(&command(id), None);
+        if read_only {
+            assert_eq!(reason, None, "{id}");
+            execute(&mut platform, id).unwrap();
+            assert_eq!(platform.shell_mut().take_line_command(), Some(line_command));
+        } else {
+            assert_eq!(
+                reason.as_deref(),
+                Some("This source is read-only; its text cannot be changed"),
+                "{id}"
+            );
+            assert!(execute(&mut platform, id).is_err());
+            assert_eq!(platform.shell_mut().take_line_command(), None);
+        }
+    }
 }

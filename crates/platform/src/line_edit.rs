@@ -1,8 +1,8 @@
 //! Commands on whole lines of a source: toggling comments, duplicating,
-//! moving and deleting lines.
+//! moving and deleting lines, and the clipboard commands on the selection.
 //!
-//! Indenting and outdenting are the editor component's own commands, so they
-//! are only named here. Each edit below is computed from the text and the
+//! Indenting, outdenting, cutting, copying and pasting are the editor
+//! component's own commands, so they are only named here. Each edit below is computed from the text and the
 //! selection and comes back as one replacement of a contiguous range, which
 //! the front end applies as a single undo step.
 //!
@@ -12,13 +12,19 @@
 
 use std::ops::Range;
 
-/// A line command the front end carries out in the active source's editor.
+/// A command the front end carries out in the active source's editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineCommand {
     /// Adds one level of indentation to the selected lines.
     Indent,
     /// Removes one level of indentation from the selected lines.
     Outdent,
+    /// Moves the selected text to the clipboard.
+    Cut,
+    /// Copies the selected text to the clipboard.
+    Copy,
+    /// Replaces the selection with the clipboard's text.
+    Paste,
     /// A command whose result [`LineEdit::apply`] computes.
     Edit(LineEdit),
 }

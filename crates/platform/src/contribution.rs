@@ -34,6 +34,57 @@ pub struct MenuItem {
     pub owner: ModuleId,
 }
 
+/// Where a context menu opens: what the user right-clicked, or what had the
+/// keyboard when the menu key was pressed.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MenuContext {
+    /// The text of a source document. The front end first moves the cursor
+    /// to the clicked place, unless the click is inside the selection.
+    Editor,
+    /// A node of the docked tree view with this id. The front end selects
+    /// the node before the menu opens.
+    TreeNode(ViewId),
+    /// A row of the docked table view with this id. The front end selects
+    /// the row before the menu opens.
+    ListRow(ViewId),
+}
+
+impl MenuContext {
+    /// The name used in automation ids: `editor`, `tree.<view>` or
+    /// `list.<view>`.
+    pub fn name(&self) -> String {
+        match self {
+            MenuContext::Editor => "editor".into(),
+            MenuContext::TreeNode(view) => format!("tree.{view}"),
+            MenuContext::ListRow(view) => format!("list.{view}"),
+        }
+    }
+
+    /// The docked view the context belongs to, if any.
+    pub fn view(&self) -> Option<&ViewId> {
+        match self {
+            MenuContext::Editor => None,
+            MenuContext::TreeNode(view) | MenuContext::ListRow(view) => Some(view),
+        }
+    }
+}
+
+/// An item of the context menu of one [`MenuContext`]. It runs an existing
+/// command, which also decides through its availability rule whether the
+/// item is enabled.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextMenuItem {
+    pub context: MenuContext,
+    /// Unique within its context; part of the automation id
+    /// `context.<context name>.<id>`.
+    pub id: String,
+    pub title: String,
+    pub command: CommandId,
+    pub args: Option<Value>,
+    pub order: i32,
+    pub owner: ModuleId,
+}
+
 /// A button on the toolbar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolbarItem {
@@ -293,6 +344,7 @@ pub struct Contributions {
     pub(crate) commands: BTreeMap<CommandId, RegisteredCommand>,
     pub(crate) menus: Vec<MenuSpec>,
     pub(crate) menu_items: Vec<MenuItem>,
+    pub(crate) context_menu_items: Vec<ContextMenuItem>,
     pub(crate) toolbar: Vec<ToolbarItem>,
     pub(crate) key_bindings: Vec<KeyBinding>,
     pub(crate) views: Vec<(ViewSpec, Rc<dyn ViewProvider>)>,
@@ -329,6 +381,25 @@ impl Contributions {
             .collect();
         items.sort_by(|a, b| (a.order, &a.id).cmp(&(b.order, &b.id)));
         items
+    }
+
+    /// Items of the context menu of `context` in display order.
+    pub fn context_menu_items(&self, context: &MenuContext) -> Vec<&ContextMenuItem> {
+        let mut items: Vec<&ContextMenuItem> = (self.context_menu_items.iter())
+            .filter(|item| &item.context == context)
+            .collect();
+        items.sort_by(|a, b| (a.order, &a.id).cmp(&(b.order, &b.id)));
+        items
+    }
+
+    /// Every context that has at least one item, ordered.
+    pub fn menu_contexts(&self) -> Vec<&MenuContext> {
+        let mut contexts: Vec<&MenuContext> = (self.context_menu_items.iter())
+            .map(|item| &item.context)
+            .collect();
+        contexts.sort();
+        contexts.dedup();
+        contexts
     }
 
     /// Toolbar items in display order.
@@ -391,6 +462,7 @@ impl Contributions {
         self.commands.extend(staged.commands);
         self.menus.extend(staged.menus);
         self.menu_items.extend(staged.menu_items);
+        self.context_menu_items.extend(staged.context_menu_items);
         self.toolbar.extend(staged.toolbar);
         self.key_bindings.extend(staged.key_bindings);
         self.views.extend(staged.views);

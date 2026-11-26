@@ -32,6 +32,10 @@ pub trait UiDriver {
     /// window-relative logical pixels.
     fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome;
 
+    /// Presses and releases the right button once at a position in
+    /// window-relative logical pixels.
+    fn pointer_right_click(&mut self, x: f32, y: f32) -> Outcome;
+
     /// Presses the left button at `from`, moves to `to` and releases it, as
     /// a person drags. Positions are window-relative logical pixels.
     fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome;
@@ -186,9 +190,9 @@ impl<'a> Ui<'a> {
         Ok(snapshot.find(id).expect("condition checked it").clone())
     }
 
-    fn click_times(&mut self, id: &str, count: usize) -> Outcome {
-        // Aim at where the element is once layout has settled: two
-        // consecutive observations must agree.
+    /// The centre of the visible part of element `id` once layout has
+    /// settled: two consecutive observations must agree.
+    fn aim(&mut self, id: &str) -> Outcome<(f32, f32)> {
         let mut target = self.visible(id)?;
         loop {
             self.driver.pause();
@@ -198,8 +202,23 @@ impl<'a> Ui<'a> {
             }
             target = again;
         }
-        let (x, y) = target.visible.expect("`visible` returned it").center();
+        Ok(target.visible.expect("`visible` returned it").center())
+    }
+
+    fn click_times(&mut self, id: &str, count: usize) -> Outcome {
+        let (x, y) = self.aim(id)?;
         self.driver.pointer_click(x, y, count)
+    }
+
+    /// Right-clicks the centre of the visible part of element `id`.
+    pub fn right_click(&mut self, id: &str) -> Outcome {
+        let (x, y) = self.aim(id)?;
+        self.driver.pointer_right_click(x, y)
+    }
+
+    /// Right-clicks a window position directly, such as a place in a text.
+    pub fn right_click_at(&mut self, x: f32, y: f32) -> Outcome {
+        self.driver.pointer_right_click(x, y)
     }
 
     /// Clicks the centre of the visible part of element `id`.

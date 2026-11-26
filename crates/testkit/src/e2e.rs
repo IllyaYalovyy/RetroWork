@@ -361,6 +361,7 @@ fn keysym(key: &str) -> Outcome<u32> {
     let named = match key {
         "enter" => 0xff0d,
         "escape" => 0xff1b,
+        "menu" => 0xff67,
         "tab" => 0xff09,
         "space" => 0x20,
         "backspace" => 0xff08,
@@ -1212,6 +1213,25 @@ impl UiDriver for App<'_> {
                     events.push((BUTTON_RELEASE_EVENT, 1, x, y));
                 }
                 self.server.fake_together(&events)
+            }
+        }
+    }
+
+    fn pointer_right_click(&mut self, x: f32, y: f32) -> Outcome {
+        match self.input {
+            InputBackend::Injected => self
+                .automation
+                .request(&Request::Inject {
+                    event: InjectedInput::RightClick { x, y },
+                })
+                .map(drop),
+            InputBackend::XTest => {
+                let (x, y) = self.device(x, y);
+                self.server.fake_together(&[
+                    (MOTION_NOTIFY_EVENT, 0, x, y),
+                    (BUTTON_PRESS_EVENT, 3, x, y),
+                    (BUTTON_RELEASE_EVENT, 3, x, y),
+                ])
             }
         }
     }

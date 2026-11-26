@@ -214,12 +214,12 @@ pub(crate) fn go_to_line(cx: &mut CommandContext<'_>) -> Result<(), CommandError
     Ok(())
 }
 
-/// A source that accepts edits, which the line commands change.
+/// A source that accepts edits, which the line and clipboard commands change.
 fn editable_source(shell: &Shell) -> Result<SourceModel, String> {
     let model = active_source(shell)?;
     match model.editing {
         Some(_) => Ok(model),
-        None => Err("This source is read-only; line commands change the text".into()),
+        None => Err("This source is read-only; its text cannot be changed".into()),
     }
 }
 
@@ -237,6 +237,26 @@ pub(crate) fn toggle_comment(shell: &Shell) -> Result<LineCommand, String> {
     let token = line_comment(model.language)
         .ok_or("This document's language has no known line-comment syntax")?;
     Ok(LineCommand::Edit(LineEdit::ToggleComment(token)))
+}
+
+/// Cut needs selected text in a source that accepts edits.
+pub(crate) fn can_cut(shell: &Shell) -> Result<LineCommand, String> {
+    editable_source(shell)?;
+    text_selected(shell).map(|()| LineCommand::Cut)
+}
+
+/// Copy needs selected text in a loaded source, also a read-only one.
+pub(crate) fn can_copy(shell: &Shell) -> Result<LineCommand, String> {
+    active_source(shell)?;
+    text_selected(shell).map(|()| LineCommand::Copy)
+}
+
+/// Whether the editor of the active document has text selected.
+fn text_selected(shell: &Shell) -> Result<(), String> {
+    match shell.active_document() {
+        Some(document) if shell.text_selected(document.id) => Ok(()),
+        _ => Err("Select the text to cut or copy first".into()),
+    }
 }
 
 /// The other line commands need only an editable source.

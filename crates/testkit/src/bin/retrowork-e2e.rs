@@ -1442,6 +1442,23 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
             // One menu row lower: another item, or none, takes the click.
             Fault::MisaimPointer { dx: 0., dy: 24. },
         ),
+        (
+            &CONTEXT_CONTROL,
+            "dropped-pointer-in-context-menus",
+            Fault::DropPointer,
+        ),
+        (
+            &CONTEXT_CONTROL,
+            "dropped-keyboard-in-context-menus",
+            Fault::DropKeyboard,
+        ),
+        (
+            &CONTEXT_CONTROL,
+            "misaimed-pointer-in-context-menus",
+            // One text line or menu row lower: the right-click leaves the
+            // selection, or another item takes the click.
+            Fault::MisaimPointer { dx: 0., dy: 24. },
+        ),
     ] {
         reports.push(source_control(
             server, setup, artifacts, control, name, fault,
@@ -1520,6 +1537,21 @@ const LINES_CONTROL: SourceControl = SourceControl {
     named: &["menu.edit.", "doc.source", "doc.position", "doc.selection"],
     prepare: scenarios::prepare_line_source,
     steps: scenarios::indent_and_comment_lines,
+};
+
+/// The controls of the context menu scenario: the editor's menu and the
+/// text it acts on.
+const CONTEXT_CONTROL: SourceControl = SourceControl {
+    scenario: "context-menus",
+    named: &[
+        "context.",
+        "doc.source",
+        "doc.selection",
+        "doc.position",
+        "doc.caret",
+    ],
+    prepare: |ui| ui.click("doc.source"),
+    steps: scenarios::cut_copy_and_paste_by_context_menu,
 };
 
 /// Opens a source, prepares it with working input, then runs the control's

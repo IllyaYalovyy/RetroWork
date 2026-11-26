@@ -14,8 +14,8 @@ use std::{
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
     COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
-    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_SIGNATURE, COMMAND_SYMBOLS,
-    COMMAND_UNDO_EDIT, LanguageServerModule, LanguageServers, MAX_DIAGNOSTICS,
+    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_RESTART_SERVER, COMMAND_SIGNATURE,
+    COMMAND_SYMBOLS, COMMAND_UNDO_EDIT, LanguageServerModule, LanguageServers, MAX_DIAGNOSTICS,
     MAX_PENDING_REQUESTS, RequestError, RequestHandle, ServerSpec, ServerState, VIEW_ASSIST,
     VIEW_LOCATIONS, VIEW_SERVERS,
 };
@@ -2602,4 +2602,99 @@ fn a_listed_choice_applies_only_in_the_document_it_was_offered_for() {
         pair.platform.shell_mut().take_focus_request(),
         Some(FocusTarget::DocumentEditor)
     );
+}
+
+#[test]
+fn the_go_and_code_commands_follow_the_clipboard_in_the_editor_context_menu() {
+    use retrowork_platform::MenuContext;
+    let platform = Platform::builder()
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .build();
+    let contributions = platform.contributions();
+    let commands = |context: &MenuContext| -> Vec<String> {
+        (contributions.context_menu_items(context).into_iter())
+            .map(|item| item.command.to_string())
+            .collect()
+    };
+    let editor = commands(&MenuContext::Editor);
+    let expected = [
+        retrowork_editor::COMMAND_CUT,
+        retrowork_editor::COMMAND_COPY,
+        retrowork_editor::COMMAND_PASTE,
+        COMMAND_DEFINITION,
+        COMMAND_REFERENCES,
+        COMMAND_SYMBOLS,
+        COMMAND_COMPLETE,
+        COMMAND_SIGNATURE,
+        COMMAND_DOCUMENTATION,
+        COMMAND_RENAME,
+        COMMAND_CODE_ACTIONS,
+        COMMAND_UNDO_EDIT,
+    ];
+    assert_eq!(editor, expected);
+    let rows = MenuContext::ListRow(ViewId::literal(VIEW_SERVERS));
+    assert_eq!(commands(&rows), [COMMAND_RESTART_SERVER]);
+}
+
+#[test]
+fn a_server_row_restarts_only_its_server_and_follows_it_in_the_list() {
+    let project = Project::new();
+    let other = other_project(&project);
+    let mut platform = project.platform(&[]);
+    let restart = CommandId::new(COMMAND_RESTART_SERVER).unwrap();
+    assert_eq!(
+        platform.command_disabled_reason(&restart, None).as_deref(),
+        Some("Select a server in Language Servers")
+    );
+    let main = open(&mut platform, &project.file("main.fake"));
+    open(&mut platform, &other.join("lib.fake"));
+    settle(&mut platform, "both servers are ready", |platform| {
+        let servers = servers(platform).servers();
+        servers.len() == 2
+            && servers
+                .iter()
+                .all(|server| server.state == ServerState::Ready)
+    });
+    fn table(platform: &Platform) -> TableModel {
+        match platform.view_content(&ViewId::literal(VIEW_SERVERS)) {
+            Some(ViewContent::Table(table)) => table,
+            other => panic!("not a table: {other:?}"),
+        }
+    }
+    assert_eq!(table(&platform).selected, None);
+    let row = (servers(&platform).servers().iter())
+        .position(|server| server.root == other)
+        .unwrap();
+    platform
+        .view_event(
+            &ViewTarget::View(ViewId::literal(VIEW_SERVERS)),
+            ViewEvent::RowSelect(row),
+        )
+        .unwrap();
+    assert_eq!(table(&platform).selected, Some(row));
+    assert_eq!(platform.command_disabled_reason(&restart, None), None);
+
+    let replies = Replies::default();
+    request(&platform, main, "fake/held", "held", &replies).unwrap();
+    platform.execute(&restart, None).unwrap();
+    assert_eq!(
+        platform.shell().status(),
+        format!("Restarting fake for {}", other.display())
+    );
+    let restarts: Vec<(PathBuf, u32)> = (servers(&platform).servers().into_iter())
+        .map(|server| (server.root, server.restarts))
+        .collect();
+    assert!(restarts.contains(&(other.clone(), 1)), "{restarts:?}");
+    assert!(restarts.contains(&(project.root(), 0)), "{restarts:?}");
+    // The other project's request is still waiting, not stopped. Its server
+    // answers it on the next change, which makes the answer outdated.
+    assert!(replies.borrow().is_empty(), "{:?}", replies.borrow());
+    edit(&mut platform, main, "changed");
+    settle(&mut platform, "the held request is answered", |_| {
+        replies.borrow().len() == 1
+    });
+    assert_eq!(replies.borrow()[0].1, Err(RequestError::Outdated));
+    // The selection stays on its server.
+    assert_eq!(table(&platform).selected, Some(row));
 }

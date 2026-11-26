@@ -28,6 +28,9 @@
 //! | `doc.tab.<kind>:<resource>` (`.close`) | document tab and its close button |
 //! | `doc.filter` | filter field of the active document; value is its text |
 //! | `doc.summary` | summary line of the active document |
+//! | `doc.caret` | the caret of the active source, as the editor last laid it out |
+//! | `context.<context>` | the open context menu: `editor`, `tree.<view>` or `list.<view>` |
+//! | `context.<context>.<item>` | item of the open context menu |
 //! | `doc.find.query`, `doc.find.replacement` | search and replacement fields of a source's bar; value is the text |
 //! | `doc.find.case`, `.word`, `.regex` | option toggles of the bar; selected while on |
 //! | `doc.find.previous`, `.next`, `.replace`, `.replace-all`, `.close` | buttons of the bar |
@@ -237,29 +240,33 @@ impl Control {
     pub(crate) fn element(self, frame: &SharedFrame) -> impl IntoElement + use<> {
         let frame = Rc::clone(frame);
         canvas(
-            move |bounds, window, _| {
-                let clipped = bounds.intersect(&window.content_mask().bounds);
-                let visible = (clipped.size.width > Pixels::ZERO
-                    && clipped.size.height > Pixels::ZERO)
-                    .then(|| Rect::from_bounds(clipped));
-                frame.borrow_mut().nodes.push(UiNode {
-                    id: self.id,
-                    role: self.role,
-                    label: self.label,
-                    value: self.value,
-                    selected: self.selected,
-                    disabled_reason: self.disabled_reason,
-                    focused: self.focused,
-                    bounds: Rect::from_bounds(bounds),
-                    visible,
-                });
-            },
+            move |bounds, window, _| self.record(&frame, bounds, window.content_mask().bounds),
             |_, _, _, _| {},
         )
         .absolute()
         .top_0()
         .left_0()
         .size_full()
+    }
+
+    /// Records the control at `bounds`, of which the part inside `clip` can
+    /// be seen, into `frame`. For places that are not elements of their own,
+    /// such as the caret in a text.
+    pub(crate) fn record(self, frame: &SharedFrame, bounds: Bounds<Pixels>, clip: Bounds<Pixels>) {
+        let clipped = bounds.intersect(&clip);
+        let visible = (clipped.size.width > Pixels::ZERO && clipped.size.height > Pixels::ZERO)
+            .then(|| Rect::from_bounds(clipped));
+        frame.borrow_mut().nodes.push(UiNode {
+            id: self.id,
+            role: self.role,
+            label: self.label,
+            value: self.value,
+            selected: self.selected,
+            disabled_reason: self.disabled_reason,
+            focused: self.focused,
+            bounds: Rect::from_bounds(bounds),
+            visible,
+        });
     }
 }
 

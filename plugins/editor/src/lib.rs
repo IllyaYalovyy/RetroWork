@@ -17,6 +17,11 @@
 //!   line or on every selected line, as one edit that one undo reverts, and
 //!   only on a source that accepts edits. Toggle Comment also needs a
 //!   language whose line-comment token is known, which is `//` for Rust;
+//! - **Cut**, **Copy** and **Paste** in the editor's context menu. They ask
+//!   the editor component to do what its own Ctrl+X, Ctrl+C and Ctrl+V do.
+//!   Cut and Copy need selected text, which the front end reports with
+//!   `Shell::set_text_selected`; Copy also serves read-only sources, Cut and
+//!   Paste do not;
 //! - detection of changes made to open files by other programs: clean documents
 //!   follow the file, and edited ones keep their text and show the conflict;
 //! - restoration of unsaved text that the platform recovered after an
@@ -47,7 +52,8 @@ use std::{path::Path, rc::Rc};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandDefinition, CommandId, DocumentKind, LineCommand,
-    LineEdit, MenuId, Module, ModuleManifest, Shell, TextPoint, ViewEvent, core::MENU_FILE,
+    LineEdit, MenuContext, MenuId, Module, ModuleManifest, Shell, TextPoint, ViewEvent,
+    core::MENU_FILE,
 };
 use semver::Version;
 
@@ -93,6 +99,13 @@ pub const COMMAND_MOVE_LINE_UP: &str = "editor.move-line-up";
 pub const COMMAND_MOVE_LINE_DOWN: &str = "editor.move-line-down";
 /// Removes the selected lines.
 pub const COMMAND_DELETE_LINE: &str = "editor.delete-line";
+
+/// Moves the selected text of the active source to the clipboard.
+pub const COMMAND_CUT: &str = "editor.cut";
+/// Copies the selected text of the active source to the clipboard.
+pub const COMMAND_COPY: &str = "editor.copy";
+/// Replaces the selection of the active source with the clipboard's text.
+pub const COMMAND_PASTE: &str = "editor.paste";
 
 /// The Edit menu, which the Editor module adds.
 pub const MENU_EDIT: &str = "edit";
@@ -162,6 +175,7 @@ impl Module for EditorModule {
         }
         register_search(cx)?;
         register_line_commands(cx)?;
+        register_clipboard(cx)?;
         let items = [
             (COMMAND_SAVE, "save", "Save", Some("ctrl-s"), 90),
             (
@@ -235,6 +249,30 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
             order,
         )?;
         cx.key_binding(key, command, None)?;
+    }
+    Ok(())
+}
+
+/// Adds Cut, Copy and Paste to the editor's context menu. Cut and Copy need
+/// selected text; Copy also serves read-only sources, Cut and Paste need one
+/// that accepts edits.
+fn register_clipboard(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    let commands: [(&str, &str, &str, i32, Resolve); 3] = [
+        (COMMAND_CUT, "cut", "Cut", 10, commands::can_cut),
+        (COMMAND_COPY, "copy", "Copy", 20, commands::can_copy),
+        (COMMAND_PASTE, "paste", "Paste", 30, |shell| {
+            commands::line_edit(shell, LineCommand::Paste)
+        }),
+    ];
+    for (id, item, title, order, resolve) in commands {
+        let command = CommandId::literal(id);
+        cx.register_command(
+            CommandDefinition::new(command.clone(), title, move |cx| {
+                commands::run_line_command(cx, resolve)
+            })
+            .available_when(move |shell, _, _| resolve(shell).map(|_| ())),
+        )?;
+        cx.context_menu_item(MenuContext::Editor, item, title, command, None, order)?;
     }
     Ok(())
 }

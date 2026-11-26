@@ -48,12 +48,64 @@ dependencies, extensions) and an `activate` function. The platform:
    feature is explained.
 
 A module contributes through `ActivationContext`: commands, menus, menu
-items, toolbar items, key bindings, docked views, document factories,
-services (typed APIs for other modules) and extension points (data hooks that
-other modules and packages fill). A menu item, toolbar item, key binding or
-extension may only refer to the module itself, the core, or a declared
-dependency, so removing a module rejects its dependents instead of leaving
-dead controls.
+items, context menu items, toolbar items, key bindings, docked views, document
+factories, services (typed APIs for other modules) and extension points (data
+hooks that other modules and packages fill). A menu item, context menu item,
+toolbar item, key binding or extension may only refer to the module itself,
+the core, or a declared dependency, so removing a module rejects its
+dependents instead of leaving dead controls.
+
+### Context menus
+
+`ActivationContext::context_menu_item` adds an existing command to the
+context menu of a `MenuContext`: `Editor` (the text of a source document),
+`TreeNode(view)` (a node of a docked tree view) or `ListRow(view)` (a row of a
+docked table view). An item has an id unique in its context, a title, the
+command with its arguments and an order; there is no menu-specific command
+logic. The command's availability rule decides whether the item is enabled,
+and a disabled item carries the rule's reason. Activation rejects an item
+whose command or view belongs to a module that is not the item's owner, the
+core or a declared dependency, and an id used twice in one context.
+
+The workbench (`workbench/context_menu.rs`) shows the items in the component
+library's `PopupMenu`, the popup of its `menu` module, with a separator where
+the contributing module changes. A right-click on a node or row first sends
+the view `TreeSelect` or `RowSelect` for the item under the pointer, so the
+command and its availability see that item, not an older selection; a view
+whose context has no items ignores the right-click. In the editor the
+component moves the cursor to the clicked place (keeping a selection that the
+click falls in, with its caret) and then asks for a menu; the workbench gives
+it an empty one, which keeps the component's own menu hidden, and opens the
+contributed menu at the pointer. It reads the clicked place from the component
+(`context_menu_offset`) and, when an item is chosen, makes that place the
+session's cursor while the command runs, so commands that read the cursor act
+on the clicked word even inside a selection; the next frame takes the cursor
+from the caret again. The menu key and Shift+F10 open the menu of the editor while it
+has the keyboard, below the caret, and otherwise the menu of the item selected
+in the tree or list pointed at last, below that item. Choosing an item records
+it as operated (`ui.activate context.<context>.<item>`) and runs its command
+through `Platform::execute`; Escape and a click outside close the menu, and
+the trace shows `context_menu.opened` and `context_menu.closed`.
+
+The editor's Cut, Copy and Paste are commands of the Editor module that queue
+`LineCommand::Cut`, `Copy` or `Paste`; the workbench answers with the editor
+component's own clipboard actions. Their availability needs selected text,
+which the workbench reports per document with `Shell::set_text_selected`
+whenever the editor's selection changes, so the items are disabled while
+nothing is selected. The workbench still refuses an empty selection, because
+the component would put an empty text on the clipboard. The context menu
+items are not bound to keys;
+Ctrl+X, Ctrl+C and Ctrl+V remain the component's own.
+
+Limits: only docked views have tree and list contexts, not document tables
+such as a log; the menu key does nothing while the selected item is scrolled
+out of view; Run keeps its rule of running the active run configuration's
+target when one is chosen.
+
+The Language Servers view keeps the selected row by server name and folder.
+Its row menu runs `language-server.restart-server`, which restarts only that
+server through the same `LanguageServers::restart` that Tools > Restart
+Language Servers runs for all of them.
 
 Services also retain their owner. Activation checks service dependencies;
 command handlers, availability predicates, document/view events and queued
@@ -330,9 +382,10 @@ line-comment token is known, `//` for Rust) and queues a
 `platform::LineCommand` on the shell (`Shell::request_line_command`), the way
 find queues a `FocusTarget`. After the command, the workbench takes the request
 (`workbench/lines.rs`), focuses the active source's editor and either sends the
-editor component's own `Indent` or `Outdent` action, or reads the text and
-selection, asks `LineEdit::apply` (`platform::line_edit`) for one
-`TextChange`, and applies it with the editor's `replace`, so the document
+editor component's own `Indent`, `Outdent`, `Cut`, `Copy` or `Paste` action,
+or reads the text and selection, asks `LineEdit::apply`
+(`platform::line_edit`) for one `TextChange`, and applies it with the
+editor's `replace`, so the document
 session sees the edit as typing and the editor's history holds one step. The
 selection is set again afterwards with its direction.
 

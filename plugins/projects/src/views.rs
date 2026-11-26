@@ -118,27 +118,9 @@ impl TreeView {
             ViewEvent::TreeSelect(node) => self.0.select(&node),
             ViewEvent::TreeActivate(node) => {
                 self.0.select(&node)?;
-                let Some(project) = self.0.project() else {
-                    return Ok(());
-                };
-                let local = node.split_once('/').unwrap().1;
-                let source = self
-                    .0
-                    .state
-                    .borrow()
-                    .active
-                    .navigation
-                    .file(local)
-                    .or_else(|| {
-                        project.units.iter().find_map(|unit| {
-                            unit.targets
-                                .iter()
-                                .find(|target| target_node(&unit.id, target) == local)
-                                .and_then(|target| target.source.clone())
-                        })
-                    });
-                if let Some(file) = source {
-                    retrowork_editor::open_source(cx.shell, &file, TextPoint::default());
+                // Folders and units open nothing.
+                if self.0.selected_source().is_ok() {
+                    self.0.open_selected(cx)?;
                 }
                 Ok(())
             }

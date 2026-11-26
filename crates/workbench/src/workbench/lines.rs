@@ -1,10 +1,12 @@
 //! Line commands on the active source's editor: Indent, Outdent, Toggle
-//! Comment, Duplicate Line, Move Line Up and Down, and Delete Line.
+//! Comment, Duplicate Line, Move Line Up and Down, and Delete Line, and the
+//! clipboard commands Cut, Copy and Paste.
 //!
-//! The editor component indents and outdents lines itself, so those two ask it
-//! through its own actions. It changes the line of a selection's end even when
-//! the selection ends at the start of that line, so the selection is shortened
-//! by its last line break for the action and lengthened again afterwards. The others are computed by
+//! The editor component cuts, copies, pastes, indents and outdents itself, so
+//! those commands ask it through its own actions. It changes the line of a
+//! selection's end even when the selection ends at the start of that line, so
+//! for Indent and Outdent the selection is shortened by its last line break
+//! and lengthened again afterwards. The others are computed by
 //! [`LineEdit`](retrowork_platform::LineEdit) from the text and the selection
 //! and applied as one replacement, so one undo reverts each of them. They keep
 //! the selection's direction. Either way the editor takes the keyboard first,
@@ -13,7 +15,7 @@
 use super::*;
 use gpui::{
     Action,
-    component::input::{EditorState, Indent, Outdent},
+    component::input::{Copy, Cut, EditorState, Indent, Outdent, Paste},
 };
 use retrowork_platform::{LineCommand, LineEdit};
 
@@ -35,6 +37,14 @@ impl Workbench {
         match command {
             LineCommand::Indent => shift_lines(&Indent, &editor, window, cx),
             LineCommand::Outdent => shift_lines(&Outdent, &editor, window, cx),
+            // With nothing selected the component would put an empty text on
+            // the clipboard and lose what it held.
+            LineCommand::Cut | LineCommand::Copy if editor.read(cx).selected_range().is_empty() => {
+                (self.platform.shell_mut()).set_status("Select the text to cut or copy first");
+            }
+            LineCommand::Cut => dispatch(&Cut, &editor, window, cx),
+            LineCommand::Copy => dispatch(&Copy, &editor, window, cx),
+            LineCommand::Paste => dispatch(&Paste, &editor, window, cx),
             LineCommand::Edit(edit) => {
                 if let Err(reason) = edit_lines(edit, &editor, window, cx) {
                     self.platform.shell_mut().set_status(reason);
@@ -42,6 +52,17 @@ impl Workbench {
             }
         }
     }
+}
+
+/// Runs the editor component's `action` on `editor`.
+fn dispatch(
+    action: &dyn Action,
+    editor: &Entity<EditorState>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let focus = editor.read(cx).focus_handle(cx);
+    focus.dispatch_action(action, window, cx);
 }
 
 /// Runs the editor component's `action`, which changes the selected lines, on

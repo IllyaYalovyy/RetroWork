@@ -87,6 +87,14 @@ pub struct ServerStatus {
     pub restarts: u32,
 }
 
+impl ServerStatus {
+    /// Whether this is the server named `name` for the folder `root`, which
+    /// together identify a server across restarts.
+    pub fn is(&self, name: &str, root: &Path) -> bool {
+        self.name == name && self.root == root
+    }
+}
+
 /// Why a request has no result.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
@@ -524,21 +532,34 @@ impl LanguageServers {
         }
     }
 
-    /// Restarts every server: the running process is stopped, its waiting
-    /// requests end with [`RequestError::Stopped`], and a new process gets the
-    /// open documents again.
-    pub(crate) fn restart(&self, cx: &mut CommandContext<'_>) {
+    /// Restarts every server, or only the one named `only` for its root
+    /// folder: the running process is stopped, its waiting requests end with
+    /// [`RequestError::Stopped`], and a new process gets the open documents
+    /// again. Other servers and their requests are left alone.
+    pub(crate) fn restart(&self, only: Option<&ServerStatus>, cx: &mut CommandContext<'_>) {
         let mut replies = Vec::new();
+        let mut restarted = Vec::new();
         {
             let mut state = self.state.borrow_mut();
             for index in 0..state.servers.len() {
-                let reason = format!("{} was restarted", state.servers[index].label());
-                replies.extend(stop(&mut state.servers[index], &reason));
+                let server = &state.servers[index];
+                if only.is_some_and(|only| !only.is(&server.spec.name, &server.root)) {
+                    continue;
+                }
+                let label = server.label();
+                replies.extend(stop(
+                    &mut state.servers[index],
+                    &format!("{label} was restarted"),
+                ));
                 state.servers[index].restarts += 1;
                 start(&mut state, index, &self.inbox, cx.shell.output());
+                restarted.push(label);
             }
         }
-        cx.shell.set_status("Restarting language servers");
+        cx.shell.set_status(match (only, restarted.as_slice()) {
+            (Some(_), [label]) => format!("Restarting {label}"),
+            _ => "Restarting language servers".into(),
+        });
         finish(replies, cx);
     }
 

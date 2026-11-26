@@ -780,6 +780,7 @@ impl Render for Workbench {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_run_command))
+            .on_action(cx.listener(Self::on_show_context_menu))
             // Record every pointer press the window receives, before any
             // element handles it and regardless of what is under the pointer,
             // so the trace shows which input led to which command. (Key input
@@ -825,6 +826,7 @@ impl Render for Workbench {
             .child(div().flex_1().min_h_0().child(docks))
             .child(self.render_status_bar(cx))
             .children(self.render_open_menu(menu_left, cx))
+            .children(self.render_context_menu())
             .when(self.automation_enabled, |element| {
                 element.child(crate::semantics::frame_marker(&self.frame))
             })

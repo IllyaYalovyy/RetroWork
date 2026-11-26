@@ -62,6 +62,19 @@ access.
   editor closes brackets and double quotes, keeps indentation on Enter and marks
   the bracket matching the one at the cursor. See
   [Line editing and bracket matching](#line-editing-and-bracket-matching).
+- Right-clicking a node in Projects, a test in Test Results, a row of
+  Language Servers or a place in the editor opens a context menu of the
+  commands that apply there: Open (files and targets with a source), Build,
+  Run, Test and Close Project; Rerun Tests and Rerun Failed Tests; Restart
+  Language Server, for that server only; Cut, Copy, Paste and every Go and
+  Code command. Modules contribute existing commands to a named context, and
+  each command's availability rule enables or disables its item; Cut and Copy
+  are disabled while no text is selected. The right-click selects the item
+  under the pointer, or moves the editor's cursor there, before the menu
+  opens; inside a selection the selection stays and the Go and Code commands
+  act on the clicked word. The Menu key and Shift+F10 open the menu from the
+  keyboard; Escape closes it without running anything. See
+  [Context menus](#context-menus).
 - Settings are typed values that modules register with the platform, with a
   default and a description. They are read from the user settings file
   (`--settings`, by default `$XDG_CONFIG_HOME/retrowork-demo/settings.toml`)
@@ -156,14 +169,15 @@ access.
   `SUBJECTS` to have passed, its inspected checkpoints to exist and its
   negative control to have been detected. It copies the end-to-end report and
   the coverage summary, and the files of the scenarios in `UNDER_REVIEW` only:
-  now `find-replace-and-go-to-line` and `line-editing-and-brackets`, the two
-  most recently added. A file with the same bytes as one already exported is
-  stored once, and the step names the file that stands for it.
+  now `context-menus`, the scenario of the most recent change. A file with the
+  same bytes as one already exported is stored once, and the step names the
+  file that stands for it.
 - **Budget.** An export over 120 files or 96 MiB is refused before anything is
   copied, with the count, the total, the five largest files and what to
   shorten. See [Evidence](testing.md#evidence).
-- **Measured.** In one passing gate run of this change on 2026-11-25 with
-  `KTASK_ARTIFACT_DIR` set, the step printed `46 files, 25.1 MiB` copied,
+- **Measured.** In one passing gate run on 2026-11-25 with
+  `KTASK_ARTIFACT_DIR` set, when the list held the two editing scenarios, the
+  step printed `46 files, 25.1 MiB` copied,
   after leaving out five duplicate checkpoint files. The count moves by a few
   files between runs because the number of byte-identical checkpoints varies;
   both stay far below 120 files and 96 MiB.
@@ -703,6 +717,92 @@ tests cover. Its negative controls are `dropped-keyboard-finding-and-replacing`,
 Each opens the source and the find bar with working input and then breaks the
 input while the matches are stepped through; a failure counts only when it names
 the bar or the editor's state.
+
+### Context menus
+
+Modules add existing commands to the context menu of a named context with
+`ActivationContext::context_menu_item`: `MenuContext::Editor`,
+`MenuContext::TreeNode(view)` or `MenuContext::ListRow(view)`. Items run the
+command as a menu bar item does; nothing about a command is written again for
+its menu item. The command's availability rule decides whether the item is
+enabled, and a disabled item records the rule's reason. Activation rejects an
+item whose command or view belongs to a module that is not a declared
+dependency, an unknown view or command, and an id used twice in a context.
+The workbench shows the menus in the `PopupMenu` of the component library's
+`menu` module.
+
+- **Contributions.** Projects: Open, Build, Run, Test and Close Project on
+  its tree; Rerun Tests and Rerun Failed Tests on Test Results. Language
+  Servers: every Go and Code command in the editor, after the Editor module's
+  Cut, Copy and Paste, and Restart Language Server on its rows. Open is the
+  new command `projects.open-item`, which opens the selected file or target
+  source and is disabled for folders, packages and the project; double-click
+  opens through the same code. Cut, Copy and Paste are the new commands
+  `editor.cut`, `editor.copy` and `editor.paste`; they ask the editor
+  component for its own clipboard actions. Cut and Copy need selected text,
+  which the workbench reports to the shell (`Shell::set_text_selected`) as the
+  selection changes; Copy also works in a read-only source, Cut and Paste do
+  not. Restart Language Server is the new command
+  `language-server.restart-server`: it restarts only the server selected in
+  the Language Servers view, which now keeps its selection by server name and
+  folder, and ends only that server's waiting requests; Tools > Restart
+  Language Servers still restarts all of them.
+- **The item under the pointer.** A right-click on a node or row selects it
+  before the menu opens, so Build, Test or Close Project act on the clicked
+  package or project, not on the one selected before. In the editor the
+  component moves the cursor to the clicked place before the menu opens. A
+  click inside the selection keeps the selection and its caret; the workbench
+  then gives the chosen command the clicked place as the session's cursor
+  while it runs, so Go and Code commands act on the word under the pointer
+  and Cut and Copy on the selection.
+- **Keyboard.** The Menu key and Shift+F10 open the menu of the editor while
+  it has the keyboard, below the caret, and otherwise the menu of the item
+  selected in the tree or list clicked last, below that item; this includes
+  a Language Servers row. Up, Down and
+  Enter choose an item; Escape and a click outside close the menu without
+  running anything and give the keyboard back.
+- **Observation.** The open menu is the element `context.<context>` and its
+  items `context.<context>.<item>`, where the context is `editor`,
+  `tree.<view>` or `list.<view>`. The editor's caret is the element
+  `doc.caret`. The trace records `context_menu.opened`,
+  `context_menu.closed` and each chosen item as `ui.activate`, and the
+  control inventory lists every item and both keys.
+
+**Limits.** Only docked tree and table views have context menus; log tables
+and other document tables do not. The Menu key does nothing while the
+selected item is scrolled out of view. Disabled items show no tooltip; their
+reason is in the semantic snapshot and on the same command in the main menu.
+Run keeps running the active run configuration's target when one is chosen,
+whichever node was clicked. The items have no shortcuts of their own; the
+component's Ctrl+X,
+Ctrl+C and Ctrl+V are unchanged.
+
+The native scenario `context-menus` opens the workspace fixture with its app
+target selected, right-clicks the `checks` package and tests it from the
+menu (Open disabled with its reason), closes the `greeter` package's menu
+with Escape and builds it from the menu the Menu key opens, runs the app and
+opens `Cargo.toml` from their nodes, reruns the failed test and then the
+selected test from Test Results (the second by Shift+F10), selects the
+rust-analyzer row, opens its menu with the Menu key and closes it with Escape,
+restarts that server from its row's menu, copies a selection from a
+right-click inside it, sees Cut and Copy disabled after a right-click on
+unselected text, pastes where that right-click put the cursor and cuts by
+Shift+F10, and runs every Go and Code command from a right-click on the name
+it is about after moving the cursor elsewhere: definition, references,
+symbols, documentation, signature help, code actions, completion, rename and
+Undo Language Edit. It also selects `greeter::greeting`, right-clicks
+`greeter` inside the selection and sees the documentation asked about
+`greeter`, not about `greeting` where the caret is, with the selection kept. It ends by closing the project from its root node. Its
+negative controls `dropped-pointer-in-context-menus`,
+`dropped-keyboard-in-context-menus` and `misaimed-pointer-in-context-menus`
+break input during the clipboard steps and count only a failure that names a
+context menu or the editor's state. A headless test runs a module's tree and
+list menus by pointer, Menu key, Shift+F10, Up, Enter and Escape, checks a
+disabled item's reason and the control inventory, and fails with dropped
+pointer, dropped keyboard and misaimed pointer input. An integration test of
+the Language Servers module runs two servers, selects one row and restarts
+it: only that server's restart count grows, and the other server's waiting
+request is still answered.
 
 ### Line editing and bracket matching
 

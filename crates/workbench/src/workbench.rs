@@ -5,6 +5,7 @@
 //! GPUI's hit testing and key dispatch, is turned into a platform command or a
 //! [`ViewEvent`], and the next frame draws whatever the platform then reports.
 
+mod context_menu;
 mod dialog_view;
 mod discard;
 mod find;
@@ -71,6 +72,7 @@ pub fn init(cx: &mut App) {
     gpui::init(cx);
     Theme::change(ThemeMode::Light, None, cx);
     sources::configure_rust(cx);
+    context_menu::bind_keys(cx);
 }
 
 /// Opens a window showing `platform`.
@@ -194,6 +196,10 @@ pub struct Workbench {
     /// A modal dialog owns input until it has finished closing.
     dialog_open: bool,
     open_menu: Option<MenuId>,
+    context_menu: Option<context_menu::ShownContextMenu>,
+    /// The tree or list whose selected item the menu key acts on while the
+    /// editor does not have the keyboard: the one the user pointed at last.
+    menu_target: Option<retrowork_platform::MenuContext>,
     filter_input: Entity<InputState>,
     pub(crate) frame: SharedFrame,
     /// Scroll state of each virtualized list, by element id prefix, so that
@@ -392,6 +398,8 @@ impl Workbench {
             path_prompt: None,
             dialog_open: false,
             open_menu: None,
+            context_menu: None,
+            menu_target: None,
             filter_input,
             frame: SharedFrame::default(),
             lists: HashMap::new(),
@@ -519,7 +527,8 @@ impl Workbench {
     }
 
     /// Ids of every control modules contributed to this window: menu items,
-    /// toolbar buttons, dock tabs, dock dividers and shortcuts (`key.<chord>`).
+    /// context menu items, toolbar buttons, dock tabs, dock dividers and
+    /// shortcuts (`key.<chord>`), including the keys that open context menus.
     pub fn inventory(&self) -> Vec<String> {
         let contributions = self.platform.contributions();
         let mut controls = Vec::new();
@@ -529,6 +538,13 @@ impl Workbench {
                     .menu_items(&menu.id)
                     .into_iter()
                     .map(|item| format!("menu.{}.{}", menu.id, item.id)),
+            );
+        }
+        for context in contributions.menu_contexts() {
+            let name = context.name();
+            controls.extend(
+                (contributions.context_menu_items(context).into_iter())
+                    .map(|item| format!("context.{name}.{}", item.id)),
             );
         }
         controls.extend(
@@ -554,6 +570,9 @@ impl Workbench {
                 .iter()
                 .map(|binding| format!("key.{}", binding.chord)),
         );
+        if !contributions.menu_contexts().is_empty() {
+            controls.extend(context_menu::CONTEXT_MENU_KEYS.map(|key| format!("key.{key}")));
+        }
         controls
     }
 

@@ -261,6 +261,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "context-menus",
+        proves: "right-clicking a Projects node, a Test Results node, a Language Servers row and a place in the editor selects what is under the pointer and offers the commands that apply there, disabled with a reason where their availability says so, such as Cut and Copy without selected text; Open, Build, Run, Test, Close Project, Rerun Tests, Rerun Failed Tests, Restart Language Server (only the row's server), Cut, Copy, Paste and every Go and Code command run from these menus on that item, also on a word clicked inside a selection that is kept; the menu key and Shift+F10 open the menu of the focused editor or of the selected node or row; Escape closes a menu without running anything",
+        run: context_menus,
+        native_only: true,
+    },
+    Scenario {
         name: "project-cancel",
         proves: "Stop ends a running program from the toolbar, the menu and the keyboard",
         run: project_cancel,
@@ -275,8 +281,11 @@ pub const LANGUAGE_SERVER_ROW: &str = "view.language-server.servers.row.0";
 /// Element id of Tools > Restart Language Servers.
 pub const RESTART_LANGUAGE_SERVERS: &str = "menu.tools.restart-language-servers";
 
-/// How long rust-analyzer may take to start for the fixture workspace.
-const RUST_ANALYZER_PATIENCE: Duration = Duration::from_secs(60);
+/// How long rust-analyzer may take to start for the fixture workspace and
+/// to answer. Its first analysis runs `cargo metadata` and loads the
+/// standard library, which takes more than a minute on a host busy with the
+/// other tests of the suite.
+const RUST_ANALYZER_PATIENCE: Duration = Duration::from_secs(180);
 
 /// Opens the workspace's `main.rs`, waits until rust-analyzer serves it, and
 /// restarts it through the Tools menu.
@@ -801,7 +810,8 @@ fn row_where(ui: &mut Ui<'_>, prefix: &str, wanted: impl Fn(&str) -> bool) -> Ou
 /// Asks rust-analyzer with `ask` until `answered` holds. While it is still
 /// loading the workspace it may find nothing, find too little or refuse, so
 /// each answer that falls short is followed by the question again, until
-/// rust-analyzer has had its full patience.
+/// rust-analyzer has had its full patience. A question still waiting, or a
+/// rename still waiting for its name, is not an answer.
 fn until_answered(
     ui: &mut Ui<'_>,
     ask: impl Fn(&mut Ui<'_>) -> Outcome,
@@ -813,9 +823,9 @@ fn until_answered(
         let snapshot = ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
             ui.wait_for("an answer from rust-analyzer", |snapshot| {
                 answered(snapshot)
-                    || snapshot
-                        .text("status.message")
-                        .is_some_and(|status| !status.contains("asking about"))
+                    || snapshot.text("status.message").is_some_and(|status| {
+                        !status.contains("asking about") && !status.contains("enter the new name")
+                    })
             })
         })?;
         if answered(&snapshot) {
@@ -879,13 +889,65 @@ fn expect_build_line(ui: &mut Ui<'_>, part: &str) -> Outcome {
             &format!("a Build Output line containing {part:?}"),
             |snapshot| {
                 snapshot
-                    .with_prefix("view.projects.output.line.")
+                    .with_prefix(OUTPUT_LINE)
                     .iter()
                     .any(|line| line.label.contains(part))
             },
         )
         .map(drop)
     })
+}
+
+/// Prefix of the lines of Build Output.
+const OUTPUT_LINE: &str = "view.projects.output.line.";
+
+/// Most wheel turns spent looking for the first line of Build Output.
+const MAX_OUTPUT_SCROLLS: usize = 400;
+
+/// With the task stopped, so that Build Output no longer follows new lines,
+/// scrolls it back to its first line and then down until a line containing
+/// each of `parts` has been seen. A running program's early lines can scroll
+/// out of view before a busy host draws the next frame, so they are read
+/// once it has stopped.
+fn expect_stopped_output(ui: &mut Ui<'_>, parts: &[&str]) -> Outcome {
+    let shown = |snapshot: &UiSnapshot| -> Vec<(usize, String)> {
+        (snapshot.with_prefix(OUTPUT_LINE).into_iter())
+            .filter(|line| line.visible.is_some())
+            .filter_map(|line| {
+                let index = line.id[OUTPUT_LINE.len()..].parse().ok()?;
+                Some((index, line.label.clone()))
+            })
+            .collect()
+    };
+    let lines = |ui: &mut Ui<'_>| {
+        let snapshot = ui.wait_for("Build Output lines", |snapshot| !shown(snapshot).is_empty())?;
+        Ok::<_, String>(shown(&snapshot))
+    };
+    let area = ui.visible("dock.bottom")?;
+    let area = area.visible.expect("`visible` returned it").center();
+    let mut turns = 0;
+    while !lines(ui)?.iter().any(|(index, _)| *index == 0) {
+        if turns == MAX_OUTPUT_SCROLLS {
+            return Err("Build Output did not scroll back to its first line".into());
+        }
+        ui.scroll_at(area, -10)?;
+        turns += 1;
+    }
+    let mut missing = parts.to_vec();
+    let mut last = None;
+    loop {
+        let lines = lines(ui)?;
+        missing.retain(|part| !lines.iter().any(|(_, label)| label.contains(part)));
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let bottom = lines.iter().map(|(index, _)| *index).max();
+        if bottom == last {
+            return Err(format!("Build Output has no line containing {missing:?}"));
+        }
+        last = bottom;
+        ui.scroll_at(area, 3)?;
+    }
 }
 
 fn expect_task(ui: &mut Ui<'_>, part: &str) -> Outcome {
@@ -2210,15 +2272,19 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.click(PROJECTS_TAB)?;
     ui.click(&project_node("unit:app"))?;
     ui.press("f6")?;
-    expect_build_line(ui, "Configuration: Debug (run configuration slow)")?;
-    expect_build_line(
-        ui,
-        "SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --profile=dev --message-format=json --color never -- --greeting 'two words'",
-    )?;
-    expect_build_line(ui, "arguments: --greeting | two words")?;
-    expect_build_line(ui, "greeting: hello")?;
+    // The program prints what it was given before its first tick.
+    expect_build_line(ui, "tick ")?;
     ui.press("ctrl-f2")?;
     expect_task(ui, "Run bin slow: cancelled")?;
+    expect_stopped_output(
+        ui,
+        &[
+            "Configuration: Debug (run configuration slow)",
+            "SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --profile=dev --message-format=json --color never -- --greeting 'two words'",
+            "arguments: --greeting | two words",
+            "greeting: hello",
+        ],
+    )?;
     ui.checkpoint("arguments-reached-program")?;
 
     // The dialog renames, duplicates and deletes run configurations.
@@ -2488,15 +2554,18 @@ fn configurations_dialog_controls(ui: &mut Ui<'_>) -> Outcome {
     // The value of this machine reaches the program but is not shown, and
     // the shared file does not hold it.
     ui.press("f6")?;
-    expect_build_line(ui, "Configuration: Profiling (run configuration app)")?;
-    expect_build_line(
-        ui,
-        "SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --profile=profiling",
-    )?;
-    expect_build_line(ui, "greeting: machine-only")?;
-    expect_build_line(ui, "directory: slow")?;
+    expect_build_line(ui, "tick ")?;
     ui.press("ctrl-f2")?;
     expect_task(ui, "Run bin slow: cancelled")?;
+    expect_stopped_output(
+        ui,
+        &[
+            "Configuration: Profiling (run configuration app)",
+            "SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --profile=profiling",
+            "greeting: machine-only",
+            "directory: slow",
+        ],
+    )?;
     ui.checkpoint("machine-environment-reached-program")?;
     ui.click(PROJECTS_TAB)?;
     ui.double_click(&project_node("file:.retrowork/project.toml"))?;
@@ -2643,7 +2712,7 @@ fn run_and_stop(
     // Nothing is printed after the cancellation.
     let last_tick = |snapshot: &UiSnapshot| {
         snapshot
-            .with_prefix("view.projects.output.line.")
+            .with_prefix(OUTPUT_LINE)
             .iter()
             .filter_map(|line| line.label.strip_prefix("tick ")?.parse::<u32>().ok())
             .max()
@@ -4005,4 +4074,436 @@ fn editor_and_appearance_settings(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains("doc.problem.0", "workbench.theme")?;
     ui.expect_text("status.theme", "light")?;
     ui.checkpoint("invalid-theme-refused")
+}
+
+/// Element id of the context menu of Projects nodes.
+const PROJECT_MENU: &str = "context.tree.projects.tree";
+/// Element id of the context menu of Test Results nodes.
+const TEST_MENU: &str = "context.tree.projects.tests";
+/// Element id of the context menu of the editor.
+const EDITOR_MENU: &str = "context.editor";
+
+/// The item `item` of the open context menu `menu`.
+fn context_item(menu: &str, item: &str) -> String {
+    format!("{menu}.{item}")
+}
+
+/// Clicks item `item` of the open context menu `menu` and checks that the
+/// menu closed and the click ran `command`.
+fn choose_context(ui: &mut Ui<'_>, menu: &str, item: &str, command: &str) -> Outcome {
+    let item = context_item(menu, item);
+    let mark = ui.trace_mark()?;
+    ui.click(&item)?;
+    ui.expect_absent(menu)?;
+    ui.expect_trace(
+        mark,
+        &[("ui.activate", &item), ("command.executed", command)],
+    )
+}
+
+/// Fails unless item `item` of the open menu `menu` is disabled with a
+/// reason that contains `reason`.
+fn expect_disabled(ui: &mut Ui<'_>, menu: &str, item: &str, reason: &str) -> Outcome {
+    let item = context_item(menu, item);
+    let node = ui.visible(&item)?;
+    match node.disabled_reason.as_deref() {
+        Some(shown) if shown.contains(reason) => Ok(()),
+        shown => Err(format!(
+            "`{item}` is disabled with {shown:?}, not {reason:?}"
+        )),
+    }
+}
+
+/// Where a right-click lands on the character after the caret: just right
+/// of the caret's left edge, halfway down its line.
+fn caret_point(ui: &mut Ui<'_>) -> Outcome<(f32, f32)> {
+    let caret = ui.visible("doc.caret")?;
+    let place = caret.visible.expect("`visible` returned it");
+    Ok((place.x + 1., place.y + place.height / 2.))
+}
+
+/// Moves the cursor of the focused source to `line` and `column` with the
+/// keyboard and returns where a right-click lands there.
+fn caret_at(ui: &mut Ui<'_>, line: usize, column: usize) -> Outcome<(f32, f32)> {
+    ui.press("ctrl-home")?;
+    for _ in 1..line {
+        ui.press("down")?;
+    }
+    for _ in 1..column {
+        ui.press("right")?;
+    }
+    ui.expect_text_contains("doc.position", &format!("Ln {line}, Col {column}"))?;
+    caret_point(ui)
+}
+
+/// Opens the editor's context menu at `point` and checks that the cursor
+/// moved to `place`, such as `Ln 2, Col 30`, first.
+fn right_click_text(ui: &mut Ui<'_>, point: (f32, f32), place: &str) -> Outcome {
+    ui.right_click_at(point.0, point.1)?;
+    ui.expect_present(EDITOR_MENU)?;
+    ui.expect_text_contains("doc.position", place)
+}
+
+fn context_menus(ui: &mut Ui<'_>) -> Outcome {
+    let main = open_workspace_main(ui)?;
+    project_context_menus(ui)?;
+    test_results_context_menu(ui)?;
+    language_server_context_menu(ui)?;
+    let main_tab = format!("doc.tab.projects.source:{main}");
+    ui.click(&main_tab)?;
+    cut_copy_and_paste_by_context_menu(ui)?;
+    language_commands_by_context_menu(ui, &main_tab)?;
+    close_project_by_context_menu(ui)
+}
+
+/// With the workspace fixture open and its app target selected: tests the
+/// package under the pointer, closes another package's menu with Escape,
+/// builds that package from the menu the menu key opens, runs the app and
+/// opens `Cargo.toml`.
+fn project_context_menus(ui: &mut Ui<'_>) -> Outcome {
+    ui.click(PROJECTS_TAB)?;
+    ui.expect_selected(&project_node("target:app:bin:app"), true)?;
+    ui.right_click(&project_node("unit:checks"))?;
+    ui.expect_selected(&project_node("unit:checks"), true)?;
+    ui.expect_present(PROJECT_MENU)?;
+    expect_disabled(ui, PROJECT_MENU, "open", "not a file")?;
+    for item in ["build", "test", "close-project"] {
+        let node = ui.visible(&context_item(PROJECT_MENU, item))?;
+        if let Some(reason) = node.disabled_reason {
+            return Err(format!("`{item}` is disabled: {reason}"));
+        }
+    }
+    ui.checkpoint("project-menu")?;
+    choose_context(ui, PROJECT_MENU, "test", "projects.test")?;
+    ui.expect_selected(TEST_RESULTS_TAB, true)?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test checks: failed (exit code 101); 1 passed, 1 failed",
+    )?;
+    ui.checkpoint("pointed-package-tested")?;
+
+    ui.click(PROJECTS_TAB)?;
+    ui.right_click(&project_node("unit:greeter"))?;
+    ui.expect_present(PROJECT_MENU)?;
+    let mark = ui.trace_mark()?;
+    ui.press("escape")?;
+    ui.expect_absent(PROJECT_MENU)?;
+    ui.expect_trace(mark, &[("context_menu.closed", PROJECT_MENU)])?;
+    ui.expect_no_trace(mark, "command.executed")?;
+    ui.expect_selected(&project_node("unit:greeter"), true)?;
+    let mark = ui.trace_mark()?;
+    ui.press("menu")?;
+    ui.expect_present(PROJECT_MENU)?;
+    ui.expect_trace(mark, &[("ui.activate", "key.menu")])?;
+    choose_context(ui, PROJECT_MENU, "build", "projects.build")?;
+    ui.expect_selected(BUILD_OUTPUT_TAB, true)?;
+    expect_task(ui, "Build greeter: succeeded")?;
+    ui.checkpoint("selected-package-built")?;
+
+    ui.click(PROJECTS_TAB)?;
+    ui.right_click(&project_node("target:app:bin:app"))?;
+    choose_context(ui, PROJECT_MENU, "run", "projects.run")?;
+    expect_task(ui, "Run bin app: succeeded")?;
+    expect_build_line(ui, "Hello, RetroWork!")?;
+
+    ui.click(PROJECTS_TAB)?;
+    ui.right_click(&project_node("file:Cargo.toml"))?;
+    choose_context(ui, PROJECT_MENU, "open", "projects.open-item")?;
+    let (_, title) = selected_document(ui, "projects.source")?;
+    if title != "Cargo.toml" {
+        return Err(format!("expected Cargo.toml to open, got {title:?}"));
+    }
+    ui.expect_text_contains("doc.source", "[workspace]")?;
+    ui.checkpoint("file-opened")
+}
+
+/// Reruns the failed test of the `checks` package from its Test Results
+/// menu, then reruns the selected test from the menu Shift+F10 opens.
+fn test_results_context_menu(ui: &mut Ui<'_>) -> Outcome {
+    let failed = "FAILED  tests::answer_is_forty_two  checks/src/lib.rs:14:9";
+    let rerun = "Test lib checks: failed (exit code 101); 0 passed, 1 failed";
+    ui.click(TEST_RESULTS_TAB)?;
+    let item = test_item(ui, failed)?;
+    ui.right_click(&item)?;
+    ui.expect_selected(&item, true)?;
+    let mark = ui.trace_mark()?;
+    choose_context(
+        ui,
+        TEST_MENU,
+        "rerun-failed-tests",
+        "projects.rerun-failed-tests",
+    )?;
+    ui.expect_trace(
+        mark,
+        &[("task.started", "-- tests::answer_is_forty_two --exact")],
+    )?;
+    expect_label(ui, TEST_RUN, rerun)?;
+
+    let item = test_item(ui, failed)?;
+    ui.click(&item)?;
+    ui.expect_selected(&item, true)?;
+    let mark = ui.trace_mark()?;
+    ui.press("shift-f10")?;
+    ui.expect_present(TEST_MENU)?;
+    ui.checkpoint("test-menu-by-keyboard")?;
+    choose_context(ui, TEST_MENU, "rerun-tests", "projects.rerun-tests")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.shift-f10"),
+            ("task.started", "-- tests::answer_is_forty_two --exact"),
+        ],
+    )?;
+    expect_label(ui, TEST_RUN, rerun)
+}
+
+/// Restarts rust-analyzer from the menu of its row in Language Servers.
+fn language_server_context_menu(ui: &mut Ui<'_>) -> Outcome {
+    let menu = "context.list.language-server.servers";
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    // A click selects the row, whose menu the Menu key then opens.
+    ui.click(LANGUAGE_SERVER_ROW)?;
+    ui.expect_selected(LANGUAGE_SERVER_ROW, true)?;
+    let mark = ui.trace_mark()?;
+    ui.press("menu")?;
+    ui.expect_present(menu)?;
+    ui.press("escape")?;
+    ui.expect_absent(menu)?;
+    ui.expect_trace(
+        mark,
+        &[("ui.activate", "key.menu"), ("context_menu.closed", menu)],
+    )?;
+    ui.expect_no_trace(mark, "command.executed")?;
+    ui.right_click(LANGUAGE_SERVER_ROW)?;
+    ui.expect_present(menu)?;
+    choose_context(ui, menu, "restart-server", "language-server.restart-server")?;
+    ui.expect_text_contains("status.message", "Restarting rust-analyzer for ")?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "1")
+    })?;
+    ui.checkpoint("server-restarted")
+}
+
+/// In the workspace's `main.rs`: copies the selected `main` from the menu
+/// of a right-click inside the selection, pastes it where another
+/// right-click puts the cursor, and cuts it again from the menu Shift+F10
+/// opens. The menu key opens the editor's menu, and Escape closes it
+/// without running anything and gives the keyboard back to the editor.
+pub fn cut_copy_and_paste_by_context_menu(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("doc.source")?;
+    let start = caret_at(ui, 1, 4)?;
+    for _ in 0..4 {
+        ui.press("shift-right")?;
+    }
+    ui.expect_text("doc.selection", "main")?;
+    let end = caret_point(ui)?;
+    let inside = ((start.0 + end.0) / 2., start.1);
+    ui.right_click_at(inside.0, inside.1)?;
+    ui.expect_present(EDITOR_MENU)?;
+    ui.expect_text("doc.selection", "main")?;
+    ui.checkpoint("editor-menu")?;
+    choose_context(ui, EDITOR_MENU, "copy", "editor.copy")?;
+    ui.expect_focused("doc.source")?;
+
+    let line_end = caret_at(ui, 3, 2)?;
+    ui.press("ctrl-home")?;
+    right_click_text(ui, line_end, "Ln 3, Col 2")?;
+    // With nothing selected there is nothing to cut or copy.
+    for item in ["cut", "copy"] {
+        expect_disabled(
+            ui,
+            EDITOR_MENU,
+            item,
+            "Select the text to cut or copy first",
+        )?;
+    }
+    let paste = ui.visible(&context_item(EDITOR_MENU, "paste"))?;
+    if let Some(reason) = paste.disabled_reason {
+        return Err(format!("Paste is disabled: {reason}"));
+    }
+    choose_context(ui, EDITOR_MENU, "paste", "editor.paste")?;
+    ui.expect_text("doc.source", "}main")?;
+    ui.checkpoint("pasted-at-pointer")?;
+
+    for _ in 0..4 {
+        ui.press("shift-left")?;
+    }
+    ui.expect_text("doc.selection", "main")?;
+    let mark = ui.trace_mark()?;
+    ui.press("shift-f10")?;
+    ui.expect_present(EDITOR_MENU)?;
+    choose_context(ui, EDITOR_MENU, "cut", "editor.cut")?;
+    ui.expect_trace(mark, &[("ui.activate", "key.shift-f10")])?;
+    ui.expect_text("doc.source", "}")?;
+    ui.expect_text("doc.selection", "")?;
+
+    let mark = ui.trace_mark()?;
+    ui.press("menu")?;
+    ui.expect_present(EDITOR_MENU)?;
+    ui.press("escape")?;
+    ui.expect_absent(EDITOR_MENU)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.menu"),
+            ("context_menu.closed", EDITOR_MENU),
+        ],
+    )?;
+    ui.expect_no_trace(mark, "command.executed")?;
+    ui.expect_focused("doc.source")?;
+    ui.expect_text("doc.source", "}")
+}
+
+/// Runs every Go and Code command from the menu of a right-click on the
+/// name it is about, after moving the cursor elsewhere, in the workspace's
+/// `main.rs`, whose tab is `main_tab`, once rust-analyzer is ready.
+fn language_commands_by_context_menu(ui: &mut Ui<'_>, main_tab: &str) -> Outcome {
+    ui.click("doc.source")?;
+    // `greeting` in `greeter::greeting("RetroWork")`, inside the parentheses,
+    // and `main`.
+    let greeting = caret_at(ui, 2, 30)?;
+    let argument = caret_at(ui, 2, 38)?;
+    let main = caret_at(ui, 1, 4)?;
+    let module = caret_at(ui, 2, 22)?;
+    let ask = |ui: &mut Ui<'_>, point, place: &str, item: &str| {
+        ui.click("doc.source")?;
+        ui.press("ctrl-end")?;
+        right_click_text(ui, point, place)?;
+        choose_context(ui, EDITOR_MENU, item, &format!("language-server.{item}"))
+    };
+
+    until_answered(
+        ui,
+        |ui| ask(ui, greeting, "Ln 2, Col 30", "definition"),
+        in_greeter,
+    )?;
+    ui.checkpoint("definition-by-context-menu")?;
+    ui.click(main_tab)?;
+    let call = |cells: &str| {
+        cells.starts_with("greeting\treference\t") && cells.ends_with("app/src/main.rs:2:29")
+    };
+    until_answered(
+        ui,
+        |ui| ask(ui, greeting, "Ln 2, Col 30", "references"),
+        |snapshot| has_row(snapshot, NAVIGATION_ROW, call),
+    )?;
+    let symbol = |cells: &str| cells == "main\tFunction\tsrc/main.rs:1:4";
+    until_answered(
+        ui,
+        |ui| ask(ui, main, "Ln 1, Col 4", "symbols"),
+        |snapshot| has_row(snapshot, NAVIGATION_ROW, symbol),
+    )?;
+    ui.checkpoint("navigation-by-context-menu")?;
+
+    ui.click(ASSISTANCE_TAB)?;
+    let documented = |snapshot: &UiSnapshot| {
+        assistance(snapshot).first() == Some(&"Documentation for `greeting`")
+    };
+    until_answered(
+        ui,
+        |ui| ask(ui, greeting, "Ln 2, Col 30", "documentation"),
+        documented,
+    )?;
+    // Inside a selection of `greeter::greeting` the caret stays at its end,
+    // after `greeting`; the right-click on `greeter` is what the command
+    // asks about, and the selection stays.
+    let in_selection = |ui: &mut Ui<'_>| {
+        ui.click("doc.source")?;
+        caret_at(ui, 2, 20)?;
+        for _ in 0.."greeter::greeting".len() {
+            ui.press("shift-right")?;
+        }
+        ui.expect_text("doc.selection", "greeter::greeting")?;
+        right_click_text(ui, module, "Ln 2, Col 37")?;
+        ui.expect_text("doc.selection", "greeter::greeting")?;
+        choose_context(
+            ui,
+            EDITOR_MENU,
+            "documentation",
+            "language-server.documentation",
+        )
+    };
+    let about_module = |snapshot: &UiSnapshot| {
+        (assistance(snapshot).first()).is_some_and(|line| line.ends_with(" for `greeter`"))
+    };
+    until_answered(ui, in_selection, about_module)?;
+    ui.checkpoint("clicked-word-inside-selection")?;
+    let signed = |snapshot: &UiSnapshot| assistance(snapshot).first() == Some(&"Signature help");
+    until_answered(
+        ui,
+        |ui| ask(ui, argument, "Ln 2, Col 38", "signature"),
+        signed,
+    )?;
+    let template = |line: &&str| line.starts_with("Generate a documentation template");
+    until_answered(
+        ui,
+        |ui| ask(ui, main, "Ln 1, Col 4", "code-actions"),
+        |snapshot| assistance(snapshot).iter().any(template),
+    )?;
+    ui.checkpoint("assistance-by-context-menu")?;
+
+    // Completion of a half-typed name on a new line, which is removed again.
+    ui.click("doc.source")?;
+    caret_at(ui, 2, 1)?;
+    ui.press("end")?;
+    ui.press("enter")?;
+    ui.type_text("greeter::gre")?;
+    let typed = caret_point(ui)?;
+    let completed = |snapshot: &UiSnapshot| {
+        let lines = assistance(snapshot);
+        (lines.first()).is_some_and(|line| line.ends_with(" for `gre`"))
+            && lines.iter().any(|line| line.starts_with("greeting"))
+    };
+    until_answered(
+        ui,
+        |ui| ask(ui, typed, "Ln 3, Col 17", "complete"),
+        completed,
+    )?;
+    ui.click("doc.source")?;
+    caret_at(ui, 3, 1)?;
+    ui.press("ctrl-e")?;
+    ui.expect_text_contains("doc.source", "}")?;
+
+    // A local variable typed after the opening brace of `main` is renamed,
+    // and the rename taken back.
+    ui.click("doc.source")?;
+    caret_at(ui, 1, 12)?;
+    ui.press("enter")?;
+    ui.type_text("let name = 1;")?;
+    let name = caret_at(ui, 2, 10)?;
+    let renamed =
+        |snapshot: &UiSnapshot| assistance(snapshot).first() == Some(&"Renamed `name` in 1 file");
+    let rename = |ui: &mut Ui<'_>| {
+        ask(ui, name, "Ln 2, Col 10", "rename")?;
+        ui.expect_focused(ASSISTANCE_INPUT)?;
+        ui.press("ctrl-a")?;
+        ui.type_text("who")?;
+        ui.press("enter")
+    };
+    until_answered(ui, rename, renamed)?;
+    ui.click("doc.source")?;
+    caret_at(ui, 2, 1)?;
+    ui.expect_text_contains("doc.source", "let who = 1;")?;
+    ui.press("ctrl-end")?;
+    right_click_text(ui, name, "Ln 2, Col 10")?;
+    choose_context(ui, EDITOR_MENU, "undo-edit", "language-server.undo-edit")?;
+    ui.expect_text_contains("doc.source", "let name = 1;")?;
+    ui.checkpoint("rename-undone-by-context-menu")
+}
+
+/// Closes the project from the menu of its root node.
+fn close_project_by_context_menu(ui: &mut Ui<'_>) -> Outcome {
+    ui.click(PROJECTS_TAB)?;
+    ui.right_click(&project_node("project"))?;
+    ui.expect_selected(&project_node("project"), true)?;
+    choose_context(ui, PROJECT_MENU, "close-project", "projects.close")?;
+    ui.expect_text(
+        "view.projects.tree.empty",
+        "Use File > Import Project or Open Project.",
+    )?;
+    ui.checkpoint("project-closed")
 }

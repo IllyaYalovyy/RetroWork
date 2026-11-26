@@ -14,7 +14,8 @@
 //! crashes, refuses to start or does not answer in time is reported in the
 //! Output with the reason and stays stopped until the user restarts it with
 //! **Tools > Restart Language Servers**. The **Language Servers** view lists
-//! every server with its folder, state and number of documents.
+//! every server with its folder, state and number of documents; **Restart
+//! Language Server** in the context menu of a row restarts only that server.
 //!
 //! Diagnostics that a server publishes for an open document are put on the
 //! document's editing session, where the editor underlines them and the
@@ -26,6 +27,11 @@
 //! active document. One definition opens at once; other results are listed in
 //! the **Navigation** view, where selecting one opens the file at that place
 //! through the Editor module.
+//!
+//! The editor's context menu offers every command of the Go and Code menus
+//! after the Editor module's clipboard commands. Right-clicking moves the
+//! cursor to the clicked place first, so they act on the word under the
+//! pointer.
 //!
 //! Other modules send requests with [`LanguageServers::request`] and withdraw
 //! them with [`LanguageServers::cancel`]. Answers that arrive for withdrawn
@@ -43,6 +49,7 @@ mod servers;
 mod text;
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -52,9 +59,9 @@ use assist::{Action, Assist, AssistView};
 use files::FileWorker;
 use navigation::{LocationsView, Navigation, Query};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandDefinition, CommandId, Dependency, MenuId, Module,
-    ModuleManifest, Shell, TableColumn, TableModel, TableRow, Tone, ViewContent, ViewId,
-    ViewLocation, ViewProvider, core::MENU_TOOLS,
+    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
+    Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, TableColumn, TableModel,
+    TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_TOOLS,
 };
 use semver::Version;
 use serde_json::Value;
@@ -70,6 +77,10 @@ pub const MODULE_ID: &str = "retrowork.language-server";
 
 /// Restarts every language server (Tools > Restart Language Servers).
 pub const COMMAND_RESTART: &str = "language-server.restart";
+
+/// Restarts only the server selected in the Language Servers view (Restart
+/// Language Server in the context menu of its row).
+pub const COMMAND_RESTART_SERVER: &str = "language-server.restart-server";
 
 /// Id of the Language Servers view in the bottom dock.
 pub const VIEW_SERVERS: &str = "language-server.servers";
@@ -170,6 +181,7 @@ impl Module for LanguageServerModule {
 /// Activates the module with `files` looking at the files of search results.
 fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), ActivationError> {
     let servers = Rc::new(LanguageServers::new(cx));
+    let selected = Rc::new(SelectedServer::default());
     cx.provide(Rc::clone(&servers))?;
     cx.manage(servers.clone());
     cx.observe_documents(servers.clone());
@@ -178,14 +190,17 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
         "Language Servers",
         ViewLocation::Bottom,
         40,
-        Rc::new(ServersView(Rc::clone(&servers))),
+        Rc::new(ServersView {
+            servers: Rc::clone(&servers),
+            selected: Rc::clone(&selected),
+        }),
     )?;
     let (restarted, started) = (Rc::clone(&servers), Rc::clone(&servers));
     let restart = CommandDefinition::new(
         CommandId::literal(COMMAND_RESTART),
         "Restart Language Servers",
         move |cx| {
-            restarted.restart(cx);
+            restarted.restart(None, cx);
             Ok(())
         },
     )
@@ -205,6 +220,35 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
         None,
         60,
     )?;
+    let (restarted, checked) = (Rc::clone(&servers), Rc::clone(&servers));
+    let (chosen, shown) = (Rc::clone(&selected), selected);
+    cx.register_command(
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_RESTART_SERVER),
+            "Restart Language Server",
+            move |cx| {
+                let server = chosen
+                    .current(&restarted)
+                    .ok_or_else(|| CommandError::failed(NO_SERVER_SELECTED))?;
+                restarted.restart(Some(&server), cx);
+                Ok(())
+            },
+        )
+        .available_when(move |_, _, _| {
+            shown
+                .current(&checked)
+                .map(drop)
+                .ok_or_else(|| NO_SERVER_SELECTED.into())
+        }),
+    )?;
+    cx.context_menu_item(
+        MenuContext::ListRow(ViewId::literal(VIEW_SERVERS)),
+        "restart-server",
+        "Restart Language Server",
+        CommandId::literal(COMMAND_RESTART_SERVER),
+        None,
+        0,
+    )?;
     let navigation = Rc::new(Navigation::new(Rc::clone(&servers), cx.inbox(), files));
     cx.provide(Rc::clone(&navigation))?;
     cx.observe_documents(navigation.clone());
@@ -212,8 +256,14 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     activate_assist(cx, Rc::new(Assist::new(servers)))
 }
 
-/// Contributes the Go menu, its commands and shortcuts, and the Navigation
-/// view.
+/// Where the Go menu's commands start in the editor's context menu, after
+/// the Editor module's clipboard commands.
+const CONTEXT_GO_ORDER: i32 = 100;
+/// Where the Code menu's commands start in the editor's context menu.
+const CONTEXT_CODE_ORDER: i32 = 200;
+
+/// Contributes the Go menu, its commands and shortcuts, the same commands in
+/// the editor's context menu, and the Navigation view.
 fn activate_navigation(
     cx: &mut ActivationContext<'_>,
     navigation: Rc<Navigation>,
@@ -253,13 +303,22 @@ fn activate_navigation(
             None,
             order as i32,
         )?;
+        cx.context_menu_item(
+            MenuContext::Editor,
+            item,
+            title,
+            CommandId::literal(id),
+            None,
+            CONTEXT_GO_ORDER + order as i32,
+        )?;
         cx.key_binding(key, CommandId::literal(id), None)?;
     }
     Ok(())
 }
 
-/// Contributes the Code menu, its commands and shortcuts, and the Assistance
-/// view. Nothing here runs unless the user starts it.
+/// Contributes the Code menu, its commands and shortcuts, the same commands
+/// in the editor's context menu, and the Assistance view. Nothing here runs
+/// unless the user starts it.
 fn activate_assist(
     cx: &mut ActivationContext<'_>,
     assist: Rc<Assist>,
@@ -311,6 +370,14 @@ fn activate_assist(
             None,
             order as i32,
         )?;
+        cx.context_menu_item(
+            MenuContext::Editor,
+            item,
+            title,
+            CommandId::literal(id),
+            None,
+            CONTEXT_CODE_ORDER + order as i32,
+        )?;
         cx.key_binding(key, CommandId::literal(id), None)?;
     }
     let (undoer, checker) = (Rc::clone(&assist), assist);
@@ -330,15 +397,49 @@ fn activate_assist(
         None,
         50,
     )?;
+    cx.context_menu_item(
+        MenuContext::Editor,
+        "undo-edit",
+        "Undo Language Edit",
+        CommandId::literal(COMMAND_UNDO_EDIT),
+        None,
+        CONTEXT_CODE_ORDER + 50,
+    )?;
     Ok(())
 }
 
-/// Lists every server with its folder, state and documents.
-struct ServersView(Rc<LanguageServers>);
+/// Why Restart Language Server cannot run.
+const NO_SERVER_SELECTED: &str = "Select a server in Language Servers";
+
+/// The server selected in the Language Servers view, by name and folder, so
+/// that the selection follows the server when the list changes.
+#[derive(Default)]
+struct SelectedServer(RefCell<Option<(String, PathBuf)>>);
+
+impl SelectedServer {
+    /// The selected server and its row, if it is still listed.
+    fn row(&self, servers: &LanguageServers) -> Option<(usize, ServerStatus)> {
+        let selected = self.0.borrow();
+        let (name, root) = selected.as_ref()?;
+        (servers.servers().into_iter().enumerate()).find(|(_, server)| server.is(name, root))
+    }
+
+    /// The selected server, if it is still listed.
+    fn current(&self, servers: &LanguageServers) -> Option<ServerStatus> {
+        self.row(servers).map(|(_, server)| server)
+    }
+}
+
+/// Lists every server with its folder, state and documents. Selecting a row
+/// chooses the server that Restart Language Server restarts.
+struct ServersView {
+    servers: Rc<LanguageServers>,
+    selected: Rc<SelectedServer>,
+}
 
 impl ViewProvider for ServersView {
     fn content(&self, _shell: &Shell) -> ViewContent {
-        let rows: Vec<TableRow> = (self.0.servers().into_iter())
+        let rows: Vec<TableRow> = (self.servers.servers().into_iter())
             .map(|server| TableRow {
                 tone: match server.state {
                     ServerState::Starting => Tone::Muted,
@@ -372,8 +473,16 @@ impl ViewProvider for ServersView {
                 count => format!("{count} servers"),
             },
             rows: Rc::new(rows),
-            selected: None,
+            selected: self.selected.row(&self.servers).map(|(row, _)| row),
             filter: None,
         })
+    }
+
+    fn handle(&self, event: ViewEvent, _: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        if let ViewEvent::RowSelect(row) = event {
+            let server = self.servers.servers().into_iter().nth(row);
+            *self.selected.0.borrow_mut() = server.map(|server| (server.name, server.root));
+        }
+        Ok(())
     }
 }

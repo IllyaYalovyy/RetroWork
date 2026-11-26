@@ -591,3 +591,41 @@ No library or tool was added. The choices, with what was reused:
   shortcut in the code editor's key context too lets the module's binding take
   precedence; unbinding the component's keys one by one would need a list that
   follows its releases.
+
+## Context menus
+
+No library or tool was added. The menus use the `menu` module of
+gpui-component 0.10.0, already a dependency through GPUI Kit. The choices,
+with what was reused:
+
+- **The library's `PopupMenu` draws every context menu.** It gives keyboard
+  navigation (Up, Down, Enter), Escape, closing on a click outside, disabled
+  items, separators and returning focus on close. The toolbar selectors
+  already use the same popup through `DropdownMenu`.
+- **`ContextMenuExt` is not used.** The library's context menu trigger opens
+  only on a right button press or a long press; its open state and its
+  `open_menu` function are private, so nothing else can open it. The task needs
+  the Menu key and Shift+F10 to open the same menu, and the workbench needs to
+  select the node or row under the pointer before the menu reads the
+  commands' availability. The workbench therefore builds the `PopupMenu`
+  itself (`PopupMenu::build`) and shows it with GPUI's `deferred` and
+  `anchored`, the way the library's trigger does, for both the pointer and
+  the keyboard. This is the smallest part of the module that serves both.
+- **The editor component's own right-click menu is replaced, not added to.**
+  The component moves the cursor on a right-click and then calls the builder
+  set with `Editor::context_menu`. That builder returns the component's
+  `NativeMenu`, which on Linux is a separate drawn fallback of the
+  `native_menu` module; showing it would mean a second menu implementation
+  beside the `menu` module and could not hold platform commands with their
+  availability. The workbench's builder opens the contributed `PopupMenu` at
+  the pointer and returns an empty `NativeMenu`, which the component does not
+  show. The cursor placement stays the component's.
+- **Cut, Copy and Paste are the component's.** The Editor module's commands
+  only ask the front end, through the existing line-command request, to send
+  the component's `Cut`, `Copy` and `Paste` actions to the editor, so the
+  clipboard, the undo step and the edit notification are the component's.
+- **Menu items are not commands of their own.** A context menu item names an
+  existing command and its arguments, and the command's availability rule
+  enables it, so no command logic exists twice. The Projects module's Open
+  item needed a command for the selected item; the tree's double-click now
+  opens through the same function.

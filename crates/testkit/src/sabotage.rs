@@ -65,6 +65,14 @@ impl UiDriver for Sabotage<'_> {
         }
     }
 
+    fn pointer_right_click(&mut self, x: f32, y: f32) -> Outcome {
+        match self.fault {
+            Fault::DropPointer => Ok(()),
+            Fault::MisaimPointer { dx, dy } => self.inner.pointer_right_click(x + dx, y + dy),
+            Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_right_click(x, y),
+        }
+    }
+
     fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome {
         match self.fault {
             Fault::DropPointer => Ok(()),

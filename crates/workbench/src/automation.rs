@@ -70,6 +70,8 @@ pub enum Request {
 pub enum InjectedInput {
     /// Move, press and release the left button at a window position.
     Click { x: f32, y: f32, count: usize },
+    /// Move, press and release the right button at a window position.
+    RightClick { x: f32, y: f32 },
     /// Press the left button at `from`, move to `to` and release it.
     Drag { from: (f32, f32), to: (f32, f32) },
     /// Turn the mouse wheel `notches` steps with the pointer at `at`.
@@ -274,44 +276,58 @@ impl Workbench {
     }
 }
 
+/// Moves the pointer to `position`, then presses and releases `button`
+/// `count` times there.
+fn click(
+    button: MouseButton,
+    position: gpui::Point<gpui::Pixels>,
+    count: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let modifiers = Modifiers::default();
+    window.dispatch_event(
+        MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    for click_count in 1..=count.max(1) {
+        window.dispatch_event(
+            MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    }
+}
+
 /// Feeds `event` into the window's normal event dispatch.
 fn inject(event: InjectedInput, window: &mut Window, cx: &mut App) -> Result<(), String> {
     match event {
         InjectedInput::Click { x, y, count } => {
-            let position = point(px(x), px(y));
-            let modifiers = Modifiers::default();
-            window.dispatch_event(
-                MouseMoveEvent {
-                    position,
-                    pressed_button: None,
-                    modifiers,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            for click_count in 1..=count.max(1) {
-                window.dispatch_event(
-                    MouseDownEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers,
-                        click_count,
-                        first_mouse: false,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-                window.dispatch_event(
-                    MouseUpEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers,
-                        click_count,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-            }
+            click(MouseButton::Left, point(px(x), px(y)), count, window, cx)
+        }
+        InjectedInput::RightClick { x, y } => {
+            click(MouseButton::Right, point(px(x), px(y)), 1, window, cx)
         }
         InjectedInput::Drag { from, to } => {
             let modifiers = Modifiers::default();

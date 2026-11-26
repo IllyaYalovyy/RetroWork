@@ -117,16 +117,15 @@ impl Workbench {
                     state.focus_handle(cx).is_focused(window),
                 );
                 if previous.as_ref() != Some(&current) {
+                    let selected = !current.0.is_empty();
                     previous = Some(current);
-                    let cursor = state.cursor_position();
+                    let cursor = text_point(state.cursor_position());
                     if let Some(session) = (this.platform.shell().document(id))
                         .and_then(|document| document.provider.session())
                     {
-                        session.set_cursor(TextPoint::new(
-                            cursor.line as usize + 1,
-                            cursor.character as usize + 1,
-                        ));
+                        session.set_cursor(cursor);
                     }
+                    this.platform.shell_mut().set_text_selected(id, selected);
                     cx.notify();
                 }
             });
@@ -194,17 +193,24 @@ impl Workbench {
         }
         let matched = editor.show_brackets(model.language, cx);
         let state = editor.input.read(cx);
+        let cursor = state.cursor();
+        if let Some(caret) = state.range_to_bounds(&(cursor..cursor)) {
+            let caret = gpui::Bounds::new(caret.origin, gpui::size(px(2.), caret.size.height));
+            Probe::new("doc.caret", Role::Text, "Caret").record(
+                &self.frame,
+                caret,
+                state.input_bounds(),
+            );
+        }
         let bar = editor.bar.view(id, state);
         let position = state.cursor_position();
         // Commands act on the session's cursor; it must be the one shown, also
         // when a reveal moved the editor before the session existed or
         // without a change the observation above saw.
         if let Some(session) = &model.editing {
-            session.set_cursor(TextPoint::new(
-                position.line as usize + 1,
-                position.character as usize + 1,
-            ));
+            session.set_cursor(text_point(position));
         }
+        (self.platform.shell_mut()).set_text_selected(id, !state.selected_range().is_empty());
         let selected = state.selected_text().chars().take(4096).collect::<String>();
         let current = state
             .text()
@@ -279,6 +285,19 @@ impl Workbench {
                         Editor::new(&editor.input)
                             .when(!model.style.font_family.is_empty(), |editor| {
                                 editor.font_family(model.style.font_family.clone())
+                            })
+                            // The editor moves its cursor on a right-click and
+                            // then asks for a menu. The workbench shows the
+                            // contributed one; the empty one returned here
+                            // keeps the component's own menu hidden.
+                            .context_menu({
+                                let owner = cx.weak_entity();
+                                move |empty, window, cx| {
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.editor_right_clicked(window, cx)
+                                    });
+                                    empty
+                                }
                             })
                             .text_size(px(model.style.font_size as f32))
                             .readonly(model.editing.is_none())
@@ -496,6 +515,11 @@ pub(super) fn configure_rust(cx: &mut App) {
         LanguageConfig::default().auto_closing_pairs(pairs),
         cx,
     );
+}
+
+/// The platform's one-based point of the editor's zero-based `position`.
+pub(super) fn text_point(position: Position) -> TextPoint {
+    TextPoint::new(position.line as usize + 1, position.character as usize + 1)
 }
 
 /// The editor's zero-based position of a one-based point.

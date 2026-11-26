@@ -192,6 +192,8 @@ button events of one click or double click together and then waits once for
 the X server: GPUI counts a press towards a double click only when it handles
 it within 400 ms of the previous one, so presses sent one round trip apart
 could be split by a slow frame on a busy host and arrive as two single clicks.
+A right-click is the motion, a button 3 press and its release sent the same
+way.
 
 Scenarios find controls by semantic id and click the centre of their visible
 part. They wait for observable conditions with a deadline, never for a fixed
@@ -200,6 +202,8 @@ time. Ids:
 | Id | Element |
 |---|---|
 | `menu.<menu>`, `menu.<menu>.<item>` | menu title, item of the open menu |
+| `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tree.<view>`, `list.<view>`) and its item |
+| `doc.caret` | caret of the active source, where a right-click on that place aims |
 | `toolbar.<item>` | toolbar button |
 | `dock.<left\|bottom>.tab.<view>` | docked view tab |
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |
@@ -352,6 +356,25 @@ Edit menu or the editor's state. The evidence step checks and exports the checkp
 `indented-and-commented`, `lines-moved`, `lines-duplicated-and-deleted`,
 `brackets-matched` and `comment-refused-without-token` as `line-editing-*`
 files.
+
+The native `context-menus` scenario opens the workspace fixture and operates
+every context menu item with the pointer: Test, Build, Run, Open and Close
+Project on Projects nodes, Rerun Failed Tests and Rerun Tests on a Test Results
+node, Restart Language Server on a Language Servers row, and Cut, Copy, Paste
+and every Go and Code command in the editor, each on a node, row or text place
+other than the one selected before the right-click, and Show Documentation on
+a word clicked inside a selection that ends on another word. It checks Cut and
+Copy disabled after a right-click on unselected text. It opens menus with the
+Menu key and Shift+F10 too, and closes one of the tree, one of a Language
+Servers row and one of the editor with Escape, checking that no command ran. To aim at a text place it moves the
+caret there with the keyboard, reads the `doc.caret` element, moves the caret
+away and right-clicks the recorded place. Its negative controls
+(`dropped-pointer-in-context-menus`, `dropped-keyboard-in-context-menus` and
+`misaimed-pointer-in-context-menus`, 24 px) break input during the clipboard
+steps and must fail with a message naming a context menu or the editor's
+state. The evidence step checks and exports its checkpoints as
+`context-menus-*` files. A headless test drives a test module's tree and list
+menus the same way, without Cargo or rust-analyzer.
 
 The native `find-replace-and-go-to-line` scenario opens a source and operates
 Edit > Find, Replace and Go to Line by menu and by Ctrl+F, Ctrl+H and Ctrl+G.

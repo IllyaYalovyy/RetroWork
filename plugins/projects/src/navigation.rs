@@ -75,8 +75,19 @@ impl Navigation {
             || self.roots.iter().any(|node| node.id == id)
             || id == "targets"
     }
-    pub(super) fn file(&self, id: &str) -> Option<PathBuf> {
-        self.paths.get(id).cloned()
+    /// The path of node `id` when it is a file shown in the tree, not a folder.
+    pub(super) fn leaf(&self, id: &str) -> Option<PathBuf> {
+        fn find<'a>(nodes: &'a [TreeNode], id: &str) -> Option<&'a TreeNode> {
+            (nodes.iter()).find_map(|node| {
+                if node.id == id {
+                    Some(node)
+                } else {
+                    find(&node.children, id)
+                }
+            })
+        }
+        let node = find(&self.roots, id).filter(|node| !node.is_folder)?;
+        self.paths.get(&node.id).cloned()
     }
     fn insert_children(nodes: &mut [TreeNode], id: &str, children: &[TreeNode]) {
         for node in nodes {

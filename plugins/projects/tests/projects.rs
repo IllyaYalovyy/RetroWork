@@ -11,18 +11,19 @@ use std::{
 };
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandError, CommandId, Dependency, Module,
+    ActivationContext, ActivationError, CommandError, CommandId, Dependency, MenuContext, Module,
     ModuleManifest, Platform, SourceModel, TableModel, TextModel, TextPoint, Tone, TreeModel,
     ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget, document_session,
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_CLOSE, COMMAND_EDIT_CONFIGURATIONS,
-    COMMAND_OPEN, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN, COMMAND_SELECT_BUILD,
-    COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST, Diagnostic, Interpretation, Location,
-    MAX_OUTPUT_LINES, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule,
-    Request, Scope, SettingField, SettingKind, Severity, Target, TargetKind, TestEvent,
-    TestOutcome, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE,
+    COMMAND_OPEN, COMMAND_OPEN_ITEM, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN,
+    COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST, Diagnostic,
+    Interpretation, Location, MAX_OUTPUT_LINES, Project, ProjectProvider, ProjectRegistry,
+    ProjectWorkspace, ProjectsModule, Request, Scope, SettingField, SettingKind, Severity, Target,
+    TargetKind, TestEvent, TestOutcome, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS,
+    VIEW_TESTS, VIEW_TREE,
 };
 use semver::Version;
 
@@ -2576,4 +2577,88 @@ fn stopping_a_restore_leaves_the_rest_closed_and_unreadable_sessions_start_empty
     let platform = restarted(state.path(), false);
     assert!(roots(&platform).is_empty());
     assert!(workspace(&platform).recent_projects().is_empty());
+}
+
+#[test]
+fn the_open_item_command_opens_the_selected_file_and_refuses_folders() {
+    let directory = project("echo ok");
+    fs::create_dir(directory.path().join("src")).unwrap();
+    fs::write(directory.path().join("src/lib.rs"), "pub fn example() {}\n").unwrap();
+    let mut platform = platform();
+    let open_item = command(COMMAND_OPEN_ITEM);
+    assert_eq!(
+        platform
+            .command_disabled_reason(&open_item, None)
+            .as_deref(),
+        Some("Select a file in Projects")
+    );
+    open(&mut platform, directory.path());
+    view_select(&mut platform, "p1/file:src");
+    assert_eq!(
+        platform
+            .command_disabled_reason(&open_item, None)
+            .as_deref(),
+        Some("The selected item is not a file")
+    );
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeToggle("p1/file:src".into()),
+        )
+        .unwrap();
+    settle(&mut platform, "source directory is listed", |p| {
+        tree(p)
+            .visible()
+            .iter()
+            .any(|(_, node)| node.label == "lib.rs")
+    });
+    view_select(&mut platform, "p1/file:src/lib.rs");
+    assert_eq!(platform.command_disabled_reason(&open_item, None), None);
+    execute(&mut platform, COMMAND_OPEN_ITEM).unwrap();
+    assert_eq!(platform.shell().documents()[0].title, "lib.rs");
+    // A target opens its source too; a unit is not a file.
+    view_select(&mut platform, "p1/target:core:bin:tool");
+    execute(&mut platform, COMMAND_OPEN_ITEM).unwrap();
+    let titles: Vec<&str> = (platform.shell().documents().iter())
+        .map(|document| document.title.as_str())
+        .collect();
+    assert_eq!(titles, ["lib.rs", "tool.src"]);
+    view_select(&mut platform, "p1/unit:core");
+    assert_eq!(
+        platform
+            .command_disabled_reason(&open_item, None)
+            .as_deref(),
+        Some("The selected item is not a file")
+    );
+    assert!(execute(&mut platform, COMMAND_OPEN_ITEM).is_err());
+}
+
+#[test]
+fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
+    let platform = platform();
+    let contributions = platform.contributions();
+    let items = |view: &'static str| -> Vec<(String, String)> {
+        let context = MenuContext::TreeNode(ViewId::literal(view));
+        (contributions.context_menu_items(&context).into_iter())
+            .map(|item| (item.id.clone(), item.command.to_string()))
+            .collect()
+    };
+    let pair = |item: &str, id: &str| (item.to_owned(), id.to_owned());
+    assert_eq!(
+        items(VIEW_TREE),
+        [
+            pair("open", COMMAND_OPEN_ITEM),
+            pair("build", COMMAND_BUILD),
+            pair("run", COMMAND_RUN),
+            pair("test", COMMAND_TEST),
+            pair("close-project", COMMAND_CLOSE),
+        ]
+    );
+    assert_eq!(
+        items(VIEW_TESTS),
+        [
+            pair("rerun-tests", COMMAND_RERUN_TESTS),
+            pair("rerun-failed-tests", COMMAND_RERUN_FAILED),
+        ]
+    );
 }

@@ -5,9 +5,9 @@ use std::{cell::RefCell, fs, rc::Rc, time::Duration};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
-    DocumentFactory, DocumentKind, Extension, MenuId, Module, ModuleId, ModuleManifest,
-    ModuleState, OpenedDocument, Platform, RejectReason, SessionState, Shell, StateStore,
-    TextModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget,
+    DocumentFactory, DocumentKind, Extension, MenuContext, MenuId, Module, ModuleId,
+    ModuleManifest, ModuleState, OpenedDocument, Platform, RejectReason, SessionState, Shell,
+    StateStore, TextModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget,
     core::{
         COMMAND_CLEAR_OUTPUT, COMMAND_CLOSE_DOCUMENT, COMMAND_EXIT, COMMAND_LIST_MODULES,
         MENU_TOOLS, VIEW_OUTPUT,
@@ -205,6 +205,127 @@ fn contributions_may_only_refer_to_commands_of_declared_dependencies() {
         .map(|item| item.id.as_str())
         .collect();
     assert_eq!(items, ["run"]);
+}
+
+#[test]
+fn context_menu_items_are_grouped_by_context_and_checked_like_menu_items() {
+    fn tree() -> MenuContext {
+        MenuContext::TreeNode(ViewId::literal("owner.tree"))
+    }
+    let platform = Platform::builder()
+        .module(module("owner", &[], |cx| {
+            cx.command(command("owner.open"), "Open", |_| Ok(()))?;
+            cx.command(command("owner.build"), "Build", |_| Ok(()))?;
+            cx.view(
+                ViewId::literal("owner.tree"),
+                "Tree",
+                ViewLocation::Left,
+                0,
+                Rc::new(Blank),
+            )?;
+            cx.context_menu_item(tree(), "build", "Build", command("owner.build"), None, 10)?;
+            cx.context_menu_item(tree(), "open", "Open", command("owner.open"), None, 0)?;
+            cx.context_menu_item(
+                MenuContext::Editor,
+                "open",
+                "Open",
+                command("owner.open"),
+                None,
+                0,
+            )
+        }))
+        .module(module("declared", &["owner"], |cx| {
+            cx.context_menu_item(
+                MenuContext::ListRow(ViewId::literal("owner.tree")),
+                "build",
+                "Build",
+                command("owner.build"),
+                None,
+                0,
+            )
+        }))
+        .module(module("undeclared", &[], |cx| {
+            cx.command(command("undeclared.run"), "Run", |_| Ok(()))?;
+            cx.context_menu_item(tree(), "run", "Run", command("undeclared.run"), None, 0)
+        }))
+        .module(module("no-such-view", &[], |cx| {
+            cx.command(command("no-such-view.run"), "Run", |_| Ok(()))?;
+            cx.context_menu_item(
+                MenuContext::TreeNode(ViewId::literal("nowhere")),
+                "run",
+                "Run",
+                command("no-such-view.run"),
+                None,
+                0,
+            )
+        }))
+        .module(module("typo", &[], |cx| {
+            cx.context_menu_item(
+                MenuContext::Editor,
+                "typo",
+                "Run",
+                command("owner.rnu"),
+                None,
+                0,
+            )
+        }))
+        .module(module("twice", &[], |cx| {
+            cx.command(command("twice.run"), "Run", |_| Ok(()))?;
+            for _ in 0..2 {
+                cx.context_menu_item(
+                    MenuContext::Editor,
+                    "run",
+                    "Run",
+                    command("twice.run"),
+                    None,
+                    0,
+                )?;
+            }
+            Ok(())
+        }))
+        .module(module("bad-id", &[], |cx| {
+            cx.command(command("bad-id.run"), "Run", |_| Ok(()))?;
+            cx.context_menu_item(
+                MenuContext::Editor,
+                "Run",
+                "Run",
+                command("bad-id.run"),
+                None,
+                0,
+            )
+        }))
+        .build();
+
+    assert_eq!(state(&platform, "owner"), &ModuleState::Active);
+    assert_eq!(state(&platform, "declared"), &ModuleState::Active);
+    assert!(rejection(&platform, "undeclared").contains("view `owner.tree` of `owner`"));
+    assert!(rejection(&platform, "no-such-view").contains("unknown view `nowhere`"));
+    assert!(rejection(&platform, "typo").contains("unknown command `owner.rnu`"));
+    assert!(
+        rejection(&platform, "twice").contains("context menu `editor` already has an item `run`")
+    );
+    assert!(rejection(&platform, "bad-id").contains("item id `Run`"));
+
+    let contributions = platform.contributions();
+    let ids = |context: &MenuContext| -> Vec<String> {
+        (contributions.context_menu_items(context).into_iter())
+            .map(|item| format!("{}:{}", item.id, item.owner))
+            .collect()
+    };
+    assert_eq!(ids(&tree()), ["open:owner", "build:owner"]);
+    assert_eq!(ids(&MenuContext::Editor), ["open:owner"]);
+    let list = MenuContext::ListRow(ViewId::literal("owner.tree"));
+    assert_eq!(ids(&list), ["build:declared"]);
+    assert_eq!(
+        contributions.menu_contexts(),
+        [&MenuContext::Editor, &tree(), &list]
+    );
+    let names: Vec<String> = (contributions.menu_contexts().into_iter())
+        .map(MenuContext::name)
+        .collect();
+    assert_eq!(names, ["editor", "tree.owner.tree", "list.owner.tree"]);
+    assert_eq!(MenuContext::Editor.view(), None);
+    assert_eq!(list.view(), Some(&ViewId::literal("owner.tree")));
 }
 
 #[test]

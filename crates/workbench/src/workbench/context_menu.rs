@@ -1,0 +1,365 @@
+//! Context menus of the editor, of tree nodes and of list rows.
+//!
+//! Modules contribute items to a [`MenuContext`]; the workbench shows them in
+//! the component library's popup menu. A right-click first selects the tree
+//! node or list row under the pointer, and the editor moves its cursor to the
+//! clicked place itself, so the commands and their availability rules see
+//! the item under the pointer rather than an older selection. The menu key
+//! and Shift+F10 open the menu of what has the keyboard: the editor while it
+//! is focused, otherwise the item selected in the tree or list clicked last.
+//!
+//! An item runs its command as a menu bar item does. Escape and a click
+//! outside close the menu without running anything.
+
+use super::*;
+use gpui::component::input::RopeExt as _;
+use gpui::{
+    DismissEvent, Point, WeakEntity, anchored,
+    component::menu::{PopupMenu, PopupMenuItem},
+    deferred,
+};
+use retrowork_platform::{DocumentId, MenuContext, ModuleId, TextPoint};
+
+/// Opens the context menu of what has the keyboard. `key` is the chord that
+/// was pressed, recorded as the operated shortcut.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = retrowork, no_json)]
+pub struct ShowContextMenu {
+    pub key: SharedString,
+}
+
+/// The keys bound to [`ShowContextMenu`].
+pub(crate) const CONTEXT_MENU_KEYS: [&str; 2] = ["menu", "shift-f10"];
+
+/// The context menu on screen.
+pub(super) struct ShownContextMenu {
+    menu: Entity<PopupMenu>,
+    /// Window position of the menu's top-left corner.
+    position: Point<Pixels>,
+    /// Automation id of the menu, `context.<context name>`.
+    id: String,
+    _dismissed: Subscription,
+}
+
+/// One item of a menu about to open.
+struct ContextRow {
+    /// Automation id, `context.<context name>.<item>`, also recorded as the
+    /// operated control.
+    id: String,
+    title: String,
+    /// The shortcut of the same command, shown at the right; empty for none.
+    chord: String,
+    command: CommandId,
+    args: Option<Value>,
+    /// Why the command cannot run now, if it cannot.
+    disabled: Option<String>,
+    owner: ModuleId,
+    /// The document and text place a right-click in the editor landed on.
+    clicked: Option<(DocumentId, TextPoint)>,
+}
+
+/// Binds the context menu keys in the workbench's key context.
+pub(super) fn bind_keys(cx: &mut App) {
+    let bindings = CONTEXT_MENU_KEYS.map(|key| {
+        KeyBinding::new(
+            key,
+            ShowContextMenu {
+                key: SharedString::new_static(key),
+            },
+            Some(KEY_CONTEXT),
+        )
+    });
+    cx.bind_keys(bindings);
+}
+
+impl Workbench {
+    /// Selects the item a right-click landed on with `select`, then opens the
+    /// context menu of `context` at `position`. Views whose context has no
+    /// items ignore the right-click, so nothing is selected there.
+    pub(super) fn right_clicked(
+        &mut self,
+        context: MenuContext,
+        select: ViewEvent,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_open || self.path_prompt.is_some() {
+            return;
+        }
+        let Some(view) = context.view().cloned() else {
+            return;
+        };
+        if (self.platform.contributions())
+            .context_menu_items(&context)
+            .is_empty()
+        {
+            return;
+        }
+        self.pointed_at(&context, window, cx);
+        if self.view_event(&ViewTarget::View(view), select, window, cx) {
+            self.open_context_menu(context, position, None, window, cx);
+            // The press must not go on to the workbench, which would take the
+            // keyboard back from the menu.
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    /// Remembers that the user pointed at an item of `context`, whose menu
+    /// the menu key then opens, and takes the keyboard from the editor.
+    /// Views without a context menu leave both as they were.
+    pub(super) fn pointed_at(
+        &mut self,
+        context: &MenuContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if (self.platform.contributions())
+            .context_menu_items(context)
+            .is_empty()
+        {
+            return;
+        }
+        self.menu_target = Some(context.clone());
+        if self.editor_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// Opens the context menu of the editor at the pointer. The editor has
+    /// already moved its cursor to the clicked place, unless the click was
+    /// inside the selection, which it keeps with its cursor.
+    pub(super) fn editor_right_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open || self.path_prompt.is_some() {
+            return;
+        }
+        self.menu_target = None;
+        let clicked = (self.platform.shell().active_document()).and_then(|document| {
+            let state = self.source_editors.get(&document.id)?.input.read(cx);
+            let offset = state.context_menu_offset()?;
+            let point = sources::text_point(state.text().offset_to_position(offset));
+            Some((document.id, point, !state.selected_range().is_empty()))
+        });
+        let Some((document, point, selected)) = clicked else {
+            return;
+        };
+        // Availability of Cut and Copy reads it before the next frame would.
+        (self.platform.shell_mut()).set_text_selected(document, selected);
+        let position = window.mouse_position();
+        let clicked = Some((document, point));
+        self.open_context_menu(MenuContext::Editor, position, clicked, window, cx);
+    }
+
+    /// Opens the context menu of the focused editor below its caret, or else
+    /// of the item selected in the tree or list pointed at last, below that
+    /// item. Nothing opens when that item is not drawn.
+    pub(super) fn on_show_context_menu(
+        &mut self,
+        action: &ShowContextMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_open || self.path_prompt.is_some() {
+            return;
+        }
+        let place = if self.editor_focused(window, cx) {
+            let position =
+                (self.drawn_position("doc.caret")).or_else(|| self.drawn_position("doc.source"));
+            position.map(|position| (MenuContext::Editor, position))
+        } else {
+            (self.menu_target.clone()).and_then(|context| {
+                let position = self.selected_item_position(&context)?;
+                Some((context, position))
+            })
+        };
+        let Some((context, position)) = place else {
+            return;
+        };
+        self.activated(&format!("key.{}", action.key));
+        self.open_context_menu(context, position, None, window, cx);
+    }
+
+    /// Whether the editor of the active source has the keyboard.
+    fn editor_focused(&self, window: &Window, cx: &App) -> bool {
+        (self.platform.shell().active_document())
+            .and_then(|document| self.source_editors.get(&document.id))
+            .is_some_and(|editor| editor.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Below the node or row of `context` that its view has selected, as the
+    /// last frame drew it.
+    fn selected_item_position(&self, context: &MenuContext) -> Option<Point<Pixels>> {
+        let view = context.view()?;
+        let id = match (context, self.platform.view_content(view)?) {
+            (MenuContext::TreeNode(_), ViewContent::Tree(tree)) => {
+                format!("view.{view}.node.{}", tree.selected?)
+            }
+            (MenuContext::ListRow(_), ViewContent::Table(table)) => {
+                format!("view.{view}.row.{}", table.selected?)
+            }
+            _ => return None,
+        };
+        self.drawn_position(&id)
+    }
+
+    /// Below the left end of element `id` as the last frame drew it, if it
+    /// was visible.
+    fn drawn_position(&self, id: &str) -> Option<Point<Pixels>> {
+        let frame = self.frame.borrow();
+        let node = frame.nodes.iter().find(|node| node.id == id)?;
+        let visible = node.visible?;
+        Some(gpui::point(
+            px(visible.x + 16.),
+            px(visible.y + visible.height),
+        ))
+    }
+
+    /// Shows the items of `context` with their commands' availability at
+    /// `position`, replacing a menu already open. A context without items
+    /// opens nothing. `clicked` is the document and text place a right-click
+    /// in the editor landed on; an item runs its command there.
+    pub(super) fn open_context_menu(
+        &mut self,
+        context: MenuContext,
+        position: Point<Pixels>,
+        clicked: Option<(DocumentId, TextPoint)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.context_rows(&context, clicked);
+        if rows.is_empty() {
+            return;
+        }
+        let id = format!("context.{}", context.name());
+        let previous = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let menu = menu.action_context(previous).min_w(px(230.));
+            let mut last_owner: Option<ModuleId> = None;
+            rows.into_iter().fold(menu, |menu, row| {
+                let menu = match &last_owner {
+                    Some(last) if last != &row.owner => menu.separator(),
+                    _ => menu,
+                };
+                last_owner = Some(row.owner.clone());
+                menu.item(row.item(owner.clone(), Rc::clone(&frame)))
+            })
+        });
+        let dismissed = cx.subscribe_in(&menu, window, |this, menu, _: &DismissEvent, _, cx| {
+            if (this.context_menu.as_ref()).is_some_and(|shown| &shown.menu == menu) {
+                let shown = this.context_menu.take().expect("checked above");
+                (this.platform.shell_mut().trace_mut()).record("context_menu.closed", shown.id);
+                cx.notify();
+            }
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        (self.platform.shell_mut().trace_mut()).record("context_menu.opened", &id);
+        self.context_menu = Some(ShownContextMenu {
+            menu,
+            position,
+            id,
+            _dismissed: dismissed,
+        });
+        cx.notify();
+    }
+
+    fn context_rows(
+        &self,
+        context: &MenuContext,
+        clicked: Option<(DocumentId, TextPoint)>,
+    ) -> Vec<ContextRow> {
+        let contributions = self.platform.contributions();
+        let name = context.name();
+        (contributions.context_menu_items(context).into_iter())
+            .map(|item| ContextRow {
+                id: format!("context.{name}.{}", item.id),
+                title: item.title.clone(),
+                chord: (contributions.chord_for(&item.command, item.args.as_ref()))
+                    .map(|chord| chord.display())
+                    .unwrap_or_default(),
+                command: item.command.clone(),
+                args: item.args.clone(),
+                disabled: (self.platform)
+                    .command_disabled_reason(&item.command, item.args.as_ref()),
+                owner: item.owner.clone(),
+                clicked,
+            })
+            .collect()
+    }
+
+    /// Makes `point` the cursor of `document`'s editing session, which
+    /// commands such as Go to Definition read. A right-click inside a
+    /// selection leaves the editor's caret at the end of the selection, so
+    /// the clicked place stands in for it while the chosen command runs. The
+    /// editor keeps its selection for Cut and Copy, and the next frame takes
+    /// the session's cursor from the caret again.
+    fn place_session_cursor(&self, document: DocumentId, point: TextPoint) {
+        if let Some(session) = (self.platform.shell().document(document))
+            .and_then(|document| document.provider.session())
+        {
+            session.set_cursor(point);
+        }
+    }
+
+    /// The open context menu, drawn above everything at its position.
+    pub(super) fn render_context_menu(&self) -> Option<impl IntoElement + use<>> {
+        let shown = self.context_menu.as_ref()?;
+        let label = shown.id.clone();
+        Some(
+            deferred(
+                anchored()
+                    .position(shown.position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(div().relative().child(shown.menu.clone()).child(
+                        Probe::new(shown.id.clone(), Role::Menu, label).element(&self.frame),
+                    )),
+            )
+            .with_priority(gpui::base::POPUP_PRIORITY),
+        )
+    }
+}
+
+impl ContextRow {
+    /// The popup menu item: title, shortcut and automation probe. Clicking or
+    /// confirming it records the control as operated and runs the command.
+    fn item(self, owner: WeakEntity<Workbench>, frame: SharedFrame) -> PopupMenuItem {
+        let ContextRow {
+            id,
+            title,
+            chord,
+            command,
+            args,
+            disabled,
+            owner: _,
+            clicked,
+        } = self;
+        let enabled = disabled.is_none();
+        let control = id.clone();
+        PopupMenuItem::element(move |_, _| {
+            div()
+                .relative()
+                .w_full()
+                .flex()
+                .justify_between()
+                .gap_6()
+                .child(title.clone())
+                .child(div().text_color(text_muted()).child(chord.clone()))
+                .child(
+                    Probe::new(id.clone(), Role::MenuItem, title.clone())
+                        .disabled_reason(disabled.clone())
+                        .element(&frame),
+                )
+        })
+        .disabled(!enabled)
+        .on_click(move |_, window, cx| {
+            let _ = owner.update(cx, |this, cx| {
+                this.activated(&control);
+                if let Some((document, point)) = clicked {
+                    this.place_session_cursor(document, point);
+                }
+                this.execute(&command, args.as_ref(), window, cx);
+            });
+        })
+    }
+}

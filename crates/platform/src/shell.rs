@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
 };
 
@@ -238,6 +238,8 @@ pub struct Shell {
     quit_requested: bool,
     focus_request: Option<FocusTarget>,
     line_command: Option<LineCommand>,
+    /// Documents whose editor has text selected, as the front end reports.
+    selections: BTreeSet<DocumentId>,
     pub(crate) requests: VecDeque<ShellRequest>,
 }
 
@@ -260,6 +262,7 @@ impl Default for Shell {
             quit_requested: false,
             focus_request: None,
             line_command: None,
+            selections: BTreeSet::new(),
             requests: VecDeque::new(),
         }
     }
@@ -419,6 +422,7 @@ impl Shell {
     /// Removes an approved document and selects its neighbour.
     fn remove_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
+        self.selections.remove(&document.id);
         self.trace.record(
             "document.closed",
             format!("{}:{}", document.kind, document.resource),
@@ -671,7 +675,7 @@ impl Shell {
     }
 
     /// Asks the front end to carry out `command` on the active source's
-    /// selected lines, as the user's own edit. A later request replaces one
+    /// selection, as the user's own edit. A later request replaces one
     /// the front end has not yet taken.
     pub fn request_line_command(&mut self, command: LineCommand) {
         self.line_command = Some(command);
@@ -680,6 +684,22 @@ impl Shell {
     /// Returns and clears the pending line command. Called by the front end.
     pub fn take_line_command(&mut self) -> Option<LineCommand> {
         self.line_command.take()
+    }
+
+    /// Records whether the editor of `document` has text selected, for
+    /// commands such as Copy that need some. Called by the front end.
+    pub fn set_text_selected(&mut self, document: DocumentId, selected: bool) {
+        if selected {
+            self.selections.insert(document);
+        } else {
+            self.selections.remove(&document);
+        }
+    }
+
+    /// Whether the editor of `document` has text selected, as the front end
+    /// last reported. False for a document it never reported.
+    pub fn text_selected(&self, document: DocumentId) -> bool {
+        self.selections.contains(&document)
     }
 }
 
@@ -714,6 +734,21 @@ mod tests {
         shell
             .active_document()
             .map(|document| document.resource.as_str())
+    }
+
+    #[test]
+    fn selected_text_is_reported_per_document_and_forgotten_when_it_closes() {
+        let mut shell = shell_with(&["a", "b"]);
+        let (a, b) = (shell.documents[0].id, shell.documents[1].id);
+        assert!(!shell.text_selected(a));
+        shell.set_text_selected(a, true);
+        assert!(shell.text_selected(a));
+        assert!(!shell.text_selected(b));
+        shell.set_text_selected(a, false);
+        assert!(!shell.text_selected(a));
+        shell.set_text_selected(b, true);
+        assert!(shell.close_document(1));
+        assert!(!shell.text_selected(b));
     }
 
     #[test]

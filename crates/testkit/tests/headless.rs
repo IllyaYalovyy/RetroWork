@@ -132,6 +132,34 @@ impl UiDriver for Headless {
         Ok(())
     }
 
+    fn pointer_right_click(&mut self, x: f32, y: f32) -> Outcome {
+        let position = point(px(x), px(y));
+        let modifiers = Modifiers::default();
+        self.frame();
+        self.events().simulate_event(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        });
+        self.frame();
+        self.events().simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        self.frame();
+        self.events().simulate_event(MouseUpEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers,
+            click_count: 1,
+        });
+        self.frame();
+        Ok(())
+    }
+
     fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome {
         let at = |(x, y): (f32, f32)| point(px(x), px(y));
         let modifiers = Modifiers::default();
@@ -2527,4 +2555,252 @@ fn replace_refuses_a_result_larger_than_a_source_may_be(cx: &mut TestAppContext)
         ui.expect_text("doc.save-state", "Saved").unwrap();
         ui.expect_text("doc.selection", "Z").unwrap();
     }
+}
+
+/// A tree and a list whose context menus run one command each. The tree's
+/// command reports the selected node and refuses node `b`; the list's
+/// reports the selected row.
+struct ContextPlugin;
+
+/// What the test views have selected.
+#[derive(Default)]
+struct ContextSelection {
+    node: std::cell::RefCell<Option<String>>,
+    row: std::cell::Cell<Option<usize>>,
+}
+
+struct ContextTree(Rc<ContextSelection>);
+
+impl ViewProvider for ContextTree {
+    fn content(&self, _: &Shell) -> ViewContent {
+        let leaf = |id: &str| retrowork_platform::TreeNode {
+            id: id.into(),
+            label: format!("Node {id}"),
+            children: Vec::new(),
+            is_folder: false,
+            expanded: false,
+        };
+        ViewContent::Tree(retrowork_platform::TreeModel {
+            roots: vec![leaf("a"), leaf("b")],
+            selected: self.0.node.borrow().clone(),
+            ..Default::default()
+        })
+    }
+
+    fn handle(
+        &self,
+        event: retrowork_platform::ViewEvent,
+        _: &mut retrowork_platform::CommandContext<'_>,
+    ) -> Result<(), retrowork_platform::CommandError> {
+        if let retrowork_platform::ViewEvent::TreeSelect(node) = event {
+            *self.0.node.borrow_mut() = Some(node);
+        }
+        Ok(())
+    }
+}
+
+struct ContextList(Rc<ContextSelection>);
+
+impl ViewProvider for ContextList {
+    fn content(&self, _: &Shell) -> ViewContent {
+        let row = |text: &str| retrowork_platform::TableRow {
+            cells: vec![text.into()],
+            tone: Tone::Normal,
+        };
+        ViewContent::Table(retrowork_platform::TableModel {
+            columns: vec![retrowork_platform::TableColumn {
+                title: "Row".into(),
+                width: None,
+            }],
+            rows: Rc::new(vec![row("first"), row("second")]),
+            selected: self.0.row.get(),
+            filter: None,
+            summary: String::new(),
+        })
+    }
+
+    fn handle(
+        &self,
+        event: retrowork_platform::ViewEvent,
+        _: &mut retrowork_platform::CommandContext<'_>,
+    ) -> Result<(), retrowork_platform::CommandError> {
+        if let retrowork_platform::ViewEvent::RowSelect(row) = event {
+            self.0.row.set(Some(row));
+        }
+        Ok(())
+    }
+}
+
+impl Module for ContextPlugin {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.context", "Context", semver::Version::new(1, 0, 0))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        use retrowork_platform::{CommandDefinition, MenuContext};
+        let selection = Rc::new(ContextSelection::default());
+        cx.view(
+            ViewId::literal("test.items"),
+            "Items",
+            ViewLocation::Left,
+            -100,
+            Rc::new(ContextTree(Rc::clone(&selection))),
+        )?;
+        cx.view(
+            ViewId::literal("test.rows"),
+            "Rows",
+            ViewLocation::Bottom,
+            -100,
+            Rc::new(ContextList(Rc::clone(&selection))),
+        )?;
+        let (reported, checked) = (Rc::clone(&selection), Rc::clone(&selection));
+        cx.register_command(
+            CommandDefinition::new(CommandId::literal("test.which"), "Which", move |cx| {
+                let node = reported.node.borrow().clone().unwrap_or_default();
+                cx.shell
+                    .output()
+                    .append(format!("which {node}"), Tone::Normal);
+                Ok(())
+            })
+            .available_when(move |_, _, _| match checked.node.borrow().as_deref() {
+                Some("b") => Err("b is not allowed".into()),
+                _ => Ok(()),
+            }),
+        )?;
+        cx.command(CommandId::literal("test.row"), "Row", move |cx| {
+            let row = selection.row.get().unwrap_or_default();
+            cx.shell.output().append(format!("row {row}"), Tone::Normal);
+            Ok(())
+        })?;
+        cx.context_menu_item(
+            MenuContext::TreeNode(ViewId::literal("test.items")),
+            "which",
+            "Which",
+            CommandId::literal("test.which"),
+            None,
+            0,
+        )?;
+        cx.context_menu_item(
+            MenuContext::ListRow(ViewId::literal("test.rows")),
+            "row",
+            "Row",
+            CommandId::literal("test.row"),
+            None,
+            0,
+        )
+    }
+}
+
+const ITEMS_MENU: &str = "context.tree.test.items";
+const WHICH: &str = "context.tree.test.items.which";
+const ROWS_MENU: &str = "context.list.test.rows";
+
+/// Opens the menus of the test tree and list by pointer and keyboard,
+/// checks that they act on the item under the pointer and that Escape runs
+/// nothing.
+fn use_context_menus(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("view.test.items.node.a")?;
+    // The right-click selects `b`, whose command is unavailable.
+    ui.right_click("view.test.items.node.b")?;
+    ui.expect_selected("view.test.items.node.b", true)?;
+    let item = ui.visible(WHICH)?;
+    if item.disabled_reason.as_deref() != Some("b is not allowed") {
+        return Err(format!("`{WHICH}` is not disabled for `b`: {item:?}"));
+    }
+    let mark = ui.trace_mark()?;
+    ui.press("escape")?;
+    ui.expect_absent(ITEMS_MENU)?;
+    ui.expect_trace(mark, &[("context_menu.closed", ITEMS_MENU)])?;
+    ui.expect_no_trace(mark, "command.executed")?;
+
+    // A right-click on `a` acts on `a`, not on the selected `b`.
+    ui.right_click("view.test.items.node.a")?;
+    let mark = ui.trace_mark()?;
+    ui.click(WHICH)?;
+    ui.expect_absent(ITEMS_MENU)?;
+    ui.expect_trace(
+        mark,
+        &[("ui.activate", WHICH), ("command.executed", "test.which")],
+    )?;
+    ui.click("dock.bottom.tab.output")?;
+    ui.expect_output_contains("which a")?;
+
+    // The menu key opens the menu of the selected node; Enter runs the
+    // highlighted item.
+    let mark = ui.trace_mark()?;
+    ui.press("menu")?;
+    ui.expect_present(ITEMS_MENU)?;
+    ui.press("down")?;
+    ui.press("enter")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.menu"),
+            ("ui.activate", WHICH),
+            ("command.executed", "test.which"),
+        ],
+    )?;
+
+    ui.click("dock.bottom.tab.test.rows")?;
+    ui.right_click("view.test.rows.row.1")?;
+    ui.expect_selected("view.test.rows.row.1", true)?;
+    let mark = ui.trace_mark()?;
+    ui.click("context.list.test.rows.row")?;
+    ui.expect_trace(mark, &[("command.executed", "test.row")])?;
+    ui.click("dock.bottom.tab.output")?;
+    ui.expect_output_contains("row 1")?;
+    // Shift+F10 opens the menu of the row clicked last, once it is shown.
+    ui.click("dock.bottom.tab.test.rows")?;
+    let mark = ui.trace_mark()?;
+    ui.press("shift-f10")?;
+    ui.expect_present(ROWS_MENU)?;
+    ui.press("escape")?;
+    ui.expect_absent(ROWS_MENU)?;
+    ui.expect_trace(mark, &[("ui.activate", "key.shift-f10")])?;
+    ui.expect_no_trace(mark, "command.executed")
+}
+
+fn context_window(cx: &mut TestAppContext) -> Headless {
+    let mut platform = Platform::builder().module(ContextPlugin).build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    Headless::launch(cx, platform)
+}
+
+#[gpui::test]
+fn context_menus_act_on_the_item_under_the_pointer(cx: &mut TestAppContext) {
+    let mut driver = context_window(cx);
+    use_context_menus(&mut Ui::new(&mut driver)).unwrap();
+    let inventory = driver.cx.read(|cx| driver.workbench.read(cx).inventory());
+    for control in [
+        WHICH,
+        "context.list.test.rows.row",
+        "key.menu",
+        "key.shift-f10",
+    ] {
+        assert!(inventory.iter().any(|item| item == control), "{control}");
+    }
+
+    let mut driver = context_window(cx);
+    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(20));
+    expect_failure(
+        use_context_menus(&mut Ui::new(&mut broken)),
+        "`view.test.items.node.b` selected = true",
+    );
+    // One row lower: the right-click on the last node lands below it.
+    let mut driver = context_window(cx);
+    let misaimed = Fault::MisaimPointer { dx: 0., dy: 20. };
+    let mut broken = Sabotage::new(&mut driver, misaimed, Duration::from_millis(20));
+    expect_failure(
+        use_context_menus(&mut Ui::new(&mut broken)),
+        "`context.tree.test.items.which` to be visible",
+    );
+    let mut driver = context_window(cx);
+    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
+    expect_failure(
+        use_context_menus(&mut Ui::new(&mut broken)),
+        "`context.tree.test.items` to be absent",
+    );
 }

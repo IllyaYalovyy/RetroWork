@@ -102,6 +102,23 @@ Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
 line.
 
+Right-click for the actions that apply where you click. A node in Projects
+offers Open (for files and targets with a source), Build, Run, Test and Close
+Project; a test in *Test Results* offers Rerun Tests and Rerun Failed Tests; a
+row of *Language Servers* offers Restart Language Server, which restarts only
+that server; the editor offers Cut, Copy and Paste and every command of the Go
+and Code menus. The right-click first selects the node or row under the
+pointer, and in the editor moves the cursor to the clicked place. A right-click
+inside a selection keeps the selection for Cut and Copy, while the Go and Code
+commands still act on the word you clicked. Cut and Copy are disabled while
+nothing is selected. Items that cannot run are shown disabled; hovering
+does not explain why, but the same command in the main menu does. The `Menu`
+key or `Shift+F10` opens the menu of the editor while it has the keyboard, and
+otherwise of the node or row selected in the tree or list you clicked last.
+`Escape` or a click outside closes a menu without running anything. Run keeps
+running the target of the active run configuration when one is chosen. Log
+tables have no context menu.
+
 File > Settings… (`Ctrl+Alt+P`) lists every setting with its value in effect,
 where it came from (default, user file or project file) and what it does; type
 in its search field to filter. *Open User Settings File* and *Open Project
