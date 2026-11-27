@@ -74,8 +74,8 @@ access.
   Language Servers or a place in the editor opens a context menu of the
   commands that apply there: Open (files and targets with a source), Build,
   Run, Test and Close Project; Rerun Tests and Rerun Failed Tests; Restart
-  Language Server, for that server only; Cut, Copy, Paste and every Go and
-  Code command. Modules contribute existing commands to a named context, and
+  Language Server, for that server only; Cut, Copy, Paste and every language
+  command of the Go and Code menus. Modules contribute existing commands to a named context, and
   each command's availability rule enables or disables its item; Cut and Copy
   are disabled while no text is selected. The right-click selects the item
   under the pointer, or moves the editor's cursor there, before the menu
@@ -99,6 +99,11 @@ access.
   effect; a `rustfmt.toml` (Rust files) and then an `.editorconfig` take
   precedence over the two indentation settings, and the status line shows the
   result and its origin. See [Editor and appearance](#editor-and-appearance).
+- Go > Back (Alt+Left) and Forward (Alt+Right) return through the places that
+  jumps left: another file, or more than ten lines away in the same one. A
+  closed file reopens, a removed one is skipped with a message and places are
+  clamped to the current text. The history holds 50 places each way for the
+  session only. See [Back and forward navigation](#back-and-forward-navigation).
 - File finding is the File Finder module (`plugins/file-finder`). Ctrl+P opens
   Find File, a fuzzy search across every open project; see
   [File Finder plugin](#file-finder-plugin).
@@ -596,8 +601,8 @@ reveal line, `Severity` (moved from Projects, which re-exports it) and, on
 Editor's `open_source` takes a `TextPoint`. The Language Servers module now
 depends on the Editor, negotiates UTF-32 or UTF-16 columns, asks for
 versioned diagnostics, definitions with links, references and nested
-symbols, and contributes the Go menu, its three shortcuts and the Navigation
-view. The workbench reports the cursor and hands diagnostics to GPUI Kit's
+symbols, and contributes those Go menu commands, their shortcuts and the
+Navigation view. The workbench reports the cursor and hands diagnostics to GPUI Kit's
 editor, which draws them; no custom drawing was added.
 
 Results in closed files keep the server's position and are placed in the
@@ -670,6 +675,30 @@ Headless and native UI tests are described in
 [testing.md](testing.md#language-servers-in-ui-tests). `rust-analyzer` is a
 build prerequisite. Coverage now includes `retrowork-language-server` and
 `retrowork-rust`, excluding the fake server.
+
+### Back and forward navigation
+
+The Editor module keeps the history; every jump reaches it through
+`open_source` or, for Go to Line, the same `ViewEvent::Jump`. Definition,
+references, symbols, Problems, test results, Find File and the Projects tree
+record nothing of their own. `plugins/editor/tests/history.rs` covers the
+order of Back and Forward, the nearby and distant rule, the limit of 50,
+closed, removed and unloaded files, a jump from a document that is not a
+source and a jump completed after loading. A language server test checks that
+a definition in a closed file leaves one place. The native
+`navigation-history` scenario and its negative controls, and the same walk
+headless, operate both menu items and shortcuts; the diagnostics and
+navigation scenario returns from a definition and a listed result.
+
+**Limits.** Places are line and column numbers: they do not follow later edits.
+The history is not saved with the session. Moving the cursor by hand, by Find
+or by switching tabs adds no place, and opening the settings files from the
+Settings document does not either. A jump from a source that has not loaded
+adds nothing, and Back or Forward pressed again before a reopened file has
+loaded keeps no way back to it. A place whose file was removed from disk is
+skipped with a message even while a tab still shows the file; the tab stays
+open. Save As leaves earlier places at the old path. Back and Forward are not
+in the editor's context menu.
 
 ### Find, Replace and Go to Line
 

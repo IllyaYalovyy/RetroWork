@@ -226,7 +226,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "rust-analyzer-diagnostics-and-navigation",
-        proves: "rust-analyzer errors are underlined and listed in Problems, and definitions, references and symbols open the right file and place by keyboard, menu and pointer; outdated results are refused",
+        proves: "rust-analyzer errors are underlined and listed in Problems, and definitions, references and symbols open the right file and place by keyboard, menu and pointer; Alt+Left and Alt+Right return from a definition and a listed result; outdated results are refused",
         run: rust_analyzer_diagnostics_and_navigation,
         native_only: true,
     },
@@ -246,6 +246,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "file-finder-live-changes",
         proves: "Find File follows files created, renamed, deleted and newly ignored by other programs, and drops a project's files when it closes",
         run: file_finder_live_changes,
+        native_only: true,
+    },
+    Scenario {
+        name: "navigation-history",
+        proves: "Go > Back and Forward and Alt+Left and Alt+Right return to the places left by Find File and Go to Line jumps and are disabled with a reason where there is none; a closed file is reopened, a place past the end of a shortened file lands at its end, and a place whose file was removed is skipped with a message",
+        run: navigation_history,
         native_only: true,
     },
     Scenario {
@@ -417,6 +423,13 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     )?;
     ui.checkpoint("definition-opened")?;
 
+    // Back returns to the call, Forward to the definition again.
+    ui.press("alt-left")?;
+    ui.expect_selected(&main_tab, true)?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 30")?;
+    ui.press("alt-right")?;
+    ui.wait_for("the greeter library again", in_greeter)?;
+
     // The greeter's server read `main.rs` from disk, where the call is on
     // line 2; the editor has an unsaved line above it.
     let unseen = |cells: &str| cells.ends_with("app/src/main.rs:2 (outdated)");
@@ -460,6 +473,12 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     ui.wait_for("the greeter library at its declaration", in_greeter)?;
     let reference = row_where(ui, NAVIGATION_ROW, call)?;
     ui.click(&reference)?;
+    ui.expect_selected(&main_tab, true)?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 29")?;
+    // A listed result is a jump too.
+    ui.press("alt-left")?;
+    ui.wait_for("the greeter library before the result", in_greeter)?;
+    ui.press("alt-right")?;
     ui.expect_selected(&main_tab, true)?;
     ui.expect_text_contains("doc.position", "Ln 3, Col 29")?;
 
@@ -4001,6 +4020,169 @@ pub fn search_and_open_files(ui: &mut Ui<'_>) -> Outcome {
     tools_item(ui, "refresh-file-list")?;
     ui.expect_count("doc.row.", 1)?;
     finder_checkpoint(ui, "shared-documents-and-refresh")
+}
+
+/// The two files the navigation history workflow jumps between.
+const ALPHA_READER: &str = "fixtures/finder-alpha/src/reader.rs";
+const BETA_READER: &str = "fixtures/finder-beta/src/reader.rs";
+
+/// Lines `<name> line 1` to `<name> line 60`.
+fn numbered_lines(name: &str) -> String {
+    (1..=60)
+        .map(|line| format!("{name} line {line}\n"))
+        .collect()
+}
+
+/// Opens `project`'s `reader.rs` with Find File.
+fn find_reader(ui: &mut Ui<'_>, project: &str) -> Outcome {
+    ui.press("ctrl-p")?;
+    ui.expect_focused("doc.filter")?;
+    find_files(ui, &format!("reader {project}"), 1)?;
+    ui.press("ctrl-enter")?;
+    expect_place(ui, project, 1, 1)
+}
+
+/// Waits until the editor shows `project`'s numbered text with the cursor at
+/// `line` and `column`.
+fn expect_place(ui: &mut Ui<'_>, project: &str, line: usize, column: usize) -> Outcome {
+    let position = format!("Ln {line}, Col {column} ");
+    let text = format!("{project} line {line}");
+    ui.wait_for(
+        &format!("`doc.position` {position}in {project}"),
+        |snapshot| {
+            (snapshot.text("doc.position")).is_some_and(|shown| shown.contains(&position))
+                && snapshot.text("doc.source") == Some(text.as_str())
+        },
+    )
+    .map(drop)
+}
+
+/// Requires that Go > `item` is shown disabled with `reason`, records the open
+/// menu, then closes it.
+fn expect_go_disabled(ui: &mut Ui<'_>, item: &str, reason: &str) -> Outcome {
+    let checkpoint = format!("go-menu-without-{item}");
+    ui.click("menu.go")?;
+    let item = format!("menu.go.{item}");
+    let node = ui.visible(&item)?;
+    if node.disabled_reason.as_deref() != Some(reason) {
+        return Err(format!(
+            "`{item}` is disabled with {:?}, not {reason:?}",
+            node.disabled_reason
+        ));
+    }
+    ui.checkpoint(&checkpoint)?;
+    ui.press("escape")?;
+    ui.expect_absent(&item)
+}
+
+/// With both finder fixture projects not yet open, opens them with long
+/// numbered readers and jumps from `alpha` line 1 to its line 40 with Go to
+/// Line, then to `beta` with Find File.
+pub fn prepare_navigation_history(ui: &mut Ui<'_>) -> Outcome {
+    ui.change_file(ALPHA_READER, FileChange::Write(&numbered_lines("alpha")))?;
+    ui.change_file(BETA_READER, FileChange::Write(&numbered_lines("beta")))?;
+    open_finder_projects(ui)?;
+    jump_between_readers(ui)
+}
+
+/// With both finder fixture projects open and their readers numbered, makes
+/// the jumps [`walk_navigation_history`] walks back over.
+pub fn jump_between_readers(ui: &mut Ui<'_>) -> Outcome {
+    find_reader(ui, "alpha")?;
+    go_to(ui, "40:3", "Ln 40, Col 3", "alpha line 40")?;
+    find_reader(ui, "beta")
+}
+
+/// From [`prepare_navigation_history`], walks back to the start and forward
+/// again by shortcut and by menu, ending at `alpha` line 40.
+pub fn walk_navigation_history(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("alt-left")?;
+    expect_place(ui, "alpha", 40, 3)?;
+    ui.checkpoint("back-by-shortcut")?;
+    ui.press("alt-left")?;
+    expect_place(ui, "alpha", 1, 1)?;
+    ui.press("alt-right")?;
+    expect_place(ui, "alpha", 40, 3)?;
+    let mark = ui.trace_mark()?;
+    choose(ui, "go", "forward")?;
+    expect_place(ui, "beta", 1, 1)?;
+    ui.expect_trace_count(mark, "command.executed", "editor.forward", 1)?;
+    ui.checkpoint("forward-by-menu")?;
+    let mark = ui.trace_mark()?;
+    choose(ui, "go", "back")?;
+    expect_place(ui, "alpha", 40, 3)?;
+    ui.expect_trace_count(mark, "command.executed", "editor.back", 1)
+}
+
+/// Closes the tab of the document in front.
+fn close_front_document(ui: &mut Ui<'_>) -> Outcome {
+    let (tab, _) = selected_document(ui, "projects.source")?;
+    ui.press("ctrl-w")?;
+    ui.expect_absent(&tab)
+}
+
+fn navigation_history(ui: &mut Ui<'_>) -> Outcome {
+    prepare_navigation_history(ui)?;
+    expect_go_disabled(ui, "forward", "No later location")?;
+    walk_navigation_history(ui)?;
+
+    // A closed file is opened again.
+    ui.press("alt-right")?;
+    expect_place(ui, "beta", 1, 1)?;
+    close_front_document(ui)?;
+    expect_place(ui, "alpha", 40, 3)?;
+    go_to(ui, "2", "Ln 2, Col 1", "alpha line 2")?;
+    find_reader(ui, "beta")?;
+    go_to(ui, "55:4", "Ln 55, Col 4", "beta line 55")?;
+    go_to(ui, "5", "Ln 5, Col 1", "beta line 5")?;
+    ui.press("alt-left")?;
+    expect_place(ui, "beta", 55, 4)?;
+    ui.press("alt-left")?;
+    expect_place(ui, "beta", 1, 1)?;
+    ui.press("alt-left")?;
+    expect_place(ui, "alpha", 2, 1)?;
+    ui.press("alt-right")?;
+    expect_place(ui, "beta", 1, 1)?;
+    ui.press("alt-right")?;
+    expect_place(ui, "beta", 55, 4)?;
+    ui.press("alt-left")?;
+    ui.press("alt-left")?;
+    expect_place(ui, "alpha", 2, 1)?;
+
+    // The closed file is now shorter than the places in it.
+    let tabs = source_tabs(ui)?;
+    let beta = (tabs.iter())
+        .find(|tab| tab.ends_with("finder-beta/src/reader.rs"))
+        .ok_or_else(|| format!("no tab for the beta reader among {tabs:?}"))?;
+    ui.click(&format!("{beta}.close"))?;
+    ui.expect_absent(beta)?;
+    ui.change_file(BETA_READER, FileChange::Write("beta one\nbeta two"))?;
+    ui.press("alt-right")?;
+    ui.expect_text("doc.source", "beta one")?;
+    ui.press("alt-right")?;
+    ui.expect_text("doc.source", "beta two")?;
+    ui.expect_text_contains("doc.position", "Ln 2, Col 9 ")?;
+    ui.checkpoint("reopened-and-clamped")?;
+
+    // A place whose file was removed is skipped with a message. Only alpha's
+    // places are left behind the first line of beta.
+    ui.press("alt-left")?;
+    ui.expect_text("doc.source", "beta one")?;
+    let tabs = source_tabs(ui)?;
+    let alpha = (tabs.iter())
+        .find(|tab| tab.ends_with("finder-alpha/src/reader.rs"))
+        .ok_or_else(|| format!("no tab for the alpha reader among {tabs:?}"))?;
+    ui.click(&format!("{alpha}.close"))?;
+    ui.expect_absent(alpha)?;
+    ui.change_file(ALPHA_READER, FileChange::Remove)?;
+    choose(ui, "go", "back")?;
+    ui.expect_text_contains("status.message", "Skipped ")?;
+    ui.expect_text_contains("status.message", "the file no longer exists")?;
+    ui.expect_text("doc.source", "beta one")?;
+    ui.checkpoint("removed-file-skipped")?;
+    ui.click(BOTTOM_OUTPUT)?;
+    ui.expect_output_contains("finder-alpha/src/reader.rs:2:1: the file no longer exists")?;
+    expect_go_disabled(ui, "back", "No earlier location")
 }
 
 fn file_finder_live_changes(ui: &mut Ui<'_>) -> Outcome {

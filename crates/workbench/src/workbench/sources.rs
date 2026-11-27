@@ -22,7 +22,7 @@ use gpui::component::{
     },
 };
 use retrowork_platform::{
-    Indentation, Reveal, Severity, SourceModel, TextPoint,
+    DocumentId, Indentation, Reveal, Severity, SourceModel, TextPoint,
     brackets::{MAX_SCANNED_BYTES, matching_bracket},
     document_session::{Diagnostic, DocumentSession},
 };
@@ -46,6 +46,15 @@ pub(super) struct SourceEditor {
     brackets: BracketMatch,
     _observation: Subscription,
     _edits: Subscription,
+}
+/// Tells the shell and the document's editing session where the cursor is.
+fn report_cursor(platform: &mut Platform, id: DocumentId, cursor: TextPoint) {
+    if let Some(session) =
+        (platform.shell().document(id)).and_then(|document| document.provider.session())
+    {
+        session.set_cursor(cursor);
+    }
+    platform.shell_mut().set_cursor(id, cursor);
 }
 /// Whether a bracket is just before or just after `cursor`.
 fn next_to_bracket(text: &Rope, cursor: usize) -> bool {
@@ -120,11 +129,7 @@ impl Workbench {
                     let selected = !current.0.is_empty();
                     previous = Some(current);
                     let cursor = text_point(state.cursor_position());
-                    if let Some(session) = (this.platform.shell().document(id))
-                        .and_then(|document| document.provider.session())
-                    {
-                        session.set_cursor(cursor);
-                    }
+                    report_cursor(&mut this.platform, id, cursor);
                     this.platform.shell_mut().set_text_selected(id, selected);
                     cx.notify();
                 }
@@ -207,9 +212,7 @@ impl Workbench {
         // Commands act on the session's cursor; it must be the one shown, also
         // when a reveal moved the editor before the session existed or
         // without a change the observation above saw.
-        if let Some(session) = &model.editing {
-            session.set_cursor(text_point(position));
-        }
+        report_cursor(&mut self.platform, id, text_point(position));
         (self.platform.shell_mut()).set_text_selected(id, !state.selected_range().is_empty());
         let selected = state.selected_text().chars().take(4096).collect::<String>();
         let current = state

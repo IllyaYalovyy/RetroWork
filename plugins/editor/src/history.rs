@@ -1,0 +1,191 @@
+//! Back and Forward through the places the user navigated away from.
+//!
+//! Every navigation reaches its target document as [`ViewEvent::Jump`], which
+//! is where the place left behind is recorded. Back and Forward move the
+//! cursor with [`ViewEvent::Reveal`], so walking the history does not add to
+//! it.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+};
+
+use retrowork_platform::{
+    CommandContext, CommandError, DocumentId, DocumentKind, DocumentObserver, Shell, TextPoint,
+    Tone, ViewEvent,
+};
+
+use crate::{DOCUMENT_SOURCE, document};
+
+/// How many places each direction keeps; the oldest is forgotten first.
+pub(crate) const HISTORY_LIMIT: usize = 50;
+
+/// A jump within one file is recorded when it moves more lines than this.
+const NEARBY_LINES: usize = 10;
+
+/// Which way to walk the history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Back,
+    Forward,
+}
+
+impl Direction {
+    fn reverse(self) -> Self {
+        match self {
+            Self::Back => Self::Forward,
+            Self::Forward => Self::Back,
+        }
+    }
+}
+
+/// A cursor position in a source file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Location {
+    /// The source document's resource, which is the file's path.
+    resource: String,
+    point: TextPoint,
+}
+
+/// The places to return to and the document the user was in last.
+#[derive(Default)]
+pub(crate) struct History {
+    /// The last source document that was active; it stays while another kind
+    /// of document, such as a file search, is in front.
+    last_source: Cell<Option<DocumentId>>,
+    back: RefCell<VecDeque<Location>>,
+    forward: RefCell<VecDeque<Location>>,
+}
+
+impl History {
+    fn places(&self, direction: Direction) -> &RefCell<VecDeque<Location>> {
+        match direction {
+            Direction::Back => &self.back,
+            Direction::Forward => &self.forward,
+        }
+    }
+
+    /// Adds `location` as the next place in `direction`, once, and forgets the
+    /// oldest place beyond the limit.
+    fn push(&self, direction: Direction, location: Location) {
+        let mut places = self.places(direction).borrow_mut();
+        if places.back() == Some(&location) {
+            return;
+        }
+        places.push_back(location);
+        if places.len() > HISTORY_LIMIT {
+            places.pop_front();
+        }
+    }
+
+    /// Where the user is: the cursor of the active source document, or of the
+    /// last one while something else is in front. `None` before that document
+    /// has loaded and shown its cursor.
+    fn current(&self, shell: &Shell) -> Option<Location> {
+        let document = (shell.active_document())
+            .filter(|document| document.kind.as_str() == DOCUMENT_SOURCE)
+            .or_else(|| shell.document(self.last_source.get()?))?;
+        if document.provider.loaded() != Some(Ok(())) {
+            return None;
+        }
+        Some(Location {
+            resource: document.resource.clone(),
+            point: shell.cursor(document.id)?,
+        })
+    }
+
+    /// Records the place a jump leaves, before the target document moves its
+    /// cursor to `target`. The target is the active document; the place left
+    /// is the last source document seen at the end of an earlier turn. A jump
+    /// within the same file counts only when it goes far.
+    pub(crate) fn jumped(&self, shell: &Shell, target: Option<TextPoint>) {
+        let Some(left) = (self.last_source.get())
+            .and_then(|id| shell.document(id))
+            .filter(|document| document.provider.loaded() == Some(Ok(())))
+        else {
+            return;
+        };
+        let Some(point) = shell.cursor(left.id) else {
+            return;
+        };
+        let same_file = shell.active_document().is_some_and(|to| to.id == left.id);
+        let far = match target {
+            _ if !same_file => true,
+            Some(target) => target.line.abs_diff(point.line) > NEARBY_LINES,
+            None => false,
+        };
+        if far {
+            self.forward.borrow_mut().clear();
+            self.push(
+                Direction::Back,
+                Location {
+                    resource: left.resource.clone(),
+                    point,
+                },
+            );
+        }
+    }
+
+    /// Why Back or Forward cannot run now, for command availability.
+    pub(crate) fn available(&self, direction: Direction) -> Result<(), String> {
+        if self.places(direction).borrow().is_empty() {
+            return Err(match direction {
+                Direction::Back => "No earlier location".into(),
+                Direction::Forward => "No later location".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Moves to the nearest place in `direction` that differs from the current
+    /// one and whose file can still be read, and keeps the current place for
+    /// the way back. Places of files that are gone are dropped and reported in
+    /// the status and Output, also while a tab still shows their text.
+    pub(crate) fn go(
+        &self,
+        direction: Direction,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let here = self.current(cx.shell);
+        let mut skipped = None;
+        loop {
+            let Some(place) = self.places(direction).borrow_mut().pop_back() else {
+                break;
+            };
+            if Some(&place) == here.as_ref() {
+                continue;
+            }
+            if let Err(reason) = document::check_file(&place.resource) {
+                let message = format!("Skipped {}:{}: {reason}", place.resource, place.point);
+                cx.shell.output().append(&message, Tone::Warning);
+                skipped = Some(message);
+                continue;
+            }
+            if let Some(here) = here {
+                self.push(direction.reverse(), here);
+            }
+            cx.shell
+                .set_status(format!("Source: {}:{}", place.resource, place.point));
+            cx.shell.open_document_with_event(
+                DocumentKind::literal(DOCUMENT_SOURCE),
+                place.resource,
+                ViewEvent::Reveal(place.point),
+            );
+            break;
+        }
+        if let Some(message) = skipped {
+            cx.shell.set_status(message);
+        }
+        Ok(())
+    }
+}
+
+impl DocumentObserver for History {
+    fn documents_changed(&self, shell: &Shell) {
+        if let Some(document) = shell.active_document()
+            && document.kind.as_str() == DOCUMENT_SOURCE
+        {
+            self.last_source.set(Some(document.id));
+        }
+    }
+}

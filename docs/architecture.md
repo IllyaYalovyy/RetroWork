@@ -166,6 +166,9 @@ A front end:
 - asks providers for content with `view_content` and `document_content`;
 - reports input as `platform.execute(command, args)` or
   `platform.view_event(target, event)`;
+- reports each source editor's cursor with `shell.set_cursor`, and sends
+  `ViewEvent::Jump` before it moves the cursor on a navigation of its own,
+  such as Go to Line;
 - calls `platform.pump()` when the inbox waker fires, so background results
   are applied on the UI thread;
 - honours `shell.take_focus_request()`, including the request to open the
@@ -342,8 +345,8 @@ uses the editor library's reset operation to clear obsolete undo history.
 `plugins/editor` (module `retrowork.editor`) owns source documents and needs no
 other module; an application can bundle it without Projects. Its public
 interface is the `projects.source` document kind, whose resource is a file path,
-the Save, Save As, Save All and Reload from Disk commands, and `open_source`,
-which opens a file at a line. The kind and command IDs keep their `projects.`
+the Save, Save As, Save All and Reload from Disk commands, Back and Forward,
+and `open_source`, which opens a file at a line. The kind and command IDs keep their `projects.`
 values from when editing was part of Projects: saved tabs and recovery drafts
 store the kind, and contributed menu items and key bindings name the commands. Other modules depend on the module ID and call
 `open_source`; the document, its worker and the file watches stay private. The
@@ -375,6 +378,31 @@ Output and the next source applies.
 The workbench hands the indentation to the editor widget with `set_tab_size`,
 so the widget's own Tab and automatic indent insert it, and the font to its
 text style. The status line shows `Spaces: N (origin)` or `Tabs: N (origin)`.
+
+### Navigation history
+
+There is one path for jumps. `open_source` delivers `ViewEvent::Jump(point)`
+to the target document, and every jump in the bundled modules (definition,
+references, symbols, Problems, test results, Find File and the Projects tree)
+calls it; Go to Line in the workbench sends the same event. A document records
+the place left when it receives the event, so no feature records anything
+itself. A jump whose place is not known yet, such as a definition in a closed
+file, uses `open_source_file`, which records the departure without moving, and
+then `reveal_source`, which moves without recording.
+
+The editor module owns the history (`plugins/editor/src/history.rs`). As a
+`DocumentObserver` it remembers the last source document that was active, which
+is the place a jump leaves even when a file search is in front. The front end
+reports each source's cursor with `Shell::set_cursor`. A jump to another file,
+or more than ten lines away in the same one, adds the place left and drops the
+places ahead. Back and Forward move with `ViewEvent::Reveal`, which records
+nothing, and keep the current place for the way back. Each direction holds 50
+places. A place is a file path with a line and column: it does not follow
+edits, and the editor component clamps it to the end of the line or of the
+text. The file of a place is checked to be readable before it is shown; a
+place whose file is not is dropped with a message, and a tab still showing
+that file stays open. The editor adds the Go menu, to which the
+Language Servers module adds its commands.
 
 ### Find, Replace and Go to Line
 
@@ -631,7 +659,8 @@ current definition in an open document opens at once; other results are
 listed in the Navigation view. Places open through the Editor module's
 `open_source`, which reuses the document already showing a file and asks it
 to reveal a `TextPoint`; a serial lets the same place be revealed again after
-the cursor moved.
+the cursor moved. The call also adds to the
+[navigation history](#navigation-history).
 
 ## Running tools
 

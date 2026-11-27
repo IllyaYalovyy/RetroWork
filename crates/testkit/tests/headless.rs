@@ -2089,6 +2089,53 @@ fn dropped_input_fails_the_file_finder_workflow(cx: &mut TestAppContext) {
     }
 }
 
+/// A window with the editor and the finder, with `alpha`'s and `beta`'s
+/// readers made long enough to jump within.
+fn history_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    let mut window = finder_window(cx, folder);
+    for name in ["alpha", "beta"] {
+        let text: String = (1..=60)
+            .map(|line| format!("{name} line {line}\n"))
+            .collect();
+        let reader = folder.join(format!("finder-{name}/src/reader.rs"));
+        fs::write(reader, text).unwrap();
+    }
+    let mut ui = Ui::new(&mut window);
+    scenarios::jump_between_readers(&mut ui).unwrap();
+    window
+}
+
+#[gpui::test]
+fn back_and_forward_walk_the_history_by_keyboard_and_menu(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut window = history_window(cx, folder.path());
+    if let Err(error) = scenarios::walk_navigation_history(&mut Ui::new(&mut window)) {
+        panic!("the navigation history workflow failed: {error}");
+    }
+}
+
+#[gpui::test]
+fn dropped_input_fails_the_navigation_history(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    for (fault, expected) in [
+        (Fault::DropKeyboard, "`doc.position`"),
+        (Fault::DropPointer, "`menu.go.forward`"),
+        (
+            Fault::MisaimPointer { dx: 0., dy: 40. },
+            "`menu.go.forward`",
+        ),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut window = history_window(cx, folder.path());
+        let mut broken = Sabotage::new(&mut window, fault, Duration::from_millis(20));
+        expect_failure(
+            scenarios::walk_navigation_history(&mut Ui::new(&mut broken)),
+            expected,
+        );
+    }
+}
+
 /// A window with the editor, Projects and Cargo, and a copy of the
 /// `workspace` fixture in `folder` already open.
 fn cargo_window(cx: &mut TestAppContext, folder: &Path) -> Headless {

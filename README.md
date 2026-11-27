@@ -102,6 +102,16 @@ Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
 line.
 
+After a jump, Go > Back (`Alt+Left`) returns to where you were and
+Go > Forward (`Alt+Right`) goes there again. A jump is a definition,
+reference, symbol, problem, test result, Find File or Projects selection that
+opens another file, or one of these or Go to Line moving more than ten lines
+within a file. A closed file is opened again; a file that no longer exists is
+skipped with a message; a place past the end of a shortened line or file lands
+at that end. Each direction remembers 50 places until you quit. Places are
+line and column numbers, so they do not move with later edits, and moving the
+cursor by hand or switching tabs adds nothing.
+
 `Ctrl+Shift+P` (View > Command Palette…) lists every command with its menu
 path and shortcut. Type a few letters to narrow the list: they match in order,
 words match in any order, and capitals make the match case sensitive. `Up` and
@@ -119,8 +129,8 @@ Right-click for the actions that apply where you click. A node in Projects
 offers Open (for files and targets with a source), Build, Run, Test and Close
 Project; a test in *Test Results* offers Rerun Tests and Rerun Failed Tests; a
 row of *Language Servers* offers Restart Language Server, which restarts only
-that server; the editor offers Cut, Copy and Paste and every command of the Go
-and Code menus. The right-click first selects the node or row under the
+that server; the editor offers Cut, Copy and Paste, the Code menu's commands
+and the Go menu's except Back and Forward. The right-click first selects the node or row under the
 pointer, and in the editor moves the cursor to the clicked place. A right-click
 inside a selection keeps the selection for Cut and Copy, while the Go and Code
 commands still act on the word you clicked. Cut and Copy are disabled while
@@ -333,9 +343,9 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 |---|---|
 | `crates/platform` | Toolkit-independent kernel: modules, dependency validation, commands, contributions, view models, shell state, persistence, settings, packages, process plugins. |
 | `crates/workbench` | GPUI presentation: the workbench window, the Settings document, the semantic element registry and the opt-in automation channel. |
-| `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line, the line commands and `open_source`. |
+| `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line, the line commands, Back and Forward and `open_source`. |
 | `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
-| `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the Go menu and the Navigation view. |
+| `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the Navigation view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |
 | `plugins/ninja` | Bundled module: Ninja discovery, shared actions and a custom Clean action. |

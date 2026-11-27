@@ -11,6 +11,14 @@
 //!   Ctrl+H and Ctrl+G. They ask the front end for the bar above the editor,
 //!   which searches the text and changes it as the user's own edits. Find and
 //!   Go to Line also serve read-only sources; Replace does not;
+//! - **Back** and **Forward** in the Go menu, bound to Alt+Left and Alt+Right.
+//!   Opening a file or jumping more than ten lines within one, through
+//!   [`open_source`], [`open_source_file`] or Go to Line, remembers the cursor
+//!   left behind. Each direction keeps the latest 50 places, for the session
+//!   only. A closed file is opened again; a place whose file is gone is
+//!   skipped with a message; a place past the end of the text or of a line
+//!   moves the cursor to that end. Places are kept as line and column, so
+//!   they do not follow later edits;
 //! - the line commands of the Edit menu: **Toggle Comment**, **Indent**,
 //!   **Outdent**, **Duplicate Line**, **Move Line Up**, **Move Line Down** and
 //!   **Delete Line**, with the shortcuts of NetBeans. Each acts on the cursor
@@ -39,16 +47,20 @@
 //! never waits on the disk. Its queue is bounded; a full queue rejects the
 //! request and asks the user to retry.
 //!
-//! Other modules need only [`open_source`] and a dependency on [`MODULE_ID`];
-//! everything else in this crate is internal.
+//! Other modules need only [`open_source`] and a dependency on [`MODULE_ID`].
+//! One that must load a file before it knows the place calls
+//! [`open_source_file`] and then [`reveal_source`].
 
 mod commands;
 mod document;
+mod history;
 mod indentation;
 mod settings;
 mod watch;
 
 use std::{path::Path, rc::Rc};
+
+use history::Direction;
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandDefinition, CommandId, DocumentKind, LineCommand,
@@ -109,20 +121,47 @@ pub const COMMAND_PASTE: &str = "editor.paste";
 
 /// The Edit menu, which the Editor module adds.
 pub const MENU_EDIT: &str = "edit";
+/// The Go menu, which the Editor module adds for navigation commands.
+pub const MENU_GO: &str = "go";
+
+/// Returns to the place the latest jump left.
+pub const COMMAND_BACK: &str = "editor.back";
+/// Moves again to the place Back left.
+pub const COMMAND_FORWARD: &str = "editor.forward";
 
 /// Largest file opened or saved, in bytes.
 pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Opens `path` as a source document, or switches to the tab already showing
-/// it, and moves the cursor to `point`. The status bar names the location.
-/// The file is read in the background; the request takes effect after the
-/// current command returns.
+/// Navigates to `point` of `path`: opens it as a source document, or
+/// switches to the tab already showing it, and moves the cursor. The place
+/// left is added to the navigation history when `path` is another file or
+/// `point` is far away. The status bar names the location. The file is read
+/// in the background; the request takes effect after the current command
+/// returns.
 pub fn open_source(shell: &mut Shell, path: &Path, point: TextPoint) {
     shell.set_status(format!("Source: {}:{point}", path.display()));
+    send(shell, path, ViewEvent::Jump(Some(point)));
+}
+
+/// Navigates to `path` like [`open_source`] when the place in it is not known
+/// yet: the cursor stays, and [`reveal_source`] moves it later.
+pub fn open_source_file(shell: &mut Shell, path: &Path) {
+    send(shell, path, ViewEvent::Jump(None));
+}
+
+/// Finishes a navigation begun with [`open_source_file`]: moves the cursor of
+/// `path` to `point` without adding to the navigation history again.
+pub fn reveal_source(shell: &mut Shell, path: &Path, point: TextPoint) {
+    shell.set_status(format!("Source: {}:{point}", path.display()));
+    send(shell, path, ViewEvent::Reveal(point));
+}
+
+/// Opens or activates the source at `path` and delivers `event` to it.
+fn send(shell: &mut Shell, path: &Path, event: ViewEvent) {
     shell.open_document_with_event(
         DocumentKind::literal(DOCUMENT_SOURCE),
         path.display().to_string(),
-        ViewEvent::Reveal(point),
+        event,
     );
 }
 
@@ -141,8 +180,10 @@ impl Module for EditorModule {
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let style_of = settings::EditorSettings::register(cx)?.style_of();
+        let history = Rc::new(history::History::default());
+        cx.observe_documents(history.clone());
         let factory = Rc::new(
-            document::SourceFactory::new(style_of)
+            document::SourceFactory::new(style_of, Rc::clone(&history))
                 .map_err(|error| ActivationError::new(error.to_string()))?,
         );
         cx.manage(factory.clone());
@@ -173,6 +214,7 @@ impl Module for EditorModule {
         for definition in commands {
             cx.register_command(definition)?;
         }
+        register_history(cx, history)?;
         register_search(cx)?;
         register_line_commands(cx)?;
         register_clipboard(cx)?;
@@ -209,6 +251,51 @@ impl Module for EditorModule {
         }
         Ok(())
     }
+}
+
+/// Adds the Go menu with Back and Forward, ahead of what other modules put
+/// there.
+fn register_history(
+    cx: &mut ActivationContext<'_>,
+    history: Rc<history::History>,
+) -> Result<(), ActivationError> {
+    cx.menu(MenuId::literal(MENU_GO), "Go", 150)?;
+    let commands = [
+        (
+            COMMAND_BACK,
+            "back",
+            "Back",
+            "alt-left",
+            -20,
+            Direction::Back,
+        ),
+        (
+            COMMAND_FORWARD,
+            "forward",
+            "Forward",
+            "alt-right",
+            -10,
+            Direction::Forward,
+        ),
+    ];
+    for (id, item, title, key, order, direction) in commands {
+        let command = CommandId::literal(id);
+        let (walker, checker) = (Rc::clone(&history), Rc::clone(&history));
+        cx.register_command(
+            CommandDefinition::new(command.clone(), title, move |cx| walker.go(direction, cx))
+                .available_when(move |_, _, _| checker.available(direction)),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_GO),
+            item,
+            title,
+            command.clone(),
+            None,
+            order,
+        )?;
+        cx.key_binding(key, command, None)?;
+    }
+    Ok(())
 }
 
 /// Adds the Edit menu with Find, Replace and Go to Line.

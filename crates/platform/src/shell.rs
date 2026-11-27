@@ -15,7 +15,7 @@ use crate::{
     id::{CommandId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
     line_edit::LineCommand,
-    model::{TextLine, Tone, ViewEvent, ViewProvider},
+    model::{TextLine, TextPoint, Tone, ViewEvent, ViewProvider},
 };
 
 /// Identity of one open document. Closing it never makes its ID refer to another tab.
@@ -242,6 +242,8 @@ pub struct Shell {
     line_command: Option<LineCommand>,
     /// Documents whose editor has text selected, as the front end reports.
     selections: BTreeSet<DocumentId>,
+    /// Where the editor of each document has its cursor, as the front end reports.
+    cursors: BTreeMap<DocumentId, TextPoint>,
     pub(crate) requests: VecDeque<ShellRequest>,
 }
 
@@ -265,6 +267,7 @@ impl Default for Shell {
             focus_request: None,
             line_command: None,
             selections: BTreeSet::new(),
+            cursors: BTreeMap::new(),
             requests: VecDeque::new(),
         }
     }
@@ -425,6 +428,7 @@ impl Shell {
     fn remove_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
         self.selections.remove(&document.id);
+        self.cursors.remove(&document.id);
         self.trace.record(
             "document.closed",
             format!("{}:{}", document.kind, document.resource),
@@ -688,6 +692,18 @@ impl Shell {
         self.line_command.take()
     }
 
+    /// Records where the editor of `document` has its cursor, for commands
+    /// that act on or remember it. Called by the front end.
+    pub fn set_cursor(&mut self, document: DocumentId, cursor: TextPoint) {
+        self.cursors.insert(document, cursor);
+    }
+
+    /// Where the editor of `document` has its cursor, as the front end last
+    /// reported. `None` for a document it never reported.
+    pub fn cursor(&self, document: DocumentId) -> Option<TextPoint> {
+        self.cursors.get(&document).copied()
+    }
+
     /// Records whether the editor of `document` has text selected, for
     /// commands such as Copy that need some. Called by the front end.
     pub fn set_text_selected(&mut self, document: DocumentId, selected: bool) {
@@ -708,7 +724,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{TextModel, TextPoint, ViewContent};
+    use crate::model::{TextModel, ViewContent};
 
     struct Blank;
     impl ViewProvider for Blank {
@@ -736,6 +752,18 @@ mod tests {
         shell
             .active_document()
             .map(|document| document.resource.as_str())
+    }
+
+    #[test]
+    fn cursors_are_reported_per_document_and_forgotten_when_it_closes() {
+        let mut shell = shell_with(&["a", "b"]);
+        let (a, b) = (shell.documents[0].id, shell.documents[1].id);
+        assert_eq!(shell.cursor(a), None);
+        shell.set_cursor(a, TextPoint::new(3, 2));
+        assert_eq!(shell.cursor(a), Some(TextPoint::new(3, 2)));
+        assert_eq!(shell.cursor(b), None);
+        assert!(shell.close_document(0));
+        assert_eq!(shell.cursor(a), None);
     }
 
     #[test]

@@ -742,7 +742,9 @@ impl Workbench {
                     input.update(cx, |input, cx| input.focus(window, cx));
                 }
             }
+            // A context menu that is not drawn yet looks like lost focus.
             None if self.path_prompt.is_none()
+                && self.context_menu.is_none()
                 && self.focus_requested_frame != Some(self.frame.borrow().frame) =>
             {
                 self.focus_requested_frame = None;

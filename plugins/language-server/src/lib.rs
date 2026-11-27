@@ -22,13 +22,13 @@
 //! Problems view lists them. Diagnostics older than the ones shown, of a
 //! stopped process, or for a document that moved or closed are dropped.
 //!
-//! The **Go** menu runs **Go to Definition** (F12), **Find References**
+//! The Editor module's **Go** menu also runs **Go to Definition** (F12), **Find References**
 //! (Shift+F12) and **Document Symbols** (Ctrl+Shift+O) for the cursor of the
 //! active document. One definition opens at once; other results are listed in
 //! the **Navigation** view, where selecting one opens the file at that place
 //! through the Editor module.
 //!
-//! The editor's context menu offers every command of the Go and Code menus
+//! The editor's context menu offers these Go commands and every Code command
 //! after the Editor module's clipboard commands. Right-clicking moves the
 //! cursor to the clicked place first, so they act on the word under the
 //! pointer.
@@ -88,8 +88,7 @@ pub const VIEW_SERVERS: &str = "language-server.servers";
 /// Id of the Navigation view in the bottom dock, which lists search results.
 pub const VIEW_LOCATIONS: &str = "language-server.locations";
 
-/// Id of the Go menu.
-pub const MENU_GO: &str = "go";
+pub use retrowork_editor::MENU_GO;
 
 /// Opens the definition of the symbol at the cursor (Go > Go to Definition).
 pub const COMMAND_DEFINITION: &str = "language-server.definition";
@@ -256,14 +255,14 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     activate_assist(cx, Rc::new(Assist::new(servers)))
 }
 
-/// Where the Go menu's commands start in the editor's context menu, after
+/// Where this module's Go menu commands start in the editor's context menu, after
 /// the Editor module's clipboard commands.
 const CONTEXT_GO_ORDER: i32 = 100;
 /// Where the Code menu's commands start in the editor's context menu.
 const CONTEXT_CODE_ORDER: i32 = 200;
 
-/// Contributes the Go menu, its commands and shortcuts, the same commands in
-/// the editor's context menu, and the Navigation view.
+/// Contributes the symbol commands of the Go menu and their shortcuts, the
+/// same commands in the editor's context menu, and the Navigation view.
 fn activate_navigation(
     cx: &mut ActivationContext<'_>,
     navigation: Rc<Navigation>,
@@ -275,7 +274,6 @@ fn activate_navigation(
         45,
         Rc::new(LocationsView(Rc::clone(&navigation))),
     )?;
-    cx.menu(MenuId::literal(MENU_GO), "Go", 150)?;
     let commands = [
         (Query::Definition, COMMAND_DEFINITION, "definition", "f12"),
         (

@@ -329,6 +329,11 @@ pub enum ViewContent {
 pub enum ViewEvent {
     /// Moves a source document's cursor to a place and scrolls it into view.
     Reveal(TextPoint),
+    /// The user navigates to a source document: a provider that keeps a
+    /// navigation history remembers where the user was, then moves the cursor
+    /// like [`Self::Reveal`]. Without a point the place is not known yet and
+    /// the cursor stays.
+    Jump(Option<TextPoint>),
     /// An interaction interpreted by the owning plugin.
     Native(crate::NativeValue),
     /// A tree node was selected (single click or keyboard).

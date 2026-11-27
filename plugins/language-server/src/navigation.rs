@@ -7,7 +7,8 @@
 //! what the server meant is marked outdated and refused (see [`crate::found`]).
 //! A result in a closed file is opened first; the cursor is placed once the
 //! Editor has loaded its text, and only if that text is the one the server
-//! read and the document has not changed in between.
+//! read and the document has not changed in between. Once such a file is
+//! loaded, its other results are checked against that text at once.
 
 use std::{
     cell::{Cell, RefCell},
@@ -22,11 +23,10 @@ use lsp_types::{
     TextDocumentIdentifier, TextDocumentPositionParams, Uri,
     request::{DocumentSymbolRequest, GotoDefinition, References, Request as _},
 };
-use retrowork_editor::DOCUMENT_SOURCE;
 use retrowork_platform::{
-    CommandContext, CommandError, DocumentId, DocumentKind, DocumentObserver, Inbox, Shell,
-    TableColumn, TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewId,
-    ViewProvider, document_session::DocumentSession,
+    CommandContext, CommandError, DocumentId, DocumentObserver, Inbox, Shell, TableColumn,
+    TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewProvider,
+    document_session::DocumentSession,
 };
 use serde_json::Value;
 
@@ -153,20 +153,25 @@ impl Navigation {
     }
 
     /// Opens the place of a current result. A file that was closed when the
-    /// answer arrived is opened first; its cursor moves once its text has
-    /// loaded and is found to be the text the server read.
+    /// answer arrived and has not loaded since is opened first; its cursor
+    /// moves once its text has loaded and is found to be the text the server
+    /// read. When it has loaded already, the jump names its place at once, so
+    /// that a place left in the same file is remembered.
     fn open(&self, found: &Found, query: Query, shell: &mut Shell) {
-        match (&found.seen, found.point(shell)) {
-            (Seen::Open(..), Some(point)) => {
-                self.opening.take();
+        self.opening.take();
+        let loaded = Loaded::find(shell, &found.file);
+        match (&found.seen, found.point(shell), loaded) {
+            (Seen::Open(..), Some(point), _) => {
                 retrowork_editor::open_source(shell, &found.file, point);
             }
+            (Seen::Closed(_), _, Some(loaded)) if found.matches(&loaded.text) => {
+                let point = found.point_in(&loaded.text);
+                retrowork_editor::open_source(shell, &found.file, point);
+            }
+            (Seen::Closed(_), _, Some(_)) => shell.set_status(outdated(found, query)),
             _ => {
                 *self.opening.borrow_mut() = Some((found.clone(), query));
-                shell.open_document(
-                    DocumentKind::literal(DOCUMENT_SOURCE),
-                    found.file.display().to_string(),
-                );
+                retrowork_editor::open_source_file(shell, &found.file);
             }
         }
     }
@@ -544,7 +549,7 @@ fn reveal(
 ) {
     match point {
         Some(point) if loaded.is_current(shell, file) => {
-            retrowork_editor::open_source(shell, file, point)
+            retrowork_editor::reveal_source(shell, file, point)
         }
         _ => shell.set_status(refusal),
     }
@@ -624,9 +629,10 @@ impl ViewProvider for LocationsView {
 mod tests {
     use std::{fs, time::Instant};
 
-    use retrowork_editor::{COMMAND_SAVE_AS, EditorModule};
+    use retrowork_editor::{COMMAND_SAVE_AS, DOCUMENT_SOURCE, EditorModule};
     use retrowork_platform::{
-        CommandId, Platform, ViewTarget, core::COMMAND_CLEAR_OUTPUT, document_session::SourceEvent,
+        CommandId, DocumentKind, Platform, ViewTarget, core::COMMAND_CLEAR_OUTPUT,
+        document_session::SourceEvent,
     };
     use std::sync::Arc;
 
@@ -861,6 +867,9 @@ mod tests {
         std::os::unix::fs::symlink(&lib, &link).unwrap();
         let before = &line[..line.find("greet").unwrap()];
         let units = before.encode_utf16().count() as u32;
+        // The front end reports where the user is.
+        let left = TextPoint::new(1, 1);
+        platform.shell_mut().set_cursor(id, left);
 
         answer_with(
             &mut platform,
@@ -885,6 +894,88 @@ mod tests {
         let active = platform.shell().active_document().unwrap();
         assert_eq!(active.resource, lib.display().to_string());
         assert_eq!(controlled.looks(), [link]);
+
+        // The file was opened first and revealed later: one jump, one way back.
+        let back = CommandId::literal(retrowork_editor::COMMAND_BACK);
+        platform.execute(&back, None).unwrap();
+        assert_eq!(platform.shell().active_document().unwrap().id, id);
+        assert!(platform.command_disabled_reason(&back, None).is_some());
+    }
+
+    #[test]
+    fn each_result_selected_in_one_closed_file_can_be_returned_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(directory.path()).unwrap();
+        let (mut platform, controlled, id, revision) = controlled_origin(&folder);
+        let lib = folder.join("lib.rs");
+        fs::write(&lib, "greet();\n".repeat(40)).unwrap();
+        platform.shell_mut().set_cursor(id, TextPoint::default());
+        let references = json!([location(&lib, 1, 0), location(&lib, 29, 0)]);
+        answer_with(&mut platform, Query::References, id, revision, references);
+        controlled.wait_for_looks(1);
+        controlled.release();
+        settle(&mut platform, "the references are listed", |platform| {
+            rows(platform) == 2
+        });
+        let select = |platform: &mut Platform, row| {
+            let view = ViewTarget::View(ViewId::literal(VIEW_LOCATIONS));
+            platform
+                .view_event(&view, ViewEvent::RowSelect(row))
+                .unwrap();
+        };
+        let (first, second) = (TextPoint::new(2, 1), TextPoint::new(30, 1));
+
+        // The front end reports each cursor it is asked to show.
+        select(&mut platform, 0);
+        settle(
+            &mut platform,
+            "the first reference is revealed",
+            |platform| revealed(platform) == Some(first),
+        );
+        let target = platform.shell().active_document().unwrap().id;
+        platform.shell_mut().set_cursor(target, first);
+        select(&mut platform, 1);
+        settle(
+            &mut platform,
+            "the second reference is revealed",
+            |platform| revealed(platform) == Some(second),
+        );
+        platform.shell_mut().set_cursor(target, second);
+
+        let back = CommandId::literal(retrowork_editor::COMMAND_BACK);
+        platform.execute(&back, None).unwrap();
+        assert_eq!(platform.shell().active_document().unwrap().id, target);
+        assert_eq!(revealed(&platform), Some(first));
+        platform.shell_mut().set_cursor(target, first);
+        platform.execute(&back, None).unwrap();
+        assert_eq!(platform.shell().active_document().unwrap().id, id);
+        assert!(platform.command_disabled_reason(&back, None).is_some());
+
+        // Saved with other text, the file no longer matches the results.
+        platform.activate_document(target);
+        platform
+            .view_event(
+                &ViewTarget::Document(target),
+                SourceEvent::Edited("// changed\n".into()).into(),
+            )
+            .unwrap();
+        platform
+            .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+            .unwrap();
+        settle(&mut platform, "the target is saved", |platform| {
+            let status = open_session(platform.shell(), &lib).unwrap().1.status();
+            !status.dirty && !status.saving
+        });
+        platform.activate_document(id);
+        select(&mut platform, 1);
+        assert_eq!(
+            platform.shell().status(),
+            "This result does not reflect the current text of lib.rs; run Find References again"
+        );
+        assert_eq!(platform.shell().active_document().unwrap().id, id);
+        platform.activate_document(target);
+        assert_eq!(revealed(&platform), Some(first), "the cursor did not move");
+        assert!(platform.command_disabled_reason(&back, None).is_some());
     }
 
     #[test]

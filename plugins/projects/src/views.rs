@@ -125,6 +125,7 @@ impl TreeView {
                 Ok(())
             }
             ViewEvent::Reveal(_)
+            | ViewEvent::Jump(_)
             | ViewEvent::Native(_)
             | ViewEvent::RowSelect(_)
             | ViewEvent::FilterChanged(_) => Ok(()),

@@ -497,7 +497,15 @@ impl Workbench {
             Ok(point) => {
                 editor.bar.mode = None;
                 editor.bar.message.clear();
-                editor.input.update(cx, |input, cx| {
+                let input = editor.input.clone();
+                // Sent before the cursor moves, so a history sees where it was.
+                self.view_event(
+                    &ViewTarget::Document(id),
+                    ViewEvent::Jump(Some(point)),
+                    window,
+                    cx,
+                );
+                input.update(cx, |input, cx| {
                     input.close_search(cx);
                     input.set_cursor_position(editor_position(point), window, cx)
                 });

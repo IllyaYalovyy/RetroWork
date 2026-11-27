@@ -367,3 +367,54 @@ impl ContextRow {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use retrowork_platform::{
+        ActivationContext, ActivationError, Module, ModuleManifest, core::COMMAND_CLEAR_OUTPUT,
+    };
+
+    /// A module with one item in the editor's context menu.
+    struct Menu;
+
+    impl Module for Menu {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.menu", "Menu", semver::Version::new(0, 1, 0))
+        }
+
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            let command = CommandId::literal(COMMAND_CLEAR_OUTPUT);
+            cx.context_menu_item(MenuContext::Editor, "clear", "Clear", command, None, 1)
+        }
+    }
+
+    /// A background completion may be applied before an opened menu is first
+    /// drawn; Escape must still reach the menu.
+    #[gpui::test]
+    fn a_change_before_the_menu_is_drawn_leaves_it_the_keyboard(cx: &mut TestAppContext) {
+        let platform = Platform::builder().module(Menu).build();
+        let (window, workbench) = cx.update(|cx| {
+            crate::init(cx);
+            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                let position = gpui::point(px(100.), px(100.));
+                workbench.open_context_menu(MenuContext::Editor, position, None, window, cx);
+                workbench.after_change(window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let open = |cx: &mut TestAppContext| {
+            workbench.read_with(cx, |workbench, _| workbench.context_menu.is_some())
+        };
+        assert!(open(cx));
+        cx.simulate_keystrokes(window, "escape");
+        cx.run_until_parked();
+        assert!(!open(cx), "Escape did not reach the menu");
+    }
+}

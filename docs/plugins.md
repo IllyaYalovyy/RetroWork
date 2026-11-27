@@ -297,6 +297,9 @@ selection and scrolling, keyed by stable document ID and released on close.
 To open a file from a bundled module, depend on `retrowork.editor` and call
 `retrowork_editor::open_source(shell, path, point)`. It opens the file in a
 source tab, or switches to the tab already showing it, and moves the cursor to
-the `TextPoint`. The Editor module owns that document kind and File → Save, Save As…,
+the `TextPoint`. It also adds the place left to the navigation history that
+Back and Forward walk, so a module records nothing itself. When the place is
+known only after the file has loaded, call `open_source_file` first and
+`reveal_source` then. The Editor module owns that document kind and File → Save, Save As…,
 Save All and Reload from Disk. It needs no other module, so an application
 that edits files does not have to bundle Projects.

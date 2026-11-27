@@ -260,6 +260,20 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "command-palette",
     },
+    Subject {
+        scenario: "navigation-history",
+        control: "dropped-keyboard-walking-history",
+        checkpoints: &[
+            "go-menu-without-forward",
+            "back-by-shortcut",
+            "forward-by-menu",
+            "reopened-and-clamped",
+            "removed-file-skipped",
+            "go-menu-without-back",
+            "final",
+        ],
+        prefix: "navigation-history",
+    },
 ];
 
 /// The scenarios of [`SUBJECTS`] whose files are exported for review.
@@ -267,7 +281,10 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &["command-palette"];
+pub const UNDER_REVIEW: &[&str] = &[
+    "navigation-history",
+    "rust-analyzer-diagnostics-and-navigation",
+];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

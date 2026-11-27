@@ -414,6 +414,22 @@ checks and exports its checkpoints `found-text`, `regular-expression-found`,
 `invalid-expression-reported`, `replaced-all` and `go-to-line-refused` as
 `find-replace-*` files.
 
+The native `navigation-history` scenario gives the two finder fixture
+projects readers of 60 lines and jumps between them with Find File and Go to
+Line. It walks back and forward with `Alt+Left`, `Alt+Right`, Go > Back and
+Go > Forward, checking the file, line and column each time, and sees each menu
+item disabled with its reason where there is nowhere to go. It closes a tab and
+returns to it, shortens a closed file so that a place in it lands at the end of
+the text, and removes a closed file so that its places are skipped with a
+message. Its negative controls (`dropped-keyboard-` and
+`dropped-pointer-walking-history`, and `misaimed-pointer-in-the-go-menu`,
+40 px) break input while the history is walked and must fail with a message
+naming the Go menu or the cursor position. The evidence step checks and exports
+its checkpoints as `navigation-history-*` files. A headless test walks the
+same history and another fails it with each of those faults. The
+diagnostics and navigation scenario also returns from a definition and from a
+listed result with `Alt+Left` and `Alt+Right`.
+
 Every other native scenario starts with its own new state directory, so no
 scenario restores the session of another.
 

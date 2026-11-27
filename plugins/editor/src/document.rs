@@ -3,6 +3,7 @@
 
 use crate::{
     DOCUMENT_SOURCE, MAX_SOURCE_BYTES,
+    history::History,
     indentation::{FileIndentation, is_config_file},
     settings::StyleOf,
     watch::{Pending, Watch, Watches},
@@ -184,6 +185,7 @@ fn take_job(
 /// Serializes reads and saves through a bounded queue without blocking the UI.
 pub(crate) struct SourceFactory {
     style_of: StyleOf,
+    history: Rc<History>,
     sender: RefCell<Option<Arc<mpsc::SyncSender<Job>>>>,
     loads: Loads,
     watches: RefCell<Option<Rc<Watches<Observer>>>>,
@@ -260,7 +262,7 @@ fn next_job(
 }
 
 impl SourceFactory {
-    pub(crate) fn new(style_of: StyleOf) -> io::Result<Self> {
+    pub(crate) fn new(style_of: StyleOf, history: Rc<History>) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
         let sender = Arc::new(sender);
         let wake_sender = Arc::downgrade(&sender);
@@ -368,6 +370,7 @@ impl SourceFactory {
             })?;
         Ok(Self {
             style_of,
+            history,
             sender: RefCell::new(Some(sender)),
             loads,
             watches: RefCell::new(watches),
@@ -409,6 +412,7 @@ impl SourceFactory {
         }
         let document = SourceDocument::new(
             Rc::clone(&self.style_of),
+            Rc::clone(&self.history),
             self.sender
                 .borrow()
                 .as_ref()
@@ -468,21 +472,25 @@ impl DocumentFactory for SourceFactory {
         self.open_source(resource, None, cx)
     }
 
-    /// Refuses a file that no longer exists, is not a regular file, or
-    /// cannot be opened for reading. Reads metadata and opens the file, but
-    /// reads none of its contents.
     fn check_restore(&self, resource: &str) -> Result<(), String> {
-        let metadata = fs::metadata(resource).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => "the file no longer exists".to_owned(),
-            _ => format!("the file cannot be read: {error}"),
-        })?;
-        if !metadata.is_file() {
-            return Err("it is not a regular file".to_owned());
-        }
-        fs::File::open(resource)
-            .map(drop)
-            .map_err(|error| format!("the file cannot be read: {error}"))
+        check_file(resource)
     }
+}
+
+/// Refuses a file that no longer exists, is not a regular file, or cannot be
+/// opened for reading. Reads metadata and opens the file, but reads none of
+/// its contents.
+pub(crate) fn check_file(resource: &str) -> Result<(), String> {
+    let metadata = fs::metadata(resource).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => "the file no longer exists".to_owned(),
+        _ => format!("the file cannot be read: {error}"),
+    })?;
+    if !metadata.is_file() {
+        return Err("it is not a regular file".to_owned());
+    }
+    fs::File::open(resource)
+        .map(drop)
+        .map_err(|error| format!("the file cannot be read: {error}"))
 }
 
 /// The language a source file is highlighted as, judged by its extension.
@@ -580,6 +588,8 @@ struct SourceDocument {
     text: RefCell<Arc<str>>,
     hint: RefCell<String>,
     reveal: Cell<Option<Reveal>>,
+    /// Remembers where a jump to this document came from.
+    history: Rc<History>,
     /// Numbers reveal requests, so a repeated request moves the cursor again.
     serial: Cell<u64>,
     editing: RefCell<Option<DocumentSession>>,
@@ -593,9 +603,15 @@ struct SourceDocument {
     restored_cursor: Cell<Option<TextPoint>>,
 }
 impl SourceDocument {
-    fn new(style_of: StyleOf, sender: Weak<mpsc::SyncSender<Job>>, monitor: Monitor) -> Self {
+    fn new(
+        style_of: StyleOf,
+        history: Rc<History>,
+        sender: Weak<mpsc::SyncSender<Job>>,
+        monitor: Monitor,
+    ) -> Self {
         Self {
             style_of,
+            history,
             indentation: RefCell::new(None),
             pending: Cell::new(None),
             reload_revision: Cell::new(None),
@@ -721,9 +737,7 @@ impl ViewProvider for SourceDocument {
             Some(session) => session.set_cursor(point),
             None => self.restored_cursor.set(Some(point)),
         }
-        let serial = self.serial.get() + 1;
-        self.serial.set(serial);
-        self.reveal.set(Some(Reveal { point, serial }));
+        self.reveal_at(point);
     }
     fn can_close(&self) -> Result<(), retrowork_platform::CloseError> {
         if let Some(reason) = self.pending.get() {
@@ -736,9 +750,12 @@ impl ViewProvider for SourceDocument {
     }
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let ViewEvent::Reveal(point) = event {
-            let serial = self.serial.get() + 1;
-            self.serial.set(serial);
-            self.reveal.set(Some(Reveal { point, serial }));
+            self.reveal_at(point);
+        } else if let ViewEvent::Jump(point) = event {
+            self.history.jumped(cx.shell, point);
+            if let Some(point) = point {
+                self.reveal_at(point);
+            }
         } else if let ViewEvent::Native(event) = event {
             if let Some(Reload(document)) = event.get::<Reload>() {
                 return self.reload(*document, cx);
@@ -804,6 +821,13 @@ impl ViewProvider for SourceDocument {
 }
 
 impl SourceDocument {
+    /// Asks the editor to move the cursor to `point`.
+    fn reveal_at(&self, point: TextPoint) {
+        let serial = self.serial.get() + 1;
+        self.serial.set(serial);
+        self.reveal.set(Some(Reveal { point, serial }));
+    }
+
     /// The font and indentation of the file at `path`. Its configuration
     /// files are read once and their problems written to Output.
     fn style(&self, path: Option<&Path>, shell: &Shell) -> SourceStyle {
@@ -1203,6 +1227,7 @@ mod tests {
 
         let document = SourceDocument::new(
             default_style(),
+            Rc::default(),
             Weak::new(),
             Monitor::new(None, Inbox::default()),
         );
@@ -1238,6 +1263,7 @@ mod tests {
     fn read_only_documents_report_each_disk_problem_once_and_recover() {
         let document = SourceDocument::new(
             default_style(),
+            Rc::default(),
             Weak::new(),
             Monitor::new(None, Inbox::default()),
         );
@@ -1270,7 +1296,12 @@ mod tests {
             cx: &mut CommandContext<'_>,
         ) -> Result<OpenedDocument, CommandError> {
             let monitor = Monitor::new(Some(Rc::downgrade(&self.watches)), cx.services.inbox());
-            let document = Rc::new(SourceDocument::new(default_style(), Weak::new(), monitor));
+            let document = Rc::new(SourceDocument::new(
+                default_style(),
+                Rc::default(),
+                Weak::new(),
+                monitor,
+            ));
             let file = DocumentFile::open(resource, MAX_SOURCE_BYTES)
                 .map_err(|error| CommandError::failed(error.to_string()))?;
             *document.text.borrow_mut() = file.text();
@@ -1420,6 +1451,7 @@ mod tests {
     fn closing_a_document_releases_its_buffer_and_pending_delivery() {
         let document = SourceDocument::new(
             default_style(),
+            Rc::default(),
             Weak::new(),
             Monitor::new(None, Inbox::default()),
         );

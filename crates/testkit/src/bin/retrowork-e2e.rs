@@ -1480,6 +1480,22 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
             // One palette row lower: another entry, or none, takes the click.
             Fault::MisaimPointer { dx: 0., dy: 32. },
         ),
+        (
+            &HISTORY_CONTROL,
+            "dropped-keyboard-walking-history",
+            Fault::DropKeyboard,
+        ),
+        (
+            &HISTORY_CONTROL,
+            "dropped-pointer-walking-history",
+            Fault::DropPointer,
+        ),
+        (
+            &HISTORY_CONTROL,
+            "misaimed-pointer-in-the-go-menu",
+            // 40 px lower is below the menu bar, so the Go menu never opens.
+            Fault::MisaimPointer { dx: 0., dy: 40. },
+        ),
     ] {
         reports.push(source_control(
             server, setup, artifacts, control, name, fault,
@@ -1581,6 +1597,15 @@ const PALETTE_CONTROL: SourceControl = SourceControl {
     named: &["palette.", "doc.selection"],
     prepare: scenarios::prepare_line_source,
     steps: scenarios::pick_palette_rows,
+};
+
+/// The controls of the navigation history scenario: the Go menu and the
+/// place the editor shows.
+const HISTORY_CONTROL: SourceControl = SourceControl {
+    scenario: "navigation-history",
+    named: &["menu.go", "doc.position"],
+    prepare: scenarios::prepare_navigation_history,
+    steps: scenarios::walk_navigation_history,
 };
 
 /// Opens a source, prepares it with working input, then runs the control's
