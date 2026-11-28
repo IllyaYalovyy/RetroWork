@@ -1085,15 +1085,17 @@ Failed or stale completions cannot move another document or release its
 reservation. The editor keeps its document ID, text entity and undo history.
 Later edits remain dirty when an older snapshot finishes saving.
 
-Publication of a new file reuses tempfile's no-clobber operation, so a file that
-appears after the destination was inspected is not replaced. New files use
-restrictive temporary-file permissions. The 4 MiB save limit still applies.
-This increment did not provide overwrite confirmation, which
-[Save As over an existing file](#save-as-over-an-existing-file) adds, or Save As
-for read-only viewers. Resource reservations compare normalized keys.
+Save As opens a new file with exclusive creation, so a file that appears
+after inspection is left intact. On Unix the editor requests owner-only
+permissions. The new entry is visible while it is being written. If writing
+or flushing fails, the editor reports the error and keeps the original tab
+and edits. A partial new file may remain. The 4 MiB save limit still applies.
+[Save As over an existing file](#save-as-over-an-existing-file) uses a
+confirmation and the replacement path. Resource reservations compare normalized
+keys.
 
 Manual clarity review covers worker-only I/O, bounded admission, failed-save
-ownership, stable document routing, atomic no-clobber publication and reuse of
+ownership, stable document routing, exclusive file creation and reuse of
 the existing system-picker and editor APIs.
 
 Local acceptance passed on 2026-11-18: formatting, strict Clippy, rustdoc,
@@ -1116,34 +1118,29 @@ workbench asks **Replace _name_?**, giving the full path. Only the Replace
 button agrees. Cancel, Escape and Enter leave both files, the tab and the unsaved
 edits as they were, and the status bar says `Replace cancelled`.
 
-An agreed replacement stages the edit in a private directory beside the
-target and copies the target's ownership, permissions, ACLs and extended
-attributes as Save does. It atomically exchanges the two entries and checks
-the displaced file before moving the document to the target. Choosing the
+An agreed replacement stages the edit in the target directory and uses the
+same replacement and metadata copy as Save. Linux preserves ownership, mode,
+ACLs and extended attributes. Other platforms copy portable permissions.
+The document moves to the target after a successful write. Choosing the
 document's own file asks the same question, which lets the user keep the
 editor's text after recognizing an external change.
 
 Refused without a question, with the reason in the status bar, the document's
 status line and Output: symlinks, directories and other special files, files
 that this user may not write or that have no write permission, hard-linked files,
-and files open in another document. The last is checked again after the answer.
+and files open in another document, including Log Explorer. The backing path is
+checked again when the destination is reserved after the answer.
 
 The target is identified by its device, inode, size, times, mode, ownership,
 link count and a digest of its entire contents. The worker streams the bytes
 from the open file, which may be binary or larger than the 4 MiB limit for
-editor text. A change detected before the exchange prevents publication.
-If the displaced file fails verification after the exchange, the editor
-attempts to restore it. The document stays at its old path with its edits
-and reports the conflict.
+editor text. A change detected at the final check prevents replacement. The
+document stays at its old path with its edits and reports the conflict.
 
 Limits:
 
-- Exchange and rollback are separate operations. The editor's staged file
-  can be visible between them. If another change or a rollback error prevents
-  restoration, the editor retains the displaced entry and reports its path.
-- The exchange changes ctime. The post-exchange check compares the inode,
-  size, modification time, mode, ownership, link count, extended attributes
-  and the whole-file digest.
+- The final check runs immediately before ordinary replacement. An independent
+  write after the check can still race the rename.
 - A target whose ownership or attributes this user cannot copy, or whose
   directory is not writable, fails with the system's reason after the answer.
 - A target that cannot be read is refused, since later changes to it could not
@@ -1151,8 +1148,7 @@ Limits:
 - The GTK system save dialog asks about an existing file itself before it
   returns the name, and the desktop portal offers no way to turn that off, so
   RetroWork's question is a second one there.
-- Replacement requires Linux and a filesystem that supports atomic exchange.
-  Recovered drafts are still saved to new files only.
+- Recovered drafts are still saved to new files only.
 
 ### Discard confirmation
 

@@ -537,15 +537,22 @@ impl ViewProvider for RecordView {
 struct LogDocumentFactory(Rc<LogWorkspace>);
 
 impl DocumentFactory for LogDocumentFactory {
+    fn backing_file(&self, resource: &str) -> Option<PathBuf> {
+        self.0
+            .source(resource)
+            .map(|source| retrowork_platform::document_file::identity(&source.path))
+    }
+
     fn open(
         &self,
         resource: &str,
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
-        let source = self
+        let mut source = self
             .0
             .source(resource)
             .ok_or_else(|| CommandError::failed(format!("unknown log source `{resource}`")))?;
+        source.path = retrowork_platform::document_file::identity(&source.path);
         let records = read_records(&source)?;
         let message = format!("Opened {} ({} records)", source.title, records.len());
         cx.shell.output().append(&message, Tone::Normal);

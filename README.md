@@ -252,18 +252,20 @@ system save dialog for an editable source. It keeps the same tab and undo
 history, leaves the original untouched unless you choose it, and sends later
 saves to the new path.
 
+New files use exclusive creation, so a file that appears while Save As is
+running is left intact. A write error can leave a partial new file. The editor
+keeps the original tab and its unsaved edits.
+
 Choosing an existing file asks **Replace _name_?** first. Only the **Replace**
-button agrees; Cancel, Escape and Enter keep both files unchanged. The file is
-replaced atomically and keeps its ownership, permissions, ACLs and extended
-attributes. Symlinks, directories, read-only and hard-linked files and files
-open in another document are refused with a reason. The editor verifies the
-entire target, including large or binary files. If it detects a change
-before writing, it leaves the target alone and reports the conflict.
-Replacement requires atomic exchange support on Linux. If verification
-after the exchange detects a change, the editor restores the displaced file
-in a separate operation or reports its recovery path. Some system save
-dialogs, including the GTK one, ask about replacing as well, so you may be
-asked twice.
+button agrees. Cancel, Escape and Enter keep both files unchanged. Save As
+uses Save's replacement operation in the target directory and preserves the
+same metadata.
+Symlinks, directories, read-only and hard-linked files and files open in another
+document, including Log Explorer, are refused with a reason. The editor
+verifies the entire target, including large or binary files, immediately before
+replacement. A detected change leaves both files intact and reports a conflict.
+An external write after the final check can still race the replacement.
+Some system save dialogs, including GTK's, also ask about replacing.
 
 **Edit → Find** (**Ctrl+F**) and **Edit → Replace** (**Ctrl+H**) show a bar above
 the active source: a search field, toggles for case, whole word and regular

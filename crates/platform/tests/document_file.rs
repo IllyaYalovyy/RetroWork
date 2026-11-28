@@ -273,6 +273,14 @@ fn save_as_publishes_a_new_file_without_changing_the_original() {
         std::fs::read_to_string(&destination).unwrap(),
         "changed\r\n🦀"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&destination).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
     assert_eq!(file.path(), destination);
     file.save(std::sync::Arc::from("next")).unwrap();
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "next");
@@ -287,10 +295,10 @@ fn save_as_refuses_existing_entries_and_failed_creation_preserves_the_baseline()
     let mut file = DocumentFile::open(&original, 8).unwrap();
     let destination = DocumentFile::new_path(&directory.path().join("copy.rs")).unwrap();
     std::fs::write(&destination, "external").unwrap();
-    assert!(
-        file.save_as(&destination, std::sync::Arc::from("mine"))
-            .is_err()
-    );
+    assert!(matches!(
+        file.save_as(&destination, std::sync::Arc::from("mine")),
+        Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
+    ));
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "external");
     assert_eq!(file.path(), original);
     assert_eq!(&*file.text(), "original");
@@ -308,6 +316,7 @@ fn save_as_refuses_existing_entries_and_failed_creation_preserves_the_baseline()
         std::os::unix::fs::symlink("missing.rs", &link).unwrap();
         assert!(file.save_as(&link, std::sync::Arc::from("mine")).is_err());
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(!directory.path().join("missing.rs").exists());
     }
 }
 

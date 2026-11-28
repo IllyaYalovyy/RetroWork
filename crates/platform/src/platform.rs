@@ -613,6 +613,15 @@ impl Platform {
             self.shell.activate_document(index);
             return Ok(index);
         }
+        let backing_file = factory.backing_file(resource);
+        if let Some(path) = &backing_file
+            && self.shell.file_reserved(path)
+        {
+            return Err(CommandError::failed(format!(
+                "Cannot open {}: Save As is in progress",
+                path.display()
+            )));
+        }
         let mut cx = CommandContext {
             shell: &mut self.shell,
             services: self.services.access(Some(&owner)),
@@ -630,6 +639,7 @@ impl Platform {
             title: opened.title,
             provider: opened.provider,
             owner,
+            backing_file,
         });
         self.shell.activate_document(index);
         Ok(index)

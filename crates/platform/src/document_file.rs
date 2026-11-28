@@ -18,6 +18,8 @@ use sha2::{Digest as _, Sha256};
 pub enum FileError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("could not finish writing the new file, which may contain partial data: {0}")]
+    WriteNew(#[source] std::io::Error),
     #[error("not a regular file")]
     NotRegular,
     #[error("text exceeds the {0} byte limit")]
@@ -36,15 +38,6 @@ pub enum FileError {
     Directory,
     #[error("nothing was overwritten: it changed since you were asked; use Save As again")]
     DestinationChanged,
-    #[error("this filesystem does not support atomic exchange for Save As")]
-    ExchangeUnsupported,
-    #[error("could not finish replacing the file: {reason}; displaced entry kept at {path}")]
-    ExchangeRecovery {
-        /// Location of the entry left by the exchange.
-        path: PathBuf,
-        /// Why the exchange could not be completed or undone.
-        reason: String,
-    },
 }
 
 /// The path that names `path`'s physical file, so every supported alias maps to one key.
@@ -80,16 +73,21 @@ pub enum Disk {
     Unreadable(String),
 }
 
-/// Writes `text` to the new file at the resolved `path` and flushes it, never
-/// replacing an entry another process created meanwhile.
-fn publish(path: &Path, text: &str) -> Result<(), FileError> {
-    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().expect("resolved parent"))?;
-    temporary.write_all(text.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| error.error)?;
-    Ok(())
+/// Exclusively creates the resolved path, writes its contents and flushes them.
+/// Leaves the new entry in place on a write error, since the name may already
+/// identify a different file by the time cleanup runs.
+fn create_new_file(path: &Path, text: &str) -> Result<(), FileError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(FileError::WriteNew)
 }
 
 /// What a Save As destination holds, with its path resolved.
@@ -182,7 +180,7 @@ impl Version {
     /// Hashes a freshly opened descriptor up to its recorded size and checks
     /// that it still has the same length and metadata after the read.
     fn read(mut file: &File, initial: Stamp) -> Result<Self, FileError> {
-        let size = initial.stable.size;
+        let size = initial.size;
         let mut digest = Sha256::new();
         if std::io::copy(&mut file.take(size), &mut digest)? != size
             || file.read(&mut [0])? != 0
@@ -197,16 +195,10 @@ impl Version {
     }
 }
 
-/// Identity and metadata split by whether a rename changes them.
+/// File identity and metadata used to detect changes before replacement.
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp {
-    stable: StableStamp,
-    changed: [i64; 2],
-}
-
-/// Identity and metadata retained by an atomic exchange.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct StableStamp {
     device: u64,
     inode: u64,
     size: u64,
@@ -215,6 +207,17 @@ struct StableStamp {
     owner: u32,
     group: u32,
     links: u64,
+    changed: [i64; 2],
+}
+
+/// File length, timestamps and permissions available through portable metadata.
+#[cfg(not(unix))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    read_only: bool,
 }
 
 /// Device, inode, size, modification time, permissions, ownership, link count and ctime.
@@ -222,29 +225,26 @@ struct StableStamp {
 fn stamp(metadata: &Metadata) -> Stamp {
     use std::os::unix::fs::MetadataExt;
     Stamp {
-        stable: StableStamp {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            size: metadata.size(),
-            modified: [metadata.mtime(), metadata.mtime_nsec()],
-            mode: metadata.mode(),
-            owner: metadata.uid(),
-            group: metadata.gid(),
-            links: metadata.nlink(),
-        },
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        size: metadata.size(),
+        modified: [metadata.mtime(), metadata.mtime_nsec()],
+        mode: metadata.mode(),
+        owner: metadata.uid(),
+        group: metadata.gid(),
+        links: metadata.nlink(),
         changed: [metadata.ctime(), metadata.ctime_nsec()],
     }
 }
 
-/// Replacement is refused on other platforms, so the size is enough.
+/// Captures the portable metadata used to detect replacement conflicts.
 #[cfg(not(unix))]
 fn stamp(metadata: &Metadata) -> Stamp {
     Stamp {
-        stable: StableStamp {
-            size: metadata.len(),
-            ..StableStamp::default()
-        },
-        changed: [0; 2],
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+        created: metadata.created().ok(),
+        read_only: metadata.permissions().readonly(),
     }
 }
 
@@ -340,18 +340,18 @@ impl DocumentFile {
         }
     }
 
-    /// Publishes a new file without replacing any existing entry, then moves this baseline.
-    /// Accepts a resolved path from `new_path`; rejects parent resolution changes.
-    /// The original stays untouched. New files use the temporary file's restrictive permissions.
+    /// Creates a new file without replacing any existing entry, then moves this baseline.
+    /// Accepts a resolved path and rejects parent resolution changes.
+    /// The original stays untouched. A failed write can leave a partial file.
     pub fn save_as(&mut self, path: &Path, text: Arc<str>) -> Result<(), FileError> {
         if text.len() as u64 > self.limit {
             return Err(FileError::TooLarge(self.limit));
         }
-        let resolved = Self::new_path(path)?;
+        let resolved = resolve(path)?;
         if resolved != path {
             return Err(FileError::Conflict);
         }
-        publish(&resolved, &text)?;
+        create_new_file(&resolved, &text)?;
         self.path = resolved;
         self.text = text;
         self.read_only = false;
@@ -363,23 +363,43 @@ impl DocumentFile {
     /// does. The previous file of this baseline stays untouched unless it is
     /// the target.
     ///
-    /// Requires Linux atomic exchange support. If an unexpected entry is
-    /// displaced, restores it or reports where it was retained for recovery.
+    /// Rechecks the confirmed version immediately before replacing it. Writes
+    /// from other processes can still race the final check, as with Save.
     pub fn overwrite(&mut self, target: &Replacement, text: Arc<str>) -> Result<(), FileError> {
-        self.overwrite_after_check(target, text, || {})
+        self.overwrite_before_recheck(target, text, || {})
     }
 
-    /// Runs a callback between the last version check and the atomic exchange.
-    fn overwrite_after_check(
+    /// Stages the write, then verifies the destination again before replacing it.
+    fn overwrite_before_recheck(
         &mut self,
         target: &Replacement,
         text: Arc<str>,
-        before_exchange: impl FnOnce(),
+        before_recheck: impl FnOnce(),
     ) -> Result<(), FileError> {
         if text.len() as u64 > self.limit {
             return Err(FileError::TooLarge(self.limit));
         }
-        replace(target, &text, before_exchange)?;
+        match resolve(&target.path) {
+            Ok(path) if path == target.path => {}
+            Ok(_) => return Err(FileError::DestinationChanged),
+            Err(FileError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(FileError::DestinationChanged);
+            }
+            Err(error) => return Err(error),
+        }
+        let (source, metadata) = target.unchanged()?;
+        let directory = target.path.parent().expect("a resolved file has a parent");
+        let temporary = stage(directory, &text, &source, &metadata)?;
+        before_recheck();
+        target.unchanged()?;
+        temporary
+            .persist(&target.path)
+            .map_err(|error| error.error)?;
         self.path = target.path.clone();
         self.text = text;
         self.read_only = false;
@@ -388,9 +408,10 @@ impl DocumentFile {
 
     /// Writes `text` to a file that must not exist yet, as [`Self::save_as`] does,
     /// without any baseline. Resolves the parent directory first.
+    /// A failed write can leave a partial file.
     /// Performs filesystem I/O; call it on a worker thread.
     pub fn create(path: &Path, text: &str) -> Result<(), FileError> {
-        publish(&Self::new_path(path)?, text)
+        create_new_file(&resolve(path)?, text)
     }
 
     /// Loads a regular UTF-8 file, resolving symlinks to a stable absolute path.
@@ -426,9 +447,8 @@ impl DocumentFile {
     ///
     /// Uses a temporary file in the same directory, flushes its contents, and
     /// preserves ownership, permissions and extended attributes on Linux, including
-    /// access ACLs. Fails if metadata cannot be preserved. Other platforms reject
-    /// replacement until their metadata handling is implemented. Rejects symlink
-    /// replacement, read-only files and Unix hard links.
+    /// access ACLs. Elsewhere it copies portable permissions. Fails if copying
+    /// supported metadata fails. Rejects symlinks, read-only files and Unix hard links.
     ///
     /// Checks disk contents again immediately before atomic replacement. An
     /// uncooperative writer can still race that check; this is not a filesystem
@@ -479,124 +499,6 @@ impl DocumentFile {
     }
 }
 
-/// Exchanges a staged file with the target, retaining both entries until verified.
-#[cfg(target_os = "linux")]
-fn replace(
-    target: &Replacement,
-    text: &str,
-    before_exchange: impl FnOnce(),
-) -> Result<(), FileError> {
-    use rustix::io::Errno;
-    use std::os::unix::fs::PermissionsExt;
-
-    if resolve(&target.path)? != target.path {
-        return Err(FileError::DestinationChanged);
-    }
-    let (source, metadata) = target.unchanged()?;
-    let parent = target.path.parent().expect("a resolved file has a parent");
-    let mut directory = tempfile::Builder::new()
-        .prefix(".retrowork-save-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent)?;
-    let mut temporary = stage(directory.path(), text, &source, &metadata)?;
-    let staged = Version {
-        stamp: stamp(&temporary.as_file().metadata()?),
-        digest: Sha256::digest(text.as_bytes()).into(),
-    };
-    let attrs = attributes(temporary.as_file())?;
-    // Hold the verified descriptor until the exchange is resolved to prevent inode reuse.
-    let (_checked, _) = target.unchanged()?;
-    before_exchange();
-    match exchange(temporary.path(), &target.path) {
-        Ok(()) => {}
-        Err(Errno::NOENT | Errno::NOTDIR) => return Err(FileError::DestinationChanged),
-        Err(Errno::NOSYS | Errno::INVAL | Errno::NOTSUP | Errno::XDEV) => {
-            return Err(FileError::ExchangeUnsupported);
-        }
-        Err(error) => return Err(std::io::Error::from(error).into()),
-    }
-    // The private slot now holds somebody else's entry. Never clean it up recursively.
-    temporary.disable_cleanup(true);
-    directory.disable_cleanup(true);
-    let held = temporary.path();
-    let recovery = |reason| FileError::ExchangeRecovery {
-        path: held.to_owned(),
-        reason,
-    };
-    let confirmed = matches_renamed(held, &target.version, &attrs);
-    if confirmed {
-        if !matches_renamed(&target.path, &staged, &attrs) {
-            return Err(recovery("the destination changed again".into()));
-        }
-    } else {
-        restore(held, &target.path, &staged, &attrs)?;
-    }
-    fs::remove_file(held).map_err(|error| recovery(error.to_string()))?;
-    let _ = fs::remove_dir(directory.path());
-    if confirmed {
-        Ok(())
-    } else {
-        Err(FileError::DestinationChanged)
-    }
-}
-
-/// Refuses replacement on platforms without the metadata and exchange support.
-#[cfg(not(target_os = "linux"))]
-fn replace(_: &Replacement, _: &str, _: impl FnOnce()) -> Result<(), FileError> {
-    Err(FileError::ExchangeUnsupported)
-}
-
-/// Atomically swaps directory entries, including entries of different types.
-#[cfg(target_os = "linux")]
-fn exchange(first: &Path, second: &Path) -> rustix::io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, first, CWD, second, RenameFlags::EXCHANGE)
-}
-
-/// Rechecks the public entry before undoing the exchange. A competing rename
-/// during rollback can displace another entry, which must also be retained.
-#[cfg(target_os = "linux")]
-fn restore(
-    held: &Path,
-    target: &Path,
-    staged: &Version,
-    attrs: &Attributes,
-) -> Result<(), FileError> {
-    let recovery = |reason| FileError::ExchangeRecovery {
-        path: held.to_owned(),
-        reason,
-    };
-    if !matches_renamed(target, staged, attrs) {
-        return Err(recovery("the destination changed again".into()));
-    }
-    exchange(held, target).map_err(|error| recovery(error.to_string()))?;
-    if !matches_renamed(held, staged, attrs) {
-        return Err(recovery(
-            "the destination changed during restoration".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// A rename changes ctime. Verify the remaining stamp, contents and attributes,
-/// then confirm the path still names the descriptor that supplied them.
-#[cfg(target_os = "linux")]
-fn matches_renamed(path: &Path, expected: &Version, attrs: &Attributes) -> bool {
-    let Ok((file, metadata)) = open_regular(path) else {
-        return false;
-    };
-    let initial = stamp(&metadata);
-    if initial.stable != expected.stamp.stable {
-        return false;
-    }
-    let Ok(actual) = Version::read(&file, initial) else {
-        return false;
-    };
-    actual.digest == expected.digest
-        && attributes(&file).is_ok_and(|actual| actual == *attrs)
-        && fs::symlink_metadata(path).is_ok_and(|metadata| stamp(&metadata) == actual.stamp)
-}
-
 #[cfg(target_os = "linux")]
 type Attributes = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -643,7 +545,9 @@ fn preserve_metadata(source: &File, target: &File, metadata: &Metadata) -> std::
             Some(Gid::from_raw(metadata.gid())),
         )?;
     }
-    target.set_permissions(metadata.permissions())?;
+    if target.metadata()?.permissions() != metadata.permissions() {
+        target.set_permissions(metadata.permissions())?;
+    }
     let target_attributes = attributes(target)?;
     for name in target_attributes.keys() {
         if !source_attributes.contains_key(name) {
@@ -659,10 +563,11 @@ fn preserve_metadata(source: &File, target: &File, metadata: &Metadata) -> std::
 }
 
 #[cfg(not(target_os = "linux"))]
-fn preserve_metadata(_: &File, _: &File, _: &Metadata) -> std::io::Result<()> {
-    Err(std::io::Error::other(
-        "saving is currently supported only on Linux",
-    ))
+fn preserve_metadata(_: &File, target: &File, metadata: &Metadata) -> std::io::Result<()> {
+    if target.metadata()?.permissions() != metadata.permissions() {
+        target.set_permissions(metadata.permissions())?;
+    }
+    Ok(())
 }
 
 /// Classifies an entry without reading it.
@@ -738,7 +643,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_file_substituted_after_the_final_check_is_restored() {
+    fn a_file_substituted_after_staging_is_not_replaced() {
         let directory = tempfile::tempdir().unwrap();
         let original = directory.path().join("original.rs");
         let target = directory.path().join("target.rs");
@@ -751,7 +656,7 @@ mod tests {
             panic!("expected a replacement");
         };
 
-        let result = document.overwrite_after_check(&replacement, "edited".into(), || {
+        let result = document.overwrite_before_recheck(&replacement, "edited".into(), || {
             fs::rename(&incoming, &target).unwrap();
         });
 
@@ -764,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn an_in_place_edit_beyond_four_mib_is_restored_even_if_mtime_matches() {
+    fn an_edit_beyond_four_mib_is_detected_even_if_mtime_matches() {
         use std::os::unix::fs::FileExt;
 
         let directory = tempfile::tempdir().unwrap();
@@ -780,15 +685,15 @@ mod tests {
             panic!("expected a replacement");
         };
 
-        let result = document.overwrite_after_check(&replacement, "edited".into(), || {
+        let result = document.overwrite_before_recheck(&replacement, "edited".into(), || {
             external.write_all_at(b"X", offset).unwrap();
             external
                 .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
                 .unwrap();
-            assert_eq!(
-                stamp(&external.metadata().unwrap()).stable,
-                stamp(&before).stable
-            );
+            let (file, metadata) = open_regular(&target).unwrap();
+            assert_eq!(metadata.modified().unwrap(), before.modified().unwrap());
+            let modified = Version::read(&file, stamp(&metadata)).unwrap();
+            assert_ne!(modified.digest, replacement.version.digest);
         });
 
         assert!(matches!(result, Err(FileError::DestinationChanged)));
@@ -820,28 +725,6 @@ mod tests {
             assert_eq!(stored[name], value);
             assert_eq!(stored[name].capacity(), value.len());
         }
-    }
-
-    #[test]
-    fn rollback_keeps_the_displaced_file_if_the_destination_changed_again() {
-        let directory = tempfile::tempdir().unwrap();
-        let held = directory.path().join("held");
-        let target = directory.path().join("target");
-        fs::write(&held, "edited").unwrap();
-        fs::write(&target, "first writer").unwrap();
-        let (file, metadata) = open_regular(&held).unwrap();
-        let staged = Version::read(&file, stamp(&metadata)).unwrap();
-        let attrs = attributes(&file).unwrap();
-        exchange(&held, &target).unwrap();
-        let incoming = directory.path().join("incoming");
-        fs::write(&incoming, "second writer").unwrap();
-        fs::rename(&incoming, &target).unwrap();
-
-        let result = restore(&held, &target, &staged, &attrs);
-
-        assert!(matches!(result, Err(FileError::ExchangeRecovery { path, .. }) if path == held));
-        assert_eq!(fs::read_to_string(&held).unwrap(), "first writer");
-        assert_eq!(fs::read_to_string(&target).unwrap(), "second writer");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -73,6 +74,7 @@ pub struct Document {
     pub title: String,
     pub provider: Rc<dyn ViewProvider>,
     pub owner: ModuleId,
+    pub(crate) backing_file: Option<PathBuf>,
 }
 
 /// Something a handler asks the platform to do once the handler has returned.
@@ -124,6 +126,7 @@ pub struct ResourceChange {
     document: DocumentId,
     resource: String,
     title: String,
+    backing_file: Option<PathBuf>,
 }
 
 /// A place in the workbench that a command can ask to receive keyboard focus.
@@ -310,8 +313,31 @@ impl Shell {
         self.path_request.take()
     }
 
+    /// Whether another document is backed by the normalized path or is saving there.
+    pub fn file_in_use(&self, id: DocumentId, path: &Path) -> bool {
+        self.documents.iter().any(|other| {
+            other.id != id
+                && (other.backing_file.as_deref() == Some(path)
+                    || other
+                        .provider
+                        .session()
+                        .is_some_and(|session| session.path() == path)
+                    || self
+                        .resource_changes
+                        .get(&other.id)
+                        .is_some_and(|change| change.backing_file.as_deref() == Some(path)))
+        })
+    }
+
+    /// Whether opening another kind of document would race a pending Save As.
+    pub(crate) fn file_reserved(&self, path: &Path) -> bool {
+        self.resource_changes
+            .values()
+            .any(|change| change.backing_file.as_deref() == Some(path))
+    }
+
     /// Reserves a normalized resource key. Opening it activates this document while saving.
-    /// Use the key from `DocumentFactory::identify`, not a raw alias.
+    /// For a file-backed document the resource must be the normalized destination path.
     pub fn reserve_resource(
         &mut self,
         id: DocumentId,
@@ -321,6 +347,14 @@ impl Shell {
         let document = self.document(id).ok_or("Document is closed")?;
         if self.resource_changes.contains_key(&id) {
             return Err("A destination change is already running".into());
+        }
+        let backing_file = (document.backing_file.is_some()
+            || document.provider.session().is_some())
+        .then(|| PathBuf::from(&resource));
+        if let Some(path) = &backing_file
+            && self.file_in_use(id, path)
+        {
+            return Err("it is open in another document".into());
         }
         if self
             .find_document(&document.kind, &resource)
@@ -337,6 +371,7 @@ impl Shell {
             document: id,
             resource,
             title,
+            backing_file,
         };
         self.resource_changes.insert(id, change.clone());
         Ok(change)
@@ -351,6 +386,7 @@ impl Shell {
         if succeeded && let Some(index) = self.document_index(change.document) {
             self.documents[index].resource = change.resource;
             self.documents[index].title = change.title;
+            self.documents[index].backing_file = change.backing_file;
             self.trace.record(
                 "document.retargeted",
                 self.documents[index].resource.clone(),
@@ -817,6 +853,7 @@ mod tests {
                 title: (*resource).to_owned(),
                 provider: Rc::new(Blank),
                 owner: ModuleId::literal("test"),
+                backing_file: None,
             });
         }
         shell
@@ -853,6 +890,33 @@ mod tests {
         shell.set_text_selected(b, true);
         assert!(shell.close_document(1));
         assert!(!shell.text_selected(b));
+    }
+
+    #[test]
+    fn file_reservations_compare_backing_paths_across_document_kinds() {
+        let mut shell = shell_with(&["/original.rs", "log-id"]);
+        let (source, log) = (shell.documents[0].id, shell.documents[1].id);
+        shell.documents[0].backing_file = Some("/original.rs".into());
+        shell.documents[1].kind = DocumentKind::literal("test.log");
+        shell.documents[1].backing_file = Some("/open.log".into());
+
+        assert!(shell.file_in_use(source, Path::new("/open.log")));
+        assert!(
+            shell
+                .reserve_resource(source, "/open.log".into(), "Log".into())
+                .is_err()
+        );
+        let change = shell
+            .reserve_resource(source, "/copy.rs".into(), "Copy".into())
+            .unwrap();
+        assert!(shell.file_reserved(Path::new("/copy.rs")));
+        assert!(shell.file_in_use(log, Path::new("/copy.rs")));
+        assert!(shell.file_in_use(log, Path::new("/original.rs")));
+
+        shell.finish_resource_change(change, true);
+        assert!(!shell.file_reserved(Path::new("/copy.rs")));
+        assert!(shell.file_in_use(log, Path::new("/copy.rs")));
+        assert!(!shell.file_in_use(log, Path::new("/original.rs")));
     }
 
     #[test]

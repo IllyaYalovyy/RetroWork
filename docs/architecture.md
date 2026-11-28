@@ -317,9 +317,9 @@ drafts record that their resource is a document key. Restoring one whose path
 now opens as a different file, or cannot be opened at all (for example a symlink
 to a file whose resolved path is not valid UTF-8), reports why and keeps the
 draft, so edits to one file are never applied to another. A dialog then offers to save each
-refused draft to a new file. The copy is written on a worker thread with
-no-clobber publication; the draft is retired only after the write succeeds, and
-cancellation, an existing destination or a write error leave it available. Drafts without the marker hold the
+refused draft to a new file. The worker creates the copy exclusively and
+retires the draft after the write succeeds. Cancellation, an existing
+destination or a write error leave the draft available. Drafts without the marker hold the
 spelling that was typed; they are tracked by the document that received them,
 not by that spelling. Identity reads metadata on the UI thread,
 never file contents.
@@ -331,29 +331,32 @@ keep the original resource; later edits and editor history remain intact. The
 system picker captures the requesting document ID.
 
 The worker first classifies the destination with `document_file::Destination`.
-A new name is published with tempfile's no-clobber operation, so a file created
-meanwhile is never replaced. An existing regular file yields a `Replacement`,
+A new file is opened with `OpenOptions::create_new`, so a file created
+meanwhile is left intact. The new name is visible before the write finishes.
+A failed write can leave a partial file and does not move the baseline.
+An existing regular file yields a `Replacement`,
 which records the file's identity, metadata and a digest of its entire
 contents. The worker streams up to the size recorded on the open descriptor
 and checks for a short read, growth or a metadata change. The editor's
 4 MiB text limit still applies to the replacement text.
 Symlinks, directories, special files, read-only and hard-linked files are
-refused there. The UI thread refuses a file that another source document
-shows, before asking and again after the answer. The worker opens regular
+refused there. File-backed document factories supply a normalized backing path
+alongside the resource key, so a log tab can retain its source ID. A log tab
+resolves aliases on open and reloads its resolved path. The shell
+checks the backing path across document kinds before confirmation and at
+reservation. While a write is reserved, an open for another kind using that
+path is refused. The worker opens regular
 files with no-follow and nonblocking flags on Unix and checks the descriptor.
 Ordinary Open resolves its initial alias before this check. Save and Save As
 copy metadata directly from the checked descriptor.
 
-`DocumentSession::overwrite` stages the replacement in a private directory
-beside the target. It checks the full version again before a Linux atomic
-exchange and keeps the displaced entry until its inode, whole-file digest,
-mode, ownership, link count, modification time and extended attributes are
-verified. The exchange changes ctime, which is checked before the exchange.
-If an unexpected entry is displaced, a separate exchange attempts to restore
-it. The staged file may be visible in that interval. If another change or a
-rollback error interrupts restoration, the worker retains the displaced
-entry and reports its recovery path. The baseline moves only after verified
-success. Save As refuses replacement on filesystems without exchange support.
+`DocumentSession::overwrite` stages the replacement in the target directory,
+using the same temporary file and ordinary replacement operation as Save.
+Linux copies ownership, mode, ACLs and extended attributes. Other platforms
+copy portable permissions. After staging, the worker immediately rechecks
+the confirmed version and reports a conflict on a mismatch. A concurrent write
+after that check can still race the rename. The baseline moves after publication
+succeeds.
 
 `Shell::confirm_then` asks a `Question` about a document and delivers an event
 only if the user agrees; one question awaits an answer at a time, and the

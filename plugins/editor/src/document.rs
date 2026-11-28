@@ -143,18 +143,9 @@ fn cannot_save_as(path: &Path, reason: &dyn std::fmt::Display) -> String {
     format!("Cannot save as {}: {reason}", path.display())
 }
 
-/// Refuses a destination that another source document shows.
+/// Refuses a destination that another document uses.
 fn check_not_open(shell: &Shell, document: DocumentId, path: &Path) -> Result<(), CommandError> {
-    let open = shell.documents().iter().any(|other| {
-        other.id != document
-            && other.kind.as_str() == DOCUMENT_SOURCE
-            && (Path::new(&other.resource) == path
-                || other
-                    .provider
-                    .session()
-                    .is_some_and(|session| session.path() == path))
-    });
-    if open {
+    if shell.file_in_use(document, path) {
         return Err(CommandError::failed(cannot_save_as(
             path,
             &"it is open in another document",
@@ -498,6 +489,10 @@ impl DocumentFactory for SourceFactory {
                 "cannot open {resource}: its resolved path is not valid UTF-8, so it has no document key"
             ))
         })
+    }
+
+    fn backing_file(&self, resource: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(resource))
     }
 
     fn open(
@@ -1131,7 +1126,6 @@ impl SourceDocument {
                 if let Some(reason) = self.pending.get() {
                     return Err(CommandError::failed(reason));
                 }
-                check_not_open(cx.shell, *document, destination.path())?;
                 self.publish_as(*document, destination, cx)?;
             }
         }
@@ -1168,7 +1162,7 @@ impl SourceDocument {
         let change = cx
             .shell
             .reserve_resource(document, resource, title)
-            .map_err(CommandError::failed)?;
+            .map_err(|error| CommandError::failed(cannot_save_as(path, &error)))?;
         let task = match destination {
             Destination::New(path) => session.save_as(path.clone()),
             Destination::Existing(target) => session.overwrite(target.clone()),

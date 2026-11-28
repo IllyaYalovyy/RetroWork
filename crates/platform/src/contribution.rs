@@ -1,6 +1,6 @@
 //! Contribution types: what modules add to the workbench.
 
-use std::{collections::BTreeMap, fmt, rc::Rc};
+use std::{collections::BTreeMap, fmt, path::PathBuf, rc::Rc};
 
 use serde_json::Value;
 
@@ -165,6 +165,13 @@ pub trait DocumentFactory {
     /// string its own identity.
     fn identify(&self, resource: &str) -> Result<String, CommandError> {
         Ok(resource.to_owned())
+    }
+
+    /// The normalized backing file of the identified resource, if any.
+    /// The platform uses it to protect the file during Save As across document kinds.
+    /// This runs before opening the document and may read filesystem metadata.
+    fn backing_file(&self, _resource: &str) -> Option<PathBuf> {
+        None
     }
 
     /// Opens the document named by `resource`. An error is shown to the

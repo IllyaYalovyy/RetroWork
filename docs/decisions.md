@@ -661,8 +661,8 @@ with what was reused:
 
 No library or tool was added.
 
-- **Staging reuses the save path.** `tempfile` supplies the private directory
-  and temporary file, and the metadata copy uses the same `rustix` operations
+- **Staging reuses the save path.** `tempfile` supplies a temporary file in the
+  destination directory, and the metadata copy uses the same `rustix` operations
   as Save. The existing `rustix` opener supports no-follow and nonblocking flags,
   so an entry substituted after the initial path check cannot redirect the
   read through a symlink or make the worker wait on a FIFO. The metadata copy
@@ -676,9 +676,14 @@ No library or tool was added.
   before returning an existing name, but the FileChooser portal neither promises
   nor reports that, and offers no option to turn it off. The workbench therefore
   always asks, and says which file would be replaced.
-- **Save As uses `rustix` for atomic exchange.** A plain replacement rename
-  discards any entry substituted after the last check. Linux
-  `renameat2(RENAME_EXCHANGE)` retains that entry in a private location so the
-  worker can verify it and restore a mismatch. Rollback is a separate exchange
-  and can encounter concurrent changes. The worker reports the recovery path
-  when restoration fails and refuses filesystems without exchange support.
+- **Save As shares Save's ordinary replacement.** `tempfile` stages the write
+  beside the destination and uses the platform's replacement operation. This
+  works with ordinary writes and renames across filesystems. Rechecking the
+  destination immediately before replacement detects earlier changes. The
+  last check and rename are separate operations, so an external write can
+  still race them.
+- **New files use standard exclusive creation.** `OpenOptions::create_new`
+  rejects a competing entry at the open. Staging with `persist_noclobber`
+  requires no-replace rename or hard-link support on Unix. Exclusive creation
+  lets Save As and recovery copies use ordinary file creation. The entry is
+  visible during the write and may contain partial data on failure.

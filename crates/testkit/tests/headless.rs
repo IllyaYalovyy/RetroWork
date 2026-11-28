@@ -1565,6 +1565,54 @@ fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn save_as_refuses_a_writable_file_open_in_the_log_viewer(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let packages = sample_packages();
+    let root = packages.path().canonicalize().unwrap();
+    let original = root.join("source.rs");
+    let target = root.join("sample-workspace/data/auth.log");
+    fs::write(&original, "original").unwrap();
+    let log = fs::read(&target).unwrap();
+    assert!(!target.metadata().unwrap().permissions().readonly());
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(LogsModule)
+        .module(Package::load(&root.join("sample-workspace")).unwrap())
+        .build();
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        original.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click(SOURCE_AUTH).unwrap();
+    ui.expect_selected(TAB_AUTH, true).unwrap();
+    ui.click(&format!("doc.tab.projects.source:{}", original.display()))
+        .unwrap();
+    scenarios::replace_source_text(&mut ui, "mine").unwrap();
+    ui.press("ctrl-shift-s").unwrap();
+    driver.frame();
+    assert!(driver.cx.did_prompt_for_new_path());
+    driver
+        .cx
+        .simulate_new_path_selection(|_| Some(target.clone()));
+
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("status.message", "it is open in another document")
+        .unwrap();
+    ui.expect_absent("dialog.overwrite.confirm").unwrap();
+    ui.expect_text_contains("doc.save-state", "it is open in another document")
+        .unwrap();
+    ui.expect_text("doc.source", "mine").unwrap();
+    ui.expect_present(TAB_AUTH).unwrap();
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    assert_eq!(fs::read(&target).unwrap(), log);
+}
+
+#[gpui::test]
 fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
