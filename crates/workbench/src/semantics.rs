@@ -19,6 +19,7 @@
 //! | `toolbar.<item>` | toolbar button; for a selector, its value is the selected choice |
 //! | `toolbar.<item>.<choice>` | item of a toolbar selector's open dropdown |
 //! | `dialog.<view>.close` | Close button of a view's dialog |
+//! | `dialog.<question>.cancel`, `.confirm`, `.message` | buttons and wording of a yes-or-no question: `discard` or `overwrite` |
 //! | `dock.<left\|bottom>` | a shown dock; its bounds are its size, and it is absent while hidden |
 //! | `dock.<left\|bottom>.tab.<view>` | tab of a docked view |
 //! | `view.<view>.node.<node>` | tree node |

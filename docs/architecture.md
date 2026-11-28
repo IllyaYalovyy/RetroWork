@@ -328,8 +328,39 @@ Save As resolves a new destination on that worker, then reserves its normalized
 resource key on the UI thread before writing. Completion commits the tab identity
 before delivering the saved baseline. Failed writes release the reservation and
 keep the original resource; later edits and editor history remain intact. The
-system picker captures the requesting document ID. Existing destinations are
-refused through tempfile's no-clobber publication.
+system picker captures the requesting document ID.
+
+The worker first classifies the destination with `document_file::Destination`.
+A new name is published with tempfile's no-clobber operation, so a file created
+meanwhile is never replaced. An existing regular file yields a `Replacement`,
+which records the file's identity, metadata and a digest of its entire
+contents. The worker streams up to the size recorded on the open descriptor
+and checks for a short read, growth or a metadata change. The editor's
+4 MiB text limit still applies to the replacement text.
+Symlinks, directories, special files, read-only and hard-linked files are
+refused there. The UI thread refuses a file that another source document
+shows, before asking and again after the answer. The worker opens regular
+files with no-follow and nonblocking flags on Unix and checks the descriptor.
+Ordinary Open resolves its initial alias before this check. Save and Save As
+copy metadata directly from the checked descriptor.
+
+`DocumentSession::overwrite` stages the replacement in a private directory
+beside the target. It checks the full version again before a Linux atomic
+exchange and keeps the displaced entry until its inode, whole-file digest,
+mode, ownership, link count, modification time and extended attributes are
+verified. The exchange changes ctime, which is checked before the exchange.
+If an unexpected entry is displaced, a separate exchange attempts to restore
+it. The staged file may be visible in that interval. If another change or a
+rollback error interrupts restoration, the worker retains the displaced
+entry and reports its recovery path. The baseline moves only after verified
+success. Save As refuses replacement on filesystems without exchange support.
+
+`Shell::confirm_then` asks a `Question` about a document and delivers an event
+only if the user agrees; one question awaits an answer at a time, and the
+receiver checks again whatever the question was about. Discarding edits uses the
+same mechanism, bound in addition to the document's edit revision, and a newer
+discard question replaces an unanswered one. The workbench draws every question
+with one dialog of the component library, in which Escape and Enter refuse.
 
 Reload uses the same bounded reader. `Shell::discard_then` retains a provider
 event behind a single-use document/revision confirmation when edits are dirty;
@@ -939,5 +970,8 @@ The workbench uses GPUI's `prompt_for_paths` for directory selection. Linux uses
 its existing desktop file chooser portal. The plugin requests a folder through
 `FolderRequest`; confirmation supplies a directory to its command, cancellation
 changes no project state, and errors are visible. No custom file browser is kept.
+Save As uses the system save dialog. It may ask about replacing a file itself,
+but not every portal does and the application cannot tell, so replacing a file
+is always confirmed by the workbench too.
 The source editor uses GPUI's editor component rather than implementing
 text layout, selection, navigation or clipboard handling in the workbench.

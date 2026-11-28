@@ -656,3 +656,29 @@ with what was reused:
   enables it, so no command logic exists twice. The Projects module's Open
   item needed a command for the selected item; the tree's double-click now
   opens through the same function.
+
+## Replacing a file in Save As
+
+No library or tool was added.
+
+- **Staging reuses the save path.** `tempfile` supplies the private directory
+  and temporary file, and the metadata copy uses the same `rustix` operations
+  as Save. The existing `rustix` opener supports no-follow and nonblocking flags,
+  so an entry substituted after the initial path check cannot redirect the
+  read through a symlink or make the worker wait on a FIFO. The metadata copy
+  uses the checked descriptor. `rustix::fs::access` checks write permission for
+  this user, and the existing `sha2` implementation hashes the entire file
+  with fixed working memory. The digest detects edits that leave the file size
+  and modification time unchanged.
+- **The question is the component library's modal.** The discard dialog became
+  one dialog for any yes-or-no question instead of gaining a second copy.
+- **The system save dialog's own prompt is not relied on.** The GTK chooser asks
+  before returning an existing name, but the FileChooser portal neither promises
+  nor reports that, and offers no option to turn it off. The workbench therefore
+  always asks, and says which file would be replaced.
+- **Save As uses `rustix` for atomic exchange.** A plain replacement rename
+  discards any entry substituted after the last check. Linux
+  `renameat2(RENAME_EXCHANGE)` retains that entry in a private location so the
+  worker can verify it and restore a mismatch. Rollback is a separate exchange
+  and can encounter concurrent changes. The worker reports the recovery path
+  when restoration fails and refuses filesystems without exchange support.

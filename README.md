@@ -248,10 +248,22 @@ unsaved work. Cancel, Escape and Enter keep the edits; choose Discard explicitly
 to close without saving. Saves in progress must finish first. Read-only files remain viewable.
 Saves preserve Linux ownership, permissions, ACLs and extended attributes, and
 reject detected disk conflicts. **Ctrl+Shift+S** or **File → Save As…** opens the
-system save dialog for an editable source. This first version requires a new
-file name and refuses existing destinations. It keeps the same tab and undo
-history, leaves the original untouched, and sends later saves to the new path.
-Crash recovery and confirmed overwrite through Save As are not implemented yet.
+system save dialog for an editable source. It keeps the same tab and undo
+history, leaves the original untouched unless you choose it, and sends later
+saves to the new path.
+
+Choosing an existing file asks **Replace _name_?** first. Only the **Replace**
+button agrees; Cancel, Escape and Enter keep both files unchanged. The file is
+replaced atomically and keeps its ownership, permissions, ACLs and extended
+attributes. Symlinks, directories, read-only and hard-linked files and files
+open in another document are refused with a reason. The editor verifies the
+entire target, including large or binary files. If it detects a change
+before writing, it leaves the target alone and reports the conflict.
+Replacement requires atomic exchange support on Linux. If verification
+after the exchange detects a change, the editor restores the displaced file
+in a separate operation or reports its recovery path. Some system save
+dialogs, including the GTK one, ask about replacing as well, so you may be
+asked twice.
 
 **Edit → Find** (**Ctrl+F**) and **Edit → Replace** (**Ctrl+H**) show a bar above
 the active source: a search field, toggles for case, whole word and regular

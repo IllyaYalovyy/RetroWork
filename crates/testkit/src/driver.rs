@@ -70,6 +70,13 @@ pub trait UiDriver {
         Err("external file changes are unavailable in this driver".into())
     }
 
+    /// Reads a file inside the application's private working directory, to
+    /// check what the application wrote or left alone.
+    fn read_file(&mut self, path: &str) -> Outcome<String> {
+        let _ = path;
+        Err("files of the application are unavailable in this driver".into())
+    }
+
     /// Lets the application make progress before the next observation.
     fn pause(&mut self);
 
@@ -350,6 +357,28 @@ impl<'a> Ui<'a> {
                 .any(|line| line.label.contains(part))
         })
         .map(drop)
+    }
+
+    /// Reads a file in the application's working directory.
+    pub fn read_file(&mut self, path: &str) -> Outcome<String> {
+        self.driver.read_file(path)
+    }
+
+    /// Waits until the file at `path` holds exactly `expected`.
+    pub fn expect_file(&mut self, path: &str, expected: &str) -> Outcome {
+        let deadline = Instant::now() + self.patience();
+        loop {
+            let found = self.driver.read_file(path)?;
+            if found == expected {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for the file `{path}` to hold {expected:?}; it holds {found:?}"
+                ));
+            }
+            self.driver.pause();
+        }
     }
 
     /// Sequence number of the newest trace event, to pass to

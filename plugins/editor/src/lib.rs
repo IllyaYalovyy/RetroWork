@@ -6,7 +6,10 @@
 //!   Writable files open with an editing session; read-only files are shown
 //!   without one. Every alias of a file opens the same document;
 //! - **Save**, **Save As…**, **Save All** and **Reload from Disk** in the File
-//!   menu, bound to Ctrl+S, Ctrl+Shift+S and Ctrl+Alt+S for the first three;
+//!   menu, bound to Ctrl+S, Ctrl+Shift+S and Ctrl+Alt+S for the first three.
+//!   Save As asks before it replaces an existing file, writes nothing if that
+//!   file changes while asking, and refuses symlinks, directories, read-only
+//!   or hard-linked files and files open in another document;
 //! - **Find**, **Replace** and **Go to Line** in an Edit menu, bound to Ctrl+F,
 //!   Ctrl+H and Ctrl+G. They ask the front end for the bar above the editor,
 //!   which searches the text and changes it as the user's own edits. Find and

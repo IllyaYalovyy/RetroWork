@@ -287,6 +287,22 @@ driver's patience. The fixtures have no dependencies; tests never open a
 project outside them. The Ninja scenario opens `fixtures/ninja`, then uses
 Build, Run, Test and the contributed Clean menu item through real input.
 
+The Save As overwrite workflow (`save-as-overwrite`) runs natively only, since
+it needs the system save dialog. It creates a file beside an open source, asks
+Save As to put the edited source there by `Ctrl+Shift+S` and by File > Save As,
+and answers the question with Escape, Enter and the Cancel button, reading both
+files from disk each time. It then agrees with the Replace button and reads the
+result, undoes, redoes and saves to the new path. It changes another target
+while the question is open and requires the target to keep that change and the
+status bar to say nothing was overwritten, and chooses a file open in another
+tab, which is refused without a question. Its negative controls drop the
+pointer, misaim it 40 px below the buttons, misdirect it 81 px left onto Cancel
+(`misdirected-pointer-to-cancel`) and drop the keyboard; all must fail with a
+message naming the question or the save state. A headless test answers the same
+question with GPUI's simulated save dialog and repeats it with a dropped click.
+Platform and editor tests cover metadata preservation, atomic replacement, every
+refusal and each kind of change between inspection and writing.
+
 ## Negative controls
 
 Both drivers run scenarios through `Sabotage`, which drops pointer input,
@@ -544,7 +560,10 @@ paths into the real system chooser and confirms or cancels it. Before
 confirming, the capture must show the location entry focused and holding text;
 a busy portal can drop the typed keys, and confirming an empty entry would
 choose the folder on screen, the home folder, so the keys are sent again
-instead. No chooser UI or
+instead. When the chosen Save As name already holds a file, the GTK chooser
+asks whether to replace it. The driver clicks away its completion list, clicks
+Save, captures that prompt as `system-picker-<n>-replace.png` and clicks its
+Replace button; the workbench's own question follows. No chooser UI or
 portal response is implemented by RetroWork. Missing portal prerequisites fail the
 gate. The test bus and services are stopped with the test server.
 

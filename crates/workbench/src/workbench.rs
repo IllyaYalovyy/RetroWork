@@ -5,9 +5,9 @@
 //! GPUI's hit testing and key dispatch, is turned into a platform command or a
 //! [`ViewEvent`], and the next frame draws whatever the platform then reports.
 
+mod confirm;
 mod context_menu;
 mod dialog_view;
-mod discard;
 mod find;
 mod lines;
 mod palette;
@@ -755,8 +755,8 @@ impl Workbench {
             }
             None => {}
         }
-        if let Some(request) = self.platform.shell_mut().take_discard_request() {
-            self.confirm_discard(request, window, cx);
+        if let Some(confirmation) = self.platform.shell_mut().take_confirmation() {
+            self.ask(confirmation, window, cx);
         } else if let Some(offer) = self.platform.take_recovery_offer() {
             self.offer_recovery(offer, window, cx);
         } else if let Some(view) = self.platform.shell().active_view(ViewLocation::Dialog) {

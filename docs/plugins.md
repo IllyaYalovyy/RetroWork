@@ -289,6 +289,11 @@ folders lazily and scopes every tree item and asynchronous result to its project
 `Shell::choose_folder(FolderRequest)` requests the system folder picker; its
 confirmation invokes the supplied command with a `directory` argument. Cancelling
 invokes no command. The platform request contains no GPUI objects.
+`Shell::confirm_then(document, Question, event)` asks a yes-or-no question
+before something is lost and delivers the event to the document only if the user
+presses the button named by `Question::agree`. It refuses a second question
+while one awaits its answer. Time passes before the answer, so the receiver
+checks again what it asked about.
 `ViewContent::Source(SourceModel)` carries shared text, the last `Reveal`
 request (a one-based line and character column with a serial), and a
 loading/error message. The workbench owns the editor component, cursor,

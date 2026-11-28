@@ -274,6 +274,19 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "navigation-history",
     },
+    Subject {
+        scenario: "save-as-overwrite",
+        control: "misdirected-pointer-to-cancel",
+        checkpoints: &[
+            "replace-asked",
+            "replace-refused",
+            "replaced",
+            "changed-target-kept",
+            "open-target-refused",
+            "final",
+        ],
+        prefix: "save-as-overwrite",
+    },
 ];
 
 /// The scenarios of [`SUBJECTS`] whose files are exported for review.
@@ -281,10 +294,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[
-    "navigation-history",
-    "rust-analyzer-diagnostics-and-navigation",
-];
+pub const UNDER_REVIEW: &[&str] = &["save-as-overwrite"];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -642,9 +652,13 @@ fn named<'a>(entries: &'a Value, name: &str) -> Option<&'a Value> {
 
 /// For a checkpoint screenshot such as `07-references-listed.png`, or
 /// `second-01-restored.png` from a named instance, its stem and its name
-/// without the instance and the number.
+/// without the instance and the number. A system chooser capture is never one:
+/// the number in its name follows the trace and can have two digits.
 fn checkpoint(name: &str) -> Option<(&str, &str)> {
     let stem = name.strip_suffix(".png")?;
+    if stem.contains("system-picker-") {
+        return None;
+    }
     let mut rest = stem;
     loop {
         let (segment, after) = rest.split_once('-')?;
@@ -1213,6 +1227,8 @@ mod tests {
         for name in [
             "system-picker-20.png",
             "first-system-picker-21.png",
+            "system-picker-42-replace.png",
+            "system-picker-42-entry-1.png",
             "01-.png",
             "07-final.trace.json",
         ] {
@@ -1244,6 +1260,22 @@ mod tests {
             names.contains(&"rust-navigation-negative-control-02-after.trace.json".to_owned()),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn a_capture_of_the_choosers_own_prompt_is_exported_without_a_snapshot_or_trace() {
+        let directory = bundle();
+        let e2e = directory.path().join("e2e");
+        let capture = "system-picker-42-replace.png";
+        write(&e2e.join(SUBJECTS[0].scenario).join(capture));
+        let path = e2e.join("report.json");
+        let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let evidence = report["scenarios"][0]["evidence"].as_array_mut().unwrap();
+        evidence.push(capture.into());
+        fs::write(&path, report.to_string()).unwrap();
+        let exported = format!("{}-{capture}", SUBJECTS[0].prefix);
+        let files = check(&directory).unwrap();
+        assert!(files.iter().any(|file| file.name == exported), "{exported}");
     }
 
     #[test]

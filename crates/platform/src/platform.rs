@@ -744,12 +744,13 @@ impl Platform {
         self.save_if_changed();
     }
 
-    /// Resolves a discard question without applying consent to newer edits or another tab.
-    pub fn answer_discard(&mut self, request: crate::shell::DiscardRequest, discard: bool) {
+    /// Answers a question once. Consent to discard never applies to newer edits
+    /// or another tab.
+    pub fn answer_confirmation(&mut self, confirmation: &crate::Confirmation, agreed: bool) {
         if self.shutting_down.get() {
             return;
         }
-        self.shell.answer_discard(request, discard);
+        self.shell.answer_confirmation(confirmation, agreed);
         if let Err(error) = self.drain_requests() {
             self.report_failure("Document action failed", &error);
         }

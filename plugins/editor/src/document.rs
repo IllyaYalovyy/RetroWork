@@ -10,9 +10,9 @@ use crate::{
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentFactory, DocumentId, Inbox, ModuleResource, NativeValue,
-    OpenedDocument, ResourceChange, Reveal, Shell, SourceModel, SourceStyle, TextPoint, Tone,
-    ViewContent, ViewEvent, ViewProvider,
-    document_file::{self, Disk, DocumentFile},
+    OpenedDocument, Question, ResourceChange, Reveal, Shell, SourceModel, SourceStyle, TextPoint,
+    Tone, ViewContent, ViewEvent, ViewProvider,
+    document_file::{self, Destination, Disk, DocumentFile},
     document_session::{
         DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent,
     },
@@ -117,7 +117,13 @@ pub(crate) enum PathEvent {
     },
     Prepared {
         document: DocumentId,
-        result: Result<PathBuf, String>,
+        /// The failure names the destination and why it cannot be written.
+        result: Result<Destination, String>,
+    },
+    /// The user agreed to replace the existing file.
+    Confirmed {
+        document: DocumentId,
+        destination: Destination,
     },
 }
 
@@ -129,6 +135,45 @@ fn deliver_path(document: DocumentId, event: PathEvent, cx: &mut CommandContext<
     if let Err(error) = provider.handle(ViewEvent::Native(NativeValue::new(event)), cx) {
         cx.shell.set_status(error.to_string());
         cx.shell.output().append(error.to_string(), Tone::Error);
+    }
+}
+
+/// The report of a destination that Save As cannot write.
+fn cannot_save_as(path: &Path, reason: &dyn std::fmt::Display) -> String {
+    format!("Cannot save as {}: {reason}", path.display())
+}
+
+/// Refuses a destination that another source document shows.
+fn check_not_open(shell: &Shell, document: DocumentId, path: &Path) -> Result<(), CommandError> {
+    let open = shell.documents().iter().any(|other| {
+        other.id != document
+            && other.kind.as_str() == DOCUMENT_SOURCE
+            && (Path::new(&other.resource) == path
+                || other
+                    .provider
+                    .session()
+                    .is_some_and(|session| session.path() == path))
+    });
+    if open {
+        return Err(CommandError::failed(cannot_save_as(
+            path,
+            &"it is open in another document",
+        )));
+    }
+    Ok(())
+}
+
+/// What is asked before an existing file is replaced.
+fn replace_question(path: &Path) -> Question {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Question {
+        kind: "overwrite",
+        title: format!("Replace {name}?"),
+        detail: format!(
+            "{} already exists. Replacing it overwrites its contents. Cancel to keep it unchanged.",
+            path.display()
+        ),
+        agree: "Replace",
     }
 }
 
@@ -305,8 +350,8 @@ impl SourceFactory {
                             path,
                             inbox,
                         } => {
-                            let result =
-                                DocumentFile::new_path(&path).map_err(|error| error.to_string());
+                            let result = Destination::inspect(&path)
+                                .map_err(|error| cannot_save_as(&path, &error));
                             let _ = inbox.post_blocking(Box::new(move |cx| {
                                 deliver_path(document, PathEvent::Prepared { document, result }, cx)
                             }));
@@ -1053,60 +1098,96 @@ impl SourceDocument {
             }
             PathEvent::Prepared { document, result } => {
                 self.pending.set(None);
-                let path = result
+                let destination = result
                     .as_ref()
                     .map_err(|error| CommandError::failed(error.clone()))?;
-                for other in
-                    cx.shell.documents().iter().filter(|other| {
-                        other.id != *document && other.kind.as_str() == DOCUMENT_SOURCE
-                    })
-                {
-                    if let ViewContent::Source(model) = other.provider.content(cx.shell)
-                        && model.editing.is_some_and(|session| session.path() == *path)
-                    {
-                        return Err(CommandError::failed("Destination is already open"));
+                let path = destination.path();
+                check_not_open(cx.shell, *document, path)?;
+                if path.to_str().is_none() {
+                    return Err(CommandError::failed("Destination path is not UTF-8"));
+                }
+                match destination {
+                    Destination::New(_) => self.publish_as(*document, destination, cx)?,
+                    Destination::Existing(_) => {
+                        let confirmed = PathEvent::Confirmed {
+                            document: *document,
+                            destination: destination.clone(),
+                        };
+                        cx.shell
+                            .confirm_then(
+                                *document,
+                                replace_question(path),
+                                ViewEvent::Native(NativeValue::new(confirmed)),
+                            )
+                            .map_err(|error| CommandError::failed(cannot_save_as(path, &error)))?;
+                        self.hint.borrow_mut().clear();
                     }
                 }
-                let resource = path
-                    .to_str()
-                    .ok_or_else(|| CommandError::failed("Destination path is not UTF-8"))?
-                    .to_owned();
-                let title = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let session = self
-                    .editing
-                    .borrow()
-                    .clone()
-                    .ok_or_else(|| CommandError::failed("Source is not loaded"))?;
-                let change = cx
-                    .shell
-                    .reserve_resource(*document, resource, title)
-                    .map_err(CommandError::failed)?;
-                let admitted = session
-                    .save_as(path.clone())
-                    .map_err(CommandError::failed)
-                    .and_then(|task| {
-                        sender
-                            .try_send(Job::Save {
-                                task: Box::new(task),
-                                path: path.clone(),
-                                change: Some(change.clone()),
-                                inbox: cx.services.inbox(),
-                            })
-                            .map_err(|_| {
-                                CommandError::failed("Source worker is busy; retry Save As")
-                            })
-                    });
-                if admitted.is_err() {
-                    cx.shell.finish_resource_change(change, false);
+            }
+            PathEvent::Confirmed {
+                document,
+                destination,
+            } => {
+                if let Some(reason) = self.pending.get() {
+                    return Err(CommandError::failed(reason));
                 }
-                admitted?;
-                self.hint.borrow_mut().clear();
+                check_not_open(cx.shell, *document, destination.path())?;
+                self.publish_as(*document, destination, cx)?;
             }
         }
+        Ok(())
+    }
+
+    /// Reserves `destination` for `document` and queues the write there. A
+    /// refused write leaves the document at its current path.
+    fn publish_as(
+        &self,
+        document: DocumentId,
+        destination: &Destination,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let sender = self
+            .sender
+            .upgrade()
+            .ok_or_else(|| CommandError::failed("Source worker is closed"))?;
+        let path = destination.path();
+        let resource = path
+            .to_str()
+            .ok_or_else(|| CommandError::failed("Destination path is not UTF-8"))?
+            .to_owned();
+        let title = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let session = self
+            .editing
+            .borrow()
+            .clone()
+            .ok_or_else(|| CommandError::failed("Source is not loaded"))?;
+        let change = cx
+            .shell
+            .reserve_resource(document, resource, title)
+            .map_err(CommandError::failed)?;
+        let task = match destination {
+            Destination::New(path) => session.save_as(path.clone()),
+            Destination::Existing(target) => session.overwrite(target.clone()),
+        };
+        let admitted = task.map_err(CommandError::failed).and_then(|task| {
+            sender
+                .try_send(Job::Save {
+                    task: Box::new(task),
+                    path: path.to_owned(),
+                    change: Some(change.clone()),
+                    inbox: cx.services.inbox(),
+                })
+                .map_err(|_| CommandError::failed("Source worker is busy; retry Save As"))
+        });
+        if admitted.is_err() {
+            cx.shell.finish_resource_change(change, false);
+        }
+        admitted?;
+        self.hint.borrow_mut().clear();
         Ok(())
     }
 }

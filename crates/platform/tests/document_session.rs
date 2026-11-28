@@ -171,6 +171,42 @@ fn save_as_keeps_later_edits_and_delivers_identity_only_when_completion_is_relea
 }
 
 #[test]
+fn overwriting_moves_the_session_only_when_the_target_is_unchanged() {
+    use retrowork_platform::document_file::Destination;
+    let (directory, session) = session();
+    let original = session.path();
+    let target = directory.path().join("target.rs");
+    let replacement = || match Destination::inspect(&target) {
+        Ok(Destination::Existing(replacement)) => replacement,
+        other => panic!("{other:?}"),
+    };
+
+    fs::write(&target, "theirs").unwrap();
+    let stale = replacement();
+    fs::write(&target, "changed").unwrap();
+    session.edit("mine".into());
+    let completed = session.overwrite(stale).unwrap().run();
+    assert!(
+        completed
+            .error()
+            .unwrap()
+            .contains("nothing was overwritten")
+    );
+    drop(completed);
+    assert!(session.status().error.is_some());
+    assert!(session.status().dirty);
+    assert_eq!(session.path(), original);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "changed");
+
+    session.overwrite(replacement()).unwrap().run();
+    assert_eq!(session.status().error, None);
+    assert!(!session.status().dirty);
+    assert_eq!(session.path(), target.canonicalize().unwrap());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(original).unwrap(), "original\r\n🦀");
+}
+
+#[test]
 fn reload_advances_the_baseline_but_rejects_stale_reads_and_overlapping_writes() {
     let (directory, session) = session();
     let path = directory.path().join("source.rs");

@@ -184,25 +184,184 @@ fn save_as_retargets_the_same_document_and_keeps_failures_at_the_old_path() {
         fs::read_to_string(&original_resource).unwrap(),
         &*initial_text
     );
-    let existing = directory.path().join("existing.src");
-    fs::write(&existing, "other").unwrap();
-    platform
-        .execute(
-            &command(COMMAND_SAVE_AS),
-            Some(&serde_json::json!({"document": id, "path": existing})),
-        )
-        .unwrap();
-    settle(&mut platform, "existing destination refused", |p| {
-        p.shell().status().contains("already exists")
-    });
-    assert_eq!(session.path(), destination);
-    assert_eq!(fs::read_to_string(existing).unwrap(), "other");
     platform.close_document(id);
     assert!(
         platform
             .execute(&command(COMMAND_SAVE_AS), Some(&args))
             .is_err()
     );
+}
+
+/// Chooses `destination` in Save As for `id`, as the system picker does.
+fn choose_destination(platform: &mut Platform, id: DocumentId, destination: &Path) {
+    platform
+        .execute(
+            &command(retrowork_editor::COMMAND_SAVE_AS),
+            Some(&serde_json::json!({"document": id, "path": destination})),
+        )
+        .unwrap();
+}
+
+/// Waits for the question that Save As asks about an existing file.
+fn replace_question(platform: &mut Platform) -> retrowork_platform::Confirmation {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(confirmation) = platform.shell_mut().take_confirmation() {
+            return confirmation;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no question; status: {}",
+            platform.shell().status()
+        );
+        platform.wait(Duration::from_millis(50));
+        platform.pump();
+    }
+}
+
+#[test]
+fn save_as_replaces_an_existing_file_only_after_agreement() {
+    let directory = sources();
+    let root = directory.path().canonicalize().unwrap();
+    let (original, existing) = (root.join("tool.src"), root.join("existing.src"));
+    fs::write(&existing, "other").unwrap();
+    let mut platform = platform();
+    let id = open_source(&mut platform, &original);
+    let session = session_of(&platform, id);
+    replace_text(&mut platform, id, "mine");
+    let unchanged = |platform: &Platform| {
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "other");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "tool source\n");
+        assert_eq!(session.path(), original);
+        assert!(session.status().dirty);
+        assert_eq!(
+            platform.shell().document(id).unwrap().resource,
+            original.to_str().unwrap()
+        );
+    };
+
+    choose_destination(&mut platform, id, &existing);
+    let refused = replace_question(&mut platform);
+    assert_eq!(refused.document(), id);
+    assert_eq!(refused.question().title, "Replace existing.src?");
+    assert!(
+        refused
+            .question()
+            .detail
+            .contains(existing.to_str().unwrap())
+    );
+    assert_eq!(refused.question().agree, "Replace");
+    unchanged(&platform);
+    platform.answer_confirmation(&refused, false);
+    assert_eq!(platform.shell().status(), "Replace cancelled");
+    platform.answer_confirmation(&refused, true);
+    platform.pump();
+    unchanged(&platform);
+
+    // The file changes while the question is open.
+    choose_destination(&mut platform, id, &existing);
+    let stale = replace_question(&mut platform);
+    fs::write(&existing, "changed meanwhile").unwrap();
+    platform.answer_confirmation(&stale, true);
+    settle(&mut platform, "changed target reported", |p| {
+        p.shell().status().contains("nothing was overwritten")
+    });
+    assert!(output_mentions(&platform, "Cannot save"));
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "changed meanwhile");
+    assert_eq!(session.path(), original);
+    assert!(session.status().dirty);
+    fs::write(&existing, "other").unwrap();
+
+    choose_destination(&mut platform, id, &existing);
+    let agreed = replace_question(&mut platform);
+    platform.answer_confirmation(&agreed, true);
+    settle(&mut platform, "replaced", |p| {
+        p.shell().document(id).unwrap().resource == existing.to_str().unwrap()
+    });
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(&original).unwrap(), "tool source\n");
+    assert_eq!(session.path(), existing);
+    assert!(!session.status().dirty);
+    assert_eq!(platform.shell().document(id).unwrap().title, "existing.src");
+
+    // The document's own file is replaced after the same question.
+    fs::write(&existing, "outside edit").unwrap();
+    replace_text(&mut platform, id, "keep mine");
+    choose_destination(&mut platform, id, &existing);
+    let own = replace_question(&mut platform);
+    platform.answer_confirmation(&own, true);
+    settle(&mut platform, "own file replaced", |_| {
+        !session.status().saving && !session.status().dirty
+    });
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "keep mine");
+    assert_eq!(session.status().external, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_as_refuses_destinations_it_must_not_replace_without_asking() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let directory = sources();
+    let root = directory.path().canonicalize().unwrap();
+    fs::write(root.join("locked.src"), "locked").unwrap();
+    fs::set_permissions(root.join("locked.src"), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::write(root.join("viewed.src"), "viewed").unwrap();
+    fs::set_permissions(root.join("viewed.src"), fs::Permissions::from_mode(0o444)).unwrap();
+    symlink("main.src", root.join("link.src")).unwrap();
+    fs::create_dir(root.join("folder.src")).unwrap();
+    fs::write(root.join("opened.src"), "opened").unwrap();
+    let mut platform = platform();
+    let id = open_source(&mut platform, &root.join("tool.src"));
+    let session = session_of(&platform, id);
+    open_source(&mut platform, &root.join("opened.src"));
+    open_source(&mut platform, &root.join("viewed.src"));
+
+    for (name, reason) in [
+        ("link.src", "it is a symbolic link"),
+        ("folder.src", "it is a directory"),
+        ("locked.src", "file is read-only"),
+        ("opened.src", "it is open in another document"),
+        ("viewed.src", "file is read-only"),
+        ("missing/new.src", "No such file"),
+    ] {
+        let path = root.join(name);
+        choose_destination(&mut platform, id, &path);
+        let expected = format!("Cannot save as {}: {reason}", path.display());
+        settle(&mut platform, &expected, |p| {
+            p.shell().status().starts_with(&expected)
+        });
+        assert!(platform.shell_mut().take_confirmation().is_none(), "{name}");
+        assert_eq!(session.path(), root.join("tool.src"), "{name}");
+        assert!(output_mentions(&platform, &expected), "{name}");
+    }
+    for (name, text) in [
+        ("main.src", "first\nsecond\nthird\nfourth\n"),
+        ("locked.src", "locked"),
+        ("opened.src", "opened"),
+        ("viewed.src", "viewed"),
+    ] {
+        assert_eq!(fs::read_to_string(root.join(name)).unwrap(), text);
+    }
+
+    // A document that opens the target while the question waits keeps it.
+    let late = root.join("main.src");
+    choose_destination(&mut platform, id, &late);
+    let question = replace_question(&mut platform);
+    open_source(&mut platform, &late);
+    platform.answer_confirmation(&question, true);
+    let expected = format!(
+        "Cannot save as {}: it is open in another document",
+        late.display()
+    );
+    assert_eq!(
+        platform.shell().status(),
+        format!("Document action failed: {expected}")
+    );
+    assert_eq!(
+        fs::read_to_string(&late).unwrap(),
+        "first\nsecond\nthird\nfourth\n"
+    );
+    assert_eq!(session.path(), root.join("tool.src"));
 }
 
 #[test]
@@ -398,18 +557,18 @@ fn reload_requires_current_consent_and_keeps_edits_after_failed_or_stale_reads()
     edit(&mut platform, "mine");
     fs::write(&path, "external").unwrap();
     execute(&mut platform, COMMAND_RELOAD).unwrap();
-    let request = platform.shell_mut().take_discard_request().unwrap();
-    platform.answer_discard(request, false);
+    let request = platform.shell_mut().take_confirmation().unwrap();
+    platform.answer_confirmation(&request, false);
     assert_eq!(session.text(), "mine");
     execute(&mut platform, COMMAND_RELOAD).unwrap();
-    let request = platform.shell_mut().take_discard_request().unwrap();
+    let request = platform.shell_mut().take_confirmation().unwrap();
     edit(&mut platform, "newer");
-    platform.answer_discard(request, true);
+    platform.answer_confirmation(&request, true);
     assert_eq!(session.text(), "newer");
     assert!(platform.shell().status().contains("Document changed"));
     execute(&mut platform, COMMAND_RELOAD).unwrap();
-    let request = platform.shell_mut().take_discard_request().unwrap();
-    platform.answer_discard(request, true);
+    let request = platform.shell_mut().take_confirmation().unwrap();
+    platform.answer_confirmation(&request, true);
     assert!(
         platform
             .command_disabled_reason(&command(COMMAND_SAVE), None)
@@ -424,7 +583,7 @@ fn reload_requires_current_consent_and_keeps_edits_after_failed_or_stale_reads()
     assert_eq!(session.text(), "during read");
     assert!(session.status().dirty);
     execute(&mut platform, COMMAND_RELOAD).unwrap();
-    let request = platform.shell_mut().take_discard_request().unwrap();
+    let request = platform.shell_mut().take_confirmation().unwrap();
     platform.shell_mut().open_document(
         DocumentKind::literal(DOCUMENT_SOURCE),
         directory.path().join("main.src").to_str().unwrap(),
@@ -432,7 +591,7 @@ fn reload_requires_current_consent_and_keeps_edits_after_failed_or_stale_reads()
     execute(&mut platform, COMMAND_CLEAR_OUTPUT).unwrap();
     let other = platform.shell().active_document().unwrap().id;
     assert_ne!(other, id);
-    platform.answer_discard(request, true);
+    platform.answer_confirmation(&request, true);
     settle(&mut platform, "background reload", |_| {
         session.text() == "external"
     });
@@ -442,7 +601,7 @@ fn reload_requires_current_consent_and_keeps_edits_after_failed_or_stale_reads()
     platform.activate_document(id);
     fs::remove_file(&path).unwrap();
     execute(&mut platform, COMMAND_RELOAD).unwrap();
-    assert!(platform.shell_mut().take_discard_request().is_none());
+    assert!(platform.shell_mut().take_confirmation().is_none());
     settle(
         &mut platform,
         "missing file error",
@@ -587,8 +746,8 @@ fn edited_documents_keep_their_text_and_show_a_conflict_until_resolved() {
     assert!(session.status().error.unwrap().contains("changed on disk"));
     assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
     execute(&mut platform, COMMAND_RELOAD).unwrap();
-    let request = platform.shell_mut().take_discard_request().unwrap();
-    platform.answer_discard(request, true);
+    let request = platform.shell_mut().take_confirmation().unwrap();
+    platform.answer_confirmation(&request, true);
     settle(&mut platform, "conflict resolved by reload", |p| {
         p.document_content(id);
         session.text() == "theirs"

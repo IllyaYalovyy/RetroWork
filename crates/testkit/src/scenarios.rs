@@ -57,6 +57,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: "save-as-overwrite",
+        proves: "Save As from its shortcut and File > Save As asks before replacing an existing file and names it; Escape, Enter and Cancel keep both files and the document; Replace writes the file, moves the tab to it and keeps undo; a file that changed while the question was open is not overwritten and the status says so; a file open in another document is refused with a reason and no question",
+        run: save_as_overwrite,
+        native_only: true,
+    },
+    Scenario {
         name: "find-replace-and-go-to-line",
         proves: "Edit > Find, Replace and Go to Line and their shortcuts open the bar above a source; typing, Enter, Shift+Enter, the option toggles and the next and previous buttons find text by case, whole word and regular expression and count the matches; an invalid expression is reported without changing the document; Replace and Replace All edit the document as one undo step each; Go to Line moves the cursor and refuses values outside the document; Escape and the close buttons return focus to the editor",
         run: find_replace_and_go_to_line,
@@ -1055,6 +1061,150 @@ fn project_open_and_browse(ui: &mut Ui<'_>) -> Outcome {
     ui.press("down")?;
     ui.expect_text_contains("doc.source", "greeter::greeting(\"RetroWork\")")?;
     ui.checkpoint("source-open")
+}
+
+/// The file that [`ask_to_replace`] chooses in Save As.
+const KEPT_FILE: &str = "fixtures/workspace/app/src/kept.rs";
+/// What [`KEPT_FILE`] holds until it is replaced.
+const KEPT_TEXT: &str = "// kept\n";
+const MAIN_FILE: &str = "fixtures/workspace/app/src/main.rs";
+const EDITED_TEXT: &str = "// mine";
+
+/// Chooses [`KEPT_FILE`] in the Save As dialog that is open and waits for the
+/// question that names it.
+fn choose_kept_file(ui: &mut Ui<'_>) -> Outcome {
+    ui.choose_save_path(Some(KEPT_FILE))?;
+    ui.expect_text_contains("dialog.overwrite.message", "Replace kept.rs?")?;
+    ui.expect_text_contains(
+        "dialog.overwrite.message",
+        "/app/src/kept.rs already exists",
+    )?;
+    ui.expect_present("dialog.overwrite.cancel")?;
+    ui.expect_present("dialog.overwrite.confirm")
+}
+
+/// With a source open, creates `kept.rs` beside it, edits the source and asks
+/// Save As, by shortcut, to put it there. Ends with the question open.
+pub fn ask_to_replace(ui: &mut Ui<'_>) -> Outcome {
+    ui.change_file(KEPT_FILE, FileChange::Write(KEPT_TEXT))?;
+    replace_source_text(ui, EDITED_TEXT)?;
+    ui.press("ctrl-shift-s")?;
+    choose_kept_file(ui)
+}
+
+/// From [`ask_to_replace`], agrees with the pointer and checks that `kept.rs`
+/// holds the edits.
+pub fn agree_to_replace(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("dialog.overwrite.confirm")?;
+    ui.expect_absent("dialog.overwrite.confirm")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_file(KEPT_FILE, EDITED_TEXT)
+}
+
+/// From [`ask_to_replace`], refuses with Escape.
+pub fn escape_the_replace_question(ui: &mut Ui<'_>) -> Outcome {
+    refuse_to_replace(ui, |ui| ui.press("escape"))
+}
+
+/// Answers the open question through `refuse` and checks that it closed as
+/// refused, keeping the file, the original and the unsaved document.
+fn refuse_to_replace(ui: &mut Ui<'_>, refuse: fn(&mut Ui<'_>) -> Outcome) -> Outcome {
+    let original = ui.read_file(MAIN_FILE)?;
+    let mark = ui.trace_mark()?;
+    refuse(ui)?;
+    ui.expect_absent("dialog.overwrite.cancel")?;
+    ui.expect_trace(mark, &[("dialog.closed", "overwrite.cancel")])?;
+    ui.expect_trace_count(mark, "document.confirmed", "", 0)?;
+    ui.expect_text("status.message", "Replace cancelled")?;
+    ui.expect_text("doc.source", EDITED_TEXT)?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    expect_title(ui, "main.rs *")?;
+    ui.expect_file(KEPT_FILE, KEPT_TEXT)?;
+    ui.expect_file(MAIN_FILE, &original)
+}
+
+/// Requires the selected source tab to read `expected`, which ends in `*`
+/// while the document has unsaved edits.
+fn expect_title(ui: &mut Ui<'_>, expected: &str) -> Outcome {
+    let (_, title) = selected_document(ui, "projects.source")?;
+    if title != expected {
+        return Err(format!("expected the tab {expected:?}, got {title:?}"));
+    }
+    Ok(())
+}
+
+/// Opens File > Save As with the pointer.
+fn save_as_by_menu(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("menu.file")?;
+    ui.click("menu.file.save-as")
+}
+
+fn save_as_overwrite(ui: &mut Ui<'_>) -> Outcome {
+    open_workspace_main(ui)?;
+    let original = ui.read_file(MAIN_FILE)?;
+    ask_to_replace(ui)?;
+    ui.checkpoint("replace-asked")?;
+
+    escape_the_replace_question(ui)?;
+    ui.press("ctrl-shift-s")?;
+    choose_kept_file(ui)?;
+    refuse_to_replace(ui, |ui| ui.press("enter"))?;
+    save_as_by_menu(ui)?;
+    choose_kept_file(ui)?;
+    refuse_to_replace(ui, |ui| ui.click("dialog.overwrite.cancel"))?;
+    ui.checkpoint("replace-refused")?;
+
+    // Agreeing writes the file and moves the same document to it.
+    save_as_by_menu(ui)?;
+    choose_kept_file(ui)?;
+    agree_to_replace(ui)?;
+    expect_title(ui, "kept.rs")?;
+    ui.expect_file(MAIN_FILE, &original)?;
+    ui.checkpoint("replaced")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-z")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.press("ctrl-y")?;
+    ui.expect_text("doc.source", EDITED_TEXT)?;
+    ui.press("end")?;
+    ui.type_text(" again")?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_file(KEPT_FILE, "// mine again")?;
+
+    // Another program writes the target while the question is open.
+    const CHANGING_FILE: &str = "fixtures/workspace/app/src/changing.rs";
+    ui.change_file(CHANGING_FILE, FileChange::Write("// theirs\n"))?;
+    ui.press("end")?;
+    ui.type_text("!")?;
+    ui.press("ctrl-shift-s")?;
+    ui.choose_save_path(Some(CHANGING_FILE))?;
+    ui.expect_text_contains("dialog.overwrite.message", "Replace changing.rs?")?;
+    ui.change_file(CHANGING_FILE, FileChange::Write("// changed meanwhile\n"))?;
+    ui.click("dialog.overwrite.confirm")?;
+    ui.expect_absent("dialog.overwrite.confirm")?;
+    ui.expect_text_contains("status.message", "nothing was overwritten")?;
+    ui.expect_file(CHANGING_FILE, "// changed meanwhile\n")?;
+    ui.expect_file(KEPT_FILE, "// mine again")?;
+    ui.expect_text("doc.source", "// mine again!")?;
+    expect_title(ui, "kept.rs *")?;
+    ui.checkpoint("changed-target-kept")?;
+
+    // A file open in another document is refused without a question.
+    let (kept_tab, _) = selected_document(ui, "projects.source")?;
+    ui.double_click(&project_node("target:app:bin:app"))?;
+    ui.expect_text_contains("doc.source", "fn main() {")?;
+    ui.click(&kept_tab)?;
+    ui.expect_text("doc.source", "// mine again!")?;
+    let mark = ui.trace_mark()?;
+    save_as_by_menu(ui)?;
+    ui.choose_save_path(Some(MAIN_FILE))?;
+    ui.expect_text_contains("status.message", "main.rs: it is open in another document")?;
+    ui.expect_absent("dialog.overwrite.confirm")?;
+    ui.expect_trace_count(mark, "dialog.opened", "overwrite", 0)?;
+    ui.expect_file(MAIN_FILE, &original)?;
+    expect_title(ui, "kept.rs *")?;
+    ui.checkpoint("open-target-refused")
 }
 
 /// Edits a real file through the editor and reopens it to verify the saved contents.

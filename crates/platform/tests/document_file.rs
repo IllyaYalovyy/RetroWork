@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path, sync::Arc};
 
-use retrowork_platform::document_file::{Disk, DocumentFile, FileError};
+use retrowork_platform::document_file::{Destination, Disk, DocumentFile, FileError, Replacement};
 
 #[cfg(target_os = "linux")]
 fn acl(path: &Path, rule: &str) {
@@ -387,4 +387,224 @@ fn identity_resolves_relative_names_against_the_current_directory() {
     let resolved = identity(Path::new("missing-relative-name"));
     assert!(resolved.is_absolute());
     assert!(resolved.ends_with("missing-relative-name"));
+}
+
+/// The replacement offered for the existing file at `path`.
+fn existing(path: &Path) -> Replacement {
+    match Destination::inspect(path) {
+        Ok(Destination::Existing(replacement)) => replacement,
+        other => panic!("{}: {other:?}", path.display()),
+    }
+}
+
+/// A directory holding `original.rs`, loaded as a document, and `target.rs`.
+fn overwrite_fixture() -> (tempfile::TempDir, DocumentFile, std::path::PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let original = write(directory.path(), "original.rs", "original");
+    let target = write(directory.path(), "target.rs", "target");
+    let file = DocumentFile::open(original, 64).unwrap();
+    let target = fs::canonicalize(target).unwrap();
+    (directory, file, target)
+}
+
+/// The names in `directory`, to prove that no temporary file stays behind.
+fn names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn inspecting_a_destination_tells_new_files_from_existing_ones_without_writing() {
+    let (directory, _, target) = overwrite_fixture();
+    let fresh = directory.path().join("fresh.rs");
+    let Ok(Destination::New(path)) = Destination::inspect(&fresh) else {
+        panic!("nothing exists there")
+    };
+    assert_eq!(
+        path,
+        directory.path().canonicalize().unwrap().join("fresh.rs")
+    );
+    let destination = Destination::inspect(&directory.path().join("./target.rs")).unwrap();
+    assert_eq!(destination.path(), target);
+    assert_eq!(existing(&target).path(), target);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "target");
+    assert_eq!(names(directory.path()), ["original.rs", "target.rs"]);
+    assert!(matches!(
+        Destination::inspect(&directory.path().join("missing/new.rs")),
+        Err(FileError::Io(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn overwriting_replaces_the_target_atomically_and_keeps_its_metadata() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::{io::Read as _, os::unix::fs::MetadataExt};
+    let (directory, mut file, target) = overwrite_fixture();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o751)).unwrap();
+    acl(&target, "u:12345:r--");
+    let held = fs::File::open(&target).unwrap();
+    rustix::fs::fsetxattr(
+        &held,
+        "user.retrowork-test",
+        b"retained",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    let before = held.metadata().unwrap();
+    let access = attribute(&target, "system.posix_acl_access").unwrap();
+
+    file.overwrite(&existing(&target), Arc::from("mine\r\n🦀"))
+        .unwrap();
+
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine\r\n🦀");
+    let after = fs::metadata(&target).unwrap();
+    assert_eq!(
+        (after.uid(), after.gid(), after.mode()),
+        (before.uid(), before.gid(), before.mode())
+    );
+    assert_eq!(
+        attribute(&target, "system.posix_acl_access").unwrap(),
+        access
+    );
+    assert_eq!(
+        attribute(&target, "user.retrowork-test").unwrap(),
+        b"retained"
+    );
+    // A rename published a new file; a reader of the old one still sees all of it.
+    assert_ne!(after.ino(), before.ino());
+    let mut old = String::new();
+    (&held).read_to_string(&mut old).unwrap();
+    assert_eq!(old, "target");
+    assert_eq!(names(directory.path()), ["original.rs", "target.rs"]);
+
+    // The baseline moved: later saves go to the target.
+    assert_eq!(file.path(), target);
+    assert_eq!(&*file.text(), "mine\r\n🦀");
+    file.save(Arc::from("next")).unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "next");
+    assert_eq!(
+        fs::read_to_string(directory.path().join("original.rs")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
+fn overwriting_accepts_targets_that_are_not_documents() {
+    let (directory, mut file, _) = overwrite_fixture();
+    let binary = write(directory.path(), "binary", [0xff_u8; 200]);
+    let binary = fs::canonicalize(binary).unwrap();
+    file.overwrite(&existing(&binary), Arc::from("text"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&binary).unwrap(), "text");
+    let own = file.path().to_owned();
+    file.overwrite(&existing(&own), Arc::from("again")).unwrap();
+    assert_eq!(fs::read_to_string(&own).unwrap(), "again");
+    assert!(matches!(
+        file.overwrite(&existing(&own), "x".repeat(65).into()),
+        Err(FileError::TooLarge(64))
+    ));
+    assert_eq!(fs::read_to_string(&own).unwrap(), "again");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_target_that_changed_after_inspection_is_not_overwritten() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    /// Changes the target and returns what the path must still hold.
+    type Change = fn(&Path) -> Option<&'static str>;
+    let changes: [(&str, Change); 8] = [
+        ("rewritten", |target| {
+            fs::write(target, "other writer").unwrap();
+            Some("other writer")
+        }),
+        ("same size", |target| {
+            fs::write(target, "TARGET").unwrap();
+            Some("TARGET")
+        }),
+        ("grown", |target| {
+            let grown = fs::OpenOptions::new().append(true).open(target);
+            std::io::Write::write_all(&mut grown.unwrap(), b" grown").unwrap();
+            Some("target grown")
+        }),
+        ("replaced by an equal file", |target| {
+            let temporary = target.with_extension("tmp");
+            fs::write(&temporary, "target").unwrap();
+            fs::rename(&temporary, target).unwrap();
+            Some("target")
+        }),
+        ("made read-only", |target| {
+            fs::set_permissions(target, fs::Permissions::from_mode(0o400)).unwrap();
+            Some("target")
+        }),
+        ("replaced by a symlink", |target| {
+            fs::remove_file(target).unwrap();
+            symlink("original.rs", target).unwrap();
+            Some("original")
+        }),
+        ("replaced by a directory", |target| {
+            fs::remove_file(target).unwrap();
+            fs::create_dir(target).unwrap();
+            None
+        }),
+        ("removed", |target| {
+            fs::remove_file(target).unwrap();
+            None
+        }),
+    ];
+    for (name, change) in changes {
+        let (directory, mut file, target) = overwrite_fixture();
+        let replacement = existing(&target);
+        let left = change(&target);
+        let result = file.overwrite(&replacement, Arc::from("mine"));
+        assert!(
+            matches!(result, Err(FileError::DestinationChanged)),
+            "{name}: {result:?}"
+        );
+        assert_eq!(fs::read_to_string(&target).ok().as_deref(), left, "{name}");
+        assert!(
+            names(directory.path())
+                .iter()
+                .all(|name| name == "original.rs" || name == "target.rs"),
+            "{name}: {:?}",
+            names(directory.path())
+        );
+        assert_eq!(&*file.text(), "original", "{name}");
+        assert!(file.path().ends_with("original.rs"), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn destinations_that_cannot_be_replaced_are_refused_with_a_reason() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let (directory, _, target) = overwrite_fixture();
+    let refused = |name: &str| {
+        Destination::inspect(&directory.path().join(name))
+            .expect_err(name)
+            .to_string()
+    };
+    symlink("target.rs", directory.path().join("link")).unwrap();
+    symlink("missing", directory.path().join("dangling")).unwrap();
+    assert_eq!(refused("link"), "it is a symbolic link");
+    assert_eq!(refused("dangling"), "it is a symbolic link");
+    fs::create_dir(directory.path().join("folder")).unwrap();
+    assert_eq!(refused("folder"), "it is a directory");
+    let _socket = std::os::unix::net::UnixListener::bind(directory.path().join("socket")).unwrap();
+    assert_eq!(refused("socket"), "not a regular file");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
+    assert_eq!(refused("target.rs"), "file is read-only");
+    // Others may write it, but its owner, this process, may not.
+    if !rustix::process::geteuid().is_root() {
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o466)).unwrap();
+        assert_eq!(refused("target.rs"), "file is read-only");
+    }
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::hard_link(&target, directory.path().join("hard")).unwrap();
+    assert_eq!(refused("hard"), "atomic replacement would break hard links");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "target");
 }

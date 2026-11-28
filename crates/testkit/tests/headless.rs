@@ -1491,6 +1491,80 @@ fn save_all_operates_background_source_tabs_without_switching_them(cx: &mut Test
 }
 
 #[gpui::test]
+fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (original, target) = (root.join("source.rs"), root.join("target.rs"));
+    fs::write(&original, "original").unwrap();
+    fs::write(&target, "theirs").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .build();
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        original.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    scenarios::replace_source_text(&mut Ui::new(&mut driver), "mine").unwrap();
+    let ask = |driver: &mut Headless| {
+        Ui::new(driver).press("ctrl-shift-s").unwrap();
+        driver.frame();
+        assert!(driver.cx.did_prompt_for_new_path());
+        driver
+            .cx
+            .simulate_new_path_selection(|_| Some(target.clone()));
+        Ui::new(driver)
+            .expect_text_contains("dialog.overwrite.message", "Replace target.rs?")
+            .unwrap();
+    };
+    let unchanged = || {
+        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "theirs");
+    };
+
+    for refusal in ["escape", "enter", "dialog.overwrite.cancel"] {
+        ask(&mut driver);
+        let mut ui = Ui::new(&mut driver);
+        let mark = ui.trace_mark().unwrap();
+        match refusal {
+            "escape" | "enter" => ui.press(refusal).unwrap(),
+            button => ui.click(button).unwrap(),
+        }
+        ui.expect_absent("dialog.overwrite.confirm").unwrap();
+        ui.expect_trace(mark, &[("dialog.closed", "overwrite.cancel")])
+            .unwrap();
+        ui.expect_text("status.message", "Replace cancelled")
+            .unwrap();
+        ui.expect_text("doc.save-state", "Modified").unwrap();
+        unchanged();
+    }
+
+    // A lost click leaves the question open and the files alone.
+    ask(&mut driver);
+    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(20));
+    let mut ui = Ui::new(&mut broken);
+    ui.click("dialog.overwrite.confirm").unwrap();
+    expect_failure(
+        ui.expect_absent("dialog.overwrite.confirm"),
+        "dialog.overwrite.confirm",
+    );
+    unchanged();
+
+    let mut ui = Ui::new(&mut driver);
+    ui.click("dialog.overwrite.confirm").unwrap();
+    ui.expect_absent("dialog.overwrite.confirm").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    ui.expect_present(&format!("doc.tab.projects.source:{}", target.display()))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+}
+
+#[gpui::test]
 fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();

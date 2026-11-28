@@ -2,7 +2,7 @@
 
 use crate::{
     Severity, TextPoint,
-    document_file::{Disk, DocumentFile},
+    document_file::{Destination, Disk, DocumentFile, Replacement},
     recovery::RecoveredText,
 };
 use ropey::Rope;
@@ -176,7 +176,7 @@ struct Saved {
 /// An owned save request. Run it on a worker, then wake the UI to collect its result.
 /// Dropping an unexecuted request restores the file and reports cancellation.
 pub struct SaveTask {
-    destination: Option<PathBuf>,
+    destination: Option<Destination>,
     saved: Option<Saved>,
     delivery: Weak<Mutex<Option<Saved>>>,
 }
@@ -460,11 +460,18 @@ impl DocumentSession {
 
     /// Saves even unchanged text under a new name. The worker rejects existing files.
     pub fn save_as(&self, path: PathBuf) -> Result<SaveTask, String> {
-        self.prepare_save(Some(path))
+        self.prepare_save(Some(Destination::New(path)))
+    }
+
+    /// Saves even unchanged text over an existing file, which the user agreed to
+    /// replace. The worker writes nothing if that file changed since it was
+    /// inspected.
+    pub fn overwrite(&self, target: Replacement) -> Result<SaveTask, String> {
+        self.prepare_save(Some(Destination::Existing(target)))
     }
 
     /// Moves file ownership into one pending save while retaining editable snapshots.
-    fn prepare_save(&self, destination: Option<PathBuf>) -> Result<SaveTask, String> {
+    fn prepare_save(&self, destination: Option<Destination>) -> Result<SaveTask, String> {
         let status = self.status();
         if status.saving {
             return Err("A save is already running".into());
@@ -540,7 +547,8 @@ impl SaveTask {
         let saved = self.saved.as_mut().expect("a save task runs once");
         let text = Arc::from(saved.text.to_string());
         saved.result = match &self.destination {
-            Some(path) => saved.file.save_as(path, text),
+            Some(Destination::New(path)) => saved.file.save_as(path, text),
+            Some(Destination::Existing(target)) => saved.file.overwrite(target, text),
             None => saved.file.save(text),
         }
         .map_err(|error| error.to_string());

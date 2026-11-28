@@ -33,6 +33,11 @@ access.
   lists up to ten recently opened projects, reopens one, and removes an entry
   whose folder or configuration is gone. `--no-restore` starts with an empty
   window and keeps the recent projects. See [Session restore](#session-restore).
+- Save As replaces an existing file after **Replace _name_?** is answered with
+  its button; Cancel, Escape and Enter keep both files. Targets that cannot be
+  replaced safely are refused with a reason, and a target that changed since
+  the question was asked is not overwritten. See
+  [Save As over an existing file](#save-as-over-an-existing-file).
 - The left and bottom docks are resized by dragging the divider between a
   dock and the documents. Each stays between a least size and the smaller of
   a most size and 60% of the window (left 140–640 px wide, bottom 70–480 px
@@ -182,7 +187,7 @@ access.
   `SUBJECTS` to have passed, its inspected checkpoints to exist and its
   negative control to have been detected. It copies the end-to-end report and
   the coverage summary, and the files of the scenarios in `UNDER_REVIEW` only:
-  now `command-palette`, the scenario of the most recent change. A file with the
+  now `save-as-overwrite`, the scenario of the most recent change. A file with the
   same bytes as one already exported is stored once, and the step names the
   file that stands for it.
 - **Budget.** An export over 120 files or 96 MiB is refused before anything is
@@ -1080,11 +1085,12 @@ Failed or stale completions cannot move another document or release its
 reservation. The editor keeps its document ID, text entity and undo history.
 Later edits remain dirty when an older snapshot finishes saving.
 
-Publication reuses tempfile's no-clobber operation. Existing entries, including
-symlinks, are refused; the original file is never modified by Save As. New files
-use restrictive temporary-file permissions. The 4 MiB save limit still applies.
-This increment does not provide overwrite confirmation, Save As for read-only
-viewers or crash recovery. Resource reservations compare normalized keys.
+Publication of a new file reuses tempfile's no-clobber operation, so a file that
+appears after the destination was inspected is not replaced. New files use
+restrictive temporary-file permissions. The 4 MiB save limit still applies.
+This increment did not provide overwrite confirmation, which
+[Save As over an existing file](#save-as-over-an-existing-file) adds, or Save As
+for read-only viewers. Resource reservations compare normalized keys.
 
 Manual clarity review covers worker-only I/O, bounded admission, failed-save
 ownership, stable document routing, atomic no-clobber publication and reuse of
@@ -1102,6 +1108,51 @@ Line coverage is 93.85% (7,873 of 8,389 lines) across platform, Projects, Cargo,
 Ninja, logs and log-stats. This does not measure the whole application. Details
 are in `target/coverage/summary.txt`; the full gate log is `target/check.log`.
 Performance tests remain suspended. No commits or pushes were made.
+
+### Save As over an existing file
+
+When the chosen name holds a file, the source worker inspects it and the
+workbench asks **Replace _name_?**, giving the full path. Only the Replace
+button agrees. Cancel, Escape and Enter leave both files, the tab and the unsaved
+edits as they were, and the status bar says `Replace cancelled`.
+
+An agreed replacement stages the edit in a private directory beside the
+target and copies the target's ownership, permissions, ACLs and extended
+attributes as Save does. It atomically exchanges the two entries and checks
+the displaced file before moving the document to the target. Choosing the
+document's own file asks the same question, which lets the user keep the
+editor's text after recognizing an external change.
+
+Refused without a question, with the reason in the status bar, the document's
+status line and Output: symlinks, directories and other special files, files
+that this user may not write or that have no write permission, hard-linked files,
+and files open in another document. The last is checked again after the answer.
+
+The target is identified by its device, inode, size, times, mode, ownership,
+link count and a digest of its entire contents. The worker streams the bytes
+from the open file, which may be binary or larger than the 4 MiB limit for
+editor text. A change detected before the exchange prevents publication.
+If the displaced file fails verification after the exchange, the editor
+attempts to restore it. The document stays at its old path with its edits
+and reports the conflict.
+
+Limits:
+
+- Exchange and rollback are separate operations. The editor's staged file
+  can be visible between them. If another change or a rollback error prevents
+  restoration, the editor retains the displaced entry and reports its path.
+- The exchange changes ctime. The post-exchange check compares the inode,
+  size, modification time, mode, ownership, link count, extended attributes
+  and the whole-file digest.
+- A target whose ownership or attributes this user cannot copy, or whose
+  directory is not writable, fails with the system's reason after the answer.
+- A target that cannot be read is refused, since later changes to it could not
+  be recognized.
+- The GTK system save dialog asks about an existing file itself before it
+  returns the name, and the desktop portal offers no way to turn that off, so
+  RetroWork's question is a second one there.
+- Replacement requires Linux and a filesystem that supports atomic exchange.
+  Recovered drafts are still saved to new files only.
 
 ### Discard confirmation
 
@@ -1172,7 +1223,7 @@ transport, avoiding additions to the central view-event enum. The save action
 originally remained in Projects alongside its source factory; it now belongs to
 the Editor module.
 
-Limits: there is no crash recovery, autosave, Save As over existing files, merge of
+Limits: there is no crash recovery, autosave, merge of
 external changes, versioned multi-file editing or independent split-view undo integration yet. The 4 MiB file limit still applies to reading and saving;
 oversized edits remain in memory and report a save error. Performance acceptance
 is suspended. Normal close protection is not crash-recovery evidence.
@@ -1319,7 +1370,7 @@ prove semantic clarity.
   sandbox and cannot supply views.
 - Refresh and launch configuration UI remain future features. Document IDs identify one live
   platform lifetime; provider IDs do not yet define refresh reconciliation.
-- A dock cannot be dragged closed, tabs cannot be moved between docks, and the window size is not saved. Save As overwrite confirmation, language features
+- A dock cannot be dragged closed, tabs cannot be moved between docks, and the window size is not saved. Language features
   that use the language server (diagnostics, completion, navigation, progress),
   debugger and coverage UI are not implemented. Each
   package of a Cargo workspace gets its own rust-analyzer, and each of them

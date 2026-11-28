@@ -901,6 +901,12 @@ impl<'a> App<'a> {
 
     /// Clicks the chooser's accept button.
     fn click_accept(&mut self, window: xproto::Window) -> Outcome {
+        self.click_in(window, |width, height| (width - 48., height - 23.))
+    }
+
+    /// Clicks a system window at the place `at` computes from its width and
+    /// height, in its device pixels.
+    fn click_in(&mut self, window: xproto::Window, at: impl Fn(f32, f32) -> (f32, f32)) -> Outcome {
         let geometry = text(text(self.server.connection.get_geometry(window))?.reply())?;
         let origin = text(
             text(
@@ -910,10 +916,9 @@ impl<'a> App<'a> {
             )?
             .reply(),
         )?;
-        let x = (f32::from(origin.dst_x) + f32::from(geometry.width) - 48. - self.origin.0 as f32)
-            / self.scale;
-        let y = (f32::from(origin.dst_y) + f32::from(geometry.height) - 23. - self.origin.1 as f32)
-            / self.scale;
+        let (inner_x, inner_y) = at(f32::from(geometry.width), f32::from(geometry.height));
+        let x = (f32::from(origin.dst_x) + inner_x - self.origin.0 as f32) / self.scale;
+        let y = (f32::from(origin.dst_y) + inner_y - self.origin.1 as f32) / self.scale;
         self.pointer_click(x, y, 1)
     }
 
@@ -931,7 +936,11 @@ impl<'a> App<'a> {
             self.key("escape")?;
             return closed(self);
         };
-        self.click_accept(prompt.window)?;
+        if prompt.kind == "save-file" && self.evidence.join(path).is_file() {
+            self.accept_existing(prompt)?;
+        } else {
+            self.click_accept(prompt.window)?;
+        }
         if closed(self).is_ok() {
             return Ok(());
         }
@@ -951,6 +960,39 @@ impl<'a> App<'a> {
                 "the system picker stayed open after confirming `{path}`; its state could not be captured: {error}"
             )),
         }
+    }
+
+    /// Accepts an existing file in the Save As chooser, which asks before it
+    /// returns one, and agrees there with the pointer.
+    ///
+    /// The typed name opens a completion list that swallows the next click, so
+    /// the empty left end of the button row is clicked first.
+    fn accept_existing(&mut self, prompt: &PathSelection) -> Outcome {
+        self.click_in(prompt.window, |_, height| (100., height - 23.))?;
+        thread::sleep(Duration::from_millis(500));
+        self.click_accept(prompt.window)?;
+        let question = poll(
+            "the chooser to ask about replacing",
+            STARTUP_PATIENCE,
+            || {
+                let tree =
+                    text(text(self.server.connection.query_tree(self.server.root))?.reply())?;
+                Ok(tree.children.into_iter().find(|&child| {
+                    child != self.window
+                        && child != prompt.window
+                        && !self.picker_closed(child)
+                        && text(self.server.connection.get_geometry(child))
+                            .and_then(|cookie| text(cookie.reply()))
+                            .is_ok_and(|geometry| geometry.width >= 200 && geometry.height >= 80)
+                }))
+            },
+        )?;
+        self.wait_for_steady_chooser(question)?;
+        let file = format!("system-picker-{}-replace.png", prompt.trace);
+        self.save_dialog_view(question, &file)?;
+        self.screenshots.push(file);
+        // Its two buttons share the bottom edge; Replace is the right one.
+        self.click_in(question, |width, height| (width * 0.75, height - 17.))
     }
 
     /// Confirms or cancels the prepared chooser and waits for the application's response.
@@ -1294,6 +1336,12 @@ impl UiDriver for App<'_> {
     fn choose_save_path(&mut self, path: Option<&str>) -> Outcome {
         let prompt = self.prepare_picker(path, "save-file")?;
         self.finish_picker(prompt)
+    }
+
+    fn read_file(&mut self, path: &str) -> Outcome<String> {
+        let path = self.evidence.join(path);
+        std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))
     }
 
     fn change_file(&mut self, path: &str, change: FileChange<'_>) -> Outcome {

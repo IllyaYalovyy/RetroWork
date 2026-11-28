@@ -1031,8 +1031,8 @@ fn two_interrupted_sessions_over_the_limit_together_stay_recoverable() {
         .id;
     assert!(session(&platform, 1).text() == first.as_str());
     platform.close_document(excluded);
-    let request = platform.shell_mut().take_discard_request().unwrap();
-    platform.answer_discard(request, true);
+    let request = platform.shell_mut().take_confirmation().unwrap();
+    platform.answer_confirmation(&request, true);
     assert!(platform.shell().document(excluded).is_none());
     platform
         .persistence()

@@ -125,6 +125,10 @@ impl UiDriver for Sabotage<'_> {
         self.inner.change_file(path, change)
     }
 
+    fn read_file(&mut self, path: &str) -> Outcome<String> {
+        self.inner.read_file(path)
+    }
+
     fn pause(&mut self) {
         self.inner.pause();
     }

@@ -1481,6 +1481,28 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
             Fault::MisaimPointer { dx: 0., dy: 32. },
         ),
         (
+            &OVERWRITE_CONTROL,
+            "dropped-pointer-replacing-a-file",
+            Fault::DropPointer,
+        ),
+        (
+            &OVERWRITE_CONTROL,
+            "misaimed-pointer-in-the-replace-question",
+            // 40 px lower is below the question's buttons.
+            Fault::MisaimPointer { dx: 0., dy: 40. },
+        ),
+        (
+            &OVERWRITE_CONTROL,
+            "misdirected-pointer-to-cancel",
+            // The button left of Replace: the question is answered the wrong way.
+            Fault::MisaimPointer { dx: -81., dy: 0. },
+        ),
+        (
+            &OVERWRITE_KEY_CONTROL,
+            "dropped-keyboard-refusing-a-replacement",
+            Fault::DropKeyboard,
+        ),
+        (
             &HISTORY_CONTROL,
             "dropped-keyboard-walking-history",
             Fault::DropKeyboard,
@@ -1606,6 +1628,22 @@ const HISTORY_CONTROL: SourceControl = SourceControl {
     named: &["menu.go", "doc.position"],
     prepare: scenarios::prepare_navigation_history,
     steps: scenarios::walk_navigation_history,
+};
+
+/// The controls of the overwrite scenario that use the pointer on its question.
+const OVERWRITE_CONTROL: SourceControl = SourceControl {
+    scenario: "save-as-overwrite",
+    named: &["dialog.overwrite.", "doc.save-state"],
+    prepare: scenarios::ask_to_replace,
+    steps: scenarios::agree_to_replace,
+};
+
+/// The overwrite question answered from the keyboard.
+const OVERWRITE_KEY_CONTROL: SourceControl = SourceControl {
+    scenario: "save-as-overwrite",
+    named: &["dialog.overwrite."],
+    prepare: scenarios::ask_to_replace,
+    steps: scenarios::escape_the_replace_question,
 };
 
 /// Opens a source, prepares it with working input, then runs the control's

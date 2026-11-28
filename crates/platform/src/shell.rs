@@ -22,24 +22,45 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DocumentId(pub(crate) u64);
 
-/// A discard question bound to one document and its current edit revision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DiscardRequest {
-    sequence: u64,
-    document: DocumentId,
-    revision: u64,
+/// The wording of a yes-or-no question asked before something is lost. The
+/// front end refuses it unless the user explicitly chooses to agree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    /// Names the question in control ids and the trace, such as `discard`.
+    pub kind: &'static str,
+    pub title: String,
+    pub detail: String,
+    /// The label of the button that agrees.
+    pub agree: &'static str,
 }
 
-impl DiscardRequest {
-    /// The document whose edits the user is being asked to discard.
+/// One question about one document, for the front end to put to the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirmation {
+    sequence: u64,
+    document: DocumentId,
+    question: Question,
+}
+
+impl Confirmation {
+    /// The document the question is about.
     pub fn document(&self) -> DocumentId {
         self.document
     }
+
+    /// What to ask.
+    pub fn question(&self) -> &Question {
+        &self.question
+    }
 }
 
-/// Work authorized by a discard response; only the platform retains its payload.
-enum DiscardAction {
-    Close { quitting: bool },
+/// Work authorized by agreeing; only the platform retains its payload.
+enum Consent {
+    /// Close a document and lose the edits of one revision.
+    Close { quitting: bool, revision: u64 },
+    /// Deliver an event that loses the edits of one revision.
+    Discard { event: ViewEvent, revision: u64 },
+    /// Deliver an event that a module asked about.
     Event(ViewEvent),
 }
 
@@ -224,8 +245,10 @@ impl OutputLog {
 /// it directly or queue requests that the platform carries out after the
 /// handler returns.
 pub struct Shell {
-    discard_request: Option<DiscardRequest>,
-    discard_confirmation: Option<(DiscardRequest, DiscardAction)>,
+    /// A question the front end has not taken yet.
+    confirmation: Option<Confirmation>,
+    /// The question that awaits an answer, and what agreeing authorizes.
+    consent: Option<(Confirmation, Consent)>,
     next_request_sequence: u64,
     path_request: Option<PathRequest>,
     resource_changes: BTreeMap<DocumentId, ResourceChange>,
@@ -250,8 +273,8 @@ pub struct Shell {
 impl Default for Shell {
     fn default() -> Self {
         Self {
-            discard_request: None,
-            discard_confirmation: None,
+            confirmation: None,
+            consent: None,
             next_request_sequence: 0,
             path_request: None,
             resource_changes: BTreeMap::new(),
@@ -299,7 +322,10 @@ impl Shell {
         if self.resource_changes.contains_key(&id) {
             return Err("A destination change is already running".into());
         }
-        if self.find_document(&document.kind, &resource).is_some() {
+        if self
+            .find_document(&document.kind, &resource)
+            .is_some_and(|index| self.documents[index].id != id)
+        {
             return Err("Destination is already open".into());
         }
         self.next_request_sequence = self
@@ -416,7 +442,10 @@ impl Shell {
             return false;
         }
         if let Err(reason) = self.document_can_close(index) {
-            self.request_discard(index, &reason, DiscardAction::Close { quitting: false });
+            self.request_discard(index, &reason, |revision| Consent::Close {
+                quitting: false,
+                revision,
+            });
             self.set_status(format!("{}: {reason}", self.documents[index].title));
             return false;
         }
@@ -450,59 +479,98 @@ impl Shell {
                 .requests
                 .push_back(ShellRequest::DocumentEvent { document, event }),
             Err(reason @ crate::CloseError::Unsaved { .. }) => {
-                self.request_discard(index, &reason, DiscardAction::Event(event));
+                self.request_discard(index, &reason, |revision| Consent::Discard {
+                    event,
+                    revision,
+                });
             }
             Err(reason) => return Err(reason.to_string()),
         }
         Ok(())
     }
 
-    /// Queues a question only for edits; busy providers cannot authorize discard.
-    fn request_discard(&mut self, index: usize, reason: &crate::CloseError, action: DiscardAction) {
-        if let crate::CloseError::Unsaved { revision } = reason {
-            self.next_request_sequence = self
-                .next_request_sequence
-                .checked_add(1)
-                .expect("discard sequence exhausted");
-            self.discard_request = Some(DiscardRequest {
-                sequence: self.next_request_sequence,
-                document: self.documents[index].id,
-                revision: *revision,
-            });
-            self.discard_confirmation = self.discard_request.map(|request| (request, action));
+    /// Delivers a document event only if the user agrees to `question`.
+    /// Rejects a closed document, and a second question while one awaits its
+    /// answer. The receiver must check again whatever the question was about.
+    pub fn confirm_then(
+        &mut self,
+        document: DocumentId,
+        question: Question,
+        event: ViewEvent,
+    ) -> Result<(), String> {
+        self.document(document).ok_or("Document is closed")?;
+        if self
+            .consent
+            .as_ref()
+            .is_some_and(|(asked, _)| self.document(asked.document).is_some())
+        {
+            return Err("Answer the open question first".into());
         }
+        self.ask(document, question, Consent::Event(event));
+        Ok(())
+    }
+
+    /// Queues a question only for edits; busy providers cannot authorize discard.
+    /// It replaces an unanswered question, because the user has since asked for
+    /// something else.
+    fn request_discard(
+        &mut self,
+        index: usize,
+        reason: &crate::CloseError,
+        consent: impl FnOnce(u64) -> Consent,
+    ) {
+        if let crate::CloseError::Unsaved { revision } = reason {
+            let document = &self.documents[index];
+            let question = Question {
+                kind: "discard",
+                title: format!("Discard changes to {}?", document.title),
+                detail: "Unsaved edits will be lost. Cancel to keep editing or save the file."
+                    .into(),
+                agree: "Discard",
+            };
+            self.ask(document.id, question, consent(*revision));
+        }
+    }
+
+    /// Queues a newly numbered question and keeps what agreeing would authorize.
+    fn ask(&mut self, document: DocumentId, question: Question, consent: Consent) {
+        self.next_request_sequence = self
+            .next_request_sequence
+            .checked_add(1)
+            .expect("question sequence exhausted");
+        let confirmation = Confirmation {
+            sequence: self.next_request_sequence,
+            document,
+            question,
+        };
+        self.confirmation = Some(confirmation.clone());
+        self.consent = Some((confirmation, consent));
     }
 
     /// Takes the pending question for presentation by the front end.
-    pub fn take_discard_request(&mut self) -> Option<DiscardRequest> {
-        self.discard_request.take()
+    pub fn take_confirmation(&mut self) -> Option<Confirmation> {
+        self.confirmation.take()
     }
 
-    /// Applies an explicit response. Newer edits or an in-flight save invalidate consent.
-    pub(crate) fn answer_discard(&mut self, request: DiscardRequest, discard: bool) {
-        if self
-            .discard_confirmation
-            .as_ref()
-            .map(|(request, _)| *request)
-            != Some(request)
-        {
+    /// Applies an explicit response. Newer edits or an in-flight save invalidate
+    /// consent to discard.
+    pub(crate) fn answer_confirmation(&mut self, confirmation: &Confirmation, agreed: bool) {
+        if self.consent.as_ref().map(|(asked, _)| asked) != Some(confirmation) {
             return;
         }
-        let (_, action) = self
-            .discard_confirmation
-            .take()
-            .expect("matching confirmation");
-        if !discard {
-            self.set_status("Discard cancelled");
+        let (_, consent) = self.consent.take().expect("matching confirmation");
+        if !agreed {
+            self.set_status(format!("{} cancelled", confirmation.question.agree));
             return;
         }
-        let Some(index) = self.document_index(request.document) else {
+        let Some(index) = self.document_index(confirmation.document) else {
             return;
         };
-        if self.document_can_close(index)
-            != Err(crate::CloseError::Unsaved {
-                revision: request.revision,
-            })
+        if let Consent::Close { revision, .. } | Consent::Discard { revision, .. } = &consent
+            && self.document_can_close(index)
+                != Err(crate::CloseError::Unsaved {
+                    revision: *revision,
+                })
         {
             self.set_status(
                 "Document changed while confirmation was open; request the action again",
@@ -510,23 +578,26 @@ impl Shell {
             return;
         }
         self.trace.record(
-            match &action {
-                DiscardAction::Close { .. } => "document.discarded",
-                DiscardAction::Event(_) => "document.discard-approved",
+            match &consent {
+                Consent::Close { .. } => "document.discarded",
+                Consent::Discard { .. } => "document.discard-approved",
+                Consent::Event(_) => "document.confirmed",
             },
             self.documents[index].resource.clone(),
         );
-        match action {
-            DiscardAction::Close { quitting } => {
+        match consent {
+            Consent::Close { quitting, .. } => {
                 self.remove_document(index);
                 if quitting {
                     self.request_quit();
                 }
             }
-            DiscardAction::Event(event) => self.requests.push_back(ShellRequest::DocumentEvent {
-                document: request.document,
-                event,
-            }),
+            Consent::Discard { event, .. } | Consent::Event(event) => {
+                self.requests.push_back(ShellRequest::DocumentEvent {
+                    document: confirmation.document,
+                    event,
+                });
+            }
         }
     }
 
@@ -645,7 +716,10 @@ impl Shell {
     pub fn request_quit(&mut self) {
         for index in 0..self.documents.len() {
             if let Err(reason) = self.document_can_close(index) {
-                self.request_discard(index, &reason, DiscardAction::Close { quitting: true });
+                self.request_discard(index, &reason, |revision| Consent::Close {
+                    quitting: true,
+                    revision,
+                });
                 self.set_status(format!("{}: {reason}", self.documents[index].title));
                 return;
             }
@@ -850,29 +924,29 @@ mod tests {
         shell
             .discard_then(id, ViewEvent::Reveal(TextPoint::new(3, 1)))
             .unwrap();
-        let cancelled = shell.take_discard_request().unwrap();
-        shell.answer_discard(cancelled, false);
-        shell.answer_discard(cancelled, true);
+        let cancelled = shell.take_confirmation().unwrap();
+        shell.answer_confirmation(&cancelled, false);
+        shell.answer_confirmation(&cancelled, true);
         assert!(shell.requests.is_empty());
         shell
             .discard_then(id, ViewEvent::Reveal(TextPoint::new(4, 1)))
             .unwrap();
-        let stale = shell.take_discard_request().unwrap();
+        let stale = shell.take_confirmation().unwrap();
         *guard.0.borrow_mut() = Err(crate::CloseError::Unsaved { revision: 2 });
-        shell.answer_discard(stale, true);
+        shell.answer_confirmation(&stale, true);
         assert!(shell.requests.is_empty());
         shell
             .discard_then(id, ViewEvent::Reveal(TextPoint::new(5, 1)))
             .unwrap();
-        let current = shell.take_discard_request().unwrap();
-        shell.answer_discard(stale, true);
+        let current = shell.take_confirmation().unwrap();
+        shell.answer_confirmation(&stale, true);
         shell.activate_document(1);
-        shell.answer_discard(current, true);
+        shell.answer_confirmation(&current, true);
         assert!(
             matches!(shell.requests.pop_front(), Some(ShellRequest::DocumentEvent { document, event: ViewEvent::Reveal(TextPoint { line: 5, column: 1 }) }) if document == id)
         );
         assert_eq!(shell.documents.len(), 2);
-        shell.answer_discard(current, true);
+        shell.answer_confirmation(&current, true);
         assert!(shell.requests.is_empty());
         *guard.0.borrow_mut() = Err(crate::CloseError::Blocked("Working".into()));
         assert!(
@@ -904,10 +978,10 @@ mod tests {
         }))));
         shell.documents[0].provider = guard.clone();
         assert!(!shell.close_document(0));
-        let request = shell.take_discard_request().unwrap();
-        shell.answer_discard(request, false);
+        let request = shell.take_confirmation().unwrap();
+        shell.answer_confirmation(&request, false);
         assert_eq!(shell.documents.len(), 2);
-        shell.answer_discard(request, true);
+        shell.answer_confirmation(&request, true);
         assert_eq!(
             shell.documents.len(),
             2,
@@ -920,28 +994,85 @@ mod tests {
         ] {
             *guard.0.borrow_mut() = Err(CloseError::Unsaved { revision: 1 });
             assert!(!shell.close_document(0));
-            let fresh = shell.take_discard_request().unwrap();
-            shell.answer_discard(request, true);
+            let fresh = shell.take_confirmation().unwrap();
+            shell.answer_confirmation(&request, true);
             assert_eq!(
                 shell.documents.len(),
                 2,
                 "an older question cannot answer a newer one"
             );
             *guard.0.borrow_mut() = changed;
-            shell.answer_discard(fresh, true);
+            shell.answer_confirmation(&fresh, true);
             assert_eq!(shell.documents.len(), 2);
         }
         *guard.0.borrow_mut() = Err(CloseError::Blocked("Saving".into()));
         assert!(!shell.close_document(0));
-        assert!(shell.take_discard_request().is_none());
+        assert!(shell.take_confirmation().is_none());
         *guard.0.borrow_mut() = Err(CloseError::Unsaved { revision: 3 });
         assert!(!shell.close_document(0));
-        let request = shell.take_discard_request().unwrap();
+        let request = shell.take_confirmation().unwrap();
         shell.activate_document(1);
-        shell.answer_discard(request, true);
+        shell.answer_confirmation(&request, true);
         assert_eq!(active(&shell), Some("b"));
-        shell.answer_discard(request, true);
+        shell.answer_confirmation(&request, true);
         assert_eq!(shell.documents.len(), 1);
+    }
+
+    #[test]
+    fn a_module_question_authorizes_its_event_once_and_only_when_agreed() {
+        let mut shell = shell_with(&["a", "b"]);
+        let (first, second) = (shell.documents[0].id, shell.documents[1].id);
+        let question = Question {
+            kind: "overwrite",
+            title: "Replace x?".into(),
+            detail: "x exists".into(),
+            agree: "Replace",
+        };
+        let ask = |shell: &mut Shell, document| {
+            shell.confirm_then(
+                document,
+                question.clone(),
+                ViewEvent::Reveal(Default::default()),
+            )
+        };
+
+        ask(&mut shell, first).unwrap();
+        assert!(
+            ask(&mut shell, second)
+                .unwrap_err()
+                .contains("open question")
+        );
+        let asked = shell.take_confirmation().unwrap();
+        assert_eq!(asked.document(), first);
+        assert_eq!(asked.question(), &question);
+        assert!(shell.take_confirmation().is_none());
+        shell.answer_confirmation(&asked, false);
+        assert_eq!(shell.status(), "Replace cancelled");
+        assert!(shell.requests.is_empty());
+        shell.answer_confirmation(&asked, true);
+        assert!(
+            shell.requests.is_empty(),
+            "a refused question stays refused"
+        );
+
+        ask(&mut shell, first).unwrap();
+        let asked = shell.take_confirmation().unwrap();
+        shell.answer_confirmation(&asked, true);
+        shell.answer_confirmation(&asked, true);
+        assert_eq!(shell.requests.len(), 1);
+        assert!(matches!(
+            shell.requests[0],
+            ShellRequest::DocumentEvent { document, .. } if document == first
+        ));
+
+        // A question about a document that closed neither runs nor blocks the next.
+        ask(&mut shell, first).unwrap();
+        let abandoned = shell.take_confirmation().unwrap();
+        shell.close_document(0);
+        ask(&mut shell, second).unwrap();
+        shell.answer_confirmation(&abandoned, true);
+        assert_eq!(shell.requests.len(), 1);
+        assert!(ask(&mut shell, first).unwrap_err().contains("closed"));
     }
 
     #[test]
@@ -954,16 +1085,16 @@ mod tests {
         }
         shell.request_quit();
         assert!(!shell.quit_requested());
-        let first = shell.take_discard_request().unwrap();
-        shell.answer_discard(first, true);
+        let first = shell.take_confirmation().unwrap();
+        shell.answer_confirmation(&first, true);
         assert_eq!(shell.documents.len(), 1);
         assert!(!shell.quit_requested());
-        let second = shell.take_discard_request().unwrap();
-        shell.answer_discard(second, false);
+        let second = shell.take_confirmation().unwrap();
+        shell.answer_confirmation(&second, false);
         assert_eq!(shell.documents.len(), 1);
         shell.request_quit();
-        let second = shell.take_discard_request().unwrap();
-        shell.answer_discard(second, true);
+        let second = shell.take_confirmation().unwrap();
+        shell.answer_confirmation(&second, true);
         assert!(shell.quit_requested());
         assert!(shell.documents.is_empty());
     }
