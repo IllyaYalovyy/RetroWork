@@ -34,7 +34,7 @@ Options:
   --input <xtest|injected>   How input is delivered [default: xtest]
                              xtest:    X server events (operating-system input)
                              injected: events handed to the window in-process
-  --only <SCENARIO>          Run one scenario
+  --only <SCENARIO>          Run one scenario and its shared negative controls
   --artifacts <DIR>          Where evidence is written [default: target/e2e]
   --packages <DIR>           Packages the application loads [default: ./packages]
   --fixtures <DIR>           Projects each instance can open as fixtures/<name>
@@ -273,8 +273,8 @@ fn run(args: Args) -> Outcome<bool> {
     }
     // The gate is about the whole suite; a partial run cannot satisfy it.
     let control_coverage = args.only.is_none().then(|| coverage.report());
-    let controls = if args.negative_controls && args.only.is_none() {
-        run_negative_controls(&server, &setup, &artifacts)
+    let controls = if args.negative_controls {
+        run_negative_controls(&server, &setup, &artifacts, args.only.as_deref())
     } else {
         Vec::new()
     };
@@ -1250,7 +1250,12 @@ fn confirm_exit(app: &mut App<'_>, expected: &[(&str, &str)], coverage: &mut Cov
 
 /// Runs scenarios with deliberately broken input. Each must fail; one that
 /// passes means the suite would not notice dead input wiring.
-fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> Vec<ControlReport> {
+fn run_negative_controls(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    only: Option<&str>,
+) -> Vec<ControlReport> {
     let controls: [(&'static str, Fault, &'static str); 23] = [
         (
             "dropped-pointer",
@@ -1373,6 +1378,7 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
     ];
     let mut reports: Vec<_> = controls
         .into_iter()
+        .filter(|(_, _, scenario)| only.is_none_or(|only| only == *scenario))
         .map(|(name, fault, scenario)| {
             let directory = artifacts.join("negative-controls").join(name);
             let result = (|| {
@@ -1381,9 +1387,18 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
                 let run = scenarios::find(scenario)
                     .expect("control scenarios exist")
                     .run;
+                // Start the navigation fault with a source file open so it
+                // exercises the Rust controls past the folder chooser.
+                let main = (scenario == "rust-analyzer-diagnostics-and-navigation")
+                    .then(|| scenarios::open_workspace_main(&mut Ui::new(&mut app)))
+                    .transpose()?;
                 let outcome = {
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
-                    run(&mut Ui::new(&mut broken))
+                    let mut ui = Ui::new(&mut broken);
+                    match main {
+                        Some(main) => scenarios::diagnose_and_navigate_rust(&mut ui, &main),
+                        None => run(&mut ui),
+                    }
                 };
                 let _ = app.screenshot("after");
                 Ok::<_, String>(outcome)
@@ -1408,6 +1423,9 @@ fn run_negative_controls(server: &XServer, setup: &Setup, artifacts: &Path) -> V
             }
         })
         .collect();
+    if only.is_some() {
+        return reports;
+    }
     reports.push(stale_frame_control(server, setup, artifacts));
     for (control, name, fault) in [
         (

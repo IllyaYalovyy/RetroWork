@@ -226,7 +226,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "rust-analyzer-lifecycle",
-        proves: "opening a Rust source starts rust-analyzer for its package, and the Tools menu restarts it with the document reopened",
+        proves: "two Cargo packages use one workspace server, the Tools menu restarts it with both documents, and closing the project stops it while the tabs stay open",
         run: rust_analyzer_lifecycle,
         native_only: true,
     },
@@ -305,14 +305,17 @@ pub const RESTART_LANGUAGE_SERVERS: &str = "menu.tools.restart-language-servers"
 /// other tests of the suite.
 const RUST_ANALYZER_PATIENCE: Duration = Duration::from_secs(180);
 
-/// Opens the workspace's `main.rs`, waits until rust-analyzer serves it, and
-/// restarts it through the Tools menu.
+/// Opens files in two packages, restarts their shared server from Tools,
+/// and closes the workspace through the File menu.
 fn rust_analyzer_lifecycle(ui: &mut Ui<'_>) -> Outcome {
-    open_workspace_main(ui)?;
+    let main = open_workspace_main(ui)?;
+    ui.double_click(&project_node("target:greeter:lib:greeter"))?;
+    ui.expect_text_contains("doc.source", "pub fn greeting")?;
+    let (library, _) = selected_document(ui, "projects.source")?;
     ui.click(LANGUAGE_SERVERS_TAB)?;
     ui.expect_selected(LANGUAGE_SERVERS_TAB, true)?;
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
-        expect_rust_analyzer(ui, "Ready", "1", "0")
+        expect_rust_analyzer(ui, "Ready", "2", "0")
     })?;
     ui.checkpoint("rust-analyzer-ready")?;
     let mark = ui.trace_mark()?;
@@ -327,20 +330,43 @@ fn rust_analyzer_lifecycle(ui: &mut Ui<'_>) -> Outcome {
         ],
     )?;
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
-        expect_rust_analyzer(ui, "Ready", "1", "1")
+        expect_rust_analyzer(ui, "Ready", "2", "1")
     })?;
     ui.checkpoint("rust-analyzer-restarted")?;
     ui.click(BOTTOM_OUTPUT)?;
     ui.expect_output_contains("rust-analyzer for ")?;
-    ui.expect_output_contains("/workspace/app is ready")
+    ui.expect_output_contains("/workspace is ready")?;
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    let mark = ui.trace_mark()?;
+    ui.click("menu.file")?;
+    ui.click("menu.file.close-project")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("language-server.project-closed", "rust-analyzer for "),
+            ("command.executed", "projects.close"),
+        ],
+    )?;
+    ui.expect_absent(LANGUAGE_SERVER_ROW)?;
+    ui.expect_present(&format!("doc.tab.projects.source:{main}"))?;
+    ui.expect_present(&library)?;
+    ui.checkpoint("workspace-server-stopped")
 }
 
-/// Waits until the Language Servers view shows rust-analyzer for the `app`
-/// package in `state`, with `documents` open documents after `restarts`.
+/// Waits until the view shows one rust-analyzer at the workspace root with
+/// the expected state, document count and restart count.
 fn expect_rust_analyzer(ui: &mut Ui<'_>, state: &str, documents: &str, restarts: &str) -> Outcome {
     let expected =
         format!("rust-analyzer {state} with {documents} documents after {restarts} restarts");
     ui.wait_for(&expected, |snapshot| {
+        if snapshot
+            .with_prefix("view.language-server.servers.row.")
+            .len()
+            != 1
+        {
+            return false;
+        }
         let Some(value) = snapshot
             .find(LANGUAGE_SERVER_ROW)
             .and_then(|row| row.value.as_deref())
@@ -350,7 +376,7 @@ fn expect_rust_analyzer(ui: &mut Ui<'_>, state: &str, documents: &str, restarts:
         let cells: Vec<&str> = value.split('\t').collect();
         cells.len() == 5
             && cells[0] == "rust-analyzer"
-            && cells[1].ends_with("/workspace/app")
+            && cells[1].ends_with("/workspace")
             && cells[2] == state
             && cells[3] == documents
             && cells[4] == restarts
@@ -378,9 +404,8 @@ fn rust_analyzer_diagnostics_and_navigation(ui: &mut Ui<'_>) -> Outcome {
 ///   back to it;
 /// - goes to the definition of `greeter::greeting` in the other package with
 ///   F12 and from the Go menu;
-/// - lists its references from the Go menu in the greeter package, whose
-///   server has not seen the unsaved `main.rs` and whose result there is
-///   refused as outdated, and with Shift+F12 in `main.rs`, opening both;
+/// - lists references to the unsaved call from the Go menu in the greeter
+///   package, and with Shift+F12 in `main.rs`, opening both;
 /// - lists document symbols with Ctrl+Shift+O and from the Go menu and opens
 ///   one, and sees a symbol refused after its file was edited.
 pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
@@ -436,28 +461,22 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     ui.press("alt-right")?;
     ui.wait_for("the greeter library again", in_greeter)?;
 
-    // The greeter's server read `main.rs` from disk, where the call is on
-    // line 2; the editor has an unsaved line above it.
-    let unseen = |cells: &str| cells.ends_with("app/src/main.rs:2 (outdated)");
-    until_answered(
-        ui,
-        |ui| choose(ui, "go", "references"),
-        |snapshot| has_row(snapshot, NAVIGATION_ROW, unseen),
-    )?;
-    ui.expect_selected(NAVIGATION_TAB, true)?;
-    let refused = row_where(ui, NAVIGATION_ROW, unseen)?;
-    ui.click(&refused)?;
-    ui.expect_text_contains(
-        "status.message",
-        "This result does not reflect the current text of main.rs; run Find References again",
-    )?;
-    ui.checkpoint("unseen-result-refused")?;
-
-    ui.click(&main_tab)?;
-    ui.expect_text_contains("doc.position", "Ln 3, Col 30")?;
+    // From the definition, find the call on its new, unsaved line.
     let call = |cells: &str| {
         cells.starts_with("greeting\treference\t") && cells.ends_with("app/src/main.rs:3:29")
     };
+    until_answered(
+        ui,
+        |ui| choose(ui, "go", "references"),
+        |snapshot| has_row(snapshot, NAVIGATION_ROW, call),
+    )?;
+    ui.expect_selected(NAVIGATION_TAB, true)?;
+    let reference = row_where(ui, NAVIGATION_ROW, call)?;
+    ui.click(&reference)?;
+    ui.expect_selected(&main_tab, true)?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 29")?;
+    ui.checkpoint("unsaved-reference-opened")?;
+
     let mark = ui.trace_mark()?;
     until_answered(
         ui,
@@ -517,14 +536,14 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
 
     ui.click(&main_tab)?;
     ui.expect_selected(&main_tab, true)?;
-    let main_function = |cells: &str| cells == "main\tFunction\tsrc/main.rs:2:4";
+    let main_function = |cells: &str| cells == "main\tFunction\tapp/src/main.rs:2:4";
     until_answered(
         ui,
         |ui| choose(ui, "go", "symbols"),
         |snapshot| has_row(snapshot, NAVIGATION_ROW, main_function),
     )?;
     row_where(ui, NAVIGATION_ROW, |cells| {
-        cells == "missing\tModule\tsrc/main.rs:1:5"
+        cells == "missing\tModule\tapp/src/main.rs:1:5"
     })?;
     let symbol = row_where(ui, NAVIGATION_ROW, main_function)?;
     ui.click(&symbol)?;
@@ -5053,7 +5072,7 @@ fn language_commands_by_context_menu(ui: &mut Ui<'_>, main_tab: &str) -> Outcome
         |ui| ask(ui, greeting, "Ln 2, Col 30", "references"),
         |snapshot| has_row(snapshot, NAVIGATION_ROW, call),
     )?;
-    let symbol = |cells: &str| cells == "main\tFunction\tsrc/main.rs:1:4";
+    let symbol = |cells: &str| cells == "main\tFunction\tapp/src/main.rs:1:4";
     until_answered(
         ui,
         |ui| ask(ui, main, "Ln 1, Col 4", "symbols"),

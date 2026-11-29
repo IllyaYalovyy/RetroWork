@@ -54,7 +54,7 @@ pub const SUBJECTS: &[Subject] = &[
             "problem-listed",
             "problem-opened",
             "definition-opened",
-            "unseen-result-refused",
+            "unsaved-reference-opened",
             "references-listed",
             "outdated-result-refused",
             "symbol-opened",
@@ -78,6 +78,17 @@ pub const SUBJECTS: &[Subject] = &[
             "final",
         ],
         prefix: "rust-assistance",
+    },
+    Subject {
+        scenario: "rust-analyzer-lifecycle",
+        control: "dropped-pointer-restarting-rust-analyzer",
+        checkpoints: &[
+            "rust-analyzer-ready",
+            "rust-analyzer-restarted",
+            "workspace-server-stopped",
+            "final",
+        ],
+        prefix: "rust-workspace",
     },
     Subject {
         scenario: "file-finder-search-and-open",
@@ -294,7 +305,10 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &["save-as-overwrite"];
+pub const UNDER_REVIEW: &[&str] = &[
+    "rust-analyzer-lifecycle",
+    "rust-analyzer-diagnostics-and-navigation",
+];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

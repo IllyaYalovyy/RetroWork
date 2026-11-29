@@ -25,11 +25,14 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, Tone,
-    task::{Captured, OutputLine, ProcessSpec, Stream, TaskOutcome},
+    task::{
+        Cancellation, Captured, OutputLine, ProcessSpec, Stream, TaskOutcome, capture_with_cancel,
+    },
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, Diagnostic, Interpretation, Location, Project, ProjectProvider,
@@ -43,6 +46,31 @@ pub const MODULE_ID: &str = "retrowork.cargo";
 
 /// The program run for every Cargo action.
 const CARGO: &str = "cargo";
+
+/// Asks Cargo for the canonical workspace folder of the manifest in
+/// `package`. Runs on a worker. Does not resolve dependencies or build code.
+pub fn workspace_root(package: &Path, cancellation: &Cancellation) -> Result<PathBuf, String> {
+    let spec = ProcessSpec::new(CARGO, package).args([
+        "locate-project",
+        "--workspace",
+        "--frozen",
+        "--color",
+        "never",
+    ]);
+    let output = capture_with_cancel(&spec, 64 * 1024, Duration::from_secs(10), cancellation)?;
+    if !output.outcome.succeeded() {
+        return Err(tool_failure(&output));
+    }
+    let result: Value = serde_json::from_str(&output.stdout).map_err(|error| error.to_string())?;
+    let manifest = result["root"]
+        .as_str()
+        .ok_or("Cargo did not report a root")?;
+    Path::new(manifest)
+        .parent()
+        .ok_or("Cargo reported a manifest without a folder")?
+        .canonicalize()
+        .map_err(|error| error.to_string())
+}
 
 /// Reads and drives Cargo projects.
 #[derive(Debug, Default)]

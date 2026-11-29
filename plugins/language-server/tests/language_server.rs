@@ -17,7 +17,7 @@ use retrowork_language_server::{
     COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_RESTART_SERVER, COMMAND_SIGNATURE,
     COMMAND_SYMBOLS, COMMAND_UNDO_EDIT, LanguageServerModule, LanguageServers, MAX_DIAGNOSTICS,
     MAX_PENDING_REQUESTS, RequestError, RequestHandle, ServerSpec, ServerState, VIEW_ASSIST,
-    VIEW_LOCATIONS, VIEW_SERVERS,
+    VIEW_LOCATIONS, VIEW_SERVERS, WorkspaceRoot,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind,
@@ -25,6 +25,7 @@ use retrowork_platform::{
     ViewId, ViewTarget,
     core::COMMAND_CLEAR_OUTPUT,
     document_session::{DocumentSession, SourceEvent},
+    task::Cancellation,
 };
 use semver::Version;
 use serde_json::{Value, json};
@@ -44,6 +45,7 @@ struct FakeAdapter {
     program: String,
     args: Vec<String>,
     start_timeout: Duration,
+    workspace_root: Option<WorkspaceRoot>,
 }
 
 impl Module for FakeAdapter {
@@ -70,10 +72,22 @@ impl Module for FakeAdapter {
                     json!({ "mode": mode })
                 }),
                 root: fake_root,
+                workspace_root: self.workspace_root,
                 start_timeout: self.start_timeout,
                 install_hint: "Install the fake.".into(),
             },
         )?;
+        if self.workspace_root.is_some() {
+            let servers = Rc::clone(&servers);
+            cx.command(CommandId::literal(SET_PROJECT), "Set project", move |cx| {
+                let root = cx
+                    .args
+                    .and_then(|args| args["root"].as_str())
+                    .map(PathBuf::from);
+                servers.set_workspace_projects(root, cx);
+                Ok(())
+            })?;
+        }
         cx.command(CommandId::literal(RECONFIGURE), "Reconfigure", move |cx| {
             servers.reconfigure(cx);
             Ok(())
@@ -83,6 +97,11 @@ impl Module for FakeAdapter {
 
 /// Restarts the fake servers whose options changed.
 const RECONFIGURE: &str = "test.reconfigure";
+const SET_PROJECT: &str = "test.set-project";
+
+fn fake_workspace_root(folder: &Path, _: &Cancellation) -> Result<PathBuf, String> {
+    folder.canonicalize().map_err(|error| error.to_string())
+}
 
 /// A project folder with a fake source, a text file and the server's log.
 struct Project {
@@ -117,17 +136,22 @@ impl Project {
     }
 
     fn platform_with(&self, program: &str, flags: &[&str], start_timeout: Duration) -> Platform {
-        let mut args = vec!["--log".to_owned(), self.log().display().to_string()];
-        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
         Platform::builder()
             .module(EditorModule)
             .module(LanguageServerModule)
-            .module(FakeAdapter {
-                program: program.into(),
-                args,
-                start_timeout,
-            })
+            .module(self.adapter(program, flags, start_timeout))
             .build()
+    }
+
+    fn adapter(&self, program: &str, flags: &[&str], start_timeout: Duration) -> FakeAdapter {
+        let mut args = vec!["--log".to_owned(), self.log().display().to_string()];
+        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        FakeAdapter {
+            program: program.into(),
+            args,
+            start_timeout,
+            workspace_root: None,
+        }
     }
 
     /// Every message the fake servers received, in order. A line the fake is
@@ -465,8 +489,7 @@ fn reconfiguring_restarts_only_servers_whose_options_changed() {
 #[test]
 fn restarting_ends_waiting_requests_and_reopens_documents_in_a_new_process() {
     let project = Project::new();
-    // The old process answers `shutdown` late, so both processes write to the
-    // log at the same time.
+    // The old process answers shutdown late. The replacement must wait.
     let mut platform = project.platform(&["--slow-shutdown", "300"]);
     let id = open_ready(&mut platform, &project);
     let replies = Replies::default();
@@ -478,6 +501,7 @@ fn restarting_ends_waiting_requests_and_reopens_documents_in_a_new_process() {
         |_| replies.borrow().len() == 1,
     );
     let held = request(&platform, id, "fake/held", "restarted", &replies).unwrap();
+    let old_pid = project.received()[0]["pid"].as_u64().unwrap();
     execute(&mut platform, COMMAND_RESTART);
     assert_eq!(
         replies.borrow()[1],
@@ -499,7 +523,24 @@ fn restarting_ends_waiting_requests_and_reopens_documents_in_a_new_process() {
             && steps(&processes[0]).ends_with(&STOP.map(String::from))
             && steps(&processes[1]).contains(&"textDocument/didOpen".to_owned())
     });
-    let processes = processes(&project.received());
+    let log = project.received();
+    let processes = processes(&log);
+    assert!(
+        !Path::new(&format!("/proc/{old_pid}")).exists(),
+        "the old server was not reaped"
+    );
+    let old_exit = log
+        .iter()
+        .position(|entry| entry["method"] == "exit")
+        .unwrap();
+    let new_initialize = log
+        .iter()
+        .position(|entry| entry["pid"] != old_pid)
+        .unwrap();
+    assert!(
+        old_exit < new_initialize,
+        "the replacement started before the old server exited"
+    );
     let old = steps(&processes[0]);
     assert_eq!(
         old[..3],
@@ -524,6 +565,71 @@ fn restarting_ends_waiting_requests_and_reopens_documents_in_a_new_process() {
     });
     assert_eq!(replies.borrow().len(), 2);
     assert!(project.received_of("$/cancelRequest").is_empty());
+}
+
+#[test]
+fn a_fresh_open_during_project_shutdown_starts_one_replacement_after_reaping() {
+    let project = Project::new();
+    let pid_file = project.directory.path().join("server.pid");
+    let flags = [
+        "--slow-shutdown",
+        "1200",
+        "--pid-file",
+        pid_file.to_str().unwrap(),
+    ];
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .module(FakeAdapter {
+            workspace_root: Some(fake_workspace_root),
+            ..project.adapter(FAKE, &flags, Duration::from_secs(20))
+        })
+        .build();
+    platform
+        .execute(
+            &CommandId::literal(SET_PROJECT),
+            Some(&json!({"root": project.root()})),
+        )
+        .unwrap();
+    let retained = open_ready(&mut platform, &project);
+    let old_pid = fs::read_to_string(&pid_file).unwrap();
+    let old_process = PathBuf::from(format!("/proc/{old_pid}"));
+
+    execute(&mut platform, SET_PROJECT);
+    assert!(servers(&platform).servers().is_empty());
+    assert!(platform.shell().document(retained).is_some());
+    platform.close_document(retained);
+
+    let fresh = project.file("fresh.fake");
+    fs::write(&fresh, "fresh text").unwrap();
+    open(&mut platform, &fresh);
+    assert!(
+        old_process.exists(),
+        "opened the file too late to exercise shutdown"
+    );
+    assert_eq!(project.received_of("initialize").len(), 1);
+
+    settle_log(
+        &mut platform,
+        &project,
+        "the replacement receives the new document",
+        |log| {
+            let processes = processes(log);
+            processes.len() == 2
+                && steps(&processes[0]).ends_with(&STOP.map(String::from))
+                && processes[1].iter().any(|entry| {
+                    entry["method"] == "textDocument/didOpen"
+                        && entry["params"]["textDocument"]["text"] == "fresh text"
+                })
+        },
+    );
+    assert!(!old_process.exists());
+    assert_ne!(fs::read_to_string(pid_file).unwrap(), old_pid);
+    assert_eq!(project.received_of("initialize").len(), 2);
+    let live = servers(&platform).servers();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].root, project.root());
+    assert_eq!(live[0].documents, 1);
 }
 
 #[test]
@@ -808,6 +914,7 @@ impl Module for DuplicateAdapter {
                 args: Vec::new(),
                 initialization_options: Rc::new(|_| Value::Null),
                 root: fake_root,
+                workspace_root: None,
                 start_timeout: Duration::from_secs(1),
                 install_hint: String::new(),
             },
@@ -824,6 +931,7 @@ fn server_names_are_unique() {
             program: FAKE.into(),
             args: Vec::new(),
             start_timeout: Duration::from_secs(1),
+            workspace_root: None,
         })
         .module(DuplicateAdapter)
         .build();
@@ -1677,17 +1785,11 @@ fn a_closed_rust_file_in_another_project_opens_at_its_utf16_column_and_refuses_c
 /// A platform with Projects too, whose Problems view lists the diagnostics of
 /// open documents next to the editor's.
 fn platform_with_problems(project: &Project, flags: &[&str]) -> Platform {
-    let mut args = vec!["--log".to_owned(), project.log().display().to_string()];
-    args.extend(flags.iter().map(|flag| (*flag).to_owned()));
     Platform::builder()
         .module(EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
         .module(LanguageServerModule)
-        .module(FakeAdapter {
-            program: FAKE.into(),
-            args,
-            start_timeout: Duration::from_secs(20),
-        })
+        .module(project.adapter(FAKE, flags, Duration::from_secs(20)))
         .build()
 }
 

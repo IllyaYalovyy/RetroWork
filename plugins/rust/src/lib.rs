@@ -1,13 +1,11 @@
 //! Rust: a bundled module that runs rust-analyzer for the Rust sources of
 //! Cargo projects, through the Language Servers module.
 //!
-//! A `.rs` file is analysed with the nearest folder above it that has a
-//! `Cargo.toml`; rust-analyzer finds the workspace of that package itself.
-//! Files of one package share a server; each package of a workspace gets its
-//! own.
+//! Cargo resolves the nearest manifest to its workspace on a worker.
+//! One rust-analyzer process serves all open Rust files in that workspace.
 //!
-//! Analysis follows the active build configuration of the open project that
-//! holds the file: its features, target triple and environment become
+//! Analysis follows the active build configuration at the workspace root:
+//! its features, target triple and environment become
 //! rust-analyzer's Cargo settings. Switching or editing that configuration
 //! restarts the affected servers, which get the open documents again with
 //! their unsaved text.
@@ -23,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use retrowork_cargo::CargoSettings;
+use retrowork_cargo::{CargoSettings, workspace_root};
 use retrowork_language_server::{LanguageServers, ServerSpec};
 use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
 use retrowork_projects::{BuildConfiguration, ProjectWorkspace};
@@ -75,6 +73,7 @@ pub fn rust_analyzer(
             analysis_options(configuration_at(root).as_ref())
         }),
         root: cargo_root,
+        workspace_root: Some(workspace_root),
         start_timeout: Duration::from_secs(30),
         install_hint: "Install it with `rustup component add rust-analyzer`, \
                        then use Tools > Restart Language Servers."
@@ -112,11 +111,23 @@ impl Module for RustModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let servers: Rc<LanguageServers> = cx.require_service()?;
         let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
-        let projects = Rc::clone(&workspace);
+        let projects = Rc::downgrade(&workspace);
         servers.register(
             cx,
-            rust_analyzer(move |root| projects.build_configuration_at(root)),
+            rust_analyzer(move |root| projects.upgrade()?.build_configuration_for_root(root)),
         )?;
-        workspace.observe_configurations(cx, Rc::new(move |cx| servers.reconfigure(cx)))
+        let projects = Rc::downgrade(&workspace);
+        workspace.observe_configurations(
+            cx,
+            Rc::new(move |cx| {
+                if let Some(projects) = projects.upgrade() {
+                    let roots = projects
+                        .open_projects()
+                        .into_iter()
+                        .map(|project| project.root);
+                    servers.set_workspace_projects(roots, cx);
+                }
+            }),
+        )
     }
 }

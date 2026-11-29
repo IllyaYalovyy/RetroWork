@@ -39,6 +39,7 @@ use crate::{
     ServerSpec,
     connection::{Connection, Event, Outgoing, Refused},
     edits::{Known, KnownDocument},
+    roots::{Candidate, Roots},
     text::{self, Encoding},
 };
 
@@ -192,6 +193,10 @@ struct Server {
     generation: u64,
     state: ServerState,
     connection: Option<Connection>,
+    /// Waits for the reader to report that the old process was reaped.
+    stopping: bool,
+    /// A project close retires this entry as soon as the process is reaped.
+    retiring: bool,
     pending: HashMap<RequestId, Pending>,
     accepts: Accepts,
     /// How the current process counts columns.
@@ -233,6 +238,7 @@ impl Server {
 /// An open document and what its server has been told about it.
 struct Tracked {
     path: PathBuf,
+    candidate: Option<Candidate>,
     /// The server that handles it; `None` if none does.
     server: Option<usize>,
     uri: Option<Uri>,
@@ -248,9 +254,60 @@ struct Tracked {
 struct State {
     servers: Vec<Server>,
     documents: HashMap<DocumentId, Tracked>,
+    roots: Roots,
+    open_projects: HashSet<PathBuf>,
+    /// The tab and path pairs retained when each project closed.
+    closed_projects: HashMap<PathBuf, Vec<(DocumentId, PathBuf)>>,
     next_request: i32,
     next_generation: u64,
     closed: bool,
+}
+
+impl State {
+    /// Removes a reaped server and repairs links to the swapped row.
+    fn remove_server(&mut self, index: usize) {
+        self.servers.swap_remove(index);
+        for tracked in self.documents.values_mut() {
+            if tracked.server == Some(index) {
+                tracked.server = None;
+            } else if tracked.server == Some(self.servers.len()) {
+                tracked.server = Some(index);
+            }
+        }
+    }
+
+    fn update_roots(&mut self, inbox: &Inbox, output: &OutputLog) {
+        self.roots.update(
+            self.documents
+                .values()
+                .filter_map(|tracked| tracked.candidate.as_ref()),
+            inbox,
+            output,
+        );
+    }
+
+    /// Only tabs retained at closure can keep a root suppressed. A pending
+    /// lookup may still identify a retained tab as a member of the root.
+    fn forget_unused_closed_projects(&mut self, shell: &Shell) {
+        self.closed_projects.retain(|root, tabs| {
+            tabs.retain(|(id, path)| {
+                let Some(tab) = shell
+                    .document(*id)
+                    .filter(|tab| tab.backing_file() == Some(path))
+                else {
+                    return false;
+                };
+                match self.documents.get(id) {
+                    Some(tracked) => tracked
+                        .candidate
+                        .as_ref()
+                        .is_some_and(|candidate| self.roots.may_belong(candidate, root)),
+                    None => tab.provider.loaded().is_none(),
+                }
+            });
+            !tabs.is_empty()
+        });
+    }
 }
 
 /// The language servers of the application, offered as a service.
@@ -286,7 +343,7 @@ impl LanguageServers {
         self.specs.register(cx, &name, Rc::new(spec))
     }
 
-    /// Every server started so far, in the order they started.
+    /// Servers of open projects and independently opened files.
     pub fn servers(&self) -> Vec<ServerStatus> {
         let state = self.state.borrow();
         let documents = |index: usize, generation: u64| {
@@ -300,11 +357,16 @@ impl LanguageServers {
             .servers
             .iter()
             .enumerate()
+            .filter(|(_, server)| !server.retiring)
             .map(|(index, server)| ServerStatus {
                 name: server.spec.name.clone(),
                 root: server.root.clone(),
                 state: server.state.clone(),
-                documents: documents(index, server.generation),
+                documents: if server.stopping {
+                    0
+                } else {
+                    documents(index, server.generation)
+                },
                 restarts: server.restarts,
             })
             .collect()
@@ -335,6 +397,9 @@ impl LanguageServers {
             return Err(RequestError::NotServed);
         };
         let server = &mut servers[index];
+        if server.retiring {
+            return Err(RequestError::NotServed);
+        }
         if server.state == ServerState::Ready && !server.accepts.opens {
             return Err(RequestError::NotServed);
         }
@@ -387,6 +452,7 @@ impl LanguageServers {
         let server = (state.documents.get(&document))
             .filter(|tracked| tracked.uri.is_some())
             .and_then(|tracked| state.servers.get(tracked.server?))
+            .filter(|server| !server.retiring)
             .ok_or(RequestError::NotServed)?;
         match server.state {
             ServerState::Ready if server.accepts.opens => Ok(()),
@@ -543,7 +609,9 @@ impl LanguageServers {
             let mut state = self.state.borrow_mut();
             for index in 0..state.servers.len() {
                 let server = &state.servers[index];
-                if only.is_some_and(|only| !only.is(&server.spec.name, &server.root)) {
+                if server.retiring
+                    || only.is_some_and(|only| !only.is(&server.spec.name, &server.root))
+                {
                     continue;
                 }
                 let label = server.label();
@@ -551,8 +619,7 @@ impl LanguageServers {
                     &mut state.servers[index],
                     &format!("{label} was restarted"),
                 ));
-                state.servers[index].restarts += 1;
-                start(&mut state, index, &self.inbox, cx.shell.output());
+                restart(&mut state, index, &self.inbox, cx.shell.output());
                 restarted.push(label);
             }
         }
@@ -561,6 +628,71 @@ impl LanguageServers {
             _ => "Restarting language servers".into(),
         });
         finish(replies, cx);
+    }
+
+    /// Updates the project folders that keep workspace servers available.
+    /// Closing a project stops its server and detaches its open documents
+    /// until the project is reopened. Standalone roots need no open project.
+    pub fn set_workspace_projects(
+        &self,
+        roots: impl IntoIterator<Item = PathBuf>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let mut replies = Vec::new();
+        {
+            let mut state = self.state.borrow_mut();
+            if state.closed {
+                return;
+            }
+            let previous = std::mem::replace(&mut state.open_projects, roots.into_iter().collect());
+            let closed: Vec<_> = previous.difference(&state.open_projects).cloned().collect();
+            for root in &closed {
+                let retained = cx
+                    .shell
+                    .documents()
+                    .iter()
+                    .filter_map(|tab| {
+                        let path = tab.backing_file()?;
+                        let workspace = match state.documents.get(&tab.id) {
+                            Some(tracked) => tracked
+                                .candidate
+                                .as_ref()
+                                .is_some_and(|candidate| state.roots.may_belong(candidate, root)),
+                            None => self
+                                .candidate(path)
+                                .is_some_and(|candidate| candidate.spec.workspace_root.is_some()),
+                        };
+                        workspace.then(|| (tab.id, path.to_owned()))
+                    })
+                    .collect();
+                state.closed_projects.insert(root.clone(), retained);
+            }
+            let State {
+                open_projects,
+                closed_projects,
+                ..
+            } = &mut *state;
+            closed_projects.retain(|root, _| !open_projects.contains(root));
+            for index in (0..state.servers.len()).rev() {
+                let server = &mut state.servers[index];
+                if server.spec.workspace_root.is_none() {
+                    continue;
+                }
+                if closed.contains(&server.root) {
+                    let reason = format!("{} stopped because its project closed", server.label());
+                    cx.shell
+                        .trace_mut()
+                        .record("language-server.project-closed", server.label());
+                    server.retiring = true;
+                    replies.extend(stop(server, &reason));
+                    if !server.stopping {
+                        state.remove_server(index);
+                    }
+                }
+            }
+        }
+        finish(replies, cx);
+        self.reconfigure(cx);
     }
 
     /// Restarts each server whose initialization options for its root
@@ -576,7 +708,10 @@ impl LanguageServers {
             }
             for index in 0..state.servers.len() {
                 let server = &state.servers[index];
-                if (server.spec.initialization_options)(&server.root) == server.options {
+                if server.retiring
+                    || server.stopping && server.state == ServerState::Starting
+                    || (server.spec.initialization_options)(&server.root) == server.options
+                {
                     continue;
                 }
                 let reason = format!("{} was reconfigured", server.label());
@@ -588,8 +723,7 @@ impl LanguageServers {
                     .trace_mut()
                     .record("language-server.reconfigured", server.label());
                 replies.extend(stop(&mut state.servers[index], &reason));
-                state.servers[index].restarts += 1;
-                start(&mut state, index, &self.inbox, cx.shell.output());
+                restart(&mut state, index, &self.inbox, cx.shell.output());
             }
         }
         finish(replies, cx);
@@ -597,7 +731,17 @@ impl LanguageServers {
 
     /// Whether any server has been started, for the restart command.
     pub(crate) fn any(&self) -> bool {
-        !self.state.borrow().servers.is_empty()
+        let state = self.state.borrow();
+        state.servers.iter().any(|server| !server.retiring)
+    }
+
+    /// Installs a lookup result and lets the next document sync route it.
+    pub(crate) fn root_resolved(&self, result: Result<PathBuf, String>, output: &OutputLog) {
+        let mut state = self.state.borrow_mut();
+        if !state.closed {
+            state.roots.complete(result, output);
+            state.update_roots(&self.inbox, output);
+        }
     }
 
     /// Applies an event of the process with `generation`. Events of an earlier
@@ -613,8 +757,24 @@ impl LanguageServers {
             else {
                 return;
             };
-            let server = &mut state.servers[index];
             let output = cx.shell.output();
+            if state.servers[index].stopping {
+                if matches!(event, Event::Exited(_)) {
+                    if state.servers[index].retiring {
+                        // The document observer can route files for this root
+                        // again once the old process no longer owns the slot.
+                        state.remove_server(index);
+                    } else {
+                        let server = &mut state.servers[index];
+                        server.stopping = false;
+                        if server.state == ServerState::Starting {
+                            start(&mut state, index, &self.inbox, output);
+                        }
+                    }
+                }
+                return;
+            }
+            let server = &mut state.servers[index];
             match event {
                 Event::Response(response) => {
                     if let Some(reply) = answer(server, response, cx.shell, output) {
@@ -648,6 +808,7 @@ impl LanguageServers {
                 Event::Exited(how) => {
                     if server.connection.is_some() {
                         replies = fail(server, &format!("stopped unexpectedly: {how}"), output);
+                        server.stopping = false;
                     }
                 }
             }
@@ -667,12 +828,13 @@ impl DocumentObserver for LanguageServers {
             return;
         }
         let mut open = HashSet::new();
+        let mut changed = false;
         for document in shell.documents() {
             let Some(session) = document.provider.session() else {
                 continue;
             };
             open.insert(document.id);
-            self.sync(&mut state, document.id, &session, shell.output());
+            changed |= self.track(&mut state, document.id, &session, shell.output());
         }
         let gone: Vec<DocumentId> = (state.documents.keys())
             .filter(|id| !open.contains(id))
@@ -681,13 +843,63 @@ impl DocumentObserver for LanguageServers {
         for document in gone {
             if close(&mut state, document, shell.output()) {
                 state.documents.remove(&document);
+                changed = true;
+            }
+        }
+        if changed {
+            state.update_roots(&self.inbox, shell.output());
+        }
+        state.forget_unused_closed_projects(shell);
+        for document in shell.documents() {
+            if let Some(session) = document.provider.session() {
+                self.sync(&mut state, document.id, &session, shell.output());
             }
         }
     }
 }
 
 impl LanguageServers {
-    /// Brings the server of one document up to date with its session.
+    /// Tracks an open or moved document before deciding which roots can run.
+    fn track(
+        &self,
+        state: &mut State,
+        id: DocumentId,
+        session: &DocumentSession,
+        output: &OutputLog,
+    ) -> bool {
+        let path = session.path();
+        if state
+            .documents
+            .get(&id)
+            .is_some_and(|tracked| tracked.path == path)
+            || !close(state, id, output)
+        {
+            return false;
+        }
+        // A document saved under a new name keeps counting versions.
+        let version = state
+            .documents
+            .get(&id)
+            .map_or(0, |tracked| tracked.version);
+        clear_diagnostics(session);
+        let candidate = self.candidate(&path);
+        let uri = candidate.as_ref().and_then(|_| file_uri(&path));
+        state.documents.insert(
+            id,
+            Tracked {
+                path,
+                candidate,
+                server: None,
+                uri,
+                generation: 0,
+                version,
+                revision: 0,
+            },
+        );
+        true
+    }
+
+    /// Routes the document and sends its latest text once the server can accept it.
     fn sync(
         &self,
         state: &mut State,
@@ -695,35 +907,19 @@ impl LanguageServers {
         session: &DocumentSession,
         output: &OutputLog,
     ) {
-        let path = session.path();
-        if state
-            .documents
-            .get(&id)
-            .is_none_or(|tracked| tracked.path != path)
+        let tracked = &state.documents[&id];
+        if tracked.path != session.path() {
+            return;
+        }
+        if tracked.server.is_none()
+            && tracked.uri.is_some()
+            && let Some(candidate) = &tracked.candidate
+            && let Some(root) = state.roots.get(candidate)
+            && (candidate.spec.workspace_root.is_none()
+                || !state.closed_projects.contains_key(root))
+            && let Some(index) = self.route(state, Rc::clone(&candidate.spec), root.clone(), output)
         {
-            if !close(state, id, output) {
-                return;
-            }
-            // A document saved under a new name keeps counting versions; the
-            // diagnostics of its old name go.
-            let version = state
-                .documents
-                .get(&id)
-                .map_or(0, |tracked| tracked.version);
-            clear_diagnostics(session);
-            let server = self.route(state, &path, output);
-            let uri = server.and_then(|_| file_uri(&path));
-            state.documents.insert(
-                id,
-                Tracked {
-                    path,
-                    server: server.filter(|_| uri.is_some()),
-                    uri,
-                    generation: 0,
-                    version,
-                    revision: 0,
-                },
-            );
+            state.documents.get_mut(&id).expect("tracked above").server = Some(index);
         }
         let State {
             servers, documents, ..
@@ -734,10 +930,13 @@ impl LanguageServers {
         };
         let server = &mut servers[index];
         // Diagnostics of a process that stopped are no longer maintained.
-        if server.state != ServerState::Ready || tracked.generation != server.generation {
+        if server.stopping
+            || server.state != ServerState::Ready
+            || tracked.generation != server.generation
+        {
             clear_diagnostics(session);
         }
-        if server.state != ServerState::Ready || !server.accepts.opens {
+        if server.stopping || server.state != ServerState::Ready || !server.accepts.opens {
             return;
         }
         let revision = session.revision();
@@ -765,17 +964,30 @@ impl LanguageServers {
         }
     }
 
-    /// The server that handles `path`: the one for the root the adapter
-    /// chooses for the file, started if needed.
-    fn route(&self, state: &mut State, path: &Path, output: &OutputLog) -> Option<usize> {
+    fn candidate(&self, path: &Path) -> Option<Candidate> {
         let extension = path.extension()?.to_str()?;
         let spec = (self.specs.values().into_iter())
             .find(|spec| spec.extensions.iter().any(|known| known == extension))?;
-        let root = (spec.root)(path)?;
-        if let Some(index) = (state.servers.iter())
-            .position(|server| server.spec.name == spec.name && server.root == root)
+        let folder = (spec.root)(path)?;
+        Some(Candidate::new(spec, folder))
+    }
+
+    /// Reuses or starts the server for this adapter and resolved root.
+    /// Returns none while a closed project's process is still being reaped.
+    fn route(
+        &self,
+        state: &mut State,
+        spec: Rc<ServerSpec>,
+        root: PathBuf,
+        output: &OutputLog,
+    ) -> Option<usize> {
+        if let Some((index, server)) = state
+            .servers
+            .iter()
+            .enumerate()
+            .find(|(_, server)| server.spec.name == spec.name && server.root == root)
         {
-            return Some(index);
+            return (!server.retiring).then_some(index);
         }
         state.servers.push(Server {
             spec,
@@ -784,6 +996,8 @@ impl LanguageServers {
             generation: 0,
             state: ServerState::Starting,
             connection: None,
+            stopping: false,
+            retiring: false,
             pending: HashMap::new(),
             accepts: Accepts::default(),
             encoding: Encoding::default(),
@@ -802,6 +1016,7 @@ impl ModuleResource for LanguageServers {
     fn shutdown(&self) {
         let mut state = self.state.borrow_mut();
         state.closed = true;
+        state.roots.cancel();
         for server in &mut state.servers {
             server.connection.take();
             server.pending.clear();
@@ -892,7 +1107,10 @@ fn close(state: &mut State, document: DocumentId, output: &OutputLog) -> bool {
         return true;
     };
     let server = &mut servers[index];
-    if tracked.generation != server.generation || server.state != ServerState::Ready {
+    if server.stopping
+        || tracked.generation != server.generation
+        || server.state != ServerState::Ready
+    {
         return true;
     }
     let params = DidCloseTextDocumentParams {
@@ -958,7 +1176,7 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
 /// Stops the server's process and returns the replies of its waiting
 /// requests, which end with `reason`. Run them with [`finish`].
 fn stop(server: &mut Server, reason: &str) -> Vec<(Reply, Result<Value, RequestError>)> {
-    server.connection.take();
+    server.stopping |= server.connection.take().is_some();
     server
         .pending
         .drain()
@@ -969,6 +1187,16 @@ fn stop(server: &mut Server, reason: &str) -> Vec<(Reply, Result<Value, RequestE
             Pending::Initialize => None,
         })
         .collect()
+}
+
+/// Serializes replacement with shutdown so a root never has two processes.
+fn restart(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
+    let server = &mut state.servers[index];
+    server.restarts += 1;
+    server.state = ServerState::Starting;
+    if !server.stopping {
+        start(state, index, inbox, output);
+    }
 }
 
 /// Stops a server because of an error and tells the user how to recover.

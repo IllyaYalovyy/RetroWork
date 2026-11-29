@@ -202,6 +202,13 @@ selected test, suite or the whole run, and Rerun Failed Tests
 (`Ctrl+Shift+F6`) the failures, in the same package and with the same
 arguments and run configuration.
 
+The first Rust file opened from a Cargo workspace starts one rust-analyzer
+for the workspace. Open files from its packages share unsaved edits with
+that server. Standalone Cargo packages and nested workspaces have their own
+servers. Closing a project stops its workspace server and leaves its tabs
+and unsaved edits open. Reopen the project to resume analysis in those tabs.
+Cargo must be able to resolve the workspace from its manifests.
+
 In Rust files of Cargo projects, rust-analyzer's errors and warnings are
 underlined in the editor and listed in *Problems* with the build's. The Go
 menu has Go to Definition (`F12`), Find References (`Shift+F12`) and Document
@@ -210,7 +217,9 @@ opens at once, also in another package or project; other results are listed
 in *Navigation*, where selecting one opens the file at that place. A result
 whose file was edited since it was found is marked outdated and does not
 open. rust-analyzer analyses with the features, target triple and environment
-of the active build configuration; switching it restarts rust-analyzer, which
+of the workspace project's active build configuration or Cargo defaults for
+a workspace opened only through files. Switching to a configuration with
+different analysis settings restarts the shared server, which
 gets the open files again with their unsaved text.
 
 Language help appears only when you ask for it from the Code menu. Complete
@@ -373,7 +382,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line, the line commands, Back and Forward and `open_source`. |
 | `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the Navigation view. |
-| `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo packages. |
+| `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo workspaces and standalone packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |
 | `plugins/ninja` | Bundled module: Ninja discovery, shared actions and a custom Clean action. |
 | `plugins/logs` | Bundled module: log sources, records table, filter, record detail. |

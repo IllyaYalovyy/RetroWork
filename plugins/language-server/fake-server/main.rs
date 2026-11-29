@@ -40,7 +40,8 @@
 //! - `--close-input-on-held`: after the first `fake/held`, replace this program
 //!   with one that reads nothing and never exits: the process keeps its id and
 //!   its output, and its input is closed;
-//! - `--pid-file FILE`: write the process id to FILE at start;
+//! - `--pid-file FILE`: check that any previous PID in FILE has been reaped,
+//!   then write this process's PID;
 //! - `--answers FILE`: the answers to navigation and assistance requests;
 //! - `--defer-answers`: hold those answers like `fake/held`;
 //! - `--diagnose`: publish diagnostics for every opened or changed text, with
@@ -239,6 +240,12 @@ fn main() {
         }
     }
     if let Some(path) = &options.pid_file {
+        if let Ok(previous) = std::fs::read_to_string(path) {
+            assert!(
+                !std::path::Path::new(&format!("/proc/{previous}")).exists(),
+                "previous server {previous} has not been reaped"
+            );
+        }
         std::fs::write(path, std::process::id().to_string()).unwrap();
     }
     let log = Log(options.log.as_ref().map(|path| {

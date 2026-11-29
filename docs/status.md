@@ -123,12 +123,20 @@ access.
 - Rust sources in Cargo projects are analysed by rust-analyzer through the
   Language Servers module (`plugins/language-server`), a reusable client built
   on `lsp-server` and `lsp-types`; `plugins/rust` holds all rust-analyzer
-  configuration. Servers start for the first document they handle, receive
+  configuration. One server starts at the Cargo workspace root for the first
+  Rust file and serves all open packages there. Standalone packages and
+  nested workspaces have separate servers. Servers receive
   the full text of every open, edited, renamed and closed document with
   growing versions, and are restarted from Tools > Restart Language Servers.
   Queues and waiting requests are bounded; crashes, start failures and stuck
   servers are reported with the reason and the way to recover. Build scripts,
   procedural macros and check-on-save are off.
+- Closing a workspace project stops and reaps its rust-analyzer while
+  keeping source tabs and unsaved text open. Reopening the project starts
+  the workspace server again with those edits. Each server uses one
+  workspace-root build configuration. Cargo resolves membership from the
+  manifests on file open. A failed lookup is reported in Output and
+  membership is not watched for changes while files remain open.
 - rust-analyzer's diagnostics are underlined in the editor and listed in
   Problems after the build's problems. Go to Definition (F12), Find
   References (Shift+F12) and Document Symbols (Ctrl+Shift+O) in the new Go
@@ -676,6 +684,13 @@ losing the latest text. `plugins/rust/tests/rust.rs` runs the real
 rust-analyzer: document symbols follow unsaved edits before and after a
 restart, nothing is saved, and after shutdown every process that ran in the
 package folder has ended, with rust-analyzer itself reaped by the application.
+The fixture workspace tests count actual server processes and verify
+cross-package definitions, references and rename. An unsaved signature
+change in the library produces a type error at its caller in another
+package, and restoring the signature clears the error. Another test
+closes and reopens it while a nested workspace and an excluded package stay
+open. The native lifecycle scenario opens files from two packages, restarts
+the shared server and closes the project using XTEST input.
 Headless and native UI tests are described in
 [testing.md](testing.md#language-servers-in-ui-tests). `rust-analyzer` is a
 build prerequisite. Coverage now includes `retrowork-language-server` and
@@ -1380,11 +1395,9 @@ prove semantic clarity.
   sandbox and cannot supply views.
 - Refresh and launch configuration UI remain future features. Document IDs identify one live
   platform lifetime; provider IDs do not yet define refresh reconciliation.
-- A dock cannot be dragged closed, tabs cannot be moved between docks, and the window size is not saved. Language features
-  that use the language server (diagnostics, completion, navigation, progress),
-  debugger and coverage UI are not implemented. Each
-  package of a Cargo workspace gets its own rust-analyzer, and each of them
-  loads the whole workspace.
+- A dock cannot be dragged closed, tabs cannot be moved between docks, and
+  the window size is not saved. Debugger, language-server progress and
+  coverage UI are not implemented.
 - Native UI tests exercise selected X11 workflows on Xwayland and Xvfb. They do not establish
   native Wayland, IME, accessibility, scaling or other-platform support. Declared
   observation checks cannot detect a renderer's undeclared interactive elements.

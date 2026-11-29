@@ -45,6 +45,7 @@ mod edits;
 mod files;
 mod found;
 mod navigation;
+mod roots;
 mod servers;
 mod text;
 
@@ -129,6 +130,10 @@ pub const COMMAND_CODE_ACTIONS: &str = "language-server.code-actions";
 /// it changed (Code > Undo Language Edit).
 pub const COMMAND_UNDO_EDIT: &str = "language-server.undo-edit";
 
+/// Resolves a workspace from a candidate folder on a background thread.
+pub type WorkspaceRoot =
+    fn(&Path, &retrowork_platform::task::Cancellation) -> Result<PathBuf, String>;
+
 /// How to run and configure a language server, registered by an adapter.
 pub struct ServerSpec {
     /// Shown to the user and unique among registered servers, such as
@@ -145,11 +150,14 @@ pub struct ServerSpec {
     /// a root folder. Called on the UI thread when the server starts and by
     /// [`LanguageServers::reconfigure`], so it must be cheap.
     pub initialization_options: Rc<dyn Fn(&Path) -> Value>,
-    /// The folder the server analyses for a file, such as its project root.
+    /// The file's candidate folder, or the server root without a resolver.
     /// `None` means no server handles the file. Called on the UI thread when a
     /// document first opens, so it may look at file metadata but must not
     /// read files.
     pub root: fn(&Path) -> Option<PathBuf>,
+    /// Resolves a candidate folder to the shared workspace root. Servers
+    /// with this resolver follow the open roots supplied by the adapter.
+    pub workspace_root: Option<WorkspaceRoot>,
     /// How long the server may take to answer `initialize`.
     pub start_timeout: Duration,
     /// Added to the error when the program cannot be started, such as how to

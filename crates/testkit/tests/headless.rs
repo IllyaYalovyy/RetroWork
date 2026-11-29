@@ -2068,6 +2068,7 @@ impl Module for MissingServer {
                 args: Vec::new(),
                 initialization_options: std::rc::Rc::new(|_| serde_json::Value::Null),
                 root: |file| file.parent().map(Path::to_path_buf),
+                workspace_root: None,
                 start_timeout: Duration::from_secs(5),
                 install_hint: "Install it first.".into(),
             },

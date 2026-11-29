@@ -432,6 +432,16 @@ field rather than a form. File reads and writes are bounded to 64 KiB and
 happen on the UI thread. Ninja has no build settings, so its projects have no
 configurations.
 
+## Cargo workspace roots for Rust analysis
+
+The Cargo adapter uses the existing Cargo executable with
+`locate-project --workspace --frozen`. Cargo applies its workspace member
+globs, exclusions, nested roots and `package.workspace` paths. The
+nearest manifest alone identifies a package, and `cargo metadata` returns
+package and target data the language server does not need for routing.
+The adapter reuses the platform's cancellable subprocess capture and
+process-group cleanup. This change adds no dependencies or tools.
+
 ## Resizable docks and the saved layout
 
 - **Resizing: the `resizable` module of gpui-component 0.10.** The left and

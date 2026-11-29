@@ -373,12 +373,24 @@ impl ProjectWorkspace {
     /// active one of the open project with the deepest root above `path`,
     /// with the environment values of this machine included.
     pub fn build_configuration_at(&self, path: &Path) -> Option<BuildConfiguration> {
+        self.build_configuration_in(|root| path.starts_with(root))
+    }
+
+    /// The active build configuration of the project at exactly this root.
+    /// A separate workspace inside an open project has its own configuration.
+    pub fn build_configuration_for_root(&self, root: &Path) -> Option<BuildConfiguration> {
+        self.build_configuration_in(|project| project == root)
+    }
+
+    fn build_configuration_in(
+        &self,
+        matches: impl Fn(&Path) -> bool,
+    ) -> Option<BuildConfiguration> {
         let state = self.state.borrow();
         let session = std::iter::once(&state.active)
             .chain(state.others.values())
             .filter(|session| {
-                (session.current.as_ref())
-                    .is_some_and(|current| path.starts_with(&current.project.root))
+                (session.current.as_ref()).is_some_and(|current| matches(&current.project.root))
             })
             .max_by_key(|session| {
                 session

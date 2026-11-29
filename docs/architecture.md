@@ -532,10 +532,25 @@ that the library ships are available.
 language-independent client. Adapter modules depend on it and register a
 `ServerSpec` with the `LanguageServers` service: name, language id, file
 extensions, program and arguments, initialization options, a root function,
-a start timeout and an install hint. `plugins/rust` is the Rust adapter; all
-rust-analyzer configuration lives there. It analyses a file with the nearest
-folder that has a `Cargo.toml` and turns off build scripts, procedural macros,
-cache priming and check-on-save, so opening a project never runs its code.
+an optional workspace resolver, a start timeout and an install hint.
+`plugins/rust` supplies the nearest `Cargo.toml` as the candidate. The
+resolver runs Cargo's offline workspace lookup on a worker, one candidate
+at a time. Its results are cached while their documents are open. A
+lookup is cancelled when its last document closes, and failed lookups
+are reported in Output. Reopening a file after closing the candidate's
+tabs retries discovery. Workspace membership is resolved on open and is
+not watched for manifest changes.
+
+The client keys servers by adapter and canonical workspace folder. Each
+workspace or standalone package has one server and one analysis
+configuration. A Rust server gets the configuration of the project at
+its exact root or Cargo defaults. The Rust adapter disables build
+scripts, procedural macros, cache priming and check-on-save.
+Closing a workspace project stops its server and retains the documents
+and their unsaved text. Analysis resumes on reopening the project. Once
+the retained tabs have all closed, a fresh file open can start analysis
+again, even if it arrived during shutdown. On restart or rapid reopening
+the client waits for the old process to be reaped before starting another.
 
 The protocol is not implemented here: `lsp-server` frames and serializes
 messages and `lsp-types` supplies their types. The client reads frames itself
@@ -693,9 +708,10 @@ server had that text); a result in one of them is judged by that record, so
 a target edited, saved, renamed or closed while the worker runs is
 outdated. When the worker is done, results are shown only if the search is
 the latest and the document asked about still has the revision and path it
-had. Unsaved edits unknown to the server happen across
-Cargo packages, which have one server each, so the greeter package's server
-knows the app package's `main.rs` only from disk.
+had. Packages of one Cargo workspace share the same server, so analysis
+can use unsaved text from any open package in that workspace. An open
+document served by another workspace can still contain edits unknown to
+the answering server.
 
 A result whose document changed, closed or never had the server's text is
 marked outdated and refused when selected. A result in a closed file is

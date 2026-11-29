@@ -22,6 +22,7 @@ use retrowork_platform::{
     core::COMMAND_CLEAR_OUTPUT,
     document_session::{DocumentSession, SourceEvent},
 };
+use retrowork_projects::{COMMAND_CLOSE, COMMAND_OPEN, ProjectWorkspace};
 use retrowork_rust::{RustModule, cargo_root, rust_analyzer};
 use serde_json::{Value, json};
 
@@ -86,6 +87,7 @@ fn platform() -> Platform {
     Platform::builder()
         .module(EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_cargo::CargoModule)
         .module(LanguageServerModule)
         .module(RustModule)
         .build()
@@ -149,14 +151,34 @@ fn symbols(platform: &mut Platform, id: DocumentId) -> Vec<String> {
 
 /// Processes whose working directory is `folder`.
 fn processes_in(folder: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
+    processes()
+        .filter(|process| fs::read_link(process.join("cwd")).is_ok_and(|cwd| cwd == folder))
+        .collect()
+}
+
+fn processes() -> impl Iterator<Item = PathBuf> {
+    fs::read_dir("/proc")
+        .unwrap()
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().parse::<u32>().is_ok())
-        .filter(|entry| fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd == folder))
         .map(|entry| entry.path())
+}
+
+/// Linux's process-group field follows the state and parent PID in /proc.
+fn in_process_group(process: &Path, group: &str) -> bool {
+    fs::read_to_string(process.join("stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, fields)| fields.split_whitespace().nth(2) == Some(group))
+    })
+}
+
+/// Counts server executables independently of the Language Servers view.
+fn rust_analyzers_in(folder: &Path) -> Vec<PathBuf> {
+    processes_in(folder)
+        .into_iter()
+        .filter(|process| {
+            fs::read_link(process.join("exe")).is_ok_and(|exe| exe.ends_with("rust-analyzer"))
+        })
         .collect()
 }
 
@@ -230,38 +252,106 @@ fn ended(process: &Path) -> bool {
     fields.first() == Some(&"Z") && fields.get(1) != Some(&own.as_str())
 }
 
-/// A workspace whose `app` package calls `greeter::greeting` and declares a
-/// module without a file.
+/// The workbench fixture with an unresolved module added to the app.
 fn workspace() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
-    let write = |path: &str, text: &str| {
-        let path = directory.path().join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    };
-    write(
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/workspace");
+    for file in [
+        ".retrowork/project.toml",
         "Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"greeter\"]\n",
-    );
-    let manifest = |name: &str, dependencies: &str| {
-        format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}"
-        )
-    };
-    write(
         "app/Cargo.toml",
-        &manifest("app", "greeter = { path = \"../greeter\" }\n"),
-    );
-    write(
         "app/src/main.rs",
-        "mod missing;\n\nfn main() {\n    println!(\"{}\", greeter::greeting(\"you\"));\n}\n",
-    );
-    write("greeter/Cargo.toml", &manifest("greeter", ""));
-    write(
+        "checks/Cargo.toml",
+        "checks/src/lib.rs",
+        "greeter/Cargo.toml",
         "greeter/src/lib.rs",
-        "pub fn greeting(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n",
-    );
+        "slow/Cargo.toml",
+        "slow/src/main.rs",
+    ] {
+        let path = directory.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(fixture.join(file), path).unwrap();
+    }
+    let main = directory.path().join("app/src/main.rs");
+    let text = fs::read_to_string(&main).unwrap();
+    fs::write(main, format!("mod missing;\n\n{text}")).unwrap();
     directory
+}
+
+fn open_project(platform: &mut Platform, root: &Path) {
+    platform
+        .execute(
+            &CommandId::literal(COMMAND_OPEN),
+            Some(&json!({ "directory": root })),
+        )
+        .unwrap();
+    settle(platform, "the project opens", |platform| {
+        platform
+            .services()
+            .get::<ProjectWorkspace>()
+            .unwrap()
+            .project()
+            .is_some_and(|project| project.root == root)
+    });
+}
+
+/// Waits until each root has one ready process and its expected documents.
+fn ready_roots(platform: &mut Platform, roots: &[(&Path, usize)]) {
+    settle(platform, "the workspace servers are ready", |platform| {
+        let servers = platform
+            .services()
+            .get::<LanguageServers>()
+            .unwrap()
+            .servers();
+        assert!(
+            servers
+                .iter()
+                .all(|server| !matches!(server.state, ServerState::Failed(_))),
+            "{servers:?}"
+        );
+        servers.len() == roots.len()
+            && roots.iter().all(|(root, documents)| {
+                servers.iter().any(|server| {
+                    server.root == *root
+                        && server.state == ServerState::Ready
+                        && server.documents == *documents
+                })
+            })
+    });
+    for (root, _) in roots {
+        assert_eq!(rust_analyzers_in(root).len(), 1, "{}", root.display());
+    }
+}
+
+#[test]
+fn reopening_a_file_retries_failed_workspace_discovery() {
+    let package = package();
+    let root = package.path().canonicalize().unwrap();
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, "[broken").unwrap();
+    let mut platform = platform();
+    let source = root.join("src/lib.rs");
+    let id = open(&mut platform, &source);
+    settle(
+        &mut platform,
+        "Cargo's lookup failure is reported",
+        |platform| {
+            platform
+                .shell()
+                .output()
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("Cannot locate the workspace"))
+        },
+    );
+    assert!(rust_analyzers_in(&root).is_empty());
+    assert!(state(&platform).is_none());
+
+    platform.close_document(id);
+    fs::write(manifest, original).unwrap();
+    open(&mut platform, &source);
+    ready_roots(&mut platform, &[(&root, 1)]);
 }
 
 fn active(platform: &Platform) -> (DocumentId, Option<DocumentSession>) {
@@ -316,6 +406,13 @@ fn rust_analyzer_diagnostics_and_navigation_cross_packages() {
         root.join("app/src/main.rs"),
         root.join("greeter/src/lib.rs"),
     );
+    let source = fs::read_to_string(&main).unwrap();
+    let body = source.strip_suffix("}\n").unwrap();
+    fs::write(
+        &main,
+        format!("{body}    let _ = greeter::greeting(\"RetroWork\");\n}}\n"),
+    )
+    .unwrap();
     let mut platform = platform();
     platform.shell_mut().open_document(
         DocumentKind::literal(DOCUMENT_SOURCE),
@@ -343,7 +440,7 @@ fn rust_analyzer_diagnostics_and_navigation_cross_packages() {
         },
     );
 
-    // `greeting` in `greeter::greeting("you")` on line 4.
+    // `greeting` in the call on line 4.
     let call = TextPoint::new(4, 30);
     search(&mut platform, id, COMMAND_DEFINITION, call, |platform| {
         platform.shell().documents().len() == 2
@@ -362,14 +459,9 @@ fn rust_analyzer_diagnostics_and_navigation_cross_packages() {
             _ => false,
         },
     );
-    settle(
-        &mut platform,
-        "the greeter package has its own server",
-        |platform| {
-            let servers = platform.services().get::<LanguageServers>().unwrap();
-            (servers.servers().iter()).any(|server| server.root == root.join("greeter"))
-        },
-    );
+    ready_roots(&mut platform, &[(&root, 2)]);
+    assert!(rust_analyzers_in(&root.join("app")).is_empty());
+    assert!(rust_analyzers_in(&root.join("greeter")).is_empty());
 
     // Listed paths start at the workspace, which holds both packages.
     let (lib_place, call_place) = ("greeter/src/lib.rs:1:8", "app/src/main.rs:4:29");
@@ -394,6 +486,150 @@ fn rust_analyzer_diagnostics_and_navigation_cross_packages() {
                 .iter()
                 .any(|row| row.starts_with("main | Function | "))
         },
+    );
+
+    let app = platform
+        .shell()
+        .document(id)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    let app_revision = app.revision();
+    let library = text(&platform, target);
+    let leader = rust_analyzers_in(&root);
+    let argument_mismatch = || {
+        app.diagnostics()
+            .iter()
+            .find(|diagnostic| {
+                diagnostic.severity == Severity::Error
+                    && diagnostic.source == "rust-analyzer"
+                    && diagnostic.message.contains("expected u32")
+                    && diagnostic.start.line == 5
+            })
+            .cloned()
+    };
+    assert!(argument_mismatch().is_none());
+    let edit_library = |platform: &mut Platform, text: String| {
+        platform
+            .view_event(
+                &ViewTarget::Document(target),
+                SourceEvent::Edited(text.into()).into(),
+            )
+            .unwrap();
+    };
+    edit_library(
+        &mut platform,
+        library.replacen(
+            "pub fn greeting(name: &str)",
+            "pub fn greeting(name: u32)",
+            1,
+        ),
+    );
+    settle(
+        &mut platform,
+        "the caller reports the changed argument type",
+        |_| argument_mismatch().is_some(),
+    );
+    let diagnostic = argument_mismatch().unwrap();
+    assert_eq!(
+        (diagnostic.start, diagnostic.end),
+        (TextPoint::new(5, 31), TextPoint::new(5, 42)),
+        "{}",
+        diagnostic.message
+    );
+    edit_library(&mut platform, library.clone());
+    settle(&mut platform, "the caller's diagnostic clears", |_| {
+        argument_mismatch().is_none()
+    });
+    assert_eq!(app.revision(), app_revision);
+    assert_eq!(fs::read_to_string(lib).unwrap(), library);
+    ready_roots(&mut platform, &[(&root, 2)]);
+    assert_eq!(rust_analyzers_in(&root), leader);
+}
+
+#[test]
+fn closing_a_workspace_reaps_its_server_and_reopening_restores_only_one() {
+    let workspace = workspace();
+    let root = workspace.path().canonicalize().unwrap();
+    let manifest = root.join("Cargo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        contents.replace(
+            "resolver = \"2\"",
+            "resolver = \"2\"\nexclude = [\"excluded\"]",
+        ),
+    )
+    .unwrap();
+    let standalone = root.join("excluded");
+    let nested_root = root.join("nested");
+    let nested = nested_root.join("member");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        nested_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (folder, name) in [(&standalone, "excluded"), (&nested, "nested-member")] {
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(
+            folder.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        fs::write(folder.join("src/lib.rs"), "pub fn independent() {}\n").unwrap();
+    }
+
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open(&mut platform, &nested.join("src/lib.rs"));
+    open(&mut platform, &standalone.join("src/lib.rs"));
+    open(&mut platform, &root.join("app/src/main.rs"));
+    let lib = open(&mut platform, &root.join("greeter/src/lib.rs"));
+    let others = [(&nested_root as &Path, 1), (&standalone as &Path, 1)];
+    let all = [(&root as &Path, 2), others[0], others[1]];
+    ready_roots(&mut platform, &all);
+    assert!(rust_analyzers_in(&nested).is_empty());
+    let leader = rust_analyzers_in(&root).pop().unwrap();
+    let group = leader.file_name().unwrap().to_str().unwrap();
+    let other_leaders = [
+        rust_analyzers_in(&nested_root),
+        rust_analyzers_in(&standalone),
+    ];
+    platform
+        .view_event(
+            &ViewTarget::Document(lib),
+            SourceEvent::Edited("pub fn unsaved() {}\n".into()).into(),
+        )
+        .unwrap();
+    platform
+        .execute(&CommandId::literal(COMMAND_CLOSE), None)
+        .unwrap();
+    ready_roots(&mut platform, &others);
+    settle(
+        &mut platform,
+        "the old workspace group stops and its leader is reaped",
+        |_| {
+            !leader.exists()
+                && processes()
+                    .filter(|process| in_process_group(process, group))
+                    .all(|process| ended(&process))
+        },
+    );
+    assert_eq!(platform.shell().documents().len(), 4);
+    assert!(rust_analyzers_in(&root).is_empty());
+    assert_eq!(text(&platform, lib), "pub fn unsaved() {}\n");
+
+    open_project(&mut platform, &root);
+    ready_roots(&mut platform, &all);
+    assert_eq!(symbols(&mut platform, lib), ["unsaved"]);
+    assert_eq!(
+        other_leaders,
+        [
+            rust_analyzers_in(&nested_root),
+            rust_analyzers_in(&standalone)
+        ]
     );
 }
 
@@ -436,7 +672,7 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
     let id = open(&mut platform, &root.join("app/src/main.rs"));
     ready(&mut platform);
 
-    // `greeting` in `greeter::greeting("you")` on line 4.
+    // `greeting` in the call on line 4.
     search(
         &mut platform,
         id,
@@ -464,7 +700,7 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
     );
     assert_eq!(
         text(&platform, id).lines().nth(3).unwrap().trim(),
-        "println!(\"{}\", greeter::greeting(\"you\"));"
+        "println!(\"{}\", greeter::greeting(\"RetroWork\"));"
     );
 
     // A half-typed name is completed only when the user picks it.
@@ -510,7 +746,7 @@ fn rust_analyzer_renames_across_open_packages_and_the_rename_is_undone_together(
     let mut platform = platform();
     let main = open(&mut platform, &root.join("app/src/main.rs"));
     let lib = open(&mut platform, &root.join("greeter/src/lib.rs"));
-    ready(&mut platform);
+    ready_roots(&mut platform, &[(&root, 2)]);
     let original = (text(&platform, main), text(&platform, lib));
     let renamed = |platform: &Platform| {
         text(platform, main).contains("salutation") && text(platform, lib).contains("salutation")
@@ -548,7 +784,7 @@ fn rust_analyzer_renames_across_open_packages_and_the_rename_is_undone_together(
         });
     }
     assert_eq!(text(&platform, main).matches("salutation").count(), 1);
-    assert_eq!(text(&platform, lib).matches("salutation").count(), 1);
+    assert_eq!(text(&platform, lib).matches("salutation").count(), 2);
 
     platform
         .execute(&CommandId::new(COMMAND_UNDO_EDIT).unwrap(), None)
