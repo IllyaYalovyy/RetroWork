@@ -96,8 +96,8 @@ own-save echo and stale observations) and the Projects plugin through real
 files. A headless test shows the conflict state in the editor while the buffer
 keeps its text. The native `external-changes-to-open-source` scenario edits,
 replaces and deletes the open file from outside the application while XTEST input
-drives the editor, menu and discard dialog. Its negative controls drop keyboard
-and pointer input and must fail.
+drives the editor, menu and discard dialog. Its native negative control drops pointer input while opening the source.
+The project-opening scenario separately checks dropped keyboard input.
 
 Rust highlighting tests check that the editor module names the language of
 `.rs` files and drops it after Save As to a `.txt` name, that the bundled
@@ -401,13 +401,11 @@ View > Command Palette…, typing in the search field and a click on it, `Up`,
 count of listed commands, that the palette replaces an open context menu, the
 first match with its menu path and shortcut,
 that commands run on the editor's selection and cursor, that a refused entry
-runs nothing, and which part has the keyboard after each close. Its negative
-controls (`dropped-keyboard-`, `dropped-typing-`, `dropped-pointer-` and
-`misaimed-pointer-in-the-command-palette`, 32 px) break input while rows are
-picked and must fail with a message naming the palette or the editor's
-selection. The evidence step checks and exports its checkpoints as
+runs nothing, and which part has the keyboard after each close. The native
+negative control aims 32 px below a palette row and must fail with a message
+naming the palette or the editor's selection. The evidence step checks and exports its checkpoints as
 `command-palette-*` files. A headless test runs the same workflow on a local
-file, another fails it with each of those faults, and a third checks that the
+file, another checks dropped keys, typing, clicks and misdirected clicks, and a third checks that the
 demo's every registered command is listed.
 
 The native `find-replace-and-go-to-line` scenario opens a source and operates
@@ -437,12 +435,10 @@ Go > Forward, checking the file, line and column each time, and sees each menu
 item disabled with its reason where there is nowhere to go. It closes a tab and
 returns to it, shortens a closed file so that a place in it lands at the end of
 the text, and removes a closed file so that its places are skipped with a
-message. Its negative controls (`dropped-keyboard-` and
-`dropped-pointer-walking-history`, and `misaimed-pointer-in-the-go-menu`,
-40 px) break input while the history is walked and must fail with a message
-naming the Go menu or the cursor position. The evidence step checks and exports
+message. The native negative control drops keyboard input during navigation and
+must fail with a message naming the Go menu or the cursor position. The evidence step checks and exports
 its checkpoints as `navigation-history-*` files. A headless test walks the
-same history and another fails it with each of those faults. The
+same history and another checks dropped keys, dropped clicks and clicks aimed 40 px too low. The
 diagnostics and navigation scenario also returns from a definition and from a
 listed result with `Alt+Left` and `Alt+Right`.
 
@@ -518,16 +514,26 @@ much of it was already in the directory, and the five largest files. Then shorte
 the list of scenarios under review or reduce screenshot size; do not raise the
 budget.
 
-The line gate measures platform, Projects, Cargo, Ninja, logs and log-stats
-with their own tests. It requires at least 90%; workbench, application and
-test-kit code are outside that measured scope.
+The full gate runs the unit and integration tests for platform, editor, Projects,
+file finder, Cargo, Ninja, language server, Rust, logs and log-stats under
+coverage once. The threshold is 90% of lines across those ten packages.
+Stable rustdoc runs their doctests separately. The remaining workspace packages
+run normally, including the headless UI suite.
+
+A focused native run exercises the selected scenario and its native fault
+controls and checks the scenario's checkpoints and every control's after
+checkpoint. With `--skip-negative-controls`, it still checks the scenario's
+checkpoints. The full gate runs focused checks for the native plugin view and
+session restore, including a session restore run with fault controls disabled.
+Each has a separate evidence directory. The headless suite covers additional dropped
+and misdirected input variants for docks, navigation history and the palette.
 
 ## Running
 
 ```sh
 cargo test --workspace                               # all cargo tests, including headless GPUI
 cargo run -p retrowork-testkit --bin retrowork-e2e                                # native suite with negative controls
-cargo run -p retrowork-testkit --bin retrowork-e2e -- --only filter-by-keyboard --skip-negative-controls
+cargo run -p retrowork-testkit --bin retrowork-e2e -- --only command-palette --artifacts target/e2e-palette
 cargo run -p retrowork-testkit --bin retrowork-e2e -- --list
 cargo test -p retrowork-testkit --test headless filter_by_keyboard
 ```

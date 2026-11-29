@@ -16,7 +16,7 @@ pub struct Persistence {
 }
 
 impl Persistence {
-    /// Waits for every writer's newest requested snapshot or one new failed attempt.
+    /// Waits for every writer's newest requested snapshot to be saved or attempted and refused.
     /// Never call this on the UI thread during normal interaction.
     pub fn flush(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
@@ -58,7 +58,7 @@ struct State<T> {
     desired: Option<(u64, T)>,
     saved: u64,
     attempts: u64,
-    error: Option<String>,
+    error: Option<(u64, String)>,
     retry_at: Instant,
     accepting: bool,
     stopping: bool,
@@ -149,7 +149,7 @@ impl<T: Clone + PartialEq + Send + 'static> Writer<T> {
                             }
                             Err(error) => {
                                 failures = (failures + 1).min(8);
-                                state.error = Some(error.to_string());
+                                state.error = Some((revision, error.to_string()));
                                 state.retry_at = Instant::now()
                                     + Duration::from_millis(100 * (1u64 << (failures - 1)));
                             }
@@ -183,23 +183,31 @@ impl<T: Clone + PartialEq + Send + 'static> Writer<T> {
     }
 
     pub(crate) fn error(&self) -> Option<String> {
-        self.shared.0.lock().unwrap().error.clone()
+        self.shared
+            .0
+            .lock()
+            .unwrap()
+            .error
+            .as_ref()
+            .map(|(_, error)| error.clone())
     }
 
-    /// Waits for the newest requested snapshot or one new failed attempt.
+    /// Waits for an attempt at the requested revision or a newer one that supersedes it.
     pub(crate) fn flush(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         let mut state = self.shared.0.lock().unwrap();
         let revision = state.desired.as_ref().map_or(0, |(revision, _)| *revision);
-        let attempts = state.attempts;
+        let mut attempts = state.attempts;
         state.retry_at = Instant::now();
         self.shared.1.notify_all();
         loop {
             if state.saved >= revision {
                 return Ok(());
             }
-            if state.attempts > attempts
-                && let Some(error) = &state.error
+            let completed = state.attempts > attempts;
+            if completed
+                && let Some((failed_revision, error)) = &state.error
+                && *failed_revision >= revision
             {
                 return Err(error.clone());
             }
@@ -209,6 +217,12 @@ impl<T: Clone + PartialEq + Send + 'static> Writer<T> {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err("timed out waiting for state persistence".into());
             };
+            if completed {
+                // The older write may have set a new delay while flush was waiting.
+                attempts = state.attempts;
+                state.retry_at = Instant::now();
+                self.shared.1.notify_all();
+            }
             state = self.shared.1.wait_timeout(state, remaining).unwrap().0;
         }
     }
@@ -328,6 +342,62 @@ mod tests {
         fail.store(false, Ordering::SeqCst);
         writer.flush(Duration::from_secs(2)).unwrap();
         assert_eq!(writer.error(), None);
+        writer.stop();
+    }
+
+    #[test]
+    fn flush_saves_the_latest_snapshot_despite_backoff_from_a_superseded_failure() {
+        let (started, starts) = mpsc::channel();
+        let (release, releases) = mpsc::channel();
+        let old = snapshot("old");
+        let writer = Writer::start(
+            "test-writer",
+            Duration::ZERO,
+            {
+                let old = old.clone();
+                move |state: &PersistedState| {
+                    if *state == old {
+                        started.send(()).unwrap();
+                        releases.recv().unwrap();
+                        Err(io::Error::other("old write failed"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            || {},
+        )
+        .unwrap();
+        writer.submit(old);
+        let flush_during_write = || {
+            // Release the write only after flush has captured its target revision.
+            let parked_until = Instant::now() + Duration::from_secs(60);
+            writer.shared.0.lock().unwrap().retry_at = parked_until;
+            std::thread::scope(|scope| {
+                let flushing = scope.spawn(|| writer.flush(Duration::from_secs(2)));
+                let (state, _) = writer
+                    .shared
+                    .1
+                    .wait_timeout_while(
+                        writer.shared.0.lock().unwrap(),
+                        Duration::from_secs(2),
+                        |state| state.retry_at == parked_until,
+                    )
+                    .unwrap();
+                assert_ne!(state.retry_at, parked_until);
+                drop(state);
+                release.send(()).unwrap();
+                flushing.join().unwrap()
+            })
+        };
+        for _ in 0..5 {
+            starts.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(flush_during_write(), Err("old write failed".into()));
+        }
+        // The sixth failure would put the writer to sleep for 3.2 seconds.
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.submit(snapshot("new"));
+        assert_eq!(flush_during_write(), Ok(()));
         writer.stop();
     }
 

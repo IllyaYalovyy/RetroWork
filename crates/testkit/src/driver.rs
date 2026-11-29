@@ -83,6 +83,11 @@ pub trait UiDriver {
     /// How long [`Ui::wait_for`] keeps observing before it gives up.
     fn patience(&self) -> Duration;
 
+    /// Resolves a longer wait requested for work such as compiling.
+    fn extended_patience(&self, limit: Duration) -> Duration {
+        self.patience().max(limit)
+    }
+
     /// Records evidence of the current state under `name`, if the driver can.
     fn checkpoint(&mut self, name: &str) -> Outcome {
         let _ = name;
@@ -153,14 +158,17 @@ impl<'a> Ui<'a> {
         limit: Duration,
         steps: impl FnOnce(&mut Self) -> Outcome<T>,
     ) -> Outcome<T> {
-        let previous = self.patience.replace(limit.max(self.driver.patience()));
+        let previous = self.patience.replace(limit);
         let result = steps(self);
         self.patience = previous;
         result
     }
 
     fn patience(&self) -> Duration {
-        self.patience.unwrap_or_else(|| self.driver.patience())
+        self.patience.map_or_else(
+            || self.driver.patience(),
+            |limit| self.driver.extended_patience(limit),
+        )
     }
 
     /// Observes until `condition` holds and returns that snapshot.

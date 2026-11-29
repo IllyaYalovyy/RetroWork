@@ -685,6 +685,10 @@ fn broken_keyboard_delivery_fails_the_keyboard_scenarios(cx: &mut TestAppContext
     for (scenario, expected) in [
         ("filter-by-keyboard", "`doc.filter` to have keyboard focus"),
         (
+            "project-open-and-browse",
+            "timed out waiting for `view.projects.tree.node.p1/unit:app` or an open failure",
+        ),
+        (
             "toolbar-and-shortcut-run-plugin-command",
             "`view.output.empty` to be present",
         ),
@@ -697,7 +701,10 @@ fn broken_keyboard_delivery_fails_the_keyboard_scenarios(cx: &mut TestAppContext
     ] {
         let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
         let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, patience);
+        let cargo_wait = Duration::from_secs(600);
+        assert_eq!(broken.extended_patience(cargo_wait), cargo_wait);
         expect_failure(run(scenario, &mut broken), expected);
+        assert_eq!(broken.extended_patience(cargo_wait), patience);
     }
 }
 
@@ -2706,6 +2713,26 @@ fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppCo
     let mut ui = Ui::new(&mut driver);
     ui.expect_text_contains("doc.source", "one two").unwrap();
     scenarios::find_and_replace_in_active_source(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn dropped_find_navigation_leaves_the_match_unchanged(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, "one two\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    scenarios::prepare_find_matches(&mut Ui::new(&mut driver)).unwrap();
+
+    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
+    expect_failure(
+        scenarios::step_through_matches(&mut Ui::new(&mut broken)),
+        "timed out waiting for `doc.find.count` to read \"2/7\"",
+    );
+
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.find.count", "1/7").unwrap();
+    scenarios::step_through_matches(&mut ui).unwrap();
 }
 
 /// A window with an editable source named `main.rs` in `folder`.

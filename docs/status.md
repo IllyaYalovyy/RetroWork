@@ -821,13 +821,10 @@ sees Copy refused with its reason by Enter and click and Clear Filter refused
 by Enter because no log is active, copies and pastes through the palette, moves the highlight
 with the arrow keys, runs rows by pointer, hides and shows the bottom dock,
 runs Go to Line, and clicks the search field, types a query without a match
-and closes by a click outside. Its negative controls
-`dropped-keyboard-in-the-command-palette`,
-`dropped-typing-in-the-command-palette`,
-`dropped-pointer-in-the-command-palette` and
-`misaimed-pointer-in-the-command-palette` break input while rows are picked
-and count only a failure that names the palette or the editor's selection. The
-same workflow runs headless with dropped and misaimed input. Platform tests
+and closes by a click outside. Its native negative control misaims the pointer
+while a row is picked and requires a failure naming the palette or the editor's
+selection. The headless workflow checks dropped chords, text and clicks as
+well as misaimed clicks. Platform tests
 cover what is listed and how queries match.
 
 ### Context menus

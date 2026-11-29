@@ -1121,16 +1121,26 @@ fn restored_text_keeps_its_original_copy_until_a_written_snapshot_holds_it() {
     let own = block_own_file(&fixture);
     platform.answer_recovery(true);
     assert_eq!(session(&platform, 0).text(), "recovered text");
-    let held = platform
-        .persistence()
-        .unwrap()
-        .flush(Duration::from_secs(5));
+    let persistence = platform.persistence().unwrap();
+    assert!(
+        persistence
+            .flush(Duration::from_secs(5))
+            .unwrap_err()
+            .contains("the previous file is unchanged")
+    );
     // The restored edits outgrow the limit before any snapshot with them is written.
     let document = platform.shell().documents()[0].id;
     let huge = "x".repeat(retrowork_platform::recovery::MAX_RECOVERY_BYTES);
     edit(&mut platform, document, &huge);
+    // Keep storage blocked until the writer has attempted the oversized revision.
+    // A retry of the earlier revision can still be in flight when the edit returns.
+    assert!(
+        persistence
+            .flush(Duration::from_secs(5))
+            .unwrap_err()
+            .contains("the previous file is unchanged")
+    );
     fs::remove_dir_all(&own).unwrap();
-    assert!(held.is_err(), "the first snapshot was not written");
     flush(&platform);
     assert!(
         output(&platform)
@@ -1138,6 +1148,7 @@ fn restored_text_keeps_its_original_copy_until_a_written_snapshot_holds_it() {
             .any(|line| line.contains("crash-recovery limit"))
     );
     terminate(platform);
+    wait_for_locks_released(&fixture);
 
     assert_eq!(
         fixture.stored(),

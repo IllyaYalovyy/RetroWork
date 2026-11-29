@@ -305,10 +305,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[
-    "rust-analyzer-lifecycle",
-    "rust-analyzer-diagnostics-and-navigation",
-];
+pub const UNDER_REVIEW: &[&str] = &["find-replace-and-go-to-line"];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -385,6 +382,44 @@ pub fn collect(
     }
 }
 
+/// Checks the required checkpoints and all controls in a focused run.
+pub fn check_focused(e2e: &Path, report: &Value, name: &str) -> Result<(), String> {
+    let mut problems = Vec::new();
+    let mut files = Vec::new();
+    let checkpoints = SUBJECTS
+        .iter()
+        .find(|subject| subject.scenario == name)
+        .map_or(&[][..], |subject| subject.checkpoints);
+    collect_scenario(
+        report,
+        e2e,
+        name,
+        checkpoints,
+        name,
+        &mut files,
+        &mut problems,
+    );
+    for control in report["negative_controls"].as_array().into_iter().flatten() {
+        if let Some(control_name) = control["name"].as_str() {
+            collect_control(
+                e2e,
+                control_name,
+                Some(control),
+                name,
+                &mut files,
+                &mut problems,
+            );
+        } else {
+            problems.push("the report contains a control without a name".to_owned());
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
 /// Requires the evidence of `subject` and adds its files to `files`.
 fn collect_subject(
     report: &Value,
@@ -393,12 +428,35 @@ fn collect_subject(
     files: &mut Vec<Export>,
     problems: &mut Vec<String>,
 ) {
-    let Subject {
-        scenario: name,
-        control: control_name,
-        checkpoints,
-        prefix,
-    } = subject;
+    collect_scenario(
+        report,
+        e2e,
+        subject.scenario,
+        subject.checkpoints,
+        subject.prefix,
+        files,
+        problems,
+    );
+    collect_control(
+        e2e,
+        subject.control,
+        named(&report["negative_controls"], subject.control),
+        subject.prefix,
+        files,
+        problems,
+    );
+}
+
+/// Requires the named checkpoints and checks every checkpoint the scenario recorded.
+fn collect_scenario(
+    report: &Value,
+    e2e: &Path,
+    name: &str,
+    checkpoints: &[&str],
+    prefix: &str,
+    files: &mut Vec<Export>,
+    problems: &mut Vec<String>,
+) {
     let scenario = named(&report["scenarios"], name);
     if scenario.and_then(|entry| entry["status"].as_str()) != Some("passed") {
         problems.push(format!("the report does not show {name} passed"));
@@ -407,7 +465,10 @@ fn collect_subject(
         .map(|names| names.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let folder = e2e.join(name);
-    for wanted in *checkpoints {
+    if checkpoints.is_empty() && !evidence.iter().any(|file| checkpoint(file).is_some()) {
+        problems.push(format!("the report names no checkpoints of {name}"));
+    }
+    for wanted in checkpoints {
         let listed = evidence
             .iter()
             .any(|name| checkpoint(name).is_some_and(|(_, checkpoint)| checkpoint == *wanted));
@@ -430,8 +491,17 @@ fn collect_subject(
             });
         }
     }
+}
 
-    let control = named(&report["negative_controls"], control_name);
+/// Requires a detected fault and the three files captured after it.
+fn collect_control(
+    e2e: &Path,
+    control_name: &str,
+    control: Option<&Value>,
+    prefix: &str,
+    files: &mut Vec<Export>,
+    problems: &mut Vec<String>,
+) {
     if control.and_then(|entry| entry["detected"].as_bool()) != Some(true) {
         problems.push(format!("the report does not show {control_name} detected"));
     }
@@ -724,6 +794,13 @@ mod tests {
         fs::write(path, path.to_string_lossy().as_bytes()).unwrap();
     }
 
+    fn write_checkpoint(folder: &Path, stem: &str) {
+        fs::create_dir_all(folder).unwrap();
+        for part in PARTS {
+            write(&folder.join(format!("{stem}.{part}")));
+        }
+    }
+
     /// A complete bundle as a passing gate leaves it.
     fn bundle() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
@@ -733,22 +810,17 @@ mod tests {
             let folder = e2e.join(subject.scenario);
             let control = e2e.join("negative-controls").join(subject.control);
             fs::create_dir_all(&folder).unwrap();
-            fs::create_dir_all(&control).unwrap();
             let mut evidence = vec![
                 "app.trace.json".to_owned(),
                 "system-picker-20.png".to_owned(),
             ];
             for (index, checkpoint) in subject.checkpoints.iter().enumerate() {
                 let stem = format!("{:02}-{checkpoint}", index + 2);
-                for part in PARTS {
-                    write(&folder.join(format!("{stem}.{part}")));
-                }
+                write_checkpoint(&folder, &stem);
                 evidence.push(format!("{stem}.png"));
             }
             write(&folder.join("system-picker-20.png"));
-            for part in PARTS {
-                write(&control.join(format!("01-after.{part}")));
-            }
+            write_checkpoint(&control, "01-after");
             scenarios.push(serde_json::json!({
                 "name": subject.scenario, "status": "passed", "evidence": evidence,
             }));
@@ -781,6 +853,68 @@ mod tests {
 
     fn check(directory: &tempfile::TempDir) -> Result<Vec<Export>, Vec<String>> {
         check_reviewing(directory, &all())
+    }
+
+    #[test]
+    fn focused_checks_require_each_session_faults_after_checkpoint() {
+        let directory = bundle();
+        let e2e = directory.path().join("e2e");
+        let mut report: Value =
+            serde_json::from_slice(&fs::read(e2e.join("report.json")).unwrap()).unwrap();
+        let scenario = "session-restore-across-restart";
+        let first = "dropped-pointer-reopening-a-recent-project";
+        let second = "misaimed-pointer-reopening-a-recent-project";
+        let positive = named(&report["scenarios"], scenario).unwrap().clone();
+        report["scenarios"] = serde_json::json!([positive]);
+        report["negative_controls"] = serde_json::json!([
+            {"name": first, "detected": true},
+            {"name": second, "detected": true},
+        ]);
+        let control = e2e.join("negative-controls").join(second);
+        write_checkpoint(&control, "02-after");
+        check_focused(&e2e, &report, scenario).unwrap();
+        let trace = control.join("02-after.trace.json");
+        fs::remove_file(&trace).unwrap();
+        let error = check_focused(&e2e, &report, scenario).unwrap_err();
+        assert!(error.contains(&trace.display().to_string()), "{error}");
+        write(&trace);
+        check_focused(&e2e, &report, scenario).unwrap();
+    }
+
+    #[test]
+    fn focused_checks_require_checkpoints_for_unlisted_scenarios() {
+        let directory = tempfile::tempdir().unwrap();
+        let e2e = directory.path();
+        let scenario = "native-plugin-view";
+        let folder = e2e.join(scenario);
+        write_checkpoint(&folder, "01-final");
+        write_checkpoint(&e2e.join("negative-controls/stale-pixels"), "02-after");
+        let mut report = serde_json::json!({
+            "scenarios": [{"name": scenario, "status": "passed", "evidence": ["01-final.png"]}],
+            "negative_controls": [{"name": "stale-pixels", "detected": true}],
+        });
+        check_focused(e2e, &report, scenario).unwrap();
+        fs::remove_file(folder.join("01-final.png")).unwrap();
+        let error = check_focused(e2e, &report, scenario).unwrap_err();
+        assert!(error.contains("01-final.png"), "{error}");
+        report["scenarios"][0]["evidence"] = serde_json::json!([]);
+        let error = check_focused(e2e, &report, scenario).unwrap_err();
+        assert!(error.contains("the report names no checkpoints"), "{error}");
+    }
+
+    #[test]
+    fn focused_checks_require_positive_evidence_when_controls_are_skipped() {
+        let directory = bundle();
+        let e2e = directory.path().join("e2e");
+        let subject = &SUBJECTS[0];
+        let mut report: Value =
+            serde_json::from_slice(&fs::read(e2e.join("report.json")).unwrap()).unwrap();
+        report["negative_controls"] = serde_json::json!([]);
+        check_focused(&e2e, &report, subject.scenario).unwrap();
+        let snapshot = format!("02-{}.snapshot.json", subject.checkpoints[0]);
+        fs::remove_file(e2e.join(subject.scenario).join(&snapshot)).unwrap();
+        let error = check_focused(&e2e, &report, subject.scenario).unwrap_err();
+        assert!(error.contains(&snapshot), "{error}");
     }
 
     /// The names of the regular files in `folder`, sorted.

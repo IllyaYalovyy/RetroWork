@@ -18,17 +18,22 @@ cd "$(dirname "$0")/.."
 # measurement that justifies the new value.
 readonly threshold=90
 
+covered=(retrowork-{platform,editor,logs,log-stats,projects,file-finder,cargo,ninja,language-server,rust})
+if [[ ${1:-} == --list-packages ]]; then
+    printf '%s\n' "${covered[@]}"
+    exit 0
+fi
+
 if ! cargo llvm-cov --version >/dev/null 2>&1; then
     echo "MISSING: cargo-llvm-cov, required for the line-coverage gate" >&2
     echo "         rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --locked" >&2
     exit 1
 fi
 
-readonly packages=(
-    -p retrowork-platform -p retrowork-editor -p retrowork-logs -p retrowork-log-stats
-    -p retrowork-projects -p retrowork-file-finder -p retrowork-cargo -p retrowork-ninja
-    -p retrowork-language-server -p retrowork-rust
-)
+packages=()
+for name in "${covered[@]}"; do
+    packages+=(-p "$name")
+done
 readonly excluded='plugins/language-server/fake-server/'
 
 mkdir -p target/coverage

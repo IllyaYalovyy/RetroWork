@@ -577,6 +577,12 @@ fn rust_analyzer_assistance(ui: &mut Ui<'_>) -> Outcome {
 ///   double-clicking it, types `(` right after the inserted name, and undoes
 ///   both.
 pub fn assist_rust(ui: &mut Ui<'_>) -> Outcome {
+    prepare_rust_assistance(ui)?;
+    request_rust_assistance(ui)
+}
+
+/// Places the caret on the workspace function whose documentation is requested.
+pub fn prepare_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
     ui.click(LANGUAGE_SERVERS_TAB)?;
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
         expect_rust_analyzer(ui, "Ready", "1", "0")
@@ -585,7 +591,11 @@ pub fn assist_rust(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(ASSISTANCE_TAB, true)?;
 
     // `greeting` in `greeter::greeting("RetroWork")` on line 2.
-    place_cursor(ui, 2, 30)?;
+    place_cursor(ui, 2, 30)
+}
+
+/// Requests documentation from the keyboard, then exercises the remaining assistance controls.
+pub fn request_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
     let documented = |snapshot: &UiSnapshot| {
         let lines = assistance(snapshot);
         lines.first() == Some(&"Documentation for `greeting`")
@@ -1388,11 +1398,29 @@ fn type_lines(ui: &mut Ui<'_>, lines: &[&str]) -> Outcome {
     ui.expect_text("doc.save-state", "Modified")
 }
 
-/// Replaces the active source's text with three short lines and saves it.
-pub fn prepare_find_source(ui: &mut Ui<'_>) -> Outcome {
+/// Saves a known source and opens Find from the Edit menu.
+fn open_find_with_sample_text(ui: &mut Ui<'_>) -> Outcome {
     type_lines(ui, &FIND_LINES)?;
     ui.press("ctrl-s")?;
-    ui.expect_text("doc.save-state", "Saved")
+    ui.expect_text("doc.save-state", "Saved")?;
+
+    ui.click("menu.edit")?;
+    ui.click("menu.edit.find")?;
+    ui.expect_focused("doc.find.query")?;
+    ui.expect_absent("doc.find.replacement")
+}
+
+/// Types the query and checks that the first of seven matches is current.
+fn find_red(ui: &mut Ui<'_>) -> Outcome {
+    ui.type_text("red")?;
+    ui.expect_text("doc.find.count", "1/7")
+}
+
+/// Establishes pointer focus before preparing the first match for a navigation fault.
+pub fn prepare_find_matches(ui: &mut Ui<'_>) -> Outcome {
+    open_find_with_sample_text(ui)?;
+    ui.click("doc.find.query")?;
+    find_red(ui)
 }
 
 /// With the find bar showing seven matches of `red` and the first current,
@@ -1434,15 +1462,8 @@ fn find_replace_and_go_to_line(ui: &mut Ui<'_>) -> Outcome {
 /// Runs the find, replace and go-to-line workflow in the active editable
 /// source, whose text it replaces and saves.
 pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
-    prepare_find_source(ui)?;
-
-    // Edit > Find, case-insensitive text: seven matches.
-    ui.click("menu.edit")?;
-    ui.click("menu.edit.find")?;
-    ui.expect_focused("doc.find.query")?;
-    ui.expect_absent("doc.find.replacement")?;
-    ui.type_text("red")?;
-    ui.expect_text("doc.find.count", "1/7")?;
+    open_find_with_sample_text(ui)?;
+    find_red(ui)?;
     step_through_matches(ui)?;
     ui.checkpoint("found-text")?;
     ui.press("escape")?;
@@ -2906,6 +2927,11 @@ fn configurations_dialog_controls(ui: &mut Ui<'_>) -> Outcome {
     ui.click("menu.file")?;
     ui.click("menu.file.open-project")?;
     type_project(ui, "workspace", "app")?;
+    edit_workspace_configurations(ui)
+}
+
+/// Opens the configurations dialog by keyboard and edits the open workspace.
+pub fn edit_workspace_configurations(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text(BUILD_SELECTOR, "Debug")?;
     let mark = ui.trace_mark()?;
     ui.press("alt-shift-f10")?;

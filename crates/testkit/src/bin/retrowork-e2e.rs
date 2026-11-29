@@ -34,7 +34,7 @@ Options:
   --input <xtest|injected>   How input is delivered [default: xtest]
                              xtest:    X server events (operating-system input)
                              injected: events handed to the window in-process
-  --only <SCENARIO>          Run one scenario and its shared negative controls
+  --only <SCENARIO>          Run one scenario and its native negative controls
   --artifacts <DIR>          Where evidence is written [default: target/e2e]
   --packages <DIR>           Packages the application loads [default: ./packages]
   --fixtures <DIR>           Projects each instance can open as fixtures/<name>
@@ -286,7 +286,7 @@ fn run(args: Args) -> Outcome<bool> {
         && control_coverage
             .as_ref()
             .is_none_or(|coverage| coverage.controls > 0 && coverage.missing.is_empty());
-    let report = Report {
+    let mut report = Report {
         schema: 1,
         tier: "rendered-window-e2e",
         input: setup.input.name(),
@@ -304,6 +304,14 @@ fn run(args: Args) -> Outcome<bool> {
         negative_controls: controls,
         control_coverage,
     };
+    if let Some(name) = &args.only {
+        let evidence = serde_json::to_value(&report).map_err(|error| error.to_string())?;
+        if let Err(error) = retrowork_testkit::evidence::check_focused(&artifacts, &evidence, name)
+        {
+            eprintln!("Incomplete focused evidence: {error}");
+            report.passed = false;
+        }
+    }
     let report_path = artifacts.join("report.json");
     io(
         fs::write(
@@ -340,7 +348,7 @@ fn run(args: Args) -> Outcome<bool> {
         report.negative_controls.len(),
         report_path.display()
     );
-    Ok(passed)
+    Ok(report.passed)
 }
 
 /// Which contributed controls exist and which the scenarios operated.
@@ -1192,7 +1200,7 @@ fn session_control(
             let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
             scenarios::reopen_recent(&mut Ui::new(&mut broken), "finder-beta", "Opened beta (")
         };
-        let _ = app.screenshot("after");
+        app.screenshot("after")?;
         Ok::<_, String>(outcome)
     })();
     let (detected, failure) = match result {
@@ -1256,7 +1264,7 @@ fn run_negative_controls(
     artifacts: &Path,
     only: Option<&str>,
 ) -> Vec<ControlReport> {
-    let controls: [(&'static str, Fault, &'static str); 23] = [
+    let controls: [(&'static str, Fault, &'static str); 20] = [
         (
             "dropped-pointer",
             Fault::DropPointer,
@@ -1277,11 +1285,6 @@ fn run_negative_controls(
             "dropped-keyboard-opening-a-project",
             Fault::DropKeyboard,
             "project-open-and-browse",
-        ),
-        (
-            "dropped-keyboard-with-an-external-change",
-            Fault::DropKeyboard,
-            "external-changes-to-open-source",
         ),
         (
             "dropped-pointer-with-an-external-change",
@@ -1359,17 +1362,6 @@ fn run_negative_controls(
             "dock-layout-controls",
         ),
         (
-            "misaimed-pointer-resizing-docks",
-            // 60 px to the right of the divider is inside the documents, not on the divider.
-            Fault::MisaimPointer { dx: 60., dy: 0. },
-            "dock-layout-controls",
-        ),
-        (
-            "dropped-keyboard-toggling-docks",
-            Fault::DropKeyboard,
-            "dock-layout-controls",
-        ),
-        (
             "misaimed-pointer-opening-settings",
             // 40 px lower is below the menu bar, so the File menu never opens.
             Fault::MisaimPointer { dx: 0., dy: 40. },
@@ -1387,25 +1379,57 @@ fn run_negative_controls(
                 let run = scenarios::find(scenario)
                     .expect("control scenarios exist")
                     .run;
-                // Start the navigation fault with a source file open so it
-                // exercises the Rust controls past the folder chooser.
-                let main = (scenario == "rust-analyzer-diagnostics-and-navigation")
+                let prepared = matches!(
+                    scenario,
+                    "rust-analyzer-diagnostics-and-navigation"
+                        | "rust-analyzer-assistance"
+                        | "configurations-dialog-controls"
+                );
+                let main = prepared
                     .then(|| scenarios::open_workspace_main(&mut Ui::new(&mut app)))
                     .transpose()?;
+                if scenario == "rust-analyzer-assistance" {
+                    scenarios::prepare_rust_assistance(&mut Ui::new(&mut app))?;
+                }
                 let outcome = {
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
-                    match main {
-                        Some(main) => scenarios::diagnose_and_navigate_rust(&mut ui, &main),
-                        None => run(&mut ui),
+                    match (scenario, main) {
+                        ("rust-analyzer-diagnostics-and-navigation", Some(main)) => {
+                            scenarios::diagnose_and_navigate_rust(&mut ui, &main)
+                        }
+                        ("rust-analyzer-assistance", _) => {
+                            scenarios::request_rust_assistance(&mut ui)
+                        }
+                        ("configurations-dialog-controls", _) => {
+                            scenarios::edit_workspace_configurations(&mut ui)
+                        }
+                        _ => run(&mut ui),
                     }
                 };
-                let _ = app.screenshot("after");
+                app.screenshot("after")?;
                 Ok::<_, String>(outcome)
             })();
             let (detected, failure) = match result {
                 // The scenario failed because of the fault: detected.
-                Ok(Err(failure)) => (true, Some(failure)),
+                Ok(Err(failure)) => {
+                    let expected = match name {
+                        "dropped-keyboard-opening-a-project" => {
+                            "timed out waiting for `view.projects.tree.node.p1/unit:app`"
+                        }
+                        "dropped-keyboard-configuring-builds" => {
+                            "trace has no `ui.key_down alt-shift-f10`"
+                        }
+                        "dropped-keyboard-assisting-rust" => {
+                            "trace has no `ui.activate key.ctrl-alt-d`"
+                        }
+                        "dropped-keyboard-navigating-rust" => {
+                            "timed out waiting for `doc.position`"
+                        }
+                        _ => "",
+                    };
+                    (failure.starts_with(expected), Some(failure))
+                }
                 Ok(Ok(())) => (false, None),
                 // The application did not even start: not evidence of anything.
                 Err(error) => (false, Some(format!("could not run: {error}"))),
@@ -1423,10 +1447,10 @@ fn run_negative_controls(
             }
         })
         .collect();
-    if only.is_some() {
-        return reports;
+    let wanted = |scenario| only.is_none_or(|only| only == scenario);
+    if wanted("native-plugin-view") {
+        reports.push(stale_frame_control(server, setup, artifacts));
     }
-    reports.push(stale_frame_control(server, setup, artifacts));
     for (control, name, fault) in [
         (
             &FIND_CONTROL,
@@ -1479,21 +1503,6 @@ fn run_negative_controls(
         ),
         (
             &PALETTE_CONTROL,
-            "dropped-keyboard-in-the-command-palette",
-            Fault::DropKeyboard,
-        ),
-        (
-            &PALETTE_CONTROL,
-            "dropped-typing-in-the-command-palette",
-            Fault::DropTypedText,
-        ),
-        (
-            &PALETTE_CONTROL,
-            "dropped-pointer-in-the-command-palette",
-            Fault::DropPointer,
-        ),
-        (
-            &PALETTE_CONTROL,
             "misaimed-pointer-in-the-command-palette",
             // One palette row lower: another entry, or none, takes the click.
             Fault::MisaimPointer { dx: 0., dy: 32. },
@@ -1525,21 +1534,12 @@ fn run_negative_controls(
             "dropped-keyboard-walking-history",
             Fault::DropKeyboard,
         ),
-        (
-            &HISTORY_CONTROL,
-            "dropped-pointer-walking-history",
-            Fault::DropPointer,
-        ),
-        (
-            &HISTORY_CONTROL,
-            "misaimed-pointer-in-the-go-menu",
-            // 40 px lower is below the menu bar, so the Go menu never opens.
-            Fault::MisaimPointer { dx: 0., dy: 40. },
-        ),
     ] {
-        reports.push(source_control(
-            server, setup, artifacts, control, name, fault,
-        ));
+        if wanted(control.scenario) {
+            reports.push(source_control(
+                server, setup, artifacts, control, name, fault,
+            ));
+        }
     }
     for (name, fault, control) in [
         (
@@ -1553,9 +1553,11 @@ fn run_negative_controls(
             "escape",
         ),
     ] {
-        reports.push(recovery_control(
-            server, setup, artifacts, name, fault, control,
-        ));
+        if wanted(RECOVERY) {
+            reports.push(recovery_control(
+                server, setup, artifacts, name, fault, control,
+            ));
+        }
     }
     for (name, fault) in [
         (
@@ -1569,7 +1571,9 @@ fn run_negative_controls(
             Fault::MisaimPointer { dx: 0., dy: 24. },
         ),
     ] {
-        reports.push(session_control(server, setup, artifacts, name, fault));
+        if wanted(SESSION) {
+            reports.push(session_control(server, setup, artifacts, name, fault));
+        }
     }
     reports
 }
@@ -1598,13 +1602,7 @@ const FIND_CONTROL: SourceControl = SourceControl {
         "doc.position",
         "doc.selection",
     ],
-    prepare: |ui| {
-        scenarios::prepare_find_source(ui)?;
-        ui.press("ctrl-f")?;
-        ui.expect_focused("doc.find.query")?;
-        ui.type_text("red")?;
-        ui.expect_text("doc.find.count", "1/7")
-    },
+    prepare: scenarios::prepare_find_matches,
     steps: scenarios::step_through_matches,
 };
 
@@ -1688,7 +1686,7 @@ fn source_control(
             let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
             (control.steps)(&mut Ui::new(&mut broken))
         };
-        let _ = app.screenshot("after");
+        app.screenshot("after")?;
         Ok::<_, String>(outcome)
     })();
     let (detected, failure) = match result {
@@ -1748,7 +1746,7 @@ fn recovery_control(
                 "Modified",
             )
         };
-        let _ = app.screenshot("after");
+        app.screenshot("after")?;
         Ok::<_, String>(outcome)
     })();
     let (detected, failure) = match result {

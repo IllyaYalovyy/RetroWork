@@ -28,6 +28,7 @@ pub enum Fault {
 pub struct Sabotage<'a> {
     inner: &'a mut dyn UiDriver,
     fault: Fault,
+    injected: bool,
     /// Negative controls are expected to time out; do not wait long for it.
     patience: Duration,
 }
@@ -39,8 +40,15 @@ impl<'a> Sabotage<'a> {
         Self {
             inner,
             fault,
+            injected: false,
             patience,
         }
+    }
+
+    /// Records that a fault actually changed an input event.
+    fn inject(&mut self) -> Outcome {
+        self.injected = true;
+        Ok(())
     }
 }
 
@@ -59,34 +67,43 @@ impl UiDriver for Sabotage<'_> {
 
     fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome {
         match self.fault {
-            Fault::DropPointer => Ok(()),
-            Fault::MisaimPointer { dx, dy } => self.inner.pointer_click(x + dx, y + dy, count),
+            Fault::DropPointer => self.inject(),
+            Fault::MisaimPointer { dx, dy } => {
+                self.injected = true;
+                self.inner.pointer_click(x + dx, y + dy, count)
+            }
             Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_click(x, y, count),
         }
     }
 
     fn pointer_right_click(&mut self, x: f32, y: f32) -> Outcome {
         match self.fault {
-            Fault::DropPointer => Ok(()),
-            Fault::MisaimPointer { dx, dy } => self.inner.pointer_right_click(x + dx, y + dy),
+            Fault::DropPointer => self.inject(),
+            Fault::MisaimPointer { dx, dy } => {
+                self.injected = true;
+                self.inner.pointer_right_click(x + dx, y + dy)
+            }
             Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_right_click(x, y),
         }
     }
 
     fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome {
         match self.fault {
-            Fault::DropPointer => Ok(()),
-            Fault::MisaimPointer { dx, dy } => self
-                .inner
-                .pointer_drag((from.0 + dx, from.1 + dy), (to.0 + dx, to.1 + dy)),
+            Fault::DropPointer => self.inject(),
+            Fault::MisaimPointer { dx, dy } => {
+                self.injected = true;
+                self.inner
+                    .pointer_drag((from.0 + dx, from.1 + dy), (to.0 + dx, to.1 + dy))
+            }
             Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_drag(from, to),
         }
     }
 
     fn pointer_scroll(&mut self, at: (f32, f32), notches: i32) -> Outcome {
         match self.fault {
-            Fault::DropPointer => Ok(()),
+            Fault::DropPointer => self.inject(),
             Fault::MisaimPointer { dx, dy } => {
+                self.injected = true;
                 self.inner.pointer_scroll((at.0 + dx, at.1 + dy), notches)
             }
             Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_scroll(at, notches),
@@ -95,28 +112,28 @@ impl UiDriver for Sabotage<'_> {
 
     fn key(&mut self, chord: &str) -> Outcome {
         match self.fault {
-            Fault::DropKeyboard => Ok(()),
+            Fault::DropKeyboard => self.inject(),
             _ => self.inner.key(chord),
         }
     }
 
     fn text(&mut self, text: &str) -> Outcome {
         match self.fault {
-            Fault::DropKeyboard | Fault::DropTypedText => Ok(()),
+            Fault::DropKeyboard | Fault::DropTypedText => self.inject(),
             _ => self.inner.text(text),
         }
     }
 
     fn choose_folder(&mut self, path: Option<&str>) -> Outcome {
         match self.fault {
-            Fault::DropKeyboard => Ok(()),
+            Fault::DropKeyboard => self.inject(),
             _ => self.inner.choose_folder(path),
         }
     }
 
     fn choose_save_path(&mut self, path: Option<&str>) -> Outcome {
         match self.fault {
-            Fault::DropKeyboard => Ok(()),
+            Fault::DropKeyboard => self.inject(),
             _ => self.inner.choose_save_path(path),
         }
     }
@@ -135,6 +152,14 @@ impl UiDriver for Sabotage<'_> {
 
     fn patience(&self) -> Duration {
         self.patience.min(self.inner.patience())
+    }
+
+    fn extended_patience(&self, limit: Duration) -> Duration {
+        if self.injected {
+            self.patience.min(self.inner.extended_patience(limit))
+        } else {
+            self.inner.extended_patience(limit)
+        }
     }
 
     fn checkpoint(&mut self, name: &str) -> Outcome {

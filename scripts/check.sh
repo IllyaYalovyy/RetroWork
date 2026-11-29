@@ -33,6 +33,41 @@ step() {
     printf '\n==> %s\n' "$*"
 }
 
+focused_native() {
+    local label=$1 scenario=$2 checkpoint=$3
+    shift 3
+    local directory="$PWD/target/e2e-$label"
+    # Cargo can fail before the runner gets a chance to clear its output.
+    if [[ -e "$directory" || -L "$directory" ]]; then
+        find "$directory" -depth -delete || return
+    fi
+    local -a command=(cargo run --locked -p retrowork-testkit --bin retrowork-e2e --
+        --input xtest --only "$scenario" --artifacts "$directory" "$@")
+    printf '+'
+    printf ' %q' "${command[@]}"
+    printf '\n'
+    local status=0
+    "${command[@]}" || status=$?
+    printf 'Focused native %s exit status: %s\n' "$label" "$status"
+
+    if [[ -n ${KTASK_ARTIFACT_DIR:-} ]]; then
+        local file
+        for file in "$directory/report.json" "$directory/$scenario/"*-"$checkpoint".*; do
+            [[ -f "$file" ]] || continue
+            cp -- "$file" "$KTASK_ARTIFACT_DIR/$label-${file##*/}"
+        done
+        for file in "$directory"/negative-controls/*/??-after.*; do
+            [[ -f "$file" ]] || continue
+            local control=${file%/*}
+            cp -- "$file" "$KTASK_ARTIFACT_DIR/$label-${control##*/}-${file##*/}"
+        done
+        if (( status != 0 )) && [[ -f "$directory/xwayland.log" ]]; then
+            cp -- "$directory/xwayland.log" "$KTASK_ARTIFACT_DIR/$label-xwayland.log"
+        fi
+    fi
+    return "$status"
+}
+
 step "Build prerequisites"
 bash scripts/prereqs.sh build
 
@@ -46,7 +81,20 @@ step "API documentation (rustdoc, warnings are errors)"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --quiet
 
 step "Unit, integration, headless GPUI and source-rule tests"
-cargo test --workspace --locked
+if [[ "$mode" = fast ]]; then
+    cargo test --workspace --locked
+else
+    # llvm-cov exercises the covered packages below. Stable rustdoc runs their doctests here.
+    exclude=()
+    covered=()
+    package_names=$(bash scripts/coverage.sh --list-packages)
+    for name in $package_names; do
+        exclude+=(--exclude "$name")
+        covered+=(-p "$name")
+    done
+    cargo test --workspace --locked "${exclude[@]}"
+    cargo test --doc --locked "${covered[@]}"
+fi
 
 if [ "$mode" = fast ]; then
     printf '\ncheck (fast): passed. Native UI and coverage gates were NOT run; performance is suspended; use `bash scripts/check.sh`.\n'
@@ -56,8 +104,13 @@ fi
 step "UI test prerequisites"
 bash scripts/prereqs.sh ui
 
-step "Native end-to-end tests: real executable, real window, XTEST input"
+step "Focused native tests: real executable, real window, XTEST input"
 cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-testkit
+focused_native focused-native-plugin-view native-plugin-view custom-control-updated
+focused_native focused-session-restore session-restore-across-restart restored
+focused_native focused-session-positive-only session-restore-across-restart restored --skip-negative-controls
+
+step "Native end-to-end tests: real executable, real window, XTEST input"
 cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --artifacts "$PWD/target/e2e"
 
 step "Line coverage (platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs, log-stats; at least 90%)"
