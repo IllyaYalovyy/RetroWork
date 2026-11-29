@@ -7,24 +7,24 @@
 use std::{
     io::{self, BufRead, BufReader, BufWriter, Read},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
+        mpsc::{self, SyncSender, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use lsp_server::{ErrorCode, Message, Notification, RequestId, Response};
 use lsp_types::{
-    DidChangeTextDocumentParams, DidOpenTextDocumentParams, MessageType, PublishDiagnosticsParams,
-    ShowMessageParams, TextDocumentContentChangeEvent, TextDocumentItem, Uri,
-    VersionedTextDocumentIdentifier,
+    DidChangeTextDocumentParams, DidOpenTextDocumentParams, MessageType, ProgressParams,
+    PublishDiagnosticsParams, ShowMessageParams, TextDocumentContentChangeEvent, TextDocumentItem,
+    Uri, VersionedTextDocumentIdentifier,
     notification::{
-        DidChangeTextDocument, DidOpenTextDocument, Exit, Notification as _, PublishDiagnostics,
-        ShowMessage,
+        DidChangeTextDocument, DidOpenTextDocument, Exit, LogMessage, LogTrace, Notification as _,
+        Progress, PublishDiagnostics, ShowMessage,
     },
-    request::{Request as _, Shutdown},
+    request::{Request as _, Shutdown, WorkDoneProgressCreate},
 };
 use retrowork_platform::task::{Process, ProcessSpec, TaskOutcome};
 use ropey::Rope;
@@ -109,11 +109,15 @@ pub(crate) enum Event {
     Diagnostics(PublishDiagnosticsParams),
     /// The writer caught up after the queue had been full.
     Drained,
-    /// The server did not answer `initialize` in time.
-    StartTimedOut,
+    /// The next request deadline elapsed.
+    Deadline,
+    /// A work-done progress update from the server.
+    Progress(ProgressParams),
+    /// A server log or trace message, cut before delivery.
+    Trace(String),
     /// The server's output ended and its process group was stopped. The text
     /// says how it ended, with its last error output.
-    Exited(String),
+    Exited { reason: String, stderr: Vec<String> },
 }
 
 /// Why [`Connection::send`] did not queue a message.
@@ -134,15 +138,12 @@ pub(crate) struct Connection {
     process: Process,
     /// Set when a message was refused because the queue was full.
     jammed: Arc<AtomicBool>,
-    /// Dropped when the server has started, which ends the start timer.
-    starting: Option<mpsc::Sender<()>>,
+    timer: Arc<Timer>,
 }
 
 impl Connection {
     /// Starts `spec`, queues `initialize` as its first message and starts the
-    /// threads that serve it. `deliver` is called on those threads. If the
-    /// server has not been marked [`Self::started`] after `timeout`,
-    /// [`Event::StartTimedOut`] is delivered.
+    /// threads that serve it. The timer wakes the UI at the initialization deadline.
     pub(crate) fn start(
         spec: &ProcessSpec,
         initialize: Message,
@@ -156,7 +157,8 @@ impl Connection {
             .expect("a new queue has room");
         let jammed = Arc::new(AtomicBool::new(false));
         let input_ended = Arc::new(Mutex::new(None));
-        let (starting, started) = mpsc::channel::<()>();
+        let timer = Arc::new(Timer::default());
+        timer.arm(Some(Instant::now() + timeout));
         let threads = [
             spawn("language-server-writer", {
                 let jammed = Arc::clone(&jammed);
@@ -189,18 +191,19 @@ impl Connection {
                     // The kill ended the error output; wait for it to be read,
                     // so the last line is not missed.
                     let stderr = process.stderr_tail(STOP_GRACE);
-                    deliver(Event::Exited(describe_end(
-                        stopped, outcome, input, &stderr,
-                    )));
+                    deliver(Event::Exited {
+                        reason: describe_end(stopped, outcome, input, &stderr),
+                        stderr,
+                    });
                 }
             }),
-            spawn("language-server-timer", move || {
-                if started.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
-                    deliver(Event::StartTimedOut);
-                }
+            spawn("language-server-timer", {
+                let timer = Arc::clone(&timer);
+                move || timer.run(|| deliver(Event::Deadline))
             }),
         ];
         if let Some(error) = threads.into_iter().find_map(Result::err) {
+            timer.close();
             process.kill();
             return Err(format!(
                 "cannot start a thread for `{}`: {error}",
@@ -211,13 +214,18 @@ impl Connection {
             sender: Some(sender),
             process,
             jammed,
-            starting: Some(starting),
+            timer,
         })
     }
 
-    /// Ends the start timer once the server has answered `initialize`.
-    pub(crate) fn started(&mut self) {
-        self.starting.take();
+    /// Schedules the earliest outstanding deadline, or parks the timer.
+    pub(crate) fn set_deadline(&self, deadline: Option<Instant>) {
+        self.timer.arm(deadline);
+    }
+
+    /// Copies the bounded error output read so far.
+    pub(crate) fn stderr(&self) -> Vec<String> {
+        self.process.stderr_snapshot()
     }
 
     /// Queues `message` without waiting. A full queue delivers
@@ -258,7 +266,53 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.timer.close();
         self.stop();
+    }
+}
+
+/// A single timer per process. Replacing its deadline does not queue work.
+#[derive(Default)]
+struct Timer {
+    state: Mutex<(Option<Instant>, bool)>,
+    changed: Condvar,
+}
+
+impl Timer {
+    fn arm(&self, deadline: Option<Instant>) {
+        lock(&self.state).0 = deadline;
+        self.changed.notify_one();
+    }
+
+    fn close(&self) {
+        lock(&self.state).1 = true;
+        self.changed.notify_one();
+    }
+
+    fn run(&self, expired: impl Fn()) {
+        let mut state = lock(&self.state);
+        while !state.1 {
+            match state.0 {
+                Some(deadline) if deadline <= Instant::now() => {
+                    state.0 = None;
+                    drop(state);
+                    expired();
+                    state = lock(&self.state);
+                }
+                Some(deadline) => {
+                    (state, _) = self
+                        .changed
+                        .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                None => {
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
     }
 }
 
@@ -315,12 +369,28 @@ fn read_messages(
             Ok(Some(Message::Response(response))) => deliver(Event::Response(response)),
             Ok(Some(Message::Request(request))) => {
                 let method = request.method;
-                let refusal = Response::new_err(
-                    request.id,
-                    ErrorCode::MethodNotFound as i32,
-                    format!("`{method}` is not supported by this client"),
-                );
-                if replies.try_send(Outgoing::Message(refusal.into())).is_err() {
+                let response = if method == WorkDoneProgressCreate::METHOD {
+                    match serde_json::from_value::<lsp_types::WorkDoneProgressCreateParams>(
+                        request.params,
+                    ) {
+                        Ok(_) => Response::new_ok(request.id, ()),
+                        Err(error) => Response::new_err(
+                            request.id,
+                            ErrorCode::InvalidParams as i32,
+                            error.to_string(),
+                        ),
+                    }
+                } else {
+                    Response::new_err(
+                        request.id,
+                        ErrorCode::MethodNotFound as i32,
+                        format!("`{method}` is not supported by this client"),
+                    )
+                };
+                if replies
+                    .try_send(Outgoing::Message(response.into()))
+                    .is_err()
+                {
                     return Some(format!(
                         "sent a `{method}` request whose answer did not fit in the full queue to it"
                     ));
@@ -344,18 +414,56 @@ fn notification_event(notification: Notification) -> Option<Event> {
         let params = notification.extract(PublishDiagnostics::METHOD).ok()?;
         return Some(Event::Diagnostics(params));
     }
-    let params = notification
-        .extract::<ShowMessageParams>(ShowMessage::METHOD)
-        .ok()?;
-    let error = match params.typ {
-        MessageType::ERROR => true,
-        MessageType::WARNING => false,
-        _ => return None,
+    if notification.method == Progress::METHOD {
+        let params: ProgressParams = notification.extract(Progress::METHOD).ok()?;
+        if matches!(&params.token, lsp_types::NumberOrString::String(token) if token.len() > 512) {
+            return None;
+        }
+        return Some(Event::Progress(params));
+    }
+    let trace = match notification.method.as_str() {
+        LogTrace::METHOD => {
+            notification
+                .extract::<lsp_types::LogTraceParams>(LogTrace::METHOD)
+                .ok()?
+                .message
+        }
+        LogMessage::METHOD => {
+            notification
+                .extract::<lsp_types::LogMessageParams>(LogMessage::METHOD)
+                .ok()?
+                .message
+        }
+        _ => {
+            let params = notification
+                .extract::<ShowMessageParams>(ShowMessage::METHOD)
+                .ok()?;
+            let error = match params.typ {
+                MessageType::ERROR => true,
+                MessageType::WARNING => false,
+                _ => return None,
+            };
+            return Some(Event::Message {
+                error,
+                text: short_text(&params.message),
+            });
+        }
     };
-    Some(Event::Message {
-        error,
-        text: params.message,
-    })
+    Some(Event::Trace(short_text(&trace)))
+}
+
+/// Display one line of server-supplied text with a fixed size bound.
+pub(crate) fn short_text(text: &str) -> String {
+    text.chars()
+        .take(512)
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
 /// Reads one framed message: headers, an empty line and a JSON body of

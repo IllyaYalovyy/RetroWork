@@ -301,7 +301,7 @@ impl Assist {
         let status = format!("{title}: asking about `{}`…", asked.word);
         let this = Rc::clone(self);
         let handle = (self.servers)
-            .request(
+            .request_with_loading(
                 cx.shell,
                 asked.spot.document,
                 action.method(),
@@ -319,13 +319,13 @@ impl Assist {
         &self,
         action: Action,
         asked: Asked,
-        result: Result<Value, RequestError>,
+        result: Result<crate::servers::Answered, RequestError>,
         cx: &mut CommandContext<'_>,
     ) {
         self.pending.take();
         let shown = result
             .map_err(|error| error.to_string())
-            .and_then(|value| self.present(action, asked, value, cx.shell));
+            .and_then(|answer| self.present(action, asked, answer, cx.shell));
         match shown {
             Ok(shown) => {
                 cx.shell.set_status(&shown.summary);
@@ -347,9 +347,15 @@ impl Assist {
         &self,
         action: Action,
         asked: Asked,
-        value: Value,
+        answer: crate::servers::Answered,
         shell: &mut Shell,
     ) -> Result<Shown, String> {
+        let crate::servers::Answered { value, loading } = answer;
+        let incomplete = || {
+            loading
+                .clone()
+                .map(|name| RequestError::Loading(name).to_string())
+        };
         let word = asked.word.clone();
         let spot = &asked.spot;
         let mut shown = Shown::default();
@@ -371,6 +377,11 @@ impl Assist {
                 };
                 shown.choices = choices;
                 let count = shown.choices.len();
+                if count == 0
+                    && let Some(message) = incomplete()
+                {
+                    return Err(message);
+                }
                 shown.summary = action.summary(count, &word);
                 if hidden > 0 {
                     shown
@@ -381,10 +392,17 @@ impl Assist {
                 return Ok(shown);
             }
             Action::Rename => {
-                let files = answers::rename(value)?.ok_or("there is nothing to rename here")?;
+                let files = answers::rename(value)?.ok_or_else(|| {
+                    incomplete().unwrap_or_else(|| "there is nothing to rename here".into())
+                })?;
                 let changed = self
                     .apply(&asked, &files, shell)
                     .map_err(|error| error.to_string())?;
+                if changed == 0
+                    && let Some(message) = incomplete()
+                {
+                    return Err(message);
+                }
                 shown.summary = match changed {
                     0 => format!("Renaming `{word}` changed nothing"),
                     changed => format!("{} in {}", action.summary(0, &word), files_text(changed)),
@@ -392,6 +410,11 @@ impl Assist {
                 return Ok(shown);
             }
         };
+        if count == 0
+            && let Some(message) = incomplete()
+        {
+            return Err(message);
+        }
         shown.summary = action.summary(count, &word);
         Ok(shown)
     }

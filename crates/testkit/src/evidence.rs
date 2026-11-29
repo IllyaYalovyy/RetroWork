@@ -298,6 +298,23 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "save-as-overwrite",
     },
+    Subject {
+        scenario: crate::scenarios::LANGUAGE_HEALTH,
+        control: "dropped-pointer-opening-language-server-log",
+        checkpoints: &[
+            "analysis-loading",
+            "project-server-log",
+            "analysis-failed",
+            "analysis-restarted",
+            "discovery-failed",
+            "build-failed",
+            "build-retried",
+            "workspace-lookup-failed",
+            "workspace-lookup-retried",
+            "final",
+        ],
+        prefix: "project-health",
+    },
 ];
 
 /// The scenarios of [`SUBJECTS`] whose files are exported for review.
@@ -305,7 +322,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &["find-replace-and-go-to-line"];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::LANGUAGE_HEALTH];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

@@ -11,9 +11,10 @@
 //! with a growing version after every change, and is told when documents
 //! close. Its messages travel through bounded queues on background threads,
 //! so a slow or stuck server never blocks the user interface. A server that
-//! crashes, refuses to start or does not answer in time is reported in the
-//! Output with the reason and stays stopped until the user restarts it with
-//! **Tools > Restart Language Servers**. The **Language Servers** view lists
+//! crashes or fails to initialize stays stopped until the user restarts it.
+//! An interactive timeout cancels the request and reports the reason. The
+//! user can retry on the same connection or use **Tools > Restart Language
+//! Servers**. The **Language Servers** view lists
 //! every server with its folder, state and number of documents; **Restart
 //! Language Server** in the context menu of a row restarts only that server.
 //!
@@ -45,6 +46,7 @@ mod edits;
 mod files;
 mod found;
 mod navigation;
+mod progress;
 mod roots;
 mod servers;
 mod text;
@@ -69,8 +71,8 @@ use serde_json::Value;
 
 pub use navigation::MAX_RESULTS;
 pub use servers::{
-    LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, RequestError, RequestHandle,
-    ServerState, ServerStatus,
+    LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, REQUEST_TIMEOUT, RequestError,
+    RequestHandle, ServerState, ServerStatus, WorkspaceFailure,
 };
 
 /// Module id that adapter modules depend on.
@@ -82,6 +84,12 @@ pub const COMMAND_RESTART: &str = "language-server.restart";
 /// Restarts only the server selected in the Language Servers view (Restart
 /// Language Server in the context menu of its row).
 pub const COMMAND_RESTART_SERVER: &str = "language-server.restart-server";
+
+/// Opens the active project's server log.
+pub const COMMAND_SHOW_LOG: &str = "language-server.show-log";
+
+/// Id of the Language Server Log view.
+pub const VIEW_LOG: &str = "language-server.log";
 
 /// Id of the Language Servers view in the bottom dock.
 pub const VIEW_SERVERS: &str = "language-server.servers";
@@ -192,6 +200,40 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.provide(Rc::clone(&servers))?;
     cx.manage(servers.clone());
     cx.observe_documents(servers.clone());
+    let status = Rc::clone(&servers);
+    cx.status_item(move |shell| status.status_text(shell));
+    cx.view(
+        ViewId::literal(VIEW_LOG),
+        "Language Server Log",
+        ViewLocation::Bottom,
+        66,
+        Rc::new(ServerLog(Rc::clone(&servers))),
+    )?;
+    let for_log = Rc::clone(&servers);
+    cx.register_command(
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_SHOW_LOG),
+            "Show Language Server Log",
+            |cx| {
+                cx.shell.show_view(ViewId::literal(VIEW_LOG));
+                Ok(())
+            },
+        )
+        .available_when(move |shell, _, _| {
+            for_log
+                .has_log(shell)
+                .then_some(())
+                .ok_or_else(|| "Open a source file served by the active project first".into())
+        }),
+    )?;
+    cx.menu_item(
+        MenuId::literal(MENU_TOOLS),
+        "show-language-server-log",
+        "Show Language Server Log",
+        CommandId::literal(COMMAND_SHOW_LOG),
+        None,
+        61,
+    )?;
     cx.view(
         ViewId::literal(VIEW_SERVERS),
         "Language Servers",
@@ -235,15 +277,20 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
             "Restart Language Server",
             move |cx| {
                 let server = chosen
-                    .current(&restarted)
+                    .resolve(&restarted, cx.args)
                     .ok_or_else(|| CommandError::failed(NO_SERVER_SELECTED))?;
-                restarted.restart(Some(&server), cx);
+                match server {
+                    RestartTarget::Server(server) => restarted.restart(Some(&server), cx),
+                    RestartTarget::Lookup { name, folder } => {
+                        restarted.retry_lookup(&name, &folder, cx)
+                    }
+                }
                 Ok(())
             },
         )
-        .available_when(move |_, _, _| {
+        .available_when(move |_, _, args| {
             shown
-                .current(&checked)
+                .resolve(&checked, args)
                 .map(drop)
                 .ok_or_else(|| NO_SERVER_SELECTED.into())
         }),
@@ -261,6 +308,14 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.observe_documents(navigation.clone());
     activate_navigation(cx, navigation)?;
     activate_assist(cx, Rc::new(Assist::new(servers)))
+}
+
+struct ServerLog(Rc<LanguageServers>);
+
+impl ViewProvider for ServerLog {
+    fn content(&self, shell: &Shell) -> ViewContent {
+        ViewContent::Text(self.0.log(shell))
+    }
 }
 
 /// Where this module's Go menu commands start in the editor's context menu, after
@@ -422,7 +477,34 @@ const NO_SERVER_SELECTED: &str = "Select a server in Language Servers";
 #[derive(Default)]
 struct SelectedServer(RefCell<Option<(String, PathBuf)>>);
 
+enum RestartTarget {
+    Server(ServerStatus),
+    Lookup { name: String, folder: PathBuf },
+}
+
 impl SelectedServer {
+    /// A recovery action can name its server without changing the selected row.
+    fn resolve(&self, servers: &LanguageServers, args: Option<&Value>) -> Option<RestartTarget> {
+        let Some(args) = args else {
+            return self.current(servers).map(RestartTarget::Server);
+        };
+        let name = args.get("name")?.as_str()?;
+        let root = Path::new(args.get("root")?.as_str()?);
+        if args.get("workspaceLookup").and_then(Value::as_bool) == Some(true) {
+            return servers
+                .has_failed_lookup(name, root)
+                .then(|| RestartTarget::Lookup {
+                    name: name.to_owned(),
+                    folder: root.to_owned(),
+                });
+        }
+        servers
+            .servers()
+            .into_iter()
+            .find(|server| server.is(name, root))
+            .map(RestartTarget::Server)
+    }
+
     /// The selected server and its row, if it is still listed.
     fn row(&self, servers: &LanguageServers) -> Option<(usize, ServerStatus)> {
         let selected = self.0.borrow();

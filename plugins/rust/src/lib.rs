@@ -117,6 +117,50 @@ impl Module for RustModule {
             rust_analyzer(move |root| projects.upgrade()?.build_configuration_for_root(root)),
         )?;
         let projects = Rc::downgrade(&workspace);
+        servers.register_project_names(cx, move || {
+            projects
+                .upgrade()
+                .map_or_else(Vec::new, |workspace| workspace.project_names())
+        })?;
+        let health = Rc::clone(&servers);
+        workspace.register_health(cx, move |root| {
+            health
+                .servers()
+                .into_iter()
+                .filter_map(|server| {
+                    if server.root != root {
+                        return None;
+                    }
+                    let retrowork_language_server::ServerState::Failed(reason) = server.state
+                    else {
+                        return None;
+                    };
+                    Some(retrowork_projects::ProjectIssue {
+                        component: format!("Language Server ({})", server.name),
+                        reason,
+                        action: "Restart Language Server".into(),
+                        command: retrowork_platform::CommandId::literal(
+                            retrowork_language_server::COMMAND_RESTART_SERVER,
+                        ),
+                        args: serde_json::json!({ "root": server.root, "name": server.name }),
+                    })
+                })
+                .chain(health.workspace_failures(root).into_iter().map(|failure| {
+                    let folder = failure.folder.strip_prefix(root).expect("lookup belongs to this project");
+                    let label = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+                    retrowork_projects::ProjectIssue {
+                        component: format!("Workspace Lookup ({}, {})", failure.name, label.display()),
+                        reason: failure.reason,
+                        action: "Retry Workspace Lookup".into(),
+                        command: retrowork_platform::CommandId::literal(
+                            retrowork_language_server::COMMAND_RESTART_SERVER,
+                        ),
+                        args: serde_json::json!({ "root": failure.folder, "name": failure.name, "workspaceLookup": true }),
+                    }
+                }))
+                .collect()
+        })?;
+        let projects = Rc::downgrade(&workspace);
         workspace.observe_configurations(
             cx,
             Rc::new(move |cx| {

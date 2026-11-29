@@ -131,12 +131,37 @@ access.
   Queues and waiting requests are bounded; crashes, start failures and stuck
   servers are reported with the reason and the way to recover. Build scripts,
   procedural macros and check-on-save are off.
+- The status bar shows the project name, startup and current server-reported
+  work, then returns to **Analysis ready** when the work completes. It shows
+  **Analysis unavailable** if the server fails. If the selected project's
+  workspace lookup fails, the status includes its failure alongside any active
+  work from another project. Empty navigation or assistance answers during
+  loading, including renames that change no files, say that results may be
+  incomplete.
+- **Project Health** lists discovery failures, language-server failures and
+  failed builds. A warning mark appears on the corresponding Projects node.
+  Double-click a Retry or Restart action to recover. Marks clear after
+  successful discovery or build, or when restarting the failed server.
+  The last ten distinct discovery failures and current project health are
+  kept for this application session.
+- **Tools > Show Language Server Log** opens the active project's server
+  stderr tail and a recent protocol trace. An interactive request that waits
+  eight seconds for an answer is cancelled. Server-reported work gives the
+  request a fixed thirty-second limit from when it was queued. Project Health
+  shows the timeout until a new action gets a reply or the server is restarted.
+  Results from a cancelled request or replaced process are discarded.
+  The native `language-server-progress-and-project-health` workflow covers
+  the log and the discovery, build, server and workspace lookup recovery actions. It uses a saved project that must be
+  reopened and a scripted server that can report progress and stop replying.
 - Closing a workspace project stops and reaps its rust-analyzer while
   keeping source tabs and unsaved text open. Reopening the project starts
   the workspace server again with those edits. Each server uses one
   workspace-root build configuration. Cargo resolves membership from the
-  manifests on file open. A failed lookup is reported in Output and
-  membership is not watched for changes while files remain open.
+  manifests on file open. Project Health shows a failed lookup for its owning
+  project. Retry Workspace Lookup reruns the resolver after a manifest repair.
+  Discovery failures use the folder's resolved identity where possible.
+  Retrying a refused import of an already configured folder opens it.
+  Membership is not watched for changes while files remain open.
 - rust-analyzer's diagnostics are underlined in the editor and listed in
   Problems after the build's problems. Go to Definition (F12), Find
   References (Shift+F12) and Document Symbols (Ctrl+Shift+O) in the new Go

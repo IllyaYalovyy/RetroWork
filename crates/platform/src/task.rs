@@ -587,6 +587,11 @@ impl Process {
         self.group.finish();
     }
 
+    /// Copies the error lines read so far without waiting for the stream to close.
+    pub fn stderr_snapshot(&self) -> Vec<String> {
+        self.stderr.read().0.iter().cloned().collect()
+    }
+
     /// The last lines the tool wrote to its error output, oldest first.
     ///
     /// The output is read on another thread, so this first waits up to

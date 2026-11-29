@@ -594,6 +594,36 @@ impl<'a> App<'a> {
         tag: &str,
         extra: &[&str],
     ) -> Outcome<Self> {
+        Self::launch_configured(server, setup, state_dir, evidence, tag, |command| {
+            command.args(extra);
+        })
+    }
+
+    /// Uses a fixture-local PATH prefix to run a deterministic language server.
+    pub fn launch_with_tool_path(
+        server: &'a XServer,
+        setup: &Setup,
+        state_dir: &Path,
+        evidence: &Path,
+        path: &Path,
+    ) -> Outcome<Self> {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = text(std::env::join_paths(
+            std::iter::once(path.to_owned()).chain(std::env::split_paths(&inherited)),
+        ))?;
+        Self::launch_configured(server, setup, state_dir, evidence, "app", |command| {
+            command.env("PATH", path);
+        })
+    }
+
+    fn launch_configured(
+        server: &'a XServer,
+        setup: &Setup,
+        state_dir: &Path,
+        evidence: &Path,
+        tag: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Outcome<Self> {
         text(fs::create_dir_all(evidence))?;
         let fixtures = evidence.join("fixtures");
         if !fixtures.exists() && setup.fixtures.is_dir() {
@@ -619,7 +649,6 @@ impl<'a> App<'a> {
             .arg(evidence.join(format!("{tag}.exit-report.json")))
             .arg("--window-size")
             .arg(format!("{}x{}", WINDOW_SIZE.0, WINDOW_SIZE.1))
-            .args(extra)
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
                 &server
@@ -648,6 +677,7 @@ impl<'a> App<'a> {
         for name in ISOLATED_CARGO_VARIABLES {
             command.env_remove(name);
         }
+        configure(&mut command);
         let spawned = Instant::now();
         let mut child = command
             .spawn()

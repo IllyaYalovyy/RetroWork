@@ -217,7 +217,7 @@ impl Navigation {
         let reply_subject = subject.clone();
         let handle = self
             .servers
-            .request(
+            .request_with_loading(
                 cx.shell,
                 document,
                 query.method(),
@@ -249,13 +249,21 @@ impl Navigation {
     fn answer(
         &self,
         answer: Answer,
-        result: Result<Value, RequestError>,
+        result: Result<crate::servers::Answered, RequestError>,
         cx: &mut CommandContext<'_>,
     ) {
         let title = answer.query.title();
         let places = result
             .map_err(|error| error.to_string())
-            .and_then(|value| answer.places(value));
+            .and_then(|result| {
+                let places = answer.places(result.value)?;
+                if let Some(name) = result.loading
+                    && places.is_empty()
+                {
+                    return Err(RequestError::Loading(name).to_string());
+                }
+                Ok(places)
+            });
         let places = match places {
             Ok(places) => places,
             Err(error) => {
@@ -839,7 +847,14 @@ mod tests {
             .inbox()
             .try_post(Box::new(move |cx| {
                 let navigation = cx.services.get::<Navigation>().unwrap();
-                navigation.answer(answer, Ok(value), cx);
+                navigation.answer(
+                    answer,
+                    Ok(crate::servers::Answered {
+                        value,
+                        loading: None,
+                    }),
+                    cx,
+                );
             }))
             .unwrap();
         platform.pump();

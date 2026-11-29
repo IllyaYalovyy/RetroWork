@@ -536,10 +536,12 @@ an optional workspace resolver, a start timeout and an install hint.
 `plugins/rust` supplies the nearest `Cargo.toml` as the candidate. The
 resolver runs Cargo's offline workspace lookup on a worker, one candidate
 at a time. Its results are cached while their documents are open. A
-lookup is cancelled when its last document closes, and failed lookups
-are reported in Output. Reopening a file after closing the candidate's
-tabs retries discovery. Workspace membership is resolved on open and is
-not watched for manifest changes.
+lookup is cancelled when its last document closes. Failed lookups retain
+the reason for Output and Project Health. The nearest open project owns
+a failed candidate under its root. Retry Workspace Lookup drops that
+candidate's cached error and queues it on the same worker. Reopening a file
+after closing the candidate's tabs also retries discovery. Workspace membership
+is resolved on open and is not watched for manifest changes.
 
 The client keys servers by adapter and canonical workspace folder. Each
 workspace or standalone package has one server and one analysis
@@ -551,6 +553,47 @@ and their unsaved text. Analysis resumes on reopening the project. Once
 the retained tabs have all closed, a fresh file open can start analysis
 again, even if it arrived during shutdown. On restart or rapid reopening
 the client waits for the old process to be reaped before starting another.
+
+The client advertises work-done progress support, accepts progress
+creation requests and tracks begin, report and end notifications per process.
+The status contribution prefers work from the active project and shows other
+active work when the selected project has no work to show. It also includes
+the selected project's workspace lookup failure when another project is
+working, and shows the failure alone after the work ends. The Rust adapter
+supplies project names and exposes server failures to Project Health through
+the Projects service. Progress ends on the matching token's end notification
+or when the process stops. The newest active operation is shown when progress
+overlaps. Clients can keep up to 64 active tokens per server. An empty answer
+sent for an action requested during loading is treated as incomplete.
+
+Each server connection has one timer for initialization and the earliest
+queued request deadline. Interactive requests expire after eight seconds, or
+after thirty seconds from queuing if they overlap server-reported work.
+Repeated progress reports cannot extend that deadline.
+Expiry removes only the expired requests and queues best-effort cancellation.
+An interactive timeout marks the server unhealthy and lets the user retry on
+the running connection or restart it. A successful reply to an interactive
+request queued after the timeout clears the mark. Diagnostic requests release
+their slots silently. A late reply cannot clear the mark or change a document.
+A new process gets a new generation and receives the current open text after
+initialization.
+
+Project Health keeps discovery failures separately from open sessions.
+The failed lookup uses the same canonical directory as a successful open
+when available, with an absolute retry path for missing folders. Retry respects
+the original Open or Import operation and uses Open when Import discovered
+an existing configuration or already published one. A retry replaces its
+original failure on another error and clears it on success, even when a
+restored symlink resolves to a different path. Build failures belong to the
+session that started the build. Run, Test and cancelled builds leave the
+previous finished build's health in place. The health entries are in memory.
+
+The language-server log view uses the active project and falls back to a
+standalone document's server when no project is selected. For each server it
+keeps the last 128 trace entries, each up to 512 characters, plus the existing
+20-line stderr tail. The trace contains lifecycle events, request methods and
+response IDs, work-done updates and server log messages. It stores no
+protocol payloads. A replacement process starts a fresh log.
 
 The protocol is not implemented here: `lsp-server` frames and serializes
 messages and `lsp-types` supplies their types. The client reads frames itself

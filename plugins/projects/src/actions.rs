@@ -70,16 +70,22 @@ impl ProjectWorkspace {
             None => Arguments::default(),
         };
         let scope = self.state.borrow().active.scope.clone();
-        self.launch(
-            action,
-            Launch {
-                scope,
-                base: arguments.clone(),
-                arguments,
-                run: None,
-            },
-            cx,
-        )
+        let launch = Launch {
+            scope,
+            base: arguments.clone(),
+            arguments,
+            run: None,
+        };
+        self.launch(action, launch, cx)
+    }
+
+    /// Runs a build on the saved scope using the configuration in effect now.
+    pub(super) fn build(
+        &self,
+        launch: Launch,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.launch(&ActionId::BUILD, launch, cx)
     }
 
     /// The action and launch that Run starts: the active run configuration
@@ -210,8 +216,24 @@ impl ProjectWorkspace {
         self.reload(cx);
         self.available_on(action, &launch.scope)
             .map_err(CommandError::Failed)?;
+        let result = self.spawn_action(action, &launch, cx);
+        if *action == ActionId::BUILD
+            && let Err(error) = &result
+        {
+            self.state.borrow_mut().active.build_failure = Some((launch, error.to_string()));
+        }
+        result
+    }
+
+    /// Plans and starts an admitted action using the current configuration.
+    fn spawn_action(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         let build = self
-            .configuration_for(&launch)
+            .configuration_for(launch)
             .map_err(CommandError::Failed)?;
         let (project, provider, directory, mut environment, local, warning, facts) = {
             let state = self.state.borrow();
@@ -276,6 +298,7 @@ impl ProjectWorkspace {
         spec.env.extend(environment);
         let target = Self::describe(&project, &launch.scope);
         let testing = *action == ActionId::TEST;
+        let build_launch = (*action == ActionId::BUILD).then(|| launch.clone());
 
         let generation = {
             let mut state = self.state.borrow_mut();
@@ -335,7 +358,7 @@ impl ProjectWorkspace {
                     generation,
                     format!("{} {target}", definition.title),
                     command_line.clone(),
-                    launch,
+                    launch.clone(),
                 ));
             }
         }
@@ -354,6 +377,7 @@ impl ProjectWorkspace {
             handle,
             action: definition,
             target,
+            build: build_launch,
         });
         Ok(())
     }
@@ -408,6 +432,22 @@ impl ProjectWorkspace {
                     duration,
                 };
                 let summary = summary(&result, &session.problems);
+                if let Some(launch) = running.build
+                    && result.outcome != TaskOutcome::Cancelled
+                {
+                    session.build_failure = (!result.outcome.succeeded()).then(|| {
+                        let mut reason = summary.clone();
+                        if let Some(error) = session
+                            .problems
+                            .iter()
+                            .find(|p| p.severity == Severity::Error)
+                        {
+                            reason.push_str(" · ");
+                            reason.extend(error.message.chars().take(512));
+                        }
+                        (launch, reason)
+                    });
+                }
                 cx.shell.trace_mut().record("task.finished", &summary);
                 if is_active {
                     cx.shell.set_status(summary);

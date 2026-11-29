@@ -369,6 +369,8 @@ impl fmt::Display for KeyChord {
     }
 }
 
+pub(crate) type StatusItem = Rc<dyn Fn(&Shell) -> Option<String>>;
+
 /// Everything active modules have contributed.
 #[derive(Default)]
 pub struct Contributions {
@@ -381,6 +383,7 @@ pub struct Contributions {
     pub(crate) views: Vec<(ViewSpec, Rc<dyn ViewProvider>)>,
     pub(crate) document_factories: BTreeMap<DocumentKind, (ModuleId, Rc<dyn DocumentFactory>)>,
     pub(crate) extension_points: BTreeMap<String, (ModuleId, ExtensionPointHandler)>,
+    pub(crate) status_items: Vec<StatusItem>,
     pub(crate) document_observers: Vec<(ModuleId, Rc<dyn DocumentObserver>)>,
     pub(crate) session_states: BTreeMap<ModuleId, Rc<dyn SessionState>>,
 }
@@ -494,6 +497,11 @@ impl Contributions {
             .find(|spec| &spec.id == id)
     }
 
+    /// Text supplied by active modules for the status bar, in activation order.
+    pub fn status_items<'a>(&'a self, shell: &'a Shell) -> impl Iterator<Item = String> + 'a {
+        self.status_items.iter().filter_map(move |item| item(shell))
+    }
+
     /// Moves everything from `staged` into `self`. The caller has already
     /// checked for conflicts.
     pub(crate) fn merge(&mut self, staged: Contributions) {
@@ -506,6 +514,7 @@ impl Contributions {
         self.views.extend(staged.views);
         self.document_factories.extend(staged.document_factories);
         self.extension_points.extend(staged.extension_points);
+        self.status_items.extend(staged.status_items);
         self.document_observers.extend(staged.document_observers);
         self.session_states.extend(staged.session_states);
     }

@@ -707,3 +707,14 @@ with what was reused:
   requires no-replace rename or hard-link support on Unix. Exclusive creation
   lets Save As and recovery copies use ordinary file creation. The entry is
   visible during the write and may contain partial data on failure.
+
+
+## Language-server progress and health tests
+
+Use the existing LSP types for work-done notifications, the platform
+process stderr tail for the log, and the existing XTEST window harness for
+the health workflow. That workflow uses the repository's scripted language
+server on its private executable search path to control progress, cancellation
+and timeouts. Real rust-analyzer depends on the timing and contents of its
+workspace and cannot reliably produce those states on demand. This adds no
+library or external tool.

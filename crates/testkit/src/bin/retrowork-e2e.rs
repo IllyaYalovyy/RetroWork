@@ -456,6 +456,51 @@ fn finish(
     }
 }
 
+/// Only the health scenario substitutes a scripted server in the application's PATH.
+fn launch_shared_app<'a>(
+    server: &'a XServer,
+    setup: &Setup,
+    directory: &Path,
+    scenario: &str,
+) -> Outcome<App<'a>> {
+    let state = directory.join("state");
+    if scenario != scenarios::LANGUAGE_HEALTH {
+        return App::launch(server, setup, &state, directory, "app");
+    }
+    let fake = setup.demo.with_file_name("retrowork-fake-language-server");
+    if !fake.is_file() {
+        return Err(format!(
+            "Build {} with cargo build -p retrowork-language-server --bin retrowork-fake-language-server",
+            fake.display(),
+        ));
+    }
+    let workspace = directory.join("fixtures/workspace");
+    let repairable = directory.join("fixtures/repairable");
+    // Reopen a saved workspace and a second project whose directory has moved.
+    // All interactions with the resulting health entries use the real window.
+    io(
+        retrowork_platform::StateStore::new(state.join("state.json")).save(&serde_json::json!({
+            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
+            "active_views": { "left": "projects.tree" },
+            "modules": { "retrowork.projects": {
+                "open": [{ "root": workspace }, { "root": repairable }],
+                "active": workspace,
+            }},
+        })),
+        "seed the saved project session",
+    )?;
+    let tools = directory.join("tools");
+    io(
+        fs::create_dir_all(&tools),
+        "create the fixture's tool directory",
+    )?;
+    io(
+        std::os::unix::fs::symlink(fake, tools.join("rust-analyzer")),
+        "link the fake server",
+    )?;
+    App::launch_with_tool_path(server, setup, &state, directory, &tools)
+}
+
 fn run_shared(
     server: &XServer,
     setup: &Setup,
@@ -467,7 +512,7 @@ fn run_shared(
     let directory = artifacts.join(scenario.name);
     let mut evidence = Vec::new();
     let outcome = (|| {
-        let mut app = App::launch(server, setup, &directory.join("state"), &directory, "app")?;
+        let mut app = launch_shared_app(server, setup, &directory, scenario.name)?;
         println!("       started in {:.1?}", app.startup);
         let outcome = (scenario.run)(&mut Ui::new(&mut app));
         // Evidence of the final state, pass or fail.
@@ -1453,6 +1498,11 @@ fn run_negative_controls(
     }
     for (control, name, fault) in [
         (
+            &LANGUAGE_HEALTH_CONTROL,
+            "dropped-pointer-opening-language-server-log",
+            Fault::DropPointer,
+        ),
+        (
             &FIND_CONTROL,
             "dropped-keyboard-finding-and-replacing",
             Fault::DropKeyboard,
@@ -1662,6 +1712,14 @@ const OVERWRITE_KEY_CONTROL: SourceControl = SourceControl {
     steps: scenarios::escape_the_replace_question,
 };
 
+/// Drops the click on the log command after Tools is open.
+const LANGUAGE_HEALTH_CONTROL: SourceControl = SourceControl {
+    scenario: scenarios::LANGUAGE_HEALTH,
+    named: &["dock.bottom.tab.language-server.log"],
+    prepare: scenarios::open_tools_during_analysis,
+    steps: scenarios::open_language_server_log,
+};
+
 /// Opens a source, prepares it with working input, then runs the control's
 /// steps with broken input. Only a failure that names one of the control's
 /// parts counts.
@@ -1676,10 +1734,14 @@ fn source_control(
     let scenario = control.scenario;
     let directory = artifacts.join("negative-controls").join(name);
     let result = (|| {
-        let mut app = App::launch(server, setup, &directory.join("state"), &directory, "app")?;
+        let mut app = launch_shared_app(server, setup, &directory, scenario)?;
         {
             let mut ui = Ui::new(&mut app);
-            scenarios::open_workspace_main(&mut ui)?;
+            if scenario == scenarios::LANGUAGE_HEALTH {
+                scenarios::open_health_main(&mut ui)?;
+            } else {
+                scenarios::open_workspace_main(&mut ui)?;
+            }
             (control.prepare)(&mut ui)?;
         }
         let outcome = {

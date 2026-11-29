@@ -693,14 +693,8 @@ fn requests_are_refused_with_a_reason() {
     );
     let id = open(&mut platform, &project.file("main.fake"));
     let refused = request(&platform, id, "fake/echo", "early", &replies).unwrap_err();
-    assert_eq!(
-        refused,
-        RequestError::NotReady {
-            name: "fake".into(),
-            state: "Starting".into()
-        }
-    );
-    assert_eq!(refused.to_string(), "fake is not ready: Starting");
+    assert_eq!(refused, RequestError::Loading("fake".into()));
+    assert!(refused.to_string().contains("results may be incomplete"));
 
     let mut platform = project.platform(&["--no-sync"]);
     let id = open_ready(&mut platform, &project);
@@ -831,13 +825,20 @@ fn a_crashed_server_ends_its_requests_and_starts_again_with_current_text() {
     assert!(output(&platform).contains(&message));
     assert_eq!(
         replies.borrow()[0],
-        ("held".to_owned(), Err(RequestError::Stopped(message)))
+        (
+            "held".to_owned(),
+            Err(RequestError::Stopped(format!(
+                "fake {reason}. Use Tools > Restart Language Servers to start it again."
+            )))
+        )
     );
     assert_eq!(
         request(&platform, id, "fake/echo", "after", &replies)
             .unwrap_err()
             .to_string(),
-        format!("fake is not ready: Failed: {reason}")
+        format!(
+            "fake is not ready: Failed: {reason}. Use Tools > Restart Language Servers to start it again."
+        )
     );
 
     execute(&mut platform, COMMAND_RESTART);
@@ -1096,10 +1097,8 @@ fn a_server_request_that_cannot_be_answered_ends_the_connection() {
     let reason = "stopped unexpectedly: sent a `workspace/configuration` request whose answer \
                   did not fit in the full queue to it and was stopped";
     assert_eq!(state(&platform), Some(ServerState::Failed(reason.into())));
-    let message = format!(
-        "fake for {} {reason}. Use Tools > Restart Language Servers to start it again.",
-        project.root().display()
-    );
+    let advice = format!("{reason}. Use Tools > Restart Language Servers to start it again.");
+    let message = format!("fake for {} {advice}", project.root().display());
     assert!(
         output(&platform).contains(&message),
         "{}",
@@ -1107,7 +1106,10 @@ fn a_server_request_that_cannot_be_answered_ends_the_connection() {
     );
     assert_eq!(
         *replies.borrow(),
-        [("held".to_owned(), Err(RequestError::Stopped(message)))]
+        [(
+            "held".to_owned(),
+            Err(RequestError::Stopped(format!("fake {advice}")))
+        )]
     );
 }
 
@@ -1168,10 +1170,8 @@ fn a_server_that_closes_its_input_is_stopped_and_ends_its_requests_once() {
     let reason =
         "stopped unexpectedly: closed its input (Broken pipe (os error 32)) and was stopped";
     assert_eq!(state(&platform), Some(ServerState::Failed(reason.into())));
-    let message = format!(
-        "fake for {} {reason}. Use Tools > Restart Language Servers to start it again.",
-        project.root().display()
-    );
+    let advice = format!("{reason}. Use Tools > Restart Language Servers to start it again.");
+    let message = format!("fake for {} {advice}", project.root().display());
     assert!(
         output(&platform).contains(&message),
         "{}",
@@ -1183,7 +1183,10 @@ fn a_server_that_closes_its_input_is_stopped_and_ends_its_requests_once() {
     platform.pump();
     assert_eq!(
         *replies.borrow(),
-        [("held".to_owned(), Err(RequestError::Stopped(message)))],
+        [(
+            "held".to_owned(),
+            Err(RequestError::Stopped(format!("fake {advice}")))
+        )],
         "the waiting request ended exactly once"
     );
 }
@@ -1686,7 +1689,7 @@ fn searches_need_a_ready_server_and_report_invalid_answers() {
     open(&mut platform, &starting.file("main.fake"));
     assert_eq!(
         platform.command_disabled_reason(&definition, None),
-        Some("fake is not ready: Starting".into())
+        Some(RequestError::Loading("fake".into()).to_string())
     );
 }
 
@@ -1855,7 +1858,7 @@ fn diagnostics_of_an_older_version_never_reach_the_editor_or_problems() {
 #[test]
 fn a_server_that_offers_pulls_is_asked_for_current_diagnostics_after_older_ones() {
     let project = Project::new();
-    let mut platform = platform_with_problems(&project, &["--pull"]);
+    let mut platform = platform_with_problems(&project, &["--pull", "--progress-until", "loaded"]);
     let id = open_ready(&mut platform, &project);
     edit(&mut platform, id, "a bad line");
     settle_log(&mut platform, &project, "version 2", |log| {
@@ -1883,6 +1886,25 @@ fn a_server_that_offers_pulls_is_asked_for_current_diagnostics_after_older_ones(
         pulls[0]["params"]["textDocument"]["uri"],
         project.uri("main.fake")
     );
+    settle(&mut platform, "indexing is visible", |platform| {
+        platform
+            .contributions()
+            .status_items(platform.shell())
+            .any(|status| status.contains("Indexing"))
+    });
+    edit(&mut platform, id, "a clean line");
+    assert_eq!(problems(&platform), ["`bad` found"]);
+    publish(
+        &mut platform,
+        id,
+        diagnostic_params(&project, 2, "about version 2"),
+    );
+    settle(
+        &mut platform,
+        "the empty full report clears diagnostics",
+        |platform| shown(platform, id).is_empty() && problems(platform).is_empty(),
+    );
+    assert_eq!(project.received_of("textDocument/diagnostic").len(), 2);
 }
 
 #[test]
@@ -2799,4 +2821,438 @@ fn a_server_row_restarts_only_its_server_and_follows_it_in_the_list() {
     assert_eq!(replies.borrow()[0].1, Err(RequestError::Outdated));
     // The selection stays on its server.
     assert_eq!(table(&platform).selected, Some(row));
+}
+
+#[test]
+fn progress_names_the_project_and_empty_answers_during_work_are_incomplete() {
+    let project = Project::new();
+    let mut flags = answering(
+        &project,
+        &json!({
+            "textDocument/hover": { "contents": { "kind": "markdown", "value": "" } },
+        }),
+    );
+    flags.extend(["--progress-until".into(), "loaded".into()]);
+    let mut platform = platform_with_flags(&project, &flags);
+    let id = open_ready(&mut platform, &project);
+    let status = |platform: &Platform| {
+        platform
+            .contributions()
+            .status_items(platform.shell())
+            .next()
+    };
+    settle(&mut platform, "the progress report", |platform| {
+        status(platform).as_deref() == Some("project: Indexing 42% · workspace crates")
+    });
+    execute(&mut platform, COMMAND_DEFINITION);
+    settle(&mut platform, "the incomplete answer", |platform| {
+        platform
+            .shell()
+            .status()
+            .contains("results may be incomplete")
+    });
+    assert_eq!(revealed(&platform, id), None);
+    execute(&mut platform, COMMAND_DOCUMENTATION);
+    settle(
+        &mut platform,
+        "empty Markdown during indexing is incomplete",
+        |platform| {
+            platform
+                .shell()
+                .status()
+                .contains("results may be incomplete")
+        },
+    );
+
+    execute(&mut platform, retrowork_language_server::COMMAND_SHOW_LOG);
+    let log = ViewId::literal(retrowork_language_server::VIEW_LOG);
+    let Some(ViewContent::Text(log)) = platform.view_content(&log) else {
+        panic!("expected the language server's log");
+    };
+    for expected in [
+        "stderr: fake server stderr for analysis",
+        "trace: fake server trace for analysis",
+        "trace: Progress began: Indexing",
+    ] {
+        assert!(
+            log.lines.iter().any(|line| line.text == expected),
+            "{expected}"
+        );
+    }
+
+    fs::write(project.file("loaded"), "").unwrap();
+    execute(&mut platform, COMMAND_DEFINITION);
+    settle(
+        &mut platform,
+        "the server reported completion",
+        |platform| status(platform).as_deref() == Some("project: Analysis ready"),
+    );
+    execute(&mut platform, COMMAND_DEFINITION);
+    settle(&mut platform, "a complete empty answer", |platform| {
+        platform.shell().status().starts_with("No definition")
+    });
+    execute(&mut platform, COMMAND_DOCUMENTATION);
+    settle(
+        &mut platform,
+        "empty Markdown after indexing has no documentation",
+        |platform| platform.shell().status().starts_with("No documentation"),
+    );
+}
+
+#[test]
+fn an_empty_rename_reports_incomplete_only_during_indexing() {
+    let mut pair = Pair::new(&["--progress-until", "loaded"]);
+    let original = pair.texts();
+    let status = |platform: &Platform, expected| {
+        platform
+            .contributions()
+            .status_items(platform.shell())
+            .any(|text| text == expected)
+    };
+    settle(&mut pair.platform, "indexing starts", |p| {
+        status(p, "project: Indexing 42% · workspace crates")
+    });
+    pair.answer_rename(json!({ "changes": {} }));
+    pair.rename("hello").unwrap();
+    settle(
+        &mut pair.platform,
+        "rename warns that results may be incomplete",
+        |p| p.shell().status().contains("results may be incomplete"),
+    );
+    assert_eq!(pair.texts(), original);
+
+    fs::write(pair.project.file("loaded"), "").unwrap();
+    execute(&mut pair.platform, COMMAND_DEFINITION);
+    settle(&mut pair.platform, "indexing ends", |p| {
+        status(p, "project: Analysis ready")
+    });
+    pair.rename("hello").unwrap();
+    pair.wait_for_status("Renaming `greet` changed nothing");
+    assert_eq!(pair.texts(), original);
+    assert_eq!(project_requests(&pair.project, "textDocument/rename"), 2);
+}
+
+/// Connects the fake adapter to the Projects selection and recovery views.
+struct FakeProjectHealth;
+
+impl Module for FakeProjectHealth {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.fake-health", "Fake Health", Version::new(1, 0, 0))
+            .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+            .depends_on(Dependency::literal(
+                retrowork_language_server::MODULE_ID,
+                "^0.1",
+            ))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let projects: Rc<retrowork_projects::ProjectWorkspace> = cx.require_service()?;
+        let servers: Rc<LanguageServers> = cx.require_service()?;
+        let workspace = Rc::downgrade(&projects);
+        servers.register_project_names(cx, move || {
+            workspace
+                .upgrade()
+                .map_or_else(Vec::new, |p| p.project_names())
+        })?;
+        let health = Rc::clone(&servers);
+        projects.register_health(cx, move |root| {
+            health.workspace_failures(root).into_iter().map(|failure| retrowork_projects::ProjectIssue {
+                component: "Workspace Lookup".into(),
+                reason: failure.reason,
+                action: "Retry Workspace Lookup".into(),
+                command: CommandId::literal(COMMAND_RESTART_SERVER),
+                args: json!({ "root": failure.folder, "name": failure.name, "workspaceLookup": true }),
+            }).collect()
+        })?;
+        let workspace = Rc::downgrade(&projects);
+        projects.observe_configurations(
+            cx,
+            Rc::new(move |cx| {
+                if let Some(p) = workspace.upgrade() {
+                    servers.set_workspace_projects(
+                        p.open_projects().into_iter().map(|project| project.root),
+                        cx,
+                    );
+                }
+            }),
+        )
+    }
+}
+
+#[test]
+fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
+    use retrowork_projects::{COMMAND_OPEN, ProjectWorkspace, VIEW_HEALTH, config::ProjectConfig};
+
+    let indexing = Project::new();
+    let broken = Project::new();
+    fs::write(broken.file("broken-lookup"), "").unwrap();
+    for (project, name) in [(&indexing, "Indexing project"), (&broken, "Broken project")] {
+        ProjectConfig::new(name.into(), "projects.files".into(), vec![])
+            .create(&project.root())
+            .unwrap();
+    }
+    let mut adapter = indexing.adapter(
+        FAKE,
+        &["--progress-until", "loaded"],
+        Duration::from_secs(20),
+    );
+    adapter.workspace_root = Some(|folder, cancellation| {
+        if folder.join("broken-lookup").exists() {
+            return Err("workspace manifest is invalid".into());
+        }
+        fake_workspace_root(folder, cancellation)
+    });
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(LanguageServerModule)
+        .module(adapter)
+        .module(FakeProjectHealth)
+        .build();
+    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
+    let open_project = |p: &mut Platform, project: &Project| {
+        p.execute(
+            &CommandId::literal(COMMAND_OPEN),
+            Some(&json!({ "directory": project.root() })),
+        )
+        .unwrap();
+        settle(p, "the project opens", |_| {
+            projects.project().is_some_and(|p| p.root == project.root())
+        });
+    };
+    let status = |p: &Platform, expected| {
+        p.contributions()
+            .status_items(p.shell())
+            .any(|text| text == expected)
+    };
+    open_project(&mut platform, &indexing);
+    let document = open_ready(&mut platform, &indexing);
+    settle(&mut platform, "the first project indexes", |p| {
+        status(p, "Indexing project: Indexing 42% · workspace crates")
+    });
+    open_project(&mut platform, &broken);
+    let broken_document = open(&mut platform, &broken.file("main.fake"));
+    let assert_recovery = |p: &Platform| {
+        assert_eq!(projects.project().unwrap().root, broken.root());
+        let Some(ViewContent::Tree(health)) = p.view_content(&ViewId::literal(VIEW_HEALTH)) else {
+            panic!("expected Project Health")
+        };
+        assert!(health.roots.iter().any(|row| row.label.contains(
+            "Workspace Lookup: Cannot locate the workspace: workspace manifest is invalid"
+        )));
+        assert!(
+            health
+                .roots
+                .iter()
+                .any(|row| row.label == "↻ Retry Workspace Lookup")
+        );
+    };
+    settle(
+        &mut platform,
+        "indexing and the lookup failure are both visible",
+        |p| {
+            status(
+                p,
+                "Indexing project: Indexing 42% · workspace crates | Broken project: Analysis unavailable · Project Health",
+            )
+        },
+    );
+    assert_recovery(&platform);
+
+    fs::write(indexing.file("loaded"), "").unwrap();
+    // The fake sends progress end when it next receives input.
+    servers(&platform)
+        .request(
+            platform.shell(),
+            document,
+            "textDocument/documentSymbol",
+            |document| json!({ "textDocument": document }),
+            |result, _| {
+                assert!(result.is_ok());
+            },
+        )
+        .unwrap();
+    settle(
+        &mut platform,
+        "the lookup failure remains after indexing ends",
+        |p| status(p, "Broken project: Analysis unavailable · Project Health"),
+    );
+    assert_eq!(
+        platform.shell().active_document().unwrap().id,
+        broken_document
+    );
+    assert_eq!(state(&platform), Some(ServerState::Ready));
+    assert_recovery(&platform);
+}
+
+#[test]
+fn interactive_timeout_cancels_and_restart_accepts_only_the_new_process_answer() {
+    use retrowork_language_server::REQUEST_TIMEOUT;
+
+    let project = Project::new();
+    fs::write(project.file("stale.fake"), "stale").unwrap();
+    fs::write(project.file("fresh.fake"), "fresh").unwrap();
+    fs::write(project.file("hold"), "").unwrap();
+    let answer = |file| {
+        json!({
+            "textDocument/definition": { "uri": project.uri(file), "range": range(0, 0) },
+        })
+    };
+    let with = answering(&project, &answer("stale.fake"));
+    let mut flags = with;
+    flags.extend([
+        "--hold-definitions".into(),
+        "hold".into(),
+        "--pid-file".into(),
+        "pid".into(),
+    ]);
+    let mut platform = platform_with_flags(&project, &flags);
+    let id = open_ready(&mut platform, &project);
+
+    // A second search withdraws the first. The fake replies to the explicit
+    // cancellation, with a location that would open a different document.
+    execute(&mut platform, COMMAND_DEFINITION);
+    settle_log(&mut platform, &project, "the first held request", |log| {
+        log.iter()
+            .any(|message| message["method"] == "textDocument/definition")
+    });
+    let began = Instant::now();
+    execute(&mut platform, COMMAND_DEFINITION);
+    settle_log(
+        &mut platform,
+        &project,
+        "the cancelled request's late reply",
+        |log| log.iter().any(|message| message.get("lateReply").is_some()),
+    );
+    platform.pump();
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(platform.shell().documents().len(), 1);
+    assert!(platform.shell().status().contains("asking about"));
+
+    settle(
+        &mut platform,
+        "the deadline",
+        |platform| matches!(state(platform), Some(ServerState::Failed(reason)) if reason.contains("did not answer textDocument/definition")),
+    );
+    assert!(began.elapsed() < REQUEST_TIMEOUT + Duration::from_secs(5));
+    assert!(
+        platform
+            .shell()
+            .status()
+            .contains("Restart Language Servers")
+    );
+    settle_log(
+        &mut platform,
+        &project,
+        "the deadline cancellation and late reply",
+        |log| {
+            log.iter()
+                .filter(|message| message.get("lateReply").is_some())
+                .count()
+                == 2
+        },
+    );
+    let definitions = project.received_of("textDocument/definition");
+    let cancelled = project.received_of("$/cancelRequest");
+    assert_eq!(cancelled[0]["params"]["id"], definitions[0]["id"]);
+    assert_eq!(cancelled[1]["params"]["id"], definitions[1]["id"]);
+    let late_response = format!("trace: Received response ({})", definitions[1]["id"]);
+    settle(
+        &mut platform,
+        "the expired request's reply reaches the client",
+        |platform| {
+            matches!(
+                platform.view_content(&ViewId::literal(retrowork_language_server::VIEW_LOG)),
+                Some(ViewContent::Text(log)) if log.lines.iter().any(|line| line.text == late_response)
+            )
+        },
+    );
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(platform.shell().documents().len(), 1);
+    assert!(matches!(state(&platform), Some(ServerState::Failed(_))));
+
+    // A new request can recover without discarding the server's analysis.
+    fs::remove_file(project.file("hold")).unwrap();
+    answering(&project, &answer("main.fake"));
+    execute(&mut platform, COMMAND_DEFINITION);
+    settle(
+        &mut platform,
+        "the same server answers the retry",
+        |platform| state(platform) == Some(ServerState::Ready),
+    );
+    assert_eq!(processes(&project.received()).len(), 1);
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+
+    answering(&project, &answer("fresh.fake"));
+    let restart = CommandId::literal(COMMAND_RESTART_SERVER);
+    platform
+        .execute(
+            &restart,
+            Some(&json!({"name": "fake", "root": project.root()})),
+        )
+        .unwrap();
+    settle(&mut platform, "the replacement server", |platform| {
+        state(platform) == Some(ServerState::Ready)
+    });
+    execute(&mut platform, COMMAND_DEFINITION);
+    settle(&mut platform, "the fresh answer navigates", |platform| {
+        platform
+            .shell()
+            .active_document()
+            .is_some_and(|tab| tab.backing_file() == Some(project.file("fresh.fake").as_path()))
+    });
+    assert!(
+        platform
+            .shell()
+            .documents()
+            .iter()
+            .all(|tab| { tab.backing_file() != Some(project.file("stale.fake").as_path()) })
+    );
+    assert_eq!(processes(&project.received()).len(), 2);
+}
+
+#[test]
+fn work_reported_after_a_request_keeps_it_alive_past_the_idle_deadline() {
+    use retrowork_language_server::REQUEST_TIMEOUT;
+
+    let project = Project::new();
+    fs::write(project.file("second.fake"), "second").unwrap();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    let replies = Replies::default();
+    let queued = Instant::now();
+    request(&platform, id, "fake/held", "waiting", &replies).unwrap();
+    let progress = |platform: &Platform, value: Value| {
+        servers(platform)
+            .request(platform.shell(), id, "fake/progress", |_| value, |_, _| {})
+            .unwrap();
+    };
+    let status = |platform: &Platform| {
+        platform
+            .contributions()
+            .status_items(platform.shell())
+            .next()
+    };
+    progress(&platform, json!({ "kind": "begin", "title": "Indexing" }));
+    settle(&mut platform, "work reported after queuing", |platform| {
+        status(platform).as_deref() == Some("project: Indexing")
+    });
+    progress(&platform, json!({ "kind": "end" }));
+    settle(&mut platform, "work finished", |platform| {
+        status(platform).as_deref() == Some("project: Analysis ready")
+    });
+    while queued.elapsed() < REQUEST_TIMEOUT + Duration::from_millis(100) {
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    assert_eq!(state(&platform), Some(ServerState::Ready));
+    assert!(replies.borrow().is_empty());
+
+    // Opening another file releases the response without changing its origin.
+    open(&mut platform, &project.file("second.fake"));
+    settle(&mut platform, "the original response", |_| {
+        !replies.borrow().is_empty()
+    });
+    assert!(replies.borrow()[0].1.is_ok());
+    assert!(project.received_of("$/cancelRequest").is_empty());
 }

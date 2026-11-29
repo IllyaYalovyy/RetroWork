@@ -5,10 +5,11 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use lsp_server::{ErrorCode, Notification, RequestId, Response};
@@ -29,7 +30,7 @@ use lsp_types::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, DocumentId, DocumentObserver, Inbox,
-    ModuleResource, OutputLog, Registry, Severity, Shell, Tone,
+    ModuleResource, OutputLog, Registry, Severity, Shell, TextLine, TextModel, Tone,
     document_session::{Diagnostic, DocumentSession},
     task::ProcessSpec,
 };
@@ -37,14 +38,23 @@ use serde_json::Value;
 
 use crate::{
     ServerSpec,
-    connection::{Connection, Event, Outgoing, Refused},
+    connection::{Connection, Event, Outgoing, Refused, short_text},
     edits::{Known, KnownDocument},
+    progress::Progress,
     roots::{Candidate, Roots},
     text::{self, Encoding},
 };
 
 /// Requests one server may have waiting for an answer. More are refused.
 pub const MAX_PENDING_REQUESTS: usize = 64;
+
+/// How long an interactive request waits when the server has reported no work.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Maximum time from queuing a request that overlaps server-reported work.
+const LOADING_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+const MAX_TRACE_LINES: usize = 128;
 
 /// Diagnostics shown for one document. A server that publishes more has the
 /// rest ignored.
@@ -60,7 +70,7 @@ pub enum ServerState {
     Starting,
     /// Answered `initialize`; documents are kept in sync.
     Ready,
-    /// Stopped by an error, with the reason. It stays stopped until restarted.
+    /// The most recent failure. A running server can recover on a fresh reply.
     Failed(String),
 }
 
@@ -96,6 +106,16 @@ impl ServerStatus {
     }
 }
 
+/// A failed workspace lookup that can be retried for an open source file.
+pub struct WorkspaceFailure {
+    /// Adapter name.
+    pub name: String,
+    /// Candidate folder whose lookup failed.
+    pub folder: PathBuf,
+    /// The resolver's reason for the failure.
+    pub reason: String,
+}
+
 /// Why a request has no result.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
@@ -104,7 +124,10 @@ pub enum RequestError {
     /// no editing session, or its server does not accept document text.
     #[error("no language server handles this document")]
     NotServed,
-    /// The server is starting or has failed.
+    /// Analysis was still loading and an answer would be premature or empty.
+    #[error("{0} is loading; results may be incomplete. Try again when analysis is ready")]
+    Loading(String),
+    /// The server has failed.
     #[error("{name} is not ready: {state}")]
     NotReady { name: String, state: String },
     /// Too many requests are waiting, or the server is not reading.
@@ -118,13 +141,23 @@ pub enum RequestError {
     /// The server stopped before it answered.
     #[error("{0}")]
     Stopped(String),
+    /// A request expired. The server is available for retry or restart.
+    #[error("{0}")]
+    TimedOut(String),
     /// The server answered with an error.
     #[error("the language server reported an error ({code}): {message}")]
     Server { code: i32, message: String },
 }
 
-/// Receives the answer to a request on the UI thread.
-type Reply = Box<dyn FnOnce(Result<Value, RequestError>, &mut CommandContext<'_>)>;
+/// A protocol result with the loading context needed to present it.
+pub(crate) struct Answered {
+    pub(crate) value: Value,
+    /// Server name when the request overlapped work-done progress.
+    pub(crate) loading: Option<String>,
+}
+
+type Reply = Box<dyn FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>)>;
+type Finished = (Reply, Result<Answered, RequestError>);
 
 /// A request that can be cancelled with [`LanguageServers::cancel`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +173,9 @@ enum Pending {
         document: DocumentId,
         path: PathBuf,
         revision: u64,
+        method: String,
+        deadline: Instant,
+        loading: bool,
         reply: Reply,
     },
 }
@@ -198,6 +234,11 @@ struct Server {
     /// A project close retires this entry as soon as the process is reaped.
     retiring: bool,
     pending: HashMap<RequestId, Pending>,
+    /// Last interactive timeout on this process, with the time it was reported.
+    timeout: Option<(Instant, String)>,
+    progress: Progress,
+    trace: VecDeque<String>,
+    stderr: Vec<String>,
     accepts: Accepts,
     /// How the current process counts columns.
     encoding: Encoding,
@@ -228,6 +269,85 @@ impl Server {
             );
         }
         result.is_ok()
+    }
+
+    fn record(&mut self, text: &str) {
+        if self.trace.len() == MAX_TRACE_LINES {
+            self.trace.pop_front();
+        }
+        self.trace.push_back(short_text(text));
+    }
+
+    fn arm_deadline(&self) {
+        if let Some(connection) = &self.connection {
+            connection.set_deadline(
+                self.pending
+                    .values()
+                    .filter_map(|pending| match pending {
+                        Pending::Request { deadline, .. } => Some(*deadline),
+                        Pending::Initialize => None,
+                    })
+                    .min(),
+            );
+        }
+    }
+
+    /// Gives outstanding interactive requests the loading budget once. The
+    /// deadline stays relative to when the request was queued.
+    fn note_work(&mut self) {
+        let now = Instant::now();
+        for pending in self.pending.values_mut() {
+            if let Pending::Request {
+                method,
+                deadline,
+                loading,
+                ..
+            } = pending
+                && method != DocumentDiagnosticRequest::METHOD
+                && !*loading
+                && *deadline > now
+            {
+                *loading = true;
+                *deadline += LOADING_REQUEST_TIMEOUT - REQUEST_TIMEOUT;
+            }
+        }
+        self.arm_deadline();
+    }
+
+    /// Drops an outstanding request before asking the server to cancel it.
+    fn cancel(&mut self, id: &RequestId) {
+        if self.pending.remove(id).is_none() {
+            return;
+        }
+        self.send_cancel(id);
+        self.arm_deadline();
+    }
+
+    fn send_cancel(&mut self, id: &RequestId) {
+        self.record(&format!("Sent $/cancelRequest for {id}"));
+        if let Some(connection) = &self.connection {
+            let cancel = Notification::new(Cancel::METHOD.into(), serde_json::json!({ "id": id }));
+            // A late response is ignored even if the full queue refuses cancellation.
+            let _ = connection.send(Outgoing::Message(cancel.into()));
+        }
+    }
+
+    /// A timeout marks analysis unhealthy while leaving the connection ready to retry.
+    fn status(&self) -> ServerState {
+        match (&self.state, &self.timeout) {
+            (ServerState::Ready, Some((_, reason))) => ServerState::Failed(reason.clone()),
+            (state, _) => state.clone(),
+        }
+    }
+
+    fn not_ready(&self) -> RequestError {
+        match &self.state {
+            ServerState::Starting => RequestError::Loading(self.spec.name.clone()),
+            state => RequestError::NotReady {
+                name: self.spec.name.clone(),
+                state: format!("{state}. {RESTART_HINT}"),
+            },
+        }
     }
 
     fn label(&self) -> String {
@@ -310,6 +430,8 @@ impl State {
     }
 }
 
+type OpenProjectNames = Rc<dyn Fn() -> Vec<(PathBuf, String)>>;
+
 /// The language servers of the application, offered as a service.
 ///
 /// Adapters register a [`ServerSpec`] with [`Self::register`]. When a
@@ -319,6 +441,7 @@ impl State {
 /// every change. Read-only documents have no session and are not sent.
 pub struct LanguageServers {
     specs: Registry<Rc<ServerSpec>>,
+    project_names: Registry<OpenProjectNames>,
     inbox: Inbox,
     state: RefCell<State>,
 }
@@ -327,6 +450,7 @@ impl LanguageServers {
     pub(crate) fn new(cx: &ActivationContext<'_>) -> Self {
         Self {
             specs: Registry::new(cx.module().clone()),
+            project_names: Registry::new(cx.module().clone()),
             inbox: cx.inbox(),
             state: RefCell::default(),
         }
@@ -341,6 +465,156 @@ impl LanguageServers {
     ) -> Result<(), ActivationError> {
         let name = spec.name.clone();
         self.specs.register(cx, &name, Rc::new(spec))
+    }
+
+    /// Registers project names and folders, with the active project first.
+    pub fn register_project_names(
+        &self,
+        cx: &mut ActivationContext<'_>,
+        names: impl Fn() -> Vec<(PathBuf, String)> + 'static,
+    ) -> Result<(), ActivationError> {
+        self.project_names.register(
+            cx,
+            &format!("project-names:{}", cx.module()),
+            Rc::new(names),
+        )
+    }
+
+    fn projects(&self) -> Vec<(PathBuf, String)> {
+        self.project_names
+            .values()
+            .iter()
+            .flat_map(|names| names())
+            .collect()
+    }
+
+    /// Shows work for the active project first. If it has no active work, show
+    /// the work of another open project or the active standalone file.
+    pub(crate) fn status_text(&self, shell: &Shell) -> Option<String> {
+        let projects = self.projects();
+        let state = self.state.borrow();
+        let candidate = shell
+            .active_document()
+            .and_then(|tab| state.documents.get(&tab.id))
+            .and_then(|tracked| tracked.candidate.as_ref());
+        let failed_name = if let Some((root, name)) = projects.first() {
+            state
+                .roots
+                .failures()
+                .any(|(_, folder, _)| {
+                    owning_project(&state.open_projects, folder) == Some(root.as_path())
+                })
+                .then(|| format!("{name}: Analysis unavailable · Project Health"))
+        } else {
+            candidate
+                .filter(|candidate| state.roots.failure(candidate).is_some())
+                .map(|candidate| {
+                    format!(
+                        "{}: Analysis unavailable · Restart Language Servers",
+                        folder_name(candidate.folder())
+                    )
+                })
+        };
+        let active = active_server(&state, shell, &projects);
+        let busy = |server: &&Server| {
+            !server.retiring
+                && (server.state == ServerState::Starting || server.progress.is_active())
+        };
+        let working = active
+            .filter(busy)
+            .or_else(|| state.servers.iter().find(busy));
+        let server = if working.is_some() {
+            working
+        } else if failed_name.is_some() {
+            return failed_name;
+        } else {
+            active
+        };
+        let Some(server) = server else {
+            let tab = shell.active_document()?;
+            let tracked = state.documents.get(&tab.id)?;
+            let candidate = tracked.candidate.as_ref()?;
+            if !state.roots.is_pending(candidate) {
+                return None;
+            }
+            let name = match projects.first() {
+                Some((root, name)) if tracked.path.starts_with(root) => name.clone(),
+                Some(_) => return None,
+                None => folder_name(candidate.folder()),
+            };
+            return Some(format!("{name}: Loading analysis…"));
+        };
+        let project = project_name(&projects, &server.root);
+        let detail = match server.status() {
+            ServerState::Starting => "Loading analysis…".into(),
+            ServerState::Failed(_) => {
+                let action = if project.is_some() {
+                    "Project Health"
+                } else {
+                    "Restart Language Servers"
+                };
+                let status = server
+                    .progress
+                    .current()
+                    .unwrap_or_else(|| "Analysis unavailable".into());
+                format!("{status} · {action}")
+            }
+            ServerState::Ready => server
+                .progress
+                .current()
+                .unwrap_or_else(|| "Analysis ready".into()),
+        };
+        let name = project.map_or_else(|| folder_name(&server.root), str::to_owned);
+        let mut status = format!("{name}: {detail}");
+        if let Some(failure) = failed_name {
+            status.push_str(" | ");
+            status.push_str(&failure);
+        }
+        Some(status)
+    }
+
+    pub(crate) fn has_log(&self, shell: &Shell) -> bool {
+        active_server(&self.state.borrow(), shell, &self.projects()).is_some()
+    }
+
+    pub(crate) fn log(&self, shell: &Shell) -> TextModel {
+        let state = self.state.borrow();
+        let projects = self.projects();
+        let Some(server) = active_server(&state, shell, &projects) else {
+            return TextModel {
+                empty_hint: "Open a source file served by the active project to see its log."
+                    .into(),
+                ..TextModel::default()
+            };
+        };
+        let stderr = server
+            .connection
+            .as_ref()
+            .map_or_else(|| server.stderr.clone(), Connection::stderr);
+        let lines = stderr
+            .into_iter()
+            .map(|text| TextLine {
+                text: format!("stderr: {text}"),
+                tone: Tone::Normal,
+            })
+            .chain(server.trace.iter().map(|text| TextLine {
+                text: format!("trace: {text}"),
+                tone: Tone::Muted,
+            }))
+            .collect();
+        TextModel {
+            lines: Rc::new(lines),
+            header: Some(TextLine {
+                text: format!(
+                    "{} · {}",
+                    project_name(&projects, &server.root)
+                        .map_or_else(|| folder_name(&server.root), str::to_owned),
+                    server.label(),
+                ),
+                tone: Tone::Normal,
+            }),
+            ..TextModel::default()
+        }
     }
 
     /// Servers of open projects and independently opened files.
@@ -361,7 +635,7 @@ impl LanguageServers {
             .map(|(index, server)| ServerStatus {
                 name: server.spec.name.clone(),
                 root: server.root.clone(),
-                state: server.state.clone(),
+                state: server.status(),
                 documents: if server.stopping {
                     0
                 } else {
@@ -385,16 +659,33 @@ impl LanguageServers {
         params: impl FnOnce(TextDocumentIdentifier) -> Value,
         reply: impl FnOnce(Result<Value, RequestError>, &mut CommandContext<'_>) + 'static,
     ) -> Result<RequestHandle, RequestError> {
+        self.request_with_loading(shell, document, method, params, move |result, cx| {
+            reply(result.map(|answer| answer.value), cx);
+        })
+    }
+
+    /// Supplies loading context so the action can interpret its decoded result.
+    pub(crate) fn request_with_loading(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+        method: &str,
+        params: impl FnOnce(TextDocumentIdentifier) -> Value,
+        reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
+    ) -> Result<RequestHandle, RequestError> {
         self.documents_changed(shell);
         let session = session_of(shell, document).ok_or(RequestError::NotServed)?;
         let mut state = self.state.borrow_mut();
         let id = next_request(&mut state);
         let State {
-            servers, documents, ..
+            servers,
+            documents,
+            roots,
+            ..
         } = &mut *state;
         let tracked = documents.get(&document).ok_or(RequestError::NotServed)?;
         let (Some(index), Some(uri)) = (tracked.server, tracked.uri.clone()) else {
-            return Err(RequestError::NotServed);
+            return Err(unrouted(roots, tracked.candidate.as_ref()));
         };
         let server = &mut servers[index];
         if server.retiring {
@@ -404,10 +695,7 @@ impl LanguageServers {
             return Err(RequestError::NotServed);
         }
         if server.state != ServerState::Ready {
-            return Err(RequestError::NotReady {
-                name: server.spec.name.clone(),
-                state: server.state.to_string(),
-            });
+            return Err(server.not_ready());
         }
         let revision = session.revision();
         if tracked.revision != revision && !server.accepts.changes {
@@ -430,15 +718,21 @@ impl LanguageServers {
         if !server.send(Outgoing::Message(request.into()), shell.output()) {
             return Err(RequestError::Busy(server.spec.name.clone()));
         }
+        let loading = server.progress.is_active() && method != DocumentDiagnosticRequest::METHOD;
         server.pending.insert(
             RequestId::from(id),
             Pending::Request {
                 document,
                 path,
                 revision,
+                method: method.to_owned(),
+                deadline: Instant::now() + request_timeout(loading),
+                loading,
                 reply: Box::new(reply),
             },
         );
+        server.record(&format!("Sent {method} ({id})"));
+        server.arm_deadline();
         Ok(RequestHandle {
             generation: server.generation,
             id,
@@ -449,18 +743,19 @@ impl LanguageServers {
     /// and edits not yet sent are not judged.
     pub(crate) fn check(&self, document: DocumentId) -> Result<(), RequestError> {
         let state = self.state.borrow();
-        let server = (state.documents.get(&document))
-            .filter(|tracked| tracked.uri.is_some())
-            .and_then(|tracked| state.servers.get(tracked.server?))
-            .filter(|server| !server.retiring)
+        let tracked = state
+            .documents
+            .get(&document)
             .ok_or(RequestError::NotServed)?;
+        let server = tracked
+            .server
+            .and_then(|index| state.servers.get(index))
+            .filter(|server| !server.retiring)
+            .ok_or_else(|| unrouted(&state.roots, tracked.candidate.as_ref()))?;
         match server.state {
             ServerState::Ready if server.accepts.opens => Ok(()),
             ServerState::Ready => Err(RequestError::NotServed),
-            _ => Err(RequestError::NotReady {
-                name: server.spec.name.clone(),
-                state: server.state.to_string(),
-            }),
+            _ => Err(server.not_ready()),
         }
     }
 
@@ -580,22 +875,7 @@ impl LanguageServers {
         else {
             return;
         };
-        if server
-            .pending
-            .remove(&RequestId::from(request.id))
-            .is_some()
-        {
-            let cancel = Notification::new(
-                Cancel::METHOD.into(),
-                lsp_types::CancelParams {
-                    id: lsp_types::NumberOrString::Number(request.id),
-                },
-            );
-            if let Some(connection) = &server.connection {
-                // Best effort: the reply is dropped whether or not this arrives.
-                let _ = connection.send(Outgoing::Message(cancel.into()));
-            }
-        }
+        server.cancel(&RequestId::from(request.id));
     }
 
     /// Restarts every server, or only the one named `only` for its root
@@ -607,6 +887,10 @@ impl LanguageServers {
         let mut restarted = Vec::new();
         {
             let mut state = self.state.borrow_mut();
+            if only.is_none() {
+                state.roots.retry(None);
+                state.update_roots(&self.inbox, cx.shell.output());
+            }
             for index in 0..state.servers.len() {
                 let server = &state.servers[index];
                 if server.retiring
@@ -729,10 +1013,45 @@ impl LanguageServers {
         finish(replies, cx);
     }
 
-    /// Whether any server has been started, for the restart command.
+    /// Failed workspace lookups belonging to this open project. A nested
+    /// project owns the candidates under it.
+    pub fn workspace_failures(&self, root: &Path) -> Vec<WorkspaceFailure> {
+        let state = self.state.borrow();
+        state
+            .roots
+            .failures()
+            .filter(|(_, folder, _)| owning_project(&state.open_projects, folder) == Some(root))
+            .map(|(name, folder, reason)| WorkspaceFailure {
+                name: name.to_owned(),
+                folder: folder.to_owned(),
+                reason: format!("Cannot locate the workspace: {reason}"),
+            })
+            .collect()
+    }
+
+    pub(crate) fn has_failed_lookup(&self, name: &str, folder: &Path) -> bool {
+        self.state
+            .borrow()
+            .roots
+            .failures()
+            .any(|(server, candidate, _)| server == name && candidate == folder)
+    }
+
+    pub(crate) fn retry_lookup(&self, name: &str, folder: &Path, cx: &mut CommandContext<'_>) {
+        let mut state = self.state.borrow_mut();
+        state.roots.retry(Some((name, folder)));
+        state.update_roots(&self.inbox, cx.shell.output());
+        cx.shell.set_status(format!(
+            "Retrying workspace lookup for {}",
+            folder.display()
+        ));
+    }
+
+    /// Whether a server or a failed lookup is available to restart.
     pub(crate) fn any(&self) -> bool {
         let state = self.state.borrow();
         state.servers.iter().any(|server| !server.retiring)
+            || state.roots.failures().next().is_some()
     }
 
     /// Installs a lookup result and lets the next document sync route it.
@@ -746,8 +1065,8 @@ impl LanguageServers {
 
     /// Applies an event of the process with `generation`. Events of an earlier
     /// process of a restarted server are ignored. Events arrive in the
-    /// background, so they report to the Output and the Language Servers view
-    /// and leave the status bar to the user's own actions.
+    /// background and update analysis status independently of the user's
+    /// transient messages. Replies can also report the result of an action.
     pub(crate) fn handle(&self, generation: u64, event: Event, cx: &mut CommandContext<'_>) {
         let mut replies = Vec::new();
         {
@@ -759,7 +1078,7 @@ impl LanguageServers {
             };
             let output = cx.shell.output();
             if state.servers[index].stopping {
-                if matches!(event, Event::Exited(_)) {
+                if let Event::Exited { reason, stderr } = event {
                     if state.servers[index].retiring {
                         // The document observer can route files for this root
                         // again once the old process no longer owns the slot.
@@ -767,6 +1086,8 @@ impl LanguageServers {
                     } else {
                         let server = &mut state.servers[index];
                         server.stopping = false;
+                        server.stderr = stderr;
+                        server.record(&format!("Process stopped: {reason}"));
                         if server.state == ServerState::Starting {
                             start(&mut state, index, &self.inbox, output);
                         }
@@ -776,7 +1097,16 @@ impl LanguageServers {
             }
             let server = &mut state.servers[index];
             match event {
+                Event::Response(response)
+                    if matches!(
+                        server.pending.get(&response.id),
+                        Some(Pending::Request { deadline, .. }) if *deadline <= Instant::now()
+                    ) =>
+                {
+                    replies = request_deadline(server, cx.shell);
+                }
                 Event::Response(response) => {
+                    server.record(&format!("Received response ({})", response.id));
                     if let Some(reply) = answer(server, response, cx.shell, output) {
                         drop(state);
                         let (reply, result) = reply;
@@ -784,10 +1114,21 @@ impl LanguageServers {
                         return;
                     }
                 }
-                Event::Message { error, text } => output.append(
-                    format!("{}: {text}", server.spec.name),
-                    if error { Tone::Error } else { Tone::Warning },
-                ),
+                Event::Message { error, text } => {
+                    server.record(&text);
+                    output.append(
+                        format!("{}: {text}", server.spec.name),
+                        if error { Tone::Error } else { Tone::Warning },
+                    );
+                }
+                Event::Progress(params) => {
+                    let text = server.progress.update(params);
+                    server.record(&text);
+                    if server.state == ServerState::Ready && server.progress.is_active() {
+                        server.note_work();
+                    }
+                }
+                Event::Trace(text) => server.record(&text),
                 Event::Diagnostics(params) => {
                     if let Some(document) = publish(&state, index, params, cx.shell) {
                         drop(state);
@@ -796,18 +1137,21 @@ impl LanguageServers {
                     }
                 }
                 Event::Drained => {}
-                Event::StartTimedOut => {
+                Event::Deadline => {
                     if server.state == ServerState::Starting {
                         let reason = format!(
                             "did not finish starting within {:?}",
                             server.spec.start_timeout
                         );
                         replies = fail(server, &reason, output);
+                    } else {
+                        replies = request_deadline(server, cx.shell);
                     }
                 }
-                Event::Exited(how) => {
+                Event::Exited { reason, stderr } => {
                     if server.connection.is_some() {
-                        replies = fail(server, &format!("stopped unexpectedly: {how}"), output);
+                        replies = fail(server, &format!("stopped unexpectedly: {reason}"), output);
+                        server.stderr = stderr;
                         server.stopping = false;
                     }
                 }
@@ -815,6 +1159,67 @@ impl LanguageServers {
         }
         finish(replies, cx);
     }
+}
+
+/// A project selection takes priority over a tab left open from another project.
+fn active_server<'a>(
+    state: &'a State,
+    shell: &Shell,
+    projects: &[(PathBuf, String)],
+) -> Option<&'a Server> {
+    let document = shell
+        .active_document()
+        .and_then(|tab| state.documents.get(&tab.id))
+        .and_then(|tracked| state.servers.get(tracked.server?));
+    if let Some((root, _)) = projects.first() {
+        return document
+            .filter(|server| !server.retiring && server.root == *root)
+            .or_else(|| {
+                state
+                    .servers
+                    .iter()
+                    .find(|server| !server.retiring && server.root == *root)
+            });
+    }
+    document.filter(|server| !server.retiring)
+}
+
+fn unrouted(roots: &Roots, candidate: Option<&Candidate>) -> RequestError {
+    let Some(candidate) = candidate else {
+        return RequestError::NotServed;
+    };
+    if let Some(reason) = roots.failure(candidate) {
+        return RequestError::NotReady {
+            name: candidate.spec.name.clone(),
+            state: format!("cannot locate the workspace: {reason}. {RESTART_HINT}"),
+        };
+    }
+    if roots.is_pending(candidate) {
+        return RequestError::Loading(candidate.spec.name.clone());
+    }
+    RequestError::NotServed
+}
+
+fn owning_project<'a>(projects: &'a HashSet<PathBuf>, folder: &Path) -> Option<&'a Path> {
+    projects
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|root| folder.starts_with(root))
+        .max_by_key(|root| root.as_os_str().len())
+}
+
+fn project_name<'a>(projects: &'a [(PathBuf, String)], root: &Path) -> Option<&'a str> {
+    projects
+        .iter()
+        .find(|(candidate, _)| candidate == root)
+        .map(|(_, name)| name.as_str())
+}
+
+fn folder_name(root: &Path) -> String {
+    root.file_name().map_or_else(
+        || root.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 impl DocumentObserver for LanguageServers {
@@ -999,6 +1404,10 @@ impl LanguageServers {
             stopping: false,
             retiring: false,
             pending: HashMap::new(),
+            timeout: None,
+            progress: Progress::default(),
+            trace: VecDeque::new(),
+            stderr: Vec::new(),
             accepts: Accepts::default(),
             encoding: Encoding::default(),
             restarts: 0,
@@ -1127,6 +1536,9 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     let id = RequestId::from(next_request(state));
     let server = &mut state.servers[index];
     server.generation = generation;
+    server.stderr.clear();
+    server.trace.clear();
+    server.record("Sent initialize");
     server.state = ServerState::Starting;
     server.options = (server.spec.initialization_options)(&server.root);
     server.accepts = Accepts::default();
@@ -1175,8 +1587,13 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
 
 /// Stops the server's process and returns the replies of its waiting
 /// requests, which end with `reason`. Run them with [`finish`].
-fn stop(server: &mut Server, reason: &str) -> Vec<(Reply, Result<Value, RequestError>)> {
-    server.stopping |= server.connection.take().is_some();
+fn stop(server: &mut Server, reason: &str) -> Vec<Finished> {
+    if let Some(connection) = server.connection.take() {
+        server.stderr = connection.stderr();
+        server.stopping = true;
+    }
+    server.progress = Progress::default();
+    server.timeout = None;
     server
         .pending
         .drain()
@@ -1200,19 +1617,16 @@ fn restart(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
 }
 
 /// Stops a server because of an error and tells the user how to recover.
-fn fail(
-    server: &mut Server,
-    reason: &str,
-    output: &OutputLog,
-) -> Vec<(Reply, Result<Value, RequestError>)> {
-    let message = format!("{} {reason}. {RESTART_HINT}", server.label());
-    output.append(&message, Tone::Error);
+fn fail(server: &mut Server, reason: &str, output: &OutputLog) -> Vec<Finished> {
+    let advice = format!("{reason}. {RESTART_HINT}");
+    output.append(format!("{} {advice}", server.label()), Tone::Error);
+    server.record(reason);
     server.state = ServerState::Failed(reason.to_owned());
-    stop(server, &message)
+    stop(server, &format!("{} {advice}", server.spec.name))
 }
 
 /// Runs replies after the service's state is released, so they may use it.
-fn finish(replies: Vec<(Reply, Result<Value, RequestError>)>, cx: &mut CommandContext<'_>) {
+fn finish(replies: Vec<Finished>, cx: &mut CommandContext<'_>) {
     for (reply, result) in replies {
         reply(result, cx);
     }
@@ -1225,8 +1639,10 @@ fn answer(
     response: Response,
     shell: &Shell,
     output: &OutputLog,
-) -> Option<(Reply, Result<Value, RequestError>)> {
-    match server.pending.remove(&response.id)? {
+) -> Option<Finished> {
+    let pending = server.pending.remove(&response.id)?;
+    server.arm_deadline();
+    match pending {
         Pending::Initialize => {
             let result = response
                 .response_result
@@ -1244,9 +1660,7 @@ fn answer(
                     let initialized =
                         Notification::new(Initialized::METHOD.into(), InitializedParams {});
                     server.send(Outgoing::Message(initialized.into()), output);
-                    if let Some(connection) = &mut server.connection {
-                        connection.started();
-                    }
+                    server.record("Initialized");
                     output.append(format!("{} is ready", server.label()), Tone::Muted);
                 }
                 Err(reason) => {
@@ -1260,6 +1674,9 @@ fn answer(
             document,
             path,
             revision,
+            method,
+            deadline,
+            loading,
             reply,
         } => {
             let current =
@@ -1276,16 +1693,84 @@ fn answer(
                     },
                 })
             };
+            if result.is_ok()
+                && method != DocumentDiagnosticRequest::METHOD
+                && server
+                    .timeout
+                    .as_ref()
+                    .is_some_and(|(failed_at, _)| deadline - request_timeout(loading) >= *failed_at)
+            {
+                server.timeout = None;
+                server.record("Interactive requests are responding again");
+            }
+            let result = result.map(|value| Answered {
+                value,
+                loading: (method != DocumentDiagnosticRequest::METHOD
+                    && (loading || server.progress.is_active()))
+                .then(|| server.spec.name.clone()),
+            });
             Some((reply, result))
         }
     }
 }
 
+fn request_timeout(loading: bool) -> Duration {
+    if loading {
+        LOADING_REQUEST_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    }
+}
+
+/// Removes expired requests before sending cancellation, so neither a late
+/// reply nor the server's failure to read the cancellation can retain a slot.
+fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
+    let now = Instant::now();
+    let expired: Vec<_> = server
+        .pending
+        .iter()
+        .filter_map(|(id, pending)| match pending {
+            Pending::Request { deadline, .. } if *deadline <= now => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut replies = Vec::new();
+    for id in expired {
+        let Some(Pending::Request {
+            method,
+            loading,
+            reply,
+            ..
+        }) = server.pending.remove(&id)
+        else {
+            continue;
+        };
+        server.send_cancel(&id);
+        if method == DocumentDiagnosticRequest::METHOD {
+            continue;
+        }
+        let reason = format!(
+            "did not answer {method} within {} seconds",
+            request_timeout(loading).as_secs(),
+        );
+        shell.trace_mut().record("language-server.timeout", &reason);
+        server.record(&reason);
+        shell
+            .output()
+            .append(format!("{} {reason}.", server.label()), Tone::Error);
+        let advice = format!(
+            "{} {reason}. Retry the action or use Tools > Restart Language Servers.",
+            server.spec.name
+        );
+        server.timeout = Some((now, reason));
+        replies.push((reply, Err(RequestError::TimedOut(advice))));
+    }
+    server.arm_deadline();
+    replies
+}
+
 fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializeParams {
-    let name = root.file_name().map_or_else(
-        || root.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
+    let name = folder_name(root);
     InitializeParams {
         process_id: Some(std::process::id()),
         workspace_folders: Some(vec![WorkspaceFolder {
@@ -1293,7 +1778,12 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
             name,
         }]),
         initialization_options: Some(options),
+        trace: Some(lsp_types::TraceValue::Messages),
         capabilities: ClientCapabilities {
+            window: Some(lsp_types::WindowClientCapabilities {
+                work_done_progress: Some(true),
+                ..Default::default()
+            }),
             text_document: Some(TextDocumentClientCapabilities {
                 synchronization: Some(TextDocumentSyncClientCapabilities {
                     dynamic_registration: Some(false),

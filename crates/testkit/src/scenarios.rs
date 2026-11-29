@@ -225,6 +225,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: LANGUAGE_HEALTH,
+        proves: "Project Health reports discovery, build and analysis failures and their controls recover each one; the status bar shows progress and the Tools menu opens the active project's server stderr and trace",
+        run: language_health,
+        native_only: true,
+    },
+    Scenario {
         name: "rust-analyzer-lifecycle",
         proves: "two Cargo packages use one workspace server, the Tools menu restarts it with both documents, and closing the project stops it while the tabs stay open",
         run: rust_analyzer_lifecycle,
@@ -291,6 +297,245 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
 ];
+
+/// Native workflow for analysis progress, diagnostics and recovery.
+pub const LANGUAGE_HEALTH: &str = "language-server-progress-and-project-health";
+
+const ANALYSIS_STATUS: &str = "status.item.0";
+const HEALTH_TAB: &str = "dock.bottom.tab.projects.health";
+const LOG_TAB: &str = "dock.bottom.tab.language-server.log";
+const HEALTH_ENTRIES: &str = "view.projects.health.node.";
+const WORKSPACE_FIXTURE: &str = "fixtures/workspace";
+
+/// Waits for a work-done report and opens Tools through pointer input.
+pub fn open_tools_during_analysis(ui: &mut Ui<'_>) -> Outcome {
+    ui.expect_text(
+        ANALYSIS_STATUS,
+        "workspace: Indexing 42% · workspace crates",
+    )?;
+    ui.click("menu.tools")
+}
+
+/// Uses the menu item now visible in Tools to open the scoped log.
+pub fn open_language_server_log(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("menu.tools.show-language-server-log")?;
+    ui.expect_selected(LOG_TAB, true)
+}
+
+/// Opens the Rust target in the workspace restored for the health scenario.
+pub fn open_health_main(ui: &mut Ui<'_>) -> Outcome {
+    ui.expect_selected(PROJECTS_TAB, true)?;
+    ui.double_click(&project_node("target:app:bin:app"))?;
+    ui.expect_text_contains("doc.source", "fn main() {")
+}
+
+fn language_health(ui: &mut Ui<'_>) -> Outcome {
+    open_health_main(ui)?;
+    ui.expect_text(
+        ANALYSIS_STATUS,
+        "workspace: Indexing 42% · workspace crates",
+    )?;
+    let mark = ui.trace_mark()?;
+    ui.press("f12")?;
+    ui.expect_text_contains("status.message", "results may be incomplete")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.f12"),
+            ("command.executed", "language-server.definition"),
+        ],
+    )?;
+    ui.checkpoint("analysis-loading")?;
+
+    let mark = ui.trace_mark()?;
+    open_tools_during_analysis(ui)?;
+    open_language_server_log(ui)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "menu.tools.show-language-server-log"),
+            ("command.executed", "language-server.show-log"),
+        ],
+    )?;
+    ui.expect_text_contains("view.language-server.log.header", "rust-analyzer for ")?;
+    ui.expect_text_contains("view.language-server.log.header", "/fixtures/workspace")?;
+    let log = "view.language-server.log.line.";
+    let log_area = ui.visible("dock.bottom")?.bounds.center();
+    ui.scroll_at(log_area, -8)?;
+    ui.wait_for("server stderr and trace in the log view", |snapshot| {
+        let lines = snapshot.with_prefix(log);
+        lines
+            .iter()
+            .any(|line| line.label == "stderr: fake server stderr for analysis")
+            && lines
+                .iter()
+                .any(|line| line.label == "trace: fake server trace for analysis")
+    })?;
+    ui.checkpoint("project-server-log")?;
+
+    reach_dock_tab(ui, "bottom", HEALTH_TAB)?;
+    ui.expect_selected(HEALTH_TAB, true)?;
+    ui.click(LOG_TAB)?;
+    ui.expect_selected(LOG_TAB, true)?;
+    ui.change_file(
+        &format!("{WORKSPACE_FIXTURE}/.retrowork-e2e-loaded"),
+        FileChange::Write(""),
+    )?;
+    ui.click("doc.source")?;
+    ui.press("f12")?;
+    ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")?;
+    ui.expect_text_contains("status.message", "results may be incomplete")?;
+
+    let stall = format!("{WORKSPACE_FIXTURE}/.retrowork-e2e-stall");
+    ui.change_file(&stall, FileChange::Write(""))?;
+    let mark = ui.trace_mark()?;
+    ui.press("f12")?;
+    ui.expect_text_contains(
+        "status.message",
+        "did not answer textDocument/definition within 8 seconds",
+    )?;
+    ui.expect_trace(
+        mark,
+        &[(
+            "language-server.timeout",
+            "did not answer textDocument/definition",
+        )],
+    )?;
+    ui.expect_text(
+        ANALYSIS_STATUS,
+        "workspace: Analysis unavailable · Project Health",
+    )?;
+    expect_label(ui, &project_node("project"), "⚠ workspace")?;
+    reach_dock_tab(ui, "bottom", HEALTH_TAB)?;
+    let server = health_entry(ui, "Language Server (rust-analyzer)", "did not answer")?;
+    expect_label(ui, &format!("{server}/action"), "↻ Restart Language Server")?;
+    ui.checkpoint("analysis-failed")?;
+
+    ui.change_file(&stall, FileChange::Remove)?;
+    let mark = ui.trace_mark()?;
+    ui.double_click(&format!("{server}/action"))?;
+    ui.expect_trace(
+        mark,
+        &[("command.executed", "language-server.restart-server")],
+    )?;
+    ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")?;
+    ui.expect_absent(&server)?;
+    expect_label(ui, &project_node("project"), "workspace (Cargo)")?;
+    ui.checkpoint("analysis-restarted")?;
+
+    let failed_root = ui
+        .wait_for("the marked discovery in Projects", |snapshot| {
+            snapshot
+                .with_prefix("view.projects.tree.node.discovery-")
+                .iter()
+                .any(|row| row.label.contains("⚠") && row.label.contains("discovery failed"))
+        })?
+        .with_prefix("view.projects.tree.node.discovery-")[0]
+        .id
+        .clone();
+    ui.click(LOG_TAB)?;
+    ui.expect_selected(HEALTH_TAB, false)?;
+    let mark = ui.trace_mark()?;
+    ui.double_click(&failed_root)?;
+    ui.expect_selected(HEALTH_TAB, true)?;
+    ui.expect_trace(mark, &[("view.activated", "projects.health")])?;
+    let discovery = health_entry(ui, "Discovery", "is not a directory")?;
+    expect_label(ui, &format!("{discovery}/action"), "↻ Retry Discovery")?;
+    ui.checkpoint("discovery-failed")?;
+
+    ui.change_file("fixtures/broken", FileChange::Rename("fixtures/repairable"))?;
+    ui.double_click(&format!("{discovery}/action"))?;
+    ui.expect_text_contains("status.message", "Opened broken")?;
+    ui.expect_absent(&discovery)?;
+    ui.expect_absent(&failed_root)?;
+    ui.click("menu.tools")?;
+    ui.wait_for(
+        "the new active project to have no server log yet",
+        |snapshot| {
+            snapshot
+                .find("menu.tools.show-language-server-log")
+                .is_some_and(|item| {
+                    item.disabled_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("active project"))
+                })
+        },
+    )?;
+    ui.press("escape")?;
+
+    ui.press("f11")?;
+    expect_task(ui, "Build broken: failed (exit code 101)")?;
+    expect_label(ui, "view.projects.tree.node.p2/project", "⚠ broken")?;
+    reach_dock_tab(ui, "bottom", HEALTH_TAB)?;
+    let build = health_entry(ui, "Build", "exit code 101")?;
+    expect_label(ui, &format!("{build}/action"), "↻ Retry Build")?;
+    ui.checkpoint("build-failed")?;
+
+    ui.change_file(
+        "fixtures/repairable/src/main.rs",
+        FileChange::Write("fn main() {}\n"),
+    )?;
+    ui.double_click(&format!("{build}/action"))?;
+    expect_task(ui, "Build broken: succeeded")?;
+    expect_label(ui, "view.projects.tree.node.p2/project", "broken (Cargo)")?;
+    reach_dock_tab(ui, "bottom", HEALTH_TAB)?;
+    ui.expect_absent(&build)?;
+    ui.checkpoint("build-retried")?;
+    retry_workspace_lookup(ui)
+}
+
+fn retry_workspace_lookup(ui: &mut Ui<'_>) -> Outcome {
+    const MANIFEST: &str = "fixtures/repairable/Cargo.toml";
+    ui.change_file(MANIFEST, FileChange::Write("[invalid"))?;
+    ui.click(&project_node("project"))?;
+    ui.double_click("view.projects.tree.node.p2/target:broken:bin:broken")?;
+    ui.expect_text(
+        ANALYSIS_STATUS,
+        "broken: Analysis unavailable · Project Health",
+    )?;
+    expect_label(ui, "view.projects.tree.node.p2/project", "⚠ broken")?;
+    let lookup = health_entry(ui, "Workspace Lookup", "expected `]`")?;
+    expect_label(ui, &format!("{lookup}/action"), "↻ Retry Workspace Lookup")?;
+    ui.checkpoint("workspace-lookup-failed")?;
+
+    ui.change_file(
+        MANIFEST,
+        FileChange::Write(include_str!("../../../fixtures/projects/broken/Cargo.toml")),
+    )?;
+    ui.change_file(
+        "fixtures/repairable/.retrowork-e2e-loaded",
+        FileChange::Write(""),
+    )?;
+    let mark = ui.trace_mark()?;
+    ui.double_click(&format!("{lookup}/action"))?;
+    ui.expect_trace(
+        mark,
+        &[("command.executed", "language-server.restart-server")],
+    )?;
+    ui.expect_text(ANALYSIS_STATUS, "broken: Analysis ready")?;
+    expect_label(ui, "view.projects.tree.node.p2/project", "broken (Cargo)")?;
+    ui.expect_absent(&lookup)?;
+    ui.checkpoint("workspace-lookup-retried")
+}
+
+fn health_entry(ui: &mut Ui<'_>, component: &str, reason: &str) -> Outcome<String> {
+    let matches = |node: &&retrowork_workbench::semantics::UiNode| {
+        node.label.contains(component)
+            && node.label.contains(reason)
+            && !node.id.ends_with("/action")
+    };
+    let snapshot = ui.wait_for(
+        &format!("Project Health entry for {component}"),
+        |snapshot| snapshot.with_prefix(HEALTH_ENTRIES).iter().any(&matches),
+    )?;
+    Ok(snapshot
+        .with_prefix(HEALTH_ENTRIES)
+        .into_iter()
+        .find(matches)
+        .unwrap()
+        .id
+        .clone())
+}
 
 /// Element id of the Language Servers tab in the bottom dock.
 pub const LANGUAGE_SERVERS_TAB: &str = "dock.bottom.tab.language-server.servers";
@@ -3680,7 +3925,6 @@ fn bottom_divider(dock: &Rect) -> (f32, f32) {
 /// pointer. Returns whether the tab lay partly or wholly outside the dock
 /// before the wheel turned.
 fn reach_last_tab(ui: &mut Ui<'_>, location: &str) -> Outcome<bool> {
-    let dock = ui.visible(&format!("dock.{location}"))?.bounds;
     let prefix = format!("dock.{location}.tab.");
     let snapshot = ui.wait_for("the tabs of the dock", |snapshot| {
         !snapshot.with_prefix(&prefix).is_empty()
@@ -3690,29 +3934,44 @@ fn reach_last_tab(ui: &mut Ui<'_>, location: &str) -> Outcome<bool> {
         .last()
         .map(|tab| tab.id.clone());
     let last = last.expect("the condition checked for tabs");
-    let fits = |snapshot: &UiSnapshot| {
-        snapshot.find(&last).is_some_and(|tab| {
-            tab.visible
-                .is_some_and(|seen| seen.width >= tab.bounds.width - 0.5)
-        })
+    reach_dock_tab(ui, location, &last)
+}
+
+fn reach_dock_tab(ui: &mut Ui<'_>, location: &str, tab: &str) -> Outcome<bool> {
+    let dock = ui.visible(&format!("dock.{location}"))?.bounds;
+    let drawn = ui.wait_for(&format!("`{tab}` to be drawn"), |snapshot| {
+        snapshot.find(tab).is_some()
+    })?;
+    let mut node = drawn
+        .find(tab)
+        .expect("the condition found the tab")
+        .clone();
+    let fits = |node: &retrowork_workbench::semantics::UiNode| {
+        node.visible
+            .is_some_and(|seen| seen.width >= node.bounds.width - 0.5)
     };
+    let clipped = !fits(&node);
     let strip = (dock.x + dock.width / 2., dock.y + 12.);
-    let mut clipped = None;
-    for _ in 0..8 {
-        let snapshot = ui.wait_for(&format!("`{last}` to be drawn"), |snapshot| {
-            snapshot.find(&last).is_some()
-        })?;
-        let whole = fits(&snapshot);
-        clipped.get_or_insert(!whole);
-        if whole {
-            break;
+    let direction = if node.bounds.x < dock.x { -1 } else { 1 };
+    while !fits(&node) {
+        if node.bounds.width > dock.width {
+            return Err(format!("`{tab}` is wider than the dock"));
         }
-        ui.scroll_at(strip, 3)?;
+        let previous = node.bounds.x;
+        ui.scroll_at(strip, direction * 3)?;
+        let moved = ui.wait_for(&format!("`{tab}` to scroll into the dock"), |snapshot| {
+            snapshot.find(tab).is_some_and(|node| {
+                fits(node) || (node.bounds.x - previous) * (direction as f32) < -0.5
+            })
+        })?;
+        node = moved
+            .find(tab)
+            .expect("the condition found the tab")
+            .clone();
     }
-    ui.wait_for(&format!("`{last}` to fit in the dock"), fits)?;
-    ui.click(&last)?;
-    ui.expect_selected(&last, true)?;
-    Ok(clipped.unwrap_or(false))
+    ui.click(tab)?;
+    ui.expect_selected(tab, true)?;
+    Ok(clipped)
 }
 
 /// Resizes both docks with the pointer, hides, shows and resets them with

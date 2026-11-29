@@ -59,7 +59,7 @@ pub fn workspace_root(package: &Path, cancellation: &Cancellation) -> Result<Pat
     ]);
     let output = capture_with_cancel(&spec, 64 * 1024, Duration::from_secs(10), cancellation)?;
     if !output.outcome.succeeded() {
-        return Err(tool_failure(&output));
+        return Err(tool_failure("locate-project", &output));
     }
     let result: Value = serde_json::from_str(&output.stdout).map_err(|error| error.to_string())?;
     let manifest = result["root"]
@@ -149,22 +149,27 @@ fn parse_unit(package: &Value) -> Result<Unit, String> {
     })
 }
 
-fn tool_failure(output: &Captured) -> String {
+fn tool_failure(command: &str, output: &Captured) -> String {
     let lines: Vec<&str> = output
         .stderr
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
-    let tail = lines[lines.len().saturating_sub(3)..].join(" ");
+    let last = lines.len().saturating_sub(3);
+    let details = if last == 0 {
+        lines.join(" ")
+    } else {
+        format!("{} {}", lines[0], lines[last..].join(" "))
+    };
     let status = match &output.outcome {
         TaskOutcome::Exited(code) => format!("exit code {code}"),
         TaskOutcome::Signalled(signal) => format!("signal {signal}"),
         TaskOutcome::Cancelled => "cancelled".to_owned(),
     };
-    if tail.is_empty() {
-        format!("cargo metadata failed ({status})")
+    if details.is_empty() {
+        format!("cargo {command} failed ({status})")
     } else {
-        format!("cargo metadata failed ({status}): {tail}")
+        format!("cargo {command} failed ({status}): {details}")
     }
 }
 
@@ -311,7 +316,7 @@ impl ProjectProvider for CargoProvider {
 
     fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
         if !output.outcome.succeeded() {
-            return Err(tool_failure(output));
+            return Err(tool_failure("metadata", output));
         }
         let metadata: Value = serde_json::from_str(&output.stdout)
             .map_err(|error| format!("cargo metadata printed invalid JSON: {error}"))?;

@@ -209,6 +209,25 @@ servers. Closing a project stops its workspace server and leaves its tabs
 and unsaved edits open. Reopen the project to resume analysis in those tabs.
 Cargo must be able to resolve the workspace from its manifests.
 
+The status bar names the project and shows when analysis is loading, working,
+ready or unavailable. Activities such as indexing and checking use the titles
+and percentages the server sends. If a language action finds nothing while
+analysis is loading, RetroWork says the results may be incomplete. When the
+selected project's workspace lookup fails, the status bar shows that failure
+alongside any active work reported by another project. Interactive
+requests time out after eight seconds, or after thirty seconds if they overlap
+server-reported work. You can retry the action on the same server or restart
+it from Project Health.
+
+Look for a warning mark in *Projects* and open the *Project Health* tab to see
+discovery, language-server and last-build failures. Double-click the matching
+Retry or Restart action. Retry Workspace Lookup reruns Cargo's workspace lookup
+after you repair a manifest. Retry Discovery opens the existing configuration
+if Import found or already published one. Build retry uses the failed build's
+scope and the current build configuration. Use **Tools > Show Language Server Log** for
+the active project's recent server stderr and protocol trace. The log is
+bounded and starts fresh when the server restarts.
+
 In Rust files of Cargo projects, rust-analyzer's errors and warnings are
 underlined in the editor and listed in *Problems* with the build's. The Go
 menu has Go to Definition (`F12`), Find References (`Shift+F12`) and Document
@@ -359,7 +378,7 @@ Output says so and that file is not monitored.
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
 | `cargo run -p retrowork-testkit --bin retrowork-e2e` | The demo executable in a real window, driven by X11 input. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |
-| `bash scripts/coverage.sh` | Line coverage of platform, Projects, Cargo, Ninja and log plugins, at least 90%. |
+| `bash scripts/coverage.sh` | At least 90% aggregate line coverage of platform, editor, Projects, File Finder, Cargo, Ninja, Language Servers, Rust, Logs and Log Stats. |
 
 Before running E2E directly, build its application and sample executable with
 `cargo build -p retrowork-demo -p retrowork-plugin-sample`. For an exclusive-host

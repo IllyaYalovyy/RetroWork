@@ -38,6 +38,7 @@ mod configuration_view;
 pub mod configurations;
 mod configured;
 mod discovery;
+mod health;
 pub mod model;
 mod navigation;
 mod registry;
@@ -45,6 +46,7 @@ mod session;
 mod testing;
 mod views;
 pub use configurations::RunConfiguration;
+pub use health::ProjectIssue;
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
 use views::{OutputView, ProblemsView, TreeView};
@@ -85,6 +87,9 @@ pub const MODULE_ID: &str = "retrowork.projects";
 pub const VIEW_TREE: &str = "projects.tree";
 /// Id of the Problems view in the bottom dock.
 pub const VIEW_PROBLEMS: &str = "projects.problems";
+/// Id of the Project Health view.
+pub const VIEW_HEALTH: &str = "projects.health";
+
 /// Id of the Build Output view in the bottom dock.
 pub const VIEW_OUTPUT: &str = "projects.output";
 /// Id of the Test Results view in the bottom dock.
@@ -160,6 +165,7 @@ struct RunningTask {
     handle: TaskHandle,
     action: &'static ActionDefinition,
     target: String,
+    build: Option<actions::Launch>,
 }
 
 /// How the last task ended.
@@ -180,6 +186,8 @@ struct ProjectSession {
 /// One admitted discovery operation, independent of the current project.
 struct Discovery {
     generation: u64,
+    /// The failure this operation replaces on completion, even if its path changes.
+    retry: Option<u64>,
     cancellation: task::Cancellation,
     /// 0 prepares, 1 cancels, and 2 publishes configuration without further cancellation.
     publication: Arc<AtomicU8>,
@@ -214,6 +222,7 @@ struct Session {
     scope: Scope,
     task: Option<RunningTask>,
     last: Option<TaskResult>,
+    build_failure: Option<(actions::Launch, String)>,
     /// Increases with every task so that late events of an earlier task are
     /// ignored.
     generation: u64,
@@ -235,6 +244,7 @@ struct State {
     pending: Option<Discovery>,
     next_discovery: u64,
     open_error: Option<String>,
+    discovery_failures: Vec<health::DiscoveryFailure>,
     /// Projects of the last session that are still being reopened.
     restoring: Option<session::Restoring>,
     /// Recently opened project directories, newest first.
@@ -267,6 +277,7 @@ impl Default for Session {
             scope: Scope::Project,
             task: None,
             last: None,
+            build_failure: None,
             generation: 0,
             output: BoundedLog::default(),
             problems: Vec::new(),
@@ -297,6 +308,7 @@ pub struct ProjectWorkspace {
     /// Where local state of projects is stored; `None` keeps it in memory.
     local_state: Option<PathBuf>,
     observers: retrowork_platform::Registry<ConfigurationObserver>,
+    health: retrowork_platform::Registry<health::IssueProvider>,
 }
 
 const PROJECT_NODE: &str = "project";
@@ -323,6 +335,7 @@ impl ProjectWorkspace {
             registry,
             local_state,
             observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            health: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
                 active: Session::default(),
                 others: BTreeMap::new(),
@@ -331,6 +344,7 @@ impl ProjectWorkspace {
                 pending: None,
                 next_discovery: 0,
                 open_error: None,
+                discovery_failures: Vec::new(),
                 restoring: None,
                 recent: Vec::new(),
             }),
@@ -362,6 +376,18 @@ impl ProjectWorkspace {
                 name: current.project.name.clone(),
                 root: current.project.root.clone(),
                 generated: session.navigation.generated.clone(),
+            })
+            .collect()
+    }
+
+    /// Project folders and display names, with the active project first.
+    pub fn project_names(&self) -> Vec<(PathBuf, String)> {
+        let state = self.state.borrow();
+        std::iter::once(&state.active)
+            .chain(state.others.values())
+            .filter_map(|session| {
+                let project = &session.current.as_ref()?.project;
+                Some((project.root.clone(), project.name.clone()))
             })
             .collect()
     }
@@ -567,6 +593,13 @@ impl Module for ProjectsModule {
             ViewLocation::Left,
             10,
             Rc::new(TreeView(Rc::clone(&workspace))),
+        )?;
+        cx.view(
+            ViewId::literal(VIEW_HEALTH),
+            "Project Health",
+            ViewLocation::Bottom,
+            65,
+            Rc::new(health::HealthView(Rc::clone(&workspace))),
         )?;
         cx.view(
             ViewId::literal(VIEW_PROBLEMS),

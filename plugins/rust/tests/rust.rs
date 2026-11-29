@@ -831,3 +831,78 @@ fn analysis_takes_features_target_and_environment_from_the_build_configuration()
         "x86_64-unknown-linux-gnu"
     );
 }
+
+#[test]
+fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
+    use retrowork_projects::{VIEW_HEALTH, VIEW_TREE, config::ProjectConfig};
+
+    let fixture = package();
+    let root = fixture.path().canonicalize().unwrap();
+    ProjectConfig::new("Workspace retry".into(), "cargo".into(), vec![])
+        .create(&root)
+        .unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read(&manifest).unwrap();
+    fs::write(&manifest, "[invalid").unwrap();
+    open(&mut platform, &root.join("src/lib.rs"));
+    let health = ViewId::literal(VIEW_HEALTH);
+    let tree = |p: &Platform, id: &ViewId| {
+        let Some(ViewContent::Tree(tree)) = p.view_content(id) else {
+            panic!("expected a tree")
+        };
+        tree
+    };
+    settle(
+        &mut platform,
+        "the lookup failure appears in Project Health",
+        |p| {
+            tree(p, &health)
+                .roots
+                .iter()
+                .any(|row| row.label.contains("Cannot locate the workspace"))
+        },
+    );
+    let failed = tree(&platform, &health);
+    assert!(
+        failed
+            .roots
+            .iter()
+            .any(|row| row.label.contains("expected `]`"))
+    );
+    assert!(
+        tree(&platform, &ViewId::literal(VIEW_TREE)).roots[0]
+            .label
+            .starts_with("⚠ ")
+    );
+    let action = failed
+        .roots
+        .iter()
+        .find(|row| row.label.contains("Retry Workspace Lookup"))
+        .unwrap();
+    assert!(
+        platform
+            .contributions()
+            .status_items(platform.shell())
+            .any(|s| s == "Workspace retry: Analysis unavailable · Project Health")
+    );
+    fs::write(manifest, original).unwrap();
+    platform
+        .view_event(
+            &ViewTarget::View(health.clone()),
+            ViewEvent::TreeActivate(action.id.clone()),
+        )
+        .unwrap();
+    settle(&mut platform, "the repaired workspace has analysis", |p| {
+        p.contributions()
+            .status_items(p.shell())
+            .any(|s| s == "Workspace retry: Analysis ready")
+    });
+    assert!(tree(&platform, &health).roots.is_empty());
+    assert!(
+        !tree(&platform, &ViewId::literal(VIEW_TREE)).roots[0]
+            .label
+            .starts_with("⚠ ")
+    );
+}

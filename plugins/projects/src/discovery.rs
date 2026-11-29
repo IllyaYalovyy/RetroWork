@@ -14,7 +14,7 @@ struct Discovered {
 
 /// Resolves what the user typed: `~` is the home directory and relative paths
 /// start at the application's working directory.
-pub(super) fn resolve_directory(text: &str) -> Result<PathBuf, String> {
+fn absolute_directory(text: &str) -> Result<PathBuf, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("type the directory of a project".to_owned());
@@ -26,19 +26,34 @@ pub(super) fn resolve_directory(text: &str) -> Result<PathBuf, String> {
         }
         _ => PathBuf::from(text),
     };
-    let absolute = if expanded.is_absolute() {
-        expanded
-    } else {
-        std::env::current_dir()
-            .map_err(|error| format!("cannot read the working directory: {error}"))?
-            .join(expanded)
-    };
-    if !absolute.is_dir() {
-        return Err(format!("{} is not a directory", absolute.display()));
+    std::path::absolute(expanded).map_err(|error| format!("cannot resolve {text}: {error}"))
+}
+
+fn existing_directory(directory: &Path) -> Result<PathBuf, String> {
+    if !directory.is_dir() {
+        return Err(format!("{} is not a directory", directory.display()));
     }
-    absolute
+    directory
         .canonicalize()
-        .map_err(|error| format!("cannot open {}: {error}", absolute.display()))
+        .map_err(|error| format!("cannot open {}: {error}", directory.display()))
+}
+
+/// Canonicalizes the existing ancestor of a missing folder for later retry.
+fn retry_directory(directory: &Path) -> PathBuf {
+    for ancestor in directory.ancestors().skip(1) {
+        if let Ok(root) = ancestor.canonicalize() {
+            let remainder = directory
+                .strip_prefix(ancestor)
+                .expect("ancestor is a prefix");
+            return root.join(remainder);
+        }
+    }
+    directory.to_path_buf()
+}
+
+#[cfg(test)]
+pub(super) fn resolve_directory(text: &str) -> Result<PathBuf, String> {
+    existing_directory(&absolute_directory(text)?)
 }
 
 impl ProjectWorkspace {
@@ -50,13 +65,21 @@ impl ProjectWorkspace {
         import: bool,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
+        let directory = absolute_directory(text).map_err(CommandError::failed)?;
+        self.open_directory(directory, import, None, cx)
+    }
+
+    /// Starts discovery for an absolute path, optionally retrying a health entry.
+    pub(super) fn open_directory(
+        &self,
+        mut directory: PathBuf,
+        import: bool,
+        retry: Option<u64>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         if self.is_discovering() {
             return Err(CommandError::failed("project discovery is already running"));
         }
-        if text.trim().is_empty() {
-            return Err(CommandError::failed("type the directory of a project"));
-        }
-        let directory = PathBuf::from(text.trim());
         let providers = self.registry.providers();
         let local_state = self.local_state.clone();
         let cancellation = task::Cancellation::default();
@@ -68,6 +91,7 @@ impl ProjectWorkspace {
             state.open_error = None;
             state.pending = Some(Discovery {
                 generation,
+                retry,
                 cancellation: cancellation.clone(),
                 publication: publication.clone(),
             });
@@ -80,13 +104,23 @@ impl ProjectWorkspace {
             .record("project.discovering", directory.display().to_string());
 
         let inbox = cx.services.inbox();
+        let attempted = directory.clone();
         let spawned = std::thread::Builder::new()
             .name("project-discovery".into())
             .spawn(move || {
+                let mut retry_import = import;
                 let result = (|| {
-                    let directory = resolve_directory(&directory.to_string_lossy())?;
+                    directory = match existing_directory(&directory) {
+                        Ok(root) => root,
+                        Err(reason) => {
+                            directory = retry_directory(&directory);
+                            return Err(reason);
+                        }
+                    };
+                    let directory = directory.clone();
                     let configured = if import {
                         if directory.join(config::CONFIG_PATH).exists() {
+                            retry_import = false;
                             return Err("project is already configured; use Open Project".into());
                         }
                         None
@@ -156,6 +190,7 @@ impl ProjectWorkspace {
                             .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
                             .map_err(|_| "project discovery cancelled".to_owned())?;
                         config.create(&directory)?;
+                        retry_import = false;
                     }
                     project.name = config.name.clone();
                     let suggested = provider.as_ref().map_or_else(
@@ -193,7 +228,7 @@ impl ProjectWorkspace {
                 })();
                 let _ = inbox.post_blocking(Box::new(move |cx| {
                     if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
-                        workspace.discovered(generation, directory, result, cx);
+                        workspace.discovered(generation, directory, retry_import, result, cx);
                     }
                 }));
             });
@@ -203,11 +238,12 @@ impl ProjectWorkspace {
                 Ok(())
             }
             Err(error) => {
-                let mut state = self.state.borrow_mut();
-                state.pending = None;
-                Err(CommandError::Failed(format!(
-                    "cannot start discovery: {error}"
-                )))
+                let reason = format!("cannot start discovery: {error}");
+                self.state.borrow_mut().pending = None;
+                let directory =
+                    existing_directory(&attempted).unwrap_or_else(|_| retry_directory(&attempted));
+                self.record_discovery_failure(generation, retry, directory, import, &reason);
+                Err(CommandError::Failed(reason))
             }
         }
     }
@@ -220,18 +256,20 @@ impl ProjectWorkspace {
         &self,
         generation: u64,
         directory: PathBuf,
+        import: bool,
         result: Result<Discovered, String>,
         cx: &mut CommandContext<'_>,
     ) {
         let mut state = self.state.borrow_mut();
-        if !state
+        let Some(pending) = state
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.generation == generation)
-        {
+            .filter(|pending| pending.generation == generation)
+        else {
             return;
-        }
-        let cancelled = state.pending.as_ref().unwrap().cancellation.is_cancelled();
+        };
+        let retry = pending.retry;
+        let cancelled = pending.cancellation.is_cancelled();
         state.pending = None;
         drop(state);
         let restoring = self.restoring_selection();
@@ -243,8 +281,16 @@ impl ProjectWorkspace {
             self.stop_restoring(cx);
             return;
         }
+        if let Err(reason) = &result {
+            self.record_discovery_failure(generation, retry, directory.clone(), import, reason);
+        }
         match (result, restoring) {
-            (Ok(discovered), restoring) => self.install(discovered, restoring, cx),
+            (Ok(discovered), restoring) => {
+                self.state.borrow_mut().discovery_failures.retain(|failed| {
+                    Some(failed.generation) != retry && failed.directory != discovered.project.root
+                });
+                self.install(discovered, restoring, cx);
+            }
             (Err(reason), Some(_)) => self.skip_restored(&directory, &reason, cx),
             (Err(reason), None) => {
                 let message = format!("Cannot open {}: {reason}", directory.display());

@@ -144,6 +144,9 @@ impl ProjectProvider for FakeProvider {
         project: &Project,
         query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
     ) -> Result<serde_json::Value, String> {
+        if project.root.join("fail-configuration-facts").exists() {
+            return Err("could not read configuration facts".into());
+        }
         let speeds = query(&ProcessSpec::new("/bin/echo", &project.root).args(["fast slow"]))?;
         let speeds: Vec<&str> = speeds.stdout.split_whitespace().collect();
         Ok(serde_json::json!({ "speeds": speeds }))
@@ -2661,4 +2664,223 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
             pair("rerun-failed-tests", COMMAND_RERUN_FAILED),
         ]
     );
+}
+
+/// Recovers after an import published its configuration but discovery later failed.
+#[test]
+fn retry_discovery_reopens_an_already_published_import() {
+    use retrowork_projects::{COMMAND_IMPORT, VIEW_HEALTH, config::CONFIG_PATH};
+
+    let fixture = project("echo built");
+    let config = fixture.path().join(CONFIG_PATH);
+    fs::remove_file(&config).unwrap();
+    let broken_facts = fixture.path().join("fail-configuration-facts");
+    fs::write(&broken_facts, "").unwrap();
+    let mut platform = platform();
+    platform
+        .execute(
+            &command(COMMAND_IMPORT),
+            Some(&serde_json::json!({"directory": fixture.path()})),
+        )
+        .unwrap();
+    settle(&mut platform, "the import fails after publication", |p| {
+        !workspace(p).is_discovering()
+    });
+    let published = fs::read(&config).unwrap();
+    assert!(workspace(&platform).project().is_none());
+    assert!(tree(&platform).roots[0].label.starts_with("⚠ "));
+    fs::remove_file(broken_facts).unwrap();
+
+    platform
+        .view_event(
+            &view(VIEW_HEALTH),
+            ViewEvent::TreeActivate("discovery-1/action".into()),
+        )
+        .unwrap();
+    settle(&mut platform, "retry opens the project", |p| {
+        workspace(p).project().is_some()
+    });
+    assert_eq!(fs::read(config).unwrap(), published);
+    assert_eq!(tree(&platform).roots.len(), 1);
+    assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
+}
+
+#[test]
+fn a_cancelled_retry_and_successful_test_leave_the_last_build_failure_visible() {
+    use retrowork_projects::VIEW_HEALTH;
+
+    let fixture = project("exit 2");
+    let mut platform = platform();
+    open(&mut platform, fixture.path());
+
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    let marked = |platform: &Platform| tree(platform).roots[0].label.starts_with("⚠ ");
+    assert!(marked(&platform));
+
+    execute(&mut platform, COMMAND_TEST).unwrap();
+    finish(&mut platform);
+    assert!(marked(&platform));
+
+    let retry = |platform: &mut Platform| {
+        platform
+            .view_event(
+                &view(VIEW_HEALTH),
+                ViewEvent::TreeActivate("build-1/action".into()),
+            )
+            .unwrap();
+    };
+    fs::write(fixture.path().join("build.sh"), "sleep 30").unwrap();
+    retry(&mut platform);
+    execute(&mut platform, COMMAND_STOP).unwrap();
+    finish(&mut platform);
+    assert!(marked(&platform));
+
+    fs::write(fixture.path().join("build.sh"), "echo fixed").unwrap();
+    retry(&mut platform);
+    finish(&mut platform);
+    assert!(lines(&platform).iter().any(|line| line == "fixed"));
+    assert!(!marked(&platform));
+}
+
+#[test]
+fn absolute_open_clears_a_relative_discovery_failure() {
+    let fixture = project("echo built");
+    let directory = fixture.path().canonicalize().unwrap();
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let common = cwd
+        .ancestors()
+        .find(|root| directory.starts_with(root))
+        .unwrap();
+    let mut relative: PathBuf = cwd
+        .strip_prefix(common)
+        .unwrap()
+        .components()
+        .map(|_| "..")
+        .collect();
+    relative.push(directory.strip_prefix(common).unwrap());
+
+    let failing = directory.join("fail-configuration-facts");
+    fs::write(&failing, "").unwrap();
+    let mut platform = platform();
+    platform
+        .execute(
+            &command(COMMAND_OPEN),
+            Some(&serde_json::json!({"directory": relative})),
+        )
+        .unwrap();
+    settle(&mut platform, "relative discovery fails", |p| {
+        !workspace(p).is_discovering()
+    });
+    assert!(tree(&platform).roots[0].label.starts_with("⚠ "));
+
+    fs::remove_file(failing).unwrap();
+    open(&mut platform, &directory);
+    assert_eq!(tree(&platform).roots.len(), 1);
+    assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
+}
+
+#[test]
+fn retry_discovery_opens_an_existing_configuration_after_import_is_refused() {
+    use retrowork_projects::{COMMAND_IMPORT, VIEW_HEALTH, config::CONFIG_PATH};
+    let fixture = project("echo built");
+    let config = fixture.path().join(CONFIG_PATH);
+    let original = fs::read(&config).unwrap();
+    let mut platform = platform();
+    platform
+        .execute(
+            &command(COMMAND_IMPORT),
+            Some(&serde_json::json!({"directory": fixture.path()})),
+        )
+        .unwrap();
+    settle(&mut platform, "import is refused", |p| {
+        !workspace(p).is_discovering()
+    });
+    assert!(platform.shell().status().contains("already configured"));
+    platform
+        .view_event(
+            &view(VIEW_HEALTH),
+            ViewEvent::TreeActivate("discovery-1/action".into()),
+        )
+        .unwrap();
+    settle(&mut platform, "retry opens the configuration", |p| {
+        workspace(p).project().is_some()
+    });
+    assert_eq!(fs::read(config).unwrap(), original);
+    assert_eq!(tree(&platform).roots.len(), 1);
+    assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
+}
+
+#[test]
+fn retry_discovery_through_a_restored_symlink_replaces_then_clears_the_failure() {
+    for retry_before_configured in [false, true] {
+        retry_restored_symlink(retry_before_configured);
+    }
+}
+
+fn retry_restored_symlink(retry_before_configured: bool) {
+    use retrowork_projects::VIEW_HEALTH;
+
+    let fixture = project("echo built");
+    let canonical = canonical(&fixture);
+    let state = tempfile::tempdir().unwrap();
+    {
+        let mut platform = restarted(state.path(), false);
+        open(&mut platform, &canonical);
+    }
+    let link = state.path().join("project-link");
+    let target = state.path().join("project-target");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let state_file = state.path().join("state.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    saved["modules"][retrowork_projects::MODULE_ID]["open"][0]["root"] = serde_json::json!(link);
+    fs::write(state_file, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let mut platform = restarted(state.path(), false);
+    let health = |p: &Platform| {
+        let Some(ViewContent::Tree(tree)) = p.view_content(&ViewId::literal(VIEW_HEALTH)) else {
+            panic!("expected Project Health")
+        };
+        tree.roots
+    };
+    let retry = |p: &mut Platform, action| {
+        p.view_event(&view(VIEW_HEALTH), ViewEvent::TreeActivate(action))
+            .unwrap();
+        settle(p, "retry discovery finishes", |p| {
+            !workspace(p).is_discovering()
+        });
+    };
+    assert!(roots(&platform).is_empty());
+    assert!(tree(&platform).roots[0].label.contains("⚠ project-link"));
+    let failed = health(&platform);
+    assert_eq!(failed.len(), 2);
+    assert!(failed[0].label.contains("is not a directory"));
+    assert_eq!(failed[1].label, "↻ Retry Discovery");
+
+    // Restoring the directory can still leave it without a usable configuration.
+    let action = if retry_before_configured {
+        fs::create_dir(&target).unwrap();
+        retry(&mut platform, failed[1].id.clone());
+        let failed_again = health(&platform);
+        assert_eq!(failed_again.len(), 2);
+        assert!(
+            failed_again[0]
+                .label
+                .contains("has no RetroWork configuration")
+        );
+        assert_eq!(failed_again[1].label, "↻ Retry Discovery");
+        assert_eq!(tree(&platform).roots.len(), 1);
+        assert!(tree(&platform).roots[0].label.contains("⚠ project-target"));
+        fs::remove_dir(&target).unwrap();
+        failed_again[1].id.clone()
+    } else {
+        failed[1].id.clone()
+    };
+    fs::rename(&canonical, &target).unwrap();
+    retry(&mut platform, action);
+    assert_eq!(roots(&platform), [target.canonicalize().unwrap()]);
+    assert!(health(&platform).is_empty());
+    assert_eq!(tree(&platform).roots.len(), 1);
+    assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
 }

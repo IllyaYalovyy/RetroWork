@@ -24,12 +24,17 @@ impl Candidate {
         let key = (spec.name.clone(), folder);
         Self { spec, key }
     }
+
+    /// The nearest candidate folder, before workspace resolution.
+    pub(crate) fn folder(&self) -> &Path {
+        &self.key.1
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Roots {
     /// Results, including failures, are retained only while a candidate is in use.
-    resolved: HashMap<Key, Option<PathBuf>>,
+    resolved: HashMap<Key, Result<PathBuf, String>>,
     /// A cancelled lookup keeps this slot until its worker finishes.
     running: Option<(Key, Cancellation)>,
 }
@@ -37,19 +42,50 @@ pub(crate) struct Roots {
 impl Roots {
     pub(crate) fn get<'a>(&'a self, candidate: &'a Candidate) -> Option<&'a PathBuf> {
         if candidate.spec.workspace_root.is_some() {
-            self.resolved.get(&candidate.key)?.as_ref()
+            self.resolved.get(&candidate.key)?.as_ref().ok()
         } else {
             Some(&candidate.key.1)
         }
     }
 
+    /// Whether this document still needs its workspace resolved.
+    pub(crate) fn is_pending(&self, candidate: &Candidate) -> bool {
+        candidate.spec.workspace_root.is_some() && !self.resolved.contains_key(&candidate.key)
+    }
+
     /// Whether the candidate belongs to the root or still needs a lookup.
     pub(crate) fn may_belong(&self, candidate: &Candidate, root: &Path) -> bool {
         candidate.spec.workspace_root.is_some()
-            && self
-                .resolved
-                .get(&candidate.key)
-                .is_none_or(|found| found.as_deref() == Some(root))
+            && match self.resolved.get(&candidate.key) {
+                Some(Ok(found)) => found == root,
+                Some(Err(_)) => candidate.folder().starts_with(root),
+                None => true,
+            }
+    }
+
+    pub(crate) fn failure(&self, candidate: &Candidate) -> Option<&str> {
+        self.resolved
+            .get(&candidate.key)?
+            .as_ref()
+            .err()
+            .map(String::as_str)
+    }
+
+    pub(crate) fn failures(&self) -> impl Iterator<Item = (&str, &Path, &str)> {
+        self.resolved.iter().filter_map(|((name, folder), result)| {
+            Some((
+                name.as_str(),
+                folder.as_path(),
+                result.as_ref().err()?.as_str(),
+            ))
+        })
+    }
+
+    /// Makes failed lookups eligible for the worker again.
+    pub(crate) fn retry(&mut self, only: Option<(&str, &Path)>) {
+        self.resolved.retain(|(name, folder), result| {
+            result.is_ok() || only.is_some_and(|only| only != (name.as_str(), folder.as_path()))
+        });
     }
 
     /// Drops stale results, cancels work with no documents, and starts the
@@ -116,7 +152,7 @@ impl Roots {
                 Tone::Error,
             );
         }
-        self.resolved.insert(key, result.ok());
+        self.resolved.insert(key, result);
     }
 
     pub(crate) fn cancel(&self) {

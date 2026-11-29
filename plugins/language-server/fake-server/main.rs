@@ -7,6 +7,7 @@
 //! - `initialize` with full text synchronization, `shutdown` with `null`, and
 //!   `exit` by exiting with 0 after `shutdown` was answered, 1 otherwise;
 //! - `fake/echo` with its parameters;
+//! - `fake/progress` by publishing a work-done update, then with `null`;
 //! - `fake/held` only when the next `textDocument/didOpen`, `didChange` or
 //!   `didClose` arrives, with that message's version. Cancellation is logged
 //!   but does not answer;
@@ -44,6 +45,9 @@
 //!   then write this process's PID;
 //! - `--answers FILE`: the answers to navigation and assistance requests;
 //! - `--defer-answers`: hold those answers like `fake/held`;
+//! - `--progress-until FILE`: report work until FILE exists, checked on input;
+//! - `--hold-definitions FILE`: hold definitions while FILE exists and send
+//!   their late answers on cancellation;
 //! - `--diagnose`: publish diagnostics for every opened or changed text, with
 //!   its version: an error for each `bad` and a warning for each `meh`;
 //! - `--utf32`: count columns in characters instead of UTF-16 units;
@@ -84,6 +88,8 @@ struct Options {
     pid_file: Option<String>,
     answers: Option<String>,
     defer_answers: bool,
+    progress_until: Option<String>,
+    hold_definitions: Option<String>,
     diagnose: bool,
     utf32: bool,
     pull: bool,
@@ -91,7 +97,17 @@ struct Options {
 
 fn options() -> Options {
     let mut options = Options::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args();
+    if args
+        .next()
+        .as_deref()
+        .and_then(|name| Path::new(name).file_name())
+        .is_some_and(|name| name == "rust-analyzer")
+    {
+        // The native test runner gives only the health scenario this alias.
+        options.progress_until = Some(".retrowork-e2e-loaded".into());
+        options.hold_definitions = Some(".retrowork-e2e-stall".into());
+    }
     let number = |value: Option<String>| value.and_then(|ms| ms.parse().ok());
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -112,6 +128,8 @@ fn options() -> Options {
             "--pid-file" => options.pid_file = args.next(),
             "--answers" => options.answers = args.next(),
             "--defer-answers" => options.defer_answers = true,
+            "--progress-until" => options.progress_until = args.next(),
+            "--hold-definitions" => options.hold_definitions = args.next(),
             "--diagnose" => options.diagnose = true,
             "--utf32" => options.utf32 = true,
             "--pull" => options.pull = true,
@@ -165,6 +183,17 @@ fn configuration_request() -> Request {
         "workspace/configuration".into(),
         json!({ "items": [] }),
     )
+}
+
+fn progress(value: Value) {
+    send(Notification::new(
+        "$/progress".into(),
+        json!({ "token": "index", "value": value }),
+    ));
+}
+
+fn progress_created(response: &Response) -> bool {
+    response.id == RequestId::from("progress".to_owned()) && response.response_result.is_ok()
 }
 
 fn initialize_result(options: &Options) -> Value {
@@ -259,10 +288,20 @@ fn main() {
     let mut input = BufReader::new(io::stdin().lock());
     let mut held: Vec<RequestId> = Vec::new();
     let mut deferred: Vec<(RequestId, String)> = Vec::new();
+    let mut progress_active = false;
     let mut texts: HashMap<String, String> = HashMap::new();
     let shut_down = Arc::new(AtomicBool::new(false));
     while let Some(message) = Message::read(&mut input).expect("a valid message") {
         log.record(&serde_json::to_value(&message).unwrap());
+        if progress_active
+            && options
+                .progress_until
+                .as_deref()
+                .is_some_and(|file| Path::new(file).exists())
+        {
+            progress(json!({ "kind": "end" }));
+            progress_active = false;
+        }
         match message {
             Message::Request(request) => match request.method.as_str() {
                 "initialize" if options.silent => {}
@@ -284,6 +323,10 @@ fn main() {
                     });
                 }
                 "fake/echo" => send(Response::new_ok(request.id, request.params)),
+                "fake/progress" => {
+                    progress(request.params);
+                    send(Response::new_ok(request.id, Value::Null));
+                }
                 "fake/held" if options.close_input_on_held => close_input(),
                 "fake/held" => held.push(request.id),
                 "textDocument/diagnostic" => {
@@ -304,6 +347,14 @@ fn main() {
                     ));
                     send(Response::new_ok(request.id, Value::Null));
                 }
+                "textDocument/definition"
+                    if options
+                        .hold_definitions
+                        .as_deref()
+                        .is_some_and(|file| Path::new(file).exists()) =>
+                {
+                    deferred.push((request.id, request.method));
+                }
                 method if SCRIPTED.contains(&method) && options.defer_answers => {
                     deferred.push((request.id, request.method));
                 }
@@ -319,6 +370,20 @@ fn main() {
             },
             Message::Notification(notification) => match notification.method.as_str() {
                 "initialized" => {
+                    if options.progress_until.is_some() {
+                        eprintln!("fake server stderr for analysis");
+                        send(Notification::new(
+                            "$/logTrace".into(),
+                            json!({
+                                "message": "fake server trace for analysis",
+                            }),
+                        ));
+                        send(Request::new(
+                            RequestId::from("progress".to_owned()),
+                            "window/workDoneProgress/create".into(),
+                            json!({ "token": "index" }),
+                        ));
+                    }
                     if options.talk {
                         send(Notification::new(
                             "window/showMessage".into(),
@@ -374,6 +439,17 @@ fn main() {
                         ));
                     }
                 }
+                "$/cancelRequest" if options.hold_definitions.is_some() => {
+                    let id = &notification.params["id"];
+                    if let Some(index) = deferred.iter().position(|(key, _)| json!(key) == *id) {
+                        let (id, method) = deferred.remove(index);
+                        send(Response::new_ok(
+                            id.clone(),
+                            navigation_answer(&options, &method),
+                        ));
+                        log.record(&json!({ "lateReply": id }));
+                    }
+                }
                 "exit" => {
                     let answered = shut_down.load(Ordering::SeqCst);
                     if !answered {
@@ -383,6 +459,19 @@ fn main() {
                 }
                 _ => {}
             },
+            Message::Response(response) if progress_created(&response) => {
+                if options
+                    .progress_until
+                    .as_deref()
+                    .is_some_and(|file| !Path::new(file).exists())
+                {
+                    progress(json!({ "kind": "begin", "title": "Indexing" }));
+                    progress(
+                        json!({ "kind": "report", "percentage": 42, "message": "workspace crates" }),
+                    );
+                    progress_active = true;
+                }
+            }
             Message::Response(_) => {}
         }
     }

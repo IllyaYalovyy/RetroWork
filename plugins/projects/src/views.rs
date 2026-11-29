@@ -23,7 +23,7 @@ impl ViewProvider for TreeView {
             .filter(|session| session.current.is_some())
             .collect();
         sessions.sort_by_key(|session| session.id);
-        let roots = sessions
+        let mut roots: Vec<_> = sessions
             .into_iter()
             .map(|session| {
                 let ProjectSession { project, provider } = session.current.as_ref().unwrap();
@@ -71,10 +71,41 @@ impl ViewProvider for TreeView {
                     expanded: true,
                     children,
                 };
+                if session.build_failure.is_some()
+                    || !self.0.issues(&project.root).is_empty()
+                    || state
+                        .discovery_failures
+                        .iter()
+                        .any(|failure| failure.directory == project.root)
+                {
+                    root.label.insert_str(0, "⚠ ");
+                }
                 qualify(&mut root, session);
                 root
             })
             .collect();
+        roots.extend(
+            state
+                .discovery_failures
+                .iter()
+                .filter(|failure| {
+                    !std::iter::once(&state.active)
+                        .chain(state.others.values())
+                        .any(|session| {
+                            session
+                                .current
+                                .as_ref()
+                                .is_some_and(|open| open.project.root == failure.directory)
+                        })
+                })
+                .map(|failure| TreeNode {
+                    id: format!("discovery-{}", failure.generation),
+                    label: format!("⚠ {} (discovery failed)", failure.name()),
+                    is_folder: false,
+                    expanded: false,
+                    children: vec![],
+                }),
+        );
         ViewContent::Tree(TreeModel {
             roots,
             selected: state.active.selected.clone(),
@@ -113,6 +144,11 @@ impl TreeView {
                     state.active.collapsed.insert(local);
                 }
                 state.active.selected = Some(node);
+                Ok(())
+            }
+            ViewEvent::TreeSelect(node) if node.starts_with("discovery-") => Ok(()),
+            ViewEvent::TreeActivate(node) if node.starts_with("discovery-") => {
+                cx.shell.show_view(ViewId::literal(VIEW_HEALTH));
                 Ok(())
             }
             ViewEvent::TreeSelect(node) => self.0.select(&node),

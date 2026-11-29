@@ -599,6 +599,10 @@ impl Workbench {
 
     fn render_status_bar(&self, cx: &App) -> impl IntoElement {
         let status = self.platform.shell().status().to_owned();
+        let items = self
+            .platform
+            .contributions()
+            .status_items(self.platform.shell());
         let theme = cx.theme().mode.name();
         let modules = self.platform.modules();
         let active = modules.iter().filter(|module| module.is_active()).count();
@@ -625,6 +629,19 @@ impl Workbench {
                     .child(status.clone())
                     .child(Probe::new("status.message", Role::Text, status).element(&self.frame)),
             )
+            .children(items.enumerate().map(|(index, text)| {
+                div()
+                    .relative()
+                    .max_w(gpui::relative(0.48))
+                    .min_w_0()
+                    .pl_3()
+                    .truncate()
+                    .child(text.clone())
+                    .child(
+                        Probe::new(format!("status.item.{index}"), Role::Text, text)
+                            .element(&self.frame),
+                    )
+            }))
             .child(
                 div()
                     .relative()

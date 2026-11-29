@@ -460,6 +460,11 @@ impl<'a> ActivationContext<'a> {
         Ok(())
     }
 
+    /// Adds text beside the transient status message. Return `None` to hide it.
+    pub fn status_item(&mut self, text: impl Fn(&crate::Shell) -> Option<String> + 'static) {
+        self.staged.status_items.push(Rc::new(text));
+    }
+
     /// Calls `observer` after every turn of the platform, so it can follow
     /// documents as they open, change and close.
     pub fn observe_documents(&mut self, observer: Rc<dyn DocumentObserver>) {
