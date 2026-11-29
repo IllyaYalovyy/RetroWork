@@ -20,6 +20,8 @@ pub enum FileError {
     Io(#[from] std::io::Error),
     #[error("could not finish writing the new file, which may contain partial data: {0}")]
     WriteNew(#[source] std::io::Error),
+    #[error("could not preserve file metadata: {0}")]
+    Metadata(#[source] std::io::Error),
     #[error("not a regular file")]
     NotRegular,
     #[error("text exceeds the {0} byte limit")]
@@ -62,6 +64,78 @@ pub fn identity(path: &Path) -> PathBuf {
     resolved.unwrap_or_else(|| path.to_path_buf())
 }
 
+/// Identifies one existing file independently of how its name is spelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    volume: u64,
+    index: u64,
+}
+
+impl FileIdentity {
+    /// Captures identity for a normalized path. This may perform filesystem I/O.
+    pub fn at(path: &Path) -> Option<Self> {
+        named_file(path).ok()?.1
+    }
+
+    /// Captures identity from an open descriptor and its metadata.
+    pub fn from_file(file: &File, metadata: &Metadata) -> Option<Self> {
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let _ = file;
+            Some(Self {
+                volume: metadata.dev(),
+                index: metadata.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let handle = winapi_util::Handle::from_file(file.try_clone().ok()?);
+            let info = winapi_util::file::information(&handle).ok()?;
+            let index = info.file_index();
+            (index != 0).then_some(Self {
+                volume: info.volume_serial_number(),
+                index,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            None
+        }
+    }
+}
+
+/// Reads the named entry without following a final symlink.
+fn named_file(path: &Path) -> std::io::Result<(Metadata, Option<FileIdentity>)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = windows_open_options().access_mode(0).open(path)?;
+        let metadata = file.metadata()?;
+        let identity = FileIdentity::from_file(&file, &metadata);
+        Ok((metadata, identity))
+    }
+    #[cfg(not(windows))]
+    {
+        let metadata = fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            metadata.is_file().then(|| FileIdentity {
+                volume: metadata.dev(),
+                index: metadata.ino(),
+            })
+        };
+        #[cfg(not(unix))]
+        let identity = None;
+        Ok((metadata, identity))
+    }
+}
+
 /// What one bounded read found at a document's path.
 #[derive(Debug)]
 pub enum Disk {
@@ -69,14 +143,20 @@ pub enum Disk {
     Present(DocumentFile),
     /// Nothing exists at the path any more.
     Missing,
+    /// A regular file whose contents could not be read due to permissions.
+    ReadDenied {
+        reason: String,
+        metadata: Metadata,
+        identity: Option<FileIdentity>,
+    },
     /// Something exists that cannot be a document: the reason is for display.
-    Unreadable(String),
+    Unreadable(String, Option<FileIdentity>),
 }
 
 /// Exclusively creates the resolved path, writes its contents and flushes them.
 /// Leaves the new entry in place on a write error, since the name may already
 /// identify a different file by the time cleanup runs.
-fn create_new_file(path: &Path, text: &str) -> Result<(), FileError> {
+fn create_new_file(path: &Path, text: &str) -> Result<File, FileError> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -87,7 +167,8 @@ fn create_new_file(path: &Path, text: &str) -> Result<(), FileError> {
     let mut file = options.open(path)?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(FileError::WriteNew)
+        .map_err(FileError::WriteNew)?;
+    Ok(file)
 }
 
 /// What a Save As destination holds, with its path resolved.
@@ -102,22 +183,30 @@ pub enum Destination {
 impl Destination {
     /// Looks at what `path` holds, resolving its parent directory but never
     /// following a symlink at the name itself. Refuses symlinks, directories,
-    /// other special files, files that cannot be written and hard links.
+    /// other special files and files that cannot be written.
     ///
-    /// Streams the entire existing file to recognize later changes, including
-    /// files too large to open in the editor. Call it on a worker thread.
+    /// Streams the entire existing file if readable, otherwise checks metadata.
+    /// Call it on a worker thread.
     pub fn inspect(path: &Path) -> Result<Self, FileError> {
         let path = resolve(path)?;
-        let (file, metadata) = match open_regular(&path) {
-            Ok(opened) => opened,
-            Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+        let (metadata, identity) = match named_file(&path) {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::New(path));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
-        check_replaceable(&path, &metadata)?;
-        let version = Version::read(&file, stamp(&metadata))?;
+        require_regular(&metadata)?;
+        let (_, _, version) = inspect_existing(&path, &metadata, identity, true)?;
         Ok(Self::Existing(Replacement { path, version }))
+    }
+
+    /// The inspected identity of an existing file, when available.
+    pub fn file_identity(&self) -> Option<FileIdentity> {
+        match self {
+            Self::New(_) => None,
+            Self::Existing(target) => target.version.identity,
+        }
     }
 
     /// The resolved path.
@@ -145,41 +234,60 @@ impl Replacement {
     /// Holds the inspected file open and verifies its current version and writability.
     fn unchanged(&self) -> Result<(File, Metadata), FileError> {
         let still_names_version = || {
-            fs::symlink_metadata(&self.path)
-                .is_ok_and(|current| stamp(&current) == self.version.stamp)
+            named_file(&self.path)
+                .is_ok_and(|(metadata, identity)| self.version.matches_entry(&metadata, identity))
         };
-        let (file, metadata) = match open_regular(&self.path) {
-            Ok(opened) => opened,
-            Err(error @ FileError::Io(_)) if still_names_version() => {
-                return Err(error);
+        let (metadata, identity) = match named_file(&self.path) {
+            Ok((metadata, identity)) if self.version.matches_entry(&metadata, identity) => {
+                (metadata, identity)
+            }
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(error.into());
             }
             _ => return Err(FileError::DestinationChanged),
         };
-        let initial = stamp(&metadata);
-        if initial != self.version.stamp || Version::read(&file, initial)? != self.version {
+        let (file, metadata, current) = match inspect_existing(
+            &self.path,
+            &metadata,
+            identity,
+            self.version.digest.is_some(),
+        ) {
+            Err(_) if !still_names_version() => return Err(FileError::DestinationChanged),
+            inspected => inspected?,
+        };
+        if current != self.version {
             return Err(FileError::DestinationChanged);
         }
-        let writable = check_replaceable(&self.path, &metadata);
-        if !still_names_version() {
-            return Err(FileError::DestinationChanged);
-        }
-        writable?;
         Ok((file, metadata))
     }
 }
 
 /// Identifies one state of a file: which file it is, its size, the times its
-/// contents and metadata last changed, and a digest of all its contents.
+/// contents and metadata last changed, and a digest when the file can be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Version {
     stamp: Stamp,
-    digest: [u8; 32],
+    identity: Option<FileIdentity>,
+    digest: Option<[u8; 32]>,
 }
 
 impl Version {
+    fn matches_entry(&self, metadata: &Metadata, identity: Option<FileIdentity>) -> bool {
+        metadata.is_file() && stamp(metadata) == self.stamp && identity == self.identity
+    }
+
     /// Hashes a freshly opened descriptor up to its recorded size and checks
     /// that it still has the same length and metadata after the read.
-    fn read(mut file: &File, initial: Stamp) -> Result<Self, FileError> {
+    fn read(
+        mut file: &File,
+        initial: Stamp,
+        identity: Option<FileIdentity>,
+    ) -> Result<Self, FileError> {
         let size = initial.size;
         let mut digest = Sha256::new();
         if std::io::copy(&mut file.take(size), &mut digest)? != size
@@ -190,17 +298,54 @@ impl Version {
         }
         Ok(Self {
             stamp: initial,
-            digest: digest.finalize().into(),
+            identity,
+            digest: Some(digest.finalize().into()),
         })
     }
 }
 
-/// File identity and metadata used to detect changes before replacement.
+/// Opens a writable target without truncating it. A write-only descriptor
+/// still provides checked metadata and lets staging preserve its attributes.
+fn inspect_existing(
+    path: &Path,
+    named: &Metadata,
+    named_identity: Option<FileIdentity>,
+    hash_contents: bool,
+) -> Result<(File, Metadata, Version), FileError> {
+    check_writable(path, named)?;
+    let (file, metadata, readable) = match open_checked(path, false) {
+        Ok((file, metadata)) => (file, metadata, true),
+        Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let (file, metadata) = open_checked(path, true)?;
+            (file, metadata, false)
+        }
+        Err(error) => return Err(error),
+    };
+    let initial = stamp(named);
+    let identity = FileIdentity::from_file(&file, &metadata);
+    if stamp(&metadata) != initial || identity != named_identity {
+        return Err(FileError::DestinationChanged);
+    }
+    let version = if readable && hash_contents {
+        Version::read(&file, initial, identity)?
+    } else {
+        Version {
+            stamp: initial,
+            identity,
+            digest: None,
+        }
+    };
+    let (current, identity) = named_file(path)?;
+    if !version.matches_entry(&current, identity) {
+        return Err(FileError::DestinationChanged);
+    }
+    Ok((file, metadata, version))
+}
+
+/// Unix metadata used to detect changes before replacement.
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp {
-    device: u64,
-    inode: u64,
     size: u64,
     modified: [i64; 2],
     mode: u32,
@@ -220,13 +365,11 @@ struct Stamp {
     read_only: bool,
 }
 
-/// Device, inode, size, modification time, permissions, ownership, link count and ctime.
+/// Captures size, modification time, permissions, ownership, link count and ctime.
 #[cfg(unix)]
 fn stamp(metadata: &Metadata) -> Stamp {
     use std::os::unix::fs::MetadataExt;
     Stamp {
-        device: metadata.dev(),
-        inode: metadata.ino(),
         size: metadata.size(),
         modified: [metadata.mtime(), metadata.mtime_nsec()],
         mode: metadata.mode(),
@@ -248,15 +391,13 @@ fn stamp(metadata: &Metadata) -> Stamp {
     }
 }
 
-/// Rejects targets that atomic replacement must not overwrite: files without
-/// write permission, for anyone or for this process, and hard links.
-fn check_replaceable(path: &Path, metadata: &Metadata) -> Result<(), FileError> {
+/// Rejects files with no write permission or that this process cannot write.
+fn check_writable(path: &Path, metadata: &Metadata) -> Result<(), FileError> {
     if metadata.permissions().readonly() {
         return Err(FileError::ReadOnly);
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         match rustix::fs::access(path, rustix::fs::Access::WRITE_OK) {
             Ok(()) => {}
             Err(rustix::io::Errno::ACCESS | rustix::io::Errno::ROFS) => {
@@ -264,11 +405,16 @@ fn check_replaceable(path: &Path, metadata: &Metadata) -> Result<(), FileError> 
             }
             Err(error) => return Err(std::io::Error::from(error).into()),
         }
-        if metadata.nlink() > 1 {
-            return Err(FileError::HardLinks);
-        }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    match open_checked(path, true) {
+        Ok(_) => {}
+        Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(FileError::ReadOnly);
+        }
+        Err(error) => return Err(error),
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
     Ok(())
 }
@@ -293,7 +439,7 @@ fn stage(
 ) -> Result<tempfile::NamedTempFile, FileError> {
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(text.as_bytes())?;
-    preserve_metadata(source, temporary.as_file(), metadata)?;
+    preserve_metadata(source, temporary.as_file(), metadata).map_err(FileError::Metadata)?;
     temporary.as_file().sync_all()?;
     Ok(temporary)
 }
@@ -307,7 +453,18 @@ impl Disk {
             Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Self::Missing
             }
-            Err(error) => Self::Unreadable(error.to_string()),
+            Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                let reason = error.to_string();
+                match named_file(path) {
+                    Ok((metadata, identity)) if metadata.is_file() => Self::ReadDenied {
+                        reason,
+                        metadata,
+                        identity,
+                    },
+                    _ => Self::Unreadable(reason, None),
+                }
+            }
+            Err(error) => Self::Unreadable(error.to_string(), FileIdentity::at(path)),
         }
     }
 }
@@ -322,6 +479,8 @@ pub struct DocumentFile {
     text: Arc<str>,
     limit: u64,
     read_only: bool,
+    write_only_version: Option<Stamp>,
+    identity: Option<FileIdentity>,
 }
 
 impl DocumentFile {
@@ -351,15 +510,16 @@ impl DocumentFile {
         if resolved != path {
             return Err(FileError::Conflict);
         }
-        create_new_file(&resolved, &text)?;
+        self.identity = descriptor_identity(&create_new_file(&resolved, &text)?);
         self.path = resolved;
         self.text = text;
         self.read_only = false;
+        self.write_only_version = None;
         Ok(())
     }
 
     /// Atomically replaces the file that `target` describes, then moves this
-    /// baseline to it. Preserves the replaced file's metadata as [`Self::save`]
+    /// baseline to it. Preserves the replaced file's supported metadata as [`Self::save`]
     /// does. The previous file of this baseline stays untouched unless it is
     /// the target.
     ///
@@ -397,13 +557,34 @@ impl DocumentFile {
         let temporary = stage(directory, &text, &source, &metadata)?;
         before_recheck();
         target.unchanged()?;
-        temporary
+        let published = temporary
             .persist(&target.path)
             .map_err(|error| error.error)?;
         self.path = target.path.clone();
         self.text = text;
         self.read_only = false;
+        let metadata = published.metadata().ok();
+        self.identity = metadata
+            .as_ref()
+            .and_then(|metadata| FileIdentity::from_file(&published, metadata));
+        self.write_only_version = metadata
+            .filter(|_| target.version.digest.is_none())
+            .as_ref()
+            .map(stamp);
         Ok(())
+    }
+
+    /// Whether metadata still matches the file published by a write-only Save As.
+    pub(crate) fn matches_write_only_version(
+        &self,
+        metadata: &Metadata,
+        identity: Option<FileIdentity>,
+    ) -> bool {
+        identity == self.identity
+            && self
+                .write_only_version
+                .as_ref()
+                .is_some_and(|saved| *saved == stamp(metadata))
     }
 
     /// Writes `text` to a file that must not exist yet, as [`Self::save_as`] does,
@@ -411,20 +592,27 @@ impl DocumentFile {
     /// A failed write can leave a partial file.
     /// Performs filesystem I/O; call it on a worker thread.
     pub fn create(path: &Path, text: &str) -> Result<(), FileError> {
-        create_new_file(&resolve(path)?, text)
+        create_new_file(&resolve(path)?, text).map(drop)
     }
 
     /// Loads a regular UTF-8 file, resolving symlinks to a stable absolute path.
     /// Reads at most one byte beyond `limit`, including if the file grows.
     pub fn open(path: impl AsRef<Path>, limit: u64) -> Result<Self, FileError> {
         let path = fs::canonicalize(path)?;
-        let (text, _, metadata) = read(&path, limit)?;
+        let (text, file, metadata) = read(&path, limit)?;
         Ok(Self {
             path,
             text,
             limit,
             read_only: metadata.permissions().readonly(),
+            write_only_version: None,
+            identity: FileIdentity::from_file(&file, &metadata),
         })
+    }
+
+    /// The identity captured from the file read or published on the worker.
+    pub fn file_identity(&self) -> Option<FileIdentity> {
+        self.identity
     }
 
     /// The resolved file path. Saving through an alias updates this target.
@@ -446,9 +634,10 @@ impl DocumentFile {
     /// Replaces the file if its contents still match this snapshot.
     ///
     /// Uses a temporary file in the same directory, flushes its contents, and
-    /// preserves ownership, permissions and extended attributes on Linux, including
-    /// access ACLs. Elsewhere it copies portable permissions. Fails if copying
-    /// supported metadata fails. Rejects symlinks, read-only files and Unix hard links.
+    /// copies supported permissions and Unix ownership. On Linux it also
+    /// copies supported extended attributes, including access ACLs. Metadata
+    /// errors other than unsupported updates abort the save. Rejects symlinks,
+    /// read-only files and Unix hard links.
     ///
     /// Checks disk contents again immediately before atomic replacement. An
     /// uncooperative writer can still race that check; this is not a filesystem
@@ -459,6 +648,7 @@ impl DocumentFile {
         }
         let (source, metadata) = self.check_current()?;
         if text == self.text {
+            self.identity = FileIdentity::from_file(&source, &metadata);
             return Ok(());
         }
         let directory = self.path.parent().expect("a resolved file has a parent");
@@ -483,8 +673,10 @@ impl DocumentFile {
         }
         #[cfg(not(unix))]
         let _ = current;
-        temporary.persist(&self.path).map_err(|error| error.error)?;
+        let published = temporary.persist(&self.path).map_err(|error| error.error)?;
+        self.identity = descriptor_identity(&published);
         self.text = text;
+        self.write_only_version = None;
         Ok(())
     }
 
@@ -494,7 +686,14 @@ impl DocumentFile {
         if text != self.text {
             return Err(FileError::Conflict);
         }
-        check_replaceable(&self.path, &metadata)?;
+        check_writable(&self.path, &metadata)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() > 1 {
+                return Err(FileError::HardLinks);
+            }
+        }
         Ok((file, metadata))
     }
 }
@@ -534,29 +733,20 @@ fn attributes(file: &File) -> std::io::Result<Attributes> {
 /// Copies metadata before publication; failure leaves the original file untouched.
 #[cfg(target_os = "linux")]
 fn preserve_metadata(source: &File, target: &File, metadata: &Metadata) -> std::io::Result<()> {
-    use rustix::fs::{Gid, Uid, XattrFlags, fchown, fremovexattr, fsetxattr};
-    use std::os::unix::fs::MetadataExt;
+    use rustix::fs::{XattrFlags, fremovexattr, fsetxattr};
     let source_attributes = attributes(source)?;
-    let target_metadata = target.metadata()?;
-    if (metadata.uid(), metadata.gid()) != (target_metadata.uid(), target_metadata.gid()) {
-        fchown(
-            target,
-            Some(Uid::from_raw(metadata.uid())),
-            Some(Gid::from_raw(metadata.gid())),
-        )?;
-    }
-    if target.metadata()?.permissions() != metadata.permissions() {
-        target.set_permissions(metadata.permissions())?;
-    }
+    preserve_owner_and_permissions(target, metadata)?;
     let target_attributes = attributes(target)?;
     for name in target_attributes.keys() {
         if !source_attributes.contains_key(name) {
-            fremovexattr(target, name.as_slice())?;
+            update_metadata(|| fremovexattr(target, name.as_slice()).map_err(Into::into))?;
         }
     }
     for (name, value) in source_attributes {
         if target_attributes.get(&name) != Some(&value) {
-            fsetxattr(target, name.as_slice(), &value, XattrFlags::empty())?;
+            update_metadata(|| {
+                fsetxattr(target, name.as_slice(), &value, XattrFlags::empty()).map_err(Into::into)
+            })?;
         }
     }
     Ok(())
@@ -564,10 +754,54 @@ fn preserve_metadata(source: &File, target: &File, metadata: &Metadata) -> std::
 
 #[cfg(not(target_os = "linux"))]
 fn preserve_metadata(_: &File, target: &File, metadata: &Metadata) -> std::io::Result<()> {
+    preserve_owner_and_permissions(target, metadata)
+}
+
+/// Sets Unix ownership first because changing it can clear permission bits.
+fn preserve_owner_and_permissions(target: &File, metadata: &Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Gid, Uid, fchown};
+        use std::os::unix::fs::MetadataExt;
+        let current = target.metadata()?;
+        let uid = (metadata.uid() != current.uid()).then(|| Uid::from_raw(metadata.uid()));
+        let gid = (metadata.gid() != current.gid()).then(|| Gid::from_raw(metadata.gid()));
+        if uid.is_some() || gid.is_some() {
+            update_metadata(|| fchown(target, uid, gid).map_err(Into::into))?;
+        }
+    }
     if target.metadata()?.permissions() != metadata.permissions() {
-        target.set_permissions(metadata.permissions())?;
+        update_metadata(|| target.set_permissions(metadata.permissions()))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    // Inject a single syscall result without affecting other tests or updates.
+    static NEXT_METADATA_ERROR: std::cell::Cell<Option<std::io::Error>> = const { std::cell::Cell::new(None) };
+}
+
+/// Skips a single metadata update when the filesystem explicitly lacks support.
+fn update_metadata(update: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    let update = || NEXT_METADATA_ERROR.take().map_or_else(update, Err);
+
+    let Err(error) = update() else {
+        return Ok(());
+    };
+    let unsupported = error.kind() == std::io::ErrorKind::Unsupported;
+    #[cfg(windows)]
+    let unsupported = {
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        const ERROR_CALL_NOT_IMPLEMENTED: i32 = 120;
+        unsupported
+            || matches!(
+                error.raw_os_error(),
+                Some(ERROR_NOT_SUPPORTED | ERROR_CALL_NOT_IMPLEMENTED)
+            )
+    };
+    if unsupported { Ok(()) } else { Err(error) }
 }
 
 /// Classifies an entry without reading it.
@@ -587,17 +821,37 @@ fn require_regular(metadata: &Metadata) -> Result<(), FileError> {
 /// because the name may have changed in the meantime.
 fn open_regular(path: &Path) -> Result<(File, Metadata), FileError> {
     require_regular(&fs::symlink_metadata(path)?)?;
-    open_checked(path)
+    open_checked(path, false)
 }
 
-/// Opens the last component without following links or waiting on a FIFO.
-fn open_checked(path: &Path) -> Result<(File, Metadata), FileError> {
+fn descriptor_identity(file: &File) -> Option<FileIdentity> {
+    FileIdentity::from_file(file, &file.metadata().ok()?)
+}
+
+#[cfg(windows)]
+fn windows_open_options() -> fs::OpenOptions {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut options = fs::OpenOptions::new();
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    options.custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS);
+    options
+}
+
+/// Opens and checks the descriptor. On Unix the open cannot follow a final
+/// symlink or wait for a FIFO writer.
+fn open_checked(path: &Path, write_only: bool) -> Result<(File, Metadata), FileError> {
     #[cfg(unix)]
     let file = {
         use rustix::fs::{Mode, OFlags, open};
+        let access = if write_only {
+            OFlags::WRONLY
+        } else {
+            OFlags::RDONLY
+        };
         match open(
             path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         ) {
             Ok(descriptor) => File::from(descriptor),
@@ -605,8 +859,16 @@ fn open_checked(path: &Path) -> Result<(File, Metadata), FileError> {
             Err(error) => return Err(std::io::Error::from(error).into()),
         }
     };
-    #[cfg(not(unix))]
-    let file = File::open(path)?;
+    #[cfg(windows)]
+    let file = windows_open_options()
+        .read(!write_only)
+        .write(write_only)
+        .open(path)?;
+    #[cfg(not(any(unix, windows)))]
+    let file = fs::OpenOptions::new()
+        .read(!write_only)
+        .write(write_only)
+        .open(path)?;
     let metadata = file.metadata()?;
     require_regular(&metadata)?;
     Ok((file, metadata))
@@ -638,9 +900,246 @@ pub fn digest(text: &Rope) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn metadata_only_confirmation_rejects_a_distinct_file_with_matching_times() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("original.rs");
+    let target = directory.path().join("target.rs");
+    let incoming = directory.path().join("incoming.rs");
+    let sibling = directory.path().join("confirmed.rs");
+    fs::write(&original, "original").unwrap();
+    fs::write(&target, "confirmed").unwrap();
+    fs::write(&incoming, "different").unwrap();
+    fs::hard_link(&target, &sibling).unwrap();
+
+    let mut document = DocumentFile::open(&original, 64).unwrap();
+    let Replacement { path, mut version } = match Destination::inspect(&target).unwrap() {
+        Destination::Existing(target) => target,
+        Destination::New(_) => panic!("expected an existing file"),
+    };
+    let before = fs::metadata(&path).unwrap();
+    let replacement = fs::OpenOptions::new().write(true).open(&incoming).unwrap();
+    replacement.set_permissions(before.permissions()).unwrap();
+    let times = fs::FileTimes::new().set_modified(before.modified().unwrap());
+    #[cfg(windows)]
+    let times = {
+        use std::os::windows::fs::FileTimesExt as _;
+        times.set_created(before.created().unwrap())
+    };
+    replacement.set_times(times).unwrap();
+    let replacement_metadata = replacement.metadata().unwrap();
+    let identity = FileIdentity::from_file(&replacement, &replacement_metadata);
+    drop(replacement);
+    assert_eq!(replacement_metadata.len(), before.len());
+    assert_eq!(
+        replacement_metadata.modified().unwrap(),
+        before.modified().unwrap()
+    );
+    assert_eq!(
+        replacement_metadata.permissions().readonly(),
+        before.permissions().readonly()
+    );
+    #[cfg(windows)]
+    assert_eq!(stamp(&replacement_metadata), version.stamp);
+    assert!(identity.is_some());
+    assert_ne!(identity, version.identity);
+    version.digest = None;
+    // Equal metadata alone is insufficient, even when no contents were hashed.
+    assert!(!version.matches_entry(&before, identity));
+    assert!(version.matches_entry(&before, version.identity));
+
+    let confirmed = Replacement { path, version };
+    let renamed = || {
+        tempfile::TempPath::try_from_path(&incoming)
+            .unwrap()
+            .persist(&target)
+            .unwrap()
+    };
+    assert!(matches!(
+        document.overwrite_before_recheck(&confirmed, "edited".into(), renamed),
+        Err(FileError::DestinationChanged)
+    ));
+    assert_eq!(fs::read_to_string(target).unwrap(), "different");
+    assert_eq!(fs::read_to_string(sibling).unwrap(), "confirmed");
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    assert_eq!(document.path(), original.canonicalize().unwrap());
+    assert_eq!(&*document.text(), "original");
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    fn overwrite_fixture() -> (tempfile::TempDir, DocumentFile, Replacement) {
+        use rustix::fs::{XattrFlags, fsetxattr};
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original.rs");
+        let target = directory.path().join("target.rs");
+        fs::write(&original, "original").unwrap();
+        fs::write(&target, "confirmed").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let file = File::open(&target).unwrap();
+        fsetxattr(&file, "user.retrowork", b"retained", XattrFlags::empty()).unwrap();
+        let document = DocumentFile::open(&original, 64).unwrap();
+        let Destination::Existing(replacement) = Destination::inspect(&target).unwrap() else {
+            panic!("expected a replacement");
+        };
+        (directory, document, replacement)
+    }
+
+    #[test]
+    fn overwrite_skips_unsupported_permissions_and_copies_supported_attributes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (directory, mut document, target) = overwrite_fixture();
+        let original = document.path().to_owned();
+        NEXT_METADATA_ERROR.set(Some(rustix::io::Errno::NOTSUP.into()));
+        document.overwrite(&target, "edited".into()).unwrap();
+        assert!(NEXT_METADATA_ERROR.take().is_none());
+
+        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+        assert_eq!(fs::read_to_string(target.path()).unwrap(), "edited");
+        let published = File::open(target.path()).unwrap();
+        assert_ne!(
+            published.metadata().unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            attributes(&published).unwrap()[b"user.retrowork".as_slice()],
+            b"retained"
+        );
+        assert_eq!(document.path(), target.path());
+        assert_eq!(&*document.text(), "edited");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn overwrite_aborts_and_cleans_up_on_other_metadata_errors() {
+        use rustix::io::Errno;
+
+        let (directory, mut document, target) = overwrite_fixture();
+        let original = document.path().to_owned();
+        for errno in [Errno::ACCESS, Errno::INVAL, Errno::IO] {
+            NEXT_METADATA_ERROR.set(Some(errno.into()));
+            let result = document.overwrite(&target, "edited".into());
+            assert!(matches!(result, Err(FileError::Metadata(error))
+                if error.raw_os_error() == Some(errno.raw_os_error())));
+            assert!(NEXT_METADATA_ERROR.take().is_none());
+            assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+            assert_eq!(fs::read_to_string(target.path()).unwrap(), "confirmed");
+            assert_eq!(document.path(), original);
+            assert_eq!(&*document.text(), "original");
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_target_is_replaced_only_if_its_metadata_still_matches() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original.rs");
+        let target = directory.path().join("target.rs");
+        fs::write(&original, "original").unwrap();
+        fs::write(&target, "confirmed").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o200)).unwrap();
+        assert_eq!(
+            File::open(&target).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let mut document = DocumentFile::open(&original, 64).unwrap();
+        let Destination::Existing(replacement) = Destination::inspect(&target).unwrap() else {
+            panic!("expected a replacement");
+        };
+        assert_eq!(replacement.version.digest, None);
+
+        let result = document.overwrite_before_recheck(&replacement, "edited".into(), || {
+            fs::write(&target, "external edit").unwrap();
+        });
+        assert!(matches!(result, Err(FileError::DestinationChanged)));
+        assert_eq!(document.path(), original);
+        assert_eq!(fs::metadata(&target).unwrap().len(), 13);
+
+        let Destination::Existing(replacement) = Destination::inspect(&target).unwrap() else {
+            panic!("expected a replacement");
+        };
+        document.overwrite(&replacement, "edited".into()).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o200
+        );
+        let Disk::ReadDenied {
+            metadata, identity, ..
+        } = Disk::read(&target, 64)
+        else {
+            panic!("expected a write-only file");
+        };
+        assert!(document.matches_write_only_version(&metadata, identity));
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "edited");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    }
+
+    #[test]
+    fn staging_preserves_group_and_mode() {
+        use rustix::{
+            fs::fchown,
+            process::{getegid, getgroups},
+        };
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = tempfile::tempfile_in(directory.path()).unwrap();
+        for group in getgroups()
+            .unwrap()
+            .into_iter()
+            .filter(|group| *group != getegid())
+        {
+            match fchown(&source, None, Some(group)) {
+                Ok(()) => break,
+                // An unmapped supplementary group cannot be assigned in a user namespace.
+                Err(rustix::io::Errno::INVAL) => {}
+                Err(error) => panic!("cannot set the test file's group: {error}"),
+            }
+        }
+        source
+            .set_permissions(fs::Permissions::from_mode(0o2750))
+            .unwrap();
+        let metadata = source.metadata().unwrap();
+        let staged = stage(directory.path(), "edited", &source, &metadata).unwrap();
+        let actual = staged.as_file().metadata().unwrap();
+        assert_eq!(
+            (actual.uid(), actual.gid(), actual.mode()),
+            (metadata.uid(), metadata.gid(), metadata.mode())
+        );
+    }
+
+    #[test]
+    fn staging_cleans_up_if_ownership_cannot_be_preserved() {
+        use std::os::unix::fs::MetadataExt;
+
+        let source = File::open("/etc/passwd").unwrap();
+        let metadata = source.metadata().unwrap();
+        let user = rustix::process::geteuid();
+        if user.is_root() || user.as_raw() == metadata.uid() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let result = stage(directory.path(), "edited", &source, &metadata);
+        assert!(
+            matches!(result, Err(FileError::Metadata(error)) if matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+            ))
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn a_file_substituted_after_staging_is_not_replaced() {
@@ -692,7 +1191,12 @@ mod tests {
                 .unwrap();
             let (file, metadata) = open_regular(&target).unwrap();
             assert_eq!(metadata.modified().unwrap(), before.modified().unwrap());
-            let modified = Version::read(&file, stamp(&metadata)).unwrap();
+            let modified = Version::read(
+                &file,
+                stamp(&metadata),
+                FileIdentity::from_file(&file, &metadata),
+            )
+            .unwrap();
             assert_ne!(modified.digest, replacement.version.digest);
         });
 
@@ -738,7 +1242,7 @@ mod tests {
         mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
 
         let (send, receive) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || send.send(open_checked(&path)).unwrap());
+        let worker = std::thread::spawn(move || send.send(open_checked(&path, false)).unwrap());
         let result = receive
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("opening a FIFO must not wait for a writer");
@@ -757,6 +1261,9 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&original, &path).unwrap();
 
-        assert!(matches!(open_checked(&path), Err(FileError::SymbolicLink)));
+        assert!(matches!(
+            open_checked(&path, false),
+            Err(FileError::SymbolicLink)
+        ));
     }
 }

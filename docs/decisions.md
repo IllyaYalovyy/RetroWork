@@ -659,17 +659,27 @@ with what was reused:
 
 ## Replacing a file in Save As
 
-No library or tool was added.
-
 - **Staging reuses the save path.** `tempfile` supplies a temporary file in the
   destination directory, and the metadata copy uses the same `rustix` operations
   as Save. The existing `rustix` opener supports no-follow and nonblocking flags,
   so an entry substituted after the initial path check cannot redirect the
   read through a symlink or make the worker wait on a FIFO. The metadata copy
   uses the checked descriptor. `rustix::fs::access` checks write permission for
-  this user, and the existing `sha2` implementation hashes the entire file
-  with fixed working memory. The digest detects edits that leave the file size
-  and modification time unchanged.
+  this user, and the existing `sha2` implementation hashes the entire readable
+  file with fixed working memory. If reading is denied, a write-only descriptor
+  allows the metadata check and copy without truncating the target. Unix
+  staging uses `rustix` to set ownership before copying permissions. Save and
+  Save As skip individual metadata updates the filesystem reports as
+  unsupported and preserve the supported metadata through the same staging code.
+- **Save As compares captured file identities.** Unix uses device and inode
+  from standard filesystem metadata. On Windows, `winapi-util` replaces
+  `same-file` as the direct dependency. It exposes the volume and file index
+  of a checked descriptor, so the platform can copy the identifier without
+  retaining an open handle. An unavailable identifier leaves the metadata
+  check in place. The shell compares captured identifiers and normalized
+  paths in memory. The existing Save As worker checks current backing paths
+  when those comparisons find no match, so rotated files are still protected.
+  No tool was added.
 - **The question is the component library's modal.** The discard dialog became
   one dialog for any yes-or-no question instead of gaining a second copy.
 - **The system save dialog's own prompt is not relied on.** The GTK chooser asks

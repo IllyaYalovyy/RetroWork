@@ -332,13 +332,13 @@ fn disk_reads_classify_what_the_path_holds() {
         Disk::read(&directory.path().join("gone.rs"), 16),
         Disk::Missing
     ));
-    let Disk::Unreadable(reason) = Disk::read(&path, 3) else {
+    let Disk::Unreadable(reason, _) = Disk::read(&path, 3) else {
         panic!("a file over the limit is unreadable")
     };
     assert!(reason.contains("byte limit"));
     assert!(matches!(
         Disk::read(directory.path(), 16),
-        Disk::Unreadable(_)
+        Disk::Unreadable(..)
     ));
 }
 
@@ -520,6 +520,22 @@ fn overwriting_accepts_targets_that_are_not_documents() {
     assert_eq!(fs::read_to_string(&own).unwrap(), "again");
 }
 
+#[test]
+fn overwriting_a_hard_link_replaces_only_the_chosen_name() {
+    let (directory, mut file, target) = overwrite_fixture();
+    let sibling = directory.path().join("sibling.rs");
+    fs::hard_link(&target, &sibling).unwrap();
+    let original = file.path().to_owned();
+
+    file.overwrite(&existing(&target), Arc::from("mine"))
+        .unwrap();
+
+    assert_eq!(file.path(), target);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(&sibling).unwrap(), "target");
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_target_that_changed_after_inspection_is_not_overwritten() {
@@ -612,8 +628,5 @@ fn destinations_that_cannot_be_replaced_are_refused_with_a_reason() {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o466)).unwrap();
         assert_eq!(refused("target.rs"), "file is read-only");
     }
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::hard_link(&target, directory.path().join("hard")).unwrap();
-    assert_eq!(refused("hard"), "atomic replacement would break hard links");
     assert_eq!(fs::read_to_string(&target).unwrap(), "target");
 }

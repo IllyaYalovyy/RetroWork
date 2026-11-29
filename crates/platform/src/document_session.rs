@@ -116,6 +116,7 @@ struct State {
     current: Rope,
     saved: Rope,
     file: Option<DocumentFile>,
+    file_identity: Option<crate::document_file::FileIdentity>,
     delivery: Arc<Mutex<Option<Saved>>>,
     error: Option<String>,
     external: Option<ExternalChange>,
@@ -211,6 +212,7 @@ impl DocumentSession {
             path: file.path().to_owned(),
             current: text.clone(),
             saved: text,
+            file_identity: file.file_identity(),
             file: Some(file),
             delivery: Arc::new(Mutex::new(None)),
             error: None,
@@ -292,6 +294,7 @@ impl DocumentSession {
         }
         let change = match disk {
             Disk::Present(file) => {
+                self.0.borrow_mut().file_identity = file.file_identity();
                 if self.0.borrow().saved == *file.text() {
                     return self.set_external(None);
                 }
@@ -305,8 +308,31 @@ impl DocumentSession {
                     }
                 }
             }
-            Disk::Missing => ExternalChange::Removed,
-            Disk::Unreadable(reason) => ExternalChange::Unreadable(reason),
+            Disk::Missing => {
+                self.0.borrow_mut().file_identity = None;
+                ExternalChange::Removed
+            }
+            Disk::ReadDenied {
+                reason,
+                metadata,
+                identity,
+            } => {
+                self.0.borrow_mut().file_identity = identity;
+                if self
+                    .0
+                    .borrow()
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| file.matches_write_only_version(&metadata, identity))
+                {
+                    return self.set_external(None);
+                }
+                ExternalChange::Unreadable(reason)
+            }
+            Disk::Unreadable(reason, identity) => {
+                self.0.borrow_mut().file_identity = identity;
+                ExternalChange::Unreadable(reason)
+            }
         };
         self.set_external(Some(change))
     }
@@ -324,6 +350,12 @@ impl DocumentSession {
     /// Returns an immutable snapshot of the current edits.
     pub fn text(&self) -> Rope {
         self.0.borrow().current.clone()
+    }
+
+    /// The last observed identity for this document's path, without filesystem I/O.
+    pub fn file_identity(&self) -> Option<crate::document_file::FileIdentity> {
+        self.status();
+        self.0.borrow().file_identity
     }
 
     /// Identifies the current edits so background reads cannot replace newer work.
@@ -356,6 +388,7 @@ impl DocumentSession {
         state.current = text.clone();
         state.saved = text;
         state.echo = None;
+        state.file_identity = file.file_identity();
         state.file = Some(file);
         state.error = None;
         state.external = None;
@@ -432,6 +465,7 @@ impl DocumentSession {
         if let Some(completed) = completed {
             if completed.result.is_ok() {
                 state.path = completed.file.path().to_owned();
+                state.file_identity = completed.file.file_identity();
                 state.saved = completed.text;
                 state.dirty = state.current != state.saved;
                 state.external = None;

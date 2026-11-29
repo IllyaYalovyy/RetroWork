@@ -246,8 +246,11 @@ does not stop other documents from saving.
 Tabs with unsaved changes show `*`. Close and normal exit ask before discarding
 unsaved work. Cancel, Escape and Enter keep the edits; choose Discard explicitly
 to close without saving. Saves in progress must finish first. Read-only files remain viewable.
-Saves preserve Linux ownership, permissions, ACLs and extended attributes, and
-reject detected disk conflicts. **Ctrl+Shift+S** or **File → Save As…** opens the
+Saves preserve supported Unix ownership and permissions, plus ACLs and
+extended attributes on Linux, and reject detected disk conflicts. A metadata
+update the filesystem explicitly reports as unsupported is skipped. Other
+metadata errors stop replacement.
+**Ctrl+Shift+S** or **File → Save As…** opens the
 system save dialog for an editable source. It keeps the same tab and undo
 history, leaves the original untouched unless you choose it, and sends later
 saves to the new path.
@@ -260,11 +263,21 @@ Choosing an existing file asks **Replace _name_?** first. Only the **Replace**
 button agrees. Cancel, Escape and Enter keep both files unchanged. Save As
 uses Save's replacement operation in the target directory and preserves the
 same metadata.
-Symlinks, directories, read-only and hard-linked files and files open in another
-document, including Log Explorer, are refused with a reason. The editor
-verifies the entire target, including large or binary files, immediately before
-replacement. A detected change leaves both files intact and reports a conflict.
+Symlinks, directories, read-only files and files open in another document,
+including through an alias or in Log Explorer, are refused with a reason.
+Open-file checks compare captured identities and paths in memory. If those
+checks find no match for an existing target, the Save As worker also checks
+current backing files before asking and after confirmation. This catches
+aliases of rotated logs without reloading the viewer.
+Save As replaces only the chosen hard-link entry and leaves sibling entries
+intact. Ordinary Save still refuses to break hard links.
+The editor verifies the entire readable target immediately before replacement,
+including large or binary files. For a writable file that cannot be read it
+compares metadata and the file identity when available. An edit that leaves
+those values unchanged may go undetected. A detected change leaves both files
+intact and reports a conflict.
 An external write after the final check can still race the replacement.
+Ordinary Save and Reload require read access to verify a saved file.
 Some system save dialogs, including GTK's, also ask about replacing.
 
 **Edit → Find** (**Ctrl+F**) and **Edit → Replace** (**Ctrl+H**) show a bar above

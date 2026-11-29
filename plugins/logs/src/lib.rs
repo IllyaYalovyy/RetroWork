@@ -13,13 +13,15 @@ pub mod query;
 pub mod record;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
-    fs,
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
+use retrowork_platform::document_file::FileIdentity;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     DocumentFactory, DocumentKind, FilterModel, FocusTarget, MenuId, Module, ModuleId,
@@ -87,6 +89,7 @@ struct DocumentState {
 /// One opened log: its records, filter and selection.
 pub struct LogDocument {
     source: LogSource,
+    file_identity: Cell<Option<FileIdentity>>,
     state: RefCell<DocumentState>,
 }
 
@@ -128,9 +131,10 @@ fn tone(level: Level) -> Tone {
 }
 
 impl LogDocument {
-    fn new(source: LogSource, records: Vec<LogRecord>) -> Self {
+    fn new(source: LogSource, records: Vec<LogRecord>, identity: Option<FileIdentity>) -> Self {
         let document = Self {
             source,
+            file_identity: Cell::new(identity),
             state: RefCell::new(DocumentState {
                 records: Rc::new(records),
                 filter: String::new(),
@@ -315,7 +319,10 @@ impl LogWorkspace {
     }
 }
 
-fn read_records(source: &LogSource) -> Result<Vec<LogRecord>, CommandError> {
+fn read_records(
+    source: &LogSource,
+    shell: &Shell,
+) -> Result<(Vec<LogRecord>, Option<FileIdentity>), CommandError> {
     let describe = |error: &dyn std::fmt::Display| {
         CommandError::failed(format!(
             "cannot read {} ({}): {error}",
@@ -323,17 +330,29 @@ fn read_records(source: &LogSource) -> Result<Vec<LogRecord>, CommandError> {
             source.path.display()
         ))
     };
-    let size = fs::metadata(&source.path)
-        .map_err(|error| describe(&error))?
-        .len();
-    if size > MAX_LOG_BYTES {
-        return Err(describe(&format!(
-            "file is {size} bytes, the limit is {MAX_LOG_BYTES}"
-        )));
+    let file = File::open(&source.path).map_err(|error| describe(&error))?;
+    let metadata = file.metadata().map_err(|error| describe(&error))?;
+    let identity = FileIdentity::from_file(&file, &metadata);
+    if shell.file_reserved(&source.path, identity) {
+        return Err(describe(&"Save As is in progress"));
     }
-    let bytes = fs::read(&source.path).map_err(|error| describe(&error))?;
+    let too_large = |size| {
+        describe(&format!(
+            "file is {size} bytes, the limit is {MAX_LOG_BYTES}"
+        ))
+    };
+    if metadata.len() > MAX_LOG_BYTES {
+        return Err(too_large(metadata.len()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| describe(&error))?;
+    if bytes.len() as u64 > MAX_LOG_BYTES {
+        return Err(too_large(bytes.len() as u64));
+    }
     // Logs are not always valid UTF-8; show what can be shown.
-    Ok(parse_log(&String::from_utf8_lossy(&bytes)))
+    Ok((parse_log(&String::from_utf8_lossy(&bytes)), identity))
 }
 
 const GROUP_PREFIX: &str = "group:";
@@ -414,6 +433,10 @@ impl ViewProvider for SourcesView {
 struct LogDocumentView(Rc<LogDocument>);
 
 impl ViewProvider for LogDocumentView {
+    fn file_identity(&self) -> Option<FileIdentity> {
+        self.0.file_identity.get()
+    }
+
     fn content(&self, _shell: &Shell) -> ViewContent {
         let state = self.0.state.borrow();
         ViewContent::Table(TableModel {
@@ -548,17 +571,31 @@ impl DocumentFactory for LogDocumentFactory {
         resource: &str,
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
+        let path = self.backing_file(resource);
+        self.open_resolved(resource, path.as_deref(), None, false, cx)
+    }
+
+    fn open_resolved(
+        &self,
+        resource: &str,
+        backing_file: Option<&Path>,
+        _identity: Option<FileIdentity>,
+        _restoring: bool,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
         let mut source = self
             .0
             .source(resource)
             .ok_or_else(|| CommandError::failed(format!("unknown log source `{resource}`")))?;
-        source.path = retrowork_platform::document_file::identity(&source.path);
-        let records = read_records(&source)?;
+        source.path = backing_file
+            .ok_or_else(|| CommandError::failed("log source has no resolved backing file"))?
+            .to_path_buf();
+        let (records, identity) = read_records(&source, cx.shell)?;
         let message = format!("Opened {} ({} records)", source.title, records.len());
         cx.shell.output().append(&message, Tone::Normal);
         cx.shell.set_status(message);
         let title = source.title.clone();
-        let document = Rc::new(LogDocument::new(source, records));
+        let document = Rc::new(LogDocument::new(source, records, identity));
         let mut state = self.0.state.borrow_mut();
         state
             .documents
@@ -775,7 +812,8 @@ impl Module for LogsModule {
                 "Reload Log",
                 move |cx| {
                     let document = reloaded.require_active(cx.shell)?;
-                    let records = read_records(document.source())?;
+                    let (records, identity) = read_records(document.source(), cx.shell)?;
+                    document.file_identity.set(identity);
                     let message = format!(
                         "Reloaded {} ({} records)",
                         document.source().title,
@@ -806,5 +844,144 @@ impl Module for LogsModule {
         )?;
         cx.key_binding("f5", CommandId::literal(COMMAND_RELOAD), None)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[derive(Clone)]
+    struct RetargetingFactory {
+        workspace: Rc<LogWorkspace>,
+        alias: PathBuf,
+        second: PathBuf,
+    }
+
+    impl Module for RetargetingFactory {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.log", "Test Log", Version::new(1, 0, 0))
+        }
+
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.document_factory(DocumentKind::literal(DOCUMENT_KIND), Rc::new(self.clone()))
+        }
+    }
+
+    impl DocumentFactory for RetargetingFactory {
+        fn backing_file(&self, resource: &str) -> Option<PathBuf> {
+            let path = LogDocumentFactory(self.workspace.clone()).backing_file(resource);
+            if resource == "alias" {
+                fs::remove_file(&self.alias).unwrap();
+                symlink(&self.second, &self.alias).unwrap();
+            }
+            path
+        }
+
+        fn open(
+            &self,
+            resource: &str,
+            cx: &mut CommandContext<'_>,
+        ) -> Result<OpenedDocument, CommandError> {
+            LogDocumentFactory(self.workspace.clone()).open(resource, cx)
+        }
+
+        fn open_resolved(
+            &self,
+            resource: &str,
+            path: Option<&Path>,
+            identity: Option<FileIdentity>,
+            restoring: bool,
+            cx: &mut CommandContext<'_>,
+        ) -> Result<OpenedDocument, CommandError> {
+            LogDocumentFactory(self.workspace.clone())
+                .open_resolved(resource, path, identity, restoring, cx)
+        }
+    }
+
+    #[test]
+    fn retargeted_alias_keeps_the_viewer_and_shell_on_the_resolved_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (first, second, alias) = (
+            root.join("a.log"),
+            root.join("b.log"),
+            root.join("alias.log"),
+        );
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        let first_alias = root.join("first-hard-link.log");
+        fs::hard_link(&first, &first_alias).unwrap();
+        symlink(&first_alias, &alias).unwrap();
+        let workspace = Rc::new(LogWorkspace::default());
+        for (id, path) in [("alias", &alias), ("other", &second)] {
+            workspace.state.borrow_mut().sources.push(LogSource {
+                id: id.into(),
+                title: id.into(),
+                group: "Test".into(),
+                path: path.clone(),
+                owner: ModuleId::literal("test.log"),
+            });
+        }
+        let mut platform = retrowork_platform::Platform::builder()
+            .module(RetargetingFactory {
+                workspace: workspace.clone(),
+                alias: alias.clone(),
+                second: second.clone(),
+            })
+            .build();
+        let open = |platform: &mut retrowork_platform::Platform, resource| {
+            platform
+                .shell_mut()
+                .open_document(DocumentKind::literal(DOCUMENT_KIND), resource);
+            platform.execute(
+                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
+                None,
+            )
+        };
+        open(&mut platform, "other").unwrap();
+        let other = platform.shell().active_document().unwrap().id;
+        let change = platform
+            .shell_mut()
+            .reserve_resource(
+                other,
+                first.to_str().unwrap().to_owned(),
+                "First".to_owned(),
+                FileIdentity::at(&first),
+            )
+            .unwrap();
+        assert!(
+            open(&mut platform, "alias")
+                .unwrap_err()
+                .to_string()
+                .contains("Save As is in progress")
+        );
+        assert!(workspace.document("alias").is_none());
+        platform.shell_mut().finish_resource_change(change, false);
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&first, &alias).unwrap();
+        open(&mut platform, "alias").unwrap();
+        let document = workspace.document("alias").unwrap();
+        assert_eq!(alias.canonicalize().unwrap(), second);
+        assert_eq!(document.source().path, first);
+        assert_eq!(document.state.borrow().records[0].message, "first");
+        assert!(
+            platform
+                .shell()
+                .file_in_use(other, &first, FileIdentity::at(&first))
+        );
+        assert!(
+            !platform
+                .shell()
+                .file_in_use(other, &second, FileIdentity::at(&second))
+        );
+
+        fs::write(&first, "updated first").unwrap();
+        assert_eq!(
+            read_records(document.source(), platform.shell()).unwrap().0[0].message,
+            "updated first"
+        );
     }
 }

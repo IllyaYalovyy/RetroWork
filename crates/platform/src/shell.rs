@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::{
     contribution::ViewLocation,
+    document_file::FileIdentity,
     id::{CommandId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
     line_edit::LineCommand,
@@ -77,6 +78,13 @@ pub struct Document {
     pub(crate) backing_file: Option<PathBuf>,
 }
 
+impl Document {
+    /// The normalized path recorded for this tab, if it has a backing file.
+    pub fn backing_file(&self) -> Option<&Path> {
+        self.backing_file.as_deref()
+    }
+}
+
 /// Something a handler asks the platform to do once the handler has returned.
 /// Deferring keeps handlers from re-entering the platform.
 pub(crate) enum ShellRequest {
@@ -127,6 +135,14 @@ pub struct ResourceChange {
     resource: String,
     title: String,
     backing_file: Option<PathBuf>,
+    file_identity: Option<FileIdentity>,
+}
+
+impl ResourceChange {
+    fn matches_file(&self, path: &Path, identity: Option<FileIdentity>) -> bool {
+        self.backing_file.as_deref() == Some(path)
+            || (identity.is_some() && self.file_identity == identity)
+    }
 }
 
 /// A place in the workbench that a command can ask to receive keyboard focus.
@@ -313,27 +329,29 @@ impl Shell {
         self.path_request.take()
     }
 
-    /// Whether another document is backed by the normalized path or is saving there.
-    pub fn file_in_use(&self, id: DocumentId, path: &Path) -> bool {
+    /// Whether another document uses the path or captured identity, or is saving to it.
+    pub fn file_in_use(&self, id: DocumentId, path: &Path, identity: Option<FileIdentity>) -> bool {
         self.documents.iter().any(|other| {
             other.id != id
                 && (other.backing_file.as_deref() == Some(path)
-                    || other
-                        .provider
-                        .session()
-                        .is_some_and(|session| session.path() == path)
+                    || (identity.is_some() && other.provider.file_identity() == identity)
+                    || (other.backing_file.is_none()
+                        && other
+                            .provider
+                            .session()
+                            .is_some_and(|session| session.path() == path))
                     || self
                         .resource_changes
                         .get(&other.id)
-                        .is_some_and(|change| change.backing_file.as_deref() == Some(path)))
+                        .is_some_and(|change| change.matches_file(path, identity)))
         })
     }
 
-    /// Whether opening another kind of document would race a pending Save As.
-    pub(crate) fn file_reserved(&self, path: &Path) -> bool {
+    /// Whether the path or captured identity is reserved by a pending Save As.
+    pub fn file_reserved(&self, path: &Path, identity: Option<FileIdentity>) -> bool {
         self.resource_changes
             .values()
-            .any(|change| change.backing_file.as_deref() == Some(path))
+            .any(|change| change.matches_file(path, identity))
     }
 
     /// Reserves a normalized resource key. Opening it activates this document while saving.
@@ -343,6 +361,7 @@ impl Shell {
         id: DocumentId,
         resource: String,
         title: String,
+        file_identity: Option<FileIdentity>,
     ) -> Result<ResourceChange, String> {
         let document = self.document(id).ok_or("Document is closed")?;
         if self.resource_changes.contains_key(&id) {
@@ -352,7 +371,7 @@ impl Shell {
             || document.provider.session().is_some())
         .then(|| PathBuf::from(&resource));
         if let Some(path) = &backing_file
-            && self.file_in_use(id, path)
+            && self.file_in_use(id, path, file_identity)
         {
             return Err("it is open in another document".into());
         }
@@ -372,6 +391,7 @@ impl Shell {
             resource,
             title,
             backing_file,
+            file_identity,
         };
         self.resource_changes.insert(id, change.clone());
         Ok(change)
@@ -900,23 +920,87 @@ mod tests {
         shell.documents[1].kind = DocumentKind::literal("test.log");
         shell.documents[1].backing_file = Some("/open.log".into());
 
-        assert!(shell.file_in_use(source, Path::new("/open.log")));
+        assert!(shell.file_in_use(source, Path::new("/open.log"), None));
         assert!(
             shell
-                .reserve_resource(source, "/open.log".into(), "Log".into())
+                .reserve_resource(source, "/open.log".into(), "Log".into(), None)
                 .is_err()
         );
         let change = shell
-            .reserve_resource(source, "/copy.rs".into(), "Copy".into())
+            .reserve_resource(source, "/copy.rs".into(), "Copy".into(), None)
             .unwrap();
-        assert!(shell.file_reserved(Path::new("/copy.rs")));
-        assert!(shell.file_in_use(log, Path::new("/copy.rs")));
-        assert!(shell.file_in_use(log, Path::new("/original.rs")));
+        assert!(shell.file_reserved(Path::new("/copy.rs"), None));
+        assert!(shell.file_in_use(log, Path::new("/copy.rs"), None));
+        assert!(shell.file_in_use(log, Path::new("/original.rs"), None));
 
         shell.finish_resource_change(change, true);
-        assert!(!shell.file_reserved(Path::new("/copy.rs")));
-        assert!(shell.file_in_use(log, Path::new("/copy.rs")));
-        assert!(!shell.file_in_use(log, Path::new("/original.rs")));
+        assert!(!shell.file_reserved(Path::new("/copy.rs"), None));
+        assert!(shell.file_in_use(log, Path::new("/copy.rs"), None));
+        assert!(!shell.file_in_use(log, Path::new("/original.rs"), None));
+    }
+
+    #[test]
+    fn file_reservations_protect_open_and_pending_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("Target.rs");
+        let alias = directory.path().join("sibling.rs");
+        let alternate_case = directory.path().join("target.rs");
+        std::fs::write(&target, "target").unwrap();
+        std::fs::hard_link(&target, &alias).unwrap();
+        let mut shell = shell_with(&["/original.rs", "log-id"]);
+        let (source, log) = (shell.documents[0].id, shell.documents[1].id);
+        shell.documents[0].backing_file = Some("/original.rs".into());
+        shell.documents[1].kind = DocumentKind::literal("test.log");
+        shell.documents[1].backing_file = Some(target.clone());
+        struct OpenFile(FileIdentity);
+        impl ViewProvider for OpenFile {
+            fn content(&self, shell: &Shell) -> ViewContent {
+                Blank.content(shell)
+            }
+
+            fn file_identity(&self) -> Option<FileIdentity> {
+                Some(self.0)
+            }
+        }
+
+        let target_identity = FileIdentity::at(&target).unwrap();
+        shell.documents[1].provider = Rc::new(OpenFile(target_identity));
+        let aliases: Vec<_> = [&alias, &alternate_case]
+            .into_iter()
+            .filter_map(|path| FileIdentity::at(path).map(|identity| (path, identity)))
+            .collect();
+        assert_eq!(aliases.first(), Some(&(&alias, target_identity)));
+        // The paths are unavailable before any shell checks run.
+        directory.close().unwrap();
+        for &(path, identity) in &aliases {
+            assert!(shell.file_in_use(source, path, Some(identity)));
+            assert!(
+                shell
+                    .reserve_resource(
+                        source,
+                        path.display().to_string(),
+                        "Target".into(),
+                        Some(identity)
+                    )
+                    .is_err()
+            );
+        }
+
+        assert!(shell.close_document(1));
+        let change = shell
+            .reserve_resource(
+                source,
+                target.display().to_string(),
+                "Target".into(),
+                Some(target_identity),
+            )
+            .unwrap();
+        for (path, identity) in aliases {
+            assert!(shell.file_reserved(path, Some(identity)));
+            assert!(shell.file_in_use(log, path, Some(identity)));
+        }
+        shell.finish_resource_change(change, false);
+        assert!(!shell.file_reserved(&alias, Some(target_identity)));
     }
 
     #[test]
@@ -924,9 +1008,13 @@ mod tests {
         let mut shell = shell_with(&["a", "b"]);
         let a = shell.documents[0].id;
         let b = shell.documents[1].id;
-        assert!(shell.reserve_resource(a, "b".into(), "B".into()).is_err());
+        assert!(
+            shell
+                .reserve_resource(a, "b".into(), "B".into(), None)
+                .is_err()
+        );
         let change = shell
-            .reserve_resource(a, "new".into(), "New".into())
+            .reserve_resource(a, "new".into(), "New".into(), None)
             .unwrap();
         assert_eq!(
             shell.find_document(&DocumentKind::literal("test.doc"), "new"),
@@ -934,12 +1022,12 @@ mod tests {
         );
         assert!(
             shell
-                .reserve_resource(b, "new".into(), "New".into())
+                .reserve_resource(b, "new".into(), "New".into(), None)
                 .is_err()
         );
         assert!(
             shell
-                .reserve_resource(a, "another".into(), "Another".into())
+                .reserve_resource(a, "another".into(), "Another".into(), None)
                 .is_err()
         );
         assert!(!shell.close_document(0));
@@ -948,7 +1036,7 @@ mod tests {
         shell.finish_resource_change(change.clone(), false);
         assert_eq!(shell.document(a).unwrap().resource, "a");
         let retry = shell
-            .reserve_resource(a, "new".into(), "New".into())
+            .reserve_resource(a, "new".into(), "New".into(), None)
             .unwrap();
         shell.finish_resource_change(change, true);
         assert_eq!(shell.document(a).unwrap().resource, "a");
@@ -962,7 +1050,7 @@ mod tests {
         assert!(shell.close_document(0));
         assert!(
             shell
-                .reserve_resource(a, "other".into(), "Other".into())
+                .reserve_resource(a, "other".into(), "Other".into(), None)
                 .is_err()
         );
     }

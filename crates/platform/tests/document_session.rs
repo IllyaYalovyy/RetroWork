@@ -271,6 +271,49 @@ fn observe(session: &DocumentSession) -> Observed {
     session.observe(disk, baseline)
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn file_identity_follows_replacement_observation_and_save_as() {
+    use retrowork_platform::document_file::FileIdentity;
+
+    let (directory, session) = session();
+    let path = session.path();
+    let initial = session.file_identity().unwrap();
+
+    session.edit("saved".into());
+    let task = session.save().unwrap();
+    assert_eq!(session.file_identity(), Some(initial));
+    task.run();
+    let saved = session.file_identity().unwrap();
+    assert_eq!(Some(saved), FileIdentity::at(&path));
+    assert_ne!(saved, initial);
+
+    let incoming = directory.path().join("incoming.rs");
+    fs::write(&incoming, "saved").unwrap();
+    let observed = FileIdentity::at(&incoming).unwrap();
+    tempfile::TempPath::try_from_path(incoming)
+        .unwrap()
+        .persist(&path)
+        .unwrap();
+    assert_eq!(observe(&session), Observed::Unchanged);
+    assert_eq!(session.file_identity(), Some(observed));
+    assert_ne!(observed, saved);
+
+    let destination = directory.path().join("destination.rs");
+    fs::write(&destination, "theirs").unwrap();
+    let old_destination = FileIdentity::at(&destination).unwrap();
+    let retrowork_platform::document_file::Destination::Existing(target) =
+        retrowork_platform::document_file::Destination::inspect(&destination).unwrap()
+    else {
+        panic!("expected an existing file");
+    };
+    session.overwrite(target).unwrap().run();
+    let moved = session.file_identity().unwrap();
+    assert_eq!(Some(moved), FileIdentity::at(&destination));
+    assert_ne!(moved, old_destination);
+    assert_eq!(session.path(), destination.canonicalize().unwrap());
+}
+
 #[test]
 fn clean_documents_adopt_external_changes_and_ignore_their_own_echo() {
     let (directory, session) = session();

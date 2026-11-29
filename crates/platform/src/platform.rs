@@ -614,8 +614,11 @@ impl Platform {
             return Ok(index);
         }
         let backing_file = factory.backing_file(resource);
+        let file_identity = backing_file
+            .as_deref()
+            .and_then(crate::document_file::FileIdentity::at);
         if let Some(path) = &backing_file
-            && self.shell.file_reserved(path)
+            && self.shell.file_reserved(path, file_identity)
         {
             return Err(CommandError::failed(format!(
                 "Cannot open {}: Save As is in progress",
@@ -627,11 +630,13 @@ impl Platform {
             services: self.services.access(Some(&owner)),
             args: None,
         };
-        let opened = if restoring {
-            factory.open_restored(resource, &mut cx)
-        } else {
-            factory.open(resource, &mut cx)
-        }?;
+        let opened = factory.open_resolved(
+            resource,
+            backing_file.as_deref(),
+            file_identity,
+            restoring,
+            &mut cx,
+        )?;
         let index = self.shell.push_document(Document {
             id: DocumentId(0),
             kind: kind.clone(),

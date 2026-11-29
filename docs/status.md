@@ -1119,32 +1119,46 @@ button agrees. Cancel, Escape and Enter leave both files, the tab and the unsave
 edits as they were, and the status bar says `Replace cancelled`.
 
 An agreed replacement stages the edit in the target directory and uses the
-same replacement and metadata copy as Save. Linux preserves ownership, mode,
-ACLs and extended attributes. Other platforms copy portable permissions.
+same replacement and metadata copy as Save. Unix preserves supported
+ownership and permissions. Linux also preserves supported ACLs and extended
+attributes. Staging skips individual updates the filesystem explicitly reports
+as unsupported and continues copying the remaining metadata.
 The document moves to the target after a successful write. Choosing the
 document's own file asks the same question, which lets the user keep the
 editor's text after recognizing an external change.
 
 Refused without a question, with the reason in the status bar, the document's
 status line and Output: symlinks, directories and other special files, files
-that this user may not write or that have no write permission, hard-linked files,
-and files open in another document, including Log Explorer. The backing path is
-checked again when the destination is reserved after the answer.
+that this user may not write or that have no write permission, and files open
+in another document, including Log Explorer. Before asking and when reserving
+the target, the shell compares captured file identities and normalized paths.
+If those comparisons find no match, the Save As worker checks current
+identities at the open tabs' backing paths before asking and after agreement.
+This detects aliases of rotated logs even when the viewer still shows the
+previous records. The worker reads metadata and leaves the viewer unchanged.
+Logs opens and reloads the path the shell checked. For a hard-linked file that
+is eligible for replacement, Save As replaces the selected name and keeps
+the old contents at the other names. Ordinary Save still refuses hard links.
 
-The target is identified by its device, inode, size, times, mode, ownership,
-link count and a digest of its entire contents. The worker streams the bytes
-from the open file, which may be binary or larger than the 4 MiB limit for
-editor text. A change detected at the final check prevents replacement. The
+The worker compares available metadata and the descriptor's file identity.
+Unix uses device and inode. Windows uses volume and file index when available.
+When readable, the worker also streams and hashes the
+entire file, including binary files and files larger than the 4 MiB editor
+limit. A change detected at the final check prevents replacement. The
 document stays at its old path with its edits and reports the conflict.
 
 Limits:
 
 - The final check runs immediately before ordinary replacement. An independent
   write after the check can still race the rename.
-- A target whose ownership or attributes this user cannot copy, or whose
-  directory is not writable, fails with the system's reason after the answer.
-- A target that cannot be read is refused, since later changes to it could not
-  be recognized.
+- Permission, invalid-input and I/O errors during metadata copying stop
+  replacement and are reported with the system's reason. A target in a
+  directory that cannot be written also fails after the answer.
+- A writable target that cannot be read is checked by identity and metadata,
+  or by metadata alone when no usable identity is available. Edits
+  that leave the compared values unchanged can go undetected. After
+  replacement, the watcher uses the published metadata to recognize the
+  file it just saved. Ordinary Save and Reload still require read access.
 - The GTK system save dialog asks about an existing file itself before it
   returns the name, and the desktop portal offers no way to turn that off, so
   RetroWork's question is a second one there.

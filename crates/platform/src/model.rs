@@ -389,6 +389,11 @@ pub trait ViewProvider {
         None
     }
 
+    /// The identity captured at open or from the latest disk update. This must not perform I/O.
+    fn file_identity(&self) -> Option<crate::document_file::FileIdentity> {
+        self.session().and_then(|session| session.file_identity())
+    }
+
     /// Whether a document's content has loaded: `None` while it is still
     /// loading, `Some(Err(reason))` when it could not be loaded. A document
     /// reopened from the last session that fails to load is closed and named

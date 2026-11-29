@@ -12,7 +12,7 @@ use retrowork_platform::{
     CommandContext, CommandError, DocumentFactory, DocumentId, Inbox, ModuleResource, NativeValue,
     OpenedDocument, Question, ResourceChange, Reveal, Shell, SourceModel, SourceStyle, TextPoint,
     Tone, ViewContent, ViewEvent, ViewProvider,
-    document_file::{self, Destination, Disk, DocumentFile},
+    document_file::{self, Destination, Disk, DocumentFile, FileIdentity},
     document_session::{
         DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent,
     },
@@ -96,6 +96,10 @@ enum Job {
         path: PathBuf,
         inbox: Inbox,
     },
+    CheckAliases {
+        check: AliasCheck,
+        inbox: Inbox,
+    },
     Save {
         task: Box<SaveTask>,
         path: PathBuf,
@@ -107,6 +111,15 @@ enum Job {
 /// Reloads the owning document after the platform has checked discard consent.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Reload(pub(crate) DocumentId);
+
+/// The paths still owned by other tabs must match this snapshot when the check returns.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AliasCheck {
+    document: DocumentId,
+    destination: Destination,
+    confirmed: bool,
+    paths: Vec<(DocumentId, PathBuf)>,
+}
 
 /// Destination selection and worker normalization, addressed to a stable document.
 #[derive(Clone, Debug, PartialEq)]
@@ -124,6 +137,10 @@ pub(crate) enum PathEvent {
     Confirmed {
         document: DocumentId,
         destination: Destination,
+    },
+    AliasesChecked {
+        check: AliasCheck,
+        in_use: bool,
     },
 }
 
@@ -143,13 +160,19 @@ fn cannot_save_as(path: &Path, reason: &dyn std::fmt::Display) -> String {
     format!("Cannot save as {}: {reason}", path.display())
 }
 
+fn open_destination(path: &Path) -> CommandError {
+    CommandError::failed(cannot_save_as(path, &"it is open in another document"))
+}
+
 /// Refuses a destination that another document uses.
-fn check_not_open(shell: &Shell, document: DocumentId, path: &Path) -> Result<(), CommandError> {
-    if shell.file_in_use(document, path) {
-        return Err(CommandError::failed(cannot_save_as(
-            path,
-            &"it is open in another document",
-        )));
+fn check_not_open(
+    shell: &Shell,
+    document: DocumentId,
+    destination: &Destination,
+) -> Result<(), CommandError> {
+    let path = destination.path();
+    if shell.file_in_use(document, path, destination.file_identity()) {
+        return Err(open_destination(path));
     }
     Ok(())
 }
@@ -348,6 +371,21 @@ impl SourceFactory {
                             }));
                             continue;
                         }
+                        Job::CheckAliases { check, inbox } => {
+                            let identity = check.destination.file_identity();
+                            let in_use = identity.is_some()
+                                && check.paths.iter().any(|(_, path)| {
+                                    FileIdentity::at(&document_file::identity(path)) == identity
+                                });
+                            let _ = inbox.post_blocking(Box::new(move |cx| {
+                                deliver_path(
+                                    check.document,
+                                    PathEvent::AliasesChecked { check, in_use },
+                                    cx,
+                                )
+                            }));
+                            continue;
+                        }
                         Job::Save {
                             task,
                             path,
@@ -435,6 +473,7 @@ impl SourceFactory {
         &self,
         resource: &str,
         limit: Option<usize>,
+        identity: Option<FileIdentity>,
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
         let path = PathBuf::from(resource);
@@ -459,6 +498,7 @@ impl SourceFactory {
                 cx.services.inbox(),
             ),
         );
+        document.file_identity.set(identity);
         let closed = || CommandError::failed("source loader is closed");
         let sender = self.sender.borrow().clone().ok_or_else(closed)?;
         let load = Load {
@@ -500,16 +540,28 @@ impl DocumentFactory for SourceFactory {
         resource: &str,
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
-        self.open_source(resource, Some(QUEUE_CAPACITY), cx)
+        self.open_source(
+            resource,
+            Some(QUEUE_CAPACITY),
+            FileIdentity::at(Path::new(resource)),
+            cx,
+        )
     }
 
-    /// Opens without the limit on waiting loads: the saved session bounds them.
-    fn open_restored(
+    fn open_resolved(
         &self,
         resource: &str,
+        _backing_file: Option<&Path>,
+        identity: Option<FileIdentity>,
+        restoring: bool,
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
-        self.open_source(resource, None, cx)
+        self.open_source(
+            resource,
+            (!restoring).then_some(QUEUE_CAPACITY),
+            identity,
+            cx,
+        )
     }
 
     fn check_restore(&self, resource: &str) -> Result<(), String> {
@@ -633,6 +685,7 @@ struct SourceDocument {
     /// Numbers reveal requests, so a repeated request moves the cursor again.
     serial: Cell<u64>,
     editing: RefCell<Option<DocumentSession>>,
+    file_identity: Cell<Option<FileIdentity>>,
     sender: Weak<mpsc::SyncSender<Job>>,
     monitor: Monitor,
     /// The resolved path of the loaded file, for documents that cannot be edited.
@@ -661,6 +714,7 @@ impl SourceDocument {
             reveal: Cell::new(None),
             serial: Cell::new(0),
             editing: RefCell::new(None),
+            file_identity: Cell::new(None),
             sender,
             monitor,
             path: RefCell::new(None),
@@ -699,8 +753,18 @@ impl SourceDocument {
                     }
                 }
             } else {
+                let result = result.and_then(|file| {
+                    if shell.file_reserved(file.path(), file.file_identity()) {
+                        return Err(format!(
+                            "Cannot open {}: Save As is in progress",
+                            file.path().display()
+                        ));
+                    }
+                    Ok(file)
+                });
                 match result {
                     Ok(file) => {
+                        self.file_identity.set(file.file_identity());
                         *self.text.borrow_mut() = file.text();
                         if file.is_read_only() {
                             *self.path.borrow_mut() = Some(file.path().to_owned());
@@ -714,7 +778,10 @@ impl SourceDocument {
                             *self.hint.borrow_mut() = String::new();
                         }
                     }
-                    Err(error) => *self.hint.borrow_mut() = error,
+                    Err(error) => {
+                        self.file_identity.set(None);
+                        *self.hint.borrow_mut() = error;
+                    }
                 }
             }
         }
@@ -743,6 +810,12 @@ impl ViewProvider for SourceDocument {
     }
     fn session(&self) -> Option<DocumentSession> {
         self.editing.borrow().clone()
+    }
+    fn file_identity(&self) -> Option<FileIdentity> {
+        match self.editing.borrow().as_ref() {
+            Some(session) => session.file_identity(),
+            None => self.file_identity.get(),
+        }
     }
     /// Loading until the first read is installed; then loaded, unless that
     /// read failed, whose reason the document shows.
@@ -1008,6 +1081,7 @@ impl SourceDocument {
     fn observe_read_only(&self, disk: Disk) -> Observed {
         let change = match disk {
             Disk::Present(file) => {
+                self.file_identity.set(file.file_identity());
                 let before = self.hint.replace(READ_ONLY.into());
                 let text = file.text();
                 return if *self.text.borrow() != text {
@@ -1018,8 +1092,20 @@ impl SourceDocument {
                     Observed::Unchanged
                 };
             }
-            Disk::Missing => ExternalChange::Removed,
-            Disk::Unreadable(reason) => ExternalChange::Unreadable(reason),
+            Disk::Missing => {
+                self.file_identity.set(None);
+                ExternalChange::Removed
+            }
+            Disk::ReadDenied {
+                reason, identity, ..
+            } => {
+                self.file_identity.set(identity);
+                ExternalChange::Unreadable(reason)
+            }
+            Disk::Unreadable(reason, identity) => {
+                self.file_identity.set(identity);
+                ExternalChange::Unreadable(reason)
+            }
         };
         let message = change.to_string();
         if *self.hint.borrow() == message {
@@ -1096,28 +1182,7 @@ impl SourceDocument {
                 let destination = result
                     .as_ref()
                     .map_err(|error| CommandError::failed(error.clone()))?;
-                let path = destination.path();
-                check_not_open(cx.shell, *document, path)?;
-                if path.to_str().is_none() {
-                    return Err(CommandError::failed("Destination path is not UTF-8"));
-                }
-                match destination {
-                    Destination::New(_) => self.publish_as(*document, destination, cx)?,
-                    Destination::Existing(_) => {
-                        let confirmed = PathEvent::Confirmed {
-                            document: *document,
-                            destination: destination.clone(),
-                        };
-                        cx.shell
-                            .confirm_then(
-                                *document,
-                                replace_question(path),
-                                ViewEvent::Native(NativeValue::new(confirmed)),
-                            )
-                            .map_err(|error| CommandError::failed(cannot_save_as(path, &error)))?;
-                        self.hint.borrow_mut().clear();
-                    }
-                }
+                self.validate_as(*document, destination, false, None, cx)?;
             }
             PathEvent::Confirmed {
                 document,
@@ -1126,9 +1191,88 @@ impl SourceDocument {
                 if let Some(reason) = self.pending.get() {
                     return Err(CommandError::failed(reason));
                 }
-                self.publish_as(*document, destination, cx)?;
+                self.validate_as(*document, destination, true, None, cx)?;
+            }
+            PathEvent::AliasesChecked { check, in_use } => {
+                self.pending.set(None);
+                self.validate_as(
+                    check.document,
+                    &check.destination,
+                    check.confirmed,
+                    Some((check, *in_use)),
+                    cx,
+                )?;
             }
         }
+        Ok(())
+    }
+
+    /// Validates open backing paths before the prompt and again after consent.
+    /// A changed set of tabs invalidates the worker's result.
+    fn validate_as(
+        &self,
+        document: DocumentId,
+        destination: &Destination,
+        confirmed: bool,
+        checked: Option<(&AliasCheck, bool)>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        check_not_open(cx.shell, document, destination)?;
+        let path = destination.path();
+        if path.to_str().is_none() {
+            return Err(CommandError::failed("Destination path is not UTF-8"));
+        }
+        if destination.file_identity().is_some() {
+            let paths: Vec<_> = cx
+                .shell
+                .documents()
+                .iter()
+                .filter(|tab| tab.id != document)
+                .filter_map(|tab| Some((tab.id, tab.backing_file()?.to_owned())))
+                .collect();
+            match checked {
+                Some((previous, in_use)) if previous.paths == paths => {
+                    if in_use {
+                        return Err(open_destination(path));
+                    }
+                }
+                _ if !paths.is_empty() => {
+                    self.sender
+                        .upgrade()
+                        .ok_or_else(|| CommandError::failed("Source worker is closed"))?
+                        .try_send(Job::CheckAliases {
+                            check: AliasCheck {
+                                document,
+                                destination: destination.clone(),
+                                confirmed,
+                                paths,
+                            },
+                            inbox: cx.services.inbox(),
+                        })
+                        .map_err(|_| {
+                            CommandError::failed("Source worker is busy; retry Save As")
+                        })?;
+                    self.pending.set(Some("Checking Save As destination"));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if confirmed || matches!(destination, Destination::New(_)) {
+            return self.publish_as(document, destination, cx);
+        }
+        let event = PathEvent::Confirmed {
+            document,
+            destination: destination.clone(),
+        };
+        cx.shell
+            .confirm_then(
+                document,
+                replace_question(path),
+                ViewEvent::Native(NativeValue::new(event)),
+            )
+            .map_err(|error| CommandError::failed(cannot_save_as(path, &error)))?;
+        self.hint.borrow_mut().clear();
         Ok(())
     }
 
@@ -1161,7 +1305,7 @@ impl SourceDocument {
             .ok_or_else(|| CommandError::failed("Source is not loaded"))?;
         let change = cx
             .shell
-            .reserve_resource(document, resource, title)
+            .reserve_resource(document, resource, title, destination.file_identity())
             .map_err(|error| CommandError::failed(cannot_save_as(path, &error)))?;
         let task = match destination {
             Destination::New(path) => session.save_as(path.clone()),
@@ -1343,7 +1487,7 @@ mod tests {
             Monitor::new(None, Inbox::default()),
         );
         *document.text.borrow_mut() = Arc::from("shown");
-        let unreadable = || Disk::Unreadable("too big".into());
+        let unreadable = || Disk::Unreadable("too big".into(), None);
         assert!(matches!(
             document.observe_read_only(unreadable()),
             Observed::Flagged(ExternalChange::Unreadable(_))

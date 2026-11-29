@@ -1,6 +1,11 @@
 //! Contribution types: what modules add to the workbench.
 
-use std::{collections::BTreeMap, fmt, path::PathBuf, rc::Rc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use serde_json::Value;
 
@@ -170,6 +175,7 @@ pub trait DocumentFactory {
     /// The normalized backing file of the identified resource, if any.
     /// The platform uses it to protect the file during Save As across document kinds.
     /// This runs before opening the document and may read filesystem metadata.
+    /// The result is also passed to [`Self::open_resolved`].
     fn backing_file(&self, _resource: &str) -> Option<PathBuf> {
         None
     }
@@ -192,6 +198,24 @@ pub trait DocumentFactory {
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
         self.open(resource, cx)
+    }
+
+    /// Opens or restores a document with the backing path checked by the shell.
+    /// Factories whose resource is separate from its file should open this path
+    /// directly so a changed alias cannot redirect the read.
+    fn open_resolved(
+        &self,
+        resource: &str,
+        _backing_file: Option<&Path>,
+        _file_identity: Option<crate::document_file::FileIdentity>,
+        restoring: bool,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
+        if restoring {
+            self.open_restored(resource, cx)
+        } else {
+            self.open(resource, cx)
+        }
     }
 
     /// Says why the document `resource` names cannot come back when the last

@@ -334,29 +334,50 @@ The worker first classifies the destination with `document_file::Destination`.
 A new file is opened with `OpenOptions::create_new`, so a file created
 meanwhile is left intact. The new name is visible before the write finishes.
 A failed write can leave a partial file and does not move the baseline.
-An existing regular file yields a `Replacement`,
-which records the file's identity, metadata and a digest of its entire
-contents. The worker streams up to the size recorded on the open descriptor
-and checks for a short read, growth or a metadata change. The editor's
-4 MiB text limit still applies to the replacement text.
-Symlinks, directories, special files, read-only and hard-linked files are
-refused there. File-backed document factories supply a normalized backing path
-alongside the resource key, so a log tab can retain its source ID. A log tab
-resolves aliases on open and reloads its resolved path. The shell
-checks the backing path across document kinds before confirmation and at
-reservation. While a write is reserved, an open for another kind using that
-path is refused. The worker opens regular
-files with no-follow and nonblocking flags on Unix and checks the descriptor.
-Ordinary Open resolves its initial alias before this check. Save and Save As
-copy metadata directly from the checked descriptor.
+An existing writable regular file yields a `Replacement` holding its metadata,
+the checked descriptor's identity when available and, when readable, a digest
+of its entire contents. On Windows the identity is the volume and file index.
+The worker streams up to
+the size recorded on the open descriptor and checks for a short read, growth
+or a metadata change. If reading is denied, it checks identity and metadata
+through a nontruncating write-only descriptor. An edit that leaves the compared
+metadata unchanged can escape that check. The editor's 4 MiB limit still
+applies to the replacement text. The worker refuses symlinks, directories,
+special files and read-only entries. On Unix it opens with no-follow and
+nonblocking flags and checks that the descriptor is a regular file.
+
+File-backed document factories supply a normalized backing path alongside the
+resource key. The platform passes the checked path into open and restore.
+Logs retains its stable source ID and uses that same path for loading and
+reloading, even if the original alias is retargeted. The shell compares
+captured filesystem identities and normalized paths in memory before
+confirmation, at reservation and when admitting documents during a write.
+The Save As worker supplies the selected identity, and the open path supplies
+the identity for a new tab. Loads, observations, reloads and save completions
+refresh the identity as they receive new file information. Log reloads take
+the identity from the same descriptor they read. Path matching also protects
+missing entries and files whose filesystem supplies no usable identity.
+When the in-memory check finds no match for an existing destination with an
+identity, the Save As worker checks the open tabs' resolved backing paths.
+It repeats the check after agreement. If a tab opened, closed or changed its
+path during the check, the worker checks the updated paths. Log rotation can
+change the file identity at the resolved path without changing the viewer's
+records.
 
 `DocumentSession::overwrite` stages the replacement in the target directory,
 using the same temporary file and ordinary replacement operation as Save.
-Linux copies ownership, mode, ACLs and extended attributes. Other platforms
-copy portable permissions. After staging, the worker immediately rechecks
-the confirmed version and reports a conflict on a mismatch. A concurrent write
+Staging copies metadata from the checked descriptor. On Unix it sets ownership
+before permissions. Linux also copies ACLs and extended attributes. Staging
+skips each update the filesystem explicitly reports as unsupported. Permission,
+invalid-input and I/O errors still abort before publication. After staging, the
+worker immediately rechecks the confirmed version and reports
+a conflict on a mismatch. A concurrent write
 after that check can still race the rename. The baseline moves after publication
-succeeds.
+succeeds. For a write-only target the baseline stores the metadata from the
+published descriptor so the watcher can distinguish the saved file from a
+later change without reading it. Ordinary Save and Reload still verify
+contents and require read access. Save As replaces only the chosen directory
+entry of a hard-linked file. Ordinary Save continues to refuse that replacement.
 
 `Shell::confirm_then` asks a `Question` about a document and delivers an event
 only if the user agrees; one question awaits an answer at a time, and the

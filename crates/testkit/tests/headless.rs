@@ -1564,6 +1564,52 @@ fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppCont
     assert_eq!(fs::read_to_string(&original).unwrap(), "original");
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn save_as_confirms_a_write_only_target(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (original, target) = (root.join("source.rs"), root.join("write-only.rs"));
+    fs::write(&original, "original").unwrap();
+    fs::write(&target, "theirs").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o200)).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .build();
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        original.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::replace_source_text(&mut ui, "mine").unwrap();
+    ui.press("ctrl-shift-s").unwrap();
+    driver.frame();
+    assert!(driver.cx.did_prompt_for_new_path());
+    driver
+        .cx
+        .simulate_new_path_selection(|_| Some(target.clone()));
+
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("dialog.overwrite.message", "Replace write-only.rs?")
+        .unwrap();
+    ui.click("dialog.overwrite.confirm").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o200
+    );
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read_to_string(target).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(original).unwrap(), "original");
+}
+
 #[gpui::test]
 fn save_as_refuses_a_writable_file_open_in_the_log_viewer(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
@@ -1574,6 +1620,8 @@ fn save_as_refuses_a_writable_file_open_in_the_log_viewer(cx: &mut TestAppContex
     fs::write(&original, "original").unwrap();
     let log = fs::read(&target).unwrap();
     assert!(!target.metadata().unwrap().permissions().readonly());
+    let alias = root.join("auth-alias.log");
+    fs::hard_link(&target, &alias).unwrap();
     let mut platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
         .module(LogsModule)
@@ -1593,23 +1641,69 @@ fn save_as_refuses_a_writable_file_open_in_the_log_viewer(cx: &mut TestAppContex
     ui.click(&format!("doc.tab.projects.source:{}", original.display()))
         .unwrap();
     scenarios::replace_source_text(&mut ui, "mine").unwrap();
-    ui.press("ctrl-shift-s").unwrap();
-    driver.frame();
-    assert!(driver.cx.did_prompt_for_new_path());
-    driver
-        .cx
-        .simulate_new_path_selection(|_| Some(target.clone()));
-
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text_contains("status.message", "it is open in another document")
+    let choose = |driver: &mut Headless, path: &std::path::Path| {
+        Ui::new(driver).press("ctrl-shift-s").unwrap();
+        driver.frame();
+        assert!(driver.cx.did_prompt_for_new_path());
+        driver
+            .cx
+            .simulate_new_path_selection(|_| Some(path.to_owned()));
+    };
+    for path in [&target, &alias] {
+        choose(&mut driver, path);
+        let mut ui = Ui::new(&mut driver);
+        ui.expect_text_contains(
+            "status.message",
+            &format!("{}: it is open in another document", path.display()),
+        )
         .unwrap();
+        ui.expect_absent("dialog.overwrite.confirm").unwrap();
+    }
+
+    let rotated = root.join("auth-rotated.log");
+    let replacement = root.join("incoming.log");
+    let current_alias = root.join("current-alias.log");
+    let new_log = b"2026-11-28T00:00:00Z INFO auth: new log\n";
+    fs::write(&replacement, new_log).unwrap();
+    fs::hard_link(&replacement, &current_alias).unwrap();
+    choose(&mut driver, &current_alias);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("dialog.overwrite.message", "Replace current-alias.log?")
+        .unwrap();
+
+    // Rotate the log without reloading its viewer, while the question is open.
+    fs::rename(&target, &rotated).unwrap();
+    fs::rename(&replacement, &target).unwrap();
+    ui.click("dialog.overwrite.confirm").unwrap();
+    let refusal = format!(
+        "{}: it is open in another document",
+        current_alias.display()
+    );
+    ui.expect_text_contains("status.message", &refusal).unwrap();
+
+    let second_alias = root.join("second-current-alias.log");
+    fs::hard_link(&target, &second_alias).unwrap();
+    let mark = ui.trace_mark().unwrap();
+    choose(&mut driver, &second_alias);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains(
+        "status.message",
+        &format!("{}: it is open in another document", second_alias.display()),
+    )
+    .unwrap();
     ui.expect_absent("dialog.overwrite.confirm").unwrap();
+    ui.expect_trace_count(mark, "dialog.opened", "overwrite", 0)
+        .unwrap();
     ui.expect_text_contains("doc.save-state", "it is open in another document")
         .unwrap();
     ui.expect_text("doc.source", "mine").unwrap();
     ui.expect_present(TAB_AUTH).unwrap();
     assert_eq!(fs::read_to_string(&original).unwrap(), "original");
-    assert_eq!(fs::read(&target).unwrap(), log);
+    assert_eq!(fs::read(&target).unwrap(), new_log);
+    assert_eq!(fs::read(&current_alias).unwrap(), new_log);
+    assert_eq!(fs::read(&second_alias).unwrap(), new_log);
+    assert_eq!(fs::read(&rotated).unwrap(), log);
+    assert_eq!(fs::read(&alias).unwrap(), log);
 }
 
 #[gpui::test]
