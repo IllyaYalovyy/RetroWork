@@ -361,12 +361,12 @@ impl Workbench {
         });
 
         let shutdown = cx.on_app_quit(|this, cx| {
-            let persistence = this.platform.begin_shutdown();
+            let shutdown = this.platform.begin_shutdown();
             cx.background_executor().spawn(async move {
-                if let Some(writer) = persistence
-                    && let Err(error) = writer.shutdown(std::time::Duration::from_millis(100))
+                if let Some(shutdown) = shutdown
+                    && let Err(error) = shutdown.shutdown(Duration::from_millis(100))
                 {
-                    eprintln!("State flush failed: {error}");
+                    eprintln!("Shutdown failed: {error}");
                 }
             })
         });
@@ -612,13 +612,9 @@ impl Workbench {
         }
     }
 
-    /// Stops accepting input and waits for persistence before asking GPUI to
-    /// quit. A failed write ends the wait at once. One still in progress is
-    /// waited for, up to [`QUIT_FLUSH_LIMIT`]: a busy disk can hold a save for
-    /// many seconds, and giving up loses the latest session. Meanwhile the
-    /// status says so, and calling this again, as Exit, its shortcut and the
-    /// window's close button then do, quits without waiting. Each way out is
-    /// traced as `workbench.quit`.
+    /// Stops input and waits off the UI thread for session persistence and
+    /// module cleanup. Persistence has its own deadline. A second quit
+    /// request exits without waiting. Each way out is traced as `workbench.quit`.
     fn begin_quit(&mut self, cx: &mut Context<Self>) {
         if self.shutdown.is_some() {
             self.record_quit("without waiting");
@@ -630,31 +626,32 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let persistence = self.platform.begin_shutdown();
+        let shutdown = self.platform.begin_shutdown();
         (self.platform.shell_mut())
-            .set_status("Saving the session; quit again to exit without waiting");
+            .set_status("Finishing shutdown; quit again to exit without waiting");
         cx.notify();
         // The wait blocks for as long as the disk does, so it has a thread of
         // its own. Were the thread not started, the wait would end at once.
         let (finished, wait) = futures::channel::oneshot::channel();
         let _ = std::thread::Builder::new()
-            .name("quit-flush".into())
+            .name("quit-wait".into())
             .spawn(move || {
-                let result = persistence.map_or(Ok(()), |writer| writer.shutdown(QUIT_FLUSH_LIMIT));
+                let result =
+                    shutdown.map_or(Ok(()), |shutdown| shutdown.shutdown(QUIT_FLUSH_LIMIT));
                 if let Err(error) = &result {
-                    eprintln!("State flush failed: {error}");
+                    eprintln!("Shutdown failed: {error}");
                 }
                 let _ = finished.send(result.is_ok());
             });
         self.shutdown = Some(cx.spawn(async move |this, cx| {
-            let saved = wait.await.unwrap_or(false);
-            let outcome = if saved { "saved" } else { "not saved" };
+            let finished = wait.await.unwrap_or(false);
+            let outcome = if finished { "finished" } else { "incomplete" };
             let _ = this.update(cx, |this, _| this.record_quit(outcome));
             cx.update(|cx| cx.quit());
         }));
     }
 
-    /// Traces how the wait for persistence ended.
+    /// Traces how the wait for shutdown ended.
     fn record_quit(&mut self, outcome: &str) {
         (self.platform.shell_mut().trace_mut()).record("workbench.quit", outcome);
     }

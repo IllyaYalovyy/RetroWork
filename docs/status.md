@@ -21,9 +21,9 @@ access.
   Discard; restored text returns to the same document, and text for files
   changed meanwhile is restored as a conflict that Save refuses. Each live
   instance owns its recovery file through an OS lock.
-- Quitting waits up to ten minutes for a session save that is still running
-  and says so in the status bar; quitting again skips the wait and may lose
-  the latest session state.
+- Normal Exit waits for background cleanup, including private Cargo check
+  artifacts, and gives session persistence up to ten minutes. Quitting
+  again skips the wait and may leave the session or cleanup incomplete.
 - Starting again brings back the last session: open projects, open source
   files in tab order, the active tab, each file's cursor, the active project
   and the item selected in each project's tree. Projects reopen in the
@@ -129,8 +129,13 @@ access.
   the full text of every open, edited, renamed and closed document with
   growing versions, and are restarted from Tools > Restart Language Servers.
   Queues and waiting requests are bounded; crashes, start failures and stuck
-  servers are reported with the reason and the way to recover. Build scripts,
-  procedural macros and check-on-save are off.
+  servers are reported with the reason and the way to recover.
+- **Run > Rust Project Settings** shows the active Cargo project's build-script,
+  procedural-macro and check-on-save policy. All start off, and permission to
+  run project code is confirmed and stored locally for the workspace. Macros
+  require build scripts. The dialog shows when generated code analysis is
+  incomplete. Policy changes restart the workspace server with unsaved
+  document text intact.
 - The status bar shows the project name, startup and current server-reported
   work, then returns to **Analysis ready** when the work completes. It shows
   **Analysis unavailable** if the server fails. If the selected project's
@@ -167,9 +172,17 @@ access.
   References (Shift+F12) and Document Symbols (Ctrl+Shift+O) in the new Go
   menu act on the editor's cursor; one definition opens at once, other
   results are listed in the Navigation view. Stale diagnostics and outdated
-  results are refused. Only native rust-analyzer diagnostics are shown: with
-  check-on-save off, errors that only `cargo check` finds appear after a
-  Build.
+  results are refused. A successful save in a Cargo workspace with
+  **cargo check** or **cargo clippy** enabled schedules a saved-source check.
+  Its diagnostics replace the preceding check in Problems and mark unchanged
+  open editors. A newer save cancels the running check and replaces the one
+  pending request. Saves in discovered workspace members outside the root
+  also trigger checks. Successive checks reuse the project's private Cargo
+  artifacts until checks are disabled or the project closes. Artifact cleanup
+  runs in the background. Problems reports incomplete results when a record
+  exceeds the size limit or Cargo exceeds the diagnostic count limit.
+  Cargo can run scripts and macros during a check even when those are off for analysis.
+  With check on save off, compiler-only diagnostics still appear after Build.
 - Completion, signature help, documentation, rename and code actions run only
   from the Code menu or their shortcuts and answer in the Assistance view;
   there are no automatic popups, hover text or inserted virtual text. A

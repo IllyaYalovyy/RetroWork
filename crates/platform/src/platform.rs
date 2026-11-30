@@ -541,6 +541,18 @@ impl Platform {
                 return Err(CommandError::RunawayChain(MAX_CHAINED_REQUESTS));
             }
             match request {
+                ShellRequest::DocumentSaved(path) => {
+                    for (owner, observer) in &self.contributions.document_observers {
+                        observer.document_saved(
+                            &path,
+                            &mut CommandContext {
+                                shell: &mut self.shell,
+                                services: self.services.access(Some(owner)),
+                                args: None,
+                            },
+                        );
+                    }
+                }
                 ShellRequest::DocumentEvent { document, event } => {
                     let Some(doc) = self.shell.document(document) else {
                         continue;
@@ -854,9 +866,9 @@ impl Platform {
         })
     }
 
-    /// Closes the completion inbox and returns the handle for a final state flush.
+    /// Stops modules and hands persistence and cleanup to the front end without waiting.
     /// The front end must stop accepting input before calling this.
-    pub fn begin_shutdown(&self) -> Option<crate::Persistence> {
+    pub fn begin_shutdown(&self) -> Option<crate::Shutdown> {
         if !self.shutting_down.get() {
             // Cursor moves reach documents without a platform turn, and
             // modules forget their sessions when they stop.
@@ -864,11 +876,17 @@ impl Platform {
                 writer.submit(self.persisted_state());
             }
         }
-        if !self.shutting_down.replace(true) {
+        let workers = if !self.shutting_down.replace(true) {
             self.services.reader().close();
-            self.services.shutdown();
-        }
-        self.persistence()
+            self.services.shutdown()
+        } else {
+            Vec::new()
+        };
+        let persistence = self.persistence();
+        (persistence.is_some() || !workers.is_empty()).then_some(crate::Shutdown {
+            persistence,
+            workers,
+        })
     }
 
     /// Ends a turn: closes restored documents that failed to load, tells
@@ -1522,7 +1540,8 @@ fn report_write_error(
 
 impl Drop for Platform {
     fn drop(&mut self) {
-        if let Some(writer) = self.begin_shutdown()
+        drop(self.begin_shutdown());
+        if let Some(writer) = self.persistence()
             && let Err(error) = writer.shutdown(Duration::from_secs(2))
         {
             eprintln!("State flush failed: {error}");

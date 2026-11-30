@@ -11,9 +11,11 @@
 //! their unsaved text.
 //!
 //! Cargo build scripts and procedural macros run code from the project. This
-//! module turns both off in rust-analyzer, as well as checking on save, so
-//! opening a project never builds or runs its code. Analysis of code generated
-//! by them is therefore incomplete.
+//! module leaves both off until enabled for an open Cargo project. Optional
+//! checks on save use the Cargo module's compiler diagnostics.
+
+mod policy;
+mod save_checks;
 
 use std::{
     path::{Path, PathBuf},
@@ -21,10 +23,12 @@ use std::{
     time::Duration,
 };
 
+use policy::Policy;
 use retrowork_cargo::{CargoSettings, workspace_root};
 use retrowork_language_server::{LanguageServers, ServerSpec};
 use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
 use retrowork_projects::{BuildConfiguration, ProjectWorkspace};
+use save_checks::SaveChecks;
 use semver::Version;
 use serde_json::{Value, json};
 
@@ -35,6 +39,10 @@ pub const MODULE_ID: &str = "retrowork.rust";
 /// features, target triple and environment. Without a configuration, or
 /// with unreadable Cargo settings, Cargo's defaults apply.
 pub fn analysis_options(configuration: Option<&BuildConfiguration>) -> Value {
+    options(configuration, Policy::default())
+}
+
+fn options(configuration: Option<&BuildConfiguration>, policy: Policy) -> Value {
     let settings = configuration
         .and_then(|configuration| CargoSettings::of(configuration).ok())
         .unwrap_or_default();
@@ -46,13 +54,14 @@ pub fn analysis_options(configuration: Option<&BuildConfiguration>) -> Value {
     let environment = configuration.map(|configuration| configuration.environment.clone());
     json!({
         "cargo": {
-            "buildScripts": { "enable": false },
+            "buildScripts": { "enable": policy.build_scripts },
+            "targetDir": policy.build_scripts.then_some(true),
             "features": features,
             "noDefaultFeatures": settings.no_default_features,
             "target": settings.target,
             "extraEnv": environment.unwrap_or_default(),
         },
-        "procMacro": { "enable": false },
+        "procMacro": { "enable": policy.proc_macros },
         "checkOnSave": false,
         "cachePriming": { "enable": false },
     })
@@ -63,15 +72,17 @@ pub fn analysis_options(configuration: Option<&BuildConfiguration>) -> Value {
 pub fn rust_analyzer(
     configuration_at: impl Fn(&Path) -> Option<BuildConfiguration> + 'static,
 ) -> ServerSpec {
+    server(move |root| analysis_options(configuration_at(root).as_ref()))
+}
+
+fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
     ServerSpec {
         name: "rust-analyzer".into(),
         language_id: "rust".into(),
         extensions: vec!["rs".into()],
         program: "rust-analyzer".into(),
         args: Vec::new(),
-        initialization_options: Rc::new(move |root| {
-            analysis_options(configuration_at(root).as_ref())
-        }),
+        initialization_options: Rc::new(options_at),
         root: cargo_root,
         workspace_root: Some(workspace_root),
         start_timeout: Duration::from_secs(30),
@@ -90,7 +101,7 @@ pub fn cargo_root(file: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// The Rust module. It needs the Language Servers and Projects modules.
+/// The Rust module. It needs the Language Servers, Projects and Cargo modules.
 #[derive(Default)]
 pub struct RustModule;
 
@@ -106,15 +117,29 @@ impl Module for RustModule {
             "^0.1",
         ))
         .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+        .depends_on(Dependency::literal(retrowork_cargo::MODULE_ID, "^0.1"))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let servers: Rc<LanguageServers> = cx.require_service()?;
         let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
+        policy::contribute(cx, &workspace)?;
+        let checks = Rc::new(SaveChecks::new(Rc::clone(&workspace), cx.inbox()));
+        cx.provide(Rc::clone(&checks))?;
+        cx.manage(checks.clone());
+        cx.observe_documents(checks.clone());
         let projects = Rc::downgrade(&workspace);
         servers.register(
             cx,
-            rust_analyzer(move |root| projects.upgrade()?.build_configuration_for_root(root)),
+            server(move |root| {
+                let Some(projects) = projects.upgrade() else {
+                    return analysis_options(None);
+                };
+                options(
+                    projects.build_configuration_for_root(root).as_ref(),
+                    Policy::at(&projects, root),
+                )
+            }),
         )?;
         let projects = Rc::downgrade(&workspace);
         servers.register_project_names(cx, move || {
@@ -161,9 +186,13 @@ impl Module for RustModule {
                 .collect()
         })?;
         let projects = Rc::downgrade(&workspace);
+        let checks = Rc::downgrade(&checks);
         workspace.observe_configurations(
             cx,
             Rc::new(move |cx| {
+                if let Some(checks) = checks.upgrade() {
+                    checks.configurations_changed(cx);
+                }
                 if let Some(projects) = projects.upgrade() {
                     let roots = projects
                         .open_projects()

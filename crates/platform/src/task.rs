@@ -8,7 +8,9 @@
 //!
 //! # What the runner guarantees
 //!
-//! - **Bounded memory.** Each output line is cut at [`MAX_LINE_BYTES`].
+//! - **Bounded memory.** Output lines are cut at [`MAX_LINE_BYTES`] by default.
+//!   [`spawn_with_stdout_limit`] allows larger stdout records and reduces batch
+//!   capacity to keep queued output bounded.
 //!   Lines travel in batches of at most [`BATCH_LINES`], and at most
 //!   [`MAX_PENDING_BATCHES`] batches wait to be consumed. When the consumer
 //!   falls behind, the runner stops reading and the tool blocks on its own
@@ -57,8 +59,10 @@ use std::{
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 
-/// Longest output line kept, in bytes; the rest of the line is dropped.
+/// Default number of bytes kept from an output line.
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
+/// Largest stdout record limit supported by the task runner.
+pub const MAX_STDOUT_RECORD_BYTES: usize = 256 * 1024;
 /// Most lines in one [`Batch`].
 pub const BATCH_LINES: usize = 512;
 /// Most batches delivered but not yet consumed.
@@ -160,7 +164,7 @@ pub enum Stream {
 pub struct OutputLine {
     pub stream: Stream,
     pub text: String,
-    /// Whether the line was longer than [`MAX_LINE_BYTES`] and was cut.
+    /// Whether the line exceeded the limit selected for its stream and was cut.
     pub truncated: bool,
 }
 
@@ -518,7 +522,7 @@ impl ErrorTail {
     /// Reads `output` to its end, keeping the last [`STDERR_TAIL_LINES`].
     fn fill(&self, output: impl Read) {
         let mut reader = BufReader::new(output);
-        while let Ok(Some(line)) = read_line(&mut reader, Stream::Stderr) {
+        while let Ok(Some(line)) = read_line(&mut reader, Stream::Stderr, MAX_LINE_BYTES) {
             let lines = &mut self.read().0;
             if lines.len() == STDERR_TAIL_LINES {
                 lines.pop_front();
@@ -613,8 +617,21 @@ impl Process {
 /// runner's threads cannot be started; the process is then stopped.
 pub fn spawn(
     spec: &ProcessSpec,
+    sink: impl FnMut(TaskEvent) + Send + 'static,
+) -> Result<TaskHandle, String> {
+    spawn_with_stdout_limit(spec, MAX_LINE_BYTES, sink)
+}
+
+/// Runs a task with a stdout record limit clamped to the supported range.
+/// Larger records reduce the number of queued lines to bound retained output.
+/// Truncated records are flagged and reading resumes at the next line.
+pub fn spawn_with_stdout_limit(
+    spec: &ProcessSpec,
+    stdout_limit: usize,
     mut sink: impl FnMut(TaskEvent) + Send + 'static,
 ) -> Result<TaskHandle, String> {
+    let stdout_limit = stdout_limit.clamp(MAX_LINE_BYTES, MAX_STDOUT_RECORD_BYTES);
+    let batch_lines = BATCH_LINES * MAX_LINE_BYTES / stdout_limit;
     let started = Instant::now();
     // From here on, any early return drops the group, which kills and reaps.
     let (group, stdout, stderr) = Group::start(spec)?;
@@ -633,10 +650,12 @@ pub fn spawn(
         )
     };
 
-    let (lines, incoming) = mpsc::sync_channel::<OutputLine>(BATCH_LINES * 2);
-    start_reader(stdout, Stream::Stdout, lines.clone()).map_err(|error| fail("reader", error))?;
+    let (lines, incoming) = mpsc::sync_channel::<OutputLine>(batch_lines * 2);
+    start_reader(stdout, Stream::Stdout, stdout_limit, lines.clone())
+        .map_err(|error| fail("reader", error))?;
     if let Some(stderr) = stderr {
-        start_reader(stderr, Stream::Stderr, lines).map_err(|error| fail("reader", error))?;
+        start_reader(stderr, Stream::Stderr, MAX_LINE_BYTES, lines)
+            .map_err(|error| fail("reader", error))?;
     }
 
     let waiter_shared = Arc::clone(&shared);
@@ -677,7 +696,7 @@ pub fn spawn(
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
                 let due = oldest.is_some_and(|at| at.elapsed() >= BATCH_INTERVAL);
-                if batch.len() >= BATCH_LINES || (due && !batch.is_empty()) {
+                if batch.len() >= batch_lines || (due && !batch.is_empty()) {
                     let credit = pending.acquire();
                     sink(TaskEvent::Output(Batch {
                         lines: std::mem::take(&mut batch),
@@ -723,13 +742,14 @@ pub fn spawn(
 fn start_reader(
     pipe: impl Read + Send + 'static,
     stream: Stream,
+    limit: usize,
     lines: SyncSender<OutputLine>,
 ) -> std::io::Result<()> {
     thread::Builder::new()
         .name("task-reader".into())
         .spawn(move || {
             let mut reader = BufReader::new(pipe);
-            while let Ok(Some(line)) = read_line(&mut reader, stream) {
+            while let Ok(Some(line)) = read_line(&mut reader, stream, limit) {
                 // Blocks while the runner is behind: backpressure.
                 if lines.send(line).is_err() {
                     break;
@@ -739,8 +759,11 @@ fn start_reader(
         .map(drop)
 }
 
-/// Reads one line, keeping at most [`MAX_LINE_BYTES`] of it.
-fn read_line(reader: &mut impl BufRead, stream: Stream) -> std::io::Result<Option<OutputLine>> {
+fn read_line(
+    reader: &mut impl BufRead,
+    stream: Stream,
+    limit: usize,
+) -> std::io::Result<Option<OutputLine>> {
     let mut kept = Vec::new();
     let mut truncated = false;
     let mut any = false;
@@ -754,7 +777,7 @@ fn read_line(reader: &mut impl BufRead, stream: Stream) -> std::io::Result<Optio
             Some(at) => (&buffer[..at], Some(at + 1)),
             None => (buffer, None),
         };
-        let room = MAX_LINE_BYTES.saturating_sub(kept.len());
+        let room = limit.saturating_sub(kept.len());
         if chunk.len() > room {
             truncated = true;
         }
@@ -1142,23 +1165,61 @@ mod tests {
         let mut long = vec![b'x'; MAX_LINE_BYTES + 100];
         long.extend_from_slice(b"\nnext\r\nlast");
         let mut reader = BufReader::with_capacity(64, &long[..]);
-        let first = read_line(&mut reader, Stream::Stdout).unwrap().unwrap();
+        let first = read_line(&mut reader, Stream::Stdout, MAX_LINE_BYTES)
+            .unwrap()
+            .unwrap();
         assert_eq!(first.text.len(), MAX_LINE_BYTES);
         assert!(first.truncated);
         assert_eq!(
-            read_line(&mut reader, Stream::Stdout).unwrap(),
+            read_line(&mut reader, Stream::Stdout, MAX_LINE_BYTES).unwrap(),
             line("next")
         );
         assert_eq!(
-            read_line(&mut reader, Stream::Stdout).unwrap(),
+            read_line(&mut reader, Stream::Stdout, MAX_LINE_BYTES).unwrap(),
             line("last")
         );
-        assert_eq!(read_line(&mut reader, Stream::Stdout).unwrap(), None);
+        assert_eq!(
+            read_line(&mut reader, Stream::Stdout, MAX_LINE_BYTES).unwrap(),
+            None
+        );
         let mut invalid = BufReader::new(&[0xff, b'a', b'\n'][..]);
         assert_eq!(
-            read_line(&mut invalid, Stream::Stdout).unwrap(),
+            read_line(&mut invalid, Stream::Stdout, MAX_LINE_BYTES).unwrap(),
             line("\u{fffd}a")
         );
+    }
+
+    #[test]
+    fn task_keeps_long_stdout_records_and_recovers_after_truncation() {
+        let limit = 2 * MAX_LINE_BYTES;
+        let temp = tempfile::tempdir().unwrap();
+        let script = format!(
+            "printf '%*s\\n' {} x {} x; printf 'next\\n'",
+            limit,
+            limit + 1
+        );
+        let spec = ProcessSpec::new("sh", temp.path()).args(["-c", &script]);
+        let (sender, receiver) = mpsc::channel();
+        let _handle = spawn_with_stdout_limit(&spec, limit, move |event| {
+            sender.send(event).unwrap();
+        })
+        .unwrap();
+        let mut lines = Vec::new();
+        loop {
+            match receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
+                TaskEvent::Output(batch) => lines.extend(batch.lines.clone()),
+                TaskEvent::Finished { outcome, .. } => {
+                    assert!(outcome.succeeded());
+                    break;
+                }
+            }
+        }
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text.len(), limit);
+        assert!(!lines[0].truncated);
+        assert_eq!(lines[1].text.len(), limit);
+        assert!(lines[1].truncated);
+        assert_eq!(Some(&lines[2]), line("next").as_ref());
     }
 
     #[test]

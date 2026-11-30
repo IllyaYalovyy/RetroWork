@@ -255,6 +255,9 @@ pub trait DocumentObserver {
     /// platform runs. It must return quickly: compare cheap revisions and hand
     /// any real work to a worker.
     fn documents_changed(&self, shell: &Shell);
+
+    /// Receives a successful save after the saved path and baseline are installed.
+    fn document_saved(&self, _path: &std::path::Path, _cx: &mut CommandContext<'_>) {}
 }
 
 /// A validated key chord in canonical form, e.g. `ctrl-shift-s` or `f5`.

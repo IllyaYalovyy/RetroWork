@@ -5,6 +5,7 @@
 use std::{
     cell::RefCell,
     fs,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -905,4 +906,697 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
             .label
             .starts_with("⚠ ")
     );
+}
+
+const POLICY_VIEW: &str = "rust.project-policy";
+const FIXTURE: &str = "../../fixtures/projects/rust-policy";
+
+fn policy_fixture() -> tempfile::TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    for path in [
+        "Cargo.toml",
+        "build.rs",
+        "src/lib.rs",
+        ".retrowork/project.toml",
+        "generated-macro/Cargo.toml",
+        "generated-macro/src/lib.rs",
+    ] {
+        let target = folder.path().join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(FIXTURE)
+                .join(path),
+            target,
+        )
+        .unwrap();
+    }
+    folder
+}
+
+fn open_policy(platform: &mut Platform) {
+    platform
+        .execute(&CommandId::literal(POLICY_VIEW), None)
+        .unwrap();
+}
+
+fn policy_row(platform: &Platform, id: &str) -> Option<String> {
+    let ViewContent::Tree(tree) = platform
+        .view_content(&ViewId::literal(POLICY_VIEW))
+        .unwrap()
+    else {
+        panic!("missing project policy tree");
+    };
+    tree.roots
+        .into_iter()
+        .find(|node| node.id == id)
+        .map(|node| node.label)
+}
+
+fn activate_policy(platform: &mut Platform, id: &str) {
+    platform
+        .view_event(
+            &ViewTarget::View(ViewId::literal(POLICY_VIEW)),
+            ViewEvent::TreeActivate(id.into()),
+        )
+        .unwrap();
+}
+
+fn open_policy_source(platform: &mut Platform, root: &Path) -> (DocumentId, DocumentSession) {
+    platform.shell_mut().open_document(
+        DocumentKind::literal(DOCUMENT_SOURCE),
+        root.join("src/lib.rs").to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+    settle(platform, "the source is loaded", |platform| {
+        platform
+            .shell()
+            .active_document()
+            .unwrap()
+            .provider
+            .session()
+            .is_some()
+    });
+    let doc = platform.shell().active_document().unwrap();
+    (doc.id, doc.provider.session().unwrap())
+}
+
+fn edit_policy_source(platform: &mut Platform, document: DocumentId, text: &str) {
+    platform
+        .view_event(
+            &ViewTarget::Document(document),
+            SourceEvent::Edited(text.into()).into(),
+        )
+        .unwrap();
+}
+
+fn save_policy_source(
+    platform: &mut Platform,
+    document: DocumentId,
+    session: &DocumentSession,
+    text: &str,
+) {
+    edit_policy_source(platform, document, text);
+    platform
+        .view_event(&ViewTarget::Document(document), SourceEvent::Save.into())
+        .unwrap();
+    settle(platform, "the saved source baseline", |_| {
+        !session.status().dirty
+    });
+}
+
+/// Hovering an identifier in an expression tests resolution, including when
+/// the definition is generated and has no normal source location.
+fn hover(platform: &mut Platform, document: DocumentId, character: u32) -> Option<Value> {
+    let captured = Rc::new(RefCell::new(None));
+    let response = captured.clone();
+    platform.services().get::<LanguageServers>().unwrap().request(
+        platform.shell(), document, "textDocument/hover",
+        |document| json!({ "textDocument": document, "position": { "line": 4, "character": character } }),
+        move |result, _| *response.borrow_mut() = Some(result),
+    ).ok()?;
+    settle(platform, "hover response", |_| captured.borrow().is_some());
+    captured.borrow_mut().take().unwrap().ok()
+}
+
+#[test]
+fn policy_consent_is_local_and_generated_rust_resolves_after_restart() {
+    let fixture = policy_fixture();
+    let root = fixture.path().canonicalize().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let local_state = local.path().join("projects");
+    let launch = || {
+        Platform::builder()
+            .module(EditorModule)
+            .module(retrowork_projects::ProjectsModule::with_local_state(Some(
+                local_state.clone(),
+            )))
+            .module(retrowork_cargo::CargoModule)
+            .module(LanguageServerModule)
+            .module(RustModule)
+            .build()
+    };
+    let mut platform = launch();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    assert_eq!(
+        policy_row(&platform, "build-scripts").as_deref(),
+        Some("Build scripts · Off")
+    );
+    assert_eq!(
+        policy_row(&platform, "proc-macros").as_deref(),
+        Some("Procedural macros · Off")
+    );
+    assert!(
+        policy_row(&platform, "generated")
+            .unwrap()
+            .contains("incomplete")
+    );
+    activate_policy(&mut platform, "proc-macros");
+    assert!(
+        policy_row(&platform, "warning")
+            .unwrap()
+            .contains("run project code")
+    );
+    activate_policy(&mut platform, "cancel");
+    assert!(!local_state.exists());
+
+    let (document, session) = open_policy_source(&mut platform, &root);
+    ready(&mut platform);
+    assert!(!root.join("target").exists());
+    let original = session.text().to_string();
+    let edited = format!("{original}\npub fn unsaved_only() {{}}\n");
+    edit_policy_source(&mut platform, document, &edited);
+    fs::write(&local_state, "blocks creating the settings directory").unwrap();
+    activate_policy(&mut platform, "proc-macros");
+    let failed = platform.view_event(
+        &ViewTarget::View(ViewId::literal(POLICY_VIEW)),
+        ViewEvent::TreeActivate("enable".into()),
+    );
+    assert!(failed.unwrap_err().to_string().contains("cannot write"));
+    assert!(policy_row(&platform, "generated").is_some());
+    fs::remove_file(&local_state).unwrap();
+    activate_policy(&mut platform, "proc-macros");
+    activate_policy(&mut platform, "enable");
+    assert!(policy_row(&platform, "generated").is_none());
+    ready(&mut platform);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    for (character, name) in [(8, "from_script"), (23, "from_macro")] {
+        while !hover(&mut platform, document, character)
+            .is_some_and(|value| value.to_string().contains(&format!("fn {name}")))
+        {
+            assert!(Instant::now() < deadline, "{name} did not resolve");
+            platform.wait(Duration::from_millis(50));
+            platform.pump();
+        }
+    }
+    assert!(
+        !session
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("unresolved"))
+    );
+    assert_eq!(session.text().to_string(), edited);
+    let servers = platform.services().get::<LanguageServers>().unwrap();
+    let analysis_restarts = servers.servers()[0].restarts;
+    for (offset, mode) in [(1, "check-cargo"), (2, "check-clippy"), (3, "check-off")] {
+        activate_policy(&mut platform, mode);
+        if mode != "check-off" {
+            activate_policy(&mut platform, "enable");
+        }
+        assert_eq!(servers.servers()[0].restarts, analysis_restarts + offset);
+        ready(&mut platform);
+        assert!(symbols(&mut platform, document).contains(&"unsaved_only".into()));
+        assert_eq!(session.text().to_string(), edited);
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        original
+    );
+    platform.begin_shutdown();
+    drop(platform);
+
+    let mut reopened = launch();
+    open_project(&mut reopened, &root);
+    open_policy(&mut reopened);
+    assert_eq!(
+        policy_row(&reopened, "build-scripts").as_deref(),
+        Some("Build scripts · On")
+    );
+    assert_eq!(
+        policy_row(&reopened, "proc-macros").as_deref(),
+        Some("Procedural macros · On")
+    );
+    let other = policy_fixture();
+    open_project(&mut reopened, other.path());
+    open_policy(&mut reopened);
+    assert!(policy_row(&reopened, "generated").is_some());
+}
+
+#[test]
+fn check_reports_when_the_diagnostic_limit_omits_records() {
+    let fixture = policy_fixture();
+    let root = fixture.path().canonicalize().unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    let (document, session) = open_policy_source(&mut platform, &root);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    let source = "compile_error!(\"test error\");\n".repeat(1_001);
+    save_policy_source(&mut platform, document, &session, &source);
+    checked(&mut platform, "cargo check", "more than 1000 diagnostics");
+    assert!(
+        problem_rows(&platform)
+            .iter()
+            .any(|row| row[1] == "test error" && row[3] == "cargo check")
+    );
+}
+
+fn problem_rows(platform: &Platform) -> Vec<Vec<String>> {
+    let ViewContent::Table(table) = platform
+        .view_content(&ViewId::literal(retrowork_projects::VIEW_PROBLEMS))
+        .unwrap()
+    else {
+        panic!("missing Problems table");
+    };
+    table.rows.iter().map(|row| row.cells.clone()).collect()
+}
+
+fn checked(platform: &mut Platform, tool: &str, message: &str) {
+    settle(platform, message, |platform| {
+        problem_rows(platform)
+            .iter()
+            .any(|row| row[1].contains(message) && row[3] == tool)
+    });
+}
+
+#[test]
+fn check_on_save_replaces_results_and_respects_the_selected_tool() {
+    let fixture = policy_fixture();
+    let root = fixture.path().canonicalize().unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    let (document, session) = open_policy_source(&mut platform, &root);
+    let original = session.text().to_string();
+    let broken = format!("{original}\npub const BAD: u8 = \"wrong\";\n");
+    save_policy_source(&mut platform, document, &session, &broken);
+    let starts = |platform: &Platform| {
+        platform
+            .shell()
+            .trace()
+            .since(0)
+            .iter()
+            .filter(|event| event.kind == "rust.check.started")
+            .count()
+    };
+    assert_eq!(starts(&platform), 0);
+
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        &format!("{broken}// save again\n"),
+    );
+    checked(&mut platform, "cargo check", "mismatched types");
+    assert_eq!(starts(&platform), 1);
+    assert_eq!(
+        problem_rows(&platform)
+            .iter()
+            .filter(|row| row[3] == "cargo check" && row[1] == "mismatched types")
+            .count(),
+        1
+    );
+    assert!(
+        session
+            .diagnostics()
+            .iter()
+            .any(|mark| mark.source == "cargo check" && mark.end > mark.start)
+    );
+    assert!(
+        !problem_rows(&platform)
+            .iter()
+            .any(|row| row[1].contains("len()"))
+    );
+
+    save_policy_source(&mut platform, document, &session, &original);
+    settle(
+        &mut platform,
+        "the clean check replacing the compiler error",
+        |platform| {
+            !problem_rows(platform)
+                .iter()
+                .any(|row| row[3] == "cargo check")
+        },
+    );
+    assert!(
+        !session
+            .diagnostics()
+            .iter()
+            .any(|mark| mark.source == "cargo check")
+    );
+
+    activate_policy(&mut platform, "check-clippy");
+    activate_policy(&mut platform, "enable");
+    let warning = "pub fn nonempty(items: &[u8]) -> bool { items.len() > 0 }";
+    let long_line = format!("{warning} // {}\n", "x".repeat(20 * 1024));
+    save_policy_source(&mut platform, document, &session, &long_line);
+    checked(&mut platform, "cargo clippy", "length comparison to zero");
+    assert!(
+        session
+            .diagnostics()
+            .iter()
+            .any(|mark| mark.source == "cargo clippy")
+    );
+    assert!(
+        !problem_rows(&platform)
+            .iter()
+            .any(|row| row[3] == "cargo check")
+    );
+
+    let oversized = "x".repeat(retrowork_platform::task::MAX_STDOUT_RECORD_BYTES + 1);
+    let source = format!(
+        "pub fn oversized(items: &[u8]) -> bool {{ items.len() > 0 }} // {oversized}\n{warning}\n"
+    );
+    save_policy_source(&mut platform, document, &session, &source);
+    checked(
+        &mut platform,
+        "cargo clippy",
+        "Check results are incomplete",
+    );
+    assert!(
+        session
+            .diagnostics()
+            .iter()
+            .any(|mark| { mark.source == "cargo clippy" && mark.start.line == 2 })
+    );
+    activate_policy(&mut platform, "check-off");
+    assert!(
+        !problem_rows(&platform)
+            .iter()
+            .any(|row| row[3] == "cargo clippy")
+    );
+    assert!(
+        !session
+            .diagnostics()
+            .iter()
+            .any(|mark| mark.source == "cargo clippy")
+    );
+}
+
+#[test]
+fn saving_a_sibling_workspace_member_marks_its_editor_until_checks_are_disabled() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap().join("workspace");
+    let member = root.with_file_name("member");
+    fs::create_dir_all(root.join(".retrowork")).unwrap();
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::write(
+        root.join(".retrowork/project.toml"),
+        "version = 1\nname = \"siblings\"\nprovider = \"cargo\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"../member\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2024\"\nworkspace = \"../workspace\"\n",
+    ).unwrap();
+    let file = member.join("src/lib.rs");
+    fs::write(&file, "pub const VALUE: u8 = 42;\n").unwrap();
+
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let workspace = platform.services().get::<ProjectWorkspace>().unwrap();
+    assert_eq!(
+        workspace.project().unwrap().units[0].manifest,
+        member.join("Cargo.toml")
+    );
+    open_policy(&mut platform);
+    let (document, session) = open_policy_source(&mut platform, &member);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        "pub const VALUE: u8 = \"wrong\";\n",
+    );
+
+    checked(&mut platform, "cargo check", "mismatched types");
+    assert!(
+        problem_rows(&platform)
+            .iter()
+            .any(|row| { row[3] == "cargo check" && row[2].starts_with(file.to_str().unwrap()) })
+    );
+    assert!(
+        session
+            .diagnostics()
+            .iter()
+            .any(|mark| mark.source == "cargo check")
+    );
+    activate_policy(&mut platform, "check-off");
+    assert!(
+        !session
+            .diagnostics()
+            .iter()
+            .any(|mark| mark.source == "cargo check")
+    );
+    assert!(
+        !problem_rows(&platform)
+            .iter()
+            .any(|row| row[3] == "cargo check")
+    );
+}
+
+#[test]
+fn completed_save_checks_reuse_artifacts_until_disabled_or_closed() {
+    let fixture = policy_fixture();
+    let root = fixture.path().canonicalize().unwrap();
+    let script = root.join("build.rs");
+    let source = fs::read_to_string(&script).unwrap();
+    fs::write(
+        script,
+        source.replace(
+            "fn main() {",
+            r#"fn main() {
+    use std::io::Write;
+    println!("cargo:rerun-if-changed=build.rs");
+    let mut runs = fs::OpenOptions::new().create(true).append(true).open("build-script-runs").unwrap();
+    writeln!(runs, "{}", env::var("OUT_DIR").unwrap()).unwrap();
+"#,
+        ),
+    )
+    .unwrap();
+
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    let (document, session) = open_policy_source(&mut platform, &root);
+    let original = session.text().to_string();
+    let check = |platform: &mut Platform, comment: &str| {
+        let mark = platform.shell().trace().last_seq();
+        save_policy_source(
+            platform,
+            document,
+            &session,
+            &format!("{original}\n// {comment}\n"),
+        );
+        settle(platform, "the check publishes its result", |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "rust.check.published")
+        });
+        assert!(
+            !problem_rows(platform)
+                .iter()
+                .any(|row| row[3] == "cargo check" && row[0] == "error")
+        );
+    };
+    let runs = || fs::read_to_string(root.join("build-script-runs")).unwrap();
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    check(&mut platform, "first save");
+    let first = runs();
+    let output = Path::new(first.trim());
+    assert!(output.join("generated.rs").is_file());
+
+    check(&mut platform, "second save");
+    assert_eq!(runs(), first, "the unchanged build script ran again");
+    assert!(output.join("generated.rs").is_file());
+    activate_policy(&mut platform, "check-off");
+    settle(
+        &mut platform,
+        "artifacts removed after disabling checks",
+        |_| !output.exists(),
+    );
+
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    check(&mut platform, "save after re-enabling");
+    let all = runs();
+    let new_output = Path::new(all.strip_prefix(&first).unwrap().trim());
+    assert_ne!(new_output, output);
+    assert!(new_output.join("generated.rs").is_file());
+    platform
+        .execute(&CommandId::literal(COMMAND_CLOSE), None)
+        .unwrap();
+    settle(
+        &mut platform,
+        "artifacts removed after closing the project",
+        |_| !new_output.exists(),
+    );
+}
+
+#[test]
+fn a_new_save_cancels_the_running_check_and_replaces_the_pending_check() {
+    let fixture = policy_fixture();
+    let root = fixture.path().canonicalize().unwrap();
+    let tools = root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let wrapper = tools.join("cargo");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ "$1" = check ]; then
+    for arg do
+        case "$arg" in --target-dir=*) printf '%s\n' "${arg#*=}" >> check-artifacts ;; esac
+    done
+fi
+if [ "$1" = check ] && [ -e hold-check ]; then
+    trap '' TERM
+    printf '%s\n' "$$" > held-check-pid
+    RETROWORK_HELD_CHECK=1 "$REAL_CARGO" "$@" &
+    child=$!
+    while [ -e hold-check ]; do sleep 0.03; done
+    wait "$child"
+    exit $?
+fi
+exec "$REAL_CARGO" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let configuration = root.join(".retrowork/project.toml");
+    let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+    fs::write(
+        &configuration,
+        format!(
+            "{}\n[[build]]\nname = \"Debug\"\ncargo-arguments = [\"--target-dir=target/retrowork-check\"]\n[build.environment]\nPATH = {}\nREAL_CARGO = {}\n",
+            fs::read_to_string(&configuration).unwrap(),
+            serde_json::to_string(&path).unwrap(),
+            serde_json::to_string(env!("CARGO")).unwrap(),
+        ),
+    )
+    .unwrap();
+    let build_script = root.join("build.rs");
+    let source = fs::read_to_string(&build_script).unwrap();
+    fs::write(
+        &build_script,
+        source.replace(
+            "    fs::write(",
+            r#"    if std::env::var_os("RETROWORK_HELD_CHECK").is_some() {
+        println!("cargo:rerun-if-changed=hold-check");
+        if PathBuf::from("hold-check").exists() {
+            assert!(std::process::Command::new("sh")
+                .args(["-c", "touch checking; while [ -e hold-check ]; do sleep 0.03; done"])
+                .status().unwrap().success());
+        }
+    }
+    fs::write("#,
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("hold-check"), "").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    let (document, session) = open_policy_source(&mut platform, &root);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    let original = session.text().to_string();
+    let trace = |platform: &Platform, kind: &str| {
+        platform
+            .shell()
+            .trace()
+            .since(0)
+            .into_iter()
+            .filter(|event| event.kind == kind)
+            .map(|event| event.detail)
+            .collect::<Vec<_>>()
+    };
+
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        &format!("{original}\n// first check\n"),
+    );
+    settle(
+        &mut platform,
+        "the check holding its build directory lock",
+        |_| root.join("checking").exists(),
+    );
+    let directories = || {
+        fs::read_to_string(root.join("check-artifacts"))
+            .unwrap()
+            .lines()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>()
+    };
+    assert!(directories()[0].is_dir());
+
+    platform
+        .execute(&CommandId::literal(retrowork_projects::COMMAND_BUILD), None)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while trace(&platform, "task.finished").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "Build waited on the automatic check"
+        );
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    assert!(trace(&platform, "task.finished")[0].contains("succeeded"));
+    assert!(root.join("target/retrowork-check/debug").is_dir());
+    assert!(directories()[0].is_dir());
+    assert!(trace(&platform, "rust.check.published").is_empty());
+
+    for message in ["first pending", "second pending", "latest check"] {
+        let text = format!("{original}\ncompile_error!(\"{message}\");\n");
+        save_policy_source(&mut platform, document, &session, &text);
+    }
+    assert_eq!(trace(&platform, "rust.check.started").len(), 1);
+    fs::remove_file(root.join("hold-check")).unwrap();
+    checked(&mut platform, "cargo check", "latest check");
+    assert_eq!(trace(&platform, "rust.check.cancelled").len(), 1);
+    assert_eq!(trace(&platform, "rust.check.started").len(), 2);
+    assert_eq!(trace(&platform, "rust.check.published").len(), 1);
+    let directories = directories();
+    assert_eq!(directories.len(), 2);
+    assert_eq!(directories[0], directories[1]);
+    assert!(directories[0].is_dir());
+    assert!(
+        session
+            .diagnostics()
+            .iter()
+            .any(|mark| mark.source == "cargo check")
+    );
+
+    fs::remove_file(root.join("checking")).unwrap();
+    fs::write(root.join("hold-check"), "").unwrap();
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        &format!("{original}\n// hold during disable\n"),
+    );
+    settle(&mut platform, "the next check is held", |_| {
+        root.join("checking").exists()
+    });
+    let pid = fs::read_to_string(root.join("held-check-pid")).unwrap();
+    let leader = Path::new("/proc").join(pid.trim());
+    activate_policy(&mut platform, "check-off");
+    assert!(leader.is_dir());
+    assert!(directories[0].is_dir());
+    fs::remove_file(root.join("hold-check")).unwrap();
+    settle(
+        &mut platform,
+        "artifacts removed after disabling checks",
+        |_| !directories[0].exists(),
+    );
+    assert!(!leader.exists());
+    assert_eq!(trace(&platform, "rust.check.published").len(), 1);
 }

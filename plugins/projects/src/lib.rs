@@ -228,6 +228,7 @@ struct Session {
     generation: u64,
     output: BoundedLog,
     problems: Vec<Diagnostic>,
+    background_problems: Option<(&'static str, Vec<Diagnostic>)>,
     selected_problem: Option<usize>,
     /// The build and run configurations and the active choices.
     configured: configured::Configured,
@@ -281,6 +282,7 @@ impl Default for Session {
             generation: 0,
             output: BoundedLog::default(),
             problems: Vec::new(),
+            background_problems: None,
             selected_problem: None,
             configured: configured::Configured::default(),
             tests: None,
@@ -359,6 +361,48 @@ impl ProjectWorkspace {
             .current
             .as_ref()
             .map(|session| Arc::clone(&session.project))
+    }
+
+    /// Finds an open project by its workspace root or a discovered member manifest.
+    /// An exact workspace root takes priority if the folder is also a member.
+    pub fn project_for_package(&self, provider: &str, folder: &Path) -> Option<Arc<Project>> {
+        let state = self.state.borrow();
+        std::iter::once(&state.active)
+            .chain(state.others.values())
+            .filter_map(|session| Some(&session.current.as_ref()?.project))
+            .filter(|project| project.provider == provider)
+            .filter(|project| {
+                project.root == folder
+                    || project
+                        .units
+                        .iter()
+                        .any(|unit| unit.manifest.parent() == Some(folder))
+            })
+            .max_by_key(|project| project.root == folder)
+            .cloned()
+    }
+
+    /// Replaces a project's background tool results independently of explicit tasks.
+    pub fn set_background_problems(
+        &self,
+        root: &Path,
+        source: &'static str,
+        diagnostics: Vec<Diagnostic>,
+    ) {
+        let mut state = self.state.borrow_mut();
+        let State { active, others, .. } = &mut *state;
+        if let Some(session) = std::iter::once(active)
+            .chain(others.values_mut())
+            .find(|session| {
+                session
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.project.root == root)
+            })
+        {
+            session.background_problems = Some((source, diagnostics));
+            session.selected_problem = None;
+        }
     }
 
     /// Every open project, oldest first, with the paths it declares as

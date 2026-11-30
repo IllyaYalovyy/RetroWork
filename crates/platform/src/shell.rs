@@ -88,6 +88,7 @@ impl Document {
 /// Something a handler asks the platform to do once the handler has returned.
 /// Deferring keeps handlers from re-entering the platform.
 pub(crate) enum ShellRequest {
+    DocumentSaved(PathBuf),
     DocumentEvent {
         document: DocumentId,
         event: ViewEvent,
@@ -316,6 +317,11 @@ impl Default for Shell {
 }
 
 impl Shell {
+    /// Announces a successful write to observers after the handler returns.
+    pub fn document_saved(&mut self, path: PathBuf) {
+        self.requests.push_back(ShellRequest::DocumentSaved(path));
+    }
+
     /// Requests a directory picker; confirmation invokes the command with a `directory` argument.
     pub fn choose_folder(&mut self, request: FolderRequest) {
         self.path_request = Some(PathRequest::Folder(request));

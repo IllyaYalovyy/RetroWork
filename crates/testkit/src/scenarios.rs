@@ -219,6 +219,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_POLICY,
+        proves: "the Run menu opens the selected Cargo project's effective Rust policy; mouse and keyboard change each option after consent, preserve the unsaved editor, and cause compiler and Clippy results to appear in Problems and the editor on save",
+        run: rust_project_policy,
+        native_only: true,
+    },
+    Scenario {
         name: "ninja-project-actions",
         proves: "a second provider shares Build, Run and Test and adds its own Clean action",
         run: ninja_project_actions,
@@ -602,6 +608,16 @@ fn rust_analyzer_lifecycle(ui: &mut Ui<'_>) -> Outcome {
 /// Waits until the view shows one rust-analyzer at the workspace root with
 /// the expected state, document count and restart count.
 fn expect_rust_analyzer(ui: &mut Ui<'_>, state: &str, documents: &str, restarts: &str) -> Outcome {
+    expect_rust_analyzer_at(ui, "/workspace", state, documents, restarts)
+}
+
+fn expect_rust_analyzer_at(
+    ui: &mut Ui<'_>,
+    root_suffix: &str,
+    state: &str,
+    documents: &str,
+    restarts: &str,
+) -> Outcome {
     let expected =
         format!("rust-analyzer {state} with {documents} documents after {restarts} restarts");
     ui.wait_for(&expected, |snapshot| {
@@ -621,7 +637,7 @@ fn expect_rust_analyzer(ui: &mut Ui<'_>, state: &str, documents: &str, restarts:
         let cells: Vec<&str> = value.split('\t').collect();
         cells.len() == 5
             && cells[0] == "rust-analyzer"
-            && cells[1].ends_with("/workspace")
+            && cells[1].ends_with(root_suffix)
             && cells[2] == state
             && cells[3] == documents
             && cells[4] == restarts
@@ -3476,6 +3492,181 @@ fn rust_analysis_follows_build_configuration(ui: &mut Ui<'_>) -> Outcome {
     })?;
     ui.expect_text_contains("doc.source", "// unsaved")?;
     ui.checkpoint("reconfigured-for-debug")
+}
+
+/// Native project policy workflow, including the Cargo check and Clippy commands.
+pub const RUST_POLICY: &str = "rust-project-policy";
+
+fn policy_item(item: &str) -> String {
+    format!("view.rust.project-policy.node.{item}")
+}
+
+/// Waits for the restored fixture before exercising the settings.
+pub fn wait_for_policy_fixture(ui: &mut Ui<'_>) -> Outcome {
+    ui.expect_present(PROJECTS_TAB)?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_present(&project_node("unit:rust-policy"))
+    })
+}
+
+fn open_rust_policy(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("menu.run")?;
+    choose_rust_policy(ui)
+}
+
+/// Selects the Rust project settings item in the open Run menu.
+pub fn choose_rust_policy(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run.rust-project-settings")?;
+    ui.expect_trace(mark, &[("ui.activate", "menu.run.rust-project-settings")])?;
+    ui.expect_present(&policy_item("project"))
+}
+
+fn close_rust_policy(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("escape")?;
+    ui.expect_absent(&policy_item("project"))
+}
+
+fn rust_project_policy(ui: &mut Ui<'_>) -> Outcome {
+    wait_for_policy_fixture(ui)?;
+    ui.double_click(&project_node("target:rust-policy:lib:rust_policy"))?;
+    ui.expect_text_contains("doc.source", "include!(concat!")?;
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer_at(ui, "/rust-policy", "Ready", "1", "0")
+    })?;
+    const BROKEN: &str = "pub const BAD: u8 = \"wrong\";";
+    replace_source_text(ui, BROKEN)?;
+
+    open_rust_policy(ui)?;
+    expect_label(ui, &policy_item("build-scripts"), "Build scripts · Off")?;
+    expect_label(ui, &policy_item("proc-macros"), "Procedural macros · Off")?;
+    expect_label(ui, &policy_item("check-off"), "(x)")?;
+    expect_label(
+        ui,
+        &policy_item("generated"),
+        "Analysis of disabled generated code is incomplete.",
+    )?;
+    ui.double_click(&policy_item("build-scripts"))?;
+    expect_label(
+        ui,
+        &policy_item("warning"),
+        "Build scripts will run project code",
+    )?;
+    ui.checkpoint("consent")?;
+    ui.double_click(&policy_item("cancel"))?;
+    ui.expect_absent(&policy_item("warning"))?;
+    expect_label(ui, &policy_item("build-scripts"), "Build scripts · Off")?;
+
+    ui.double_click(&policy_item("proc-macros"))?;
+    expect_label(
+        ui,
+        &policy_item("warning"),
+        "Procedural macros require build scripts",
+    )?;
+    let mark = ui.trace_mark()?;
+    ui.double_click(&policy_item("enable"))?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("language-server.reconfigured", "rust-analyzer"),
+            ("rust.policy.changed", "proc_macros: true"),
+        ],
+    )?;
+    expect_label(ui, &policy_item("build-scripts"), "Build scripts · On")?;
+    expect_label(ui, &policy_item("proc-macros"), "Procedural macros · On")?;
+    ui.expect_absent(&policy_item("generated"))?;
+    ui.checkpoint("analysis-enabled")?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer_at(ui, "/rust-policy", "Ready", "1", "1")
+    })?;
+
+    let mark = ui.trace_mark()?;
+    ui.double_click(&policy_item("check-cargo"))?;
+    expect_label(
+        ui,
+        &policy_item("warning"),
+        "Checking on save will run project code",
+    )?;
+    ui.double_click(&policy_item("enable"))?;
+    expect_label(ui, &policy_item("check-cargo"), "(x)")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("rust.policy.changed", "check: Cargo"),
+            ("command.executed", "language-server.restart-server"),
+        ],
+    )?;
+    let mark = ui.trace_mark()?;
+    ui.click("dialog.rust.project-policy.close")?;
+    ui.expect_absent(&policy_item("project"))?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("view.closed", "rust.project-policy"),
+        ],
+    )?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer_at(ui, "/rust-policy", "Ready", "1", "2")
+    })?;
+    ui.expect_text("doc.source", BROKEN)?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.checkpoint("save-mode-restarted")?;
+    ui.click("doc.source")?;
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-s")?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(
+            mark,
+            &[
+                ("rust.check.started", "cargo check"),
+                ("rust.check.published", "cargo check"),
+            ],
+        )
+    })?;
+    ui.click(PROBLEMS_TAB)?;
+    row_where(ui, PROBLEM_ROW, |cells| {
+        cells.contains("mismatched types") && cells.ends_with("\tcargo check")
+    })?;
+    ui.expect_text_contains("doc.diagnostics", "mismatched types")?;
+    ui.checkpoint("compiler-problem")?;
+
+    open_rust_policy(ui)?;
+    ui.double_click(&policy_item("check-clippy"))?;
+    ui.double_click(&policy_item("enable"))?;
+    expect_label(ui, &policy_item("check-clippy"), "(x)")?;
+    close_rust_policy(ui)?;
+    replace_source_text(
+        ui,
+        "pub fn nonempty(items: &[u8]) -> bool { items.len() > 0 }",
+    )?;
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-s")?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(mark, &[("rust.check.published", "cargo clippy")])
+    })?;
+    row_where(ui, PROBLEM_ROW, |cells| {
+        cells.contains("length comparison to zero") && cells.ends_with("\tcargo clippy")
+    })?;
+    ui.expect_text_contains("doc.diagnostics", "length comparison to zero")?;
+    ui.checkpoint("clippy-problem")?;
+
+    open_rust_policy(ui)?;
+    ui.double_click(&policy_item("check-off"))?;
+    ui.double_click(&policy_item("build-scripts"))?;
+    expect_label(ui, &policy_item("build-scripts"), "Build scripts · Off")?;
+    expect_label(ui, &policy_item("proc-macros"), "Procedural macros · Off")?;
+    expect_label(ui, &policy_item("check-off"), "(x)")?;
+    ui.expect_present(&policy_item("generated"))?;
+    close_rust_policy(ui)?;
+    ui.wait_for("save diagnostics to clear", |snapshot| {
+        !has_row(snapshot, PROBLEM_ROW, |cells| {
+            cells.ends_with("\tcargo clippy")
+        })
+    })?;
+    Ok(())
 }
 
 /// Starts the slow program, waits for its output, stops it with `stop`, and

@@ -104,4 +104,4 @@ pub use shell::{
 };
 pub use state::{LoadOutcome, PersistedState, StateStore};
 
-pub use persistence::Persistence;
+pub use persistence::{Persistence, Shutdown};

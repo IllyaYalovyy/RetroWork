@@ -241,6 +241,28 @@ a workspace opened only through files. Switching to a configuration with
 different analysis settings restarts the shared server, which
 gets the open files again with their unsaved text.
 
+**Run > Rust Project Settings** shows the active Cargo project's build-script,
+procedural-macro and check-on-save settings. They start off and are saved on
+this machine for that project. Enabling an option that runs code asks for
+confirmation. Procedural macros require build scripts. Turning build scripts
+off also turns procedural macros off. Analysis of disabled generated code
+can be incomplete. Changing the project policy restarts its rust-analyzer
+with the open files and their unsaved edits.
+
+Check on save can run **cargo check** or **cargo clippy** after a successful
+save of a Rust source file or Cargo manifest in the workspace, including a
+member outside the workspace root. Cargo can run
+scripts and macros during either check, independently of the analysis settings.
+The latest check result appears in *Problems* and is underlined in open
+editors whose saved text still matches. A newer save cancels the running
+check and replaces any pending request. Checks reuse private Cargo artifacts
+while enabled for an open project. Explicit Build uses its configured directories.
+RetroWork removes the private artifacts in the background after checks are
+disabled or the project closes. Normal Exit waits for artifact cleanup and
+gives session persistence up to ten minutes. Choosing Exit again skips the wait.
+Problems reports an incomplete result if Cargo exceeds the record size or
+diagnostic count limit.
+
 Language help appears only when you ask for it from the Code menu. Complete
 (`Ctrl+Space`), Signature Help (`Ctrl+Shift+Space`), Show Documentation
 (`Ctrl+Alt+D`) and Code Actions (`Alt+Enter`) show their answers in the
@@ -252,8 +274,8 @@ no file changes and the reason is shown. Each changed file undoes with one
 `Ctrl+Z`, and Code > Undo Language Edit takes the whole change back in every
 file.
 
-For Cargo, opening a project runs only `cargo metadata --no-deps`,
-which reads the manifests and does not build or execute project code. Build,
+For Cargo, project discovery runs `cargo metadata --no-deps` to read the
+manifests. Build,
 Run and Test run Cargo in the project, which compiles it and executes its
 build scripts and procedural macros, and Run and Test also execute the
 program and its tests. Use those actions only on projects you trust.

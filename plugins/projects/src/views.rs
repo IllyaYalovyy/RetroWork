@@ -214,24 +214,35 @@ impl ProblemsView {
                 source: tool.to_owned(),
             })
             .collect();
+        if let Some((source, diagnostics)) = &state.active.background_problems {
+            problems.extend(diagnostics.iter().cloned().map(|diagnostic| Problem {
+                diagnostic,
+                source: (*source).to_owned(),
+            }));
+        }
         for session in shell
             .documents()
             .iter()
             .filter_map(|document| document.provider.session())
         {
             let file = session.path();
-            problems.extend(session.diagnostics().iter().map(|diagnostic| Problem {
-                diagnostic: Diagnostic {
-                    severity: diagnostic.severity,
-                    message: diagnostic.message.clone(),
-                    location: Some(Location {
-                        file: file.clone(),
-                        line: diagnostic.start.line,
-                        column: diagnostic.start.column,
+            problems.extend(
+                session
+                    .analysis_diagnostics()
+                    .iter()
+                    .map(|diagnostic| Problem {
+                        diagnostic: Diagnostic {
+                            severity: diagnostic.severity,
+                            message: diagnostic.message.clone(),
+                            location: Some(Location {
+                                file: file.clone(),
+                                line: diagnostic.start.line,
+                                column: diagnostic.start.column,
+                            }),
+                        },
+                        source: diagnostic.source.clone(),
                     }),
-                },
-                source: diagnostic.source.clone(),
-            }));
+            );
         }
         problems
     }

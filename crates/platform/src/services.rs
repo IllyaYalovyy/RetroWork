@@ -82,11 +82,13 @@ impl Services {
     }
 
     /// Stops owned resources in reverse activation order, exactly once.
-    pub(crate) fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) -> Vec<std::thread::JoinHandle<()>> {
         let resources = std::mem::take(&mut *self.resources.borrow_mut());
-        for (_, resource) in resources.into_iter().rev() {
-            resource.shutdown();
-        }
+        resources
+            .into_iter()
+            .rev()
+            .filter_map(|(_, resource)| resource.begin_shutdown())
+            .collect()
     }
 
     pub(crate) fn reader(&self) -> InboxReader<'_> {
@@ -138,11 +140,18 @@ struct Service {
 pub trait ModuleResource {
     /// Stops accepting work and releases owned registrations or requests cancellation.
     fn shutdown(&self);
+
+    /// Stops the resource and hands any remaining cleanup to the exit flow.
+    /// Like `shutdown`, this must return without waiting for workers.
+    fn begin_shutdown(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.shutdown();
+        None
+    }
 }
 
 impl Drop for Services {
     fn drop(&mut self) {
-        self.shutdown();
+        drop(self.shutdown());
         for key in self.order.iter().rev() {
             self.map.remove(key);
         }

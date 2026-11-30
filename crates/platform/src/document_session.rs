@@ -137,6 +137,16 @@ struct State {
     baseline: Arc<AtomicU64>,
     cursor: TextPoint,
     diagnostics: Rc<[Diagnostic]>,
+    /// Diagnostics for one saved revision, merged with live analysis for painting.
+    saved_diagnostics: Option<SavedDiagnostics>,
+}
+
+#[derive(Debug)]
+struct SavedDiagnostics {
+    revision: u64,
+    baseline: u64,
+    items: Vec<Diagnostic>,
+    merged: Rc<[Diagnostic]>,
 }
 
 /// Unsaved edits and the saved text they started from.
@@ -227,6 +237,7 @@ impl DocumentSession {
             baseline: Arc::new(AtomicU64::new(0)),
             cursor: TextPoint::default(),
             diagnostics: Rc::from([]),
+            saved_diagnostics: None,
         })))
     }
 
@@ -545,13 +556,43 @@ impl DocumentSession {
     /// The diagnostics last reported for the text. A new list is a new
     /// allocation, so viewers can tell a change by identity.
     pub fn diagnostics(&self) -> Rc<[Diagnostic]> {
+        self.status();
+        let state = self.0.borrow();
+        if let Some(saved) = &state.saved_diagnostics
+            && saved.revision == state.revision
+            && saved.baseline == state.baseline.load(Ordering::Acquire)
+        {
+            return Rc::clone(&saved.merged);
+        }
+        Rc::clone(&state.diagnostics)
+    }
+
+    /// Live analysis diagnostics. Saved diagnostics have their own project list.
+    pub fn analysis_diagnostics(&self) -> Rc<[Diagnostic]> {
         Rc::clone(&self.0.borrow().diagnostics)
     }
 
     /// Replaces the diagnostics. They describe the text as it was when the
     /// tool looked; the caller is responsible for not reporting stale ones.
     pub fn set_diagnostics(&self, diagnostics: Vec<Diagnostic>) {
-        self.0.borrow_mut().diagnostics = Rc::from(diagnostics);
+        let mut state = self.0.borrow_mut();
+        if let Some(saved) = &mut state.saved_diagnostics {
+            saved.merged = merged_diagnostics(&diagnostics, &saved.items);
+        }
+        state.diagnostics = Rc::from(diagnostics);
+    }
+
+    /// Replaces saved diagnostics for the current text. Edits and baseline
+    /// changes hide them independently of subsequent live analysis updates.
+    pub fn set_saved_diagnostics(&self, diagnostics: Vec<Diagnostic>) {
+        self.status();
+        let mut state = self.0.borrow_mut();
+        state.saved_diagnostics = (!diagnostics.is_empty()).then(|| SavedDiagnostics {
+            revision: state.revision,
+            baseline: state.baseline.load(Ordering::Acquire),
+            merged: merged_diagnostics(&state.diagnostics, &diagnostics),
+            items: diagnostics,
+        });
     }
 
     /// Explains why closing would lose work or interrupt a save.
@@ -567,6 +608,12 @@ impl DocumentSession {
             Ok(())
         }
     }
+}
+
+fn merged_diagnostics(live: &[Diagnostic], saved: &[Diagnostic]) -> Rc<[Diagnostic]> {
+    let mut diagnostics: Vec<_> = live.iter().chain(saved).cloned().collect();
+    diagnostics.sort_by_key(|diagnostic| (diagnostic.start, diagnostic.end));
+    Rc::from(diagnostics)
 }
 
 impl SaveTask {

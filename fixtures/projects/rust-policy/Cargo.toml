@@ -1,0 +1,10 @@
+[package]
+name = "rust-policy"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = ["generated-macro"]
+
+[dependencies]
+generated-macro = { path = "generated-macro" }

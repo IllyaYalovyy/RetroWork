@@ -521,6 +521,9 @@ pub(crate) struct Local {
     pub(crate) run_environment: BTreeMap<String, BTreeMap<String, String>>,
     /// Absolute working directories that replace the shared ones.
     pub(crate) run_directory: BTreeMap<String, PathBuf>,
+    /// Extension settings that must never be loaded from a shared project file.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) extensions: BTreeMap<String, String>,
 }
 
 impl Local {

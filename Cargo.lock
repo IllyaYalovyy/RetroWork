@@ -6143,6 +6143,7 @@ dependencies = [
  "retrowork-platform",
  "retrowork-projects",
  "semver",
+ "serde",
  "serde_json",
  "tempfile",
 ]

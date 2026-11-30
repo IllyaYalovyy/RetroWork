@@ -718,3 +718,24 @@ server on its private executable search path to control progress, cancellation
 and timeouts. Real rust-analyzer depends on the timing and contents of its
 workspace and cannot reliably produce those states on demand. This adds no
 library or external tool.
+
+## Rust project execution policy
+
+Use rust-analyzer's initialization options for project build scripts and
+procedural macros. Use the existing Cargo and Clippy commands, Cargo JSON
+diagnostic parser and platform process-group runner for save checks. The
+Rust plugin owns cancellation and the pending request so it can discard
+obsolete results and keep checks independent of the explicit Build action.
+Reusing rust-analyzer's flycheck would put queueing and publication inside
+the server. Reuse Projects' atomic machine-local state and the workbench's
+tree dialog for consent. The policy uses the existing Serde and serde_json
+libraries. No new library, executable or toolchain component is required.
+
+Allocate a private artifact directory per checked project with the existing
+`tempfile` library. A fixed workspace path can collide with explicit Build
+settings. Reuse the directory across saves so Cargo can reuse its artifacts.
+The project releases it on disable or close, and the running check releases
+its ownership after reaping the process group. A background worker removes
+released directories so recursive deletion stays off the workbench thread.
+Normal Exit joins that worker through the existing background quit flow so
+the process stays alive until queued cleanup finishes.

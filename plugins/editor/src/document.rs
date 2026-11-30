@@ -400,14 +400,17 @@ impl SourceFactory {
                                     cx.shell.set_status(&message);
                                     cx.shell.output().append(message, Tone::Error);
                                 }
-                                if completed.succeeded() && is_config_file(&path) {
+                                let succeeded = completed.succeeded();
+                                if succeeded && is_config_file(&path) {
                                     broadcast(IndentationFileSaved, cx);
                                 }
                                 if let Some(change) = change {
-                                    cx.shell
-                                        .finish_resource_change(change, completed.succeeded());
+                                    cx.shell.finish_resource_change(change, succeeded);
                                 }
                                 drop(completed);
+                                if succeeded {
+                                    cx.shell.document_saved(path);
+                                }
                             }));
                             continue;
                         }

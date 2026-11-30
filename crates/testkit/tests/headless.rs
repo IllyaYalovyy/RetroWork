@@ -531,8 +531,8 @@ fn exit_shortcut_requests_quit(cx: &mut TestAppContext) {
     assert!(quit_requested(&driver));
 }
 
-/// The status while a quit waits for the session to be saved.
-const SAVING: &str = "Saving the session; quit again to exit without waiting";
+/// The status while a quit waits for persistence or cleanup.
+const SHUTTING_DOWN: &str = "Finishing shutdown; quit again to exit without waiting";
 
 /// A window whose session saves wait while the returned flag is set, as on a
 /// stalled disk, and the file they write.
@@ -565,7 +565,7 @@ fn quit_while_saves_are_held(
     let mark = Ui::new(window).trace_mark().unwrap();
     input(window);
     let mut ui = Ui::new(window);
-    ui.expect_text("status.message", SAVING).unwrap();
+    ui.expect_text("status.message", SHUTTING_DOWN).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     ui.expect_no_trace(mark, "workbench.quit").unwrap();
     mark
@@ -582,12 +582,92 @@ fn a_quit_waits_for_a_slow_save_and_keeps_the_latest_session(cx: &mut TestAppCon
     });
     held.store(false, Ordering::Release);
     Ui::new(&mut window)
-        .expect_trace(mark, &[("workbench.quit", "saved")])
+        .expect_trace(mark, &[("workbench.quit", "finished")])
         .unwrap();
     let LoadOutcome::Loaded(state) = StateStore::new(&file).load().unwrap() else {
         panic!("no session was saved");
     };
     assert_eq!(state.layout.unwrap()["left"]["visible"], false);
+}
+
+#[gpui::test]
+fn normal_exit_waits_for_module_cleanup_with_or_without_persistence(cx: &mut TestAppContext) {
+    use retrowork_platform::ModuleResource;
+    use std::{cell::RefCell, sync::mpsc, thread};
+
+    #[derive(Clone)]
+    struct HeldCleanup(Rc<RefCell<Option<thread::JoinHandle<()>>>>);
+
+    impl ModuleResource for HeldCleanup {
+        fn shutdown(&self) {
+            drop(self.begin_shutdown());
+        }
+
+        fn begin_shutdown(&self) -> Option<thread::JoinHandle<()>> {
+            self.0.take()
+        }
+    }
+
+    impl Module for HeldCleanup {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled(
+                "test.cleanup",
+                "Cleanup fixture",
+                semver::Version::new(0, 1, 0),
+            )
+        }
+
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.manage(Rc::new(self.clone()));
+            Ok(())
+        }
+    }
+
+    cx.background_executor.allow_parking();
+    for persist in [true, false] {
+        let folder = tempfile::tempdir().unwrap();
+        let state = folder.path().join("state.json");
+        let directory = tempfile::tempdir_in(folder.path()).unwrap();
+        let artifact = directory.path().join("cargo-output");
+        fs::write(&artifact, "cached output").unwrap();
+        let (release, wait) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = wait.recv();
+            directory.close().unwrap();
+        });
+        let cleanup = HeldCleanup(Rc::new(RefCell::new(Some(worker))));
+        let mut builder = Platform::builder().module(cleanup.clone());
+        if persist {
+            builder = builder.state_store(StateStore::new(&state));
+        }
+        let mut window = Headless::launch(cx, builder.build());
+        let persistence = window
+            .cx
+            .read(|cx| window.workbench.read(cx).platform().persistence());
+        let mut ui = Ui::new(&mut window);
+        ui.press("ctrl-b").unwrap();
+        let mark = ui.trace_mark().unwrap();
+        ui.click("menu.file").unwrap();
+        ui.click("menu.file.exit").unwrap();
+        ui.expect_text("status.message", SHUTTING_DOWN).unwrap();
+        assert!(
+            cleanup.0.borrow().is_none(),
+            "Exit took ownership of cleanup"
+        );
+        if let Some(writer) = persistence {
+            writer.flush(Duration::from_secs(2)).unwrap();
+            let LoadOutcome::Loaded(state) = StateStore::new(&state).load().unwrap() else {
+                panic!("no session was saved");
+            };
+            assert_eq!(state.layout.unwrap()["left"]["visible"], false);
+        }
+        ui.expect_no_trace(mark, "workbench.quit").unwrap();
+        assert!(artifact.is_file());
+        release.send(()).unwrap();
+        ui.expect_trace(mark, &[("workbench.quit", "finished")])
+            .unwrap();
+        assert!(!artifact.exists());
+    }
 }
 
 /// A way the user asks the window to quit.
@@ -2186,7 +2266,7 @@ fn the_restart_menu_item_is_disabled_until_a_language_server_has_started(cx: &mu
 }
 
 /// The workspace fixture copied into `folder`, with `app/src/main.rs` open
-/// in a window with the editor, Projects and rust-analyzer. Returns the
+/// in a window with the editor, Projects, Cargo and rust-analyzer. Returns the
 /// window and the resource of the open document.
 fn rust_window(cx: &mut TestAppContext, folder: &Path) -> (Headless, String) {
     let fixture = Path::new(concat!(
@@ -2199,6 +2279,7 @@ fn rust_window(cx: &mut TestAppContext, folder: &Path) -> (Headless, String) {
     let mut platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_cargo::CargoModule)
         .module(retrowork_language_server::LanguageServerModule)
         .module(retrowork_rust::RustModule)
         .build();

@@ -29,7 +29,7 @@ use std::{
 };
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, Tone,
+    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, TextPoint, Tone,
     task::{
         Cancellation, Captured, OutputLine, ProcessSpec, Stream, TaskOutcome, capture_with_cancel,
     },
@@ -207,6 +207,20 @@ fn compiler_message(project: &Project, message: &Value) -> Vec<Interpretation> {
             tone: tone(severity),
         })
         .collect();
+    items.extend(
+        compiler_diagnostic(project, message)
+            .map(|(diagnostic, _)| Interpretation::Diagnostic(diagnostic)),
+    );
+    items
+}
+
+fn compiler_diagnostic(
+    project: &Project,
+    message: &Value,
+) -> Option<(Diagnostic, Option<TextPoint>)> {
+    let severity = severity(message.get("level")?.as_str()?)?;
+    // Summaries such as "aborting due to 2 previous errors" have no span and
+    // are not problems of their own.
     let primary = message
         .get("spans")
         .and_then(Value::as_array)
@@ -214,25 +228,27 @@ fn compiler_message(project: &Project, message: &Value) -> Vec<Interpretation> {
             spans
                 .iter()
                 .find(|span| span.get("is_primary").and_then(Value::as_bool) == Some(true))
+        })?;
+    let number = |key: &str| {
+        primary
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(1)
+    };
+    let location = primary
+        .get("file_name")
+        .and_then(Value::as_str)
+        .map(|file| Location {
+            file: project.root.join(file),
+            line: number("line_start"),
+            column: number("column_start"),
         });
-    // Summaries such as "aborting due to 2 previous errors" have no span and
-    // are not problems of their own.
-    if let (Some(severity), Some(span)) = (severity, primary) {
-        let number = |key: &str| {
-            span.get(key)
-                .and_then(Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(1)
-        };
-        let location = span
-            .get("file_name")
-            .and_then(Value::as_str)
-            .map(|file| Location {
-                file: project.root.join(file),
-                line: number("line_start"),
-                column: number("column_start"),
-            });
-        items.push(Interpretation::Diagnostic(Diagnostic {
+    let end = location
+        .as_ref()
+        .map(|_| TextPoint::new(number("line_end"), number("column_end")));
+    Some((
+        Diagnostic {
             severity,
             message: message
                 .get("message")
@@ -240,9 +256,78 @@ fn compiler_message(project: &Project, message: &Value) -> Vec<Interpretation> {
                 .unwrap_or_default()
                 .to_owned(),
             location,
-        }));
+        },
+        end,
+    ))
+}
+
+/// Reads a compiler or Clippy diagnostic and its end point from Cargo's JSON.
+pub fn check_diagnostic(
+    project: &Project,
+    line: &OutputLine,
+) -> Option<(Diagnostic, Option<TextPoint>)> {
+    if line.stream != Stream::Stdout || line.truncated {
+        return None;
     }
-    items
+    let event: Value = serde_json::from_str(&line.text).ok()?;
+    if event.get("reason")?.as_str()? != "compiler-message" {
+        return None;
+    }
+    compiler_diagnostic(project, event.get("message")?)
+}
+
+/// The Cargo command used by an automatic check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckTool {
+    Check,
+    Clippy,
+}
+
+impl CheckTool {
+    /// The readable command name used in results.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Check => "cargo check",
+            Self::Clippy => "cargo clippy",
+        }
+    }
+
+    /// Plans a workspace check in a separate build directory so an explicit
+    /// build can use its own artifacts concurrently.
+    pub fn plan(
+        self,
+        project: &Project,
+        configuration: Option<&BuildConfiguration>,
+        artifacts: &Path,
+    ) -> Result<ProcessSpec, String> {
+        let mut spec = ProcessSpec::new(CARGO, &project.root).args([
+            match self {
+                Self::Check => "check",
+                Self::Clippy => "clippy",
+            },
+            "--workspace",
+            "--all-targets",
+            "--message-format=json",
+            "--color=never",
+        ]);
+        if let Some(configuration) = configuration {
+            let mut settings = CargoSettings::of(configuration)?;
+            settings.cargo_arguments.clear();
+            spec.args.extend(settings.options());
+            spec.env.clone_from(&configuration.environment);
+        }
+        let target = artifacts
+            .to_str()
+            .ok_or("check build directory is not valid UTF-8")?;
+        spec.args.extend([
+            format!("--target-dir={target}"),
+            format!(
+                "--config=build.build-dir={}",
+                toml::Value::String(target.to_owned())
+            ),
+        ]);
+        Ok(spec)
+    }
 }
 
 /// The tone of a plain output line, from the conventions of Cargo and the

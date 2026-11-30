@@ -546,13 +546,47 @@ is resolved on open and is not watched for manifest changes.
 The client keys servers by adapter and canonical workspace folder. Each
 workspace or standalone package has one server and one analysis
 configuration. A Rust server gets the configuration of the project at
-its exact root or Cargo defaults. The Rust adapter disables build
-scripts, procedural macros, cache priming and check-on-save.
+its exact root or Cargo defaults. Projects stores the Rust policy with the
+machine-local configuration for that root. The dialog asks before granting
+permission to run project code, and the local file is replaced before the
+new policy takes effect. Build scripts and procedural macros start disabled.
+Procedural macros require build scripts, and their initialization options
+participate in the ordinary server reconfiguration. Cache priming and
+rust-analyzer's own check on save stay disabled.
+Save-mode changes restart the project's server through the same scoped
+restart command used by the Language Servers view. RetroWork schedules the
+selected Cargo check.
 Closing a workspace project stops its server and retains the documents
 and their unsaved text. Analysis resumes on reopening the project. Once
 the retained tabs have all closed, a fresh file open can start analysis
 again, even if it arrived during shutdown. On restart or rapid reopening
 the client waits for the old process to be reaped before starting another.
+
+After the editor publishes a successful save and delivers its baseline, the
+platform notifies document observers. The Rust plugin matches Rust sources
+and manifests to open Cargo workspaces and runs the selected Cargo check
+through the platform task runner. Its active task and single pending request
+are independent of explicit project actions. A newer eligible save
+supersedes the running task and replaces the pending request. Only an
+unsuperseded result is published, and the pending check starts after process
+cleanup. Closing the project or changing the check mode or build
+configuration invalidates its previous request and result.
+
+Save checks use the active profile, features, target and environment, and
+cover the workspace's targets, including members outside its root. The first
+check allocates a private temporary directory for Cargo's build and target
+artifacts. Later checks reuse it and omit additional build-command arguments.
+Disabling checks or closing the project releases the directory. If a check
+is still running, it retains the directory until its process group is stopped.
+The cleanup worker removes released directories independently of the UI inbox,
+including during module shutdown.
+Cargo invocations still share their package cache. The task runner limits the
+size of Cargo records. Problems reports an incomplete result when a record
+is too large or Cargo reports more than 1,000 diagnostics.
+Projects lists save-check diagnostics separately from explicit action and
+language-server results. An already open editor gets save-check marks only if its saved
+revision still matches the one at check start. A change to the revision or
+baseline hides those marks.
 
 The client advertises work-done progress support, accepts progress
 creation requests and tracks begin, report and end notifications per process.
@@ -888,13 +922,14 @@ are suppressed separately from save progress. An explicit flush waits for
 the requested revision, a new failure, or its deadline.
 
 Normal File > Exit, the quit shortcut, and window close stop input and close
-the completion inbox before a background shutdown flush. A failed write ends
-that wait at once; a write still in progress is waited for up to ten minutes,
-because a busy disk can take longer than any short limit and quitting early
-loses the latest session. The window stays open, says that it is saving and
-ignores other input meanwhile; Exit, its shortcut or the close button pressed
-again quits without waiting, which may lose that latest state. The wait runs
-on its own thread, and `workbench.quit` in the trace says how it ended.
+the completion inbox. The platform asks modules to stop and takes ownership
+of their cleanup workers without waiting. The exit thread gives session
+persistence up to ten minutes and then waits for those workers, including
+the worker that removes released Cargo check artifacts. This also works
+when the session has no persistence writer. A second quit request skips
+the wait, so the latest session or artifact cleanup may be incomplete.
+The status bar shows that shutdown is in progress, and `workbench.quit`
+records how the wait ended.
 The final GPUI quit hook has a shorter fallback wait within GPUI's
 200 ms shutdown allowance. Shutdown rejects new snapshots and prevents
 further writes after the active filesystem call returns. OS filesystem calls

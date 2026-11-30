@@ -40,6 +40,29 @@ impl Persistence {
     }
 }
 
+/// Work to finish off the UI thread before a normal application exit.
+pub struct Shutdown {
+    pub(crate) persistence: Option<Persistence>,
+    pub(crate) workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Shutdown {
+    /// Flushes persistence within its timeout, then waits for module cleanup.
+    /// Dropping the handle leaves the workers running without waiting for them.
+    pub fn shutdown(self, persistence_timeout: Duration) -> Result<(), String> {
+        let saved = self
+            .persistence
+            .map_or(Ok(()), |writer| writer.shutdown(persistence_timeout));
+        let mut cleanup = Ok(());
+        for worker in self.workers {
+            if worker.join().is_err() {
+                cleanup = Err("a module cleanup worker panicked".to_owned());
+            }
+        }
+        saved.and(cleanup)
+    }
+}
+
 /// One background thread that writes the newest submitted snapshot of type `T`.
 pub(crate) struct Writer<T> {
     shared: Arc<(Mutex<State<T>>, Condvar)>,

@@ -464,7 +464,32 @@ fn launch_shared_app<'a>(
     scenario: &str,
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
-    if scenario != scenarios::LANGUAGE_HEALTH {
+    let (workspace, open) = match scenario {
+        scenarios::RUST_POLICY => {
+            let workspace = directory.join("fixtures/rust-policy");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
+        scenarios::LANGUAGE_HEALTH => {
+            let workspace = directory.join("fixtures/workspace");
+            let repairable = directory.join("fixtures/repairable");
+            let open = serde_json::json!([{ "root": workspace }, { "root": repairable }]);
+            (workspace, open)
+        }
+        _ => return App::launch(server, setup, &state, directory, "app"),
+    };
+    io(
+        retrowork_platform::StateStore::new(state.join("state.json")).save(&serde_json::json!({
+            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
+            "active_views": { "left": "projects.tree" },
+            "modules": { "retrowork.projects": {
+                "open": open,
+                "active": workspace,
+            }},
+        })),
+        "seed the saved project session",
+    )?;
+    if scenario == scenarios::RUST_POLICY {
         return App::launch(server, setup, &state, directory, "app");
     }
     let fake = setup.demo.with_file_name("retrowork-fake-language-server");
@@ -474,21 +499,6 @@ fn launch_shared_app<'a>(
             fake.display(),
         ));
     }
-    let workspace = directory.join("fixtures/workspace");
-    let repairable = directory.join("fixtures/repairable");
-    // Reopen a saved workspace and a second project whose directory has moved.
-    // All interactions with the resulting health entries use the real window.
-    io(
-        retrowork_platform::StateStore::new(state.join("state.json")).save(&serde_json::json!({
-            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
-            "active_views": { "left": "projects.tree" },
-            "modules": { "retrowork.projects": {
-                "open": [{ "root": workspace }, { "root": repairable }],
-                "active": workspace,
-            }},
-        })),
-        "seed the saved project session",
-    )?;
     let tools = directory.join("tools");
     io(
         fs::create_dir_all(&tools),
@@ -1309,7 +1319,7 @@ fn run_negative_controls(
     artifacts: &Path,
     only: Option<&str>,
 ) -> Vec<ControlReport> {
-    let controls: [(&'static str, Fault, &'static str); 20] = [
+    let controls: [(&'static str, Fault, &'static str); 21] = [
         (
             "dropped-pointer",
             Fault::DropPointer,
@@ -1387,6 +1397,11 @@ fn run_negative_controls(
             "rust-analysis-follows-build-configuration",
         ),
         (
+            "dropped-pointer-opening-rust-policy",
+            Fault::DropPointer,
+            scenarios::RUST_POLICY,
+        ),
+        (
             "dropped-typing-editing-settings",
             Fault::DropTypedText,
             "settings-precedence-and-live-reload",
@@ -1419,8 +1434,11 @@ fn run_negative_controls(
         .map(|(name, fault, scenario)| {
             let directory = artifacts.join("negative-controls").join(name);
             let result = (|| {
-                let mut app =
-                    App::launch(server, setup, &directory.join("state"), &directory, "app")?;
+                let mut app = if scenario == scenarios::RUST_POLICY {
+                    launch_shared_app(server, setup, &directory, scenario)?
+                } else {
+                    App::launch(server, setup, &directory.join("state"), &directory, "app")?
+                };
                 let run = scenarios::find(scenario)
                     .expect("control scenarios exist")
                     .run;
@@ -1436,6 +1454,12 @@ fn run_negative_controls(
                 if scenario == "rust-analyzer-assistance" {
                     scenarios::prepare_rust_assistance(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::RUST_POLICY {
+                    let mut ui = Ui::new(&mut app);
+                    scenarios::wait_for_policy_fixture(&mut ui)?;
+                    ui.click("menu.run")?;
+                    ui.expect_present("menu.run.rust-project-settings")?;
+                }
                 let outcome = {
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
@@ -1449,6 +1473,7 @@ fn run_negative_controls(
                         ("configurations-dialog-controls", _) => {
                             scenarios::edit_workspace_configurations(&mut ui)
                         }
+                        (scenarios::RUST_POLICY, _) => scenarios::choose_rust_policy(&mut ui),
                         _ => run(&mut ui),
                     }
                 };
@@ -1470,6 +1495,9 @@ fn run_negative_controls(
                         }
                         "dropped-keyboard-navigating-rust" => {
                             "timed out waiting for `doc.position`"
+                        }
+                        "dropped-pointer-opening-rust-policy" => {
+                            "trace has no `ui.activate menu.run.rust-project-settings`"
                         }
                         _ => "",
                     };

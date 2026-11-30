@@ -1498,7 +1498,7 @@ fn show(
 
 /// Removes a document's diagnostics, if it has any.
 fn clear_diagnostics(session: &DocumentSession) {
-    if !session.diagnostics().is_empty() {
+    if !session.analysis_diagnostics().is_empty() {
         session.set_diagnostics(Vec::new());
     }
 }

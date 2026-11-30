@@ -183,7 +183,7 @@ pub struct Request<'a> {
 pub use retrowork_platform::Severity;
 
 /// A place in a source file; line and column count from 1.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Location {
     pub file: PathBuf,
     pub line: usize,
@@ -191,7 +191,7 @@ pub struct Location {
 }
 
 /// A problem a tool reported.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,

@@ -136,6 +136,51 @@ pub(crate) type Change<'a> =
     dyn FnOnce(&mut Set, &mut Local, &Project) -> Result<String, String> + 'a;
 
 impl ProjectWorkspace {
+    /// Returns an extension's local setting for an open project at exactly `root`.
+    pub fn local_setting(&self, root: &Path, key: &str) -> Option<String> {
+        let state = self.state.borrow();
+        let session = std::iter::once(&state.active)
+            .chain(state.others.values())
+            .find(|session| {
+                session
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.project.root == root)
+            })?;
+        session.configured.local.extensions.get(key).cloned()
+    }
+
+    /// Persists a local extension setting before making it effective and
+    /// notifying observers. A stale root or a failed write leaves it unchanged.
+    pub fn set_local_setting(
+        &self,
+        root: &Path,
+        key: &str,
+        value: String,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        {
+            let mut state = self.state.borrow_mut();
+            let session = &mut state.active;
+            if !session
+                .current
+                .as_ref()
+                .is_some_and(|current| current.project.root == root)
+            {
+                return Err(CommandError::failed("the active project changed"));
+            }
+            let configured = &mut session.configured;
+            let mut local = configured.local.clone();
+            local.extensions.insert(key.to_owned(), value);
+            if let Some(path) = &configured.local_path {
+                local.save(path).map_err(CommandError::Failed)?;
+            }
+            configured.local = local;
+        }
+        self.configurations_changed(cx);
+        Ok(())
+    }
+
     /// Rereads the shared file of the active project if its text changed.
     /// A file with errors leaves the last valid configurations in effect;
     /// the error is reported and kept until the file is fixed.
