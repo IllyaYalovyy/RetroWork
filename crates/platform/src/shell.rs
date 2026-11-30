@@ -283,6 +283,7 @@ pub struct Shell {
     documents: Vec<Document>,
     active_document: Option<usize>,
     active_views: BTreeMap<ViewLocation, ViewId>,
+    dock_display_revisions: BTreeMap<ViewLocation, u64>,
     layout: DockLayout,
     status: String,
     output: Rc<OutputLog>,
@@ -313,6 +314,7 @@ impl Default for Shell {
             documents: Vec::new(),
             active_document: None,
             active_views: BTreeMap::new(),
+            dock_display_revisions: BTreeMap::new(),
             layout: DockLayout::default(),
             status: "Ready".to_owned(),
             output: Rc::default(),
@@ -810,6 +812,16 @@ impl Shell {
         self.active_views.get(&location)
     }
 
+    /// Returns a revision that advances when the dock is shown, hidden, or
+    /// switches its front view.
+    /// Resizing leaves the revision intact. Dialogs always return zero.
+    pub fn dock_display_revision(&self, location: ViewLocation) -> u64 {
+        self.dock_display_revisions
+            .get(&location)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Brings `view` to the front at `location`. Records `view.activated`
     /// only when the front view changes. The caller checks that `view` is
     /// docked at `location`.
@@ -817,6 +829,9 @@ impl Shell {
         if self.active_views.get(&location) != Some(&view) {
             self.trace.record("view.activated", view.as_str());
             self.active_views.insert(location, view);
+            if self.layout.dock(location).is_some() {
+                *self.dock_display_revisions.entry(location).or_default() += 1;
+            }
         }
     }
 
@@ -828,6 +843,12 @@ impl Shell {
     /// Replaces the layout. Records `layout.changed` when it differs.
     pub(crate) fn set_layout(&mut self, layout: DockLayout) {
         if self.layout != layout {
+            for location in [ViewLocation::Left, ViewLocation::Bottom] {
+                let visible = |layout: &DockLayout| layout.dock(location).map(|dock| dock.visible);
+                if visible(&self.layout) != visible(&layout) {
+                    *self.dock_display_revisions.entry(location).or_default() += 1;
+                }
+            }
             self.layout = layout;
             self.trace.record("layout.changed", layout.to_string());
         }
@@ -943,6 +964,30 @@ impl Shell {
 mod tests {
     use super::*;
     use crate::model::{TextModel, ViewContent};
+
+    #[test]
+    fn dock_display_revision_tracks_interruptions_to_that_dock() {
+        let mut shell = Shell::default();
+        let bottom = ViewLocation::Bottom;
+        let left = ViewLocation::Left;
+        let first = ViewId::literal("test.first");
+        shell.set_active_view(bottom, first.clone());
+        let shown = shell.dock_display_revision(bottom);
+
+        shell.set_active_view(bottom, first.clone());
+        shell.set_dock_size(bottom, 240.);
+        shell.set_active_view(left, ViewId::literal("test.left"));
+        shell.set_dock_visible(left, false);
+        assert_eq!(shell.dock_display_revision(bottom), shown);
+
+        shell.set_active_view(bottom, ViewId::literal("test.second"));
+        shell.set_active_view(bottom, first);
+        assert_eq!(shell.dock_display_revision(bottom), shown + 2);
+
+        shell.set_dock_visible(bottom, false);
+        shell.set_layout(DockLayout::default());
+        assert_eq!(shell.dock_display_revision(bottom), shown + 4);
+    }
 
     struct Blank;
     impl ViewProvider for Blank {

@@ -771,3 +771,8 @@ encoding. rust-analyzer provides the extraction edit, which uses the
 existing editor undo history. The language-server adapter uses Ropey's
 character and UTF-16 metrics to encode diagnostic endpoints without
 walking each line prefix.
+
+Completion imports use the existing `lsp-types` capability and edit types
+and retain the server's completion payload in `serde_json` for the resolve
+request. The editor applies the insertion and import edits through the
+existing workspace edit transaction, so they share one undo step.

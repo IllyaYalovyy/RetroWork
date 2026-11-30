@@ -7,13 +7,12 @@
 use std::{collections::HashMap, path::Path};
 
 use lsp_types::{
-    CodeAction, CodeActionOrCommand, CompletionItem, CompletionResponse, CompletionTextEdit,
-    Documentation, Hover, HoverContents, MarkedString, ParameterLabel, Range, SignatureHelp,
-    TextEdit, WorkspaceEdit,
+    CodeAction, CodeActionOrCommand, CompletionItem, CompletionTextEdit, Documentation, Hover,
+    HoverContents, MarkedString, ParameterLabel, Range, SignatureHelp, TextEdit, WorkspaceEdit,
 };
 use retrowork_platform::TextPoint;
 use ropey::Rope;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
@@ -35,6 +34,8 @@ pub(crate) struct Choice {
     /// What kind of completion or code action it is.
     pub(crate) detail: String,
     pub(crate) files: Vec<Operation>,
+    /// The original completion item when the server can still add edits.
+    pub(crate) resolve: Option<Value>,
     /// Whether this action shares its title and kind with another offered action.
     pub(crate) ambiguous: bool,
 }
@@ -127,26 +128,41 @@ pub(crate) fn completions(
     text: &Rope,
     point: TextPoint,
     encoding: Encoding,
+    can_resolve: bool,
 ) -> Result<Choices, String> {
-    let mut items = match read::<CompletionResponse>(value)? {
-        None => Vec::new(),
-        Some(CompletionResponse::Array(items)) => items,
-        Some(CompletionResponse::List(list)) => list.items,
+    let raw = match value {
+        Value::Object(mut list) => list
+            .remove("items")
+            .ok_or("the server sent a completion list without items")?,
+        value => value,
     };
-    items.sort_by(|a, b| {
-        let key = |item: &CompletionItem| item.sort_text.clone().unwrap_or(item.label.clone());
-        key(a).cmp(&key(b))
+    let mut items = read::<Vec<Value>>(raw)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|raw| {
+            let item = CompletionItem::deserialize(&raw)
+                .map_err(|error| format!("the server sent an invalid completion ({error})"))?;
+            Ok((item, raw))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    items.sort_by(|(a, _), (b, _)| {
+        a.sort_text
+            .as_ref()
+            .unwrap_or(&a.label)
+            .cmp(b.sort_text.as_ref().unwrap_or(&b.label))
     });
     items.truncate(MAX_RESULTS);
-    let choices = (items.iter())
-        .map(|item| {
-            let mut edits = vec![completion_edit(item, text, point, encoding)];
-            edits.extend(item.additional_text_edits.iter().flatten().cloned());
+    let choices = items
+        .into_iter()
+        .map(|(item, raw)| {
+            let mut edits = vec![completion_edit(&item, text, point, encoding)];
+            let resolve = (can_resolve && item.additional_text_edits.is_none()).then_some(raw);
+            edits.extend(item.additional_text_edits.into_iter().flatten());
             let kind = item.kind.map(|kind| format!("{kind:?}"));
             Choice {
-                label: item.label.clone(),
+                label: item.label,
                 ambiguous: false,
-                detail: [kind, item.detail.clone()]
+                detail: [kind, item.detail]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>()
@@ -157,10 +173,25 @@ pub(crate) fn completions(
                     edits,
                     cursor_after: Some(0),
                 })],
+                resolve,
             }
         })
         .collect();
     Ok(Choices { choices, hidden: 0 })
+}
+
+/// Adds only the lazy edits. The insertion already offered to the user
+/// remains the first edit, which also determines the cursor position.
+pub(crate) fn resolved_completion(value: Value, choice: &mut Choice) -> Result<(), String> {
+    let item = read::<CompletionItem>(value)?
+        .filter(|item| item.label == choice.label)
+        .ok_or("the server did not return the selected completion")?;
+    let [Operation::Edit(file)] = choice.files.as_mut_slice() else {
+        unreachable!("a completion edits one file");
+    };
+    file.edits
+        .extend(item.additional_text_edits.into_iter().flatten());
+    Ok(())
 }
 
 /// The edit that inserts a completion.
@@ -257,6 +288,7 @@ fn decode_action(action: CodeAction) -> Option<Choice> {
             .map_or_else(String::new, |kind| kind.as_str().to_owned()),
         files: edits::files(action.edit?).ok()?,
         ambiguous: false,
+        resolve: None,
     })
 }
 
@@ -369,8 +401,15 @@ mod tests {
             { "label": "grey", "textEdit": { "insert": range(4, 7), "replace": range(4, 9),
                                              "newText": "grey" } },
         ]);
-        let found =
-            completions(answer, path, &text, TextPoint::new(1, 8), Encoding::Utf16).unwrap();
+        let found = completions(
+            answer,
+            path,
+            &text,
+            TextPoint::new(1, 8),
+            Encoding::Utf16,
+            false,
+        )
+        .unwrap();
         let edit = |index: usize| match &found.choices[index].files[0] {
             Operation::Edit(edit) => edit,
             _ => panic!("expected a completion text edit"),
@@ -385,7 +424,8 @@ mod tests {
                 path,
                 &text,
                 TextPoint::default(),
-                Encoding::Utf16
+                Encoding::Utf16,
+                false
             )
             .unwrap()
             .choices

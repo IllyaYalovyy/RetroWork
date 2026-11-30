@@ -42,6 +42,8 @@
 //!   then write this process's PID;
 //! - `--answers FILE`: the answers to navigation and assistance requests;
 //! - `--defer-answers`: hold those answers like `fake/held`;
+//! - `--hold-completion-resolve FILE`: defer completion resolution while
+//!   FILE exists and release the answer on the next document change;
 //! - `--progress-until FILE`: report work until FILE exists, checked on input;
 //! - `--hold-definitions FILE`: hold definitions while FILE exists and send
 //!   their late answers on cancellation;
@@ -86,6 +88,7 @@ struct Options {
     answers: Option<String>,
     capabilities: Option<Value>,
     defer_answers: bool,
+    hold_completion_resolve: Option<String>,
     progress_until: Option<String>,
     hold_definitions: Option<String>,
     diagnose: bool,
@@ -133,6 +136,7 @@ fn options() -> Options {
                 options.capabilities = Some(serde_json::from_str(&args.next().unwrap()).unwrap());
             }
             "--defer-answers" => options.defer_answers = true,
+            "--hold-completion-resolve" => options.hold_completion_resolve = args.next(),
             "--progress-until" => options.progress_until = args.next(),
             "--hold-definitions" => options.hold_definitions = args.next(),
             "--diagnose" => options.diagnose = true,
@@ -157,6 +161,7 @@ const SCRIPTED: &[&str] = &[
     "textDocument/references",
     "textDocument/documentSymbol",
     "textDocument/completion",
+    "completionItem/resolve",
     "textDocument/hover",
     "textDocument/signatureHelp",
     "textDocument/rename",
@@ -380,6 +385,14 @@ fn main() {
                 "textDocument/definition"
                     if options
                         .hold_definitions
+                        .as_deref()
+                        .is_some_and(|file| Path::new(file).exists()) =>
+                {
+                    deferred.push((request.id, request.method));
+                }
+                "completionItem/resolve"
+                    if options
+                        .hold_completion_resolve
                         .as_deref()
                         .is_some_and(|file| Path::new(file).exists()) =>
                 {

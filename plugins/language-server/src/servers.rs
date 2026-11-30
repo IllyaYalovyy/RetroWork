@@ -16,15 +16,15 @@ use lsp_server::{ErrorCode, Notification, RequestId, Response};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CodeActionClientCapabilities, CodeActionKind,
     CodeActionKindLiteralSupport, CodeActionLiteralSupport, CompletionClientCapabilities,
-    CompletionItemCapability, DiagnosticSeverity, DidCloseTextDocumentParams,
-    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentSymbolClientCapabilities,
-    GeneralClientCapabilities, GotoCapability, HoverClientCapabilities, InitializeParams,
-    InitializeResult, InitializedParams, MarkupKind, ParameterInformationSettings,
-    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ReferenceClientCapabilities,
-    RenameClientCapabilities, SignatureHelpClientCapabilities, SignatureInformationSettings,
-    TextDocumentClientCapabilities, TextDocumentIdentifier, TextDocumentSyncCapability,
-    TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri, WorkspaceClientCapabilities,
-    WorkspaceEditClientCapabilities, WorkspaceFolder,
+    CompletionItemCapability, CompletionItemCapabilityResolveSupport, DiagnosticSeverity,
+    DidCloseTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
+    DocumentSymbolClientCapabilities, GeneralClientCapabilities, GotoCapability,
+    HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams, MarkupKind,
+    ParameterInformationSettings, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    ReferenceClientCapabilities, RenameClientCapabilities, SignatureHelpClientCapabilities,
+    SignatureInformationSettings, TextDocumentClientCapabilities, TextDocumentIdentifier,
+    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
+    WorkspaceClientCapabilities, WorkspaceEditClientCapabilities, WorkspaceFolder,
     notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
     request::{DocumentDiagnosticRequest, Initialize, Request as _},
 };
@@ -309,6 +309,10 @@ impl Server {
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
             Completion::METHOD => caps.completion_provider.is_some(),
+            ResolveCompletionItem::METHOD => caps
+                .completion_provider
+                .as_ref()
+                .is_some_and(|options| options.resolve_provider == Some(true)),
             SignatureHelpRequest::METHOD => caps.signature_help_provider.is_some(),
             HoverRequest::METHOD => matches!(
                 caps.hover_provider,
@@ -2019,6 +2023,11 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                     completion_item: Some(CompletionItemCapability {
                         snippet_support: Some(false),
                         documentation_format: Some(vec![MarkupKind::PlainText]),
+                        resolve_support: Some(CompletionItemCapabilityResolveSupport {
+                            // rust-analyzer only advertises resolve if documentation
+                            // or detail can also be deferred.
+                            properties: vec!["additionalTextEdits".into(), "documentation".into()],
+                        }),
                         ..CompletionItemCapability::default()
                     }),
                     ..CompletionClientCapabilities::default()

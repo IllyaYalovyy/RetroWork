@@ -95,6 +95,18 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "rust-assistance",
     },
     Subject {
+        scenario: crate::scenarios::RUST_COMPLETION_IMPORT,
+        control: crate::scenarios::DROPPED_COMPLETION_PICK,
+        checkpoints: &[
+            "import-offered",
+            "list-dismissed",
+            "import-applied",
+            "import-undone",
+            "final",
+        ],
+        prefix: "rust-completion-import",
+    },
+    Subject {
         scenario: crate::scenarios::RUST_EXTRACT_FUNCTION,
         control: crate::scenarios::DROPPED_EXTRACT_SHORTCUT,
         checkpoints: &[
@@ -377,7 +389,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::RUST_EXTRACT_FUNCTION];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::RUST_COMPLETION_IMPORT];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

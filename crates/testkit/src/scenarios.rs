@@ -261,6 +261,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_COMPLETION_IMPORT,
+        proves: "Ctrl+Space lists an out-of-scope type from rust-analyzer, dismissing the list leaves the source alone, and a double-click inserts the type and its import in one undo step",
+        run: rust_completion_import,
+        native_only: true,
+    },
+    Scenario {
         name: RUST_EXTRACT_FUNCTION,
         proves: "Code Actions extracts several selected Rust statements with rust-analyzer, and one editor undo restores the exact source",
         run: rust_extract_function,
@@ -992,6 +998,94 @@ pub fn navigate_rust_symbols(ui: &mut Ui<'_>) -> Outcome {
         return Err(format!("the symbol opened the wrong file: {tab}"));
     }
     ui.checkpoint("workspace-symbol-opened")
+}
+
+/// Native scenario for accepting a Rust completion that adds an import.
+pub const RUST_COMPLETION_IMPORT: &str = "rust-completion-import";
+/// Negative control that drops the double-click accepting the completion.
+pub const DROPPED_COMPLETION_PICK: &str = "dropped-pointer-accepting-rust-completion";
+const COMPLETION_SOURCE: &str =
+    "fn main() {\n    let _: Option<WorkspaceImportMar> = None;\n}\n\nmod inventory;\n";
+
+fn rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
+    prepare_rust_completion_import(ui)?;
+    ui.checkpoint("import-offered")?;
+    ui.press("ctrl-j")?;
+    ui.expect_absent("dock.bottom")?;
+    expect_completion_source(ui, COMPLETION_SOURCE)?;
+    ui.checkpoint("list-dismissed")?;
+    request_rust_completion_import(ui)?;
+    accept_rust_completion_import(ui)?;
+    ui.checkpoint("import-applied")?;
+
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-z")?;
+    ui.expect_trace(mark, &[("ui.key_down", "ctrl-z")])?;
+    expect_completion_source(ui, COMPLETION_SOURCE)?;
+    ui.checkpoint("import-undone")
+}
+
+/// Opens a source file that needs a type from a sibling module and lists completions.
+pub fn prepare_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
+    ui.change_file(
+        "fixtures/workspace/app/src/inventory.rs",
+        FileChange::Write("pub struct WorkspaceImportMarker;\n"),
+    )?;
+    ui.change_file(
+        "fixtures/workspace/app/src/main.rs",
+        FileChange::Write(COMPLETION_SOURCE),
+    )?;
+    select_workspace_main(ui)?;
+    enlarge_bottom_dock(ui, 65.)?;
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    request_rust_completion_import(ui)
+}
+
+fn is_import_completion(line: &str) -> bool {
+    line.starts_with("WorkspaceImportMarker") && line.contains("inventory")
+}
+
+fn request_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
+    place_cursor(ui, 2, 37)?;
+    let complete = Control::new("ctrl-space", "complete", "complete");
+    assist_until(ui, &complete, true, |snapshot| {
+        assistance(snapshot).into_iter().any(is_import_completion)
+    })?;
+    let row = assistance_row(ui, is_import_completion)?;
+    let area = ui.visible("dock.bottom")?.bounds.center();
+    for _ in 0..64 {
+        let snapshot = ui.wait_for("the import completion", |snapshot| {
+            snapshot.find(&row).is_some()
+        })?;
+        let target = snapshot.find(&row).expect("the completion was found");
+        if target.visible.is_some() {
+            return Ok(());
+        }
+        let notches = if target.bounds.y > area.1 { 3 } else { -3 };
+        ui.scroll_at(area, notches)?;
+    }
+    Err("the import completion did not scroll into view".into())
+}
+
+/// Accepts the listed type and checks the exact source, including its import.
+pub fn accept_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
+    let row = assistance_row(ui, is_import_completion)?;
+    ui.double_click(&row)?;
+    ui.expect_text_contains("status.message", "Applied `WorkspaceImportMarker")?;
+    let expected = format!(
+        "use crate::inventory::WorkspaceImportMarker;\n\n{}",
+        COMPLETION_SOURCE.replace("WorkspaceImportMar>", "WorkspaceImportMarker>")
+    );
+    expect_completion_source(ui, &expected)
+}
+
+fn expect_completion_source(ui: &mut Ui<'_>, expected: &str) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.expect_text("doc.selection", expected)
 }
 
 /// Native scenario for extracting a function from a Rust selection.

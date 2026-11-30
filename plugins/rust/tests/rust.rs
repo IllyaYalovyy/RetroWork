@@ -718,7 +718,7 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
         &mut platform,
         id,
         COMMAND_COMPLETE,
-        TextPoint::new(2, 16),
+        TextPoint::new(2, 17),
         |platform| {
             let shown = assistance(platform);
             shown[0].contains(" for `gre`")
@@ -735,10 +735,16 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
             ViewEvent::TreeActivate(format!("choice:{}", row - 1)),
         )
         .unwrap();
-    assert!(
-        text(&platform, id).contains("greeter::greeting"),
-        "{}",
-        text(&platform, id)
+    settle(
+        &mut platform,
+        "completion resolution finishes",
+        |platform| !platform.shell().status().starts_with("Complete: resolving"),
+    );
+    assert_eq!(
+        text(&platform, id),
+        typed.replace("greeter::gre", "greeter::greeting"),
+        "completion status: {}",
+        platform.shell().status()
     );
 }
 

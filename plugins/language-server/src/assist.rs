@@ -15,13 +15,14 @@ use lsp_types::{
     HoverParams, Position, Range, RenameParams, SignatureHelpContext, SignatureHelpParams,
     SignatureHelpTriggerKind, TextDocumentIdentifier, TextDocumentPositionParams,
     request::{
-        CodeActionRequest, Completion, HoverRequest, Rename, Request as _, SignatureHelpRequest,
+        CodeActionRequest, Completion, HoverRequest, Rename, Request as _, ResolveCompletionItem,
+        SignatureHelpRequest,
     },
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
     ModuleResource, Severity, Shell, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
-    ViewId, ViewProvider,
+    ViewId, ViewLocation, ViewProvider,
     document_session::{Diagnostic, DocumentSession},
     task::Cancellation,
     workspace_edit::{DiskCompletion, PreviewDecision, WorkspaceEdit},
@@ -309,7 +310,9 @@ impl Assist {
     /// Withdraws the request still waiting for an answer.
     fn withdraw(&self) {
         self.cancel_requests();
-        self.shown.borrow_mut().preview = None;
+        let mut shown = self.shown.borrow_mut();
+        shown.preview = None;
+        shown.asked = None;
     }
 
     fn cancel_requests(&self) {
@@ -608,6 +611,9 @@ impl Assist {
                         &session.text(),
                         spot.point,
                         spot.encoding,
+                        self.servers
+                            .check(spot.document, ResolveCompletionItem::METHOD)
+                            .is_ok(),
                     )?
                 } else {
                     answers::code_actions(value)?
@@ -820,7 +826,7 @@ impl Assist {
             let shown = self.shown.borrow();
             (shown.choices.get(index).cloned(), shown.asked.clone())
         };
-        let (Some(choice), Some(asked)) = (choice, asked) else {
+        let (Some(mut choice), Some(asked)) = (choice, asked) else {
             return Ok(());
         };
         let not_applied = |reason: &dyn std::fmt::Display| {
@@ -832,23 +838,75 @@ impl Assist {
                 file_name(&asked.spot.path)
             )));
         }
+        self.cancel_requests();
+        if let Some(item) = choice.resolve.take() {
+            return self.resolve(asked, choice, item, cx);
+        }
         if !matches!(choice.files.as_slice(), [Operation::Edit(file)] if file.path == asked.spot.path)
-        {
-            if let Some(pending) = self.pending.take() {
-                self.servers.cancel(&pending);
-            }
-            if self.retry(
+            && self.retry(
                 asked.clone(),
                 Action::CodeActions,
                 "",
                 Some(choice.clone()),
                 &choice.files,
                 cx,
-            )? {
-                return Ok(());
-            }
+            )?
+        {
+            return Ok(());
         }
         self.offer_choice(&asked, &choice, cx)
+    }
+
+    /// Resolves the selected item against the same server and document revision
+    /// that produced it. Dismissing the list invalidates the pending edit.
+    fn resolve(
+        self: &Rc<Self>,
+        asked: Asked,
+        mut choice: Choice,
+        item: Value,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let document = asked.spot.document;
+        if asked.spot.session(cx.shell).is_none()
+            || self.servers.generation(document) != Some(asked.generation)
+        {
+            return Err(CommandError::failed(RequestError::Outdated.to_string()));
+        }
+        let status = format!("Complete: resolving `{}`…", choice.label);
+        let dock = ViewLocation::Bottom;
+        let display_revision = cx.shell.dock_display_revision(dock);
+        let this = Rc::clone(self);
+        let handle = self
+            .servers
+            .request(
+                cx.shell,
+                document,
+                ResolveCompletionItem::METHOD,
+                |_| item,
+                move |result, cx| {
+                    this.pending.take();
+                    if cx.shell.dock_display_revision(dock) != display_revision
+                        || !cx.shell.layout().bottom.visible
+                        || cx.shell.active_view(dock) != Some(&ViewId::literal(VIEW_ASSIST))
+                    {
+                        return;
+                    }
+                    let applied = result
+                        .map_err(|error| error.to_string())
+                        .and_then(|value| answers::resolved_completion(value, &mut choice))
+                        .and_then(|()| {
+                            this.offer_choice(&asked, &choice, cx)
+                                .map_err(|error| error.to_string())
+                        });
+                    if let Err(error) = applied {
+                        report(cx.shell, Action::Complete, &error);
+                    }
+                },
+            )
+            .map_err(|error| CommandError::failed(format!("Complete: {error}")))?;
+        *self.pending.borrow_mut() = Some(handle);
+        cx.shell.set_status(status);
+        Ok(())
     }
 
     fn offer_choice(

@@ -26,7 +26,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind,
     FocusTarget, MenuId, Module, ModuleManifest, Platform, TableModel, TextPoint, ViewContent,
     ViewEvent, ViewId, ViewTarget,
-    core::COMMAND_CLEAR_OUTPUT,
+    core::{COMMAND_CLEAR_OUTPUT, COMMAND_TOGGLE_BOTTOM_DOCK},
     document_session::{DocumentSession, SourceEvent},
     task::Cancellation,
 };
@@ -2761,6 +2761,151 @@ fn a_completion_is_inserted_only_when_picked_and_only_while_the_text_is_unchange
     run_until(&mut platform, COMMAND_COMPLETE, "3 completions for `gre`");
     assist_event(&mut platform, ViewEvent::TreeActivate("choice:0".into())).unwrap();
     assert_eq!(text(&platform), "fn main() { greet }");
+    assert!(project.received_of("completionItem/resolve").is_empty());
+}
+
+#[test]
+fn only_an_accepted_unresolved_completion_is_sent_back_to_its_server() {
+    const SOURCE: &str = "fn main() { gre }";
+    const RESOLVE: &str = "completionItem/resolve";
+    let project = Project::new();
+    fs::write(project.file("main.fake"), SOURCE).unwrap();
+    fs::write(project.file("other.fake"), "").unwrap();
+    let selected = json!({
+        "label": "greet", "sortText": "0", "insertText": "greet",
+        "data": { "import": ["module", "greet"], "token": 123 },
+        "serverExtension": "preserve this too"
+    });
+    let mut answers = json!({
+        "textDocument/completion": { "isIncomplete": false, "items": [
+            { "label": "green", "sortText": "2" },
+            { "label": "grey", "sortText": "1", "additionalTextEdits": [] },
+            selected.clone()
+        ]}
+    });
+    let mut flags = answering(&project, &answers);
+    let hold = project.file("hold-resolve");
+    flags.extend([
+        "--capabilities".to_owned(),
+        json!({ "completionProvider": { "resolveProvider": true }}).to_string(),
+        "--hold-completion-resolve".to_owned(),
+        hold.display().to_string(),
+    ]);
+    let mut platform = platform_with_flags(&project, &flags);
+    let other = open(&mut platform, &project.file("other.fake"));
+    let id = open_ready(&mut platform, &project);
+    let text = |platform: &Platform| session(platform, id).unwrap().text().to_string();
+    let complete = |platform: &mut Platform| {
+        session(platform, id)
+            .unwrap()
+            .set_cursor(TextPoint::new(1, 16));
+        run_until(platform, COMMAND_COMPLETE, "3 completions for `gre`");
+    };
+    let pick = |platform: &mut Platform, index| {
+        assist_event(platform, ViewEvent::TreeActivate(format!("choice:{index}"))).unwrap();
+    };
+    assert_eq!(
+        project.received_of("initialize")[0]["params"]["capabilities"]["textDocument"]["completion"]
+            ["completionItem"]["resolveSupport"]["properties"],
+        json!(["additionalTextEdits", "documentation"])
+    );
+
+    complete(&mut platform);
+    assist_event(&mut platform, ViewEvent::TreeSelect("choice:0".into())).unwrap();
+    assert_eq!(text(&platform), SOURCE);
+    assert!(project.received_of(RESOLVE).is_empty());
+    pick(&mut platform, 1);
+    assert_eq!(text(&platform), "fn main() { grey }");
+    assert!(project.received_of(RESOLVE).is_empty());
+    run(&mut platform, COMMAND_UNDO_EDIT).unwrap();
+
+    complete(&mut platform);
+    pick(&mut platform, 0);
+    settle(&mut platform, "failed completion resolution", |platform| {
+        platform
+            .shell()
+            .status()
+            .contains("did not return the selected completion")
+    });
+    assert_eq!(text(&platform), SOURCE);
+    assert_eq!(project.received_of(RESOLVE)[0]["params"], selected);
+    assert!(run(&mut platform, COMMAND_UNDO_EDIT).is_err());
+
+    answers[RESOLVE] = json!({
+        "label": "greet",
+        "additionalTextEdits": [{
+            "range": range_in_line(0, 0), "newText": "use module::greet;\n"
+        }]
+    });
+    answering(&project, &answers);
+    fs::write(&hold, "").unwrap();
+    pick(&mut platform, 0);
+    settle_log(
+        &mut platform,
+        &project,
+        "the held completion resolve",
+        |log| {
+            log.iter()
+                .filter(|message| message["method"] == RESOLVE)
+                .count()
+                == 2
+        },
+    );
+    assert_eq!(text(&platform), SOURCE);
+    edit(&mut platform, id, "fn main() { gre } // changed");
+    settle(
+        &mut platform,
+        "outdated completion resolution",
+        |platform| {
+            platform.shell().status().starts_with("Complete:")
+                && platform
+                    .shell()
+                    .status()
+                    .contains("document changed before")
+        },
+    );
+    assert_eq!(text(&platform), "fn main() { gre } // changed");
+    assert!(run(&mut platform, COMMAND_UNDO_EDIT).is_err());
+
+    edit(&mut platform, id, SOURCE);
+    complete(&mut platform);
+    let revision = session(&platform, id).unwrap().revision();
+    pick(&mut platform, 0);
+    settle_log(&mut platform, &project, "another held resolve", |log| {
+        log.iter()
+            .filter(|message| message["method"] == RESOLVE)
+            .count()
+            == 3
+    });
+    let resolves = project.received_of(RESOLVE);
+    let reply = format!("trace: Received response ({})", resolves[2]["id"]);
+    execute(&mut platform, COMMAND_TOGGLE_BOTTOM_DOCK);
+    assert!(!platform.shell().layout().bottom.visible);
+    execute(&mut platform, COMMAND_TOGGLE_BOTTOM_DOCK);
+    assert!(platform.shell().layout().bottom.visible);
+    // The fake releases held responses on a document notification.
+    edit(&mut platform, other, "release the reply");
+    settle(&mut platform, "the dismissed resolve reply", |platform| {
+        matches!(
+            platform.view_content(&ViewId::literal(retrowork_language_server::VIEW_LOG)),
+            Some(ViewContent::Text(log)) if log.lines.iter().any(|line| line.text == reply)
+        )
+    });
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(text(&platform), SOURCE);
+    assert_eq!(session(&platform, id).unwrap().revision(), revision);
+    assert!(run(&mut platform, COMMAND_UNDO_EDIT).is_err());
+
+    fs::remove_file(hold).unwrap();
+    complete(&mut platform);
+    pick(&mut platform, 0);
+    settle(&mut platform, "both completion edits", |platform| {
+        platform.shell().status() == "Applied `greet` in 1 file"
+    });
+    assert_eq!(text(&platform), "use module::greet;\nfn main() { greet }");
+    assert_eq!(project.received_of(RESOLVE).len(), 4);
+    run(&mut platform, COMMAND_UNDO_EDIT).unwrap();
+    assert_eq!(text(&platform), SOURCE);
 }
 
 /// A range of the first line from `start` to `end`.

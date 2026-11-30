@@ -466,6 +466,7 @@ fn launch_shared_app<'a>(
     let state = directory.join("state");
     let (workspace, open) = match scenario {
         scenarios::RUST_SYMBOL_NAVIGATION
+        | scenarios::RUST_COMPLETION_IMPORT
         | scenarios::RUST_EXTRACT_FUNCTION
         | scenarios::LANGUAGE_EDIT_PREVIEW
         | scenarios::LANGUAGE_RESOURCE_PREVIEW => {
@@ -1431,6 +1432,11 @@ fn run_negative_controls(
             scenarios::LANGUAGE_EDIT_PREVIEW,
         ),
         (
+            scenarios::DROPPED_COMPLETION_PICK,
+            Fault::DropPointer,
+            scenarios::RUST_COMPLETION_IMPORT,
+        ),
+        (
             scenarios::DROPPED_EXTRACT_SHORTCUT,
             Fault::DropKeyboard,
             scenarios::RUST_EXTRACT_FUNCTION,
@@ -1535,6 +1541,9 @@ fn run_negative_controls(
                 if scenario == scenarios::RUST_EXTRACT_FUNCTION {
                     scenarios::prepare_rust_extraction(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::RUST_COMPLETION_IMPORT {
+                    scenarios::prepare_rust_completion_import(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::RUST_POLICY {
                     let mut ui = Ui::new(&mut app);
                     scenarios::wait_for_policy_fixture(&mut ui)?;
@@ -1564,6 +1573,9 @@ fn run_negative_controls(
                         }
                         (scenarios::RUST_EXTRACT_FUNCTION, _) => {
                             scenarios::request_rust_extraction(&mut ui)
+                        }
+                        (scenarios::RUST_COMPLETION_IMPORT, _) => {
+                            scenarios::accept_rust_completion_import(&mut ui)
                         }
                         ("configurations-dialog-controls", _) => {
                             scenarios::edit_workspace_configurations(&mut ui)
@@ -1596,6 +1608,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_EXTRACT_SHORTCUT => {
                             "trace has no `ui.activate key.alt-enter`"
+                        }
+                        scenarios::DROPPED_COMPLETION_PICK => {
+                            "timed out waiting for `status.message`"
                         }
                         "dropped-keyboard-searching-rust-symbols" => {
                             "trace has no `ui.activate key.ctrl-t`"
