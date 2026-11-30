@@ -2311,6 +2311,19 @@ fn rust_analyzer_diagnostics_and_navigation_work_through_the_controls(cx: &mut T
 }
 
 #[gpui::test]
+fn rust_analyzer_workspace_and_cursor_navigation_work_through_the_controls(
+    cx: &mut TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = fs::canonicalize(folder.path()).unwrap();
+    let (mut driver, _) = rust_window(cx, &folder);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::wait_for_rust_symbol_navigation(&mut ui).unwrap();
+    scenarios::navigate_rust_symbols(&mut ui).unwrap();
+}
+
+#[gpui::test]
 fn rust_analyzer_assistance_works_through_the_controls(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();

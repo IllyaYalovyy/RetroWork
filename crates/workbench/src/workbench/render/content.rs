@@ -212,56 +212,52 @@ impl Workbench {
             }
         };
 
-        // The filter field belongs to the active document; docked views with
-        // a filter are not supported yet.
-        let filter_bar = filter
-            .filter(|_| matches!(target, ViewTarget::Document(_)))
-            .map(|filter| {
-                let input = self.filter_input.read(cx);
-                let focused = input.focus_handle(cx).is_focused(window);
-                let shown = input.value().to_string();
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .py_1()
-                    .bg(chrome())
-                    .border_b_1()
-                    .border_color(border_light())
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .child(Input::new(&self.filter_input).small())
-                            .child(
-                                Probe::new(
-                                    format!("{prefix}.filter"),
-                                    Role::TextField,
-                                    filter.placeholder,
-                                )
-                                .value(shown)
-                                .focused(focused)
+        let filter_input = match &target {
+            ViewTarget::Document(_) => Some(&self.filter_input),
+            ViewTarget::View(view) => self.view_inputs.get(view),
+        };
+        let filter_bar = filter.zip(filter_input).map(|(filter, entity)| {
+            let input = entity.read(cx);
+            let focused = input.focus_handle(cx).is_focused(window);
+            let shown = input.value().to_string();
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_2()
+                .py_1()
+                .bg(chrome())
+                .border_b_1()
+                .border_color(border_light())
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .child(Input::new(entity).small())
+                        .child(
+                            Probe::new(
+                                format!("{prefix}.filter"),
+                                Role::TextField,
+                                filter.placeholder,
+                            )
+                            .value(shown)
+                            .focused(focused)
+                            .element(&self.frame),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .text_color(text_muted())
+                        .child(summary.clone())
+                        .child(
+                            Probe::new(format!("{prefix}.summary"), Role::Text, summary.clone())
                                 .element(&self.frame),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .text_color(text_muted())
-                            .child(summary.clone())
-                            .child(
-                                Probe::new(
-                                    format!("{prefix}.summary"),
-                                    Role::Text,
-                                    summary.clone(),
-                                )
-                                .element(&self.frame),
-                            ),
-                    )
-            });
+                        ),
+                )
+        });
 
         let header = div()
             .h(px(ROW_HEIGHT + 2.))

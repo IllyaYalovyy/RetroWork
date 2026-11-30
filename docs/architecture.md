@@ -758,19 +758,36 @@ hover, code action) is installed, so the editor cannot ask on its own.
 ### Navigation
 
 The editor reports its cursor to the session (`DocumentSession::cursor`).
-Go to Definition, Find References and Document Symbols (`navigation.rs`) ask
-the server of the active document about it through `request`, so an answer for
-changed text is refused as outdated. A new search cancels the one still
-waiting, and a numbered search shows only its own answer. Answers are parsed
-with `lsp-types` (`Location`, `LocationLink`, nested and flat symbols), capped
-at 1000 results, and their file URIs become paths. Every answer, also an empty
-one, replaces the listed results and their selection.
+The Go commands (`navigation.rs`) ask the active document's server for
+definitions, declarations, type definitions, implementations, references,
+document symbols or call hierarchy. Language Servers uses the providers
+advertised in the server's initialization response to determine the
+availability of each Go and Code command. Menus and the command palette use
+the same disabled reason. Capability registration is static.
+
+Workspace symbol search shows a table filter in Navigation. Each nonblank
+query uses `workspace/symbol` on the server of the source that opened the
+filter. Typing clears the previous rows and cancels their outstanding
+request or file work. Workspace symbols with file locations are capped at
+1000 rows. The client does not advertise lazy location resolution.
+Call hierarchy uses `textDocument/prepareCallHierarchy` and requests both
+incoming and outgoing calls for up to eight prepared items, one request at
+a time. It publishes both directions together, up to 500 peers each, and
+opens the peer's selection range. An empty reply during indexing stops the
+search and asks the user to retry after analysis is ready. A new search
+withdraws the active stage.
+
+Every request uses the document revision and server connection. A numbered
+search accepts only its own reply, and the file worker carries the same
+origin revision, path and server generation through to publication. The
+result parser uses `lsp-types` locations, location links and symbols. A
+completed list replaces the previous rows and their selection.
 
 A result (`found.rs`) keeps the server's position and the negotiated column
 encoding; columns are counted only in the text the server had. It remembers
-what its file was when the answer arrived: open at a revision; open with
-unsaved edits that the answering server was never sent; or closed, with the
-SHA-256 of its text on disk. One worker thread (`files.rs`) looks at every
+open targets by their revision when the request was sent and which
+revisions the server knew. For closed targets it uses a SHA-256 digest
+taken after the answer arrives. One worker thread (`files.rs`) looks at every
 distinct file an answer names before the results are shown: it resolves the
 path to its document identity with `document_file::identity`, as the Editor
 does, so a file reached through a link is matched with the document that
@@ -778,36 +795,35 @@ shows it, and reads the file's digest within the Editor's size limit. The UI
 thread therefore never touches the file system for an answer. At most one
 job runs and one waits. A newer answer replaces the waiting job, and starting
 a new search cancels both, also when its own answer names no other file; the
-running job stops before its next file and delivers nothing. When the answer
-arrives, before the worker starts, the module records what each open
-document is (its path, document and revision, and whether the answering
-server had that text); a result in one of them is judged by that record, so
-a target edited, saved, renamed or closed while the worker runs is
-outdated. When the worker is done, results are shown only if the search is
-the latest and the document asked about still has the revision and path it
-had. Packages of one Cargo workspace share the same server, so analysis
-can use unsaved text from any open package in that workspace. An open
-document served by another workspace can still contain edits unknown to
-the answering server.
+running job stops before its next file and delivers nothing. The search
+records each open target's path and revision when it queues the request,
+along with whether the server had that text, so an edit, save, rename or
+close while the request or worker runs can make that target outdated.
+Packages of one Cargo workspace share the same server, so analysis can use
+unsaved text from any open package. An open document served by another
+workspace can still contain edits unknown to the answering server.
 
 A result whose document changed, closed or never had the server's text is
 marked outdated and refused when selected. A result in a closed file is
-listed with its line only. Selecting it, or a single definition there, opens
+listed with its line only. Selecting it, or a single jump target there, opens
 the file through the Editor. The module, as a document observer, waits until
 the Editor has loaded the text, compares its digest with the one recorded,
 converts the position in that text, and queues the cursor move for the next
 turn, because an observer cannot change the shell. The queued move checks
 again that the same document still shows the file at the same revision, so a
 document edited, saved under another name or closed meanwhile is not moved
-and its old file is not reopened. A changed file is refused with a message.
+and its old file is not reopened. A new search or a different selection
+cancels an earlier queued move. Workspace symbols and call hierarchy also
+recheck the origin of the selected result before moving the cursor. A
+changed file or outdated origin is refused with a message.
 
 Listed paths are relative to the deepest folder holding the server's folder
-and every result's file, so rows keep the parts that tell them apart. One
-current definition in an open document opens at once; other results are
-listed in the Navigation view. Places open through the Editor module's
-`open_source`, which reuses the document already showing a file and asks it
-to reveal a `TextPoint`; a serial lets the same place be revealed again after
-the cursor moved. The call also adds to the
+and every result's file, so rows keep the parts that tell them apart. A
+single current definition, declaration, type or implementation opens at
+once. Other results are listed in the Navigation view. Places open through
+the Editor module's `open_source`, which reuses the document already showing
+a file and asks it to reveal a `TextPoint`. A serial lets the same place be
+revealed again after the cursor moved. The call also adds to the
 [navigation history](#navigation-history).
 
 ## Running tools

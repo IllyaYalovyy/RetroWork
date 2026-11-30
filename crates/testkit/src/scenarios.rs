@@ -249,6 +249,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_SYMBOL_NAVIGATION,
+        proves: "Go menu declaration, type and implementation jumps, incoming and outgoing call results, and live workspace symbol search by menu and Ctrl+T with result selection by Enter and pointer, using rust-analyzer",
+        run: rust_symbol_navigation,
+        native_only: true,
+    },
+    Scenario {
         name: "rust-analyzer-assistance",
         proves: "documentation, signature help, completion, rename and code actions run only from their commands, by keyboard and menu; a rename changes two open files and one command takes it back; a picked completion or action is one undo step",
         run: rust_analyzer_assistance,
@@ -810,6 +816,164 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     ui.click(&symbol)?;
     ui.expect_text_contains("doc.position", "Ln 2, Col 4")?;
     ui.checkpoint("symbol-opened")
+}
+
+/// Native cursor and workspace navigation against the Rust fixture.
+pub const RUST_SYMBOL_NAVIGATION: &str = "rust-analyzer-symbol-navigation";
+const SYMBOL_FILTER: &str = "view.language-server.locations.filter";
+
+fn rust_symbol_navigation(ui: &mut Ui<'_>) -> Outcome {
+    prepare_rust_symbol_navigation(ui)?;
+    navigate_rust_symbols(ui)
+}
+
+/// Opens the app's source with its server ready before keyboard input is tested.
+pub fn prepare_rust_symbol_navigation(ui: &mut Ui<'_>) -> Outcome {
+    ui.double_click(&project_node("target:app:bin:app"))?;
+    wait_for_rust_symbol_navigation(ui)
+}
+
+/// Waits for the active fixture source to have a serving workspace.
+pub fn wait_for_rust_symbol_navigation(ui: &mut Ui<'_>) -> Outcome {
+    ui.expect_text_contains("doc.source", "fn main() {")?;
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    ui.click("doc.source")
+}
+
+/// Uses the Go menu, the workspace filter and the Navigation result rows.
+pub fn navigate_rust_symbols(ui: &mut Ui<'_>) -> Outcome {
+    let file = "greeter/src/navigation.rs";
+    let target = |cells: &str| {
+        cells.starts_with("navigation_target\tFunction\t")
+            && (cells.ends_with("navigation.rs:24") || cells.ends_with("navigation.rs:24:4"))
+    };
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-t")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.ctrl-t"),
+            ("command.executed", "language-server.workspace-symbols"),
+        ],
+    )?;
+    ui.expect_focused(SYMBOL_FILTER)?;
+    until_answered(
+        ui,
+        |ui| {
+            ui.press("ctrl-a")?;
+            ui.press("backspace")?;
+            ui.type_text("navigation_targ")
+        },
+        |snapshot| has_row(snapshot, NAVIGATION_ROW, target),
+    )?;
+    ui.type_text("et")?;
+    ui.expect_text(SYMBOL_FILTER, "navigation_target")?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_text_contains(
+            "view.language-server.locations.summary",
+            "matching `navigation_target`",
+        )
+    })?;
+    ui.checkpoint("workspace-symbols-live")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("doc.position", "Ln 24, Col 4")?;
+    ui.expect_text_contains("doc.source", "fn navigation_target")?;
+
+    go_to_position(ui, "25:6", "Ln 25, Col 6")?;
+    until_answered(
+        ui,
+        |ui| choose(ui, "go", "type-definition"),
+        |snapshot| {
+            snapshot
+                .text("doc.position")
+                .is_some_and(|text| text.contains("Ln 5, Col 12"))
+        },
+    )?;
+    ui.checkpoint("type-definition-opened")?;
+
+    go_to_position(ui, "9:9", "Ln 9, Col 9")?;
+    until_answered(
+        ui,
+        |ui| choose(ui, "go", "declaration"),
+        |snapshot| {
+            snapshot
+                .text("doc.position")
+                .is_some_and(|text| text.contains("Ln 2, Col 8"))
+        },
+    )?;
+    ui.checkpoint("declaration-opened")?;
+
+    go_to_position(ui, "1:12", "Ln 1, Col 12")?;
+    let implementation = |cells: &str, line| {
+        cells.starts_with("NavigationAction\timplementation\t")
+            && cells.contains(&format!("navigation.rs:{line}:"))
+    };
+    until_answered(
+        ui,
+        |ui| choose(ui, "go", "implementations"),
+        |snapshot| {
+            has_row(snapshot, NAVIGATION_ROW, |cells| implementation(cells, 8))
+                && has_row(snapshot, NAVIGATION_ROW, |cells| implementation(cells, 14))
+        },
+    )?;
+    ui.checkpoint("implementations-listed")?;
+    let row = row_where(ui, NAVIGATION_ROW, |cells| implementation(cells, 14))?;
+    ui.click(&row)?;
+    ui.expect_text_contains("doc.position", "Ln 14, Col ")?;
+
+    go_to_position(ui, "24:5", "Ln 24, Col 5")?;
+    let caller = |cells: &str| {
+        cells.starts_with("navigation_entry\tincoming call\t")
+            && cells.ends_with("navigation.rs:28:8")
+    };
+    let callee = |cells: &str| {
+        cells.starts_with("navigation_leaf\toutgoing call\t")
+            && cells.ends_with("navigation.rs:20:4")
+    };
+    until_answered(
+        ui,
+        |ui| choose(ui, "go", "call-hierarchy"),
+        |snapshot| {
+            has_row(snapshot, NAVIGATION_ROW, caller) && has_row(snapshot, NAVIGATION_ROW, callee)
+        },
+    )?;
+    ui.checkpoint("call-hierarchy-listed")?;
+    let row = row_where(ui, NAVIGATION_ROW, caller)?;
+    ui.click(&row)?;
+    ui.expect_text_contains("doc.position", "Ln 28, Col 8")?;
+    let row = row_where(ui, NAVIGATION_ROW, callee)?;
+    ui.click(&row)?;
+    ui.expect_text_contains("doc.position", "Ln 20, Col 4")?;
+
+    ui.click("menu.go")?;
+    for item in [
+        "declaration",
+        "type-definition",
+        "implementations",
+        "call-hierarchy",
+        "workspace-symbols",
+    ] {
+        ui.expect_present(&format!("menu.go.{item}"))?;
+    }
+    ui.checkpoint("go-navigation-menu")?;
+    ui.click("menu.go.workspace-symbols")?;
+    ui.expect_focused(SYMBOL_FILTER)?;
+    ui.expect_text(SYMBOL_FILTER, "")?;
+    ui.click(SYMBOL_FILTER)?;
+    ui.type_text("navigation_entry")?;
+    let row = row_where(ui, NAVIGATION_ROW, |cells| {
+        cells.starts_with("navigation_entry\tFunction\t") && cells.ends_with("navigation.rs:28:8")
+    })?;
+    ui.click(&row)?;
+    ui.expect_text_contains("doc.position", "Ln 28, Col 8")?;
+    let (tab, _) = selected_document(ui, "projects.source")?;
+    if !tab.ends_with(file) {
+        return Err(format!("the symbol opened the wrong file: {tab}"));
+    }
+    ui.checkpoint("workspace-symbol-opened")
 }
 
 /// Element id of the Assistance tab in the bottom dock.
@@ -1706,13 +1870,17 @@ fn type_query(ui: &mut Ui<'_>, query: &str) -> Outcome {
 
 /// Moves the cursor with Ctrl+G and checks the status line names `place`.
 fn go_to(ui: &mut Ui<'_>, typed: &str, place: &str, line: &str) -> Outcome {
+    go_to_position(ui, typed, place)?;
+    ui.expect_text("doc.source", line)
+}
+
+fn go_to_position(ui: &mut Ui<'_>, typed: &str, place: &str) -> Outcome {
     ui.press("ctrl-g")?;
     ui.expect_focused("doc.goto.line")?;
     type_query(ui, typed)?;
     ui.press("enter")?;
     ui.expect_absent("doc.goto.line")?;
-    ui.expect_text_contains("doc.position", place)?;
-    ui.expect_text("doc.source", line)
+    ui.expect_text_contains("doc.position", place)
 }
 
 fn find_replace_and_go_to_line(ui: &mut Ui<'_>) -> Outcome {

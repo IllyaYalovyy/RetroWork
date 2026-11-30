@@ -168,11 +168,14 @@ access.
   Retrying a refused import of an already configured folder opens it.
   Membership is not watched for changes while files remain open.
 - rust-analyzer's diagnostics are underlined in the editor and listed in
-  Problems after the build's problems. Go to Definition (F12), Find
-  References (Shift+F12) and Document Symbols (Ctrl+Shift+O) in the new Go
-  menu act on the editor's cursor; one definition opens at once, other
-  results are listed in the Navigation view. Stale diagnostics and outdated
-  results are refused. A successful save in a Cargo workspace with
+  Problems after the build's problems. The Go menu offers Definition,
+  Declaration, Type Definition, Implementations, Call Hierarchy, References,
+  and Document Symbols. Call Hierarchy lists direct incoming and outgoing
+  calls. Ctrl+T opens a live symbol search in Navigation for the workspace
+  of the active source. Click a match or press Enter to jump. Go and Code
+  actions use the server's advertised capabilities and give a disabled
+  reason in menus and the palette. Stale answers and outdated results are
+  refused. A successful save in a Cargo workspace with
   **cargo check** or **cargo clippy** enabled schedules a saved-source check.
   Its diagnostics replace the preceding check in Problems and mark unchanged
   open editors. A newer save cancels the running check and replaces the one
@@ -692,6 +695,25 @@ coverage of platform, editor, projects, cargo, ninja, language-server, rust,
 logs and log-stats was 95.07% of lines (11,845 of 12,459), measured with
 `scripts/coverage.sh`; this does not measure the whole application.
 Performance tests remain suspended. No commits or pushes were made.
+
+### Rust declarations, types, implementations, calls and workspace symbols
+
+Cursor navigation uses the active source's server and the existing Editor
+jumps and Navigation view. The workspace search asks the originating
+server as the query changes, clears prior matches immediately and lists up
+to 1000 file locations. It requires a nonblank query and a source file
+served by the workspace to start. Call hierarchy lists direct peers for up
+to eight prepared items, with at most 500 rows in each direction. Command
+availability reflects the current server's initialization response.
+
+The language-server integration tests exercise these requests with the
+scripted server, including withdrawal of a symbol search, interruption and
+retry of a call chain, and partial capabilities in the menus and palette.
+The `rust-analyzer-symbol-navigation` scenario uses the Cargo workspace
+fixture and XTEST input. The headless UI test uses the same controls and
+fixture. Native checkpoints capture the Go menu, live filter and
+navigation destinations. Its dropped-keyboard control requires the
+Ctrl+T activation trace.
 
 ### rust-analyzer lifecycle and document synchronization
 

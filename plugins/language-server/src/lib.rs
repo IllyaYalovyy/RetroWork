@@ -23,16 +23,16 @@
 //! Problems view lists them. Diagnostics older than the ones shown, of a
 //! stopped process, or for a document that moved or closed are dropped.
 //!
-//! The Editor module's **Go** menu also runs **Go to Definition** (F12), **Find References**
-//! (Shift+F12) and **Document Symbols** (Ctrl+Shift+O) for the cursor of the
-//! active document. One definition opens at once; other results are listed in
-//! the **Navigation** view, where selecting one opens the file at that place
-//! through the Editor module.
+//! The Editor module's **Go** menu asks about the cursor's definition,
+//! declaration, type, implementations, calls and references, and lists the
+//! document's symbols. **Go to Symbol in Workspace** (Ctrl+T) searches the
+//! workspace of the active source as the user types in **Navigation**.
+//! Results open through the Editor module. The server advertises which
+//! commands are available.
 //!
-//! The editor's context menu offers these Go commands and every Code command
-//! after the Editor module's clipboard commands. Right-clicking moves the
-//! cursor to the clicked place first, so they act on the word under the
-//! pointer.
+//! The editor's context menu offers Definition, References, Document Symbols
+//! and the Code commands after clipboard commands. Right-clicking moves the
+//! cursor to the clicked place first.
 //!
 //! Other modules send requests with [`LanguageServers::request`] and withdraw
 //! them with [`LanguageServers::cancel`]. Answers that arrive for withdrawn
@@ -101,6 +101,21 @@ pub use retrowork_editor::MENU_GO;
 
 /// Opens the definition of the symbol at the cursor (Go > Go to Definition).
 pub const COMMAND_DEFINITION: &str = "language-server.definition";
+
+/// Opens the declaration of the symbol at the cursor.
+pub const COMMAND_DECLARATION: &str = "language-server.declaration";
+
+/// Opens the type definition of the symbol at the cursor.
+pub const COMMAND_TYPE_DEFINITION: &str = "language-server.type-definition";
+
+/// Finds implementations of the symbol at the cursor.
+pub const COMMAND_IMPLEMENTATIONS: &str = "language-server.implementations";
+
+/// Lists callers and callees of the callable at the cursor.
+pub const COMMAND_CALL_HIERARCHY: &str = "language-server.call-hierarchy";
+
+/// Focuses the workspace symbol search in Navigation.
+pub const COMMAND_WORKSPACE_SYMBOLS: &str = "language-server.workspace-symbols";
 
 /// Lists the references to the symbol at the cursor (Go > Find References).
 pub const COMMAND_REFERENCES: &str = "language-server.references";
@@ -324,8 +339,7 @@ const CONTEXT_GO_ORDER: i32 = 100;
 /// Where the Code menu's commands start in the editor's context menu.
 const CONTEXT_CODE_ORDER: i32 = 200;
 
-/// Contributes the symbol commands of the Go menu and their shortcuts, the
-/// same commands in the editor's context menu, and the Navigation view.
+/// Registers the Navigation view and the Go commands and shortcuts.
 fn activate_navigation(
     cx: &mut ActivationContext<'_>,
     navigation: Rc<Navigation>,
@@ -338,14 +352,49 @@ fn activate_navigation(
         Rc::new(LocationsView(Rc::clone(&navigation))),
     )?;
     let commands = [
-        (Query::Definition, COMMAND_DEFINITION, "definition", "f12"),
+        (
+            Query::Definition,
+            COMMAND_DEFINITION,
+            "definition",
+            Some("f12"),
+        ),
+        (Query::Declaration, COMMAND_DECLARATION, "declaration", None),
+        (
+            Query::TypeDefinition,
+            COMMAND_TYPE_DEFINITION,
+            "type-definition",
+            None,
+        ),
+        (
+            Query::Implementations,
+            COMMAND_IMPLEMENTATIONS,
+            "implementations",
+            None,
+        ),
+        (
+            Query::CallHierarchy,
+            COMMAND_CALL_HIERARCHY,
+            "call-hierarchy",
+            None,
+        ),
         (
             Query::References,
             COMMAND_REFERENCES,
             "references",
-            "shift-f12",
+            Some("shift-f12"),
         ),
-        (Query::Symbols, COMMAND_SYMBOLS, "symbols", "ctrl-shift-o"),
+        (
+            Query::Symbols,
+            COMMAND_SYMBOLS,
+            "symbols",
+            Some("ctrl-shift-o"),
+        ),
+        (
+            Query::WorkspaceSymbols,
+            COMMAND_WORKSPACE_SYMBOLS,
+            "workspace-symbols",
+            Some("ctrl-t"),
+        ),
     ];
     for (order, (query, id, item, key)) in commands.into_iter().enumerate() {
         let (searcher, checker) = (Rc::clone(&navigation), Rc::clone(&navigation));
@@ -354,7 +403,7 @@ fn activate_navigation(
             CommandDefinition::new(CommandId::literal(id), title, move |cx| {
                 searcher.search(query, cx)
             })
-            .available_when(move |shell, _, _| checker.available(shell)),
+            .available_when(move |shell, _, _| checker.available(shell, query)),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_GO),
@@ -364,15 +413,22 @@ fn activate_navigation(
             None,
             order as i32,
         )?;
-        cx.context_menu_item(
-            MenuContext::Editor,
-            item,
-            title,
-            CommandId::literal(id),
-            None,
-            CONTEXT_GO_ORDER + order as i32,
-        )?;
-        cx.key_binding(key, CommandId::literal(id), None)?;
+        if matches!(
+            query,
+            Query::Definition | Query::References | Query::Symbols
+        ) {
+            cx.context_menu_item(
+                MenuContext::Editor,
+                item,
+                title,
+                CommandId::literal(id),
+                None,
+                CONTEXT_GO_ORDER + order as i32,
+            )?;
+        }
+        if let Some(key) = key {
+            cx.key_binding(key, CommandId::literal(id), None)?;
+        }
     }
     Ok(())
 }
@@ -421,7 +477,7 @@ fn activate_assist(
             CommandDefinition::new(CommandId::literal(id), title, move |cx| {
                 runner.run(action, cx)
             })
-            .available_when(move |shell, _, _| checker.available(shell)),
+            .available_when(move |shell, _, _| checker.available(shell, action)),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_CODE),

@@ -465,6 +465,11 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::RUST_SYMBOL_NAVIGATION => {
+            let workspace = directory.join("fixtures/workspace");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::RUST_POLICY => {
             let workspace = directory.join("fixtures/rust-policy");
             let open = serde_json::json!([{ "root": workspace }]);
@@ -489,7 +494,7 @@ fn launch_shared_app<'a>(
         })),
         "seed the saved project session",
     )?;
-    if scenario == scenarios::RUST_POLICY {
+    if scenario != scenarios::LANGUAGE_HEALTH {
         return App::launch(server, setup, &state, directory, "app");
     }
     let fake = setup.demo.with_file_name("retrowork-fake-language-server");
@@ -1319,7 +1324,7 @@ fn run_negative_controls(
     artifacts: &Path,
     only: Option<&str>,
 ) -> Vec<ControlReport> {
-    let controls: [(&'static str, Fault, &'static str); 21] = [
+    let controls = [
         (
             "dropped-pointer",
             Fault::DropPointer,
@@ -1360,6 +1365,11 @@ fn run_negative_controls(
             "dropped-keyboard-navigating-rust",
             Fault::DropKeyboard,
             "rust-analyzer-diagnostics-and-navigation",
+        ),
+        (
+            "dropped-keyboard-searching-rust-symbols",
+            Fault::DropKeyboard,
+            scenarios::RUST_SYMBOL_NAVIGATION,
         ),
         (
             "dropped-keyboard-assisting-rust",
@@ -1434,11 +1444,7 @@ fn run_negative_controls(
         .map(|(name, fault, scenario)| {
             let directory = artifacts.join("negative-controls").join(name);
             let result = (|| {
-                let mut app = if scenario == scenarios::RUST_POLICY {
-                    launch_shared_app(server, setup, &directory, scenario)?
-                } else {
-                    App::launch(server, setup, &directory.join("state"), &directory, "app")?
-                };
+                let mut app = launch_shared_app(server, setup, &directory, scenario)?;
                 let run = scenarios::find(scenario)
                     .expect("control scenarios exist")
                     .run;
@@ -1451,6 +1457,9 @@ fn run_negative_controls(
                 let main = prepared
                     .then(|| scenarios::open_workspace_main(&mut Ui::new(&mut app)))
                     .transpose()?;
+                if scenario == scenarios::RUST_SYMBOL_NAVIGATION {
+                    scenarios::prepare_rust_symbol_navigation(&mut Ui::new(&mut app))?;
+                }
                 if scenario == "rust-analyzer-assistance" {
                     scenarios::prepare_rust_assistance(&mut Ui::new(&mut app))?;
                 }
@@ -1466,6 +1475,9 @@ fn run_negative_controls(
                     match (scenario, main) {
                         ("rust-analyzer-diagnostics-and-navigation", Some(main)) => {
                             scenarios::diagnose_and_navigate_rust(&mut ui, &main)
+                        }
+                        (scenarios::RUST_SYMBOL_NAVIGATION, _) => {
+                            scenarios::navigate_rust_symbols(&mut ui)
                         }
                         ("rust-analyzer-assistance", _) => {
                             scenarios::request_rust_assistance(&mut ui)
@@ -1492,6 +1504,9 @@ fn run_negative_controls(
                         }
                         "dropped-keyboard-assisting-rust" => {
                             "trace has no `ui.activate key.ctrl-alt-d`"
+                        }
+                        "dropped-keyboard-searching-rust-symbols" => {
+                            "trace has no `ui.activate key.ctrl-t`"
                         }
                         "dropped-keyboard-navigating-rust" => {
                             "timed out waiting for `doc.position`"

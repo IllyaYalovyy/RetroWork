@@ -227,8 +227,8 @@ impl Assist {
     }
 
     /// Why assistance cannot be asked for now, for command availability.
-    pub(crate) fn available(&self, shell: &Shell) -> Result<(), String> {
-        available(&self.servers, shell)
+    pub(crate) fn available(&self, shell: &Shell, action: Action) -> Result<(), String> {
+        available(&self.servers, shell, action.method())
     }
 
     /// Runs `action` for the cursor of the active document. Rename first
@@ -301,7 +301,7 @@ impl Assist {
         let status = format!("{title}: asking about `{}`…", asked.word);
         let this = Rc::clone(self);
         let handle = (self.servers)
-            .request_with_loading(
+            .request_synced(
                 cx.shell,
                 asked.spot.document,
                 action.method(),

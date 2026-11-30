@@ -1,5 +1,4 @@
-//! Go to Definition, Find References and Document Symbols for the cursor of
-//! the active source document, and the Navigation view that lists results.
+//! Cursor navigation, workspace symbol search and their shared Navigation view.
 //!
 //! One search runs at a time; a new one withdraws the one still waiting. An
 //! answer for text that changed meanwhile is refused by
@@ -12,21 +11,29 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use lsp_types::{
+    CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
+    CallHierarchyOutgoingCall, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
     DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, GotoDefinitionParams,
-    GotoDefinitionResponse, Location, Position, ReferenceContext, ReferenceParams,
-    TextDocumentIdentifier, TextDocumentPositionParams, Uri,
-    request::{DocumentSymbolRequest, GotoDefinition, References, Request as _},
+    GotoDefinitionResponse, Location, OneOf, Position, ReferenceContext, ReferenceParams,
+    TextDocumentIdentifier, TextDocumentPositionParams, Uri, WorkspaceSymbolParams,
+    WorkspaceSymbolResponse,
+    request::{
+        CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
+        DocumentSymbolRequest, GotoDeclaration, GotoDefinition, GotoImplementation,
+        GotoTypeDefinition, References, Request as _, WorkspaceSymbolRequest,
+    },
 };
 use retrowork_platform::{
-    CommandContext, CommandError, DocumentId, DocumentObserver, Inbox, Shell, TableColumn,
-    TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewProvider,
-    document_session::DocumentSession,
+    CommandContext, CommandError, DocumentId, DocumentObserver, FilterModel, FocusTarget, Inbox,
+    Shell, TableColumn, TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewId,
+    ViewProvider, document_session::DocumentSession,
 };
 use serde_json::Value;
 
@@ -46,6 +53,11 @@ pub const MAX_RESULTS: usize = 1000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Query {
     Definition,
+    Declaration,
+    TypeDefinition,
+    Implementations,
+    CallHierarchy,
+    WorkspaceSymbols,
     References,
     Symbols,
 }
@@ -54,21 +66,36 @@ impl Query {
     fn method(self) -> &'static str {
         match self {
             Self::Definition => GotoDefinition::METHOD,
+            Self::Declaration => GotoDeclaration::METHOD,
+            Self::TypeDefinition => GotoTypeDefinition::METHOD,
+            Self::Implementations => GotoImplementation::METHOD,
+            Self::CallHierarchy => CallHierarchyPrepare::METHOD,
+            Self::WorkspaceSymbols => WorkspaceSymbolRequest::METHOD,
             Self::References => References::METHOD,
             Self::Symbols => DocumentSymbolRequest::METHOD,
         }
     }
 
-    fn params(self, document: TextDocumentIdentifier, position: Position) -> Value {
+    fn params(self, document: TextDocumentIdentifier, position: Position, subject: &str) -> Value {
         let at = TextDocumentPositionParams {
             text_document: document.clone(),
             position,
         };
         let value = match self {
-            Self::Definition => serde_json::to_value(GotoDefinitionParams {
+            Self::Definition | Self::Declaration | Self::TypeDefinition | Self::Implementations => {
+                serde_json::to_value(GotoDefinitionParams {
+                    text_document_position_params: at,
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+            }
+            Self::CallHierarchy => serde_json::to_value(CallHierarchyPrepareParams {
                 text_document_position_params: at,
                 work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
+            }),
+            Self::WorkspaceSymbols => serde_json::to_value(WorkspaceSymbolParams {
+                query: subject.to_owned(),
+                ..Default::default()
             }),
             Self::References => serde_json::to_value(ReferenceParams {
                 text_document_position: at,
@@ -91,6 +118,11 @@ impl Query {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Definition => "Go to Definition",
+            Self::Declaration => "Go to Declaration",
+            Self::TypeDefinition => "Go to Type Definition",
+            Self::Implementations => "Go to Implementations",
+            Self::CallHierarchy => "Show Call Hierarchy",
+            Self::WorkspaceSymbols => "Go to Symbol in Workspace",
             Self::References => "Find References",
             Self::Symbols => "Document Symbols",
         }
@@ -100,6 +132,11 @@ impl Query {
     fn summary(self, count: usize, subject: &str) -> String {
         let (one, many, relation) = match self {
             Self::Definition => ("definition", "definitions", "of"),
+            Self::Declaration => ("declaration", "declarations", "of"),
+            Self::TypeDefinition => ("type definition", "type definitions", "of"),
+            Self::Implementations => ("implementation", "implementations", "of"),
+            Self::CallHierarchy => ("call", "calls", "for"),
+            Self::WorkspaceSymbols => ("symbol", "symbols", "matching"),
             Self::References => ("reference", "references", "to"),
             Self::Symbols => ("symbol", "symbols", "in"),
         };
@@ -121,6 +158,24 @@ struct Results {
     /// The folder listed paths are relative to.
     base: PathBuf,
     selected: Option<usize>,
+    /// Workspace and call results also depend on their originating search.
+    source: Option<Arc<Answer>>,
+}
+
+/// The source and server selected when the symbol search was opened.
+struct WorkspaceSearch {
+    document: DocumentId,
+    path: PathBuf,
+    generation: Option<u64>,
+    text: String,
+}
+
+/// A jump waiting for its target file to load, with the search to recheck.
+struct PendingJump {
+    sequence: u64,
+    found: Found,
+    query: Query,
+    source: Option<Arc<Answer>>,
 }
 
 /// The searches of the application and their latest results.
@@ -131,11 +186,12 @@ pub(crate) struct Navigation {
     /// Numbers searches, so the answer of a superseded one is not shown.
     serial: Cell<u64>,
     results: RefCell<Results>,
+    workspace: RefCell<Option<WorkspaceSearch>>,
     /// Looks at the files of the latest answer.
     files: FileWorker,
-    /// A result in a closed file that was opened and waits for its text,
-    /// with the search that found it.
-    opening: RefCell<Option<(Found, Query)>>,
+    opening: RefCell<Option<PendingJump>>,
+    /// Invalidates cursor moves that were already queued before a new action.
+    jump_sequence: Cell<u64>,
 }
 
 impl Navigation {
@@ -147,18 +203,26 @@ impl Navigation {
             pending: RefCell::default(),
             serial: Cell::new(0),
             results: RefCell::default(),
+            workspace: RefCell::default(),
             files,
             opening: RefCell::default(),
+            jump_sequence: Cell::new(0),
         }
+    }
+
+    /// Withdraws any pending or queued jump before a new search or selection.
+    fn cancel_jump(&self) {
+        self.opening.take();
+        self.jump_sequence.set(self.jump_sequence.get() + 1);
     }
 
     /// Opens the place of a current result. A file that was closed when the
     /// answer arrived and has not loaded since is opened first; its cursor
     /// moves once its text has loaded and is found to be the text the server
     /// read. When it has loaded already, the jump names its place at once, so
-    /// that a place left in the same file is remembered.
-    fn open(&self, found: &Found, query: Query, shell: &mut Shell) {
-        self.opening.take();
+    /// that a place left in the same file is remembered. The caller has
+    /// already withdrawn the previous jump.
+    fn open(&self, found: &Found, query: Query, source: Option<Arc<Answer>>, shell: &mut Shell) {
         let loaded = Loaded::find(shell, &found.file);
         match (&found.seen, found.point(shell), loaded) {
             (Seen::Open(..), Some(point), _) => {
@@ -170,115 +234,283 @@ impl Navigation {
             }
             (Seen::Closed(_), _, Some(_)) => shell.set_status(outdated(found, query)),
             _ => {
-                *self.opening.borrow_mut() = Some((found.clone(), query));
+                *self.opening.borrow_mut() = Some(PendingJump {
+                    sequence: self.jump_sequence.get(),
+                    found: found.clone(),
+                    query,
+                    source,
+                });
                 retrowork_editor::open_source_file(shell, &found.file);
             }
         }
     }
 
-    /// Why searches cannot run now, for command availability.
-    pub(crate) fn available(&self, shell: &Shell) -> Result<(), String> {
-        available(&self.servers, shell)
+    /// Why this search cannot run now, for command availability.
+    pub(crate) fn available(&self, shell: &Shell, query: Query) -> Result<(), String> {
+        available(&self.servers, shell, query.method())
     }
 
-    /// Numbers a new search and stops looking at the files of the previous
-    /// one, whose answer will not be shown.
+    /// Cancels the pending request and file reads before replacing their results.
     fn begin_search(&self) -> u64 {
+        if let Some(previous) = self.pending.take() {
+            self.servers.cancel(&previous);
+        }
+        self.cancel_jump();
         let serial = self.serial.get() + 1;
         self.serial.set(serial);
         self.files.cancel();
         serial
     }
 
-    /// Asks the server of the active document about its cursor. The answer
-    /// arrives later; a search still waiting is withdrawn.
+    /// Starts a search from the cursor, or focuses the workspace symbol field.
     pub(crate) fn search(
         self: &Rc<Self>,
         query: Query,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let (document, session) = active_session(cx.shell)?;
-        let encoding = self.servers.encoding(document);
-        let (text, cursor, origin) = (session.text(), session.cursor(), session.path());
-        let revision = session.revision();
-        let position = text::position(&text, cursor, encoding);
-        let subject = match query {
-            Query::Symbols => file_name(&origin),
-            _ => text::word_at(&text, cursor),
-        };
-        if let Some(previous) = self.pending.take() {
-            self.servers.cancel(&previous);
+        if query == Query::WorkspaceSymbols {
+            self.begin_search();
+            *self.workspace.borrow_mut() = Some(WorkspaceSearch {
+                document,
+                path: session.path(),
+                generation: self.servers.generation(document),
+                text: String::new(),
+            });
+            *self.results.borrow_mut() = Results {
+                query: Some(query),
+                summary: "Type a symbol name to search the workspace.".into(),
+                ..Results::default()
+            };
+            let view = ViewId::literal(VIEW_LOCATIONS);
+            cx.shell.show_view(view.clone());
+            cx.shell.request_focus(FocusTarget::ViewInput(view));
+            return Ok(());
         }
+        if self.workspace.take().is_some() {
+            *self.results.borrow_mut() = Results::default();
+        }
+        let subject = match query {
+            Query::Symbols => file_name(&session.path()),
+            _ => text::word_at(&session.text(), session.cursor()),
+        };
+        self.ask(self.begin_search(), query, document, session, subject, cx)
+    }
+
+    /// Discards old matches as soon as the text changes. The search stays on
+    /// the server selected when it was opened, even if a result opened a file.
+    fn search_workspace(
+        self: &Rc<Self>,
+        text: String,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (document, path, generation, subject) = {
+            let mut workspace = self.workspace.borrow_mut();
+            let Some(search) = workspace.as_mut().filter(|search| search.text != text) else {
+                return Ok(());
+            };
+            search.text = text;
+            (
+                search.document,
+                search.path.clone(),
+                search.generation,
+                search.text.trim().to_owned(),
+            )
+        };
         let serial = self.begin_search();
-        let root = (self.servers.root(document))
+        let query = Query::WorkspaceSymbols;
+        *self.results.borrow_mut() = Results {
+            query: Some(query),
+            summary: if subject.is_empty() {
+                "Type a symbol name to search the workspace.".into()
+            } else {
+                format!("Searching for `{subject}`…")
+            },
+            ..Results::default()
+        };
+        if subject.is_empty() {
+            return Ok(());
+        }
+        let session = cx
+            .shell
+            .document(document)
+            .and_then(|doc| doc.provider.session())
+            .filter(|session| {
+                session.path() == path && self.servers.generation(document) == generation
+            });
+        let result = match session {
+            Some(session) => self.ask(serial, query, document, session, subject, cx),
+            None => Err(CommandError::failed(
+                "The source or language server changed. Run Go to Symbol in Workspace again.",
+            )),
+        };
+        if let Err(error) = &result {
+            self.results.borrow_mut().summary = error.to_string();
+        }
+        result
+    }
+
+    /// Queues a request against the current text and remembers the text of
+    /// open targets before the server can answer.
+    fn ask(
+        self: &Rc<Self>,
+        serial: u64,
+        query: Query,
+        document: DocumentId,
+        session: DocumentSession,
+        subject: String,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.servers.documents_changed(cx.shell);
+        let origin = session.path();
+        let encoding = self.servers.encoding(document);
+        let position = if query == Query::WorkspaceSymbols {
+            Position::default()
+        } else {
+            text::position(&session.text(), session.cursor(), encoding)
+        };
+        let params_subject = subject.clone();
+        let status = format!("{}: asking about `{subject}`…", query.title());
+        let root = self
+            .servers
+            .root(document)
             .or_else(|| origin.parent().map(Path::to_path_buf))
             .unwrap_or_default();
+        let answer = Answer {
+            serial,
+            query,
+            subject,
+            document,
+            origin,
+            revision: session.revision(),
+            generation: self.servers.generation(document),
+            root,
+            encoding,
+        };
+        let open = answer.open_documents(&self.servers, cx.shell);
         let this = Rc::clone(self);
-        let reply_subject = subject.clone();
         let handle = self
             .servers
-            .request_with_loading(
+            .request_synced(
                 cx.shell,
                 document,
                 query.method(),
-                |identifier| query.params(identifier, position),
+                |identifier| query.params(identifier, position, &params_subject),
                 move |result, cx| {
+                    if serial != this.serial.get() {
+                        return;
+                    }
                     this.pending.take();
-                    let answer = Answer {
-                        serial,
-                        query,
-                        subject: reply_subject,
-                        document,
-                        origin,
-                        revision,
-                        root,
-                        encoding,
-                    };
-                    this.answer(answer, result, cx);
+                    if query == Query::CallHierarchy {
+                        this.prepare_calls(answer, open, result, cx);
+                    } else {
+                        this.answer(answer, open, result, cx);
+                    }
                 },
             )
             .map_err(|error| CommandError::failed(format!("{}: {error}", query.title())))?;
         *self.pending.borrow_mut() = Some(handle);
-        cx.shell
-            .set_status(format!("{}: asking about `{subject}`…", query.title()));
+        cx.shell.set_status(status);
         Ok(())
     }
 
-    /// Reads an answer, then has the worker look at the files it names; the
-    /// results are shown when it is done.
+    /// Reads the ordinary navigation replies and checks the files they name.
     fn answer(
         &self,
         answer: Answer,
+        open: OpenDocuments,
         result: Result<crate::servers::Answered, RequestError>,
         cx: &mut CommandContext<'_>,
     ) {
-        let title = answer.query.title();
-        let places = result
-            .map_err(|error| error.to_string())
-            .and_then(|result| {
-                let places = answer.places(result.value)?;
-                if let Some(name) = result.loading
-                    && places.is_empty()
-                {
-                    return Err(RequestError::Loading(name).to_string());
+        let places = decode_reply(result, |value| answer.places(value));
+        self.read_results(answer, open, places, cx);
+    }
+
+    /// Expands the server's prepared call items one request at a time so
+    /// cancellation always withdraws the current stage.
+    fn prepare_calls(
+        self: &Rc<Self>,
+        answer: Answer,
+        open: OpenDocuments,
+        result: Result<crate::servers::Answered, RequestError>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let items = decode_reply(result, decode_list::<CallHierarchyItem>);
+        match items {
+            Ok(items) => self.next_calls(CallSearch::new(answer, open, items), cx),
+            Err(error) => self.report(answer.query, &error, cx),
+        }
+    }
+
+    /// Requests one direction for a prepared item and publishes the complete
+    /// list only after both directions have answered for every retained item.
+    fn next_calls(self: &Rc<Self>, mut search: CallSearch, cx: &mut CommandContext<'_>) {
+        let query = search.answer.query;
+        if !search.answer.is_current(&self.servers, cx.shell) {
+            self.report(query, &RequestError::Outdated.to_string(), cx);
+            return;
+        }
+        let Some((item, direction)) = search.remaining.pop_front() else {
+            let places = search.incoming.into_iter().chain(search.outgoing).collect();
+            self.read_results(search.answer, search.open, Ok(places), cx);
+            return;
+        };
+        let params = direction.params(item);
+        let this = Rc::clone(self);
+        let request = self.servers.request_with_loading(
+            cx.shell,
+            search.answer.document,
+            direction.method(),
+            |_| params,
+            move |result, cx| {
+                if search.answer.serial != this.serial.get() {
+                    return;
                 }
-                Ok(places)
-            });
+                this.pending.take();
+                match direction.places(result, search.space(direction)) {
+                    Ok(places) => {
+                        search.extend(direction, places);
+                        this.next_calls(search, cx);
+                    }
+                    Err(error) => this.report(query, &error, cx),
+                }
+            },
+        );
+        match request {
+            Ok(handle) => *self.pending.borrow_mut() = Some(handle),
+            Err(error) => self.report(query, &error.to_string(), cx),
+        }
+    }
+
+    /// Reports an error without leaving the symbol search marked as pending.
+    fn report(&self, query: Query, error: &str, cx: &mut CommandContext<'_>) {
+        let message = format!("{}: {error}", query.title());
+        if query == Query::WorkspaceSymbols {
+            self.results.borrow_mut().summary = message.clone();
+        }
+        cx.shell.output().append(&message, Tone::Warning);
+        cx.shell.set_status(message);
+    }
+
+    /// Checks the files on the worker before showing the results.
+    fn read_results(
+        &self,
+        answer: Answer,
+        open: OpenDocuments,
+        places: Result<Vec<Place>, String>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let query = answer.query;
         let places = match places {
             Ok(places) => places,
             Err(error) => {
-                let message = format!("{title}: {error}");
-                cx.shell.output().append(&message, Tone::Warning);
-                cx.shell.set_status(message);
+                self.report(query, &error, cx);
                 return;
             }
         };
         let mut paths: Vec<PathBuf> = places.iter().map(|place| place.path.clone()).collect();
         paths.sort();
         paths.dedup();
-        // What the open documents are now, when the answer describes them;
-        // one that changes while the worker runs makes its results outdated.
-        let open = answer.open_documents(&self.servers, cx.shell);
         let inbox = cx.services.inbox();
         let submitted = self.files.submit(paths, move |looks| {
             let _ = inbox.post_blocking(Box::new(move |cx| {
@@ -288,14 +520,15 @@ impl Navigation {
             }));
         });
         if let Err(error) = submitted {
-            cx.shell.set_status(format!(
-                "{title}: cannot read the files of the results: {error}"
-            ));
+            self.report(
+                query,
+                &format!("cannot read the files of the results: {error}"),
+                cx,
+            );
         }
     }
 
-    /// Shows the results of the latest search: one current definition opens
-    /// at once; other results, also none, replace the Navigation view's.
+    /// Opens a single current jump target or replaces the Navigation results.
     /// Nothing is shown if the document asked about was edited, saved under
     /// another name or closed while the results' files were read.
     fn show(
@@ -310,30 +543,173 @@ impl Navigation {
             return;
         }
         let query = answer.query;
-        if !answer.asked_about_current_text(cx.shell) {
-            let message = format!("{}: {}", query.title(), RequestError::Outdated);
-            cx.shell.output().append(&message, Tone::Warning);
-            cx.shell.set_status(message);
+        if !answer.is_current(&self.servers, cx.shell) {
+            self.report(query, &RequestError::Outdated.to_string(), cx);
             return;
         }
         let found = answer.found(places, looks, open);
-        if query == Query::Definition && found.len() == 1 && found[0].is_current(cx.shell) {
-            self.open(&found[0], query, cx.shell);
+        if matches!(
+            query,
+            Query::Definition | Query::Declaration | Query::TypeDefinition | Query::Implementations
+        ) && found.len() == 1
+            && found[0].is_current(cx.shell)
+        {
+            self.cancel_jump();
+            self.open(&found[0], query, None, cx.shell);
             return;
         }
         let summary = query.summary(found.len(), &answer.subject);
         cx.shell.set_status(&summary);
         let listed = !found.is_empty();
+        let base = found::common_folder(&answer.root, &found);
         *self.results.borrow_mut() = Results {
             query: Some(query),
             summary,
-            base: found::common_folder(&answer.root, &found),
+            base,
             found,
-            selected: None,
+            selected: (query == Query::WorkspaceSymbols && listed).then_some(0),
+            source: matches!(query, Query::WorkspaceSymbols | Query::CallHierarchy)
+                .then(|| Arc::new(answer)),
         };
-        if listed {
+        if listed && query != Query::WorkspaceSymbols {
             cx.shell.show_view(ViewId::literal(VIEW_LOCATIONS));
         }
+    }
+}
+
+fn invalid(error: serde_json::Error) -> String {
+    format!("the server sent an invalid answer ({error})")
+}
+
+fn decode_list<T: serde::de::DeserializeOwned>(value: Value) -> Result<Vec<T>, String> {
+    serde_json::from_value::<Option<Vec<T>>>(value)
+        .map(Option::unwrap_or_default)
+        .map_err(invalid)
+}
+
+/// Distinguishes an empty reply during server loading from a finished search.
+fn decode_reply<T>(
+    result: Result<crate::servers::Answered, RequestError>,
+    decode: impl FnOnce(Value) -> Result<Vec<T>, String>,
+) -> Result<Vec<T>, String> {
+    let result = result.map_err(|error| error.to_string())?;
+    let values = decode(result.value)?;
+    if let Some(name) = result.loading
+        && values.is_empty()
+    {
+        return Err(RequestError::Loading(name).to_string());
+    }
+    Ok(values)
+}
+
+/// Bounds follow-up requests when a cursor resolves to several call items.
+const MAX_CALL_ITEMS: usize = 8;
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Incoming,
+    Outgoing,
+}
+
+impl Direction {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Incoming => CallHierarchyIncomingCalls::METHOD,
+            Self::Outgoing => CallHierarchyOutgoingCalls::METHOD,
+        }
+    }
+
+    fn params(self, item: CallHierarchyItem) -> Value {
+        match self {
+            Self::Incoming => serde_json::to_value(CallHierarchyIncomingCallsParams {
+                item,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            }),
+            Self::Outgoing => serde_json::to_value(CallHierarchyOutgoingCallsParams {
+                item,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            }),
+        }
+        .expect("protocol parameters serialize")
+    }
+
+    /// Checks the raw reply for incomplete analysis before filtering and
+    /// limiting the rows of callers or callees.
+    fn places(
+        self,
+        result: Result<crate::servers::Answered, RequestError>,
+        limit: usize,
+    ) -> Result<Vec<Place>, String> {
+        fn place(item: CallHierarchyItem, kind: &str) -> Option<Place> {
+            Some(Place {
+                name: item.name,
+                kind: kind.into(),
+                path: path_of(&item.uri)?,
+                start: item.selection_range.start,
+            })
+        }
+
+        Ok(match self {
+            Self::Incoming => decode_reply(result, decode_list::<CallHierarchyIncomingCall>)?
+                .into_iter()
+                .filter_map(|call| place(call.from, "incoming call"))
+                .take(limit)
+                .collect(),
+            Self::Outgoing => decode_reply(result, decode_list::<CallHierarchyOutgoingCall>)?
+                .into_iter()
+                .filter_map(|call| place(call.to, "outgoing call"))
+                .take(limit)
+                .collect(),
+        })
+    }
+}
+
+/// Accumulates both directions for the same origin revision and server.
+struct CallSearch {
+    answer: Answer,
+    open: OpenDocuments,
+    remaining: VecDeque<(CallHierarchyItem, Direction)>,
+    incoming: Vec<Place>,
+    outgoing: Vec<Place>,
+}
+
+impl CallSearch {
+    fn new(answer: Answer, open: OpenDocuments, items: Vec<CallHierarchyItem>) -> Self {
+        let remaining = items
+            .into_iter()
+            .take(MAX_CALL_ITEMS)
+            .flat_map(|item| {
+                [
+                    (item.clone(), Direction::Incoming),
+                    (item, Direction::Outgoing),
+                ]
+            })
+            .collect();
+        Self {
+            answer,
+            open,
+            remaining,
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+        }
+    }
+
+    fn space(&self, direction: Direction) -> usize {
+        let used = match direction {
+            Direction::Incoming => self.incoming.len(),
+            Direction::Outgoing => self.outgoing.len(),
+        };
+        MAX_RESULTS / 2 - used
+    }
+
+    fn extend(&mut self, direction: Direction, places: Vec<Place>) {
+        match direction {
+            Direction::Incoming => &mut self.incoming,
+            Direction::Outgoing => &mut self.outgoing,
+        }
+        .extend(places);
     }
 }
 
@@ -348,12 +724,13 @@ struct Answer {
     document: DocumentId,
     origin: PathBuf,
     revision: u64,
+    generation: Option<u64>,
     /// The folder the server analyses, where listed paths start at most.
     root: PathBuf,
     encoding: Encoding,
 }
 
-/// What the open documents were when an answer arrived, by their paths.
+/// The text of open documents when the request was sent, by path.
 type OpenDocuments = HashMap<PathBuf, Seen>;
 
 /// A place as the server names it, with the path of its file URI.
@@ -365,20 +742,19 @@ struct Place {
 }
 
 impl Answer {
-    /// Whether the document asked about still has the text and path it had.
-    fn asked_about_current_text(&self, shell: &Shell) -> bool {
-        (shell.document(self.document))
-            .and_then(|document| document.provider.session())
-            .is_some_and(|session| {
-                session.revision() == self.revision && session.path() == self.origin
-            })
+    /// Whether the source still has the same path, revision and serving process.
+    fn is_current(&self, servers: &LanguageServers, shell: &Shell) -> bool {
+        self.generation == servers.generation(self.document)
+            && (shell.document(self.document))
+                .and_then(|document| document.provider.session())
+                .is_some_and(|session| {
+                    session.revision() == self.revision && session.path() == self.origin
+                })
     }
 
     /// The places in a server's answer, in the server's order, at most
     /// [`MAX_RESULTS`]. Places outside files are left out.
     fn places(&self, value: Value) -> Result<Vec<Place>, String> {
-        let invalid =
-            |error: serde_json::Error| format!("the server sent an invalid answer ({error})");
         let at = |name: &str, kind: &str, uri: &Uri, start: Position| {
             Some(Place {
                 name: name.to_owned(),
@@ -388,27 +764,38 @@ impl Answer {
             })
         };
         let subject = self.subject.as_str();
-        let mut places: Vec<Place> = match self.query {
-            Query::Definition => {
+        let places = match self.query {
+            Query::Definition
+            | Query::Declaration
+            | Query::TypeDefinition
+            | Query::Implementations => {
+                let kind = match self.query {
+                    Query::Declaration => "declaration",
+                    Query::TypeDefinition => "type definition",
+                    Query::Implementations => "implementation",
+                    _ => "definition",
+                };
                 match serde_json::from_value::<Option<GotoDefinitionResponse>>(value)
                     .map_err(invalid)?
                 {
                     None => Vec::new(),
                     Some(GotoDefinitionResponse::Scalar(location)) => {
-                        (at(subject, "definition", &location.uri, location.range.start))
+                        (at(subject, kind, &location.uri, location.range.start))
                             .into_iter()
                             .collect()
                     }
                     Some(GotoDefinitionResponse::Array(locations)) => (locations.iter())
                         .filter_map(|location| {
-                            at(subject, "definition", &location.uri, location.range.start)
+                            at(subject, kind, &location.uri, location.range.start)
                         })
+                        .take(MAX_RESULTS)
                         .collect(),
                     Some(GotoDefinitionResponse::Link(links)) => (links.iter())
                         .filter_map(|link| {
                             let start = link.target_selection_range.start;
-                            at(subject, "definition", &link.target_uri, start)
+                            at(subject, kind, &link.target_uri, start)
                         })
+                        .take(MAX_RESULTS)
                         .collect(),
                 }
             }
@@ -419,6 +806,7 @@ impl Answer {
                 .filter_map(|location| {
                     at(subject, "reference", &location.uri, location.range.start)
                 })
+                .take(MAX_RESULTS)
                 .collect(),
             Query::Symbols => {
                 match serde_json::from_value::<Option<DocumentSymbolResponse>>(value)
@@ -431,6 +819,7 @@ impl Answer {
                             let location = &symbol.location;
                             at(&symbol.name, &kind, &location.uri, location.range.start)
                         })
+                        .take(MAX_RESULTS)
                         .collect(),
                     Some(DocumentSymbolResponse::Nested(symbols)) => {
                         let mut places = Vec::new();
@@ -439,8 +828,43 @@ impl Answer {
                     }
                 }
             }
+            Query::WorkspaceSymbols => {
+                match serde_json::from_value::<Option<WorkspaceSymbolResponse>>(value)
+                    .map_err(invalid)?
+                {
+                    None => Vec::new(),
+                    Some(WorkspaceSymbolResponse::Flat(symbols)) => symbols
+                        .iter()
+                        .filter_map(|symbol| {
+                            let location = &symbol.location;
+                            at(
+                                &symbol.name,
+                                &format!("{:?}", symbol.kind),
+                                &location.uri,
+                                location.range.start,
+                            )
+                        })
+                        .take(MAX_RESULTS)
+                        .collect(),
+                    Some(WorkspaceSymbolResponse::Nested(symbols)) => symbols
+                        .iter()
+                        .filter_map(|symbol| {
+                            let OneOf::Left(location) = &symbol.location else {
+                                return None;
+                            };
+                            at(
+                                &symbol.name,
+                                &format!("{:?}", symbol.kind),
+                                &location.uri,
+                                location.range.start,
+                            )
+                        })
+                        .take(MAX_RESULTS)
+                        .collect(),
+                }
+            }
+            Query::CallHierarchy => unreachable!("call hierarchy uses multiple replies"),
         };
-        places.truncate(MAX_RESULTS);
         Ok(places)
     }
 
@@ -464,10 +888,8 @@ impl Answer {
             .collect()
     }
 
-    /// The results at `places`, each with its file's document identity as
-    /// the worker resolved it, and what that file was when the answer
-    /// arrived: one of the `open` documents, or closed with the digest the
-    /// worker read.
+    /// Associates each place with the worker's file identity and the known
+    /// text, either a recorded open revision or the digest read from disk.
     fn found(&self, places: Vec<Place>, looks: &Looks, open: &OpenDocuments) -> Vec<Found> {
         (places.into_iter())
             .filter_map(|place| {
@@ -514,33 +936,54 @@ pub(crate) fn active_session(shell: &Shell) -> Result<(DocumentId, DocumentSessi
 
 /// Why the active document cannot be asked anything now: it has no editing
 /// session or no server that is ready for it.
-pub(crate) fn available(servers: &LanguageServers, shell: &Shell) -> Result<(), String> {
+pub(crate) fn available(
+    servers: &LanguageServers,
+    shell: &Shell,
+    method: &str,
+) -> Result<(), String> {
     let (document, _) = active_session(shell).map_err(|error| error.to_string())?;
-    servers.check(document).map_err(|error| error.to_string())
+    servers
+        .check(document, method)
+        .map_err(|error| error.to_string())
 }
 
 impl DocumentObserver for Navigation {
     /// Places the cursor of a file opened for a result once its text has
     /// loaded, or says why it does not.
     fn documents_changed(&self, shell: &Shell) {
-        let loaded = (self.opening.borrow().as_ref())
-            .and_then(|(found, _)| Loaded::find(shell, &found.file));
+        let loaded =
+            (self.opening.borrow().as_ref()).and_then(|jump| Loaded::find(shell, &jump.found.file));
         let Some(loaded) = loaded else {
             return;
         };
-        let (found, query) = self.opening.take().expect("checked above");
-        let point = found
+        let jump = self.opening.take().expect("checked above");
+        let point = jump
+            .found
             .matches(&loaded.text)
-            .then(|| found.point_in(&loaded.text));
-        let (file, refusal) = (found.file.clone(), outdated(&found, query));
-        // The observer cannot change the shell, so the next turn moves the
-        // cursor, after checking that the document did not change meanwhile.
+            .then(|| jump.found.point_in(&loaded.text));
+        let (file, refusal) = (jump.found.file.clone(), outdated(&jump.found, jump.query));
+        let sequence = jump.sequence;
+        let source = jump.source.clone();
+        // The observer cannot move the cursor. Recheck the pending jump,
+        // its origin if tracked, and the target when the inbox delivers it.
         let posted = self.inbox.try_post(Box::new(move |cx| {
+            let Some(navigation) = cx.services.get::<Navigation>() else {
+                return;
+            };
+            if sequence != navigation.jump_sequence.get() {
+                return;
+            }
+            if let Some(source) = source
+                && !source.is_current(&navigation.servers, cx.shell)
+            {
+                cx.shell.set_status(outdated_search(source.query));
+                return;
+            }
             reveal(cx.shell, &loaded, &file, point, &refusal)
         }));
         // A full inbox leaves the result waiting for a later turn.
         if posted.is_err() {
-            *self.opening.borrow_mut() = Some((found, query));
+            *self.opening.borrow_mut() = Some(jump);
         }
     }
 }
@@ -572,16 +1015,25 @@ fn outdated(found: &Found, query: Query) -> String {
     )
 }
 
+/// Why the source search must be run again before opening its results.
+fn outdated_search(query: Query) -> String {
+    format!("The search is outdated. Run {} again.", query.title())
+}
+
 /// Lists the latest results; selecting one opens its place.
 pub(crate) struct LocationsView(pub(crate) Rc<Navigation>);
 
 impl ViewProvider for LocationsView {
     fn content(&self, shell: &Shell) -> ViewContent {
         let results = self.0.results.borrow();
+        let current = results
+            .source
+            .as_ref()
+            .is_none_or(|answer| answer.is_current(&self.0.servers, shell));
         let rows: Vec<TableRow> = (results.found.iter())
             .map(|found| {
                 let mut location = found.location(shell, &results.base);
-                let tone = if found.is_current(shell) {
+                let tone = if current && found.is_current(shell) {
                     Tone::Normal
                 } else {
                     location.push_str(" (outdated)");
@@ -605,7 +1057,15 @@ impl ViewProvider for LocationsView {
             ],
             rows: Rc::new(rows),
             selected: results.selected,
-            filter: None,
+            filter: self
+                .0
+                .workspace
+                .borrow()
+                .as_ref()
+                .map(|search| FilterModel {
+                    text: search.text.clone(),
+                    placeholder: "Symbol name · Enter opens selected result".into(),
+                }),
             summary: if results.query.is_none() {
                 "Use Go to Definition, Find References or Document Symbols on a source file.".into()
             } else {
@@ -615,20 +1075,45 @@ impl ViewProvider for LocationsView {
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let ViewEvent::RowSelect(row) = event else {
-            return Ok(());
+        let row = match event {
+            ViewEvent::FilterChanged(text) => return self.0.search_workspace(text, cx),
+            ViewEvent::InputSubmitted(text) => {
+                if self
+                    .0
+                    .workspace
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|search| search.text != text)
+                {
+                    return Ok(());
+                }
+                let Some(row) = self.0.results.borrow().selected else {
+                    return Ok(());
+                };
+                row
+            }
+            ViewEvent::RowSelect(row) => row,
+            _ => return Ok(()),
         };
         let mut results = self.0.results.borrow_mut();
         let Some(found) = results.found.get(row).cloned() else {
             return Ok(());
         };
+        self.0.cancel_jump();
         results.selected = Some(row);
         let query = results.query.unwrap_or(Query::References);
+        let source = results.source.clone();
         drop(results);
+        if source
+            .as_ref()
+            .is_some_and(|answer| !answer.is_current(&self.0.servers, cx.shell))
+        {
+            return Err(CommandError::failed(outdated_search(query)));
+        }
         if !found.is_current(cx.shell) {
             return Err(CommandError::failed(outdated(&found, query)));
         }
-        self.0.open(&found, query, cx.shell);
+        self.0.open(&found, query, source, cx.shell);
         Ok(())
     }
 }
@@ -638,13 +1123,11 @@ mod tests {
     use std::{fs, time::Instant};
 
     use retrowork_editor::{COMMAND_SAVE_AS, DOCUMENT_SOURCE, EditorModule};
+    use retrowork_platform::document_file;
     use retrowork_platform::{
         CommandId, DocumentKind, Platform, ViewTarget, core::COMMAND_CLEAR_OUTPUT,
         document_session::SourceEvent,
     };
-    use std::sync::Arc;
-
-    use retrowork_platform::document_file;
     use ropey::Rope;
     use serde_json::json;
 
@@ -753,6 +1236,7 @@ mod tests {
             document: id,
             origin: main.to_path_buf(),
             revision,
+            generation: None,
             root: main.parent().unwrap().to_path_buf(),
             encoding: Encoding::Utf16,
         };
@@ -840,6 +1324,7 @@ mod tests {
             root: origin.parent().unwrap().to_path_buf(),
             origin,
             revision,
+            generation: None,
             encoding: Encoding::Utf16,
         };
         platform
@@ -847,8 +1332,10 @@ mod tests {
             .inbox()
             .try_post(Box::new(move |cx| {
                 let navigation = cx.services.get::<Navigation>().unwrap();
+                let open = answer.open_documents(&navigation.servers, cx.shell);
                 navigation.answer(
                     answer,
+                    open,
                     Ok(crate::servers::Answered {
                         value,
                         loading: None,

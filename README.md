@@ -230,12 +230,21 @@ bounded and starts fresh when the server restarts.
 
 In Rust files of Cargo projects, rust-analyzer's errors and warnings are
 underlined in the editor and listed in *Problems* with the build's. The Go
-menu has Go to Definition (`F12`), Find References (`Shift+F12`) and Document
-Symbols (`Ctrl+Shift+O`) for the symbol at the cursor. A single definition
-opens at once, also in another package or project; other results are listed
-in *Navigation*, where selecting one opens the file at that place. A result
-whose file was edited since it was found is marked outdated and does not
-open. rust-analyzer analyses with the features, target triple and environment
+menu offers Go to Definition (`F12`), Go to Declaration, Go to Type
+Definition, Go to Implementations, Show Call Hierarchy, Find References
+(`Shift+F12`) and Document Symbols (`Ctrl+Shift+O`). A single definition,
+declaration, type or implementation opens at once. Other results appear in
+*Navigation*, where clicking a row jumps to its source. The call hierarchy
+lists direct callers and callees.
+
+From an open Rust source, Go to Symbol in Workspace (`Ctrl+T`) focuses a
+search field in *Navigation*. Type a name to search the workspace served by
+that file's language server. Click a match or press Enter to open the
+selected result. Searches list up to 1000 locations. Go and Code commands
+that require a server are disabled with a reason when the server does not
+advertise their method. If a result has gone outdated, run the search again.
+
+rust-analyzer analyses with the features, target triple and environment
 of the workspace project's active build configuration or Cargo defaults for
 a workspace opened only through files. Switching to a configuration with
 different analysis settings restarts the shared server, which

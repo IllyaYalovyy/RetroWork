@@ -133,6 +133,9 @@ pub enum RequestError {
     /// Too many requests are waiting, or the server is not reading.
     #[error("{0} is busy; try again")]
     Busy(String),
+    /// The server did not advertise the requested method.
+    #[error("{name} does not advertise support for {method}")]
+    Unsupported { name: String, method: String },
     /// The document changed, moved or closed before the answer arrived, so the
     /// answer describes text that no longer exists. Also returned at once when
     /// the document has edits its server does not accept.
@@ -240,6 +243,7 @@ struct Server {
     trace: VecDeque<String>,
     stderr: Vec<String>,
     accepts: Accepts,
+    capabilities: lsp_types::ServerCapabilities,
     /// How the current process counts columns.
     encoding: Encoding,
     restarts: u32,
@@ -248,6 +252,87 @@ struct Server {
 }
 
 impl Server {
+    /// Checks the static capabilities for commands the workbench provides.
+    /// Other methods, including adapter requests, keep their own policy.
+    fn check_method(&self, method: &str) -> Result<(), RequestError> {
+        use lsp_types::{request::*, *};
+
+        let caps = &self.capabilities;
+        let supported = match method {
+            GotoDefinition::METHOD => matches!(
+                caps.definition_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            GotoDeclaration::METHOD => matches!(
+                caps.declaration_provider,
+                Some(
+                    DeclarationCapability::Simple(true)
+                        | DeclarationCapability::Options(_)
+                        | DeclarationCapability::RegistrationOptions(_)
+                )
+            ),
+            GotoTypeDefinition::METHOD => matches!(
+                caps.type_definition_provider,
+                Some(
+                    TypeDefinitionProviderCapability::Simple(true)
+                        | TypeDefinitionProviderCapability::Options(_)
+                )
+            ),
+            GotoImplementation::METHOD => matches!(
+                caps.implementation_provider,
+                Some(
+                    ImplementationProviderCapability::Simple(true)
+                        | ImplementationProviderCapability::Options(_)
+                )
+            ),
+            CallHierarchyPrepare::METHOD
+            | CallHierarchyIncomingCalls::METHOD
+            | CallHierarchyOutgoingCalls::METHOD => matches!(
+                caps.call_hierarchy_provider,
+                Some(
+                    CallHierarchyServerCapability::Simple(true)
+                        | CallHierarchyServerCapability::Options(_)
+                )
+            ),
+            WorkspaceSymbolRequest::METHOD => matches!(
+                caps.workspace_symbol_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            References::METHOD => matches!(
+                caps.references_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            DocumentSymbolRequest::METHOD => matches!(
+                caps.document_symbol_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            Completion::METHOD => caps.completion_provider.is_some(),
+            SignatureHelpRequest::METHOD => caps.signature_help_provider.is_some(),
+            HoverRequest::METHOD => matches!(
+                caps.hover_provider,
+                Some(HoverProviderCapability::Simple(true) | HoverProviderCapability::Options(_))
+            ),
+            Rename::METHOD => matches!(
+                caps.rename_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            CodeActionRequest::METHOD => matches!(
+                caps.code_action_provider,
+                Some(
+                    CodeActionProviderCapability::Simple(true)
+                        | CodeActionProviderCapability::Options(_)
+                )
+            ),
+            _ => true,
+        };
+        supported
+            .then_some(())
+            .ok_or_else(|| RequestError::Unsupported {
+                name: self.spec.name.clone(),
+                method: method.to_owned(),
+            })
+    }
+
     /// Queues `message`, telling the user once if the server is not reading.
     /// A closing connection refuses silently; its end is reported separately.
     fn send(&mut self, message: Outgoing, output: &OutputLog) -> bool {
@@ -674,6 +759,19 @@ impl LanguageServers {
         reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
     ) -> Result<RequestHandle, RequestError> {
         self.documents_changed(shell);
+        self.request_synced(shell, document, method, params, reply)
+    }
+
+    /// Queues a request when the caller already synchronized documents to
+    /// capture the text known to the server on this turn.
+    pub(crate) fn request_synced(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+        method: &str,
+        params: impl FnOnce(TextDocumentIdentifier) -> Value,
+        reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
+    ) -> Result<RequestHandle, RequestError> {
         let session = session_of(shell, document).ok_or(RequestError::NotServed)?;
         let mut state = self.state.borrow_mut();
         let id = next_request(&mut state);
@@ -697,6 +795,7 @@ impl LanguageServers {
         if server.state != ServerState::Ready {
             return Err(server.not_ready());
         }
+        server.check_method(method)?;
         let revision = session.revision();
         if tracked.revision != revision && !server.accepts.changes {
             // The server only knows the text the document was opened with.
@@ -741,7 +840,7 @@ impl LanguageServers {
 
     /// Why a request about `document` would be refused now. Busy servers
     /// and edits not yet sent are not judged.
-    pub(crate) fn check(&self, document: DocumentId) -> Result<(), RequestError> {
+    pub(crate) fn check(&self, document: DocumentId, method: &str) -> Result<(), RequestError> {
         let state = self.state.borrow();
         let tracked = state
             .documents
@@ -753,7 +852,7 @@ impl LanguageServers {
             .filter(|server| !server.retiring)
             .ok_or_else(|| unrouted(&state.roots, tracked.candidate.as_ref()))?;
         match server.state {
-            ServerState::Ready if server.accepts.opens => Ok(()),
+            ServerState::Ready if server.accepts.opens => server.check_method(method),
             ServerState::Ready => Err(RequestError::NotServed),
             _ => Err(server.not_ready()),
         }
@@ -856,6 +955,14 @@ impl LanguageServers {
         let state = self.state.borrow();
         let tracked = state.documents.get(&document)?;
         Some(state.servers.get(tracked.server?)?.root.clone())
+    }
+
+    /// The ready process currently serving this document, if any.
+    pub(crate) fn generation(&self, document: DocumentId) -> Option<u64> {
+        let state = self.state.borrow();
+        let tracked = state.documents.get(&document)?;
+        let server = state.servers.get(tracked.server?)?;
+        (server.state == ServerState::Ready && !server.retiring).then_some(server.generation)
     }
 
     /// How the server of `document` counts columns.
@@ -1409,6 +1516,7 @@ impl LanguageServers {
             trace: VecDeque::new(),
             stderr: Vec::new(),
             accepts: Accepts::default(),
+            capabilities: Default::default(),
             encoding: Encoding::default(),
             restarts: 0,
             jam_reported: false,
@@ -1542,6 +1650,7 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     server.state = ServerState::Starting;
     server.options = (server.spec.initialization_options)(&server.root);
     server.accepts = Accepts::default();
+    server.capabilities = Default::default();
     server.encoding = Encoding::default();
     server.jam_reported = false;
     let Some(root_uri) = file_uri(&server.root) else {
@@ -1656,6 +1765,7 @@ fn answer(
                     server.accepts = Accepts::from_capabilities(&result);
                     server.encoding =
                         Encoding::chosen(result.capabilities.position_encoding.as_ref());
+                    server.capabilities = result.capabilities;
                     server.state = ServerState::Ready;
                     let initialized =
                         Notification::new(Initialized::METHOD.into(), InitializedParams {});
@@ -1799,6 +1909,21 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                     dynamic_registration: Some(false),
                     link_support: Some(true),
                 }),
+                declaration: Some(GotoCapability {
+                    dynamic_registration: Some(false),
+                    link_support: Some(true),
+                }),
+                type_definition: Some(GotoCapability {
+                    dynamic_registration: Some(false),
+                    link_support: Some(true),
+                }),
+                implementation: Some(GotoCapability {
+                    dynamic_registration: Some(false),
+                    link_support: Some(true),
+                }),
+                call_hierarchy: Some(lsp_types::CallHierarchyClientCapabilities {
+                    dynamic_registration: Some(false),
+                }),
                 references: Some(ReferenceClientCapabilities {
                     dynamic_registration: Some(false),
                 }),
@@ -1854,6 +1979,10 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                 ..TextDocumentClientCapabilities::default()
             }),
             workspace: Some(WorkspaceClientCapabilities {
+                symbol: Some(lsp_types::WorkspaceSymbolClientCapabilities {
+                    dynamic_registration: Some(false),
+                    ..Default::default()
+                }),
                 workspace_edit: Some(WorkspaceEditClientCapabilities {
                     document_changes: Some(true),
                     ..WorkspaceEditClientCapabilities::default()

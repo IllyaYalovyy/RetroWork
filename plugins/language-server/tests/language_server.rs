@@ -13,16 +13,18 @@ use std::{
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
-    COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
-    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_RESTART_SERVER, COMMAND_SIGNATURE,
-    COMMAND_SYMBOLS, COMMAND_UNDO_EDIT, LanguageServerModule, LanguageServers, MAX_DIAGNOSTICS,
-    MAX_PENDING_REQUESTS, RequestError, RequestHandle, ServerSpec, ServerState, VIEW_ASSIST,
-    VIEW_LOCATIONS, VIEW_SERVERS, WorkspaceRoot,
+    COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
+    COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_REFERENCES,
+    COMMAND_RENAME, COMMAND_RESTART, COMMAND_RESTART_SERVER, COMMAND_SIGNATURE, COMMAND_SYMBOLS,
+    COMMAND_TYPE_DEFINITION, COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS, LanguageServerModule,
+    LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS, RequestError,
+    RequestHandle, ServerSpec, ServerState, VIEW_ASSIST, VIEW_LOCATIONS, VIEW_SERVERS,
+    WorkspaceRoot,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind,
-    FocusTarget, Module, ModuleManifest, Platform, TableModel, TextPoint, ViewContent, ViewEvent,
-    ViewId, ViewTarget,
+    FocusTarget, MenuId, Module, ModuleManifest, Platform, TableModel, TextPoint, ViewContent,
+    ViewEvent, ViewId, ViewTarget,
     core::COMMAND_CLEAR_OUTPUT,
     document_session::{DocumentSession, SourceEvent},
     task::Cancellation,
@@ -1384,6 +1386,591 @@ fn select_location(platform: &mut Platform, row: usize) -> Result<(), String> {
 fn platform_with_flags(project: &Project, flags: &[String]) -> Platform {
     let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
     project.platform(&flags)
+}
+
+/// Sends text typed into the Navigation filter.
+fn symbol_filter(platform: &mut Platform, text: &str) {
+    platform
+        .view_event(
+            &ViewTarget::View(ViewId::literal(VIEW_LOCATIONS)),
+            ViewEvent::FilterChanged(text.into()),
+        )
+        .unwrap();
+}
+
+#[test]
+fn declaration_type_and_implementation_reuse_navigation_jumps() {
+    let project = Project::new();
+    let uri = project.uri("main.fake");
+    let answers = json!({
+        "textDocument/declaration": { "uri": uri, "range": range(0, 1) },
+        "textDocument/typeDefinition": [{
+            "targetUri": uri, "targetRange": range(0, 0), "targetSelectionRange": range(0, 2)
+        }],
+        "textDocument/implementation": [
+            { "uri": uri, "range": range(0, 0) },
+            { "uri": uri, "range": range(0, 1) }
+        ],
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+    for (command, method, point) in [
+        (
+            COMMAND_DECLARATION,
+            "textDocument/declaration",
+            TextPoint::new(1, 2),
+        ),
+        (
+            COMMAND_TYPE_DEFINITION,
+            "textDocument/typeDefinition",
+            TextPoint::new(1, 3),
+        ),
+    ] {
+        platform
+            .execute(&CommandId::literal(command), None)
+            .unwrap();
+        settle(&mut platform, method, |platform| {
+            revealed(platform, id) == Some(point)
+        });
+        assert_eq!(
+            project.received_of(method)[0]["params"]["textDocument"]["uri"],
+            uri
+        );
+    }
+    platform
+        .execute(&CommandId::literal(COMMAND_IMPLEMENTATIONS), None)
+        .unwrap();
+    settle(
+        &mut platform,
+        "both implementations are listed",
+        |platform| locations(platform).rows.len() == 2,
+    );
+    assert_eq!(project.received_of("textDocument/implementation").len(), 1);
+    assert_eq!(
+        rows(&locations(&platform)),
+        [
+            "one | implementation | main.fake:1:1",
+            "one | implementation | main.fake:1:2",
+        ]
+    );
+    select_location(&mut platform, 0).unwrap();
+    assert_eq!(revealed(&platform, id), Some(TextPoint::new(1, 1)));
+    edit(&mut platform, id, "edited");
+    assert!(
+        select_location(&mut platform, 1)
+            .unwrap_err()
+            .contains("Go to Implementations again")
+    );
+}
+
+fn call_item(project: &Project, name: &str, character: u32) -> Value {
+    json!({
+        "name": name, "kind": 12, "uri": project.uri("main.fake"),
+        "range": range(0, 0), "selectionRange": range(0, character),
+        "data": {"opaque": name},
+    })
+}
+
+#[test]
+fn call_hierarchy_discards_an_interrupted_chain_and_retries_both_directions() {
+    let project = Project::new();
+    let relay = project.file("relay.fake");
+    fs::write(&relay, "relay").unwrap();
+    let item = |name, character| call_item(&project, name, character);
+    let prepared = item("one", 0);
+    let answers = json!({
+        "textDocument/prepareCallHierarchy": [prepared],
+        "callHierarchy/incomingCalls": [{ "from": item("caller", 1), "fromRanges": [range(0, 0)] }],
+        "callHierarchy/outgoingCalls": [{ "to": item("callee", 2), "fromRanges": [range(0, 0)] }],
+    });
+    let mut flags = answering(&project, &answers);
+    flags.push("--defer-answers".into());
+    let mut platform = platform_with_flags(&project, &flags);
+    let origin = open_ready(&mut platform, &project);
+    open(&mut platform, &relay);
+    settle(&mut platform, "the relay loads", |platform| {
+        platform
+            .shell()
+            .active_document()
+            .and_then(|doc| doc.provider.session())
+            .is_some_and(|session| session.path() == relay)
+    });
+    let relay = platform.shell().active_document().unwrap().id;
+    platform.activate_document(origin);
+    let command = CommandId::literal(COMMAND_CALL_HIERARCHY);
+    let incoming = "callHierarchy/incomingCalls";
+    let outgoing = "callHierarchy/outgoingCalls";
+    let prepare = "textDocument/prepareCallHierarchy";
+    let wait_for = |platform: &mut Platform, method, count| {
+        settle_log(platform, &project, method, |log| {
+            log.iter().filter(|item| item["method"] == method).count() >= count
+        });
+    };
+    platform.execute(&command, None).unwrap();
+    wait_for(&mut platform, prepare, 1);
+    edit(&mut platform, relay, "release prepare");
+    wait_for(&mut platform, incoming, 1);
+    edit(&mut platform, origin, "changed");
+    settle(
+        &mut platform,
+        "the interrupted hierarchy is rejected",
+        |platform| {
+            platform
+                .shell()
+                .status()
+                .contains("document changed before")
+        },
+    );
+    assert!(project.received_of(outgoing).is_empty());
+    assert!(locations(&platform).rows.is_empty());
+
+    platform.execute(&command, None).unwrap();
+    wait_for(&mut platform, prepare, 2);
+    edit(&mut platform, relay, "release retry prepare");
+    wait_for(&mut platform, incoming, 2);
+    edit(&mut platform, relay, "release incoming");
+    wait_for(&mut platform, outgoing, 1);
+    assert!(locations(&platform).rows.is_empty());
+    edit(&mut platform, relay, "release outgoing");
+    settle(&mut platform, "both directions are listed", |platform| {
+        locations(platform).rows.len() == 2
+    });
+    for request in [
+        &project.received_of(incoming)[1],
+        &project.received_of(outgoing)[0],
+    ] {
+        assert_eq!(request["params"]["item"], prepared);
+    }
+    assert_eq!(
+        rows(&locations(&platform)),
+        [
+            "caller | incoming call | main.fake:1:2",
+            "callee | outgoing call | main.fake:1:3",
+        ]
+    );
+    select_location(&mut platform, 1).unwrap();
+    assert_eq!(revealed(&platform, origin), Some(TextPoint::new(1, 3)));
+}
+
+#[test]
+fn call_hierarchy_refuses_an_empty_direction_during_indexing_and_retries_when_ready() {
+    for incoming_empty in [true, false] {
+        let project = Project::new();
+        let incoming =
+            json!([{ "from": call_item(&project, "caller", 1), "fromRanges": [range(0, 0)] }]);
+        let outgoing =
+            json!([{ "to": call_item(&project, "callee", 2), "fromRanges": [range(0, 0)] }]);
+        let answers = json!({
+            "textDocument/prepareCallHierarchy": [call_item(&project, "one", 0)],
+            "callHierarchy/incomingCalls": if incoming_empty { json!([]) } else { incoming },
+            "callHierarchy/outgoingCalls": if incoming_empty { outgoing } else { json!([]) },
+        });
+        let mut flags = answering(&project, &answers);
+        flags.extend(["--progress-until".into(), "loaded".into()]);
+        let mut platform = platform_with_flags(&project, &flags);
+        let id = open_ready(&mut platform, &project);
+        let status_is = |platform: &Platform, expected| {
+            platform
+                .contributions()
+                .status_items(platform.shell())
+                .any(|status| status == expected)
+        };
+        settle(&mut platform, "the fake is indexing", |platform| {
+            status_is(platform, "project: Indexing 42% · workspace crates")
+        });
+
+        execute(&mut platform, COMMAND_CALL_HIERARCHY);
+        let warning = format!(
+            "Show Call Hierarchy: {}",
+            RequestError::Loading("fake".into())
+        );
+        settle(
+            &mut platform,
+            "the incomplete hierarchy warning",
+            |platform| platform.shell().status() == warning,
+        );
+        assert!(output(&platform).contains(&warning));
+        assert!(locations(&platform).rows.is_empty());
+        let outgoing_sent = usize::from(!incoming_empty);
+        assert_eq!(
+            project.received_of("callHierarchy/outgoingCalls").len(),
+            outgoing_sent
+        );
+
+        fs::write(project.file("loaded"), "").unwrap();
+        // Wake the server so it ends progress before the retry is queued.
+        edit(&mut platform, id, "two");
+        settle(
+            &mut platform,
+            "the fake has finished indexing",
+            |platform| status_is(platform, "project: Analysis ready"),
+        );
+        execute(&mut platform, COMMAND_CALL_HIERARCHY);
+        settle(
+            &mut platform,
+            "the available direction is listed",
+            |platform| locations(platform).rows.len() == 1,
+        );
+        let expected = if incoming_empty {
+            "callee | outgoing call | main.fake:1:3"
+        } else {
+            "caller | incoming call | main.fake:1:2"
+        };
+        assert_eq!(rows(&locations(&platform)), [expected]);
+        assert_eq!(
+            project.received_of("callHierarchy/outgoingCalls").len(),
+            outgoing_sent + 1
+        );
+    }
+}
+
+#[test]
+fn call_hierarchy_does_not_treat_a_full_direction_as_an_empty_reply() {
+    let project = Project::new();
+    let incoming = json!({ "from": call_item(&project, "caller", 1), "fromRanges": [range(0, 0)] });
+    let answers = json!({
+        "textDocument/prepareCallHierarchy": [call_item(&project, "one", 0), call_item(&project, "two", 1)],
+        "callHierarchy/incomingCalls": vec![incoming; MAX_RESULTS / 2],
+        "callHierarchy/outgoingCalls": [{ "to": call_item(&project, "callee", 2), "fromRanges": [range(0, 0)] }],
+    });
+    let mut flags = answering(&project, &answers);
+    flags.extend(["--progress-until".into(), "loaded".into()]);
+    let mut platform = platform_with_flags(&project, &flags);
+    open_ready(&mut platform, &project);
+    settle(&mut platform, "the fake is indexing", |platform| {
+        platform
+            .contributions()
+            .status_items(platform.shell())
+            .any(|status| status == "project: Indexing 42% · workspace crates")
+    });
+
+    execute(&mut platform, COMMAND_CALL_HIERARCHY);
+    settle(
+        &mut platform,
+        "the bounded hierarchy or an incomplete warning",
+        |platform| {
+            locations(platform).rows.len() == MAX_RESULTS / 2 + 2
+                || platform
+                    .shell()
+                    .status()
+                    .contains("results may be incomplete")
+        },
+    );
+    let rows = rows(&locations(&platform));
+    assert_eq!(
+        rows.len(),
+        MAX_RESULTS / 2 + 2,
+        "{}",
+        platform.shell().status()
+    );
+    assert_eq!(
+        &rows[MAX_RESULTS / 2..],
+        [
+            "callee | outgoing call | main.fake:1:3",
+            "callee | outgoing call | main.fake:1:3",
+        ]
+    );
+    assert_eq!(project.received_of("callHierarchy/incomingCalls").len(), 2);
+    assert_eq!(project.received_of("callHierarchy/outgoingCalls").len(), 2);
+}
+
+#[test]
+fn workspace_symbols_cancel_the_previous_query_and_cap_locations_before_opening() {
+    let project = Project::new();
+    let relay = project.file("relay.fake");
+    fs::write(&relay, "relay").unwrap();
+    let symbol = json!({
+        "name": "symbol", "kind": 12,
+        "location": {"uri": project.uri("main.fake"), "range": range(0, 2)}
+    });
+    let mut symbols = vec![symbol; MAX_RESULTS + 1];
+    symbols.insert(
+        0,
+        json!({
+            "name": "unresolved", "kind": 12, "location": {"uri": project.uri("main.fake")}
+        }),
+    );
+    let answers = json!({"workspace/symbol": symbols});
+    let mut flags = answering(&project, &answers);
+    flags.push("--defer-answers".into());
+    let mut platform = platform_with_flags(&project, &flags);
+    let id = open_ready(&mut platform, &project);
+    let view = ViewId::literal(VIEW_LOCATIONS);
+    platform
+        .execute(&CommandId::literal(COMMAND_WORKSPACE_SYMBOLS), None)
+        .unwrap();
+    assert_eq!(
+        platform.shell_mut().take_focus_request(),
+        Some(FocusTarget::ViewInput(view.clone()))
+    );
+    symbol_filter(&mut platform, "sym");
+    symbol_filter(&mut platform, "symbol");
+    assert!(locations(&platform).rows.is_empty());
+    settle_log(&mut platform, &project, "both workspace requests", |log| {
+        log.iter()
+            .filter(|item| item["method"] == "workspace/symbol")
+            .count()
+            == 2
+    });
+    let requests = project.received_of("workspace/symbol");
+    assert_eq!(requests[0]["params"], json!({"query": "sym"}));
+    assert_eq!(requests[1]["params"], json!({"query": "symbol"}));
+    assert_eq!(
+        project.received_of("$/cancelRequest")[0]["params"]["id"],
+        requests[0]["id"]
+    );
+    // Opening a second source flushes both fake replies, including the cancelled one.
+    open(&mut platform, &relay);
+    settle(
+        &mut platform,
+        "only the current query is shown",
+        |platform| {
+            locations(platform).summary == format!("{MAX_RESULTS} symbols matching `symbol`")
+        },
+    );
+    assert_eq!(locations(&platform).rows.len(), MAX_RESULTS);
+    assert_eq!(
+        rows(&locations(&platform))[0],
+        "symbol | Function | main.fake:1:3"
+    );
+    platform
+        .view_event(
+            &ViewTarget::View(view),
+            ViewEvent::InputSubmitted("symbol".into()),
+        )
+        .unwrap();
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(revealed(&platform, id), Some(TextPoint::new(1, 3)));
+    edit(&mut platform, id, "changed");
+    assert!(
+        select_location(&mut platform, 0)
+            .unwrap_err()
+            .contains("outdated")
+    );
+    symbol_filter(&mut platform, " ");
+    assert!(locations(&platform).rows.is_empty());
+    assert_eq!(project.received_of("workspace/symbol").len(), 2);
+}
+
+/// A caller whose source starts closed and whose name is on the second line.
+fn closed_caller(project: &Project) -> Value {
+    fs::write(project.file("lib.fake"), "first\nsecond\n").unwrap();
+    let mut caller = call_item(project, "symbol", 0);
+    caller["uri"] = json!(project.uri("lib.fake"));
+    caller["range"] = range(1, 0);
+    caller["selectionRange"] = range(1, 2);
+    caller
+}
+
+#[test]
+fn a_retained_caller_can_open_after_a_single_definition_jump() {
+    let project = Project::new();
+    let answers = json!({
+        "textDocument/prepareCallHierarchy": [call_item(&project, "one", 0)],
+        "callHierarchy/incomingCalls": [{ "from": closed_caller(&project), "fromRanges": [range(1, 2)] }],
+        "callHierarchy/outgoingCalls": [],
+        "textDocument/definition": { "uri": project.uri("main.fake"), "range": range(0, 1) }
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let origin = open_ready(&mut platform, &project);
+    execute(&mut platform, COMMAND_CALL_HIERARCHY);
+    let caller = ["symbol | incoming call | lib.fake:2"];
+    settle(&mut platform, "the caller is listed", |platform| {
+        rows(&locations(platform)) == caller
+    });
+
+    execute(&mut platform, COMMAND_DEFINITION);
+    settle(&mut platform, "the definition opens directly", |platform| {
+        revealed(platform, origin) == Some(TextPoint::new(1, 2))
+    });
+    assert_eq!(rows(&locations(&platform)), caller);
+    assert_eq!(platform.shell().documents().len(), 1);
+
+    select_location(&mut platform, 0).unwrap();
+    let target = platform.shell().active_document().unwrap();
+    assert_eq!(target.resource, project.file("lib.fake").to_str().unwrap());
+    let target = target.id;
+    settle(
+        &mut platform,
+        "the retained caller moves the cursor",
+        |platform| revealed(platform, target) == Some(TextPoint::new(2, 3)),
+    );
+}
+
+#[test]
+fn queued_workspace_and_call_jumps_recheck_the_search_after_the_target_loads() {
+    for command in [COMMAND_WORKSPACE_SYMBOLS, COMMAND_CALL_HIERARCHY] {
+        let project = Project::new();
+        let caller = closed_caller(&project);
+        let answers = json!({
+            "workspace/symbol": [{
+                "name": "symbol", "kind": 12,
+                "location": {"uri": project.uri("lib.fake"), "range": range(1, 2)}
+            }, {
+                "name": "open", "kind": 12,
+                "location": {"uri": project.uri("main.fake"), "range": range(0, 1)}
+            }],
+            "textDocument/prepareCallHierarchy": [call_item(&project, "one", 0)],
+            "callHierarchy/incomingCalls": [
+                { "from": caller, "fromRanges": [range(1, 2)] },
+                { "from": call_item(&project, "open", 1), "fromRanges": [range(0, 1)] }
+            ],
+            "callHierarchy/outgoingCalls": [],
+        });
+        let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+        let origin = open_ready(&mut platform, &project);
+        let search = |platform: &mut Platform| {
+            platform.activate_document(origin);
+            execute(platform, command);
+            if command == COMMAND_WORKSPACE_SYMBOLS {
+                symbol_filter(platform, "symbol");
+            }
+            settle(platform, "the closed-file result is listed", |platform| {
+                let table = locations(platform);
+                platform.shell().status() == table.summary
+                    && table.rows.len() == 2
+                    && table.rows[0].cells[2] == "lib.fake:2"
+            });
+        };
+        let load_target = |platform: &mut Platform| {
+            select_location(platform, 0).unwrap();
+            let target = platform.shell().active_document().unwrap().id;
+            assert_ne!(target, origin);
+            settle(platform, "the target loads", |platform| {
+                session(platform, target).is_some()
+            });
+            // End a turn without pumping again. This ensures the observer
+            // queued the reveal even if selection itself installed the text.
+            platform.activate_document(target);
+            assert_eq!(revealed(platform, target), None);
+            target
+        };
+
+        search(&mut platform);
+        let target = load_target(&mut platform);
+        edit(&mut platform, origin, "changed");
+        assert!(platform.pump() > 0);
+        assert_eq!(revealed(&platform, target), None, "{command}");
+        let title = if command == COMMAND_WORKSPACE_SYMBOLS {
+            "Go to Symbol in Workspace"
+        } else {
+            "Show Call Hierarchy"
+        };
+        assert_eq!(
+            platform.shell().status(),
+            format!("The search is outdated. Run {title} again.")
+        );
+        platform.close_document(target);
+
+        search(&mut platform);
+        let target = load_target(&mut platform);
+        platform.activate_document(origin);
+        execute(&mut platform, COMMAND_WORKSPACE_SYMBOLS);
+        assert!(platform.pump() > 0);
+        assert_eq!(revealed(&platform, target), None, "superseded {command}");
+        platform.close_document(target);
+
+        search(&mut platform);
+        let target = load_target(&mut platform);
+        select_location(&mut platform, 1).unwrap();
+        let second_point = Some(TextPoint::new(1, 2));
+        assert_eq!(revealed(&platform, origin), second_point);
+        assert!(platform.pump() > 0);
+        assert_eq!(platform.shell().active_document().unwrap().id, origin);
+        assert_eq!(revealed(&platform, origin), second_point);
+        assert_eq!(
+            revealed(&platform, target),
+            None,
+            "superseded row for {command}"
+        );
+        platform.close_document(target);
+
+        search(&mut platform);
+        let target = load_target(&mut platform);
+        settle(
+            &mut platform,
+            "the current result moves the cursor",
+            |platform| revealed(platform, target) == Some(TextPoint::new(2, 3)),
+        );
+    }
+}
+
+#[test]
+fn menu_and_palette_commands_follow_static_capabilities_including_false_and_options() {
+    let project = Project::new();
+    let capabilities = json!({
+        "definitionProvider": true,
+        "declarationProvider": {},
+        "typeDefinitionProvider": false,
+        "workspaceSymbolProvider": {},
+        "referencesProvider": false,
+        "completionProvider": {},
+        "hoverProvider": false,
+        "renameProvider": {"prepareProvider": false},
+    })
+    .to_string();
+    let mut platform = project.platform(&["--capabilities", &capabilities]);
+    open_ready(&mut platform, &project);
+    let palette = platform.palette_commands();
+    for (menu, command, method, enabled) in [
+        ("go", COMMAND_DEFINITION, "textDocument/definition", true),
+        ("go", COMMAND_DECLARATION, "textDocument/declaration", true),
+        (
+            "go",
+            COMMAND_TYPE_DEFINITION,
+            "textDocument/typeDefinition",
+            false,
+        ),
+        (
+            "go",
+            COMMAND_IMPLEMENTATIONS,
+            "textDocument/implementation",
+            false,
+        ),
+        (
+            "go",
+            COMMAND_CALL_HIERARCHY,
+            "textDocument/prepareCallHierarchy",
+            false,
+        ),
+        ("go", COMMAND_WORKSPACE_SYMBOLS, "workspace/symbol", true),
+        ("go", COMMAND_REFERENCES, "textDocument/references", false),
+        ("go", COMMAND_SYMBOLS, "textDocument/documentSymbol", false),
+        ("code", COMMAND_COMPLETE, "textDocument/completion", true),
+        (
+            "code",
+            COMMAND_SIGNATURE,
+            "textDocument/signatureHelp",
+            false,
+        ),
+        ("code", COMMAND_DOCUMENTATION, "textDocument/hover", false),
+        ("code", COMMAND_RENAME, "textDocument/rename", true),
+        (
+            "code",
+            COMMAND_CODE_ACTIONS,
+            "textDocument/codeAction",
+            false,
+        ),
+    ] {
+        let id = CommandId::literal(command);
+        let reason = (!enabled).then(|| format!("fake does not advertise support for {method}"));
+        let item = platform
+            .contributions()
+            .menu_items(&MenuId::literal(menu))
+            .into_iter()
+            .find(|item| item.command == id)
+            .unwrap();
+        assert_eq!(
+            platform.command_disabled_reason(&item.command, item.args.as_ref()),
+            reason
+        );
+        let entry = palette.iter().find(|entry| entry.command == id).unwrap();
+        assert_eq!(entry.disabled, reason);
+        if !enabled {
+            assert!(platform.execute(&id, None).is_err());
+            assert!(project.received_of(method).is_empty());
+        }
+    }
 }
 
 #[test]

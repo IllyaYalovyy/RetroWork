@@ -3,10 +3,9 @@
 //! While documents have unsaved edits, a background writer keeps their text in
 //! a recovery file that belongs to this session. The file is replaced
 //! atomically, readable only by its owner, never touches the documents' own
-//! files and holds at most [`MAX_RECOVERY_BYTES`]. Each session owns its file
-//! through a lock that the operating system releases when the process ends;
-//! a file whose lock can be taken was left by an interrupted session, and
-//! the platform offers its text for restoring or discarding.
+//! files and holds at most [`MAX_RECOVERY_BYTES`]. Each session holds a lock
+//! while it owns the recovery file. Once another session can take the lock,
+//! it can offer the stored text for restoring or discarding.
 
 use std::{
     fs::{self, File, TryLockError},
@@ -268,7 +267,7 @@ fn is_recovery_name(name: &str) -> bool {
 pub(crate) struct Owned {
     pub store: StateStore,
     lock: PathBuf,
-    _held: File,
+    held: File,
 }
 
 impl Owned {
@@ -288,7 +287,7 @@ impl Owned {
             Ok(()) => Ok(Some(Self {
                 store: StateStore::new(path),
                 lock,
-                _held: held,
+                held,
             })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
@@ -300,6 +299,14 @@ impl Owned {
     pub fn retire(&self) -> io::Result<()> {
         remove(self.store.path())?;
         remove(&self.lock)
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold a copy of the handle.
+        // Unlock now so the next session can adopt the file immediately.
+        let _ = self.held.unlock();
     }
 }
 
@@ -618,6 +625,30 @@ mod tests {
             panic!("the published file is read");
         };
         assert_eq!(file.documents, [document("published")]);
+    }
+
+    #[test]
+    fn ending_a_session_releases_its_lock_even_if_a_child_has_the_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = open(directory.path()).unwrap().own;
+        owner
+            .store
+            .save(&file_of(vec![document("unsaved")]))
+            .unwrap();
+        // A forked child holds the same open file description until exec.
+        let inherited = owner.held.try_clone().unwrap();
+        assert!(open(directory.path()).unwrap().abandoned.is_empty());
+
+        drop(owner);
+        let mut reopened = open(directory.path()).unwrap();
+        let [abandoned] = &mut reopened.abandoned[..] else {
+            panic!("the ended session should be discoverable while its descriptor is still open");
+        };
+        let crate::LoadOutcome::Loaded(file) = load(&mut abandoned.store).unwrap() else {
+            panic!("the next session should read the recovery file");
+        };
+        assert_eq!(file.documents, [document("unsaved")]);
+        drop(inherited);
     }
 
     #[test]

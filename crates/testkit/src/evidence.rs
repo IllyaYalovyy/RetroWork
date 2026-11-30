@@ -328,6 +328,21 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "project-health",
     },
+    Subject {
+        scenario: crate::scenarios::RUST_SYMBOL_NAVIGATION,
+        control: "dropped-keyboard-searching-rust-symbols",
+        checkpoints: &[
+            "workspace-symbols-live",
+            "type-definition-opened",
+            "declaration-opened",
+            "implementations-listed",
+            "call-hierarchy-listed",
+            "go-navigation-menu",
+            "workspace-symbol-opened",
+            "final",
+        ],
+        prefix: "rust-symbol-navigation",
+    },
 ];
 
 /// The scenarios of [`SUBJECTS`] whose files are exported for review.
@@ -335,7 +350,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::RUST_POLICY];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::RUST_SYMBOL_NAVIGATION];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

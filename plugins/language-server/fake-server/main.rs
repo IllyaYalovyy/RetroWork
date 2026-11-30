@@ -13,17 +13,14 @@
 //!   but does not answer;
 //! - `fake/publish` by publishing its parameters as diagnostics, then with
 //!   `null`;
-//! - `textDocument/definition`, `textDocument/references`,
-//!   `textDocument/documentSymbol`, `textDocument/completion`,
-//!   `textDocument/hover`, `textDocument/signatureHelp`,
-//!   `textDocument/rename` and `textDocument/codeAction` with the value of
-//!   that method in the JSON object of the `--answers` file, read when the
-//!   request arrives, or `null`.
+//! - navigation and assistance requests with the value for that method in
+//!   the `--answers` JSON file, or `null`.
 //!
 //! Options change that behaviour:
 //!
 //! - `--refuse`: answer `initialize` with an error;
 //! - `--silent`: never answer `initialize`;
+//! - `--capabilities JSON`: override the advertised navigation and assistance providers;
 //! - `--no-sync`: ask for no document text;
 //! - `--open-close-only`: ask for `didOpen` and `didClose` but no changes;
 //! - `--crash-on-change`: exit with status 3 at the first change, after an
@@ -87,6 +84,7 @@ struct Options {
     input_closed: bool,
     pid_file: Option<String>,
     answers: Option<String>,
+    capabilities: Option<Value>,
     defer_answers: bool,
     progress_until: Option<String>,
     hold_definitions: Option<String>,
@@ -127,6 +125,9 @@ fn options() -> Options {
             "--input-closed" => options.input_closed = true,
             "--pid-file" => options.pid_file = args.next(),
             "--answers" => options.answers = args.next(),
+            "--capabilities" => {
+                options.capabilities = Some(serde_json::from_str(&args.next().unwrap()).unwrap());
+            }
             "--defer-answers" => options.defer_answers = true,
             "--progress-until" => options.progress_until = args.next(),
             "--hold-definitions" => options.hold_definitions = args.next(),
@@ -140,8 +141,15 @@ fn options() -> Options {
 }
 
 /// The requests answered from the `--answers` file.
-const SCRIPTED: [&str; 8] = [
+const SCRIPTED: &[&str] = &[
     "textDocument/definition",
+    "textDocument/declaration",
+    "textDocument/typeDefinition",
+    "textDocument/implementation",
+    "textDocument/prepareCallHierarchy",
+    "callHierarchy/incomingCalls",
+    "callHierarchy/outgoingCalls",
+    "workspace/symbol",
     "textDocument/references",
     "textDocument/documentSymbol",
     "textDocument/completion",
@@ -205,7 +213,25 @@ fn initialize_result(options: &Options) -> Value {
         json!(1)
     };
     let encoding = if options.utf32 { "utf-32" } else { "utf-16" };
-    let mut capabilities = json!({ "textDocumentSync": sync, "positionEncoding": encoding });
+    let mut capabilities = options.capabilities.clone().unwrap_or_else(|| {
+        json!({
+            "definitionProvider": true,
+            "declarationProvider": true,
+            "typeDefinitionProvider": true,
+            "implementationProvider": true,
+            "callHierarchyProvider": true,
+            "workspaceSymbolProvider": true,
+            "referencesProvider": true,
+            "documentSymbolProvider": true,
+            "completionProvider": {},
+            "hoverProvider": true,
+            "signatureHelpProvider": {},
+            "renameProvider": true,
+            "codeActionProvider": true
+        })
+    });
+    capabilities["textDocumentSync"] = sync;
+    capabilities["positionEncoding"] = json!(encoding);
     if options.pull {
         capabilities["diagnosticProvider"] =
             json!({ "interFileDependencies": false, "workspaceDiagnostics": false });

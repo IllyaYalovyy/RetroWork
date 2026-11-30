@@ -218,7 +218,7 @@ pub struct Workbench {
     lists: HashMap<String, ListState>,
     /// The left dock, bottom dock and document tab rows, by name.
     tab_strips: HashMap<String, TabStrip>,
-    /// Input fields of docked views that declare one, created once.
+    /// Inputs of docked views, including filters created on first focus.
     view_inputs: BTreeMap<ViewId, Entity<InputState>>,
     _subscriptions: Vec<Subscription>,
     _pump: Task<()>,
@@ -735,6 +735,7 @@ impl Workbench {
                 self.open_bar(find::BarMode::GoToLine, window, cx)
             }
             Some(FocusTarget::ViewInput(view)) => {
+                self.prepare_view_filter(&view, window, cx);
                 if let Some(input) = self.view_inputs.get(&view) {
                     input.update(cx, |input, cx| input.focus(window, cx));
                 }
@@ -760,6 +761,42 @@ impl Workbench {
             self.show_dialog_view(view.clone(), window, cx);
         }
         cx.notify();
+    }
+
+    /// Creates the view's table filter on first focus and synchronizes it
+    /// when the provider requests focus again.
+    fn prepare_view_filter(&mut self, view: &ViewId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ViewContent::Table(TableModel {
+            filter: Some(model),
+            ..
+        })) = self.platform.view_content(view)
+        else {
+            return;
+        };
+        let input = self.view_inputs.entry(view.clone()).or_insert_with(|| {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(model.placeholder.clone()));
+            let target = ViewTarget::View(view.clone());
+            self._subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                move |this, input, event: &InputEvent, window, cx| {
+                    let text = input.read(cx).value().to_string();
+                    let event = match event {
+                        InputEvent::Change => ViewEvent::FilterChanged(text),
+                        InputEvent::PressEnter {
+                            secondary: false, ..
+                        } => ViewEvent::InputSubmitted(text),
+                        _ => return,
+                    };
+                    this.view_event(&target, event, window, cx);
+                },
+            ));
+            input
+        });
+        if input.read(cx).value().as_ref() != model.text {
+            input.update(cx, |input, cx| input.set_value(model.text, window, cx));
+        }
     }
 
     fn active_filter_text(&self) -> Option<String> {

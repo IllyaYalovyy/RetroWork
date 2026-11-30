@@ -1,12 +1,11 @@
 //! Search results, and whether they still mean what the server meant.
 //!
 //! A result keeps the server's position until the text it counts in is
-//! known. It remembers what its file was when the answer arrived: open at a
-//! revision, open with unsaved edits the server did not have, or closed with
-//! the digest of its text on disk. The digests are read off the UI thread
-//! before the results are shown (see [`crate::digests`]). Result paths are
-//! the documents' identities, resolved like the Editor resolves them, so a
-//! file reached through a link is matched with the document showing it.
+//! known. For an open file, navigation records its revision and whether the
+//! server knew that text when the request was sent. For a closed file, a
+//! worker reads the digest after the reply, before the results are shown.
+//! The worker resolves file paths to document identities so links match the
+//! documents already showing their targets.
 
 use std::path::{Path, PathBuf};
 
@@ -22,8 +21,8 @@ use crate::text::{self, Encoding};
 /// A place a result points to.
 #[derive(Clone, Debug)]
 pub(crate) struct Found {
-    /// For document symbols, the symbol's name indented by its depth;
-    /// otherwise the word that was searched for.
+    /// The displayed name: a symbol, caller or callee named by the server,
+    /// or the searched word for other results. Nested symbols are indented.
     pub(crate) name: String,
     pub(crate) kind: String,
     pub(crate) file: PathBuf,
@@ -33,7 +32,7 @@ pub(crate) struct Found {
     pub(crate) seen: Seen,
 }
 
-/// What a result's file was when the answer arrived.
+/// What text can be used to interpret a result's position.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Seen {
     /// Not open; the server read it from disk. Holds the digest of the text

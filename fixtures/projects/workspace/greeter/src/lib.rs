@@ -9,3 +9,5 @@ mod tests {
         assert_eq!(super::greeting("RetroWork"), "Hello, RetroWork!");
     }
 }
+
+pub mod navigation;
