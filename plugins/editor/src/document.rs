@@ -55,6 +55,7 @@ struct Load {
 
 /// What one document looked like on disk, and the baseline counter read before looking.
 struct Observation {
+    path: PathBuf,
     baseline: u64,
     disk: Disk,
 }
@@ -152,6 +153,20 @@ fn deliver_path(document: DocumentId, event: PathEvent, cx: &mut CommandContext<
     if let Err(error) = provider.handle(ViewEvent::Native(NativeValue::new(event)), cx) {
         cx.shell.set_status(error.to_string());
         cx.shell.output().append(error.to_string(), Tone::Error);
+    }
+}
+
+/// Refuses Save, Save As or Reload while an edit owns the backing file.
+fn check_workspace_reservation(
+    session: &DocumentSession,
+    shell: &Shell,
+) -> Result<(), CommandError> {
+    if let Some(path) = session.backing_path()
+        && shell.edit_file_reserved(&path, session.file_identity())
+    {
+        Err(CommandError::failed("A workspace edit is in progress"))
+    } else {
+        Ok(())
     }
 }
 
@@ -265,7 +280,11 @@ fn read_changes(pending: &Pending<Observer>, cancelled: &AtomicBool) -> Option<I
         let baseline = observer.baseline.load(Ordering::Acquire);
         let disk = Disk::read(&path, MAX_SOURCE_BYTES);
         if let Some(mailbox) = observer.mailbox.upgrade() {
-            *mailbox.lock().unwrap() = Some(Observation { baseline, disk });
+            *mailbox.lock().unwrap() = Some(Observation {
+                path,
+                baseline,
+                disk,
+            });
             delivered = Some(observer.inbox);
         }
     }
@@ -618,6 +637,7 @@ struct Monitor {
     mailbox: Arc<Mailbox>,
     path: RefCell<Option<PathBuf>>,
     watch: RefCell<Option<Watch<Observer>>>,
+    deferred: Cell<bool>,
 }
 impl Monitor {
     fn new(watches: Option<RcWeak<Watches<Observer>>>, inbox: Inbox) -> Self {
@@ -627,6 +647,7 @@ impl Monitor {
             mailbox: Arc::new(Mutex::new(None)),
             path: RefCell::new(None),
             watch: RefCell::new(None),
+            deferred: Cell::new(false),
         }
     }
 
@@ -634,6 +655,7 @@ impl Monitor {
     /// reported once for that path and the document goes unwatched.
     fn follow(&self, path: &Path, baseline: Arc<AtomicU64>, shell: &Shell) {
         if self.path.borrow().as_deref() == Some(path) {
+            self.recheck_on_resume(path, shell);
             return;
         }
         *self.path.borrow_mut() = Some(path.to_owned());
@@ -655,6 +677,13 @@ impl Monitor {
                 ),
                 Tone::Warning,
             ),
+        }
+    }
+
+    fn recheck_on_resume(&self, path: &Path, shell: &Shell) {
+        if self.deferred.get() && !shell.edit_file_reserved(path, None) {
+            self.deferred.set(false);
+            self.recheck();
         }
     }
 
@@ -757,11 +786,10 @@ impl SourceDocument {
                 }
             } else {
                 let result = result.and_then(|file| {
-                    if shell.file_reserved(file.path(), file.file_identity()) {
-                        return Err(format!(
-                            "Cannot open {}: Save As is in progress",
-                            file.path().display()
-                        ));
+                    if let Some(reason) =
+                        shell.file_reservation_reason(file.path(), file.file_identity())
+                    {
+                        return Err(format!("Cannot open {}: {reason}", file.path().display()));
                     }
                     Ok(file)
                 });
@@ -913,6 +941,7 @@ impl ViewProvider for SourceDocument {
                     let session = editing
                         .as_ref()
                         .ok_or_else(|| CommandError::failed("Source is not loaded"))?;
+                    check_workspace_reservation(session, cx.shell)?;
                     let task = session.save().map_err(CommandError::failed)?;
                     self.sender
                         .upgrade()
@@ -1044,7 +1073,17 @@ impl SourceDocument {
             // The pending reload or Save As decides the contents; look again afterwards.
             return self.monitor.recheck();
         }
+        if cx.shell.edit_file_reserved(&observation.path, None) {
+            self.monitor.deferred.set(true);
+            return;
+        }
         let editing = self.editing.borrow().clone();
+        if editing
+            .as_ref()
+            .is_some_and(|session| session.removed_by_edit() || session.path() != observation.path)
+        {
+            return;
+        }
         let outcome = match editing {
             Some(session) => session.observe(observation.disk, observation.baseline),
             None => self.observe_read_only(observation.disk),
@@ -1132,6 +1171,12 @@ impl SourceDocument {
             .borrow()
             .clone()
             .ok_or_else(|| CommandError::failed("Source is not editable"))?;
+        check_workspace_reservation(&session, cx.shell)?;
+        if session.removed_by_edit() {
+            return Err(CommandError::failed(
+                "This source was deleted. Use Undo Language Edit or Save As",
+            ));
+        }
         if session.status().saving {
             return Err(CommandError::failed("A save is still running"));
         }
@@ -1306,6 +1351,7 @@ impl SourceDocument {
             .borrow()
             .clone()
             .ok_or_else(|| CommandError::failed("Source is not loaded"))?;
+        check_workspace_reservation(&session, cx.shell)?;
         let change = cx
             .shell
             .reserve_resource(document, resource, title, destination.file_identity())

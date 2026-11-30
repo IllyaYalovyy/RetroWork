@@ -1,19 +1,20 @@
-//! Text edits from a server, applied to open documents all at once or not
-//! at all.
-//!
-//! A server describes an edit against the text it had when it was asked:
-//! files, and for each the edits and often the version of the text they are
-//! for. [`plan`] checks every file against what the server is known to have
-//! had ([`Known`]) and computes every new text. Only a complete plan can be
-//! applied, so one bad file leaves all documents untouched. Applying records
-//! what each document was, so [`Applied::undo`] can take the whole change
-//! back, again all or nothing.
+//! Converts LSP operations to checked editor workspace changes.
 
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use lsp_types::{DocumentChangeOperation, DocumentChanges, OneOf, TextEdit, WorkspaceEdit};
+use lsp_types::{
+    DocumentChangeOperation, DocumentChanges, OneOf, ResourceOp, TextEdit, WorkspaceEdit,
+};
 use retrowork_editor::MAX_SOURCE_BYTES;
-use retrowork_platform::{DocumentId, Shell, TextPoint, document_session::DocumentSession};
+use retrowork_platform::{
+    DocumentId, Shell, TextPoint,
+    document_file::{DocumentFile, FileIdentity, digest},
+    workspace_edit::{FileImage, Target, WorkspaceEdit as CheckedEdit},
+};
 use ropey::Rope;
 
 use crate::{
@@ -22,197 +23,493 @@ use crate::{
     text::{self, Encoding, Misplaced},
 };
 
-/// Most text edits accepted in one answer.
-pub(crate) const MAX_EDITS: usize = 10_000;
+pub(crate) const OVERLAY_VERSION: i32 = 0;
+const MAX_EDITS: usize = 10_000;
+const MAX_PATHS: usize = 256;
+const MAX_WORKSPACE_ENTRIES: usize = 25_000;
+const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 
-/// Why an edit was not applied. Nothing has changed when one is returned.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum EditError {
-    /// The edit creates, renames or deletes files, or names something that
-    /// is not a file.
     #[error("the edit {0}, which is not supported")]
     Unsupported(&'static str),
-    #[error("the edit has more than {MAX_EDITS} changes")]
+    #[error("the edit has more than {MAX_EDITS} changes or {MAX_PATHS} paths")]
     TooMany,
-    /// Files are changed only through open documents, where undo works.
-    #[error("open these files first: {}", .0.join(", "))]
-    NotOpen(Vec<String>),
-    /// The document is not the one, or does not have the text, that the
-    /// server answered about.
-    #[error("{0} changed after the language server was asked")]
+    #[error("the edit exceeds the {MAX_PREVIEW_BYTES} byte preview limit")]
+    PreviewTooLarge,
+    #[error("{0} changed after the language server was asked, or has no checked baseline")]
     Changed(String),
     #[error("the edit is for version {wanted} of {file}, which is not the version the server had")]
     Version { file: String, wanted: i32 },
-    /// An open document with unsaved edits that the server was not sent.
     #[error("{0} has unsaved changes that the language server does not have")]
     Unsynced(String),
     #[error("the edit of {file} is invalid: {reason}")]
     Invalid { file: String, reason: &'static str },
     #[error("the edit makes {0} larger than {MAX_SOURCE_BYTES} bytes")]
     TooLarge(String),
+    #[error(transparent)]
+    Checked(#[from] retrowork_platform::workspace_edit::EditError),
 }
 
-/// The edits for one file.
+/// The edits for one file, in the server's position encoding.
 #[derive(Clone, Debug)]
 pub(crate) struct FileEdit {
     pub(crate) path: PathBuf,
-    /// The version of the text the edits are for, if the server said.
     pub(crate) version: Option<i32>,
     pub(crate) edits: Vec<TextEdit>,
-    /// The index of the edit after whose text the cursor goes, for an edit
-    /// that inserts something the user chose, such as a completion.
     pub(crate) cursor_after: Option<usize>,
 }
 
-/// A document whose current text the server had.
+/// The order of resource and text operations is significant.
+#[derive(Clone, Debug)]
+pub(crate) enum Operation {
+    Edit(FileEdit),
+    Create(PathBuf),
+    Rename(PathBuf, PathBuf),
+    Delete(PathBuf),
+}
+
+impl Operation {
+    fn paths(&self) -> [Option<&Path>; 2] {
+        match self {
+            Self::Edit(file) => [Some(&file.path), None],
+            Self::Create(path) | Self::Delete(path) => [Some(path), None],
+            Self::Rename(from, to) => [Some(from), Some(to)],
+        }
+    }
+}
+
+/// An open document whose current text the server had.
 #[derive(Clone, Debug)]
 pub(crate) struct KnownDocument {
     pub(crate) document: DocumentId,
     pub(crate) path: PathBuf,
     pub(crate) revision: u64,
-    /// The version the server counted; `None` if it read the text from disk.
+    /// The version the server counted, or empty if it read the file from disk.
     pub(crate) version: Option<i32>,
 }
 
-/// The documents whose text the server had when it was asked.
+/// The open documents in sync at request time.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Known(pub(crate) Vec<KnownDocument>);
 
-/// The files of an edit, sorted by path. Fails for edits that change
-/// anything but the text of files.
-pub(crate) fn files(edit: WorkspaceEdit) -> Result<Vec<FileEdit>, EditError> {
+/// Disk fingerprints from before the discovery request. They guard the
+/// subsequent synchronization and keep newly occupied destinations ineligible.
+#[derive(Default)]
+pub(crate) struct DiskSnapshot {
+    root: PathBuf,
+    files: BTreeMap<PathBuf, Option<(Option<FileIdentity>, String)>>,
+    complete: bool,
+    directories: BTreeSet<PathBuf>,
+}
+
+impl DiskSnapshot {
+    /// Reads bounded fingerprints for regular, non-ignored workspace files.
+    pub(crate) fn capture(root: PathBuf, cancelled: impl Fn() -> bool) -> Self {
+        let mut remaining = MAX_SNAPSHOT_BYTES;
+        Self::capture_with_budget(root, &mut remaining, cancelled)
+    }
+
+    fn capture_with_budget(
+        root: PathBuf,
+        remaining: &mut u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Self {
+        let mut snapshot = Self {
+            root,
+            complete: true,
+            ..Self::default()
+        };
+        let walk = ignore::WalkBuilder::new(&snapshot.root)
+            .hidden(false)
+            .require_git(false)
+            .git_global(false)
+            .filter_entry(|entry| {
+                !matches!(
+                    entry.file_name().to_str(),
+                    Some(".git" | "target" | ".retrowork")
+                )
+            })
+            .build();
+        for (index, entry) in walk.enumerate() {
+            if cancelled() || index >= MAX_WORKSPACE_ENTRIES {
+                snapshot.complete = false;
+                break;
+            }
+            let Ok(entry) = entry else {
+                snapshot.complete = false;
+                continue;
+            };
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                snapshot.directories.insert(entry.into_path());
+                continue;
+            }
+            let fingerprint = entry
+                .file_type()
+                .filter(|kind| kind.is_file())
+                .and_then(|_| {
+                    DocumentFile::open_budgeted(entry.path(), MAX_SOURCE_BYTES, remaining).ok()
+                })
+                .map(|file| {
+                    let text = file.text();
+                    (file.file_identity(), digest(&Rope::from_str(&text)))
+                });
+            snapshot.files.insert(entry.into_path(), fingerprint);
+        }
+        snapshot
+    }
+
+    /// Loads only existing closed targets named by the discovery response.
+    pub(crate) fn overlays(
+        &self,
+        shell: &Shell,
+        operations: &[Operation],
+    ) -> Result<Vec<(PathBuf, Rope)>, EditError> {
+        let paths: BTreeSet<_> = operations
+            .iter()
+            .flat_map(Operation::paths)
+            .flatten()
+            .collect();
+        if paths.len() > MAX_PATHS {
+            return Err(EditError::TooMany);
+        }
+        let mut total = 0;
+        let mut overlays = Vec::new();
+        for path in paths {
+            if open_session(shell, path).is_some() {
+                continue;
+            }
+            if self.root.as_os_str().is_empty() || !path.starts_with(&self.root) {
+                return Err(EditError::Changed(path.display().to_string()));
+            }
+            let target = Target::capture(shell, path.to_owned(), MAX_SOURCE_BYTES)?;
+            self.check(path, &target)?;
+            if let Some((_, image)) = target.closed() {
+                total += image.text().len();
+                if total > MAX_PREVIEW_BYTES {
+                    return Err(EditError::PreviewTooLarge);
+                }
+                overlays.push((path.to_owned(), Rope::from_str(image.text())));
+            }
+        }
+        Ok(overlays)
+    }
+
+    fn check(&self, path: &Path, target: &Target) -> Result<(), EditError> {
+        let matches = if let Some((file, image)) = target.closed() {
+            self.matches_file(path, file, image.text())
+        } else {
+            self.complete
+                && !self.files.contains_key(path)
+                && path
+                    .parent()
+                    .is_some_and(|parent| self.directories.contains(parent))
+        };
+        if path.starts_with(&self.root) && !self.root.as_os_str().is_empty() && matches {
+            Ok(())
+        } else {
+            Err(EditError::Changed(path.display().to_string()))
+        }
+    }
+
+    fn matches_file(&self, path: &Path, file: &DocumentFile, text: &str) -> bool {
+        self.files
+            .get(path)
+            .and_then(Option::as_ref)
+            .is_some_and(|(identity, hash)| {
+                file.file_identity() == *identity && digest(&Rope::from_str(text)) == *hash
+            })
+    }
+}
+
+/// Converts the response, keeping the server's operation order. The legacy
+/// map of text edits has no order, so use path order for a stable preview.
+pub(crate) fn files(edit: WorkspaceEdit) -> Result<Vec<Operation>, EditError> {
     let file = |uri, version, edits| {
-        Ok(FileEdit {
-            path: path_of(&uri).ok_or(EditError::Unsupported(
-                "changes something that is not a file",
-            ))?,
+        Ok(Operation::Edit(FileEdit {
+            path: path(uri)?,
             version,
             edits,
             cursor_after: None,
-        })
+        }))
     };
-    let mut files = Vec::new();
-    let mut add = |edit: lsp_types::TextDocumentEdit| {
-        let edits = (edit.edits.into_iter())
+    let document_edit = |edit: lsp_types::TextDocumentEdit| {
+        let edits = edit
+            .edits
+            .into_iter()
             .map(|edit| match edit {
                 OneOf::Left(edit) => edit,
                 OneOf::Right(annotated) => annotated.text_edit,
             })
             .collect();
-        files.push(file(
-            edit.text_document.uri,
-            edit.text_document.version,
-            edits,
-        ));
+        file(edit.text_document.uri, edit.text_document.version, edits)
     };
     match edit.document_changes {
-        Some(DocumentChanges::Edits(edits)) => edits.into_iter().for_each(&mut add),
-        Some(DocumentChanges::Operations(operations)) => {
-            for operation in operations {
-                match operation {
-                    DocumentChangeOperation::Edit(edit) => add(edit),
-                    DocumentChangeOperation::Op(_) => {
-                        return Err(EditError::Unsupported("creates, renames or deletes files"));
-                    }
-                }
-            }
-        }
+        Some(DocumentChanges::Edits(edits)) => edits.into_iter().map(document_edit).collect(),
+        Some(DocumentChanges::Operations(operations)) => operations
+            .into_iter()
+            .map(|operation| match operation {
+                DocumentChangeOperation::Edit(edit) => document_edit(edit),
+                DocumentChangeOperation::Op(op) => match op {
+                    ResourceOp::Create(create) => Ok(Operation::Create(path(create.uri)?)),
+                    ResourceOp::Rename(rename) => Ok(Operation::Rename(
+                        path(rename.old_uri)?,
+                        path(rename.new_uri)?,
+                    )),
+                    ResourceOp::Delete(delete) => Ok(Operation::Delete(path(delete.uri)?)),
+                },
+            })
+            .collect(),
         None => {
-            for (uri, edits) in edit.changes.unwrap_or_default() {
-                files.push(file(uri, None, edits));
-            }
+            let mut changes: Vec<_> = edit.changes.unwrap_or_default().into_iter().collect();
+            changes.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+            changes
+                .into_iter()
+                .map(|(uri, edits)| file(uri, None, edits))
+                .collect()
         }
     }
-    let mut files = files.into_iter().collect::<Result<Vec<_>, _>>()?;
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
 }
 
-/// One document's change, ready to apply.
+fn path(uri: lsp_types::Uri) -> Result<PathBuf, EditError> {
+    path_of(&uri).ok_or(EditError::Unsupported(
+        "changes something that is not a file",
+    ))
+}
+
+struct PlannedFile {
+    image: FileImage,
+    origin: Option<PathBuf>,
+}
+
 struct Planned {
-    path: PathBuf,
-    document: DocumentId,
-    session: DocumentSession,
-    revision: u64,
-    before: Rope,
-    after: Rope,
-    /// Where the cursor goes in `after`, if the edit says.
+    target: Target,
+    file: Option<PlannedFile>,
+    version: Option<i32>,
     cursor: Option<TextPoint>,
+    edited: bool,
 }
 
-/// Changes that passed every check, for the documents whose text differs
-/// afterwards. Applying them cannot fail.
-pub(crate) struct Plan(Vec<Planned>);
+impl Planned {
+    fn capture(
+        shell: &Shell,
+        known: &Known,
+        disk: &DiskSnapshot,
+        synchronized: &BTreeSet<PathBuf>,
+        path: &Path,
+    ) -> Result<Self, EditError> {
+        let name = file_name(path);
+        if (disk.root.as_os_str().is_empty() || !path.starts_with(&disk.root))
+            && open_session(shell, path).is_none()
+        {
+            return Err(EditError::Changed(path.display().to_string()));
+        }
+        let target = Target::capture(shell, path.to_owned(), MAX_SOURCE_BYTES)?;
+        let (image, version) = match target.open() {
+            Some((document, session, revision)) => {
+                let at = known
+                    .0
+                    .iter()
+                    .find(|at| at.document == document && at.path == path);
+                let Some(at) = at.filter(|at| at.revision == revision) else {
+                    return Err(if at.is_none() && session.status().dirty {
+                        EditError::Unsynced(name)
+                    } else {
+                        EditError::Changed(name)
+                    });
+                };
+                (
+                    Some(FileImage::new(Arc::from(session.text().to_string()))),
+                    at.version,
+                )
+            }
+            None => {
+                if known.0.iter().any(|at| at.path == path) {
+                    return Err(EditError::Changed(name));
+                }
+                disk.check(path, &target)?;
+                if target.closed().is_some() && !synchronized.contains(path) {
+                    return Err(EditError::Changed(path.display().to_string()));
+                }
+                (
+                    target.closed().map(|(_, image)| image.clone()),
+                    synchronized.contains(path).then_some(OVERLAY_VERSION),
+                )
+            }
+        };
+        Ok(Self {
+            file: image.map(|image| PlannedFile {
+                image,
+                origin: Some(path.to_owned()),
+            }),
+            target,
+            version,
+            cursor: None,
+            edited: false,
+        })
+    }
 
-/// Checks `files` against the open documents and computes the new texts.
-/// Every file must be an open document with an editing session that has the
-/// text, and in the version, that the server had; its edits must lie in the
-/// text without overlapping, and there may be at most [`MAX_EDITS`] of them
-/// in all. All problems of the first failing check are found before anything
-/// changes.
+    fn edit(&mut self, file: &FileEdit, encoding: Encoding) -> Result<(), EditError> {
+        let name = file_name(&file.path);
+        if self.edited {
+            return Err(invalid(&name, "it names the file twice"));
+        }
+        if let Some(wanted) = file.version.filter(|wanted| Some(*wanted) != self.version) {
+            return Err(EditError::Version { file: name, wanted });
+        }
+        let planned = self
+            .file
+            .as_mut()
+            .ok_or_else(|| invalid(&name, "the file does not exist"))?;
+        let (after, cursor) = edited(&Rope::from_str(planned.image.text()), file, encoding, &name)?;
+        planned.image = planned.image.with_text(Arc::from(after.to_string()));
+        self.cursor = cursor;
+        self.edited = true;
+        Ok(())
+    }
+
+    fn create(&mut self, path: &Path, file: PlannedFile) -> Result<(), EditError> {
+        if self.file.is_some() || self.target.open().is_some() || self.target.closed().is_some() {
+            return Err(invalid(
+                &path.display().to_string(),
+                "destination already exists",
+            ));
+        }
+        self.file = Some(file);
+        self.edited = false;
+        Ok(())
+    }
+
+    fn remove(&mut self, path: &Path) -> Result<PlannedFile, EditError> {
+        self.file
+            .take()
+            .ok_or_else(|| invalid(&path.display().to_string(), "the file does not exist"))
+    }
+}
+
+fn invalid(file: &str, reason: &'static str) -> EditError {
+    EditError::Invalid {
+        file: file.to_owned(),
+        reason,
+    }
+}
+
+/// Checks the server's baselines, evaluates its operations without writes,
+/// and packages the resulting file changes for preview, apply and undo.
 pub(crate) fn plan(
     shell: &Shell,
     known: &Known,
+    disk: &DiskSnapshot,
+    synchronized: &BTreeSet<PathBuf>,
     encoding: Encoding,
-    files: &[FileEdit],
-) -> Result<Plan, EditError> {
-    if files.iter().map(|file| file.edits.len()).sum::<usize>() > MAX_EDITS {
+    operations: &[Operation],
+) -> Result<CheckedEdit, EditError> {
+    if operations
+        .iter()
+        .map(|op| match op {
+            Operation::Edit(file) => file.edits.len().max(1),
+            _ => 1,
+        })
+        .sum::<usize>()
+        > MAX_EDITS
+    {
         return Err(EditError::TooMany);
     }
-    let mut seen = HashSet::new();
-    if let Some(twice) = files.iter().find(|file| !seen.insert(&file.path)) {
-        return Err(EditError::Invalid {
-            file: file_name(&twice.path),
-            reason: "it names the file twice",
-        });
-    }
-    let closed: Vec<String> = (files.iter())
-        .filter(|file| open_session(shell, &file.path).is_none())
-        .map(|file| file_name(&file.path))
-        .collect();
-    if !closed.is_empty() {
-        return Err(EditError::NotOpen(closed));
-    }
-    let mut planned = (files.iter())
-        .map(|file| plan_file(shell, known, encoding, file))
-        .collect::<Result<Vec<_>, _>>()?;
-    // Documents the edit leaves as they are need no undo record.
-    planned.retain(|planned| planned.after != planned.before);
-    Ok(Plan(planned))
-}
-
-fn plan_file(
-    shell: &Shell,
-    known: &Known,
-    encoding: Encoding,
-    file: &FileEdit,
-) -> Result<Planned, EditError> {
-    let name = file_name(&file.path);
-    let (document, session) =
-        open_session(shell, &file.path).ok_or_else(|| EditError::NotOpen(vec![name.clone()]))?;
-    let entry =
-        (known.0.iter()).find(|known| known.document == document && known.path == file.path);
-    let Some(at) = entry.filter(|known| known.revision == session.revision()) else {
-        return Err(if entry.is_none() && session.status().dirty {
-            EditError::Unsynced(name)
-        } else {
-            EditError::Changed(name)
-        });
+    let mut planned = BTreeMap::<PathBuf, Planned>::new();
+    let mut before_bytes = 0;
+    let mut at = |path: &Path| {
+        if !planned.contains_key(path) {
+            if planned.len() >= MAX_PATHS {
+                return Err(EditError::TooMany);
+            }
+            let file = Planned::capture(shell, known, disk, synchronized, path)?;
+            before_bytes += file.file.as_ref().map_or(0, |file| file.image.text().len());
+            if before_bytes > MAX_PREVIEW_BYTES {
+                return Err(EditError::PreviewTooLarge);
+            }
+            planned.insert(path.to_owned(), file);
+        }
+        Ok(())
     };
-    if let Some(wanted) = file.version.filter(|wanted| Some(*wanted) != at.version) {
-        return Err(EditError::Version { file: name, wanted });
+    for path in operations.iter().flat_map(Operation::paths).flatten() {
+        at(path)?;
     }
-    let before = session.text();
-    let (after, cursor) = edited(&before, file, encoding, &name)?;
-    Ok(Planned {
-        path: file.path.clone(),
-        document,
-        revision: at.revision,
-        session,
-        before,
-        after,
-        cursor,
-    })
+    for operation in operations {
+        match operation {
+            Operation::Edit(file) => planned.get_mut(&file.path).unwrap().edit(file, encoding)?,
+            Operation::Create(path) => planned.get_mut(path).unwrap().create(
+                path,
+                PlannedFile {
+                    image: FileImage::new(Arc::from("")),
+                    origin: None,
+                },
+            )?,
+            Operation::Delete(path) => {
+                planned.get_mut(path).unwrap().remove(path)?;
+            }
+            Operation::Rename(from, to) => {
+                if from == to {
+                    return Err(invalid(
+                        &to.display().to_string(),
+                        "destination already exists",
+                    ));
+                }
+                let file = planned.get_mut(from).unwrap().remove(from)?;
+                planned.get_mut(to).unwrap().create(to, file)?;
+            }
+        }
+    }
+    let after_bytes: usize = planned
+        .values()
+        .filter_map(|path| path.file.as_ref())
+        .map(|file| file.image.text().len())
+        .sum();
+    if before_bytes + after_bytes > MAX_PREVIEW_BYTES {
+        return Err(EditError::PreviewTooLarge);
+    }
+    let destinations: BTreeMap<_, _> = planned
+        .iter()
+        .filter_map(|(path, entry)| {
+            let origin = entry.file.as_ref()?.origin.as_ref()?;
+            (origin != path).then(|| (origin.clone(), path.clone()))
+        })
+        .collect();
+    let relative = |path: &Path| {
+        path.strip_prefix(&disk.root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    };
+    let changes = planned
+        .into_iter()
+        .map(|(path, entry)| {
+            let change = if let Some(file) = entry.file {
+                let label = match file.origin {
+                    Some(origin) if origin == path => None,
+                    Some(origin) => Some(format!("Rename from {}", relative(&origin))),
+                    None => Some("Create".into()),
+                };
+                entry.target.change(Some(file.image), entry.cursor, label)?
+            } else if entry.target.open().is_some() || entry.target.closed().is_some() {
+                let destination = destinations.get(&path);
+                let label = destination.map_or_else(
+                    || "Delete".into(),
+                    |to| format!("Rename to {}", relative(to)),
+                );
+                entry.target.remove(destination.cloned(), label)?
+            } else {
+                entry.target.change(None, None, None)?
+            };
+            if let Some(saved) = change.removed_file()
+                && !disk.matches_file(&path, saved, &saved.text())
+            {
+                return Err(EditError::Changed(path.display().to_string()));
+            }
+            Ok(change)
+        })
+        .collect::<Result<Vec<_>, EditError>>()?;
+    Ok(CheckedEdit::new(changes)?)
 }
 
 /// `text` with the edits of `file` applied, and where the cursor goes. The
@@ -275,75 +572,29 @@ fn cursor_offset(
     Some((start as isize + growth) as usize + new_text.len())
 }
 
-impl Plan {
-    /// How many documents change.
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
 
-    /// Puts the new texts in the documents' sessions, which the editor then
-    /// shows as one undoable step each, and remembers how to take them back.
-    pub(crate) fn apply(self) -> Applied {
-        let changes = (self.0.into_iter())
-            .map(|planned| {
-                planned
-                    .session
-                    .replace(planned.revision, planned.after, planned.cursor)
-                    .expect("a checked plan applies in the turn that checked it");
-                Change {
-                    revision: planned.session.revision(),
-                    path: planned.path,
-                    document: planned.document,
-                    session: planned.session,
-                    before: planned.before,
-                }
-            })
-            .collect();
-        Applied(changes)
-    }
-}
-
-/// What one document was before an edit.
-struct Change {
-    path: PathBuf,
-    document: DocumentId,
-    session: DocumentSession,
-    /// The session's revision right after the edit.
-    revision: u64,
-    before: Rope,
-}
-
-/// An applied edit, which can be taken back while nothing else has changed
-/// the documents it touched.
-pub(crate) struct Applied(Vec<Change>);
-
-impl Applied {
-    /// Restores the text every document had before the edit. Does nothing
-    /// and says which file is to blame if one was closed, saved under
-    /// another name or edited since.
-    pub(crate) fn undo(&self, shell: &Shell) -> Result<usize, String> {
-        for change in &self.0 {
-            let current = shell
-                .document(change.document)
-                .and_then(|document| document.provider.session());
-            let unchanged = current.is_some_and(|session| {
-                session == change.session
-                    && session.revision() == change.revision
-                    && session.path() == change.path
-            });
-            if !unchanged {
-                return Err(format!(
-                    "{} changed after the edit",
-                    file_name(&change.path)
-                ));
-            }
+    #[test]
+    fn rejected_reads_count_against_the_workspace_budget() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..8 {
+            fs::write(root.path().join(format!("{index}.rs")), [0xff; 4]).unwrap();
         }
-        for change in &self.0 {
-            change
-                .session
-                .replace(change.revision, change.before.clone(), None)
-                .expect("a checked undo applies in the turn that checked it");
+        fs::write(root.path().join("large.rs"), [0; 20]).unwrap();
+        let mut remaining = 10;
+        let scan =
+            DiskSnapshot::capture_with_budget(root.path().to_owned(), &mut remaining, || false);
+        assert!(scan.files.values().all(Option::is_none));
+        assert_eq!(remaining, 2);
+        for index in 0..8 {
+            fs::write(root.path().join(format!("{index}.rs")), "text").unwrap();
         }
-        Ok(self.0.len())
+        let mut remaining = 10;
+        let scan =
+            DiskSnapshot::capture_with_budget(root.path().to_owned(), &mut remaining, || false);
+        assert_eq!(scan.files.values().flatten().count(), 2);
     }
 }

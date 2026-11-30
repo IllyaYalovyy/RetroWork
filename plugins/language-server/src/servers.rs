@@ -29,8 +29,8 @@ use lsp_types::{
     request::{DocumentDiagnosticRequest, Initialize, Request as _},
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, DocumentId, DocumentObserver, Inbox,
-    ModuleResource, OutputLog, Registry, Severity, Shell, TextLine, TextModel, Tone,
+    ActivationContext, ActivationError, CommandContext, Document, DocumentId, DocumentObserver,
+    Inbox, ModuleResource, OutputLog, Registry, Severity, Shell, TextLine, TextModel, Tone,
     document_session::{Diagnostic, DocumentSession},
     task::ProcessSpec,
 };
@@ -237,6 +237,8 @@ struct Server {
     /// A project close retires this entry as soon as the process is reaped.
     retiring: bool,
     pending: HashMap<RequestId, Pending>,
+    /// Closed documents kept in sync until the retry answers or is cancelled.
+    overlay: Option<(RequestId, Vec<Uri>)>,
     /// Last interactive timeout on this process, with the time it was reported.
     timeout: Option<(Instant, String)>,
     progress: Progress,
@@ -399,12 +401,43 @@ impl Server {
         self.arm_deadline();
     }
 
+    fn close_overlay(&mut self) {
+        let Some((request, uris)) = &self.overlay else {
+            return;
+        };
+        if self.pending.contains_key(request) {
+            return;
+        }
+        let closes = uris
+            .iter()
+            .map(|uri| {
+                Outgoing::Message(
+                    Notification::new(
+                        DidCloseTextDocument::METHOD.into(),
+                        DidCloseTextDocumentParams {
+                            text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        },
+                    )
+                    .into(),
+                )
+            })
+            .collect();
+        if self
+            .connection
+            .as_ref()
+            .is_none_or(|connection| connection.send(Outgoing::Batch(closes)) != Err(Refused::Full))
+        {
+            self.overlay = None;
+        }
+    }
+
     /// Drops an outstanding request before asking the server to cancel it.
     fn cancel(&mut self, id: &RequestId) {
         if self.pending.remove(id).is_none() {
             return;
         }
         self.send_cancel(id);
+        self.close_overlay();
         self.arm_deadline();
     }
 
@@ -772,6 +805,18 @@ impl LanguageServers {
         params: impl FnOnce(TextDocumentIdentifier) -> Value,
         reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
     ) -> Result<RequestHandle, RequestError> {
+        self.request_with_overlay(shell, (document, method), None, params, reply)
+    }
+
+    /// Opens exact closed-file contents before queuing a retry on the same server.
+    pub(crate) fn request_with_overlay(
+        &self,
+        shell: &Shell,
+        (document, method): (DocumentId, &str),
+        overlay: Option<(u64, Vec<(PathBuf, ropey::Rope)>)>,
+        params: impl FnOnce(TextDocumentIdentifier) -> Value,
+        reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
+    ) -> Result<RequestHandle, RequestError> {
         let session = session_of(shell, document).ok_or(RequestError::NotServed)?;
         let mut state = self.state.borrow_mut();
         let id = next_request(&mut state);
@@ -814,8 +859,36 @@ impl LanguageServers {
             method.to_owned(),
             params(TextDocumentIdentifier { uri }),
         );
-        if !server.send(Outgoing::Message(request.into()), shell.output()) {
+        let mut uris = Vec::new();
+        let outgoing = if let Some((generation, files)) = overlay {
+            if server.generation != generation {
+                return Err(RequestError::Outdated);
+            }
+            server.close_overlay();
+            if server.overlay.is_some() {
+                return Err(RequestError::Busy(server.spec.name.clone()));
+            }
+            let mut messages = Vec::with_capacity(files.len() + 1);
+            for (path, text) in files {
+                let uri = file_uri(&path).ok_or(RequestError::NotServed)?;
+                uris.push(uri.clone());
+                messages.push(Outgoing::Open {
+                    uri,
+                    language: server.spec.language_id.clone(),
+                    version: crate::edits::OVERLAY_VERSION,
+                    text,
+                });
+            }
+            messages.push(Outgoing::Message(request.into()));
+            Outgoing::Batch(messages)
+        } else {
+            Outgoing::Message(request.into())
+        };
+        if !server.send(outgoing, shell.output()) {
             return Err(RequestError::Busy(server.spec.name.clone()));
+        }
+        if !uris.is_empty() {
+            server.overlay = Some((RequestId::from(id), uris));
         }
         let loading = server.progress.is_active() && method != DocumentDiagnosticRequest::METHOD;
         server.pending.insert(
@@ -928,7 +1001,7 @@ impl LanguageServers {
         let generation = state.servers[index].generation;
         let documents = (shell.documents().iter())
             .filter_map(|document| {
-                let session = document.provider.session()?;
+                let session = file_session(document)?;
                 let sent = (state.documents.get(&document.id)).filter(|tracked| {
                     tracked.server == Some(index) && tracked.generation == generation
                 });
@@ -1243,7 +1316,7 @@ impl LanguageServers {
                         return;
                     }
                 }
-                Event::Drained => {}
+                Event::Drained => server.close_overlay(),
                 Event::Deadline => {
                     if server.state == ServerState::Starting {
                         let reason = format!(
@@ -1342,7 +1415,7 @@ impl DocumentObserver for LanguageServers {
         let mut open = HashSet::new();
         let mut changed = false;
         for document in shell.documents() {
-            let Some(session) = document.provider.session() else {
+            let Some(session) = file_session(document) else {
                 continue;
             };
             open.insert(document.id);
@@ -1363,7 +1436,7 @@ impl DocumentObserver for LanguageServers {
         }
         state.forget_unused_closed_projects(shell);
         for document in shell.documents() {
-            if let Some(session) = document.provider.session() {
+            if let Some(session) = file_session(document) {
                 self.sync(&mut state, document.id, &session, shell.output());
             }
         }
@@ -1448,7 +1521,14 @@ impl LanguageServers {
         {
             clear_diagnostics(session);
         }
-        if server.stopping || server.state != ServerState::Ready || !server.accepts.opens {
+        if server.stopping
+            || server.state != ServerState::Ready
+            || !server.accepts.opens
+            || server
+                .overlay
+                .as_ref()
+                .is_some_and(|(_, files)| files.contains(&uri))
+        {
             return;
         }
         let revision = session.revision();
@@ -1511,6 +1591,7 @@ impl LanguageServers {
             stopping: false,
             retiring: false,
             pending: HashMap::new(),
+            overlay: None,
             timeout: None,
             progress: Progress::default(),
             trace: VecDeque::new(),
@@ -1644,6 +1725,7 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     let id = RequestId::from(next_request(state));
     let server = &mut state.servers[index];
     server.generation = generation;
+    server.overlay = None;
     server.stderr.clear();
     server.trace.clear();
     server.record("Sent initialize");
@@ -1750,6 +1832,7 @@ fn answer(
     output: &OutputLog,
 ) -> Option<Finished> {
     let pending = server.pending.remove(&response.id)?;
+    server.close_overlay();
     server.arm_deadline();
     match pending {
         Pending::Initialize => {
@@ -1856,6 +1939,7 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
             continue;
         };
         server.send_cancel(&id);
+        server.close_overlay();
         if method == DocumentDiagnosticRequest::METHOD {
             continue;
         }
@@ -1985,6 +2069,11 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                 }),
                 workspace_edit: Some(WorkspaceEditClientCapabilities {
                     document_changes: Some(true),
+                    resource_operations: Some(vec![
+                        lsp_types::ResourceOperationKind::Create,
+                        lsp_types::ResourceOperationKind::Rename,
+                        lsp_types::ResourceOperationKind::Delete,
+                    ]),
                     ..WorkspaceEditClientCapabilities::default()
                 }),
                 ..WorkspaceClientCapabilities::default()
@@ -2011,7 +2100,15 @@ fn next_request(state: &mut State) -> i32 {
 }
 
 fn session_of(shell: &Shell, document: DocumentId) -> Option<DocumentSession> {
-    shell.document(document)?.provider.session()
+    file_session(shell.document(document)?)
+}
+
+/// The session for a file that can still be synchronized with the server.
+pub(crate) fn file_session(document: &Document) -> Option<DocumentSession> {
+    document
+        .provider
+        .session()
+        .filter(|session| !session.removed_by_edit())
 }
 
 /// The path of a `file:` URI.

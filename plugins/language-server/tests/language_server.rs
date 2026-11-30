@@ -21,6 +21,7 @@ use retrowork_language_server::{
     RequestHandle, ServerSpec, ServerState, VIEW_ASSIST, VIEW_LOCATIONS, VIEW_SERVERS,
     WorkspaceRoot,
 };
+use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind,
     FocusTarget, MenuId, Module, ModuleManifest, Platform, TableModel, TextPoint, ViewContent,
@@ -2785,6 +2786,9 @@ impl Pair {
         fs::write(project.file("main.fake"), "greet(); greet();").unwrap();
         fs::write(project.file("lib.fake"), "fn greet() {}").unwrap();
         fs::write(project.file("closed.fake"), "greet").unwrap();
+        fs::create_dir(project.file("other-package")).unwrap();
+        fs::write(project.file("other-package/project.fake"), "").unwrap();
+        fs::write(project.file("other-package/closed.fake"), "greet").unwrap();
         let path = project.directory.path().join("answers.json");
         fs::write(&path, "{}").unwrap();
         let mut all = vec!["--answers", path.to_str().unwrap()];
@@ -2876,7 +2880,8 @@ fn a_rename_asks_for_a_name_then_changes_every_file_and_is_undone_together() {
     )
     .unwrap();
     pair.wait_for_status("Rename Symbol: asking");
-    pair.wait_for_status("Renamed `greet` in 2 files");
+    pair.wait_for_status("Review changes to ");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
     assert_eq!(pair.texts(), ["hello(); hello();", "fn hello() {}"]);
     assert_eq!(
         pair.project.received_of("textDocument/rename")[0]["params"],
@@ -2922,6 +2927,877 @@ fn assert_refused(pair: &mut Pair, edit: Value, reason: &str) {
     );
 }
 
+fn edit_preview(platform: &Platform) -> Vec<retrowork_platform::workspace_edit::PreviewFile> {
+    let Some(ViewContent::EditPreview(files)) =
+        platform.view_content(&ViewId::literal(VIEW_ASSIST))
+    else {
+        panic!("expected preview, got {}", platform.shell().status());
+    };
+    files
+}
+
+#[test]
+fn closed_rename_preview_can_cancel_or_apply_and_undo_across_packages() {
+    let mut pair = Pair::new(&[]);
+    let path = pair.project.file("other-package/closed.fake");
+    pair.answer_rename(json!({ "changes": {
+        pair.project.uri("main.fake"): [replace_at(0, 5, "hello")],
+        uri_of(&path): [replace_at(0, 5, "hello")],
+    }}));
+    pair.rename("hello").unwrap();
+    pair.wait_for_status("Review changes to 2 files");
+    let files = edit_preview(&pair.platform);
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[1].path, path);
+    assert_eq!(files[1].before.as_deref(), Some("greet"));
+    assert_eq!(files[1].after.as_deref(), Some("hello"));
+    assert_eq!(pair.text(pair.main), "greet(); greet();");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "greet");
+    assist_event(&mut pair.platform, PreviewDecision::Cancel.into()).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "greet");
+    assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
+
+    pair.rename("hello").unwrap();
+    pair.wait_for_status("Review changes to 2 files");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Renamed");
+    assert_eq!(pair.text(pair.main), "hello(); greet();");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    pair.wait_for_status("Undid the language edit");
+    assert_eq!(pair.text(pair.main), "greet(); greet();");
+    assert_eq!(fs::read_to_string(path).unwrap(), "greet");
+}
+
+#[test]
+fn a_closed_file_changed_in_flight_invalidates_the_server_answer() {
+    let mut pair = Pair::new(&["--defer-answers"]);
+    let path = pair.project.file("other-package/closed.fake");
+    pair.answer_rename(json!({ "changes": {
+        pair.project.uri("main.fake"): [replace_at(0, 5, "hello")],
+        uri_of(&path): [replace_at(0, 5, "hello")],
+    }}));
+    pair.rename("hello").unwrap();
+    settle_log(
+        &mut pair.platform,
+        &pair.project,
+        "the rename was sent",
+        |log| {
+            log.iter()
+                .any(|message| message["method"] == "textDocument/rename")
+        },
+    );
+    fs::write(&path, "other").unwrap();
+    let lib = pair.lib;
+    edit(&mut pair.platform, lib, "releases the pending response");
+    pair.wait_for_status(&format!("Rename Symbol: {} changed", path.display()));
+    assert_eq!(pair.text(pair.main), "greet(); greet();");
+    assert_eq!(fs::read_to_string(path).unwrap(), "other");
+}
+
+#[test]
+fn rename_retries_ranges_stale_before_the_request_using_the_synced_text() {
+    let mut pair = Pair::new(&["--defer-answers"]);
+    let path = pair.project.file("other-package/closed.fake");
+    let uri = uri_of(&path);
+    fs::write(&path, "safe greet").unwrap();
+    pair.answer_rename(json!({ "changes": { uri.clone(): [replace_at(0, 5, "hello")] }}));
+    pair.rename("hello").unwrap();
+    settle_log(
+        &mut pair.platform,
+        &pair.project,
+        "the discovery request",
+        |log| {
+            log.iter()
+                .any(|message| message["method"] == "textDocument/rename")
+        },
+    );
+    let lib = pair.lib;
+    edit(&mut pair.platform, lib, "release discovery");
+    settle_log(
+        &mut pair.platform,
+        &pair.project,
+        "the synchronized request",
+        |log| {
+            log.iter()
+                .filter(|message| message["method"] == "textDocument/rename")
+                .count()
+                == 2
+        },
+    );
+    assert!(!matches!(
+        pair.platform.view_content(&ViewId::literal(VIEW_ASSIST)),
+        Some(ViewContent::EditPreview(_))
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "safe greet");
+    assert!(
+        pair.project
+            .received_of("textDocument/didOpen")
+            .iter()
+            .any(|message| {
+                let file = &message["params"]["textDocument"];
+                file["uri"] == uri && file["text"] == "safe greet"
+            })
+    );
+    pair.answer_rename(json!({ "changes": { uri: [replace_at(5, 10, "hello")] }}));
+    edit(&mut pair.platform, lib, "release retry");
+    pair.wait_for_status("Review changes to 1 file");
+    assert_eq!(
+        edit_preview(&pair.platform)[0].after.as_deref(),
+        Some("safe hello")
+    );
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Renamed");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "safe hello");
+}
+
+#[test]
+fn a_paused_disk_edit_keeps_input_live_and_rolls_back_after_a_late_buffer_edit() {
+    use std::sync::{Mutex, mpsc};
+
+    for forward in [true, false] {
+        let mut pair = Pair::new(&[]);
+        let first = pair.project.file("closed.fake");
+        let second = pair.project.file("other-package/closed.fake");
+        pair.answer_rename(json!({ "changes": {
+            pair.project.uri("main.fake"): [replace_at(0, 5, "hello")],
+            uri_of(&first): [replace_at(0, 5, "hello")],
+            uri_of(&second): [replace_at(0, 5, "hello")],
+        }}));
+        pair.rename("hello").unwrap();
+        pair.wait_for_status("Review changes to 3 files");
+        if !forward {
+            assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+            pair.wait_for_status("Renamed");
+        }
+
+        let (paused, pause) = mpsc::sync_channel(1);
+        let (resume, resumed) = mpsc::sync_channel(1);
+        let resumed = Mutex::new(resumed);
+        let target = second.clone();
+        pair.platform
+            .shell_mut()
+            .before_workspace_write(move |path| {
+                if path == target {
+                    paused.send(()).unwrap();
+                    resumed
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(std::io::Error::other)?;
+                }
+                Ok(())
+            });
+        if forward {
+            assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+        } else {
+            run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        }
+        pause.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(pair.platform.shell().file_reserved(&second, None));
+        pair.platform.shell_mut().open_document(
+            DocumentKind::literal(DOCUMENT_SOURCE),
+            second.to_str().unwrap(),
+        );
+        let blocked = run(&mut pair.platform, COMMAND_CLEAR_OUTPUT).unwrap_err();
+        assert!(
+            blocked.contains("A workspace edit is in progress"),
+            "{blocked}"
+        );
+        assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
+        assert_eq!(
+            fs::read_to_string(&first).unwrap(),
+            if forward { "hello" } else { "greet" }
+        );
+        // Both events run before the disk worker is released.
+        let unrelated = pair.lib;
+        let main = pair.main;
+        edit(&mut pair.platform, unrelated, "unrelated keyboard input");
+        edit(&mut pair.platform, main, "newer buffer contents");
+        assert_eq!(pair.text(unrelated), "unrelated keyboard input");
+        assert_eq!(pair.text(main), "newer buffer contents");
+        resume.send(()).unwrap();
+        pair.wait_for_status(if forward {
+            "Cannot apply"
+        } else {
+            "Cannot undo"
+        });
+        assert!(pair.platform.shell().status().contains("main.fake"));
+        assert_eq!(pair.text(main), "newer buffer contents");
+        for file in [&first, &second] {
+            assert_eq!(
+                fs::read_to_string(file).unwrap(),
+                if forward { "greet" } else { "hello" }
+            );
+            assert!(!pair.platform.shell().file_reserved(file, None));
+        }
+        let reopened = open(&mut pair.platform, &second);
+        assert_eq!(pair.text(reopened), if forward { "greet" } else { "hello" });
+    }
+}
+
+#[test]
+fn listed_actions_cannot_interrupt_disk_undo_and_a_failed_undo_can_retry() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    for fail_undo in [false, true] {
+        let mut pair = Pair::new(&[]);
+        let closed = pair.project.file("other-package/closed.fake");
+        let main = pair.project.uri("main.fake");
+        answering(
+            &pair.project,
+            &json!({
+                "textDocument/rename": { "changes": {
+                    main.clone(): [replace_at(0, 5, "hello")],
+                    uri_of(&closed): [replace_at(0, 5, "hello")],
+                } },
+                "textDocument/codeAction": [{ "title": "Change open buffer", "edit": { "changes": {
+                    main: [replace_at(0, 5, "later")]
+                } } }],
+            }),
+        );
+        pair.rename("hello").unwrap();
+        pair.wait_for_status("Review changes to 2 files");
+        assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+        pair.wait_for_status("Renamed");
+        let applied = pair.text(pair.main);
+        run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
+
+        let (paused, pause) = mpsc::sync_channel(1);
+        let (resume, resumed) = mpsc::sync_channel(1);
+        let resumed = Mutex::new(resumed);
+        let first_write = AtomicBool::new(true);
+        pair.platform.shell_mut().before_workspace_write(move |_| {
+            if first_write.swap(false, Ordering::Relaxed) {
+                paused.send(()).map_err(std::io::Error::other)?;
+                resumed
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(std::io::Error::other)?;
+                if fail_undo {
+                    return Err(std::io::Error::other("injected Undo write failure"));
+                }
+            }
+            Ok(())
+        });
+
+        run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        pause.recv_timeout(Duration::from_secs(10)).unwrap();
+        for event in [
+            ViewEvent::TreeActivate("choice:0".into()),
+            ViewEvent::InputSubmitted("later".into()),
+        ] {
+            let error = assist_event(&mut pair.platform, event).unwrap_err();
+            assert!(
+                error.contains("A language edit is still running"),
+                "{error}"
+            );
+        }
+        assert_eq!(pair.text(pair.main), applied);
+        assert_eq!(fs::read_to_string(&closed).unwrap(), "hello");
+        resume.send(()).unwrap();
+
+        if fail_undo {
+            pair.wait_for_status("Cannot undo the language edit");
+            let error = pair.platform.shell().status();
+            assert!(error.contains("injected Undo write failure"), "{error}");
+            assert_eq!(pair.text(pair.main), applied);
+            assert_eq!(fs::read_to_string(&closed).unwrap(), "hello");
+            run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        }
+        pair.wait_for_status("Undid the language edit in 2 files");
+        assert_eq!(pair.text(pair.main), "greet(); greet();");
+        assert_eq!(fs::read_to_string(&closed).unwrap(), "greet");
+        assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
+    }
+}
+
+#[test]
+fn retry_cannot_substitute_an_unselected_action_with_the_same_title_and_kind() {
+    let mut pair = Pair::new(&[]);
+    let closed = pair.project.file("other-package/closed.fake");
+    let main = pair.project.uri("main.fake");
+    let selected = json!({ "title": "Fix greeting", "kind": "quickfix", "edit": { "changes": {
+        uri_of(&closed): [replace_at(0, 5, "hello")]
+    } } });
+    let other = json!({ "title": "Fix greeting", "kind": "quickfix", "edit": { "changes": {
+        main: [replace_at(0, 5, "wrong")]
+    } } });
+    answering(
+        &pair.project,
+        &json!({ "textDocument/codeAction": [selected, other.clone()] }),
+    );
+    run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "2 code actions");
+    // The discovery action disappears. A retry must never use this survivor.
+    answering(
+        &pair.project,
+        &json!({ "textDocument/codeAction": [other] }),
+    );
+    let error = assist_event(
+        &mut pair.platform,
+        ViewEvent::TreeActivate("choice:0".into()),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("more than one `Fix greeting` action"),
+        "{error}"
+    );
+    assert_eq!(
+        project_requests(&pair.project, "textDocument/codeAction"),
+        1
+    );
+    assert!(!matches!(
+        pair.platform.view_content(&ViewId::literal(VIEW_ASSIST)),
+        Some(ViewContent::EditPreview(_))
+    ));
+    assert_eq!(pair.text(pair.main), "greet(); greet();");
+    assert_eq!(fs::read_to_string(closed).unwrap(), "greet");
+    assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
+}
+
+#[test]
+fn an_action_creates_moves_and_deletes_closed_files_and_undo_restores_them() {
+    let mut pair = Pair::new(&[]);
+    let source = pair.project.file("other-package/closed.fake");
+    let moved = pair.project.file("moved.fake");
+    let created = pair.project.file("new.fake");
+    let deleted = pair.project.file("closed.fake");
+    answering(
+        &pair.project,
+        &json!({ "textDocument/codeAction": [
+            { "title": "Reorganize", "edit": { "documentChanges": [
+                { "kind": "create", "uri": uri_of(&created) },
+                pair.file_edit("new.fake", json!(null), json!([replace_at(0, 0, "new text")])),
+                { "kind": "rename", "oldUri": uri_of(&source), "newUri": uri_of(&moved) },
+                { "kind": "delete", "uri": uri_of(&deleted) },
+            ] } },
+        ]}),
+    );
+    run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
+    assist_event(
+        &mut pair.platform,
+        ViewEvent::TreeActivate("choice:0".into()),
+    )
+    .unwrap();
+    pair.wait_for_status("Review changes to 4 files");
+    let files = edit_preview(&pair.platform);
+    assert_eq!(files.len(), 4);
+    assert!(
+        files
+            .iter()
+            .any(|file| file.label.as_deref() == Some("Delete"))
+    );
+    assert!(files.iter().any(|file| {
+        file.label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("Rename from"))
+    }));
+    assert!(
+        files
+            .iter()
+            .any(|file| file.label.as_deref() == Some("Create")
+                && file.after.as_deref() == Some("new text"))
+    );
+    assert!(!created.exists() && !moved.exists() && deleted.exists() && source.exists());
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Applied");
+    assert_eq!(fs::read_to_string(&created).unwrap(), "new text");
+    assert_eq!(fs::read_to_string(&moved).unwrap(), "greet");
+    assert!(!deleted.exists() && !source.exists());
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    pair.wait_for_status("Undid the language edit");
+    assert!(!created.exists() && !moved.exists());
+    assert_eq!(fs::read_to_string(deleted).unwrap(), "greet");
+    assert_eq!(fs::read_to_string(source).unwrap(), "greet");
+}
+
+#[test]
+fn open_resource_operations_keep_dirty_text_and_undo_the_session_moves() {
+    for dirty in [false, true] {
+        let mut pair = Pair::new(&[]);
+        let source = pair.project.file("lib.fake");
+        let moved = pair.project.file("moved.fake");
+        let deleted = pair.project.file("main.fake");
+        let original = "fn greet() {}";
+        let main_uri = uri_of(&deleted);
+        let moved_uri = uri_of(&moved);
+        let main_original = "greet(); greet();";
+        let live = if dirty { "fn unsaved() {}" } else { original };
+        let main_live = if dirty { "unsaved();" } else { main_original };
+        if dirty {
+            edit(&mut pair.platform, pair.lib, live);
+            edit(&mut pair.platform, pair.main, main_live);
+        }
+
+        answering(
+            &pair.project,
+            &json!({ "textDocument/codeAction": [
+            { "title": "Reorganize open sources", "edit": { "documentChanges": [
+                { "kind": "rename", "oldUri": uri_of(&source), "newUri": uri_of(&moved) },
+                { "kind": "delete", "uri": uri_of(&deleted) }
+            ] } }
+        ] }),
+        );
+        let offer = |pair: &mut Pair| {
+            run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
+            assist_event(
+                &mut pair.platform,
+                ViewEvent::TreeActivate("choice:0".into()),
+            )
+        };
+
+        fs::write(&moved, "occupied").unwrap();
+        offer(&mut pair).unwrap();
+        settle(
+            &mut pair.platform,
+            "an occupied destination is refused",
+            |platform| {
+                platform
+                    .shell()
+                    .status()
+                    .contains("destination already exists")
+            },
+        );
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "occupied");
+        assert_eq!(pair.text(pair.lib), live);
+        fs::remove_file(&moved).unwrap();
+
+        offer(&mut pair).unwrap();
+        pair.wait_for_status("Review changes to 3 files");
+        let files = edit_preview(&pair.platform);
+        assert!(
+            files
+                .iter()
+                .any(|file| file.path == moved && file.after.as_deref() == Some(live))
+        );
+        assert!(
+            files
+                .iter()
+                .any(|file| file.path == deleted && file.before.as_deref() == Some(main_live))
+        );
+        assist_event(&mut pair.platform, PreviewDecision::Cancel.into()).unwrap();
+        assert!(!moved.exists());
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+        assert_eq!(fs::read_to_string(&deleted).unwrap(), main_original);
+
+        offer(&mut pair).unwrap();
+        pair.wait_for_status("Review changes to 3 files");
+        assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+        pair.wait_for_status("Applied");
+        let shell = pair.platform.shell();
+        let lib = shell.document(pair.lib).unwrap();
+        assert_eq!(lib.backing_file(), Some(moved.as_path()));
+        assert_eq!(lib.title, "moved.fake");
+        assert!(shell.document(pair.main).unwrap().backing_file().is_none());
+        assert!(
+            session(&pair.platform, pair.main)
+                .unwrap()
+                .removed_by_edit()
+        );
+        assert_eq!(session(&pair.platform, pair.lib).unwrap().path(), moved);
+        assert_eq!(pair.text(pair.lib), live);
+        assert_eq!(pair.text(pair.main), main_live);
+        assert_eq!(
+            session(&pair.platform, pair.lib).unwrap().status().dirty,
+            dirty
+        );
+        assert_eq!(fs::read_to_string(&moved).unwrap(), original);
+        assert!(!source.exists() && !deleted.exists());
+        settle_log(
+            &mut pair.platform,
+            &pair.project,
+            "the deleted and moved paths close on the server",
+            |log| {
+                let closed = |uri: &str| {
+                    log.iter().any(|message| {
+                        message["method"] == "textDocument/didClose"
+                            && message["params"]["textDocument"]["uri"] == uri
+                    })
+                };
+                closed(&main_uri)
+                    && closed(&uri_of(&source))
+                    && log.iter().any(|message| {
+                        message["method"] == "textDocument/didOpen"
+                            && message["params"]["textDocument"]["uri"] == moved_uri
+                            && message["params"]["textDocument"]["text"] == live
+                    })
+            },
+        );
+        run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        pair.wait_for_status("Undid the language edit");
+        assert!(!moved.exists());
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+        assert_eq!(fs::read_to_string(&deleted).unwrap(), main_original);
+        assert_eq!(session(&pair.platform, pair.lib).unwrap().path(), source);
+        assert!(
+            !session(&pair.platform, pair.main)
+                .unwrap()
+                .removed_by_edit()
+        );
+        assert_eq!(
+            pair.platform
+                .shell()
+                .document(pair.main)
+                .unwrap()
+                .backing_file(),
+            Some(deleted.as_path())
+        );
+        assert_eq!(pair.text(pair.lib), live);
+        assert_eq!(pair.text(pair.main), main_live);
+
+        offer(&mut pair).unwrap();
+        pair.wait_for_status("Review changes to 3 files");
+        assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+        pair.wait_for_status("Applied");
+        edit(&mut pair.platform, pair.lib, "newer text");
+        let error = run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap_err();
+        assert!(error.contains("moved.fake"), "{error}");
+        assert_eq!(pair.text(pair.lib), "newer text");
+        assert_eq!(fs::read_to_string(&moved).unwrap(), original);
+        assert!(!deleted.exists() && !source.exists());
+    }
+}
+
+#[test]
+fn closed_resource_preview_describes_the_final_disposition() {
+    for delete in [true, false] {
+        let mut pair = Pair::new(&[]);
+        let source = pair.project.file("closed.fake");
+        let middle = pair.project.file("intermediate.fake");
+        let destination = pair.project.file("destination.fake");
+        let original = "greet\nsecond line\n";
+        fs::write(&source, original).unwrap();
+        let last = if delete {
+            json!({ "kind": "delete", "uri": uri_of(&middle) })
+        } else {
+            json!({ "kind": "rename", "oldUri": uri_of(&middle), "newUri": uri_of(&destination) })
+        };
+        answering(
+            &pair.project,
+            &json!({ "textDocument/codeAction": [
+                { "title": "Reorganize", "edit": { "documentChanges": [
+                    { "kind": "rename", "oldUri": uri_of(&source), "newUri": uri_of(&middle) },
+                    last
+                ] } }
+            ] }),
+        );
+        let confirm = |pair: &mut Pair, decision: PreviewDecision| {
+            run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
+            assist_event(
+                &mut pair.platform,
+                ViewEvent::TreeActivate("choice:0".into()),
+            )
+            .unwrap();
+            let status = if delete {
+                "Review changes to 1 file"
+            } else {
+                "Review changes to 2 files"
+            };
+            pair.wait_for_status(status);
+            let preview = edit_preview(&pair.platform);
+            let source_row = preview.iter().find(|row| row.path == source).unwrap();
+            let label = if delete {
+                "Delete"
+            } else {
+                "Rename to destination.fake"
+            };
+            assert_eq!(source_row.label.as_deref(), Some(label));
+            assert_eq!(source_row.before.as_deref(), Some(original));
+            assert!(source_row.after.is_none());
+            assert!(preview.iter().all(|row| row.path != middle));
+            if delete {
+                assert_eq!(preview.len(), 1);
+            } else {
+                assert_eq!(preview.len(), 2);
+                let target = preview.iter().find(|row| row.path == destination).unwrap();
+                assert_eq!(target.label.as_deref(), Some("Rename from closed.fake"));
+                assert_eq!(target.after.as_deref(), Some(original));
+            }
+            assert_eq!(fs::read_to_string(&source).unwrap(), original);
+            assert!(!middle.exists() && !destination.exists());
+            assist_event(&mut pair.platform, decision.into()).unwrap();
+        };
+
+        confirm(&mut pair, PreviewDecision::Cancel);
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+        assert!(!middle.exists() && !destination.exists());
+
+        confirm(&mut pair, PreviewDecision::Apply);
+        pair.wait_for_status("Applied");
+        assert!(!source.exists() && !middle.exists());
+        if delete {
+            assert!(!destination.exists());
+        } else {
+            assert_eq!(fs::read_to_string(&destination).unwrap(), original);
+        }
+        run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        pair.wait_for_status("Undid the language edit");
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+        assert!(!middle.exists() && !destination.exists());
+    }
+}
+
+#[test]
+fn chained_moves_keep_the_open_session_at_the_final_destination() {
+    for recreate_middle in [false, true] {
+        let mut pair = Pair::new(&[]);
+        let source = pair.project.file("lib.fake");
+        let middle = pair.project.file("intermediate.fake");
+        let destination = pair.project.file("destination.fake");
+        let saved = "fn greet() {}";
+        let draft = "fn unsaved() {}";
+        let new_middle = "an unrelated file";
+        edit(&mut pair.platform, pair.lib, draft);
+        let original_session = session(&pair.platform, pair.lib).unwrap();
+        let mut operations = vec![
+            json!({ "kind": "rename", "oldUri": uri_of(&source), "newUri": uri_of(&middle) }),
+            json!({ "kind": "rename", "oldUri": uri_of(&middle), "newUri": uri_of(&destination) }),
+        ];
+        if recreate_middle {
+            operations.extend([
+                json!({ "kind": "create", "uri": uri_of(&middle) }),
+                pair.file_edit(
+                    "intermediate.fake",
+                    json!(null),
+                    json!([replace_at(0, 0, new_middle)]),
+                ),
+            ]);
+        }
+        answering(
+            &pair.project,
+            &json!({ "textDocument/codeAction": [
+            { "title": "Move twice", "edit": { "documentChanges": operations } }
+        ] }),
+        );
+        run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
+        assist_event(
+            &mut pair.platform,
+            ViewEvent::TreeActivate("choice:0".into()),
+        )
+        .unwrap();
+        let count = if recreate_middle { 3 } else { 2 };
+        pair.wait_for_status(&format!("Review changes to {count} files"));
+        let files = edit_preview(&pair.platform);
+        assert_eq!(files.len(), count);
+        assert!(files.iter().any(|file| file.path == source
+            && file.label.as_deref() == Some("Rename to destination.fake")));
+        assert!(files.iter().any(|file| file.path == destination
+            && file.label.as_deref() == Some("Rename from lib.fake")
+            && file.after.as_deref() == Some(draft)));
+        assert_eq!(fs::read_to_string(&source).unwrap(), saved);
+        assert!(!middle.exists() && !destination.exists());
+
+        assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+        pair.wait_for_status("Applied");
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), saved);
+        assert_eq!(original_session.path(), destination);
+        assert_eq!(pair.text(pair.lib), draft);
+        assert!(original_session.status().dirty);
+        assert_eq!(session(&pair.platform, pair.lib).unwrap(), original_session);
+        if recreate_middle {
+            assert_eq!(fs::read_to_string(&middle).unwrap(), new_middle);
+            let reopened = open(&mut pair.platform, &middle);
+            assert_ne!(reopened, pair.lib);
+            assert_eq!(pair.text(reopened), new_middle);
+            pair.platform.close_document(reopened);
+        } else {
+            assert!(!middle.exists());
+        }
+        run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        pair.wait_for_status("Undid the language edit");
+        assert!(!middle.exists() && !destination.exists());
+        assert_eq!(fs::read_to_string(&source).unwrap(), saved);
+        assert_eq!(original_session.path(), source);
+        assert_eq!(pair.text(pair.lib), draft);
+        assert!(original_session.status().dirty);
+    }
+}
+
+#[test]
+fn a_recreated_path_opens_apart_from_the_deleted_draft() {
+    let mut pair = Pair::new(&[]);
+    let former = pair.project.file("lib.fake");
+    let copy = pair.project.file("draft.fake");
+    let draft = "unsaved edits";
+    let replacement = "independently recreated";
+    edit(&mut pair.platform, pair.lib, draft);
+    answering(
+        &pair.project,
+        &json!({ "textDocument/codeAction": [
+        { "title": "Delete source", "edit": { "documentChanges": [
+            { "kind": "delete", "uri": uri_of(&former) }
+        ] } }
+    ] }),
+    );
+    run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
+    assist_event(
+        &mut pair.platform,
+        ViewEvent::TreeActivate("choice:0".into()),
+    )
+    .unwrap();
+    pair.wait_for_status("Review changes to 1 file");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Applied");
+    assert!(!former.exists());
+    let detached = session(&pair.platform, pair.lib).unwrap();
+    assert_eq!(detached.path(), former);
+    assert!(detached.backing_path().is_none());
+    assert_ne!(
+        pair.platform.shell().document(pair.lib).unwrap().resource,
+        former.to_str().unwrap()
+    );
+
+    fs::write(&former, replacement).unwrap();
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    pair.wait_for_status("Cannot undo the language edit");
+    assert!(
+        pair.platform
+            .shell()
+            .status()
+            .contains(former.to_str().unwrap())
+    );
+    assert_eq!(pair.text(pair.lib), draft);
+    assert_eq!(fs::read_to_string(&former).unwrap(), replacement);
+    let reopened = open(&mut pair.platform, &former);
+    assert_ne!(reopened, pair.lib);
+    assert_eq!(pair.text(reopened), replacement);
+    let error = run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap_err();
+    assert!(error.contains(former.to_str().unwrap()), "{error}");
+    assert_eq!(pair.text(pair.lib), draft);
+    assert_eq!(pair.text(reopened), replacement);
+    assert_eq!(fs::read_to_string(&former).unwrap(), replacement);
+
+    pair.platform.activate_document(pair.lib);
+    pair.platform
+        .execute(
+            &CommandId::literal(retrowork_editor::COMMAND_SAVE_AS),
+            Some(&json!({ "path": copy })),
+        )
+        .unwrap();
+    settle(
+        &mut pair.platform,
+        "the detached draft is saved under its new name",
+        |_| detached.backing_path().as_deref() == Some(copy.as_path()),
+    );
+    assert_eq!(fs::read_to_string(&copy).unwrap(), draft);
+    assert_eq!(fs::read_to_string(&former).unwrap(), replacement);
+    assert_eq!(pair.text(reopened), replacement);
+}
+
+#[test]
+fn late_disk_conflicts_preserve_external_work_and_skip_apply_and_undo_buffer_commits() {
+    for forward in [true, false] {
+        let mut pair = Pair::new(&[]);
+        let first = pair.project.file("closed.fake");
+        let middle = pair.project.file("middle.fake");
+        let last = pair.project.file("other-package/closed.fake");
+        fs::write(&middle, "greet").unwrap();
+        pair.answer_rename(json!({ "changes": {
+            pair.project.uri("main.fake"): [replace_at(0, 5, "hello")],
+            uri_of(&first): [replace_at(0, 5, "hello")],
+            uri_of(&middle): [replace_at(0, 5, "hello")],
+            uri_of(&last): [replace_at(0, 5, "hello")],
+        }}));
+        pair.rename("hello").unwrap();
+        pair.wait_for_status("Review changes to 4 files");
+        if !forward {
+            assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+            pair.wait_for_status("Renamed");
+        }
+        let (before, published) = if forward {
+            ("greet", "hello")
+        } else {
+            ("hello", "greet")
+        };
+        let buffer = pair.text(pair.main);
+        let earlier = first.clone();
+        let later = last.clone();
+        let replaced = pair.project.file("external.fake");
+        pair.platform
+            .shell_mut()
+            .before_workspace_write(move |path| {
+                if path == later {
+                    assert_eq!(fs::read_to_string(&earlier).unwrap(), published);
+                    if forward {
+                        fs::write(&earlier, "other").unwrap();
+                    } else {
+                        fs::write(&replaced, published).unwrap();
+                        fs::rename(&replaced, &earlier).unwrap();
+                    }
+                }
+                Ok(())
+            });
+        let external = if forward { "other" } else { published };
+        if forward {
+            assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+            pair.wait_for_status("Cannot apply the language edit");
+        } else {
+            run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+            pair.wait_for_status("Cannot undo the language edit");
+        }
+        assert!(
+            pair.platform
+                .shell()
+                .status()
+                .contains(first.to_str().unwrap())
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), external);
+        assert_eq!(fs::read_to_string(&middle).unwrap(), before);
+        assert_eq!(fs::read_to_string(&last).unwrap(), before);
+        assert_eq!(pair.text(pair.main), buffer);
+    }
+}
+
+#[test]
+fn a_fake_server_edit_rolls_back_written_files_and_retries_after_a_write_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut pair = Pair::new(&[]);
+    let first = pair.project.file("closed.fake");
+    let second = pair.project.file("other-package/closed.fake");
+    pair.answer_rename(json!({ "changes": {
+        pair.project.uri("main.fake"): [replace_at(0, 5, "hello")],
+        uri_of(&first): [replace_at(0, 5, "hello")],
+        uri_of(&second): [replace_at(0, 5, "hello")],
+    }}));
+    pair.rename("hello").unwrap();
+    pair.wait_for_status("Review changes to 3 files");
+    let fail = AtomicBool::new(true);
+    let target = second.clone();
+    let earlier = first.clone();
+    pair.platform
+        .shell_mut()
+        .before_workspace_write(move |path| {
+            if path == target && fail.swap(false, Ordering::Relaxed) {
+                assert_eq!(fs::read_to_string(&earlier).unwrap(), "hello");
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            Ok(())
+        });
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Cannot apply the language edit");
+    assert!(
+        pair.platform
+            .shell()
+            .status()
+            .contains("other-package/closed.fake")
+    );
+    assert_eq!(pair.text(pair.main), "greet(); greet();");
+    assert_eq!(fs::read_to_string(&first).unwrap(), "greet");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "greet");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Renamed");
+    assert_eq!(pair.text(pair.main), "hello(); greet();");
+    assert_eq!(fs::read_to_string(&first).unwrap(), "hello");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "hello");
+}
+
 #[test]
 fn an_invalid_rename_changes_no_file() {
     let mut pair = Pair::new(&[]);
@@ -2938,7 +3814,7 @@ fn an_invalid_rename_changes_no_file() {
     );
 
     // A range outside the text, two overlapping changes, a file the user has
-    // not opened and edits to files that are not text.
+    // missing and edits to files that are not text.
     let main = good_main(&pair);
     let lib = pair.file_edit(
         "lib.fake",
@@ -2977,14 +3853,14 @@ fn an_invalid_rename_changes_no_file() {
     );
     let main = good_main(&pair);
     let closed = pair.file_edit(
-        "closed.fake",
+        "missing.fake",
         json!(null),
         json!([replace_at(0, 5, "hello")]),
     );
     assert_refused(
         &mut pair,
         json!({ "documentChanges": [main, closed] }),
-        "open these files first: closed.fake",
+        "the edit of missing.fake is invalid: the file does not exist",
     );
     let main = good_main(&pair);
     let twice = good_main(&pair);
@@ -2994,11 +3870,15 @@ fn an_invalid_rename_changes_no_file() {
         "the edit of main.fake is invalid: it names the file twice",
     );
     let main = good_main(&pair);
-    let create = json!({ "kind": "create", "uri": pair.project.uri("new.fake") });
+    let create = json!({ "kind": "create", "uri": pair.project.uri("closed.fake"), "options": {"overwrite": true} });
+    let closed = pair.project.file("closed.fake");
     assert_refused(
         &mut pair,
         json!({ "documentChanges": [main, create] }),
-        "the edit creates, renames or deletes files, which is not supported",
+        &format!(
+            "the edit of {} is invalid: destination already exists",
+            closed.display()
+        ),
     );
     assert_refused(
         &mut pair,
@@ -3022,6 +3902,15 @@ fn a_rename_is_refused_when_any_file_changed_after_the_server_was_asked() {
         pair.project.uri("lib.fake"): [replace_at(3, 8, "hello")],
     }}));
     pair.rename("hello").unwrap();
+    settle_log(
+        &mut pair.platform,
+        &pair.project,
+        "the first rename was sent",
+        |log| {
+            log.iter()
+                .any(|message| message["method"] == "textDocument/rename")
+        },
+    );
     // The other file is edited while the answer is on its way.
     let lib = pair.lib;
     edit(&mut pair.platform, lib, "fn greet() {} // edited");
@@ -3033,6 +3922,17 @@ fn a_rename_is_refused_when_any_file_changed_after_the_server_was_asked() {
 
     // The document asked about was edited: the answer is outdated.
     pair.rename("hello").unwrap();
+    settle_log(
+        &mut pair.platform,
+        &pair.project,
+        "the second rename was sent",
+        |log| {
+            log.iter()
+                .filter(|message| message["method"] == "textDocument/rename")
+                .count()
+                == 2
+        },
+    );
     let main = pair.main;
     edit(&mut pair.platform, main, "greet(); greet(); // edited");
     pair.wait_for_status("Rename Symbol: the document changed before the language server answered");
@@ -3050,14 +3950,15 @@ fn a_language_edit_is_not_undone_after_one_of_its_files_changed() {
         pair.project.uri("lib.fake"): [replace_at(3, 8, "hello")],
     }}));
     pair.rename("hello").unwrap();
-    pair.wait_for_status("Renamed `greet` in 2 files");
+    pair.wait_for_status("Review changes to ");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
 
     // The user types in one file; undoing the rename elsewhere would leave
     // a mix, so nothing is undone.
     let lib = pair.lib;
     edit(&mut pair.platform, lib, "fn hello() {} // typed");
     let error = run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap_err();
-    assert!(error.contains("lib.fake changed after the edit"), "{error}");
+    assert!(error.contains("lib.fake: the document changed"), "{error}");
     assert_eq!(
         pair.texts(),
         ["hello(); greet();", "fn hello() {} // typed"]
@@ -3069,7 +3970,7 @@ fn a_language_edit_is_not_undone_after_one_of_its_files_changed() {
 }
 
 #[test]
-fn code_actions_list_only_text_edits_and_apply_when_picked() {
+fn code_actions_list_edit_only_actions_and_apply_when_picked() {
     let project = Project::new();
     fs::write(project.file("main.fake"), "one bad").unwrap();
     let uri = project.uri("main.fake");
@@ -3096,13 +3997,14 @@ fn code_actions_list_only_text_edits_and_apply_when_picked() {
     run_until(
         &mut platform,
         COMMAND_CODE_ACTIONS,
-        "1 code action at `bad` (3 more",
+        "2 code actions at `bad` (2 more",
     );
     assert_eq!(
         assistance(&platform),
         [
-            "1 code action at `bad` (3 more cannot be applied as text edits)",
+            "2 code actions at `bad` (2 more require unsupported operations)",
             "  Fix bad  quickfix",
+            "  Move the file",
         ]
     );
     let sent = &project.received_of("textDocument/codeAction")[0]["params"];
@@ -3149,8 +4051,9 @@ fn files_of_another_server_change_only_while_they_have_no_unsaved_edits() {
     run(&mut platform, COMMAND_RENAME).unwrap();
     assist_event(&mut platform, ViewEvent::InputSubmitted("hello".into())).unwrap();
     settle(&mut platform, "the rename", |platform| {
-        platform.shell().status().starts_with("Renamed")
+        platform.shell().status().starts_with("Review changes to ")
     });
+    assist_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
     assert_eq!(text(&platform, main), "hello();");
     assert_eq!(text(&platform, other), "1st\nsecond\n  third");
     run(&mut platform, COMMAND_UNDO_EDIT).unwrap();
@@ -3189,7 +4092,7 @@ fn a_completion_with_too_many_edits_is_refused_before_any_work() {
     let error = assist_event(&mut platform, ViewEvent::TreeActivate("choice:0".into()));
     assert_eq!(
         error.unwrap_err(),
-        "`big` was not applied: the edit has more than 10000 changes"
+        "`big` was not applied: the edit has more than 10000 changes or 256 paths"
     );
     let session = session(&platform, id).unwrap();
     assert_eq!(session.text(), "fn main() { gre }");
@@ -3236,7 +4139,8 @@ fn an_action_that_changes_nothing_keeps_the_undo_of_the_edit_before_it() {
         }),
     );
     pair.rename("hello").unwrap();
-    pair.wait_for_status("Renamed `greet` in 2 files");
+    pair.wait_for_status("Review changes to ");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
     let renamed = pair.texts();
     assert_eq!(renamed, ["hello(); greet();", "fn hello() {}"]);
 

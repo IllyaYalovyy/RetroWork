@@ -739,3 +739,27 @@ its ownership after reaping the process group. A background worker removes
 released directories so recursive deletion stays off the workbench thread.
 Normal Exit joins that worker through the existing background quit flow so
 the process stays alive until queued cleanup finishes.
+
+
+## Workspace language edits
+
+Use the `diff` module in the existing `gpui-component` 0.10.0 re-export
+from GPUI Kit for the preview. The component takes unified patch input.
+Use `similar` 2.7.0, already in the lockfile, to produce line hunks from
+in-memory texts. This keeps diff calculation independent of Git and
+allows previews of unsaved buffers and new files. Use the existing
+`lsp-types` workspace and resource operations in the adapter. The
+platform's preview and transaction carry plain text, paths and revisions.
+
+Reuse the `ignore` crate already used by Find File to bound traversal and
+honor workspace ignore rules. It works in projects without Git and avoids
+adding a separate directory walker or invoking a subprocess. Use the
+existing SHA-256 implementation for content comparison. Use the shared
+`DocumentFile` staging path and `tempfile::NamedTempFile::persist_noclobber`
+for complete new-file publication, so an occupied destination stays
+untouched. The existing fake server, rust-analyzer and XTEST harness cover
+the resulting behavior without a new executable or toolchain component.
+
+The native runner reuses the workspace's `url` crate to encode file URIs
+for its scripted resource action. This handles paths with spaces and other
+reserved characters through the same adapter as real server responses.

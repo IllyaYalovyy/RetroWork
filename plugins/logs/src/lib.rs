@@ -333,8 +333,8 @@ fn read_records(
     let file = File::open(&source.path).map_err(|error| describe(&error))?;
     let metadata = file.metadata().map_err(|error| describe(&error))?;
     let identity = FileIdentity::from_file(&file, &metadata);
-    if shell.file_reserved(&source.path, identity) {
-        return Err(describe(&"Save As is in progress"));
+    if let Some(reason) = shell.file_reservation_reason(&source.path, identity) {
+        return Err(describe(&reason));
     }
     let too_large = |size| {
         describe(&format!(

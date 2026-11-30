@@ -47,6 +47,7 @@ pub(crate) const STOP_GRACE: Duration = Duration::from_secs(2);
 /// copied into the message on the writer thread, so the UI thread never
 /// serializes a whole file.
 pub(crate) enum Outgoing {
+    Batch(Vec<Outgoing>),
     Message(Message),
     Open {
         uri: Uri,
@@ -62,8 +63,14 @@ pub(crate) enum Outgoing {
 }
 
 impl Outgoing {
-    fn into_message(self) -> Message {
-        match self {
+    fn write(self, stdin: &mut impl std::io::Write) -> std::io::Result<()> {
+        let message = match self {
+            Self::Batch(messages) => {
+                for message in messages {
+                    message.write(stdin)?;
+                }
+                return Ok(());
+            }
             Self::Message(message) => message,
             Self::Open {
                 uri,
@@ -94,7 +101,8 @@ impl Outgoing {
                 },
             )
             .into(),
-        }
+        };
+        message.write(stdin)
     }
 }
 
@@ -168,7 +176,7 @@ impl Connection {
                 move || {
                     let mut stdin = BufWriter::new(stdin);
                     for outgoing in queue {
-                        if let Err(error) = outgoing.into_message().write(&mut stdin) {
+                        if let Err(error) = outgoing.write(&mut stdin) {
                             end_input(&process, &input_ended, &error);
                             break;
                         }

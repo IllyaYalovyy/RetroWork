@@ -16,7 +16,7 @@ use std::{
 
 use retrowork_testkit::{
     driver::{Outcome, Ui, UiDriver},
-    e2e::{App, InputBackend, Setup, XServer},
+    e2e::{App, InputBackend, Setup, XServer, copy_dir},
     sabotage::{Fault, Sabotage},
     scenarios::{
         self, BOTTOM_OUTPUT, BOTTOM_STATISTICS, SCENARIOS, SOURCE_API, SOURCE_AUTH, Scenario,
@@ -456,7 +456,7 @@ fn finish(
     }
 }
 
-/// Only the health scenario substitutes a scripted server in the application's PATH.
+/// Seeds the project session and selects the scripted server for scenarios that need it.
 fn launch_shared_app<'a>(
     server: &'a XServer,
     setup: &Setup,
@@ -465,7 +465,9 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
-        scenarios::RUST_SYMBOL_NAVIGATION => {
+        scenarios::RUST_SYMBOL_NAVIGATION
+        | scenarios::LANGUAGE_EDIT_PREVIEW
+        | scenarios::LANGUAGE_RESOURCE_PREVIEW => {
             let workspace = directory.join("fixtures/workspace");
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
@@ -494,8 +496,15 @@ fn launch_shared_app<'a>(
         })),
         "seed the saved project session",
     )?;
-    if scenario != scenarios::LANGUAGE_HEALTH {
+    if !matches!(
+        scenario,
+        scenarios::LANGUAGE_HEALTH | scenarios::LANGUAGE_RESOURCE_PREVIEW
+    ) {
         return App::launch(server, setup, &state, directory, "app");
+    }
+    if scenario == scenarios::LANGUAGE_RESOURCE_PREVIEW {
+        copy_dir(&setup.fixtures, &directory.join("fixtures"))?;
+        seed_resource_action(&workspace)?;
     }
     let fake = setup.demo.with_file_name("retrowork-fake-language-server");
     if !fake.is_file() {
@@ -514,6 +523,45 @@ fn launch_shared_app<'a>(
         "link the fake server",
     )?;
     App::launch_with_tool_path(server, setup, &state, directory, &tools)
+}
+
+fn seed_resource_action(workspace: &Path) -> Outcome {
+    let sources = workspace.join("app/src");
+    for (name, text) in [
+        ("move_me.rs", "pub fn retained() {}\n"),
+        ("retired.rs", "pub fn retired() {}\n"),
+    ] {
+        io(
+            fs::write(sources.join(name), text),
+            "seed a resource source file",
+        )?;
+    }
+    let uri = |name| {
+        url::Url::from_file_path(sources.join(name))
+            .expect("absolute fixture path")
+            .to_string()
+    };
+    let created = uri("created.rs");
+    let answers = serde_json::json!({ "textDocument/codeAction": [
+        { "title": "Reorganize source files", "edit": { "documentChanges": [
+            { "kind": "create", "uri": created },
+            { "textDocument": { "uri": created, "version": null }, "edits": [{
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                "newText": "pub fn created() {}\n"
+            }] },
+            { "kind": "rename", "oldUri": uri("move_me.rs"), "newUri": uri("move_intermediate.rs") },
+            { "kind": "rename", "oldUri": uri("move_intermediate.rs"), "newUri": uri("moved.rs") },
+            { "kind": "rename", "oldUri": uri("retired.rs"), "newUri": uri("retired_intermediate.rs") },
+            { "kind": "delete", "uri": uri("retired_intermediate.rs") }
+        ] } }
+    ] });
+    io(
+        fs::write(
+            workspace.join(".retrowork-e2e-answers.json"),
+            answers.to_string(),
+        ),
+        "seed the scripted code action",
+    )
 }
 
 fn run_shared(
@@ -1372,6 +1420,16 @@ fn run_negative_controls(
             scenarios::RUST_SYMBOL_NAVIGATION,
         ),
         (
+            scenarios::DROPPED_EDIT_DISCLOSURE,
+            Fault::DropPointer,
+            scenarios::LANGUAGE_EDIT_PREVIEW,
+        ),
+        (
+            "dropped-pointer-applying-language-edit",
+            Fault::DropPointer,
+            scenarios::LANGUAGE_EDIT_PREVIEW,
+        ),
+        (
             "dropped-keyboard-assisting-rust",
             Fault::DropKeyboard,
             "rust-analyzer-assistance",
@@ -1460,6 +1518,11 @@ fn run_negative_controls(
                 if scenario == scenarios::RUST_SYMBOL_NAVIGATION {
                     scenarios::prepare_rust_symbol_navigation(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::LANGUAGE_EDIT_PREVIEW {
+                    scenarios::select_workspace_main(&mut Ui::new(&mut app))?;
+                    scenarios::enlarge_edit_preview(&mut Ui::new(&mut app))?;
+                    scenarios::prepare_workspace_rename(&mut Ui::new(&mut app), true)?;
+                }
                 if scenario == "rust-analyzer-assistance" {
                     scenarios::prepare_rust_assistance(&mut Ui::new(&mut app))?;
                 }
@@ -1478,6 +1541,14 @@ fn run_negative_controls(
                         }
                         (scenarios::RUST_SYMBOL_NAVIGATION, _) => {
                             scenarios::navigate_rust_symbols(&mut ui)
+                        }
+                        (scenarios::LANGUAGE_EDIT_PREVIEW, _)
+                            if name == scenarios::DROPPED_EDIT_DISCLOSURE =>
+                        {
+                            scenarios::set_preview_file_collapsed(&mut ui, true)
+                        }
+                        (scenarios::LANGUAGE_EDIT_PREVIEW, _) => {
+                            scenarios::apply_workspace_rename(&mut ui)
                         }
                         ("rust-analyzer-assistance", _) => {
                             scenarios::request_rust_assistance(&mut ui)
@@ -1501,6 +1572,12 @@ fn run_negative_controls(
                         }
                         "dropped-keyboard-configuring-builds" => {
                             "trace has no `ui.key_down alt-shift-f10`"
+                        }
+                        scenarios::DROPPED_EDIT_DISCLOSURE => {
+                            "trace has no `diff.file-collapsed app/src/main.rs`"
+                        }
+                        "dropped-pointer-applying-language-edit" => {
+                            "trace has no `ui.activate view.language-server.assist.preview.apply`"
                         }
                         "dropped-keyboard-assisting-rust" => {
                             "trace has no `ui.activate key.ctrl-alt-d`"

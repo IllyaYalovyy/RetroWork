@@ -102,9 +102,13 @@ fn options() -> Options {
         .and_then(|name| Path::new(name).file_name())
         .is_some_and(|name| name == "rust-analyzer")
     {
-        // The native test runner gives only the health scenario this alias.
-        options.progress_until = Some(".retrowork-e2e-loaded".into());
-        options.hold_definitions = Some(".retrowork-e2e-stall".into());
+        let answers = ".retrowork-e2e-answers.json";
+        if Path::new(answers).is_file() {
+            options.answers = Some(answers.into());
+        } else {
+            options.progress_until = Some(".retrowork-e2e-loaded".into());
+            options.hold_definitions = Some(".retrowork-e2e-stall".into());
+        }
     }
     let number = |value: Option<String>| value.and_then(|ms| ms.parse().ok());
     while let Some(arg) = args.next() {

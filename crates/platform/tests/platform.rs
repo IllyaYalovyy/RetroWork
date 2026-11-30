@@ -1371,6 +1371,7 @@ fn documents_open_once_per_identity_and_default_identity_is_the_resource() {
         ("aliases.doc", "File"),
         ("aliases.doc", "FILE"),
         ("aliases.doc", "file"),
+        ("aliases.doc", "retrowork:detached:Notes.rs"),
         ("plain.doc", "File"),
         ("plain.doc", "FILE"),
     ] {
@@ -1398,6 +1399,10 @@ fn documents_open_once_per_identity_and_default_identity_is_the_resource() {
         opened,
         [
             ("aliases.doc".to_owned(), "file".to_owned()),
+            (
+                "aliases.doc".to_owned(),
+                "retrowork:detached:notes.rs".to_owned()
+            ),
             ("plain.doc".to_owned(), "File".to_owned()),
             ("plain.doc".to_owned(), "FILE".to_owned()),
         ]

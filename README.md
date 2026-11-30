@@ -277,11 +277,33 @@ Language help appears only when you ask for it from the Code menu. Complete
 (`Ctrl+Alt+D`) and Code Actions (`Alt+Enter`) show their answers in the
 *Assistance* view; nothing pops up while you type and nothing is inserted
 until you double-click a completion or code action. Rename Symbol (`F2`) asks
-for the new name in that view. A change from the server is applied only if
-every file it names is open and still has the text the server saw; otherwise
-no file changes and the reason is shown. Each changed file undoes with one
-`Ctrl+Z`, and Code > Undo Language Edit takes the whole change back in every
-file.
+for the new name in that view. Edits to several files or any closed file show
+a line-by-line preview in *Assistance*. **Apply** makes the changes and
+**Cancel** discards the preview. Open files change in their editors and still
+need saving. Closed files change on disk. Actions can create, move and
+delete files inside the workspace. The preview shows where moved files end up
+and marks files deleted during a move sequence as deletions. Existing
+destinations are protected. A moved tab follows its file to the final
+destination and keeps its unsaved text.
+A deleted tab keeps its buffer for Undo Language Edit or Save As. If the
+former path is recreated, it opens in a separate tab and Undo refuses to
+replace it.
+
+Code > Undo Language Edit restores the last complete change, including
+closed and created files. RetroWork sends the language server the exact
+text of affected closed files and asks again before showing the preview.
+If the retry names another existing closed file, RetroWork refuses the
+whole edit and names that file. A code action must have a unique title and
+kind in both responses to be retried. Apply and Undo check the affected buffers
+and files while disk work runs in the background. Assistance cannot start
+another language edit until that operation finishes. If an affected buffer
+changes during the operation, RetroWork restores its disk writes and
+keeps the newer text. If an outside writer changes a file just published by the
+edit, RetroWork keeps the outside change and restores the other writes.
+Editing, closing, or saving an affected tab after Apply prevents this undo.
+Regular UTF-8 files within the server's workspace are eligible for disk edits. Ignored
+files, generated output, directory operations and actions that require a
+separate server command are outside this workflow.
 
 For Cargo, project discovery runs `cargo metadata --no-deps` to read the
 manifests. Build,

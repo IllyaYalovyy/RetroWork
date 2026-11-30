@@ -11,6 +11,7 @@ semver = { workspace = true }
 futures = { workspace = true }
 # Incremental Tree-sitter highlighting of Rust sources in the editor.
 gpui = { workspace = true, features = ["tree-sitter-rust"] }
+similar = "=2.7.0"
 retrowork-platform = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

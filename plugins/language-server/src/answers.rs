@@ -4,12 +4,12 @@
 //! Servers' answers are shown as they are. Nothing here edits a document;
 //! a [`Choice`] only carries the edits to apply if the user picks it.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use lsp_types::{
-    CodeActionOrCommand, CompletionItem, CompletionResponse, CompletionTextEdit, Documentation,
-    Hover, HoverContents, MarkedString, ParameterLabel, Range, SignatureHelp, TextEdit,
-    WorkspaceEdit,
+    CodeAction, CodeActionOrCommand, CompletionItem, CompletionResponse, CompletionTextEdit,
+    Documentation, Hover, HoverContents, MarkedString, ParameterLabel, Range, SignatureHelp,
+    TextEdit, WorkspaceEdit,
 };
 use retrowork_platform::TextPoint;
 use ropey::Rope;
@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::{
     MAX_RESULTS,
-    edits::{self, FileEdit},
+    edits::{self, FileEdit, Operation},
     text::{self, Encoding},
 };
 
@@ -34,7 +34,9 @@ pub(crate) struct Choice {
     pub(crate) label: String,
     /// What kind of completion or code action it is.
     pub(crate) detail: String,
-    pub(crate) files: Vec<FileEdit>,
+    pub(crate) files: Vec<Operation>,
+    /// Whether this action shares its title and kind with another offered action.
+    pub(crate) ambiguous: bool,
 }
 
 /// The choices of an answer, at most [`MAX_RESULTS`].
@@ -143,17 +145,18 @@ pub(crate) fn completions(
             let kind = item.kind.map(|kind| format!("{kind:?}"));
             Choice {
                 label: item.label.clone(),
+                ambiguous: false,
                 detail: [kind, item.detail.clone()]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" "),
-                files: vec![FileEdit {
+                files: vec![Operation::Edit(FileEdit {
                     path: path.to_path_buf(),
                     version: None,
                     edits,
                     cursor_after: Some(0),
-                }],
+                })],
             }
         })
         .collect();
@@ -186,30 +189,28 @@ fn completion_edit(
     }
 }
 
-/// The code actions of an answer that change text. Actions that are
-/// disabled, run a command (alone or after their edit) or change more than
-/// text are counted as hidden: applying only the edit of an action that also
-/// runs a command would do half of what it promises.
+/// Lists edit-only code actions, including file operations. Hides disabled
+/// or command-bearing actions because applying the edit alone is incomplete.
 pub(crate) fn code_actions(value: Value) -> Result<Choices, String> {
     let offered = read::<Vec<CodeActionOrCommand>>(value)?.unwrap_or_default();
     let total = offered.len();
+    let mut ambiguous = vec![false; total];
+    let mut first = HashMap::new();
+    for (index, item) in offered.iter().enumerate() {
+        if let CodeActionOrCommand::CodeAction(action) = item
+            && let Some(previous) = first.insert(action_key(action), index)
+        {
+            ambiguous[previous] = true;
+            ambiguous[index] = true;
+        }
+    }
     let mut choices = Vec::new();
-    for offered in offered {
-        let CodeActionOrCommand::CodeAction(action) = offered else {
-            continue;
-        };
-        let files = match (action.edit, action.command, action.disabled) {
-            (Some(edit), None, None) => edits::files(edit),
-            _ => continue,
-        };
-        if let Ok(files) = files {
-            choices.push(Choice {
-                label: action.title,
-                detail: action
-                    .kind
-                    .map_or_else(String::new, |kind| kind.as_str().to_owned()),
-                files,
-            });
+    for (item, ambiguous) in offered.into_iter().zip(ambiguous) {
+        if let CodeActionOrCommand::CodeAction(action) = item
+            && let Some(mut choice) = decode_action(action)
+        {
+            choice.ambiguous = ambiguous;
+            choices.push(choice);
         }
     }
     let hidden = total - choices.len();
@@ -217,8 +218,50 @@ pub(crate) fn code_actions(value: Value) -> Result<Choices, String> {
     Ok(Choices { choices, hidden })
 }
 
+/// Finds the selected action in the entire refreshed answer. Even an
+/// unavailable duplicate makes its identity ambiguous.
+pub(crate) fn retried_code_action(value: Value, selected: &Choice) -> Result<Choice, String> {
+    let offered = read::<Vec<CodeActionOrCommand>>(value)?.unwrap_or_default();
+    let expected = (selected.label.as_str(), selected.detail.as_str());
+    let mut matching = offered.into_iter().filter_map(|item| match item {
+        CodeActionOrCommand::CodeAction(action) if action_key(&action) == expected => Some(action),
+        _ => None,
+    });
+    matching
+        .next()
+        .filter(|_| matching.next().is_none())
+        .and_then(decode_action)
+        .ok_or_else(|| {
+            format!(
+                "The server no longer offers a unique `{}` action",
+                selected.label
+            )
+        })
+}
+
+fn action_key(action: &CodeAction) -> (&str, &str) {
+    (
+        &action.title,
+        action.kind.as_ref().map_or("", |kind| kind.as_str()),
+    )
+}
+
+fn decode_action(action: CodeAction) -> Option<Choice> {
+    if action.command.is_some() || action.disabled.is_some() {
+        return None;
+    }
+    Some(Choice {
+        label: action.title,
+        detail: action
+            .kind
+            .map_or_else(String::new, |kind| kind.as_str().to_owned()),
+        files: edits::files(action.edit?).ok()?,
+        ambiguous: false,
+    })
+}
+
 /// The files a rename changes; `None` if the server has nothing to rename.
-pub(crate) fn rename(value: Value) -> Result<Option<Vec<FileEdit>>, String> {
+pub(crate) fn rename(value: Value) -> Result<Option<Vec<Operation>>, String> {
     let edit = read::<WorkspaceEdit>(value)?;
     edit.map(edits::files)
         .transpose()
@@ -230,6 +273,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn code_action_identity_accounts_for_duplicates_beyond_the_display_limit() {
+        let action =
+            |title: &str| json!({ "title": title, "kind": "quickfix", "edit": { "changes": {} } });
+        let selected = action("Fix greeting");
+        let mut offered = vec![selected.clone()];
+        offered.extend((1..MAX_RESULTS).map(|index| action(&format!("Action {index}"))));
+        let first = code_actions(json!(offered)).unwrap();
+        assert!(!first.choices[0].ambiguous);
+        offered.push(selected.clone());
+        let duplicate = code_actions(json!(offered)).unwrap();
+        assert_eq!(duplicate.choices.len(), MAX_RESULTS);
+        assert!(duplicate.choices[0].ambiguous);
+        assert!(retried_code_action(json!(offered), &first.choices[0]).is_err());
+
+        offered.remove(0);
+        offered.insert(0, action("New action"));
+        let found = retried_code_action(json!(offered), &first.choices[0]).unwrap();
+        assert_eq!(found.label, "Fix greeting");
+    }
 
     #[test]
     fn documentation_lines_come_from_every_form_of_hover_contents() {
@@ -307,11 +371,14 @@ mod tests {
         ]);
         let found =
             completions(answer, path, &text, TextPoint::new(1, 8), Encoding::Utf16).unwrap();
-        let edit = |index: usize| found.choices[index].files[0].edits[0].clone();
-        assert_eq!(edit(0).new_text, "greet()");
-        assert_eq!(edit(0).range, range(4, 7));
-        assert_eq!(edit(1).range, range(4, 7));
-        assert_eq!(found.choices[1].files[0].path, path);
+        let edit = |index: usize| match &found.choices[index].files[0] {
+            Operation::Edit(edit) => edit,
+            _ => panic!("expected a completion text edit"),
+        };
+        assert_eq!(edit(0).edits[0].new_text, "greet()");
+        assert_eq!(edit(0).edits[0].range, range(4, 7));
+        assert_eq!(edit(1).edits[0].range, range(4, 7));
+        assert_eq!(edit(1).path, path);
         assert!(
             completions(
                 json!(null),

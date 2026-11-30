@@ -190,9 +190,9 @@ access.
   from the Code menu or their shortcuts and answer in the Assistance view;
   there are no automatic popups, hover text or inserted virtual text. A
   completion or code action is applied by double-clicking it; Rename Symbol
-  (F2) takes the new name in the view. Server edits change open documents
-  only after every file passed a check (see the evidence below), each as one
-  editor undo step, and Code > Undo Language Edit restores all of them.
+  (F2) takes the new name in the view. Multi-file edits and edits to closed
+  files show a diff with Apply and Cancel. Code > Undo Language Edit restores
+  the last complete change when its buffers and disk files still match.
 - Documents have non-reused IDs within a platform instance. Closing another tab
   cannot redirect a retained event. Source buffers belong to open documents;
   bounded background reads and diagnostic reopen navigation are implemented.
@@ -609,42 +609,60 @@ document's cursor when its command runs, and nothing else asks: typing,
 moving and waiting send no request, and the editor's own completion, hover and
 code-action providers are not used, so no popup or inline text appears.
 
-Server edits are checked before any text changes. Every file must be an open
-document with an editing session that has the text the server had when it was
-asked (same revision; the server's version, when the edit names one, must
-equal the version last sent). Files of another server count when they have no
-unsaved edits, because that server read them from disk. Ranges must lie in the
-text and not overlap, files must not repeat, creating, renaming and deleting
-files is refused, and the result may not exceed the editor's size limit. One
-failed check rejects the whole edit and leaves every document, its revision
-and undo history alone. Closed files are not edited; the message names the
-files to open first.
+Rename and code actions can change open and closed workspace files. An edit
+that touches several paths or any closed path opens a unified diff in
+Assistance with Apply and Cancel. It shows paths, inserted and removed
+lines, and file creation, movement and deletion. A single open-buffer
+change still applies immediately and has one local editor undo step.
+Code > Undo Language Edit reverses the last applied transaction, including
+its disk operations.
 
-A checked edit goes through `DocumentSession::replace`, which also checks the
-revision and may carry the cursor to show (after the inserted text for a
-completion). Ranges that split a character, more than 10,000 changes from any
-source and code actions that also run a command are refused or not offered.
-A listed choice applies only while the document it was offered for is active,
-and an edit that changes no text leaves the earlier edit's undo in place.
-The workbench shows each replaced text with GPUI Kit's `replace_all`, one undo
-step per document, and moves or keeps the cursor; the editor reports the same
-text back and `DocumentSession::edit` ignores equal text. Undo Language Edit
-restores every document's earlier text only if none was edited, closed or
-saved under another name since; otherwise it changes nothing and names the
-file.
+Open buffers are checked against their session revisions and any version
+sent by the server. RetroWork fingerprints workspace files before discovery.
+If an answer names existing closed files, RetroWork sends the same server
+their checked text through temporary document opens and repeats the rename
+or selected code action. The retry must come from the same server generation
+and may address only existing closed files that were synchronized. The
+temporary documents close when the retry finishes or is withdrawn.
+Code action retries require a unique title and kind in both server responses.
 
-Tests: `plugins/language-server/tests/language_server.rs` covers requests only
-on command, no insertion by listing, completion edits, code action filtering
-and diagnostics context, a two-file rename with undo, every rejection, answers
-that arrive after another file changed, files of a second server and refused
-undo; `plugins/rust/tests/rust.rs` runs documentation, signature help,
-completion and a cross-package rename with undo against real rust-analyzer;
-`crates/platform/tests/document_session.rs` covers `replace`;
-`scenarios::assist_rust` runs in the headless suite and natively as
-`rust-analyzer-assistance` with XTEST input, with the `dropped-keyboard-
-assisting-rust` control. The scenario operates every Code menu item and
-shortcut, checks that typing asks for nothing, and undoes a code action and a
-completion with one Ctrl+Z each.
+Apply and Undo reserve disk paths and run disk reads, staging, writes, and
+rollback on a worker. Assistance blocks new edits while that worker holds
+the transaction. Open sessions are checked again before committing any
+buffer changes. A stale buffer or disk target prevents the whole transaction.
+The error names the failed path and any restoration the filesystem prevented.
+
+Resource operations use regular UTF-8 files and existing parent directories
+inside the server's workspace. The preview shows moves between their original
+and final paths and labels a move followed by deletion as Delete. An open tab
+follows a move. The saved file moves on disk and the session keeps its unsaved
+edits. An open deleted
+file stays in its tab with its text for Save As or Undo Language Edit.
+A recreated file opens separately. If a session is interrupted, the detached
+draft is available to save as a copy through crash recovery.
+The worker rechecks published paths before committing sessions and leaves
+conflicting external changes intact. The workspace scan excludes ignored content
+and build output. It reads up to 25,000 entries and 64 MiB, including rejected
+contents and growth probes. Each file has the editor's 4 MiB limit. An answer
+can address up to 256 paths and 10,000 edits, with 16 MiB for before and after
+text combined.
+Code actions that also execute a server command remain unavailable.
+Individual disk writes are atomic. The transaction does not provide crash
+recovery or isolation from a concurrent external writer between the
+filesystem check and publication.
+
+The platform tests exercise rollback and retry for Apply and Undo, equal-length
+changes, and replaced destinations. Language Server integration tests script
+cross-package renames, late changes, and create, rename and delete operations.
+Rust integration tests use rust-analyzer for cross-package renames with both
+sessions open and with a mix of open and closed files. They also cover a write
+failure with rollback and extracting an inline module into a new file.
+The native `language-edit-preview` scenario records screenshots, snapshots and
+traces for file disclosure, Cancel, Apply and Undo, plus dropped disclosure
+and Apply clicks. The scripted `language-resource-preview` scenario records
+the changed lines for Create, both ends of Rename, and Delete in Assistance.
+The existing
+`rust-analyzer-assistance` scenario covers the other Code commands.
 
 ### rust-analyzer diagnostics and navigation
 

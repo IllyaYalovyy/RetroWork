@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 # Watches the settings files for changes.
 notify = { workspace = true }

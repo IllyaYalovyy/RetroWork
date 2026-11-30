@@ -121,6 +121,7 @@ struct State {
     error: Option<String>,
     external: Option<ExternalChange>,
     dirty: bool,
+    removed_by_edit: bool,
     /// The digest of the saved text recovered edits started from, while the
     /// file has other text. Kept until reload or a successful save resolves it.
     stale_baseline: Option<String>,
@@ -228,6 +229,7 @@ impl DocumentSession {
             error: None,
             external: None,
             dirty: false,
+            removed_by_edit: false,
             stale_baseline: None,
             accepted: None,
             revision: 0,
@@ -293,6 +295,52 @@ impl DocumentSession {
     /// the disk so [`Self::observe`] can reject a look that a save or reload overtook.
     pub fn baseline(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.0.borrow().baseline)
+    }
+
+    /// Whether a workspace edit removed this session's backing file.
+    pub fn removed_by_edit(&self) -> bool {
+        self.status();
+        self.0.borrow().removed_by_edit
+    }
+
+    /// The path this session owns, if a workspace edit has left it backed by a file.
+    pub fn backing_path(&self) -> Option<PathBuf> {
+        self.status();
+        let state = self.0.borrow();
+        (!state.removed_by_edit).then(|| state.path.clone())
+    }
+
+    pub(crate) fn matches_saved_file(&self, file: &DocumentFile) -> bool {
+        let status = self.status();
+        let state = self.0.borrow();
+        !status.saving
+            && !state.removed_by_edit
+            && status.external.is_none()
+            && state.saved == *file.text()
+    }
+
+    /// Installs a checked resource publication without replacing the live text.
+    pub(crate) fn workspace_resource(&self, file: Option<DocumentFile>) {
+        let mut state = self.0.borrow_mut();
+        state.removed_by_edit = file.is_none();
+        if let Some(file) = file {
+            state.path = file.path().to_owned();
+            state.file_identity = file.file_identity();
+            state.file = Some(file);
+            state.external = None;
+        } else {
+            state.file_identity = None;
+            state.external = Some(ExternalChange::Removed);
+        }
+        // A reload may have read the old path before the transaction reserved it.
+        state.revision = state
+            .revision
+            .checked_add(1)
+            .expect("document revision exhausted");
+        state.error = None;
+        state.saved_diagnostics = None;
+        state.diagnostics = Rc::from([]);
+        state.baseline.fetch_add(1, Ordering::Release);
     }
 
     /// Applies a worker's look at the file. `baseline` is the counter value read
@@ -476,6 +524,7 @@ impl DocumentSession {
         if let Some(completed) = completed {
             if completed.result.is_ok() {
                 state.path = completed.file.path().to_owned();
+                state.removed_by_edit = false;
                 state.file_identity = completed.file.file_identity();
                 state.saved = completed.text;
                 state.dirty = state.current != state.saved;
@@ -520,6 +569,11 @@ impl DocumentSession {
         let status = self.status();
         if status.saving {
             return Err("A save is already running".into());
+        }
+        if self.removed_by_edit() && destination.is_none() {
+            return Err(
+                "The workspace edit deleted this file. Use Save As to keep this buffer".into(),
+            );
         }
         if !status.dirty && destination.is_none() {
             return Err("No changes to save".into());

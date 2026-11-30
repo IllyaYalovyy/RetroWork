@@ -30,6 +30,7 @@ impl Workbench {
                 .unwrap_or_else(|| {
                     self.hint(&prefix, &format!("No renderer for {}", model.type_name()))
                 }),
+            ViewContent::EditPreview(files) => self.render_edit_preview(&prefix, target, files, cx),
             ViewContent::Tree(model) => self.render_tree(prefix, target, model, window, cx),
             ViewContent::Table(model) => self.render_table(prefix, target, model, window, cx),
             ViewContent::Source(model) => self.render_source(target, model, window, cx),

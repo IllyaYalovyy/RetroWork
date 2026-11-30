@@ -6041,6 +6041,7 @@ dependencies = [
 name = "retrowork-language-server"
 version = "0.1.0"
 dependencies = [
+ "ignore",
  "lsp-server",
  "lsp-types",
  "retrowork-editor",
@@ -6171,6 +6172,7 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "toml 0.8.23",
+ "url",
  "x11rb",
 ]
 
@@ -6184,6 +6186,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "similar",
 ]
 
 [[package]]

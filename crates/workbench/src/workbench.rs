@@ -8,6 +8,7 @@
 mod confirm;
 mod context_menu;
 mod dialog_view;
+mod edit_preview;
 mod find;
 mod lines;
 mod palette;
@@ -226,6 +227,7 @@ pub struct Workbench {
     pub(crate) automation_enabled: bool,
     source_editors: HashMap<retrowork_platform::DocumentId, sources::SourceEditor>,
     native_focus: HashMap<String, FocusHandle>,
+    edit_preview: Option<edit_preview::EditPreview>,
     /// The theme setting, once the workbench module has registered it.
     theme_setting: Option<Rc<Setting<ThemeChoice>>>,
     /// The theme choice the component library was last set to.
@@ -426,6 +428,7 @@ impl Workbench {
             automation_enabled: false,
             source_editors: HashMap::new(),
             native_focus: HashMap::new(),
+            edit_preview: None,
             theme_setting: workbench_theme_setting,
             applied_theme: None,
             dock_epoch: 0,

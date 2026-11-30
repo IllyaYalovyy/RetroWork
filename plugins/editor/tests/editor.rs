@@ -1423,6 +1423,55 @@ fn a_draft_is_never_applied_to_the_file_its_path_now_points_to() {
     assert!(recovered_texts(&state).is_empty());
 }
 
+#[test]
+fn a_deleted_draft_survives_restart_without_opening_the_recreated_file() {
+    use retrowork_platform::workspace_edit::{Target, WorkspaceEdit};
+
+    let directory = sources();
+    let root = directory.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let former = root.join("main.src");
+    let copy = root.join("draft-copy.src");
+    let mut platform = recovering_platform(&state);
+    let id = open_source(&mut platform, &former);
+    replace_text(&mut platform, id, "unsaved draft");
+    let removal = Target::capture(platform.shell(), former.clone(), 1024)
+        .unwrap()
+        .remove(None, "Delete".into())
+        .unwrap();
+    WorkspaceEdit::new(vec![removal])
+        .unwrap()
+        .apply(platform.shell_mut())
+        .unwrap();
+    execute(
+        &mut platform,
+        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
+    )
+    .unwrap();
+    end_session(platform);
+    fs::write(&former, "recreated file").unwrap();
+
+    let mut platform = recovering_platform(&state);
+    assert!(platform.take_recovery_offer().is_some());
+    platform.answer_recovery(true);
+    assert!(platform.shell().documents().is_empty());
+    let [draft] = platform.refused_drafts().try_into().unwrap();
+    assert!(draft.resource.ends_with(former.to_str().unwrap()));
+    platform.save_draft_copy(draft.id, former.clone());
+    settle(&mut platform, "the recreated file is protected", |p| {
+        output_mentions(p, "Could not save the recovered changes")
+    });
+    assert_eq!(platform.refused_drafts(), std::slice::from_ref(&draft));
+    platform.save_draft_copy(draft.id, copy.clone());
+    settle(&mut platform, "the detached draft copy is saved", |p| {
+        output_mentions(p, "Saved the recovered changes")
+    });
+    assert!(platform.refused_drafts().is_empty());
+    assert_eq!(fs::read_to_string(copy).unwrap(), "unsaved draft");
+    assert_eq!(fs::read_to_string(former).unwrap(), "recreated file");
+    end_session(platform);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_path_replaced_by_a_symlink_keeps_its_open_document_apart_from_the_new_target() {

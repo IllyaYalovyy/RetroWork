@@ -63,6 +63,21 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "rust-navigation",
     },
     Subject {
+        scenario: crate::scenarios::LANGUAGE_EDIT_PREVIEW,
+        control: "dropped-pointer-applying-language-edit",
+        checkpoints: &[
+            "preview",
+            "file-collapsed",
+            "file-expanded",
+            "last-file",
+            "cancelled",
+            "applied",
+            "undone",
+            "final",
+        ],
+        prefix: "language-edit-preview",
+    },
+    Subject {
         scenario: "rust-analyzer-assistance",
         control: "dropped-keyboard-assisting-rust",
         checkpoints: &[
@@ -350,7 +365,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::RUST_SYMBOL_NAVIGATION];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::LANGUAGE_EDIT_PREVIEW];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -465,6 +480,8 @@ pub fn check_focused(e2e: &Path, report: &Value, name: &str) -> Result<(), Strin
     }
 }
 
+const RESOURCE_CHECKPOINTS: &[&str] = &["resource-operations", "final"];
+
 /// Requires the evidence of `subject` and adds its files to `files`.
 fn collect_subject(
     report: &Value,
@@ -490,6 +507,27 @@ fn collect_subject(
         files,
         problems,
     );
+    if subject.scenario == crate::scenarios::LANGUAGE_EDIT_PREVIEW {
+        let resource = crate::scenarios::LANGUAGE_RESOURCE_PREVIEW;
+        collect_scenario(
+            report,
+            e2e,
+            resource,
+            RESOURCE_CHECKPOINTS,
+            resource,
+            files,
+            problems,
+        );
+        let control = crate::scenarios::DROPPED_EDIT_DISCLOSURE;
+        collect_control(
+            e2e,
+            control,
+            named(&report["negative_controls"], control),
+            "language-edit-disclosure",
+            files,
+            problems,
+        );
+    }
 }
 
 /// Requires the named checkpoints and checks every checkpoint the scenario recorded.
@@ -833,6 +871,17 @@ fn require_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scenarios::LANGUAGE_EDIT_PREVIEW;
+
+    const NAVIGATION: &str = "rust-analyzer-diagnostics-and-navigation";
+    const ASSISTANCE: &str = "rust-analyzer-assistance";
+
+    fn subject(scenario: &str) -> &'static Subject {
+        SUBJECTS
+            .iter()
+            .find(|subject| subject.scenario == scenario)
+            .expect("the fixture includes this scenario")
+    }
 
     /// Writes a file whose bytes, its path, differ from every other file's.
     fn write(path: &Path) {
@@ -871,6 +920,23 @@ mod tests {
             }));
             controls.push(serde_json::json!({ "name": subject.control, "detected": true }));
         }
+        let resource = crate::scenarios::LANGUAGE_RESOURCE_PREVIEW;
+        let folder = e2e.join(resource);
+        let evidence: Vec<_> = RESOURCE_CHECKPOINTS
+            .iter()
+            .enumerate()
+            .map(|(index, checkpoint)| {
+                let stem = format!("{:02}-{checkpoint}", index + 1);
+                write_checkpoint(&folder, &stem);
+                format!("{stem}.png")
+            })
+            .collect();
+        scenarios.push(serde_json::json!({
+            "name": resource, "status": "passed", "evidence": evidence,
+        }));
+        let disclosure = crate::scenarios::DROPPED_EDIT_DISCLOSURE;
+        write_checkpoint(&e2e.join("negative-controls").join(disclosure), "01-after");
+        controls.push(serde_json::json!({ "name": disclosure, "detected": true }));
         let report = serde_json::json!({
             "scenarios": scenarios,
             "negative_controls": controls,
@@ -878,6 +944,16 @@ mod tests {
         fs::write(e2e.join("report.json"), report.to_string()).unwrap();
         fs::write(directory.path().join("summary.txt"), "TOTAL").unwrap();
         directory
+    }
+
+    fn navigation_evidence(report: &mut Value) -> &mut Vec<Value> {
+        let scenario = report["scenarios"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["name"] == NAVIGATION)
+            .unwrap();
+        scenario["evidence"].as_array_mut().unwrap()
     }
 
     /// Every subject's scenario, all under review.
@@ -951,7 +1027,7 @@ mod tests {
     fn focused_checks_require_positive_evidence_when_controls_are_skipped() {
         let directory = bundle();
         let e2e = directory.path().join("e2e");
-        let subject = &SUBJECTS[0];
+        let subject = subject(NAVIGATION);
         let mut report: Value =
             serde_json::from_slice(&fs::read(e2e.join("report.json")).unwrap()).unwrap();
         report["negative_controls"] = serde_json::json!([]);
@@ -978,17 +1054,20 @@ mod tests {
     /// The files one subject exports: its checkpoints of 3 parts, the
     /// chooser screenshot and the control's 3 parts.
     fn exported_by(subject: &Subject) -> usize {
-        subject.checkpoints.len() * 3 + 1 + 3
+        let disclosure = usize::from(subject.scenario == LANGUAGE_EDIT_PREVIEW);
+        subject.checkpoints.len() * 3
+            + 1
+            + (1 + disclosure) * 3
+            + disclosure * RESOURCE_CHECKPOINTS.len() * 3
     }
 
     #[test]
     fn a_bundle_within_budget_is_exported_as_flat_uniquely_named_files() {
         let directory = bundle();
-        let reviewed = &SUBJECTS[..2];
-        let under_review: Vec<&str> = reviewed.iter().map(|subject| subject.scenario).collect();
+        let under_review = [NAVIGATION, ASSISTANCE, LANGUAGE_EDIT_PREVIEW];
         let files = check_reviewing(&directory, &under_review).unwrap();
         // The report, the reviewed subjects' files and the coverage summary.
-        let subjects: usize = reviewed.iter().map(exported_by).sum();
+        let subjects: usize = under_review.into_iter().map(subject).map(exported_by).sum();
         assert_eq!(files.len(), 1 + subjects + 1);
         let into = directory.path().join("artifacts");
         let plan = export(files, Some(&into)).unwrap();
@@ -1005,6 +1084,11 @@ mod tests {
             "rust-assistance-03-signature-shown.png",
             "rust-assistance-06-code-actions-listed.trace.json",
             "rust-assistance-negative-control-01-after.png",
+            "language-edit-preview-02-preview.png",
+            "language-resource-preview-01-resource-operations.png",
+            "language-edit-preview-05-last-file.snapshot.json",
+            "language-edit-disclosure-negative-control-01-after.trace.json",
+            "language-edit-preview-negative-control-01-after.trace.json",
         ] {
             assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
         }
@@ -1012,7 +1096,7 @@ mod tests {
 
     #[test]
     fn a_scenario_outside_the_review_list_is_checked_but_not_exported() {
-        let reviewed = &SUBJECTS[0];
+        let reviewed = subject(NAVIGATION);
         let directory = bundle();
         let names: Vec<String> = check_reviewing(&directory, &[reviewed.scenario])
             .unwrap()
@@ -1020,7 +1104,10 @@ mod tests {
             .map(|file| file.name)
             .collect();
         assert_eq!(names.len(), 1 + exported_by(reviewed) + 1, "{names:?}");
-        for subject in &SUBJECTS[1..] {
+        for subject in SUBJECTS
+            .iter()
+            .filter(|subject| subject.scenario != reviewed.scenario)
+        {
             let prefix = format!("{}-", subject.prefix);
             assert!(
                 !names.iter().any(|name| name.starts_with(&prefix)),
@@ -1028,8 +1115,7 @@ mod tests {
             );
         }
 
-        let other = &SUBJECTS[1];
-        let folder = directory.path().join("e2e").join(other.scenario);
+        let folder = directory.path().join("e2e").join(ASSISTANCE);
         fs::remove_file(folder.join("09-completions-listed.snapshot.json")).unwrap();
         let problems = check_reviewing(&directory, &[reviewed.scenario]).unwrap_err();
         assert!(problems[0].ends_with("09-completions-listed.snapshot.json"));
@@ -1050,7 +1136,7 @@ mod tests {
         export(files, Some(&into)).unwrap();
         assert_eq!(listed(&into), ["coverage-summary.txt", "e2e-report.json"]);
 
-        let folder = directory.path().join("e2e").join(SUBJECTS[1].scenario);
+        let folder = directory.path().join("e2e").join(ASSISTANCE);
         fs::remove_file(folder.join("09-completions-listed.snapshot.json")).unwrap();
         let problems = check_reviewing(&directory, &[]).unwrap_err();
         assert!(problems[0].ends_with("09-completions-listed.snapshot.json"));
@@ -1435,7 +1521,8 @@ mod tests {
     #[test]
     fn a_control_screenshot_numbered_after_a_chooser_screenshot_is_found() {
         let directory = bundle();
-        let control = (directory.path().join("e2e/negative-controls")).join(SUBJECTS[0].control);
+        let control =
+            (directory.path().join("e2e/negative-controls")).join(subject(NAVIGATION).control);
         write(&control.join("system-picker-21.png"));
         for part in PARTS {
             fs::rename(
@@ -1460,38 +1547,35 @@ mod tests {
         let directory = bundle();
         let e2e = directory.path().join("e2e");
         let capture = "system-picker-42-replace.png";
-        write(&e2e.join(SUBJECTS[0].scenario).join(capture));
+        write(&e2e.join(NAVIGATION).join(capture));
         let path = e2e.join("report.json");
         let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let evidence = report["scenarios"][0]["evidence"].as_array_mut().unwrap();
+        let evidence = navigation_evidence(&mut report);
         evidence.push(capture.into());
         fs::write(&path, report.to_string()).unwrap();
-        let exported = format!("{}-{capture}", SUBJECTS[0].prefix);
+        let exported = format!("{}-{capture}", subject(NAVIGATION).prefix);
         let files = check(&directory).unwrap();
         assert!(files.iter().any(|file| file.name == exported), "{exported}");
     }
 
     #[test]
     fn one_missing_checkpoint_file_fails_although_others_of_its_kind_remain() {
-        let navigation = &SUBJECTS[0];
-        let scenario =
-            |directory: &tempfile::TempDir| directory.path().join("e2e").join(navigation.scenario);
-        for missing in [
-            "02-diagnostic-underlined.png",
-            "05-definition-opened.snapshot.json",
-            "10-final.trace.json",
+        for (scenario, missing) in [
+            (NAVIGATION, "02-diagnostic-underlined.png"),
+            (NAVIGATION, "05-definition-opened.snapshot.json"),
+            (NAVIGATION, "10-final.trace.json"),
+            (ASSISTANCE, "09-completions-listed.snapshot.json"),
+            (LANGUAGE_EDIT_PREVIEW, "02-preview.trace.json"),
         ] {
             let directory = bundle();
-            fs::remove_file(scenario(&directory).join(missing)).unwrap();
+            let file = directory.path().join("e2e").join(scenario).join(missing);
+            fs::remove_file(&file).unwrap();
             let problems = check(&directory).unwrap_err();
             assert_eq!(problems.len(), 1, "{problems:?}");
             assert!(problems[0].ends_with(missing), "{problems:?}");
+            write(&file);
+            check(&directory).unwrap();
         }
-        let assistance = &SUBJECTS[1];
-        let directory = bundle();
-        let folder = directory.path().join("e2e").join(assistance.scenario);
-        fs::remove_file(folder.join("09-completions-listed.snapshot.json")).unwrap();
-        assert!(check(&directory).unwrap_err()[0].ends_with("09-completions-listed.snapshot.json"));
         for subject in SUBJECTS {
             let directory = bundle();
             let control = (directory.path().join("e2e/negative-controls")).join(subject.control);
@@ -1502,7 +1586,14 @@ mod tests {
         }
         // The chooser screenshot has no snapshot or trace and is optional.
         let directory = bundle();
-        fs::remove_file(scenario(&directory).join("system-picker-20.png")).unwrap();
+        fs::remove_file(
+            directory
+                .path()
+                .join("e2e")
+                .join(NAVIGATION)
+                .join("system-picker-20.png"),
+        )
+        .unwrap();
         let subjects: usize = SUBJECTS.iter().map(exported_by).sum();
         assert_eq!(check(&directory).unwrap().len(), 1 + subjects - 1 + 1);
     }
@@ -1518,14 +1609,14 @@ mod tests {
             check(&directory).unwrap_err()
         };
         let problems = rewrite(&|report| {
-            let evidence = report["scenarios"][0]["evidence"].as_array_mut().unwrap();
+            let evidence = navigation_evidence(report);
             evidence.retain(|name| name != "07-references-listed.png");
         });
         assert_eq!(
             problems,
             [format!(
                 "the report names no `references-listed` checkpoint of {}",
-                SUBJECTS[0].scenario
+                NAVIGATION
             )]
         );
         for (index, subject) in SUBJECTS.iter().enumerate() {

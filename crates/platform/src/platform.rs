@@ -30,7 +30,7 @@ use crate::{
     resolve::resolve,
     services::Services,
     settings::{Setting, Settings},
-    shell::{Document, DocumentId, Shell, ShellRequest},
+    shell::{DETACHED_RESOURCE_PREFIX, Document, DocumentId, Shell, ShellRequest},
     state::{LoadOutcome, PersistedDocument, PersistedState, STATE_SCHEMA_VERSION, StateStore},
 };
 
@@ -630,10 +630,10 @@ impl Platform {
             .as_deref()
             .and_then(crate::document_file::FileIdentity::at);
         if let Some(path) = &backing_file
-            && self.shell.file_reserved(path, file_identity)
+            && let Some(reason) = self.shell.file_reservation_reason(path, file_identity)
         {
             return Err(CommandError::failed(format!(
-                "Cannot open {}: Save As is in progress",
+                "Cannot open {}: {reason}",
                 path.display()
             )));
         }
@@ -1147,10 +1147,15 @@ impl Platform {
         let result = DocumentKind::new(&stored.kind)
             .map_err(|error| CommandError::Failed(error.to_string()))
             .and_then(|kind| {
-                self.open_document(&kind, &stored.resource, false)
-                    .inspect_err(|error| {
-                        refused = stored.keyed.then(|| error.to_string());
-                    })
+                let opened = if stored.keyed {
+                    check_saved_resource(&stored.resource)
+                        .and_then(|()| self.open_document(&kind, &stored.resource, false))
+                } else {
+                    self.open_document(&kind, &stored.resource, false)
+                };
+                opened.inspect_err(|error| {
+                    refused = stored.keyed.then(|| error.to_string());
+                })
             })
             .and_then(|index| {
                 let opened = &self.shell.documents()[index];
@@ -1462,6 +1467,7 @@ impl Platform {
 
     /// Asks the factory of `kind` whether `resource` can come back.
     fn check_restore(&self, kind: &DocumentKind, resource: &str) -> Result<(), CommandError> {
+        check_saved_resource(resource)?;
         match self.contributions.document_factories.get(kind) {
             Some((_, factory)) => factory
                 .check_restore(resource)
@@ -1484,6 +1490,19 @@ impl Platform {
             }
         }
     }
+}
+
+/// Detached keys are kept for draft recovery and do not name restorable files.
+fn check_saved_resource(resource: &str) -> Result<(), CommandError> {
+    if let Some((id, path)) = resource
+        .strip_prefix(DETACHED_RESOURCE_PREFIX)
+        .and_then(|key| key.split_once(':'))
+        && id.parse::<u64>().is_ok()
+        && Path::new(path).is_absolute()
+    {
+        return Err(CommandError::failed("The draft has no backing file"));
+    }
+    Ok(())
 }
 
 /// Moves `stored` forward from what its document shows now and says what the

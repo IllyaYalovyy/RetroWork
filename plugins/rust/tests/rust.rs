@@ -13,10 +13,12 @@ use std::{
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
-    COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_REFERENCES,
-    COMMAND_RENAME, COMMAND_RESTART, COMMAND_SIGNATURE, COMMAND_SYMBOLS, COMMAND_UNDO_EDIT,
-    LanguageServerModule, LanguageServers, RequestError, ServerState, VIEW_ASSIST, VIEW_LOCATIONS,
+    COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
+    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_SIGNATURE, COMMAND_SYMBOLS,
+    COMMAND_UNDO_EDIT, LanguageServerModule, LanguageServers, RequestError, ServerState,
+    VIEW_ASSIST, VIEW_LOCATIONS,
 };
+use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     CommandId, DocumentId, DocumentKind, Platform, Severity, TextPoint, ViewContent, ViewEvent,
     ViewId, ViewTarget,
@@ -740,57 +742,233 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
     );
 }
 
+fn assistance_event(
+    platform: &mut Platform,
+    event: ViewEvent,
+) -> Result<(), retrowork_platform::CommandError> {
+    platform.view_event(&ViewTarget::View(ViewId::literal(VIEW_ASSIST)), event)
+}
+
 #[test]
-fn rust_analyzer_renames_across_open_packages_and_the_rename_is_undone_together() {
+fn rust_analyzer_renames_open_and_closed_sources_with_rollback_and_undo() {
     let workspace = workspace();
     let root = fs::canonicalize(workspace.path()).unwrap();
+    let main_path = root.join("app/src/main.rs");
+    let lib_path = root.join("greeter/src/lib.rs");
+    let usage_path = root.join("app/src/usage.rs");
+    let main_source = format!("{}\nmod usage;\n", fs::read_to_string(&main_path).unwrap());
+    let usage_source = "pub fn other() { greeter::greeting(\"there\"); }\n";
+    fs::write(&main_path, &main_source).unwrap();
+    fs::write(&usage_path, usage_source).unwrap();
+    let lib_source = fs::read_to_string(&lib_path).unwrap();
     let mut platform = platform();
-    let main = open(&mut platform, &root.join("app/src/main.rs"));
-    let lib = open(&mut platform, &root.join("greeter/src/lib.rs"));
-    ready_roots(&mut platform, &[(&root, 2)]);
-    let original = (text(&platform, main), text(&platform, lib));
-    let renamed = |platform: &Platform| {
-        text(platform, main).contains("salutation") && text(platform, lib).contains("salutation")
-    };
+    let main = open(&mut platform, &main_path);
+    ready_roots(&mut platform, &[(&root, 1)]);
 
-    // rust-analyzer refuses or finds nothing while it loads the workspace.
+    let files = preview_salutation(&mut platform, main);
+    assert_eq!(files.len(), 3);
+    assert!(files.iter().any(|file| file.path == lib_path
+        && file.after.as_deref().unwrap().matches("salutation").count() == 2));
+    assert_eq!(text(&platform, main), main_source);
+    assert_eq!(fs::read_to_string(&lib_path).unwrap(), lib_source);
+    let fail = std::sync::atomic::AtomicBool::new(true);
+    let target = lib_path.clone();
+    let earlier = usage_path.clone();
+    platform.shell_mut().before_workspace_write(move |path| {
+        if path == target && fail.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            assert!(fs::read_to_string(&earlier).unwrap().contains("salutation"));
+            return Err(std::io::Error::other("injected write failure"));
+        }
+        Ok(())
+    });
+    assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+    settle(&mut platform, "the failed rename rolls back", |platform| {
+        platform.shell().status().starts_with("Cannot apply")
+    });
+    assert!(platform.shell().status().contains("greeter/src/lib.rs"));
+    assert_eq!(text(&platform, main), main_source);
+    assert_eq!(fs::read_to_string(&usage_path).unwrap(), usage_source);
+    assert_eq!(fs::read_to_string(&lib_path).unwrap(), lib_source);
+    assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+    settle(&mut platform, "the rename applies", |platform| {
+        platform.shell().status().starts_with("Renamed")
+    });
+    assert!(text(&platform, main).contains("salutation"));
+    assert!(
+        fs::read_to_string(&usage_path)
+            .unwrap()
+            .contains("salutation")
+    );
+    assert_eq!(
+        fs::read_to_string(&lib_path)
+            .unwrap()
+            .matches("salutation")
+            .count(),
+        2
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)
+        .unwrap();
+    settle(&mut platform, "undo completes", |platform| {
+        platform.shell().status().starts_with("Undid")
+    });
+    assert_eq!(text(&platform, main), main_source);
+    assert_eq!(fs::read_to_string(usage_path).unwrap(), usage_source);
+    assert_eq!(fs::read_to_string(lib_path).unwrap(), lib_source);
+}
+
+fn preview_salutation(
+    platform: &mut Platform,
+    main: DocumentId,
+) -> Vec<retrowork_platform::workspace_edit::PreviewFile> {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !renamed(&platform) {
+    loop {
         assert!(
             Instant::now() < deadline,
             "no rename: {}",
             platform.shell().status()
         );
-        platform.activate_document(main);
-        let session = platform
+        platform
             .shell()
             .document(main)
             .unwrap()
             .provider
             .session()
-            .unwrap();
-        session.set_cursor(TextPoint::new(4, 30));
+            .unwrap()
+            .set_cursor(TextPoint::new(4, 30));
         platform
-            .execute(&CommandId::new(COMMAND_RENAME).unwrap(), None)
+            .execute(&CommandId::literal(COMMAND_RENAME), None)
             .unwrap();
-        platform
-            .view_event(
-                &ViewTarget::View(ViewId::literal(VIEW_ASSIST)),
-                ViewEvent::InputSubmitted("salutation".into()),
-            )
-            .unwrap();
-        let asked = platform.shell().status().to_owned();
-        settle(&mut platform, "an answer", |platform| {
-            platform.shell().status() != asked || renamed(platform)
+        assistance_event(platform, ViewEvent::InputSubmitted("salutation".into())).unwrap();
+        settle(platform, "a rename answer", |platform| {
+            let status = platform.shell().status();
+            !status.contains("reading the workspace") && !status.contains("asking about")
         });
+        if let Some(ViewContent::EditPreview(files)) =
+            platform.view_content(&ViewId::literal(VIEW_ASSIST))
+        {
+            return files;
+        }
     }
-    assert_eq!(text(&platform, main).matches("salutation").count(), 1);
-    assert_eq!(text(&platform, lib).matches("salutation").count(), 2);
+}
 
+#[test]
+fn rust_analyzer_renames_two_open_sessions_together_after_confirmation() {
+    let workspace = workspace();
+    let root = workspace.path().canonicalize().unwrap();
+    let main_path = root.join("app/src/main.rs");
+    let lib_path = root.join("greeter/src/lib.rs");
+    let main_source = fs::read_to_string(&main_path).unwrap();
+    let lib_source = fs::read_to_string(&lib_path).unwrap();
+    let mut platform = platform();
+    let lib = open(&mut platform, &lib_path);
+    let main = open(&mut platform, &main_path);
+    ready_roots(&mut platform, &[(&root, 2)]);
+
+    let files = preview_salutation(&mut platform, main);
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|file| file.path == main_path));
+    assert!(files.iter().any(|file| file.path == lib_path));
+    assert_eq!(text(&platform, main), main_source);
+    assert_eq!(text(&platform, lib), lib_source);
+    assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+    assert_eq!(
+        text(&platform, main),
+        main_source.replace("greeting", "salutation")
+    );
+    assert_eq!(
+        text(&platform, lib),
+        lib_source.replace("greeting", "salutation")
+    );
+    assert_eq!(fs::read_to_string(&main_path).unwrap(), main_source);
+    assert_eq!(fs::read_to_string(&lib_path).unwrap(), lib_source);
     platform
-        .execute(&CommandId::new(COMMAND_UNDO_EDIT).unwrap(), None)
+        .execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)
         .unwrap();
-    assert_eq!((text(&platform, main), text(&platform, lib)), original);
+    assert_eq!(text(&platform, main), main_source);
+    assert_eq!(text(&platform, lib), lib_source);
+}
+
+#[test]
+fn rust_analyzer_extracts_an_inline_module_after_confirmation() {
+    let workspace = package();
+    let root = workspace.path().canonicalize().unwrap();
+    let path = root.join("src/lib.rs");
+    let source = "mod inline {\n    pub fn hello() {}\n}\n";
+    fs::write(&path, source).unwrap();
+    let mut platform = platform();
+    let doc = open(&mut platform, &path);
+    ready_roots(&mut platform, &[(&root, 1)]);
+    platform
+        .shell()
+        .document(doc)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap()
+        .set_cursor(TextPoint::new(1, 6));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let choice = loop {
+        assert!(
+            Instant::now() < deadline,
+            "no extract module action: {:?}",
+            assistance(&platform)
+        );
+        platform
+            .execute(&CommandId::literal(COMMAND_CODE_ACTIONS), None)
+            .unwrap();
+        settle(&mut platform, "a code action answer", |platform| {
+            let status = platform.shell().status();
+            !status.contains("reading the workspace") && !status.contains("asking about")
+        });
+        let lines = assistance(&platform);
+        if let Some(index) = lines
+            .iter()
+            .skip(1)
+            .position(|line| line.contains("Extract module to file"))
+        {
+            break index;
+        }
+    };
+    assistance_event(
+        &mut platform,
+        ViewEvent::TreeActivate(format!("choice:{choice}")),
+    )
+    .unwrap();
+    let Some(ViewContent::EditPreview(files)) =
+        platform.view_content(&ViewId::literal(VIEW_ASSIST))
+    else {
+        panic!(
+            "missing extract-module preview: {}",
+            platform.shell().status()
+        );
+    };
+    let created = root.join("src/inline.rs");
+    assert!(
+        files
+            .iter()
+            .any(|file| file.path == created && file.before.is_none())
+    );
+    assert_eq!(text(&platform, doc), source);
+    assert!(!created.exists());
+    assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+    settle(&mut platform, "the extraction applies", |platform| {
+        platform.shell().status().starts_with("Applied")
+    });
+    assert!(text(&platform, doc).contains("mod inline;"));
+    assert!(
+        fs::read_to_string(&created)
+            .unwrap()
+            .contains("pub fn hello()")
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)
+        .unwrap();
+    settle(&mut platform, "undo completes", |platform| {
+        platform.shell().status().starts_with("Undid")
+    });
+    assert_eq!(text(&platform, doc), source);
+    assert!(!created.exists());
 }
 
 #[test]

@@ -473,7 +473,7 @@ impl Disk {
 ///
 /// Share its immutable text with background tasks; keep edits and undo in the
 /// editor buffer. A save advances this baseline only after replacement succeeds.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DocumentFile {
     path: PathBuf,
     text: Arc<str>,
@@ -484,6 +484,136 @@ pub struct DocumentFile {
 }
 
 impl DocumentFile {
+    /// Checks that the parent still resolves to the path given by the caller.
+    /// Returns its directory identity on Unix to detect a replaced directory.
+    pub(crate) fn workspace_parent(path: &Path) -> Result<Option<FileIdentity>, FileError> {
+        if resolve(path)? != path {
+            return Err(FileError::Conflict);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = fs::metadata(path.parent().ok_or(FileError::NotRegular)?)?;
+            Ok(Some(FileIdentity {
+                volume: metadata.dev(),
+                index: metadata.ino(),
+            }))
+        }
+        #[cfg(not(unix))]
+        Ok(None)
+    }
+
+    /// Captures the contents and metadata needed to restore a regular file
+    /// during a workspace edit. The path must already be resolved.
+    pub(crate) fn workspace_snapshot(
+        path: &Path,
+        limit: u64,
+    ) -> Result<(Self, Arc<File>), FileError> {
+        if resolve(path)? != path {
+            return Err(FileError::Conflict);
+        }
+        let (text, file, metadata) = read(path, limit)?;
+        let identity = FileIdentity::from_file(&file, &metadata);
+        Ok((
+            Self {
+                path: path.to_owned(),
+                text,
+                limit,
+                read_only: metadata.permissions().readonly(),
+                write_only_version: None,
+                identity,
+            },
+            Arc::new(file),
+        ))
+    }
+
+    /// Checks both bytes and file identity, including for equal-length edits
+    /// and replacement files with identical contents.
+    pub(crate) fn check_workspace_baseline(&self) -> Result<(), FileError> {
+        self.workspace_current().map(drop)
+    }
+
+    fn workspace_current(&self) -> Result<(File, Metadata), FileError> {
+        if resolve(&self.path)? != self.path {
+            return Err(FileError::Conflict);
+        }
+        let (file, metadata) = self.check_current()?;
+        if FileIdentity::from_file(&file, &metadata) != self.identity {
+            return Err(FileError::Conflict);
+        }
+        Ok((file, metadata))
+    }
+
+    /// Publishes a complete new document without clobbering any existing entry.
+    /// When restoring or moving a file, copies metadata from its retained descriptor.
+    pub(crate) fn workspace_create(
+        path: &Path,
+        text: Arc<str>,
+        limit: u64,
+        source: Option<&File>,
+    ) -> Result<(Self, Arc<File>), FileError> {
+        if text.len() as u64 > limit {
+            return Err(FileError::TooLarge(limit));
+        }
+        if Self::new_path(path)? != path {
+            return Err(FileError::Conflict);
+        }
+        let directory = path.parent().expect("a resolved file has a parent");
+        let temporary = if let Some(source) = source {
+            stage(directory, &text, source, &source.metadata()?)?
+        } else {
+            let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+            temporary.write_all(text.as_bytes())?;
+            temporary.as_file().sync_all()?;
+            temporary
+        };
+        Self::workspace_publish(path, text, limit, None, temporary)
+    }
+
+    /// Holds a flushed copy ready for rollback before replacing or deleting this file.
+    pub(crate) fn workspace_backup(&self) -> Result<tempfile::NamedTempFile, FileError> {
+        let (source, metadata) = self.workspace_current()?;
+        let directory = self.path.parent().expect("a resolved file has a parent");
+        stage(directory, &self.text, &source, &metadata)
+    }
+
+    /// Publishes a staged workspace file, rechecking an occupied destination
+    /// or using exclusive publication for a vacant one.
+    pub(crate) fn workspace_publish(
+        path: &Path,
+        text: Arc<str>,
+        limit: u64,
+        current: Option<&Self>,
+        temporary: tempfile::NamedTempFile,
+    ) -> Result<(Self, Arc<File>), FileError> {
+        let published = if let Some(current) = current {
+            let _checked = current.workspace_current()?;
+            temporary.persist(path)
+        } else {
+            if Self::new_path(path)? != path {
+                return Err(FileError::Conflict);
+            }
+            temporary.persist_noclobber(path)
+        }
+        .map_err(|error| error.error)?;
+        let file = Self {
+            path: path.to_owned(),
+            text,
+            limit,
+            read_only: false,
+            write_only_version: None,
+            identity: descriptor_identity(&published),
+        };
+        Ok((file, Arc::new(published)))
+    }
+
+    /// Removes the named file after checking the workspace baseline again.
+    pub(crate) fn workspace_remove(&self) -> Result<(), FileError> {
+        let _current = self.workspace_current()?;
+        fs::remove_file(&self.path)?;
+        Ok(())
+    }
+
     /// Resolves a new file's parent and rejects every existing destination, including symlinks.
     /// Publication must still use no-clobber semantics because another process may create it.
     pub fn new_path(path: &Path) -> Result<PathBuf, FileError> {
@@ -598,8 +728,18 @@ impl DocumentFile {
     /// Loads a regular UTF-8 file, resolving symlinks to a stable absolute path.
     /// Reads at most one byte beyond `limit`, including if the file grows.
     pub fn open(path: impl AsRef<Path>, limit: u64) -> Result<Self, FileError> {
+        Self::open_with(path.as_ref(), limit, None)
+    }
+
+    /// Loads a workspace file against a shared read budget. Every byte read,
+    /// including rejected input and the growth probe, consumes the budget.
+    pub fn open_budgeted(path: &Path, limit: u64, remaining: &mut u64) -> Result<Self, FileError> {
+        Self::open_with(path, limit, Some(remaining))
+    }
+
+    fn open_with(path: &Path, limit: u64, budget: Option<&mut u64>) -> Result<Self, FileError> {
         let path = fs::canonicalize(path)?;
-        let (text, file, metadata) = read(&path, limit)?;
+        let (text, file, metadata) = read_with(&path, limit, budget)?;
         Ok(Self {
             path,
             text,
@@ -643,17 +783,34 @@ impl DocumentFile {
     /// uncooperative writer can still race that check; this is not a filesystem
     /// compare-and-swap. Callers must serialize saves for the same document.
     pub fn save(&mut self, text: Arc<str>) -> Result<(), FileError> {
+        self.save_inner(text, false).map(drop)
+    }
+
+    /// Replaces a workspace document only if the checked same file is present.
+    /// Returns the published descriptor so the transaction can retain its identity.
+    pub(crate) fn workspace_save(&mut self, text: Arc<str>) -> Result<Arc<File>, FileError> {
+        self.save_inner(text, true).map(Arc::new)
+    }
+
+    fn save_inner(&mut self, text: Arc<str>, check_identity: bool) -> Result<File, FileError> {
         if text.len() as u64 > self.limit {
             return Err(FileError::TooLarge(self.limit));
         }
-        let (source, metadata) = self.check_current()?;
+        let check = |file: &Self| {
+            if check_identity {
+                file.workspace_current()
+            } else {
+                file.check_current()
+            }
+        };
+        let (source, metadata) = check(self)?;
         if text == self.text {
             self.identity = FileIdentity::from_file(&source, &metadata);
-            return Ok(());
+            return Ok(source);
         }
         let directory = self.path.parent().expect("a resolved file has a parent");
         let temporary = stage(directory, &text, &source, &metadata)?;
-        let (_, current) = self.check_current()?;
+        let (_, current) = check(self)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -677,7 +834,7 @@ impl DocumentFile {
         self.identity = descriptor_identity(&published);
         self.text = text;
         self.write_only_version = None;
-        Ok(())
+        Ok(published)
     }
 
     /// Verifies the saved baseline and rejects unsupported replacement targets.
@@ -876,14 +1033,38 @@ fn open_checked(path: &Path, write_only: bool) -> Result<(File, Metadata), FileE
 
 /// Reads bounded UTF-8 and keeps the descriptor for a subsequent metadata copy.
 fn read(path: &Path, limit: u64) -> Result<(Arc<str>, File, Metadata), FileError> {
+    read_with(path, limit, None)
+}
+
+fn read_with(
+    path: &Path,
+    limit: u64,
+    budget: Option<&mut u64>,
+) -> Result<(Arc<str>, File, Metadata), FileError> {
     let (file, metadata) = open_regular(path).map_err(|error| match error {
         FileError::Directory | FileError::SymbolicLink => FileError::NotRegular,
         other => other,
     })?;
+    let limit = if let Some(remaining) = budget.as_ref() {
+        // Leave room for the byte that detects growth or a misleading size.
+        if **remaining == 0 {
+            return Err(FileError::TooLarge(0));
+        }
+        limit.min(**remaining - 1)
+    } else {
+        limit
+    };
+    if metadata.len() > limit {
+        return Err(FileError::TooLarge(limit));
+    }
     let mut bytes = Vec::new();
-    (&file)
+    let result = (&file)
         .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes);
+    if let Some(remaining) = budget {
+        *remaining -= bytes.len() as u64;
+    }
+    result?;
     if bytes.len() as u64 > limit {
         return Err(FileError::TooLarge(limit));
     }

@@ -733,27 +733,58 @@ and Code Actions for the active document's cursor, one request at a time; a
 new request withdraws the one waiting. Answers are read in `answers.rs` with
 `lsp-types` into text lines or choices, capped at 1000 items and 200 lines.
 The Assistance view is a tree with the heading, then its lines or choices; its
-input field holds the name for Rename Symbol. Selecting a row does nothing;
-activating a choice, or Enter in the input, applies it. The client does not
-ask for snippets, lazily resolved edits or file operations, so servers send
-plain text edits.
+input field holds the name for Rename Symbol. Activating a choice or submitting
+a new name prepares the edit. The adapter reads text edits and ordered
+create, rename and delete operations with `lsp-types`. It checks the
+open-document revisions recorded when the request was sent and the optional
+versions returned by the server. Before sending rename or code-action
+requests, a cancellable worker fingerprints bounded, non-ignored files
+within the server's root. The shared file reader charges the aggregate
+budget for every byte consumed, including invalid text and growth probes.
+The initial response discovers the closed targets. If their contents and
+identities match the snapshot, the adapter queues temporary document opens
+and the retry in order on the same server generation. The adapter closes
+the temporary documents after the result, cancellation, or timeout. A
+retry that introduces an unsynchronized existing closed file is refused.
+To retry a code action, the adapter requires a unique title and kind in
+both complete server responses, including actions beyond the display limit.
 
-`edits.rs` turns a server's `WorkspaceEdit` into files and edits and applies
-them atomically. Before a request is sent, `LanguageServers::known` records the
-open documents the server has: documents sent to it with their revision and
-version, and clean documents of other servers, which it reads from disk. The
-edit is planned against that record at the moment it applies: every file must
-be open, still at the recorded revision and, if the edit names a version, at the
-recorded version; ranges must lie in the text and not overlap. Only a complete
-plan is applied, through `DocumentSession::replace`, so one invalid file
-changes nothing. The plan keeps each document's earlier text and revision for
-Undo Language Edit, which checks all of them before restoring any.
+The toolkit-independent `workspace_edit` module captures the before state
+and builds a reusable preview and transaction. The workbench uses
+`similar` for line changes and GPUI Kit's component diff view to render
+them. Multiple paths or any closed path require confirmation. Apply and
+Undo check session identity, revision and saved baseline, or the disk
+contents, file identity and destination. Closed-file transitions share
+`DocumentFile` with ordinary saves. New paths publish staged files without
+overwriting an entry. Moves preserve supported metadata by recreating
+the file at its destination and deleting the original.
 
-The workbench shows a replaced session text with the editor's `replace_all`,
-which records one undo step, and puts the cursor where the session says: after
-the inserted text for a completion, unchanged otherwise. Applying a choice
-returns keyboard focus to the editor. No GPUI provider (completion,
-hover, code action) is installed, so the editor cannot ask on its own.
+The platform reserves disk targets before dispatching one disk transaction
+at a time. Before modifying a file, its worker stages a rollback copy beside
+it. After the last write the worker checks the published disk state, including
+file identity, parent identity and expected absence. It holds the copies until
+the UI rechecks affected sessions and commits their replacements together.
+A write failure, conflict or inbox shutdown before commit restores completed
+disk writes in reverse order. Rollback preserves a conflicting external write
+and reports when it cannot restore that path. The reservation lasts through
+completion. A failed restoration is reported and stops further retries of
+that transaction. Per-file publication and rollback
+cover ordinary operation failures. External processes can still race an
+individual filesystem operation, and the edit has no crash journal.
+Resource operations are limited to regular UTF-8 files and existing parent
+directories in the server's root. Open resource changes track the saved file
+separately from the live session. A move updates the tab and watcher to the new
+path after disk publication and keeps the live text. The adapter carries the
+original file through ordered moves. The preview shows the original and final
+paths, or a deletion if the file is removed during the sequence. An intervening
+path reused by Create belongs to the new file. A deletion leaves the buffer in a detached
+tab keyed separately from the former path. The former path stays in the
+session for Save As and Undo. Undo looks up that tab by document ID and
+restores the disk and tab together if both baselines still match. Recovery
+offers detached text as a copy because the draft has no backing file. The workbench shows
+each changed buffer with one `replace_all`, preserving local undo and the
+completion cursor. Undo Language Edit checks the entire transaction again
+before changing any file.
 
 ### Navigation
 

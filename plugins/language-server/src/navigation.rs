@@ -875,6 +875,7 @@ impl Answer {
         (shell.documents().iter())
             .filter_map(|document| {
                 let session = document.provider.session()?;
+                let path = session.backing_path()?;
                 let revision = session.revision();
                 let seen = if servers.has_text(self.document, document.id, revision)
                     || !session.status().dirty
@@ -883,7 +884,7 @@ impl Answer {
                 } else {
                     Seen::Unknown
                 };
-                Some((session.path(), seen))
+                Some((path, seen))
             })
             .collect()
     }
@@ -930,7 +931,7 @@ fn flatten(symbols: Vec<DocumentSymbol>, depth: usize, path: &Path, places: &mut
 pub(crate) fn active_session(shell: &Shell) -> Result<(DocumentId, DocumentSession), CommandError> {
     shell
         .active_document()
-        .and_then(|document| Some((document.id, document.provider.session()?)))
+        .and_then(|document| Some((document.id, crate::servers::file_session(document)?)))
         .ok_or_else(|| CommandError::failed("Open a source file first"))
 }
 

@@ -322,7 +322,10 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.provide(Rc::clone(&navigation))?;
     cx.observe_documents(navigation.clone());
     activate_navigation(cx, navigation)?;
-    activate_assist(cx, Rc::new(Assist::new(servers)))
+    let assist = Rc::new(Assist::new(servers));
+    cx.provide(Rc::clone(&assist))?;
+    cx.manage(assist.clone());
+    activate_assist(cx, assist)
 }
 
 struct ServerLog(Rc<LanguageServers>);
@@ -502,7 +505,7 @@ fn activate_assist(
         CommandDefinition::new(
             CommandId::literal(COMMAND_UNDO_EDIT),
             "Undo Language Edit",
-            move |cx| undoer.undo(cx.shell),
+            move |cx| undoer.undo(cx),
         )
         .available_when(move |_, _, _| checker.can_undo()),
     )?;

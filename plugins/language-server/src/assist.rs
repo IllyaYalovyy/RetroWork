@@ -4,12 +4,10 @@
 //! Each starts only when the user runs its command for the cursor of the
 //! active document, and the answer is shown in the Assistance view. Nothing
 //! appears while typing and nothing is inserted into the text unasked.
-//! Choosing a completion or code action, or submitting a new name, applies
-//! the server's edit to the open documents through [`crate::edits`]: either
-//! every file changes or none does, and **Undo Language Edit** takes the
-//! whole change back.
+//! Edits to multiple files or closed files require confirmation. Undo Language
+//! Edit takes the last applied change back across every affected file.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, rc::Rc, sync::Arc, thread};
 
 use lsp_types::{
     CodeActionContext, CodeActionParams, CodeActionTriggerKind, CompletionContext,
@@ -22,8 +20,11 @@ use lsp_types::{
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
-    Severity, Shell, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider,
+    ModuleResource, Severity, Shell, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
+    ViewId, ViewProvider,
     document_session::DocumentSession,
+    task::Cancellation,
+    workspace_edit::{DiskCompletion, PreviewDecision, WorkspaceEdit},
 };
 use ropey::Rope;
 use serde_json::Value;
@@ -31,7 +32,7 @@ use serde_json::Value;
 use crate::{
     LanguageServers, RequestError, RequestHandle, VIEW_ASSIST, answers,
     answers::{Choice, Choices},
-    edits::{Applied, EditError, FileEdit, Known},
+    edits::{DiskSnapshot, EditError, Known, Operation},
     found::file_name,
     navigation::{active_session, available},
     text::{self, Encoding},
@@ -190,6 +191,9 @@ impl Spot {
 struct Asked {
     spot: Spot,
     known: Known,
+    disk: Arc<DiskSnapshot>,
+    generation: u64,
+    synchronized: BTreeSet<PathBuf>,
     /// The word at the cursor, for messages.
     word: String,
 }
@@ -206,6 +210,12 @@ struct Shown {
     asked: Option<Asked>,
     /// A rename waiting for its new name.
     rename: Option<Spot>,
+    preview: Option<Preview>,
+}
+
+struct Preview {
+    edit: WorkspaceEdit,
+    applied_summary: String,
 }
 
 /// The assistance of the application and the edit that can be undone.
@@ -213,7 +223,10 @@ pub(crate) struct Assist {
     servers: Rc<LanguageServers>,
     pending: RefCell<Option<RequestHandle>>,
     shown: RefCell<Shown>,
-    last_edit: RefCell<Option<Applied>>,
+    last_edit: RefCell<Option<Preview>>,
+    snapshot: RefCell<Option<Cancellation>>,
+    disk_task: RefCell<Option<Preview>>,
+    worker: RefCell<Option<thread::JoinHandle<()>>>,
 }
 
 impl Assist {
@@ -223,12 +236,24 @@ impl Assist {
             pending: RefCell::default(),
             shown: RefCell::default(),
             last_edit: RefCell::default(),
+            snapshot: RefCell::default(),
+            disk_task: RefCell::default(),
+            worker: RefCell::default(),
         }
     }
 
     /// Why assistance cannot be asked for now, for command availability.
     pub(crate) fn available(&self, shell: &Shell, action: Action) -> Result<(), String> {
+        self.idle()?;
         available(&self.servers, shell, action.method())
+    }
+
+    fn idle(&self) -> Result<(), String> {
+        if self.disk_task.borrow().is_some() {
+            Err("A language edit is still running".into())
+        } else {
+            Ok(())
+        }
     }
 
     /// Runs `action` for the cursor of the active document. Rename first
@@ -265,6 +290,14 @@ impl Assist {
 
     /// Withdraws the request still waiting for an answer.
     fn withdraw(&self) {
+        self.cancel_requests();
+        self.shown.borrow_mut().preview = None;
+    }
+
+    fn cancel_requests(&self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            snapshot.cancel();
+        }
         if let Some(previous) = self.pending.take() {
             self.servers.cancel(&previous);
         }
@@ -279,6 +312,49 @@ impl Assist {
         name: &str,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
+        self.withdraw();
+        if matches!(action, Action::Rename | Action::CodeActions)
+            && let Some(root) = self.servers.root(spot.document)
+        {
+            let cancellation = Cancellation::default();
+            let worker = cancellation.clone();
+            let inbox = cx.services.inbox();
+            let name = name.to_owned();
+            let status = format!("{}: reading the workspace…", action.title());
+            thread::Builder::new()
+                .name("language-edit-baseline".into())
+                .spawn(move || {
+                    let disk = DiskSnapshot::capture(root, || worker.is_cancelled());
+                    if worker.is_cancelled() {
+                        return;
+                    }
+                    let _ = inbox.post_blocking(Box::new(move |cx| {
+                        if let Some(assist) = cx.services.get::<Assist>()
+                            && !worker.is_cancelled()
+                        {
+                            assist.snapshot.take();
+                            if let Err(error) = assist.send(action, spot, &name, disk, cx) {
+                                report(cx.shell, action, &error);
+                            }
+                        }
+                    }));
+                })
+                .map_err(|error| CommandError::failed(format!("{status} {error}")))?;
+            *self.snapshot.borrow_mut() = Some(cancellation);
+            cx.shell.set_status(status);
+            return Ok(());
+        }
+        self.send(action, spot, name, DiskSnapshot::default(), cx)
+    }
+
+    fn send(
+        self: &Rc<Self>,
+        action: Action,
+        spot: Spot,
+        name: &str,
+        disk: DiskSnapshot,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         let title = action.title();
         let session = (cx.shell.document(spot.document))
             .and_then(|document| document.provider.session())
@@ -290,23 +366,32 @@ impl Assist {
             Action::CodeActions => diagnostics_at(&session, &text, &spot),
             _ => Vec::new(),
         };
-        self.withdraw();
         // Bring the server up to date first, so what it knows is what is recorded.
         self.servers.documents_changed(cx.shell);
         let asked = Asked {
             known: self.servers.known(cx.shell, spot.document),
+            disk: Arc::new(disk),
+            generation: self.servers.generation(spot.document).unwrap_or_default(),
+            synchronized: BTreeSet::new(),
             word: text::word_at(&text, spot.point),
             spot,
         };
         let status = format!("{title}: asking about `{}`…", asked.word);
         let this = Rc::clone(self);
+        let requested_name = name.to_owned();
         let handle = (self.servers)
             .request_synced(
                 cx.shell,
                 asked.spot.document,
                 action.method(),
                 |identifier| action.params(identifier, position, name, diagnostics),
-                move |result, cx| this.reply(action, asked, result, cx),
+                move |result, cx| {
+                    if action == Action::Rename {
+                        this.rename_reply(asked, Some(&requested_name), result, cx);
+                    } else {
+                        this.reply(action, asked, result, cx);
+                    }
+                },
             )
             .map_err(|error| CommandError::failed(format!("{title}: {error}")))?;
         *self.pending.borrow_mut() = Some(handle);
@@ -314,7 +399,142 @@ impl Assist {
         Ok(())
     }
 
-    /// Shows an answer, or applies it if it is a rename.
+    /// Uses the first answer only to find closed targets. The second answer
+    /// supplies the edit, while the exact target text is open on the same server.
+    fn retry(
+        self: &Rc<Self>,
+        mut asked: Asked,
+        action: Action,
+        name: &str,
+        choice: Option<Choice>,
+        files: &[Operation],
+        cx: &mut CommandContext<'_>,
+    ) -> Result<bool, CommandError> {
+        let fail = |error: &dyn std::fmt::Display| CommandError::failed(error.to_string());
+        if self.servers.generation(asked.spot.document) != Some(asked.generation) {
+            return Err(fail(&RequestError::Outdated));
+        }
+        let overlay = asked
+            .disk
+            .overlays(cx.shell, files)
+            .map_err(|error| fail(&error))?;
+        if overlay.is_empty() {
+            return Ok(false);
+        }
+        if let Some(choice) = &choice
+            && choice.ambiguous
+        {
+            return Err(CommandError::failed(format!(
+                "The server offered more than one `{}` action of the same kind",
+                choice.label
+            )));
+        }
+        let text =
+            session_text(cx.shell, &asked.spot).ok_or_else(|| fail(&RequestError::Outdated))?;
+        let position = text::position(&text, asked.spot.point, asked.spot.encoding);
+        let diagnostics = if action == Action::CodeActions {
+            cx.shell
+                .document(asked.spot.document)
+                .and_then(|doc| doc.provider.session())
+                .map_or_else(Vec::new, |session| {
+                    diagnostics_at(&session, &text, &asked.spot)
+                })
+        } else {
+            Vec::new()
+        };
+        asked
+            .synchronized
+            .extend(overlay.iter().map(|(path, _)| path.clone()));
+        self.servers.documents_changed(cx.shell);
+        let this = Rc::clone(self);
+        let handle = self
+            .servers
+            .request_with_overlay(
+                cx.shell,
+                (asked.spot.document, action.method()),
+                Some((asked.generation, overlay)),
+                |identifier| action.params(identifier, position, name, diagnostics),
+                move |result, cx| {
+                    this.pending.take();
+                    if let Some(choice) = choice {
+                        let shown = result
+                            .map_err(|error| error.to_string())
+                            .and_then(|answer| answers::retried_code_action(answer.value, &choice))
+                            .and_then(|found| {
+                                this.offer_choice(&asked, &found, cx)
+                                    .map_err(|error| error.to_string())
+                            });
+                        if let Err(error) = shown {
+                            report(cx.shell, action, &error);
+                        }
+                    } else {
+                        this.rename_reply(asked, None, result, cx);
+                    }
+                },
+            )
+            .map_err(|error| fail(&error))?;
+        *self.pending.borrow_mut() = Some(handle);
+        cx.shell.set_status(format!(
+            "{}: asking about synchronized files…",
+            action.title()
+        ));
+        Ok(true)
+    }
+
+    fn rename_reply(
+        self: &Rc<Self>,
+        asked: Asked,
+        discovery_name: Option<&str>,
+        result: Result<crate::servers::Answered, RequestError>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        self.pending.take();
+        let result = (|| {
+            let answer = result.map_err(|error| error.to_string())?;
+            let incomplete = || {
+                answer
+                    .loading
+                    .clone()
+                    .map(|name| RequestError::Loading(name).to_string())
+            };
+            let files = answers::rename(answer.value)?.ok_or_else(|| {
+                incomplete().unwrap_or_else(|| "there is nothing to rename here".into())
+            })?;
+            if let Some(name) = discovery_name
+                && self
+                    .retry(asked.clone(), Action::Rename, name, None, &files, cx)
+                    .map_err(|error| error.to_string())?
+            {
+                return Ok(None);
+            }
+            let plan = self
+                .plan(&asked, &files, cx.shell)
+                .map_err(|error| error.to_string())?;
+            if plan.is_empty()
+                && let Some(message) = incomplete()
+            {
+                return Err(message);
+            }
+            let word = asked.word;
+            let summary = match plan.len() {
+                0 => format!("Renaming `{word}` changed nothing"),
+                changed => format!(
+                    "{} in {}",
+                    Action::Rename.summary(0, &word),
+                    files_text(changed)
+                ),
+            };
+            self.offer(plan, summary, cx.shell)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        })();
+        match result {
+            Ok(Some(shown)) => self.show(shown, cx.shell),
+            Ok(None) => {}
+            Err(error) => report(cx.shell, Action::Rename, &error),
+        }
+    }
+
     fn reply(
         &self,
         action: Action,
@@ -327,22 +547,18 @@ impl Assist {
             .map_err(|error| error.to_string())
             .and_then(|answer| self.present(action, asked, answer, cx.shell));
         match shown {
-            Ok(shown) => {
-                cx.shell.set_status(&shown.summary);
-                *self.shown.borrow_mut() = shown;
-                cx.shell.show_view(ViewId::literal(VIEW_ASSIST));
-            }
-            Err(error) => {
-                let message = format!("{}: {error}", action.title());
-                cx.shell
-                    .output()
-                    .append(&message, retrowork_platform::Tone::Warning);
-                cx.shell.set_status(message);
-            }
+            Ok(shown) => self.show(shown, cx.shell),
+            Err(error) => report(cx.shell, action, &error),
         }
     }
 
-    /// What to show for an answer. A rename changes the documents here.
+    fn show(&self, shown: Shown, shell: &mut Shell) {
+        shell.set_status(&shown.summary);
+        *self.shown.borrow_mut() = shown;
+        shell.show_view(ViewId::literal(VIEW_ASSIST));
+    }
+
+    /// What to show for documentation, signature help or proposed actions.
     fn present(
         &self,
         action: Action,
@@ -386,29 +602,12 @@ impl Assist {
                 if hidden > 0 {
                     shown
                         .summary
-                        .push_str(&format!(" ({hidden} more cannot be applied as text edits)"));
+                        .push_str(&format!(" ({hidden} more require unsupported operations)"));
                 }
                 shown.asked = Some(asked);
                 return Ok(shown);
             }
-            Action::Rename => {
-                let files = answers::rename(value)?.ok_or_else(|| {
-                    incomplete().unwrap_or_else(|| "there is nothing to rename here".into())
-                })?;
-                let changed = self
-                    .apply(&asked, &files, shell)
-                    .map_err(|error| error.to_string())?;
-                if changed == 0
-                    && let Some(message) = incomplete()
-                {
-                    return Err(message);
-                }
-                shown.summary = match changed {
-                    0 => format!("Renaming `{word}` changed nothing"),
-                    changed => format!("{} in {}", action.summary(0, &word), files_text(changed)),
-                };
-                return Ok(shown);
-            }
+            Action::Rename => unreachable!("rename answers go through the retry handler"),
         };
         if count == 0
             && let Some(message) = incomplete()
@@ -419,27 +618,183 @@ impl Assist {
         Ok(shown)
     }
 
-    /// Applies `files` if every check passes, and remembers how to undo it.
-    /// Returns how many documents changed; an edit that changes none leaves
-    /// the earlier edit's undo in place.
-    fn apply(
+    fn plan(
         &self,
         asked: &Asked,
-        files: &[FileEdit],
+        operations: &[Operation],
+        shell: &Shell,
+    ) -> Result<WorkspaceEdit, EditError> {
+        crate::edits::plan(
+            shell,
+            &asked.known,
+            &asked.disk,
+            &asked.synchronized,
+            asked.spot.encoding,
+            operations,
+        )
+    }
+
+    /// Offers a preview or immediately applies a single open-buffer edit.
+    fn offer(
+        &self,
+        mut edit: WorkspaceEdit,
+        applied_summary: String,
         shell: &mut Shell,
-    ) -> Result<usize, EditError> {
-        let plan = crate::edits::plan(shell, &asked.known, asked.spot.encoding, files)?;
-        let changed = plan.len();
-        if changed > 0 {
-            *self.last_edit.borrow_mut() = Some(plan.apply());
+    ) -> Result<Shown, EditError> {
+        if edit.needs_preview() {
+            return Ok(Shown {
+                summary: format!("Review changes to {}", files_text(edit.len())),
+                preview: Some(Preview {
+                    edit,
+                    applied_summary,
+                }),
+                ..Shown::default()
+            });
         }
-        Ok(changed)
+        if !edit.is_empty() {
+            edit.apply(shell)?;
+            *self.last_edit.borrow_mut() = Some(Preview {
+                edit,
+                applied_summary: applied_summary.clone(),
+            });
+        }
+        Ok(Shown {
+            summary: applied_summary,
+            ..Shown::default()
+        })
+    }
+
+    fn confirm(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.idle().map_err(CommandError::failed)?;
+        let Some(mut preview) = self.shown.borrow_mut().preview.take() else {
+            return Ok(());
+        };
+        if preview.edit.has_disk_changes() {
+            return self.start_disk(preview, true, cx);
+        }
+        if let Err(error) = preview.edit.apply(cx.shell) {
+            self.shown.borrow_mut().preview = Some(preview);
+            return Err(CommandError::failed(format!(
+                "Cannot apply the language edit: {error}"
+            )));
+        }
+        self.record_applied(preview, cx.shell);
+        Ok(())
+    }
+
+    fn record_applied(&self, preview: Preview, shell: &mut Shell) {
+        self.shown
+            .borrow_mut()
+            .summary
+            .clone_from(&preview.applied_summary);
+        *self.last_edit.borrow_mut() = Some(preview);
+        shell.set_status(&self.shown.borrow().summary);
+        shell.request_focus(FocusTarget::DocumentEditor);
+    }
+
+    fn start_disk(
+        &self,
+        preview: Preview,
+        forward: bool,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let start = preview
+            .edit
+            .prepare(cx.shell, forward)
+            .map_err(|error| error.to_string())
+            .and_then(|job| {
+                job.spawn(
+                    cx.services.inbox(),
+                    move |cx, published| {
+                        let assist = cx.services.get::<Assist>()?;
+                        let mut running = assist.disk_task.borrow_mut();
+                        Some(
+                            running
+                                .as_mut()?
+                                .edit
+                                .commit_buffers(cx.shell, forward, published),
+                        )
+                    },
+                    move |result, cx| {
+                        if let Some(assist) = cx.services.get::<Assist>() {
+                            assist.finish_disk(result, forward, cx.shell);
+                        }
+                    },
+                )
+                .map_err(|error| error.to_string())
+            });
+        match start {
+            Ok(worker) => {
+                self.cancel_requests();
+                *self.disk_task.borrow_mut() = Some(preview);
+                *self.worker.borrow_mut() = Some(worker);
+                cx.shell.set_status(if forward {
+                    "Applying language edit…"
+                } else {
+                    "Undoing language edit…"
+                });
+                Ok(())
+            }
+            Err(error) => {
+                self.keep_for_retry(preview, forward);
+                Err(transition_error(forward, &error))
+            }
+        }
+    }
+
+    fn finish_disk(&self, result: DiskCompletion, forward: bool, shell: &mut Shell) {
+        self.worker.take();
+        let Some(mut preview) = self.disk_task.take() else {
+            return;
+        };
+        match preview.edit.finish(result) {
+            Ok(_) if forward => self.record_applied(preview, shell),
+            Ok(changed) => self.record_undone(changed, &preview.applied_summary, shell),
+            Err(error) => {
+                self.keep_for_retry(preview, forward);
+                let message = transition_error(forward, &error.to_string()).to_string();
+                shell
+                    .output()
+                    .append(&message, retrowork_platform::Tone::Warning);
+                shell.set_status(message);
+            }
+        }
+    }
+
+    fn record_undone(&self, changed: usize, applied_summary: &str, shell: &mut Shell) {
+        let message = format!("Undid the language edit in {}", files_text(changed));
+        let mut shown = self.shown.borrow_mut();
+        if shown.summary == applied_summary {
+            shown.summary.clone_from(&message);
+        }
+        shell.set_status(message);
+    }
+
+    fn keep_for_retry(&self, preview: Preview, forward: bool) {
+        if forward {
+            self.shown.borrow_mut().preview = Some(preview);
+        } else {
+            *self.last_edit.borrow_mut() = Some(preview);
+        }
+    }
+
+    fn cancel_preview(&self, shell: &mut Shell) {
+        let mut shown = self.shown.borrow_mut();
+        if shown.preview.take().is_some() {
+            shown.summary = "Language edit cancelled".into();
+            shell.set_status(&shown.summary);
+            shell.request_focus(FocusTarget::DocumentEditor);
+        }
     }
 
     /// Applies the choice `index` of the listed ones, if the document it was
     /// offered for is still the active one: typing continues in the document
     /// that was changed.
-    fn choose(&self, index: usize, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    fn choose(
+        self: &Rc<Self>,
+        index: usize,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         let (choice, asked) = {
             let shown = self.shown.borrow();
             (shown.choices.get(index).cloned(), shown.asked.clone())
@@ -456,19 +811,54 @@ impl Assist {
                 file_name(&asked.spot.path)
             )));
         }
-        let changed = (self.apply(&asked, &choice.files, cx.shell)).map_err(|e| not_applied(&e))?;
-        if changed == 0 {
-            cx.shell
-                .set_status(format!("`{}` changed nothing", choice.label));
-            return Ok(());
+        if !matches!(choice.files.as_slice(), [Operation::Edit(file)] if file.path == asked.spot.path)
+        {
+            if let Some(pending) = self.pending.take() {
+                self.servers.cancel(&pending);
+            }
+            if self.retry(
+                asked.clone(),
+                Action::CodeActions,
+                "",
+                Some(choice.clone()),
+                &choice.files,
+                cx,
+            )? {
+                return Ok(());
+            }
         }
-        // The user picked from the view; typing continues in the text.
-        cx.shell.request_focus(FocusTarget::DocumentEditor);
-        cx.shell.set_status(format!(
-            "Applied `{}` in {}",
-            choice.label,
-            files_text(changed)
-        ));
+        self.offer_choice(&asked, &choice, cx)
+    }
+
+    fn offer_choice(
+        &self,
+        asked: &Asked,
+        choice: &Choice,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let not_applied = |reason: &dyn std::fmt::Display| {
+            CommandError::failed(format!("`{}` was not applied: {reason}", choice.label))
+        };
+        if cx.shell.active_document().map(|document| document.id) != Some(asked.spot.document) {
+            return Err(not_applied(&RequestError::Outdated));
+        }
+        let plan = self
+            .plan(asked, &choice.files, cx.shell)
+            .map_err(|e| not_applied(&e))?;
+        let summary = if plan.is_empty() {
+            format!("`{}` changed nothing", choice.label)
+        } else {
+            format!("Applied `{}` in {}", choice.label, files_text(plan.len()))
+        };
+        let shown = self
+            .offer(plan, summary, cx.shell)
+            .map_err(|e| not_applied(&e))?;
+        cx.shell.set_status(&shown.summary);
+        if shown.preview.is_some() {
+            *self.shown.borrow_mut() = shown;
+        } else {
+            cx.shell.request_focus(FocusTarget::DocumentEditor);
+        }
         Ok(())
     }
 
@@ -493,6 +883,7 @@ impl Assist {
 
     /// Why the last edit cannot be undone, for command availability.
     pub(crate) fn can_undo(&self) -> Result<(), String> {
+        self.idle()?;
         match *self.last_edit.borrow() {
             Some(_) => Ok(()),
             None => Err("No language edit to undo".into()),
@@ -500,17 +891,18 @@ impl Assist {
     }
 
     /// Takes the last edit back in every document, or in none.
-    pub(crate) fn undo(&self, shell: &mut Shell) -> Result<(), CommandError> {
+    pub(crate) fn undo(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.idle().map_err(CommandError::failed)?;
         let applied = self.last_edit.borrow_mut().take();
-        let Some(applied) = applied else {
+        let Some(mut applied) = applied else {
             return Err(CommandError::failed("No language edit to undo"));
         };
-        match applied.undo(shell) {
+        if applied.edit.has_disk_changes() {
+            return self.start_disk(applied, false, cx);
+        }
+        match applied.edit.undo(cx.shell) {
             Ok(changed) => {
-                shell.set_status(format!(
-                    "Undid the language edit in {}",
-                    files_text(changed)
-                ));
+                self.record_undone(changed, &applied.applied_summary, cx.shell);
                 Ok(())
             }
             Err(reason) => {
@@ -521,6 +913,30 @@ impl Assist {
             }
         }
     }
+}
+
+impl ModuleResource for Assist {
+    fn shutdown(&self) {
+        self.withdraw();
+    }
+
+    fn begin_shutdown(&self) -> Option<thread::JoinHandle<()>> {
+        self.shutdown();
+        self.worker.take()
+    }
+}
+
+fn transition_error(forward: bool, reason: &str) -> CommandError {
+    let action = if forward { "apply" } else { "undo" };
+    CommandError::failed(format!("Cannot {action} the language edit: {reason}"))
+}
+
+fn report(shell: &mut Shell, action: Action, error: &dyn std::fmt::Display) {
+    let message = format!("{}: {error}", action.title());
+    shell
+        .output()
+        .append(&message, retrowork_platform::Tone::Warning);
+    shell.set_status(message);
 }
 
 fn files_text(count: usize) -> String {
@@ -562,6 +978,9 @@ pub(crate) struct AssistView(pub(crate) Rc<Assist>);
 impl ViewProvider for AssistView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         let shown = self.0.shown.borrow();
+        if let Some(preview) = &shown.preview {
+            return ViewContent::EditPreview(preview.edit.preview());
+        }
         let leaf = |id: String, label: String| TreeNode {
             id,
             label,
@@ -600,11 +1019,21 @@ impl ViewProvider for AssistView {
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         match event {
+            ViewEvent::Native(value) => match value.get::<PreviewDecision>() {
+                Some(PreviewDecision::Apply) => self.0.confirm(cx),
+                Some(PreviewDecision::Cancel) => {
+                    self.0.idle().map_err(CommandError::failed)?;
+                    self.0.cancel_preview(cx.shell);
+                    Ok(())
+                }
+                None => Ok(()),
+            },
             ViewEvent::TreeSelect(id) => {
                 self.0.shown.borrow_mut().selected = Some(id);
                 Ok(())
             }
             ViewEvent::TreeActivate(id) => {
+                self.0.idle().map_err(CommandError::failed)?;
                 self.0.shown.borrow_mut().selected = Some(id.clone());
                 match id
                     .strip_prefix("choice:")
@@ -614,7 +1043,10 @@ impl ViewProvider for AssistView {
                     None => Ok(()),
                 }
             }
-            ViewEvent::InputSubmitted(name) => self.0.rename_to(&name, cx),
+            ViewEvent::InputSubmitted(name) => {
+                self.0.idle().map_err(CommandError::failed)?;
+                self.0.rename_to(&name, cx)
+            }
             _ => Ok(()),
         }
     }

@@ -164,7 +164,7 @@ pub(crate) fn file_name(path: &Path) -> String {
 pub(crate) fn open_session(shell: &Shell, file: &Path) -> Option<(DocumentId, DocumentSession)> {
     shell.documents().iter().find_map(|document| {
         let session = document.provider.session()?;
-        (session.path() == file).then_some((document.id, session))
+        (session.backing_path().as_deref() == Some(file)).then_some((document.id, session))
     })
 }
 

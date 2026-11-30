@@ -17,9 +17,11 @@ retrowork-workbench = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+url = { workspace = true }
 x11rb = { workspace = true }
 
 [dev-dependencies]
+retrowork-platform = { workspace = true, features = ["test-support"] }
 # Enables GPUI's headless test platform for the tests in `tests/` only; the
 # end-to-end runner and the demo executable are built without it.
 gpui = { workspace = true, features = ["test-support"] }

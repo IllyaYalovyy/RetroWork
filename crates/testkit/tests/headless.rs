@@ -2269,6 +2269,11 @@ fn the_restart_menu_item_is_disabled_until_a_language_server_has_started(cx: &mu
 /// in a window with the editor, Projects, Cargo and rust-analyzer. Returns the
 /// window and the resource of the open document.
 fn rust_window(cx: &mut TestAppContext, folder: &Path) -> (Headless, String) {
+    let (platform, main) = rust_platform(folder);
+    (Headless::launch(cx, platform), main)
+}
+
+fn rust_platform(folder: &Path) -> (Platform, String) {
     let fixture = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/projects/workspace"
@@ -2291,7 +2296,7 @@ fn rust_window(cx: &mut TestAppContext, folder: &Path) -> (Headless, String) {
     platform
         .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
         .unwrap();
-    (Headless::launch(cx, platform), main)
+    (platform, main)
 }
 
 #[gpui::test]
@@ -2336,6 +2341,56 @@ fn rust_analyzer_assistance_works_through_the_controls(cx: &mut TestAppContext) 
     expect_failure(
         scenarios::assist_rust(&mut Ui::new(&mut broken)),
         "`doc.position` to contain \"Ln 2, Col 30\"",
+    );
+}
+
+#[gpui::test]
+fn workspace_edit_preview_uses_the_real_apply_control(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = fs::canonicalize(folder.path()).unwrap();
+    let (mut platform, _) = rust_platform(&folder);
+    let path = folder.join("workspace/greeter/src/lib.rs");
+    let original = fs::read_to_string(&path).unwrap();
+    let (entered, pause) = std::sync::mpsc::sync_channel(1);
+    let (resume, released) = std::sync::mpsc::sync_channel(1);
+    let released = std::sync::Mutex::new(released);
+    let target = path.clone();
+    platform.shell_mut().before_workspace_write(move |file| {
+        if file == target {
+            entered.send(()).map_err(std::io::Error::other)?;
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    });
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::enlarge_edit_preview(&mut ui).unwrap();
+    scenarios::prepare_workspace_rename(&mut ui, true).unwrap();
+    ui.expect_text_contains("doc.source", "greeter::greeting")
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    ui.click("view.language-server.assist.preview.apply")
+        .unwrap();
+    pause.recv_timeout(Duration::from_secs(10)).unwrap();
+    ui.expect_text("status.message", "Applying language edit…")
+        .unwrap();
+    ui.click("menu.view").unwrap();
+    ui.expect_present("menu.view.toggle-left-dock").unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_absent("menu.view.toggle-left-dock").unwrap();
+    resume.send(()).unwrap();
+    ui.expect_text("status.message", "Renamed `greeting` in 3 files")
+        .unwrap();
+    ui.expect_text_contains("doc.source", "greeter::salutation")
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original.replace("greeting", "salutation")
     );
 }
 

@@ -317,6 +317,8 @@ pub struct PropertyModel {
 pub enum ViewContent {
     /// A plugin-owned model rendered by a registered front-end adapter.
     Native(crate::NativeValue),
+    /// A checked set of file changes awaiting Apply or Cancel.
+    EditPreview(Vec<crate::workspace_edit::PreviewFile>),
     Tree(TreeModel),
     Table(TableModel),
     Text(TextModel),

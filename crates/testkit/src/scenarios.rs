@@ -6,7 +6,7 @@
 //! packages and no saved state. A user-visible workflow that is not listed
 //! here is not covered by UI tests.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use retrowork_platform::{DockLayout, ViewLocation};
 use retrowork_workbench::{
@@ -258,6 +258,18 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "rust-analyzer-assistance",
         proves: "documentation, signature help, completion, rename and code actions run only from their commands, by keyboard and menu; a rename changes two open files and one command takes it back; a picked completion or action is one undo step",
         run: rust_analyzer_assistance,
+        native_only: true,
+    },
+    Scenario {
+        name: LANGUAGE_EDIT_PREVIEW,
+        proves: "F2 and Code > Rename Symbol preview changes across two Cargo packages, Cancel preserves the open buffer and closed file, Apply changes both, and Code > Undo Language Edit restores them",
+        run: language_edit_preview,
+        native_only: true,
+    },
+    Scenario {
+        name: LANGUAGE_RESOURCE_PREVIEW,
+        proves: "A scripted code action renders Create, Rename and Delete paths with their changed lines and can be cancelled without changing files",
+        run: language_resource_preview,
         native_only: true,
     },
     Scenario {
@@ -976,6 +988,210 @@ pub fn navigate_rust_symbols(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("workspace-symbol-opened")
 }
 
+/// Native scenario that confirms and cancels cross-package language edits.
+pub const LANGUAGE_EDIT_PREVIEW: &str = "language-edit-preview";
+/// Negative control for the diff component's file disclosure.
+pub const DROPPED_EDIT_DISCLOSURE: &str = "dropped-pointer-collapsing-language-preview";
+const EDIT_APPLY: &str = "view.language-server.assist.preview.apply";
+const EDIT_CANCEL: &str = "view.language-server.assist.preview.cancel";
+
+fn language_edit_preview(ui: &mut Ui<'_>) -> Outcome {
+    let main = select_workspace_main(ui)?;
+    let workspace = Path::new(&main)
+        .ancestors()
+        .nth(3)
+        .ok_or("no workspace root")?;
+    let closed =
+        ["greeter/src/lib.rs", "greeter/tests/greeting.rs"].map(|path| workspace.join(path));
+    let paths = closed
+        .each_ref()
+        .map(|path| path.to_str().expect("workspace paths are UTF-8"));
+    let originals = [ui.read_file(paths[0])?, ui.read_file(paths[1])?];
+    let expect_closed = |ui: &mut Ui<'_>, renamed: bool| -> Outcome {
+        for (path, text) in paths.into_iter().zip(&originals) {
+            if renamed {
+                ui.expect_file(path, &text.replace("greeting(", "salutation("))?;
+            } else {
+                ui.expect_file(path, text)?;
+            }
+        }
+        Ok(())
+    };
+
+    enlarge_edit_preview(ui)?;
+    prepare_workspace_rename(ui, true)?;
+    ui.expect_text_contains("doc.source", "greeter::greeting")?;
+    expect_closed(ui, false)?;
+    ui.checkpoint("preview")?;
+    set_preview_file_collapsed(ui, true)?;
+    ui.checkpoint("file-collapsed")?;
+    set_preview_file_collapsed(ui, false)?;
+    ui.checkpoint("file-expanded")?;
+    let area = ui.visible("dock.bottom")?.bounds;
+    ui.scroll_at(area.center(), 12)?;
+    expect_preview_files(ui, &["greeter/tests/greeting.rs"])?;
+    ui.checkpoint("last-file")?;
+    let mark = ui.trace_mark()?;
+    ui.click(EDIT_CANCEL)?;
+    ui.expect_trace(mark, &[("ui.activate", EDIT_CANCEL)])?;
+    ui.expect_text("status.message", "Language edit cancelled")?;
+    ui.expect_absent(EDIT_APPLY)?;
+    ui.expect_text_contains("doc.source", "greeter::greeting")?;
+    expect_closed(ui, false)?;
+    ui.checkpoint("cancelled")?;
+
+    prepare_workspace_rename(ui, false)?;
+    apply_workspace_rename(ui)?;
+    ui.expect_text_contains("doc.source", "greeter::salutation")?;
+    expect_closed(ui, true)?;
+    ui.checkpoint("applied")?;
+
+    let mark = ui.trace_mark()?;
+    choose(ui, "code", "undo-edit")?;
+    ui.expect_trace(mark, &[("command.executed", "language-server.undo-edit")])?;
+    ui.expect_text_contains("doc.source", "greeter::greeting")?;
+    expect_closed(ui, false)?;
+    let undone = "Undid the language edit in 3 files";
+    ui.expect_text("status.message", undone)?;
+    assistance_row(ui, |line| line == undone)?;
+    ui.checkpoint("undone")
+}
+
+/// Native preview of the resource operations in one scripted code action.
+pub const LANGUAGE_RESOURCE_PREVIEW: &str = "language-resource-preview";
+
+fn language_resource_preview(ui: &mut Ui<'_>) -> Outcome {
+    let main = select_workspace_main(ui)?;
+    enlarge_edit_preview_by(ui, 205.)?;
+    prepare_rust_assistance(ui)?;
+    let code_actions = Control::new("alt-enter", "code-actions", "code-actions");
+    const ACTION: &str = "Reorganize source files";
+    assist_until(ui, &code_actions, true, |snapshot| {
+        assistance(snapshot).contains(&ACTION)
+    })?;
+    let choice = assistance_row(ui, |line| line == ACTION)?;
+    ui.double_click(&choice)?;
+    ui.expect_text(EDIT_APPLY, "Apply")?;
+    ui.expect_text(EDIT_CANCEL, "Cancel")?;
+    for (label, counts) in [
+        ("created.rs (Create)", "+1 -0"),
+        ("move_me.rs (Rename to app/src/moved.rs)", "+0 -1"),
+        ("moved.rs (Rename from app/src/move_me.rs)", "+1 -0"),
+        ("retired.rs (Delete)", "+0 -1"),
+    ] {
+        ui.wait_for(label, |snapshot| {
+            snapshot
+                .with_prefix("view.language-server.assist.preview.file.")
+                .iter()
+                .any(|file| file.label == label && file.value.as_deref() == Some(counts))
+        })?;
+    }
+    ui.expect_count("view.language-server.assist.preview.file.", 4)?;
+    ui.checkpoint("resource-operations")?;
+    let mark = ui.trace_mark()?;
+    ui.click(EDIT_CANCEL)?;
+    ui.expect_trace(mark, &[("ui.activate", EDIT_CANCEL)])?;
+    ui.expect_text("status.message", "Language edit cancelled")?;
+    let sources = Path::new(&main).parent().ok_or("main has no parent")?;
+    let path = |name| sources.join(name).to_string_lossy().into_owned();
+    ui.expect_file(&path("move_me.rs"), "pub fn retained() {}\n")?;
+    ui.expect_file(&path("retired.rs"), "pub fn retired() {}\n")
+}
+
+/// Gives the multi-file diff room in the dock using its normal divider.
+pub fn enlarge_edit_preview(ui: &mut Ui<'_>) -> Outcome {
+    enlarge_edit_preview_by(ui, 155.)
+}
+
+fn enlarge_edit_preview_by(ui: &mut Ui<'_>, height: f32) -> Outcome {
+    let bottom = ui.visible("dock.bottom")?.bounds;
+    let (x, y) = bottom_divider(&bottom);
+    ui.drag((x, y), (x, y - height))?;
+    ui.expect_extent("dock.bottom", true, bottom.height + height)
+        .map(drop)
+}
+
+/// Opens a cross-package preview by mouse or keyboard, with the library closed.
+pub fn prepare_workspace_rename(ui: &mut Ui<'_>, by_keyboard: bool) -> Outcome {
+    prepare_rust_assistance(ui)?;
+    let rename = Control::new("f2", "rename", "rename");
+    assist_until_then(
+        ui,
+        &rename,
+        by_keyboard,
+        |snapshot| snapshot.find(EDIT_APPLY).is_some(),
+        |ui| {
+            ui.expect_focused(ASSISTANCE_INPUT)?;
+            ui.press("ctrl-a")?;
+            ui.type_text("salutation")?;
+            ui.press("enter")
+        },
+    )?;
+    expect_preview_files(ui, &["app/src/main.rs", "greeter/src/lib.rs"])
+}
+
+fn expect_preview_files(ui: &mut Ui<'_>, paths: &[&str]) -> Outcome {
+    ui.wait_for(
+        &format!("line changes to {}", paths.join(", ")),
+        |snapshot| {
+            let files = snapshot.with_prefix("view.language-server.assist.preview.file.");
+            paths.iter().all(|path| {
+                files.iter().any(|file| {
+                    file.label.ends_with(path)
+                        && file
+                            .value
+                            .as_deref()
+                            .is_some_and(|value| value.starts_with('+') && !value.starts_with("+0"))
+                })
+            })
+        },
+    )
+    .map(drop)
+}
+
+/// Clicks the built-in disclosure beside the first header and checks the
+/// neighboring header moves as that file's changed rows disappear or return.
+pub fn set_preview_file_collapsed(ui: &mut Ui<'_>, collapsed: bool) -> Outcome {
+    const FILE: &str = "app/src/main.rs";
+    const FIRST: &str = "view.language-server.assist.preview.file.app/src/main.rs";
+    const NEXT: &str = "view.language-server.assist.preview.file.greeter/src/lib.rs";
+    let header = ui.visible(FIRST)?.bounds;
+    let neighbor = ui.visible(NEXT)?.bounds.y;
+    let mark = ui.trace_mark()?;
+    // The component places its disclosure immediately before the header content.
+    ui.click_at(header.x - 15., header.center().1)?;
+    let event = if collapsed {
+        "diff.file-collapsed"
+    } else {
+        "diff.file-expanded"
+    };
+    ui.expect_trace(mark, &[(event, FILE)])?;
+    ui.expect_selected(FIRST, collapsed)?;
+    ui.wait_for(
+        "the adjacent file header to move with the changed rows",
+        |snapshot| {
+            snapshot.find(NEXT).is_some_and(|node| {
+                node.visible.is_some()
+                    && if collapsed {
+                        node.bounds.y < neighbor - 30.
+                    } else {
+                        node.bounds.y > neighbor + 30.
+                    }
+            })
+        },
+    )
+    .map(drop)
+}
+
+/// Clicks Apply and requires a trace from the actual preview control.
+pub fn apply_workspace_rename(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(EDIT_APPLY)?;
+    ui.expect_trace(mark, &[("ui.activate", EDIT_APPLY)])?;
+    ui.expect_text("status.message", "Renamed `greeting` in 3 files")?;
+    ui.expect_absent(EDIT_APPLY)
+}
+
 /// Element id of the Assistance tab in the bottom dock.
 pub const ASSISTANCE_TAB: &str = "dock.bottom.tab.language-server.assist";
 /// Prefix of the lines of the Assistance view.
@@ -1240,7 +1456,9 @@ fn assist_until_then(
         let snapshot = ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
             ui.wait_for("an answer from rust-analyzer", |snapshot| {
                 let status = snapshot.text("status.message").unwrap_or_default();
-                !status.contains("asking about") && !status.contains("enter the new name")
+                !status.contains("asking about")
+                    && !status.contains("enter the new name")
+                    && !status.contains("reading the workspace")
             })
         })?;
         if answered(&snapshot) {
@@ -1309,7 +1527,9 @@ fn until_answered(
             ui.wait_for("an answer from rust-analyzer", |snapshot| {
                 answered(snapshot)
                     || snapshot.text("status.message").is_some_and(|status| {
-                        !status.contains("asking about") && !status.contains("enter the new name")
+                        !status.contains("asking about")
+                            && !status.contains("enter the new name")
+                            && !status.contains("reading the workspace")
                     })
             })
         })?;
@@ -2559,6 +2779,11 @@ pub fn open_workspace_main(ui: &mut Ui<'_>) -> Outcome<String> {
     ui.expect_present(PROJECTS_TAB)?;
     ui.press("ctrl-o")?;
     type_project(ui, "workspace", "app")?;
+    select_workspace_main(ui)
+}
+
+/// Opens the app source from an already restored workspace fixture.
+pub fn select_workspace_main(ui: &mut Ui<'_>) -> Outcome<String> {
     ui.double_click(&project_node("target:app:bin:app"))?;
     ui.expect_text_contains("doc.source", "fn main() {")?;
     let (tab, _) = selected_document(ui, "projects.source")?;

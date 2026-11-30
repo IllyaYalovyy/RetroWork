@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, Weak},
 };
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ use crate::{
     line_edit::LineCommand,
     model::{TextLine, TextPoint, Tone, ViewEvent, ViewProvider},
 };
+
+pub(crate) const DETACHED_RESOURCE_PREFIX: &str = "retrowork:detached:";
 
 /// Identity of one open document. Closing it never makes its ID refer to another tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -70,7 +73,7 @@ enum Consent {
 pub struct Document {
     pub id: DocumentId,
     pub kind: DocumentKind,
-    /// The string its factory opened it from; also what gets persisted.
+    /// The lookup and persistence key. A detached draft uses a key of its own.
     pub resource: String,
     pub title: String,
     pub provider: Rc<dyn ViewProvider>,
@@ -272,6 +275,10 @@ pub struct Shell {
     next_request_sequence: u64,
     path_request: Option<PathRequest>,
     resource_changes: BTreeMap<DocumentId, ResourceChange>,
+    edit_files: Vec<(PathBuf, Option<FileIdentity>)>,
+    edit_lease: Weak<()>,
+    #[cfg(feature = "test-support")]
+    pub(crate) edit_write_hook: Option<crate::workspace_edit::WriteHook>,
     next_document_id: u64,
     documents: Vec<Document>,
     active_document: Option<usize>,
@@ -298,6 +305,10 @@ impl Default for Shell {
             next_request_sequence: 0,
             path_request: None,
             resource_changes: BTreeMap::new(),
+            edit_files: Vec::new(),
+            edit_lease: Weak::new(),
+            #[cfg(feature = "test-support")]
+            edit_write_hook: None,
             next_document_id: 0,
             documents: Vec::new(),
             active_document: None,
@@ -337,27 +348,66 @@ impl Shell {
 
     /// Whether another document uses the path or captured identity, or is saving to it.
     pub fn file_in_use(&self, id: DocumentId, path: &Path, identity: Option<FileIdentity>) -> bool {
-        self.documents.iter().any(|other| {
-            other.id != id
-                && (other.backing_file.as_deref() == Some(path)
-                    || (identity.is_some() && other.provider.file_identity() == identity)
-                    || (other.backing_file.is_none()
-                        && other
-                            .provider
-                            .session()
-                            .is_some_and(|session| session.path() == path))
-                    || self
-                        .resource_changes
-                        .get(&other.id)
-                        .is_some_and(|change| change.matches_file(path, identity)))
-        })
+        self.edit_file_reserved(path, identity)
+            || self.documents.iter().any(|other| {
+                other.id != id
+                    && (other.backing_file.as_deref() == Some(path)
+                        || (identity.is_some() && other.provider.file_identity() == identity)
+                        || (other.backing_file.is_none()
+                            && other.provider.session().is_some_and(|session| {
+                                session.backing_path().as_deref() == Some(path)
+                            }))
+                        || self
+                            .resource_changes
+                            .get(&other.id)
+                            .is_some_and(|change| change.matches_file(path, identity)))
+            })
     }
 
-    /// Whether the path or captured identity is reserved by a pending Save As.
+    /// Whether a pending Save As or workspace edit holds the file.
     pub fn file_reserved(&self, path: &Path, identity: Option<FileIdentity>) -> bool {
-        self.resource_changes
+        self.file_reservation_reason(path, identity).is_some()
+    }
+
+    /// Explains which pending operation holds the path or file identity.
+    pub fn file_reservation_reason(
+        &self,
+        path: &Path,
+        identity: Option<FileIdentity>,
+    ) -> Option<&'static str> {
+        if self
+            .resource_changes
             .values()
             .any(|change| change.matches_file(path, identity))
+        {
+            Some("Save As is in progress")
+        } else if self.edit_file_reserved(path, identity) {
+            Some("A workspace edit is in progress")
+        } else {
+            None
+        }
+    }
+
+    /// Whether a workspace edit worker owns this path or file identity.
+    pub fn edit_file_reserved(&self, path: &Path, identity: Option<FileIdentity>) -> bool {
+        self.edit_lease.strong_count() != 0
+            && self.edit_files.iter().any(|(reserved, file)| {
+                reserved == path || (identity.is_some() && *file == identity)
+            })
+    }
+
+    /// Keeps closed targets under one worker's ownership until its lease is dropped.
+    pub(crate) fn reserve_edit(
+        &mut self,
+        files: Vec<(PathBuf, Option<FileIdentity>)>,
+    ) -> Option<Arc<()>> {
+        if self.edit_lease.strong_count() != 0 {
+            return None;
+        }
+        let lease = Arc::new(());
+        self.edit_lease = Arc::downgrade(&lease);
+        self.edit_files = files;
+        Some(lease)
     }
 
     /// Reserves a normalized resource key. Opening it activates this document while saving.
@@ -409,10 +459,42 @@ impl Shell {
             return;
         }
         self.resource_changes.remove(&change.document);
-        if succeeded && let Some(index) = self.document_index(change.document) {
-            self.documents[index].resource = change.resource;
-            self.documents[index].title = change.title;
-            self.documents[index].backing_file = change.backing_file;
+        if succeeded {
+            self.set_document_resource(
+                change.document,
+                change.resource,
+                change.title,
+                change.backing_file,
+            );
+        }
+    }
+
+    pub(crate) fn publish_document_resource(&mut self, id: DocumentId, path: &Path, exists: bool) {
+        let resource = path.to_string_lossy().into_owned();
+        let title = path.file_name().map_or_else(
+            || resource.clone(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let backing_file = exists.then(|| path.to_owned());
+        let resource = if exists {
+            resource
+        } else {
+            format!("{DETACHED_RESOURCE_PREFIX}{}:{resource}", id.0)
+        };
+        self.set_document_resource(id, resource, title, backing_file);
+    }
+
+    fn set_document_resource(
+        &mut self,
+        id: DocumentId,
+        resource: String,
+        title: String,
+        backing_file: Option<PathBuf>,
+    ) {
+        if let Some(index) = self.document_index(id) {
+            self.documents[index].resource = resource;
+            self.documents[index].title = title;
+            self.documents[index].backing_file = backing_file;
             self.trace.record(
                 "document.retargeted",
                 self.documents[index].resource.clone(),
