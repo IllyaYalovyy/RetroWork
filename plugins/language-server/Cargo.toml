@@ -12,7 +12,7 @@ lsp-server = { workspace = true }
 lsp-types = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
-ropey = { workspace = true }
+ropey = { workspace = true, features = ["metric_chars", "metric_utf16"] }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1,13 +1,13 @@
 //! Language assistance on request: completion, signature help,
 //! documentation, rename and code actions.
 //!
-//! Each starts only when the user runs its command for the cursor of the
+//! Each starts only when the user runs its command in the
 //! active document, and the answer is shown in the Assistance view. Nothing
 //! appears while typing and nothing is inserted into the text unasked.
 //! Edits to multiple files or closed files require confirmation. Undo Language
 //! Edit takes the last applied change back across every affected file.
 
-use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, rc::Rc, sync::Arc, thread};
+use std::{cell::RefCell, collections::BTreeSet, ops, path::PathBuf, rc::Rc, sync::Arc, thread};
 
 use lsp_types::{
     CodeActionContext, CodeActionParams, CodeActionTriggerKind, CompletionContext,
@@ -22,11 +22,10 @@ use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
     ModuleResource, Severity, Shell, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
     ViewId, ViewProvider,
-    document_session::DocumentSession,
+    document_session::{Diagnostic, DocumentSession},
     task::Cancellation,
     workspace_edit::{DiskCompletion, PreviewDecision, WorkspaceEdit},
 };
-use ropey::Rope;
 use serde_json::Value;
 
 use crate::{
@@ -70,18 +69,19 @@ impl Action {
         }
     }
 
-    /// The parameters of the request for `spot`. `name` is the new name of
-    /// a rename and `diagnostics` the problems at the cursor.
+    /// Encodes the request for the captured editor position and revision.
     fn params(
         self,
         document: TextDocumentIdentifier,
-        position: Position,
+        spot: &Spot,
+        session: &DocumentSession,
         name: &str,
-        diagnostics: Vec<ProtocolDiagnostic>,
     ) -> Value {
+        let text = session.text();
+        let position = |point| text::position(&text, point, spot.encoding);
         let at = TextDocumentPositionParams {
             text_document: document.clone(),
-            position,
+            position: position(spot.point),
         };
         let value = match self {
             Self::Complete => serde_json::to_value(CompletionParams {
@@ -112,17 +112,28 @@ impl Action {
                 new_name: name.to_owned(),
                 work_done_progress_params: Default::default(),
             }),
-            Self::CodeActions => serde_json::to_value(CodeActionParams {
-                text_document: document,
-                range: Range::new(position, position),
-                context: CodeActionContext {
-                    diagnostics,
-                    only: None,
-                    trigger_kind: Some(CodeActionTriggerKind::INVOKED),
-                },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-            }),
+            Self::CodeActions => {
+                let range = match &spot.selection {
+                    Some(bytes) => Range::new(
+                        text::position_at(&text, bytes.start, spot.encoding),
+                        text::position_at(&text, bytes.end, spot.encoding),
+                    ),
+                    None => Range::new(at.position, at.position),
+                };
+                let point = |position| text::point(Some(&text), position, spot.encoding);
+                let selection = point(range.start)..point(range.end);
+                serde_json::to_value(CodeActionParams {
+                    text_document: document,
+                    range,
+                    context: CodeActionContext {
+                        diagnostics: diagnostics_in(&session.diagnostics(), selection, position),
+                        only: None,
+                        trigger_kind: Some(CodeActionTriggerKind::INVOKED),
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+            }
         };
         value.expect("protocol parameters serialize")
     }
@@ -158,31 +169,38 @@ fn found_or_none(lines: usize, what: &str, subject: &str) -> String {
     }
 }
 
-/// Where the user asked: the cursor of a document at a revision.
+/// Where the user asked in a document at a particular revision.
 #[derive(Clone, Debug)]
 struct Spot {
     document: DocumentId,
     path: PathBuf,
     revision: u64,
     point: TextPoint,
+    selection: Option<ops::Range<usize>>,
     encoding: Encoding,
 }
 
 impl Spot {
-    /// The cursor of the active document.
-    fn of_cursor(
-        servers: &LanguageServers,
-        shell: &Shell,
-    ) -> Result<(Self, DocumentSession), CommandError> {
+    fn active(shell: &Shell) -> Result<(Self, DocumentSession), CommandError> {
         let (document, session) = active_session(shell)?;
         let spot = Self {
             document,
             path: session.path(),
             revision: session.revision(),
             point: session.cursor(),
-            encoding: servers.encoding(document),
+            selection: session.selection(),
+            encoding: Encoding::default(),
         };
         Ok((spot, session))
+    }
+
+    /// Finds the session only while it still represents the captured text.
+    fn session(&self, shell: &Shell) -> Option<DocumentSession> {
+        shell
+            .document(self.document)?
+            .provider
+            .session()
+            .filter(|session| session.revision() == self.revision && session.path() == self.path)
     }
 }
 
@@ -256,14 +274,14 @@ impl Assist {
         }
     }
 
-    /// Runs `action` for the cursor of the active document. Rename first
+    /// Runs `action` in the active document. Rename first
     /// asks for the new name in the view.
     pub(crate) fn run(
         self: &Rc<Self>,
         action: Action,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let (spot, session) = Spot::of_cursor(&self.servers, cx.shell)?;
+        let (spot, session) = Spot::active(cx.shell)?;
         if action != Action::Rename {
             return self.ask(action, spot, "", cx);
         }
@@ -350,41 +368,44 @@ impl Assist {
     fn send(
         self: &Rc<Self>,
         action: Action,
-        spot: Spot,
+        mut spot: Spot,
         name: &str,
         disk: DiskSnapshot,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let title = action.title();
-        let session = (cx.shell.document(spot.document))
-            .and_then(|document| document.provider.session())
-            .filter(|session| session.revision() == spot.revision && session.path() == spot.path)
+        let session = spot
+            .session(cx.shell)
             .ok_or_else(|| CommandError::failed(format!("{title}: the text changed; ask again")))?;
         let text = session.text();
-        let position = text::position(&text, spot.point, spot.encoding);
-        let diagnostics = match action {
-            Action::CodeActions => diagnostics_at(&session, &text, &spot),
-            _ => Vec::new(),
-        };
         // Bring the server up to date first, so what it knows is what is recorded.
         self.servers.documents_changed(cx.shell);
+        spot.encoding = self.servers.encoding(spot.document);
+        let word_point = match (action, &spot.selection) {
+            (Action::CodeActions, Some(bytes)) => {
+                let start = text.floor_char_boundary(bytes.start.min(text.len()));
+                text::point_at(&text, start)
+            }
+            _ => spot.point,
+        };
         let asked = Asked {
             known: self.servers.known(cx.shell, spot.document),
             disk: Arc::new(disk),
             generation: self.servers.generation(spot.document).unwrap_or_default(),
             synchronized: BTreeSet::new(),
-            word: text::word_at(&text, spot.point),
+            word: text::word_at(&text, word_point),
             spot,
         };
         let status = format!("{title}: asking about `{}`…", asked.word);
         let this = Rc::clone(self);
         let requested_name = name.to_owned();
+        let request_spot = asked.spot.clone();
         let handle = (self.servers)
             .request_synced(
                 cx.shell,
                 asked.spot.document,
                 action.method(),
-                |identifier| action.params(identifier, position, name, diagnostics),
+                |identifier| action.params(identifier, &request_spot, &session, name),
                 move |result, cx| {
                     if action == Action::Rename {
                         this.rename_reply(asked, Some(&requested_name), result, cx);
@@ -429,31 +450,23 @@ impl Assist {
                 choice.label
             )));
         }
-        let text =
-            session_text(cx.shell, &asked.spot).ok_or_else(|| fail(&RequestError::Outdated))?;
-        let position = text::position(&text, asked.spot.point, asked.spot.encoding);
-        let diagnostics = if action == Action::CodeActions {
-            cx.shell
-                .document(asked.spot.document)
-                .and_then(|doc| doc.provider.session())
-                .map_or_else(Vec::new, |session| {
-                    diagnostics_at(&session, &text, &asked.spot)
-                })
-        } else {
-            Vec::new()
-        };
+        let session = asked
+            .spot
+            .session(cx.shell)
+            .ok_or_else(|| fail(&RequestError::Outdated))?;
         asked
             .synchronized
             .extend(overlay.iter().map(|(path, _)| path.clone()));
         self.servers.documents_changed(cx.shell);
         let this = Rc::clone(self);
+        let request_spot = asked.spot.clone();
         let handle = self
             .servers
             .request_with_overlay(
                 cx.shell,
                 (asked.spot.document, action.method()),
                 Some((asked.generation, overlay)),
-                |identifier| action.params(identifier, position, name, diagnostics),
+                |identifier| action.params(identifier, &request_spot, &session, name),
                 move |result, cx| {
                     this.pending.take();
                     if let Some(choice) = choice {
@@ -585,9 +598,17 @@ impl Assist {
                 shown.lines.len()
             }
             Action::Complete | Action::CodeActions => {
-                let text = session_text(shell, spot).ok_or(RequestError::Outdated.to_string())?;
+                let session = spot
+                    .session(shell)
+                    .ok_or(RequestError::Outdated.to_string())?;
                 let Choices { choices, hidden } = if action == Action::Complete {
-                    answers::completions(value, &spot.path, &text, spot.point, spot.encoding)?
+                    answers::completions(
+                        value,
+                        &spot.path,
+                        &session.text(),
+                        spot.point,
+                        spot.encoding,
+                    )?
                 } else {
                     answers::code_actions(value)?
                 };
@@ -946,17 +967,24 @@ fn files_text(count: usize) -> String {
     }
 }
 
-/// The current text of the document asked about, if it is still the one.
-fn session_text(shell: &Shell, spot: &Spot) -> Option<Rope> {
-    let session = shell.document(spot.document)?.provider.session()?;
-    (session.revision() == spot.revision && session.path() == spot.path).then(|| session.text())
-}
-
-/// The session's diagnostics that cover the cursor, for code actions.
-fn diagnostics_at(session: &DocumentSession, text: &Rope, spot: &Spot) -> Vec<ProtocolDiagnostic> {
-    let position = |point| text::position(text, point, spot.encoding);
-    (session.diagnostics().iter())
-        .filter(|diagnostic| diagnostic.start <= spot.point && spot.point <= diagnostic.end)
+/// The diagnostics relevant to the requested selection or caret.
+fn diagnostics_in(
+    diagnostics: &[Diagnostic],
+    selection: ops::Range<TextPoint>,
+    position: impl Fn(TextPoint) -> Position,
+) -> Vec<ProtocolDiagnostic> {
+    diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            let (start, end) = (diagnostic.start, diagnostic.end);
+            if selection.is_empty() {
+                start <= selection.start && selection.start <= end
+            } else if start == end {
+                selection.contains(&start)
+            } else {
+                start < selection.end && selection.start < end
+            }
+        })
         .map(|diagnostic| ProtocolDiagnostic {
             range: Range::new(position(diagnostic.start), position(diagnostic.end)),
             severity: Some(match diagnostic.severity {
@@ -1049,5 +1077,83 @@ impl ViewProvider for AssistView {
             }
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ropey::Rope;
+    use std::cell::Cell;
+
+    #[test]
+    fn code_actions_encode_matching_diagnostics_at_long_line_ends() {
+        let length = 100_000;
+        let long_line = "🦀".repeat(length);
+        let at = |column| TextPoint::new(1, column);
+        let diagnostic = |start, end| Diagnostic {
+            start: at(start),
+            end: at(end),
+            severity: Severity::Error,
+            message: "error".into(),
+            source: "test".into(),
+        };
+        let diagnostics = [
+            diagnostic(length - 1, length),
+            diagnostic(length, length + 10),
+        ];
+
+        for terminator in ["\n", "\r\n", "\r"] {
+            let text = Rope::from_str(&format!("{long_line}{terminator}next line"));
+            for (encoding, units) in [(Encoding::Utf16, 2), (Encoding::Utf32, 1)] {
+                let selection = at(1)..TextPoint::new(2, 1);
+                let encoded = diagnostics_in(&diagnostics, selection, |point| {
+                    text::position(&text, point, encoding)
+                });
+                let end = (length * units) as u32;
+                let width = units as u32;
+                assert_eq!(
+                    encoded
+                        .iter()
+                        .map(|diagnostic| diagnostic.range)
+                        .collect::<Vec<_>>(),
+                    [
+                        Range::new(
+                            Position::new(0, end - 2 * width),
+                            Position::new(0, end - width)
+                        ),
+                        Range::new(Position::new(0, end - width), Position::new(0, end)),
+                    ],
+                    "{encoding:?} with {terminator:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn code_actions_encode_only_diagnostics_that_overlap() {
+        let long_line = "é".repeat(100_000);
+        let text = Rope::from_str(&format!("{long_line}\nselected text"));
+        let diagnostic = |line, column| Diagnostic {
+            start: TextPoint::new(line, column),
+            end: TextPoint::new(line, column + 1),
+            severity: Severity::Warning,
+            message: "warning".into(),
+            source: "test".into(),
+        };
+        let diagnostics = [diagnostic(1, 99_999), diagnostic(2, 2)];
+        let selection = TextPoint::new(2, 1)..TextPoint::new(2, 9);
+        let conversions = Cell::new(0);
+        let included = diagnostics_in(&diagnostics, selection, |point| {
+            assert_eq!(point.line, 2, "an unrelated endpoint reached the encoder");
+            conversions.set(conversions.get() + 1);
+            text::position(&text, point, Encoding::Utf16)
+        });
+        assert_eq!(conversions.get(), 2);
+        assert_eq!(included.len(), 1);
+        assert_eq!(
+            included[0].range,
+            Range::new(Position::new(1, 1), Position::new(1, 2))
+        );
     }
 }

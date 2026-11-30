@@ -145,7 +145,7 @@ pub const COMMAND_DOCUMENTATION: &str = "language-server.documentation";
 /// (Code > Rename Symbol).
 pub const COMMAND_RENAME: &str = "language-server.rename";
 
-/// Lists the code actions at the cursor; picking one applies it (Code > Code
+/// Lists code actions for the selection or caret; picking one applies it (Code > Code
 /// Actions).
 pub const COMMAND_CODE_ACTIONS: &str = "language-server.code-actions";
 

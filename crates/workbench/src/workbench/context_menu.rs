@@ -12,7 +12,6 @@
 //! outside close the menu without running anything.
 
 use super::*;
-use gpui::component::input::RopeExt as _;
 use gpui::{
     DismissEvent, Point, WeakEntity, anchored,
     component::menu::{PopupMenu, PopupMenuItem},
@@ -140,7 +139,7 @@ impl Workbench {
         let clicked = (self.platform.shell().active_document()).and_then(|document| {
             let state = self.source_editors.get(&document.id)?.input.read(cx);
             let offset = state.context_menu_offset()?;
-            let point = sources::text_point(state.text().offset_to_position(offset));
+            let point = sources::text_point_at(state.text(), offset);
             Some((document.id, point, !state.selected_range().is_empty()))
         });
         let Some((document, point, selected)) = clicked else {
@@ -292,20 +291,6 @@ impl Workbench {
             .collect()
     }
 
-    /// Makes `point` the cursor of `document`'s editing session, which
-    /// commands such as Go to Definition read. A right-click inside a
-    /// selection leaves the editor's caret at the end of the selection, so
-    /// the clicked place stands in for it while the chosen command runs. The
-    /// editor keeps its selection for Cut and Copy, and the next frame takes
-    /// the session's cursor from the caret again.
-    fn place_session_cursor(&self, document: DocumentId, point: TextPoint) {
-        if let Some(session) = (self.platform.shell().document(document))
-            .and_then(|document| document.provider.session())
-        {
-            session.set_cursor(point);
-        }
-    }
-
     /// The open context menu, drawn above everything at its position.
     pub(super) fn render_context_menu(&self) -> Option<impl IntoElement + use<>> {
         let shown = self.context_menu.as_ref()?;
@@ -359,8 +344,17 @@ impl ContextRow {
         .on_click(move |_, window, cx| {
             let _ = owner.update(cx, |this, cx| {
                 this.activated(&control);
-                if let Some((document, point)) = clicked {
-                    this.place_session_cursor(document, point);
+                if let Some((document, point)) = clicked
+                    && let Some(editor) = this.source_editors.get(&document)
+                {
+                    // Point commands use the click. Range commands still use
+                    // the selection the editor kept around that click.
+                    sources::report_session_selection(
+                        &this.platform,
+                        document,
+                        editor.input.read(cx),
+                        point,
+                    );
                 }
                 this.execute(&command, args.as_ref(), window, cx);
             });

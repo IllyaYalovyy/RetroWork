@@ -1,6 +1,6 @@
 //! Source documents backed by the native editor's buffer, selection and undo history.
 //!
-//! The editor reports its cursor to the document's editing session, for
+//! The editor reports its cursor and selection to the document's editing session, for
 //! commands that act on it, and underlines the diagnostics that the session
 //! carries. Diagnostics are placed again after every edit, so their offsets
 //! always fall inside the current text.
@@ -47,14 +47,31 @@ pub(super) struct SourceEditor {
     _observation: Subscription,
     _edits: Subscription,
 }
-/// Tells the shell and the document's editing session where the cursor is.
-fn report_cursor(platform: &mut Platform, id: DocumentId, cursor: TextPoint) {
+/// Reports where the editor is pointing for commands that act on source.
+pub(super) fn report_session_selection(
+    platform: &Platform,
+    id: DocumentId,
+    state: &EditorState,
+    cursor: TextPoint,
+) {
     if let Some(session) =
         (platform.shell().document(id)).and_then(|document| document.provider.session())
     {
-        session.set_cursor(cursor);
+        session.set_selection(cursor, state.selected_range());
     }
+}
+
+fn report_selection(
+    platform: &mut Platform,
+    id: DocumentId,
+    state: &EditorState,
+    cursor: TextPoint,
+) {
+    report_session_selection(platform, id, state, cursor);
     platform.shell_mut().set_cursor(id, cursor);
+    platform
+        .shell_mut()
+        .set_text_selected(id, !state.selected_range().is_empty());
 }
 /// Whether a bracket is just before or just after `cursor`.
 fn next_to_bracket(text: &Rope, cursor: usize) -> bool {
@@ -126,11 +143,13 @@ impl Workbench {
                     state.focus_handle(cx).is_focused(window),
                 );
                 if previous.as_ref() != Some(&current) {
-                    let selected = !current.0.is_empty();
                     previous = Some(current);
-                    let cursor = text_point(state.cursor_position());
-                    report_cursor(&mut this.platform, id, cursor);
-                    this.platform.shell_mut().set_text_selected(id, selected);
+                    report_selection(
+                        &mut this.platform,
+                        id,
+                        state,
+                        text_point_at(state.text(), state.cursor()),
+                    );
                     cx.notify();
                 }
             });
@@ -208,16 +227,14 @@ impl Workbench {
             );
         }
         let bar = editor.bar.view(id, state);
-        let position = state.cursor_position();
-        // Commands act on the session's cursor; it must be the one shown, also
-        // when a reveal moved the editor before the session existed or
-        // without a change the observation above saw.
-        report_cursor(&mut self.platform, id, text_point(position));
-        (self.platform.shell_mut()).set_text_selected(id, !state.selected_range().is_empty());
+        let position = text_point_at(state.text(), cursor);
+        // A reveal or text replacement can move the editor before the
+        // observation reports its new position.
+        report_selection(&mut self.platform, id, state, position);
         let selected = state.selected_text().chars().take(4096).collect::<String>();
         let current = state
             .text()
-            .slice_line(position.line as usize)
+            .slice_line(position.line - 1)
             .chars()
             .take(4096)
             .collect::<String>();
@@ -253,8 +270,7 @@ impl Workbench {
         let language = state.language_name();
         let mut status = format!(
             "{save_label} · Ln {}, Col {}",
-            position.line + 1,
-            position.character + 1
+            position.line, position.column
         );
         if !language.is_empty() {
             status = format!("{status} · {language}");
@@ -520,9 +536,11 @@ pub(super) fn configure_rust(cx: &mut App) {
     );
 }
 
-/// The platform's one-based point of the editor's zero-based `position`.
-pub(super) fn text_point(position: Position) -> TextPoint {
-    TextPoint::new(position.line as usize + 1, position.character as usize + 1)
+/// Finds a one-based character position without scanning the line prefix.
+pub(super) fn text_point_at(text: &Rope, offset: usize) -> TextPoint {
+    let point = text.offset_to_point(offset);
+    let column = text.slice_line(point.row).byte_to_char_idx(point.column);
+    TextPoint::new(point.row + 1, column + 1)
 }
 
 /// The editor's zero-based position of a one-based point.
@@ -702,45 +720,50 @@ mod tests {
         }
     }
 
-    /// Text that a tool puts in the session reaches the editor with the
-    /// cursor where the tool asked for it, or else where it was, and the
-    /// editor's report of it is not counted as an edit.
-    #[gpui::test]
-    fn replaced_text_moves_the_cursor_only_when_asked(cx: &mut TestAppContext) {
+    fn open_editable_source(
+        cx: &mut TestAppContext,
+        name: &str,
+        source: &str,
+    ) -> (AnyWindowHandle, Entity<Workbench>, DocumentSession) {
         let path =
-            std::env::temp_dir().join(format!("retrowork-replace-{}.txt", std::process::id()));
-        std::fs::write(&path, "start").unwrap();
+            std::env::temp_dir().join(format!("retrowork-{name}-{}.txt", std::process::id()));
+        std::fs::write(&path, source).unwrap();
         let session = DocumentSession::new(
-            retrowork_platform::document_file::DocumentFile::open(&path, 1024).unwrap(),
+            retrowork_platform::document_file::DocumentFile::open(&path, source.len() as u64)
+                .unwrap(),
         );
         std::fs::remove_file(&path).unwrap();
         let platform = Platform::builder()
-            .module(EditableSource(session.clone(), Arc::from("start")))
+            .module(EditableSource(session.clone(), Arc::from(source)))
             .build();
         let (window, workbench) = cx.update(|cx| {
             crate::init(cx);
             crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
         });
-        let run = |cx: &mut TestAppContext, change: &dyn Fn(&mut Workbench)| {
-            cx.update_window(window, |_, window, cx| {
-                workbench.update(cx, |workbench, cx| {
-                    change(workbench);
-                    workbench.after_change(window, cx);
-                })
+        cx.update_window(window, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                workbench
+                    .platform
+                    .shell_mut()
+                    .open_document(DocumentKind::literal("test.editable"), "edit.txt");
+                workbench
+                    .platform
+                    .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+                    .unwrap();
+                workbench.after_change(window, cx);
             })
-            .unwrap();
-            draw(cx, window);
-        };
-        run(cx, &|workbench| {
-            workbench
-                .platform
-                .shell_mut()
-                .open_document(DocumentKind::literal("test.editable"), "edit.txt");
-            workbench
-                .platform
-                .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-                .unwrap();
-        });
+        })
+        .unwrap();
+        draw(cx, window);
+        (window, workbench, session)
+    }
+
+    /// Text that a tool puts in the session reaches the editor with the
+    /// cursor where the tool asked for it, or else where it was, and the
+    /// editor's report of it is not counted as an edit.
+    #[gpui::test]
+    fn replaced_text_moves_the_cursor_only_when_asked(cx: &mut TestAppContext) {
+        let (window, workbench, session) = open_editable_source(cx, "replace", "start");
         let cursor = |cx: &mut TestAppContext| {
             workbench.read_with(cx, |workbench, cx| {
                 let (_, editor) = workbench.source_editors.iter().next().unwrap();
@@ -755,18 +778,53 @@ mod tests {
             .replace(revision, "hello world".into(), Some(TextPoint::new(1, 6)))
             .unwrap();
         let replaced = session.revision();
-        run(cx, &|_| {});
+        draw(cx, window);
         assert_eq!(cursor(cx), ("hello world".into(), Position::new(0, 5)));
         assert_eq!(session.revision(), replaced, "the echo is not an edit");
 
         session
             .replace(replaced, "hello there world".into(), None)
             .unwrap();
-        run(cx, &|_| {});
+        draw(cx, window);
         assert_eq!(
             cursor(cx),
             ("hello there world".into(), Position::new(0, 5))
         );
+    }
+
+    #[gpui::test]
+    fn reversed_multiline_selection_reports_ordered_bytes(cx: &mut TestAppContext) {
+        let prefix = "header\nshort\n";
+        let repetitions = 16_384;
+        let source = format!("{prefix}{}\nfooter", "é🦀".repeat(repetitions));
+        let range = "header\n".len()..source.len() - "\nfooter".len();
+        let (window, workbench, session) = open_editable_source(cx, "selection", &source);
+        cx.update(|cx| {
+            workbench.update(cx, |workbench, cx| {
+                let editor = workbench.source_editors.values().next().unwrap();
+                editor.input.update(cx, |state, cx| {
+                    state.set_selected_range_with_direction(range.clone(), true, cx);
+                });
+            });
+        });
+        draw(cx, window);
+
+        let start = TextPoint::new(2, 1);
+        assert_eq!(session.cursor(), start);
+        assert_eq!(session.selection(), Some(range.clone()));
+        workbench.read_with(cx, |workbench, cx| {
+            let state = workbench
+                .source_editors
+                .values()
+                .next()
+                .unwrap()
+                .input
+                .read(cx);
+            assert_eq!(
+                text_point_at(state.text(), range.end),
+                TextPoint::new(3, repetitions * 2 + 1),
+            );
+        });
     }
 
     /// A read-only source whose language the test changes, as Save As does

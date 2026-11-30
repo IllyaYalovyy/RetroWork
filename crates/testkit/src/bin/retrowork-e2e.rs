@@ -466,6 +466,7 @@ fn launch_shared_app<'a>(
     let state = directory.join("state");
     let (workspace, open) = match scenario {
         scenarios::RUST_SYMBOL_NAVIGATION
+        | scenarios::RUST_EXTRACT_FUNCTION
         | scenarios::LANGUAGE_EDIT_PREVIEW
         | scenarios::LANGUAGE_RESOURCE_PREVIEW => {
             let workspace = directory.join("fixtures/workspace");
@@ -1430,6 +1431,11 @@ fn run_negative_controls(
             scenarios::LANGUAGE_EDIT_PREVIEW,
         ),
         (
+            scenarios::DROPPED_EXTRACT_SHORTCUT,
+            Fault::DropKeyboard,
+            scenarios::RUST_EXTRACT_FUNCTION,
+        ),
+        (
             "dropped-keyboard-assisting-rust",
             Fault::DropKeyboard,
             "rust-analyzer-assistance",
@@ -1526,6 +1532,9 @@ fn run_negative_controls(
                 if scenario == "rust-analyzer-assistance" {
                     scenarios::prepare_rust_assistance(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::RUST_EXTRACT_FUNCTION {
+                    scenarios::prepare_rust_extraction(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::RUST_POLICY {
                     let mut ui = Ui::new(&mut app);
                     scenarios::wait_for_policy_fixture(&mut ui)?;
@@ -1552,6 +1561,9 @@ fn run_negative_controls(
                         }
                         ("rust-analyzer-assistance", _) => {
                             scenarios::request_rust_assistance(&mut ui)
+                        }
+                        (scenarios::RUST_EXTRACT_FUNCTION, _) => {
+                            scenarios::request_rust_extraction(&mut ui)
                         }
                         ("configurations-dialog-controls", _) => {
                             scenarios::edit_workspace_configurations(&mut ui)
@@ -1581,6 +1593,9 @@ fn run_negative_controls(
                         }
                         "dropped-keyboard-assisting-rust" => {
                             "trace has no `ui.activate key.ctrl-alt-d`"
+                        }
+                        scenarios::DROPPED_EXTRACT_SHORTCUT => {
+                            "trace has no `ui.activate key.alt-enter`"
                         }
                         "dropped-keyboard-searching-rust-symbols" => {
                             "trace has no `ui.activate key.ctrl-t`"

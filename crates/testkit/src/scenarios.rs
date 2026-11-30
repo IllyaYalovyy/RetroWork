@@ -261,6 +261,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_EXTRACT_FUNCTION,
+        proves: "Code Actions extracts several selected Rust statements with rust-analyzer, and one editor undo restores the exact source",
+        run: rust_extract_function,
+        native_only: true,
+    },
+    Scenario {
         name: LANGUAGE_EDIT_PREVIEW,
         proves: "F2 and Code > Rename Symbol preview changes across two Cargo packages, Cancel preserves the open buffer and closed file, Apply changes both, and Code > Undo Language Edit restores them",
         run: language_edit_preview,
@@ -988,6 +994,75 @@ pub fn navigate_rust_symbols(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("workspace-symbol-opened")
 }
 
+/// Native scenario for extracting a function from a Rust selection.
+pub const RUST_EXTRACT_FUNCTION: &str = "rust-extract-function";
+/// Negative control that drops the explicit Code Actions shortcut.
+pub const DROPPED_EXTRACT_SHORTCUT: &str = "dropped-keyboard-extracting-rust-function";
+const EXTRACT_SOURCE: &str =
+    "fn main() {\n    let label = \"café\";\n    println!(\"{label}\");\n}\n";
+const EXTRACT_SELECTION: &str = "let label = \"café\";\n    println!(\"{label}\");";
+
+fn rust_extract_function(ui: &mut Ui<'_>) -> Outcome {
+    prepare_rust_extraction(ui)?;
+    ui.checkpoint("statements-selected")?;
+    request_rust_extraction(ui)?;
+    ui.checkpoint("extract-offered")?;
+
+    let row = assistance_row(ui, is_extract_function)?;
+    ui.double_click(&row)?;
+    ui.expect_text_contains("status.message", "Applied `Extract into")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    let expected = format!(
+        "fn main() {{\n    fun_name();\n}}\n\nfn fun_name() {{\n    {EXTRACT_SELECTION}\n}}\n"
+    );
+    ui.expect_text("doc.selection", &expected)?;
+    ui.checkpoint("function-extracted")?;
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-z")?;
+    ui.expect_trace(mark, &[("ui.key_down", "ctrl-z")])?;
+    ui.press("ctrl-a")?;
+    ui.expect_text("doc.selection", EXTRACT_SOURCE)?;
+    ui.checkpoint("source-restored")
+}
+
+/// Opens the extraction fixture and reverse-drags across the two statements.
+pub fn prepare_rust_extraction(ui: &mut Ui<'_>) -> Outcome {
+    ui.change_file(
+        "fixtures/workspace/app/src/main.rs",
+        FileChange::Write(EXTRACT_SOURCE),
+    )?;
+    select_workspace_main(ui)?;
+    enlarge_bottom_dock(ui, 65.)?;
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    ui.click("doc.source")?;
+    let start = caret_at(ui, 2, 5)?;
+    let end = caret_at(ui, 3, 25)?;
+    let mark = ui.trace_mark()?;
+    ui.drag(end, start)?;
+    ui.expect_text("doc.selection", EXTRACT_SELECTION)?;
+    ui.expect_text_contains("doc.position", "Ln 2, Col 5")?;
+    ui.expect_selected(ASSISTANCE_TAB, false)?;
+    ui.expect_no_trace(mark, "command.executed")
+}
+
+fn is_extract_function(line: &str) -> bool {
+    line.split("  ")
+        .next()
+        .is_some_and(|title| title.eq_ignore_ascii_case("Extract into Function"))
+}
+
+/// Invokes Code Actions on the prepared selection and waits for the extract choice.
+pub fn request_rust_extraction(ui: &mut Ui<'_>) -> Outcome {
+    let actions = Control::new("alt-enter", "code-actions", "code-actions");
+    assist_until(ui, &actions, true, |snapshot| {
+        assistance(snapshot).into_iter().any(is_extract_function)
+    })
+}
+
 /// Native scenario that confirms and cancels cross-package language edits.
 pub const LANGUAGE_EDIT_PREVIEW: &str = "language-edit-preview";
 /// Negative control for the diff component's file disclosure.
@@ -1062,7 +1137,7 @@ pub const LANGUAGE_RESOURCE_PREVIEW: &str = "language-resource-preview";
 
 fn language_resource_preview(ui: &mut Ui<'_>) -> Outcome {
     let main = select_workspace_main(ui)?;
-    enlarge_edit_preview_by(ui, 205.)?;
+    enlarge_bottom_dock(ui, 205.)?;
     prepare_rust_assistance(ui)?;
     let code_actions = Control::new("alt-enter", "code-actions", "code-actions");
     const ACTION: &str = "Reorganize source files";
@@ -1100,10 +1175,10 @@ fn language_resource_preview(ui: &mut Ui<'_>) -> Outcome {
 
 /// Gives the multi-file diff room in the dock using its normal divider.
 pub fn enlarge_edit_preview(ui: &mut Ui<'_>) -> Outcome {
-    enlarge_edit_preview_by(ui, 155.)
+    enlarge_bottom_dock(ui, 155.)
 }
 
-fn enlarge_edit_preview_by(ui: &mut Ui<'_>, height: f32) -> Outcome {
+fn enlarge_bottom_dock(ui: &mut Ui<'_>, height: f32) -> Outcome {
     let bottom = ui.visible("dock.bottom")?.bounds;
     let (x, y) = bottom_divider(&bottom);
     ui.drag((x, y), (x, y - height))?;

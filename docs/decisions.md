@@ -763,3 +763,11 @@ the resulting behavior without a new executable or toolchain component.
 The native runner reuses the workspace's `url` crate to encode file URIs
 for its scripted resource action. This handles paths with spaces and other
 reserved characters through the same adapter as real server responses.
+
+Code Actions uses the active range from the existing GPUI editor. The
+document session carries its endpoints as UTF-8 byte offsets, and the LSP
+adapter converts them using LSP line breaks and the server's negotiated
+encoding. rust-analyzer provides the extraction edit, which uses the
+existing editor undo history. The language-server adapter uses Ropey's
+character and UTF-16 metrics to encode diagnostic endpoints without
+walking each line prefix.

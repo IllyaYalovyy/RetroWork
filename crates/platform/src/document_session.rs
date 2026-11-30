@@ -9,6 +9,7 @@ use ropey::Rope;
 use std::{
     cell::RefCell,
     fmt,
+    ops::Range,
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -96,7 +97,7 @@ pub struct Diagnostic {
 /// Shared document text and save state, independent of editor views and undo engines.
 ///
 /// The session also carries what editors and analysis tools share about the
-/// text: the cursor that the editor reports and the diagnostics that a tool
+/// text: the cursor and selection that the editor reports and the diagnostics that a tool
 /// found.
 /// Rope snapshots share storage; editing does not serialize the entire document.
 #[derive(Clone, Debug)]
@@ -137,6 +138,7 @@ struct State {
     replacement_cursor: Option<TextPoint>,
     baseline: Arc<AtomicU64>,
     cursor: TextPoint,
+    selection: Option<Range<usize>>,
     diagnostics: Rc<[Diagnostic]>,
     /// Diagnostics for one saved revision, merged with live analysis for painting.
     saved_diagnostics: Option<SavedDiagnostics>,
@@ -238,6 +240,7 @@ impl DocumentSession {
             replacement_cursor: None,
             baseline: Arc::new(AtomicU64::new(0)),
             cursor: TextPoint::default(),
+            selection: None,
             diagnostics: Rc::from([]),
             saved_diagnostics: None,
         })))
@@ -446,6 +449,7 @@ impl DocumentSession {
             .expect("document revision exhausted");
         state.current = text.clone();
         state.saved = text;
+        state.selection = None;
         state.echo = None;
         state.file_identity = file.file_identity();
         state.file = Some(file);
@@ -480,6 +484,7 @@ impl DocumentSession {
             state.stale_baseline = None;
         }
         state.current = text;
+        state.selection = None;
     }
 
     /// Replaces the whole text if the document still has `revision`, for tools
@@ -602,9 +607,25 @@ impl DocumentSession {
         self.0.borrow().cursor
     }
 
-    /// Records where the editor's cursor is, for commands that act on it.
+    /// Records a cursor with no text selected.
     pub fn set_cursor(&self, cursor: TextPoint) {
-        self.0.borrow_mut().cursor = cursor;
+        let mut state = self.0.borrow_mut();
+        state.cursor = cursor;
+        state.selection = None;
+    }
+
+    /// Records the cursor and ordered UTF-8 byte range in the current text.
+    /// A caret is an empty range at its byte offset.
+    pub fn set_selection(&self, cursor: TextPoint, range: Range<usize>) {
+        let mut state = self.0.borrow_mut();
+        state.cursor = cursor;
+        state.selection = Some(range);
+    }
+
+    /// The editor's byte range for the current text, when reported. Text
+    /// changes clear it until the editor reports a range again.
+    pub fn selection(&self) -> Option<Range<usize>> {
+        self.0.borrow().selection.clone()
     }
 
     /// The diagnostics last reported for the text. A new list is a new

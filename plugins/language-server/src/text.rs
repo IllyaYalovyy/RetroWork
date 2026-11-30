@@ -6,7 +6,7 @@
 
 use lsp_types::{Position, PositionEncodingKind};
 use retrowork_platform::TextPoint;
-use ropey::{LineType, Rope};
+use ropey::{LineType, Rope, RopeSlice};
 
 /// How a server counts columns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,6 +32,13 @@ impl Encoding {
     pub(crate) fn offered() -> Vec<PositionEncodingKind> {
         vec![PositionEncodingKind::UTF32, PositionEncodingKind::UTF16]
     }
+
+    fn units(self, character: char) -> usize {
+        match self {
+            Self::Utf16 => character.len_utf16(),
+            Self::Utf32 => 1,
+        }
+    }
 }
 
 /// The point of a server's `position` in `text`. A line past the end means
@@ -53,10 +60,7 @@ pub(crate) fn point(text: Option<&Rope>, position: Position, encoding: Encoding)
         if units >= position.character as usize {
             break;
         }
-        units += match encoding {
-            Encoding::Utf16 => character.len_utf16(),
-            Encoding::Utf32 => 1,
-        };
+        units += encoding.units(character);
         column += 1;
     }
     TextPoint::new(line + 1, column + 1)
@@ -67,12 +71,28 @@ pub(crate) fn point(text: Option<&Rope>, position: Position, encoding: Encoding)
 pub(crate) fn position(text: &Rope, point: TextPoint, encoding: Encoding) -> Position {
     let last = text.len_lines(LineType::LF_CR) - 1;
     let line = point.line.saturating_sub(1).min(last);
-    let character: usize = line_chars(text, line)
-        .take(point.column.saturating_sub(1))
-        .map(|character| match encoding {
-            Encoding::Utf16 => character.len_utf16(),
-            Encoding::Utf32 => 1,
-        })
+    let content = line_content(text, line);
+    let column = point.column.saturating_sub(1).min(content.len_chars());
+    let character = match encoding {
+        Encoding::Utf16 => content.byte_to_utf16_idx(content.char_to_byte_idx(column)),
+        Encoding::Utf32 => column,
+    };
+    Position::new(line as u32, character as u32)
+}
+
+/// Encodes a byte offset using the server's line breaks and column units.
+/// The byte between CR and LF maps to the preceding line's end.
+pub(crate) fn position_at(text: &Rope, offset: usize, encoding: Encoding) -> Position {
+    let mut offset = text.floor_char_boundary(offset.min(text.len()));
+    if offset > 0 && text.get_byte(offset) == Some(b'\n') && text.byte(offset - 1) == b'\r' {
+        offset -= 1;
+    }
+    let line = text.byte_to_line_idx(offset, LineType::LF_CR);
+    let start = text.line_to_byte_idx(line, LineType::LF_CR);
+    let character: usize = text
+        .slice(start..offset)
+        .chars()
+        .map(|character| encoding.units(character))
         .sum();
     Position::new(line as u32, character as u32)
 }
@@ -127,10 +147,7 @@ pub(crate) fn offset(
         if units >= position.character as usize {
             break;
         }
-        units += match encoding {
-            Encoding::Utf16 => character.len_utf16(),
-            Encoding::Utf32 => 1,
-        };
+        units += encoding.units(character);
         bytes += character.len_utf8();
     }
     if units > position.character as usize {
@@ -148,9 +165,20 @@ pub(crate) fn point_at(text: &Rope, offset: usize) -> TextPoint {
 
 /// The characters of one line, without its line break.
 fn line_chars(text: &Rope, line: usize) -> impl Iterator<Item = char> + '_ {
-    text.line(line, LineType::LF_CR)
-        .chars()
-        .take_while(|character| *character != '\n' && *character != '\r')
+    line_content(text, line).chars()
+}
+
+/// The line content without its LF, CRLF, or CR terminator.
+fn line_content(text: &Rope, line: usize) -> RopeSlice<'_> {
+    let line = text.line(line, LineType::LF_CR);
+    let mut end = line.len();
+    if end > 0 && line.byte(end - 1) == b'\n' {
+        end -= 1;
+    }
+    if end > 0 && line.byte(end - 1) == b'\r' {
+        end -= 1;
+    }
+    line.slice(..end)
 }
 
 #[cfg(test)]
@@ -241,6 +269,20 @@ mod tests {
         assert_eq!(at(2, 0, Encoding::Utf16), Err(Misplaced::PastEnd));
         // A column between the two units of the rocket is not a place.
         assert_eq!(at(0, 2, Encoding::Utf16), Err(Misplaced::InsideCharacter));
+    }
+
+    #[test]
+    fn byte_positions_respect_lf_crlf_and_lone_carriage_returns() {
+        let text = Rope::from_str("é🦀\r\nA\rB\n");
+        let at = |offset| position_at(&text, offset, Encoding::Utf16);
+        assert_eq!(at(6), Position::new(0, 3));
+        assert_eq!(at(7), Position::new(0, 3));
+        assert_eq!(at(8), Position::new(1, 0));
+        assert_eq!(at(9), Position::new(1, 1));
+        assert_eq!(at(10), Position::new(2, 0));
+        assert_eq!(at(11), Position::new(2, 1));
+        assert_eq!(at(12), Position::new(3, 0));
+        assert_eq!(position_at(&text, 6, Encoding::Utf32), Position::new(0, 2));
     }
 
     #[test]

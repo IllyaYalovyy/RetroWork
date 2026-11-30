@@ -3278,13 +3278,21 @@ fn an_action_creates_moves_and_deletes_closed_files_and_undo_restores_them() {
             ] } },
         ]}),
     );
+    let last = TextPoint::new(1, 9);
+    let main = session(&pair.platform, pair.main).unwrap();
+    main.set_selection(last, 0..8);
     run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
+    main.set_cursor(last);
     assist_event(
         &mut pair.platform,
         ViewEvent::TreeActivate("choice:0".into()),
     )
     .unwrap();
     pair.wait_for_status("Review changes to 4 files");
+    let actions = pair.project.received_of("textDocument/codeAction");
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["params"]["range"], range_in_line(0, 8));
+    assert_eq!(actions[1]["params"]["range"], actions[0]["params"]["range"]);
     let files = edit_preview(&pair.platform);
     assert_eq!(files.len(), 4);
     assert!(
@@ -4025,6 +4033,168 @@ fn code_actions_list_edit_only_actions_and_apply_when_picked() {
     assist_event(&mut platform, ViewEvent::TreeActivate("summary".into())).unwrap();
     assist_event(&mut platform, ViewEvent::TreeActivate("choice:9".into())).unwrap();
     assist_event(&mut platform, ViewEvent::RowSelect(0)).unwrap();
+}
+
+#[test]
+fn code_actions_include_only_diagnostics_in_the_selected_range() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "abcdefghijkl").unwrap();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    let diagnostics = [
+        (0, 4, "ends at selection start"),
+        (8, 10, "starts at selection end"),
+        (3, 6, "overlaps selection"),
+        (4, 4, "point at selection start"),
+        (6, 6, "point in selection"),
+        (8, 8, "point at selection end"),
+    ]
+    .map(|(start, end, message)| {
+        json!({
+            "range": range_in_line(start, end),
+            "message": message,
+        })
+    });
+    publish(
+        &mut platform,
+        id,
+        json!({ "uri": project.uri("main.fake"), "diagnostics": diagnostics }),
+    );
+    assert_eq!(shown(&platform, id).len(), diagnostics.len());
+    session(&platform, id)
+        .unwrap()
+        .set_selection(TextPoint::new(1, 5), 4..8);
+
+    run_until(&mut platform, COMMAND_CODE_ACTIONS, "No code actions");
+    let requests = project.received_of("textDocument/codeAction");
+    let context = &requests[0]["params"]["context"];
+    let messages: Vec<_> = context["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "overlaps selection",
+            "point at selection start",
+            "point in selection",
+        ]
+    );
+}
+
+#[test]
+fn code_actions_send_selection_and_caret_after_a_lone_carriage_return() {
+    let project = Project::new();
+    let prefix = "fn main() {\r    ";
+    let statements = "let x = 1; println!(\"{x}\");";
+    let source = format!("{prefix}{statements}\n}}\n");
+    fs::write(project.file("main.fake"), &source).unwrap();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    let session = session(&platform, id).unwrap();
+    let start = prefix.len();
+    let end = start + statements.len();
+    let cursor = TextPoint::new(1, start + 1);
+    publish(
+        &mut platform,
+        id,
+        json!({
+            "uri": project.uri("main.fake"),
+            "diagnostics": [{
+                "range": {
+                    "start": { "line": 1, "character": 4 },
+                    "end": { "line": 1, "character": 7 }
+                },
+                "message": "on the selected line"
+            }]
+        }),
+    );
+
+    for (index, (bytes, end_column)) in [(start..end, 4 + statements.len()), (start..start, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        session.set_selection(cursor, bytes);
+        run_until(
+            &mut platform,
+            COMMAND_CODE_ACTIONS,
+            "No code actions at `let`",
+        );
+        let requests = project.received_of("textDocument/codeAction");
+        let params = &requests[index]["params"];
+        assert_eq!(
+            params["range"],
+            json!({
+                "start": { "line": 1, "character": 4 },
+                "end": { "line": 1, "character": end_column }
+            })
+        );
+        assert_eq!(
+            params["context"]["diagnostics"][0]["message"],
+            "on the selected line"
+        );
+    }
+}
+
+#[test]
+fn code_actions_encode_the_selected_range_and_discard_a_delayed_answer_after_editing() {
+    for (encoding, start, end) in [("", 3, 8), ("--utf32", 2, 6)] {
+        let project = Project::new();
+        let source = "🦀 bad🦀";
+        let edited = "🦀 bad🦀!";
+        fs::write(project.file("main.fake"), source).unwrap();
+        let uri = project.uri("main.fake");
+        let mut flags = answering(
+            &project,
+            &json!({ "textDocument/codeAction": [
+                { "title": "Fix selection",
+                  "edit": { "changes": { uri.clone(): [replace_at(start, end, "good")] } } }
+            ]}),
+        );
+        flags.push("--defer-answers".into());
+        if !encoding.is_empty() {
+            flags.push(encoding.into());
+        }
+        let mut platform = platform_with_flags(&project, &flags);
+        let id = open_ready(&mut platform, &project);
+        let session = session(&platform, id).unwrap();
+        let first = TextPoint::new(1, 3);
+        session.set_selection(first, "🦀 ".len()..source.len());
+        assert_eq!(assistance_requests(&project), 0);
+
+        execute(&mut platform, COMMAND_CODE_ACTIONS);
+        settle_log(&mut platform, &project, "the code action was sent", |log| {
+            log.iter()
+                .any(|message| message["method"] == "textDocument/codeAction")
+        });
+        let sent = &project.received_of("textDocument/codeAction")[0]["params"];
+        assert_eq!(sent["textDocument"]["uri"], uri);
+        assert_eq!(
+            sent["range"],
+            json!({
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end },
+            })
+        );
+        assert_eq!(sent["context"]["triggerKind"], 1);
+
+        // The server sends its held edit in response to this change.
+        edit(&mut platform, id, edited);
+        settle(
+            &mut platform,
+            "the stale code action is refused",
+            |platform| {
+                platform.shell().status()
+                    == "Code Actions: the document changed before the language server answered"
+            },
+        );
+        assert!(assistance(&platform).is_empty());
+        assert_eq!(session.text(), edited);
+        assert_eq!(session.selection(), None);
+        assert_eq!(assistance_requests(&project), 1);
+    }
 }
 
 #[test]
