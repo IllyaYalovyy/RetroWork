@@ -393,6 +393,18 @@ impl ProjectProvider for CargoProvider {
         path.file_name().is_some_and(|name| name == "Cargo.toml")
     }
 
+    fn discovery_inputs(&self, project: &Project) -> Vec<PathBuf> {
+        [
+            "Cargo.lock",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            ".cargo/config",
+            ".cargo/config.toml",
+        ]
+        .map(|name| project.root.join(name))
+        .into()
+    }
+
     fn workspace_manifest(&self, root: &Path) -> Option<PathBuf> {
         Some(root.join("Cargo.toml"))
     }

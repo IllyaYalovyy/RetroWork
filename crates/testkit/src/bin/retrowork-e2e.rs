@@ -465,7 +465,8 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
-        scenarios::RUST_SYMBOL_NAVIGATION
+        scenarios::PROJECT_REFRESH
+        | scenarios::RUST_SYMBOL_NAVIGATION
         | scenarios::RUST_COMPLETION_IMPORT
         | scenarios::RUST_EXTRACT_FUNCTION
         | scenarios::RUST_FORMATTING
@@ -507,9 +508,21 @@ fn launch_shared_app<'a>(
         copy_dir(&setup.fixtures, &directory.join("fixtures"))?;
         seed_formatting(&workspace, scenario == scenarios::RUST_FORMATTING)?;
     }
+    if scenario == scenarios::PROJECT_REFRESH {
+        copy_dir(&setup.fixtures, &directory.join("fixtures"))?;
+        io(
+            fs::create_dir(workspace.join(".cargo")),
+            "create workspace Cargo configuration folder",
+        )?;
+        io(
+            fs::write(workspace.join(".retrowork-e2e-loaded"), ""),
+            "mark the fake analyzer ready",
+        )?;
+    }
     if !matches!(
         scenario,
         scenarios::LANGUAGE_HEALTH
+            | scenarios::PROJECT_REFRESH
             | scenarios::LANGUAGE_RESOURCE_PREVIEW
             | scenarios::RUST_FORMATTING
     ) {
@@ -1504,6 +1517,11 @@ fn run_negative_controls(
             scenarios::RUST_EXTRACT_FUNCTION,
         ),
         (
+            scenarios::DROPPED_PROJECT_RELOAD,
+            Fault::DropPointer,
+            scenarios::PROJECT_REFRESH,
+        ),
+        (
             scenarios::DROPPED_FORMAT_SHORTCUT,
             Fault::DropKeyboard,
             scenarios::RUST_FORMATTING,
@@ -1613,6 +1631,9 @@ fn run_negative_controls(
                 if scenario == scenarios::RUST_EXTRACT_FUNCTION {
                     scenarios::prepare_rust_extraction(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::PROJECT_REFRESH {
+                    scenarios::prepare_project_reload(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::RUST_FORMATTING {
                     scenarios::prepare_rust_formatting(&mut Ui::new(&mut app))?;
                 }
@@ -1651,6 +1672,9 @@ fn run_negative_controls(
                         }
                         (scenarios::RUST_EXTRACT_FUNCTION, _) => {
                             scenarios::request_rust_extraction(&mut ui)
+                        }
+                        (scenarios::PROJECT_REFRESH, _) => {
+                            scenarios::choose_project_reload(&mut ui)
                         }
                         (scenarios::RUST_FORMATTING, _) => {
                             scenarios::format_document_by_shortcut(&mut ui)
@@ -1692,6 +1716,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_EXTRACT_SHORTCUT => {
                             "trace has no `ui.activate key.alt-enter`"
+                        }
+                        scenarios::DROPPED_PROJECT_RELOAD => {
+                            "trace has no `ui.activate menu.project.reload-project`"
                         }
                         scenarios::DROPPED_FORMAT_SHORTCUT => {
                             "trace has no `ui.activate key.alt-shift-f`"

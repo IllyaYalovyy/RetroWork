@@ -8,9 +8,11 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
+use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
     COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
@@ -20,12 +22,16 @@ use retrowork_language_server::{
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
-    CommandId, DocumentId, DocumentKind, Platform, Severity, TextPoint, ViewContent, ViewEvent,
-    ViewId, ViewTarget,
+    ActivationContext, ActivationError, CommandId, DocumentId, DocumentKind, Module,
+    ModuleManifest, Platform, Severity, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
     core::COMMAND_CLEAR_OUTPUT,
     document_session::{DocumentSession, SourceEvent},
+    task::{Captured, OutputLine, ProcessSpec},
 };
-use retrowork_projects::{COMMAND_CLOSE, COMMAND_OPEN, ProjectWorkspace};
+use retrowork_projects::{
+    ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
+    ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope,
+};
 use retrowork_rust::{RustModule, cargo_root, rust_analyzer};
 use serde_json::{Value, json};
 
@@ -636,6 +642,393 @@ fn closing_a_workspace_reaps_its_server_and_reopening_restores_only_one() {
     );
 }
 
+#[test]
+fn open_member_moves_to_its_standalone_server_and_keeps_syncing() {
+    let workspace = workspace();
+    let root = workspace.path().canonicalize().unwrap();
+    let member = root.join("checks");
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let other = open(&mut platform, &root.join("app/src/main.rs"));
+    let document = open(&mut platform, &member.join("src/lib.rs"));
+    ready_roots(&mut platform, &[(&root, 2)]);
+    platform
+        .view_event(
+            &ViewTarget::Document(document),
+            SourceEvent::Edited("pub fn before_move() {}\n".into()).into(),
+        )
+        .unwrap();
+    assert_eq!(symbols(&mut platform, document), ["before_move"]);
+
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        original.replace(", \"checks\"", "").replace(
+            "resolver = \"2\"",
+            "resolver = \"2\"\nexclude = [\"checks\"]",
+        ),
+    )
+    .unwrap();
+    ready_roots(&mut platform, &[(&root, 1), (&member, 1)]);
+    assert!(platform.shell().document(other).is_some());
+    assert_eq!(symbols(&mut platform, document), ["before_move"]);
+    platform
+        .view_event(
+            &ViewTarget::Document(document),
+            SourceEvent::Edited("pub fn after_move() {}\n".into()).into(),
+        )
+        .unwrap();
+    assert_eq!(symbols(&mut platform, document), ["after_move"]);
+    let standalone = rust_analyzers_in(&member).pop().unwrap();
+    fs::write(manifest, original).unwrap();
+    ready_roots(&mut platform, &[(&root, 2)]);
+    assert_eq!(symbols(&mut platform, document), ["after_move"]);
+    settle(&mut platform, "the standalone analyzer is reaped", |_| {
+        !standalone.exists()
+    });
+}
+
+#[test]
+fn opening_a_project_catches_up_analysis_after_a_pre_watch_config_edit() {
+    open_project_with_running_analysis(true);
+}
+
+#[test]
+fn opening_an_unchanged_project_keeps_running_analysis() {
+    open_project_with_running_analysis(false);
+}
+
+fn open_project_with_running_analysis(edit_config: bool) {
+    let package = package();
+    let root = package.path().canonicalize().unwrap();
+    let cargo = root.join(".cargo");
+    fs::create_dir(&cargo).unwrap();
+    let config = cargo.join("config.toml");
+    fs::write(&config, "[build]\nincremental = true\n").unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    retrowork_projects::config::ProjectConfig::new("sample".into(), "cargo".into(), vec![])
+        .create(&root)
+        .unwrap();
+
+    let initial = Arc::new(OnceLock::new());
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(StartupCargo {
+            initial: Arc::clone(&initial),
+            edit_config,
+        })
+        .module(LanguageServerModule)
+        .module(RustModule)
+        .build();
+    let document = open(&mut platform, &root.join("src/lib.rs"));
+    ready_roots(&mut platform, &[(&root, 1)]);
+    let mark = platform.shell().trace().last_seq();
+
+    open_project(&mut platform, &root);
+    settle(
+        &mut platform,
+        "initial project reconciliation",
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "project.refreshed")
+        },
+    );
+    if edit_config {
+        wait_for_workspace_refresh(&mut platform, mark);
+    }
+    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
+    assert_eq!(projects.project().unwrap().as_ref(), initial.get().unwrap());
+    assert_eq!(
+        fs::read_to_string(config).unwrap(),
+        format!("[build]\nincremental = {}\n", !edit_config)
+    );
+    ready_roots(&mut platform, &[(&root, 1)]);
+    let servers = platform.services().get::<LanguageServers>().unwrap();
+    assert_eq!(servers.servers()[0].restarts, u32::from(edit_config));
+    assert_eq!(symbols(&mut platform, document), ["existing"]);
+}
+
+/// Edits a Cargo input during opening, between sampling inputs and starting watches.
+#[derive(Clone)]
+struct StartupCargo {
+    initial: Arc<OnceLock<Project>>,
+    edit_config: bool,
+}
+
+impl Module for StartupCargo {
+    fn manifest(&self) -> ModuleManifest {
+        CargoModule.manifest()
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.require_service::<ProjectRegistry>()?
+            .register(cx, Arc::new(self.clone()))
+    }
+}
+
+impl ProjectProvider for StartupCargo {
+    fn id(&self) -> &'static str {
+        CargoProvider.id()
+    }
+
+    fn name(&self) -> &'static str {
+        CargoProvider.name()
+    }
+
+    fn actions(&self) -> &'static [ActionDefinition] {
+        CargoProvider.actions()
+    }
+
+    fn detect(&self, directory: &Path) -> bool {
+        CargoProvider.detect(directory)
+    }
+
+    fn discovery_inputs(&self, project: &Project) -> Vec<PathBuf> {
+        CargoProvider.discovery_inputs(project)
+    }
+
+    fn configuration_facts(
+        &self,
+        project: &Project,
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Result<Value, String> {
+        self.initial.get_or_init(|| {
+            if self.edit_config {
+                fs::write(
+                    project.root.join(".cargo/config.toml"),
+                    "[build]\nincremental = false\n",
+                )
+                .unwrap();
+            }
+            project.clone()
+        });
+        CargoProvider.configuration_facts(project, query)
+    }
+
+    fn workspace_manifest(&self, root: &Path) -> Option<PathBuf> {
+        CargoProvider.workspace_manifest(root)
+    }
+
+    fn affects_discovery(&self, path: &Path) -> bool {
+        CargoProvider.affects_discovery(path)
+    }
+
+    fn discovery(&self, directory: &Path) -> ProcessSpec {
+        CargoProvider.discovery(directory)
+    }
+
+    fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
+        CargoProvider.parse_discovery(directory, output)
+    }
+
+    fn availability(
+        &self,
+        project: &Project,
+        action: &ActionId,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        CargoProvider.availability(project, action, scope)
+    }
+
+    fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String> {
+        CargoProvider.plan(project, request)
+    }
+
+    fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
+        CargoProvider.interpret(project, line)
+    }
+}
+
+#[test]
+fn replacing_cargo_config_directory_refreshes_analysis_and_watches_the_replacement() {
+    let workspace = workspace();
+    let root = workspace.path().canonicalize().unwrap();
+    let cargo = root.join(".cargo");
+    let replacement = root.join("replacement");
+    fs::create_dir(&cargo).unwrap();
+    fs::create_dir(&replacement).unwrap();
+    fs::write(cargo.join("config.toml"), "[build]\nincremental = true\n").unwrap();
+    fs::write(
+        replacement.join("config.toml"),
+        "[build]\nincremental = false\n",
+    )
+    .unwrap();
+    let lock =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/workspace/Cargo.lock");
+    fs::copy(lock, root.join("Cargo.lock")).unwrap();
+
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open(&mut platform, &root.join("app/src/main.rs"));
+    ready_roots(&mut platform, &[(&root, 1)]);
+    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
+    let model = projects.project().unwrap();
+
+    let mark = platform.shell().trace().last_seq();
+    fs::rename(&cargo, root.join("retired")).unwrap();
+    fs::rename(&replacement, &cargo).unwrap();
+    wait_for_workspace_refresh(&mut platform, mark);
+    assert_eq!(*projects.project().unwrap(), *model);
+
+    let mark = platform.shell().trace().last_seq();
+    fs::write(cargo.join("config.toml"), "[build]\nincremental = true\n").unwrap();
+    wait_for_workspace_refresh(&mut platform, mark);
+    assert_eq!(*projects.project().unwrap(), *model);
+}
+
+#[test]
+fn linked_cargo_config_follows_its_new_backing_after_failed_discovery() {
+    let workspace = workspace();
+    let root = workspace.path().canonicalize().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let first = external.path().join("first/config.toml");
+    let second = external.path().join("second/config.toml");
+    fs::create_dir(first.parent().unwrap()).unwrap();
+    fs::create_dir(second.parent().unwrap()).unwrap();
+    fs::write(&first, "[build]\nincremental = true\n").unwrap();
+    fs::write(&second, "[invalid").unwrap();
+    let cargo = root.join(".cargo");
+    fs::create_dir(&cargo).unwrap();
+    let config = cargo.join("config.toml");
+    std::os::unix::fs::symlink(&first, &config).unwrap();
+    let lock =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/workspace/Cargo.lock");
+    fs::copy(lock, root.join("Cargo.lock")).unwrap();
+
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open(&mut platform, &root.join("app/src/main.rs"));
+    ready_roots(&mut platform, &[(&root, 1)]);
+    settle(&mut platform, "the watcher has attached", |platform| {
+        platform
+            .shell()
+            .trace()
+            .since(0)
+            .iter()
+            .any(|event| event.kind == "project.refreshed")
+    });
+
+    let mark = platform.shell().trace().last_seq();
+    fs::write(&first, "[build]\nincremental = false\n").unwrap();
+    wait_for_workspace_refresh(&mut platform, mark);
+
+    let mark = platform.shell().trace().last_seq();
+    let replacement = cargo.join("new-config");
+    std::os::unix::fs::symlink(&second, &replacement).unwrap();
+    fs::rename(replacement, config).unwrap();
+    settle(&mut platform, "the linked config is invalid", |platform| {
+        platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .any(|event| event.kind == "project.refresh_failed")
+    });
+
+    let mark = platform.shell().trace().last_seq();
+    fs::write(&second, "[build]\nincremental = true\n").unwrap();
+    wait_for_workspace_refresh(&mut platform, mark);
+    ready_roots(&mut platform, &[(&root, 1)]);
+
+    let mark = platform.shell().trace().last_seq();
+    fs::write(&first, "[build]\nincremental = true\n").unwrap();
+    // Give a mistakenly retained watch time to deliver a debounced refresh.
+    let until = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < until {
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    assert!(
+        !platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .any(|event| matches!(
+                event.kind.as_str(),
+                "project.refreshed" | "language-server.workspace-refreshed"
+            ))
+    );
+
+    let mark = platform.shell().trace().last_seq();
+    fs::write(&second, "[build]\nincremental = false\n").unwrap();
+    wait_for_workspace_refresh(&mut platform, mark);
+}
+
+#[test]
+fn linked_cargo_config_tracks_an_external_intermediate_link() {
+    let workspace = workspace();
+    let root = workspace.path().canonicalize().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let current = external.path().join("current");
+    let replacement = external.path().join("next");
+    for (name, incremental) in [("first", true), ("second", false)] {
+        let version = external.path().join(name);
+        fs::create_dir(&version).unwrap();
+        fs::write(
+            version.join("config.toml"),
+            format!("[build]\nincremental = {incremental}\n"),
+        )
+        .unwrap();
+    }
+    std::os::unix::fs::symlink("first", &current).unwrap();
+    let cargo = root.join(".cargo");
+    fs::create_dir(&cargo).unwrap();
+    let config = cargo.join("config.toml");
+    let target = current.join("config.toml");
+    std::os::unix::fs::symlink(&target, &config).unwrap();
+    let lock =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/workspace/Cargo.lock");
+    fs::copy(lock, root.join("Cargo.lock")).unwrap();
+
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open(&mut platform, &root.join("app/src/main.rs"));
+    ready_roots(&mut platform, &[(&root, 1)]);
+    settle(&mut platform, "the watcher has attached", |p| {
+        p.shell()
+            .trace()
+            .since(0)
+            .iter()
+            .any(|event| event.kind == "project.refreshed")
+    });
+
+    let mark = platform.shell().trace().last_seq();
+    std::os::unix::fs::symlink("second", &replacement).unwrap();
+    fs::rename(replacement, &current).unwrap();
+    wait_for_workspace_refresh(&mut platform, mark);
+    assert_eq!(fs::read_link(config).unwrap(), target);
+
+    let mark = platform.shell().trace().last_seq();
+    fs::write(
+        external.path().join("second/config.toml"),
+        "[build]\nincremental = true\n",
+    )
+    .unwrap();
+    wait_for_workspace_refresh(&mut platform, mark);
+}
+
+fn wait_for_workspace_refresh(platform: &mut Platform, mark: u64) {
+    settle(platform, "analysis is refreshed", |platform| {
+        platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .any(|event| event.kind == "language-server.workspace-refreshed")
+    });
+}
+
 /// The lines of the Assistance view, indented by depth.
 fn assistance(platform: &Platform) -> Vec<String> {
     match platform.view_content(&ViewId::literal(VIEW_ASSIST)) {
@@ -1072,13 +1465,25 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
             .status_items(platform.shell())
             .any(|s| s == "Workspace retry: Analysis unavailable · Project Health")
     );
-    fs::write(manifest, original).unwrap();
+    let mark = platform.shell().trace().last_seq();
     platform
         .view_event(
             &ViewTarget::View(health.clone()),
             ViewEvent::TreeActivate(action.id.clone()),
         )
         .unwrap();
+    settle(
+        &mut platform,
+        "the manual retry reports the invalid manifest again",
+        |p| {
+            p.shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "language-server.workspace-lookup-failed")
+        },
+    );
+    fs::write(manifest, original).unwrap();
     settle(&mut platform, "the repaired workspace has analysis", |p| {
         p.contributions()
             .status_items(p.shell())

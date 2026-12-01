@@ -1083,6 +1083,124 @@ fn two_projects_keep_task_output_and_selection_with_their_owner() {
 }
 
 #[test]
+fn file_added_after_a_watched_directory_round_trip_appears_in_the_tree() {
+    let directory = project("echo ok");
+    let src = directory.path().join("src");
+    let parked = directory.path().join("parked");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(src.join("nested/original.rs"), "").unwrap();
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    settle(&mut platform, "the initial watch walk is complete", |p| {
+        p.shell()
+            .trace()
+            .since(0)
+            .iter()
+            .any(|event| event.kind == "project.refreshed")
+    });
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeToggle("p1/file:src".into()),
+        )
+        .unwrap();
+    let visible = |p: &Platform, label: &str| {
+        tree(p)
+            .visible()
+            .iter()
+            .any(|(_, node)| node.label == label)
+    };
+    settle(&mut platform, "the nested directory is listed", |p| {
+        visible(p, "nested")
+    });
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeToggle("p1/file:src/nested".into()),
+        )
+        .unwrap();
+    settle(&mut platform, "the original file is listed", |p| {
+        visible(p, "original.rs")
+    });
+
+    let mark = platform.shell().trace().last_seq();
+    fs::rename(&src, &parked).unwrap();
+    fs::rename(&parked, &src).unwrap();
+    settle(&mut platform, "the move batch has reconciled", |p| {
+        p.shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .any(|event| event.kind == "project.refreshed")
+    });
+    fs::write(src.join("nested/late.rs"), "").unwrap();
+    settle(
+        &mut platform,
+        "the later creation reached the expanded tree",
+        |p| visible(p, "late.rs"),
+    );
+    assert!(visible(&platform, "original.rs"));
+}
+
+#[test]
+fn expanded_custom_source_root_refreshes_with_invalid_project_settings() {
+    use retrowork_projects::config::{CONFIG_PATH, Group, LogicalRoot, ProjectConfig};
+
+    let directory = project("echo ok");
+    let root = directory.path();
+    let source = root.join("custom-sources");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("old.rs"), "").unwrap();
+    let config = ProjectConfig::new(
+        "demo".into(),
+        "fake".into(),
+        vec![LogicalRoot {
+            group: Group::Sources,
+            path: "custom-sources".into(),
+        }],
+    );
+    let settings = root.join(CONFIG_PATH);
+    fs::write(&settings, toml::to_string(&config).unwrap()).unwrap();
+    let mut platform = platform();
+    open(&mut platform, root);
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeToggle("p1/file:custom-sources".into()),
+        )
+        .unwrap();
+    let visible = |p: &Platform, label: &str| {
+        tree(p)
+            .visible()
+            .iter()
+            .any(|(_, node)| node.label == label)
+    };
+    settle(&mut platform, "the custom folder is listed", |p| {
+        visible(p, "old.rs")
+            && p.shell()
+                .trace()
+                .since(0)
+                .iter()
+                .any(|event| event.kind == "project.refreshed")
+    });
+
+    fs::write(settings, "[invalid").unwrap();
+    fs::rename(source.join("old.rs"), source.join("new.rs")).unwrap();
+    settle(&mut platform, "the renamed file is listed", |p| {
+        visible(p, "new.rs")
+    });
+    assert!(!visible(&platform, "old.rs"));
+    assert!(
+        platform
+            .shell()
+            .output()
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("invalid project configuration"))
+    );
+}
+
+#[test]
 fn logical_directories_load_lazily_and_files_open_as_documents() {
     let directory = project("echo ok");
     fs::create_dir(directory.path().join("src")).unwrap();
@@ -3248,4 +3366,114 @@ fn saving_a_workspace_file_elsewhere_does_not_admit_stale_source() {
     assert!(!directory.path().join("launched").exists());
     assert_eq!(fs::read_to_string(original).unwrap(), "tool source\n");
     assert_eq!(fs::read_to_string(destination).unwrap(), "moving away\n");
+}
+
+#[test]
+fn reload_keeps_a_running_session_and_recovers_after_an_invalid_model() {
+    let directory = project(
+        "echo 'W tool.src:1 retained diagnostic'; while [ ! -f release ]; do sleep 0.02; done\n",
+    );
+    let manifest = directory.path().join("fake.project");
+    fs::write(&manifest, "bin tool\nbin obsolete\n").unwrap();
+    let config = directory.path().join(".retrowork/project.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        r#"
+[[run]]
+name = "Stable"
+unit = "core"
+target = "bin:tool"
+
+[[run]]
+name = "Obsolete"
+unit = "core"
+target = "bin:obsolete"
+"#,
+    );
+    fs::write(&config, &text).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    let work = workspace(&platform);
+    platform
+        .execute(
+            &command(COMMAND_SELECT_RUN),
+            Some(&serde_json::json!({ "name": "Stable" })),
+        )
+        .unwrap();
+    let target = Scope::Target {
+        unit: "core".into(),
+        target: "bin:tool".into(),
+    };
+    work.set_scope(target.clone()).unwrap();
+    let document = editor_session(&mut platform, &directory.path().join("tool.src"));
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    settle(&mut platform, "the running build diagnostic", |_| {
+        work.is_running() && work.problems().len() == 1
+    });
+    let original = work.project().unwrap();
+
+    fs::write(&manifest, "invalid\n").unwrap();
+    execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
+    settle(&mut platform, "the reload failure", |platform| {
+        tree(platform).roots[0].label.starts_with("⚠ ")
+    });
+    assert!(Arc::ptr_eq(&work.project().unwrap(), &original));
+    assert_eq!(work.scope(), target);
+    assert!(work.is_running());
+
+    // Queue another request while edits are settling. Both requests belong to
+    // this session, and the final valid model must win.
+    fs::write(&manifest, "bin tool\nlib added\n").unwrap();
+    execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
+    execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
+    settle(
+        &mut platform,
+        "reconciliation keeps the session and replaces metadata",
+        |platform| {
+            !tree(platform).roots[0].label.starts_with("⚠ ")
+                && work.project().unwrap().units[0]
+                    .targets
+                    .iter()
+                    .any(|target| target.id == "lib:added")
+        },
+    );
+    assert_eq!(work.scope(), target);
+    assert_eq!(document.path(), directory.path().join("tool.src"));
+    let live_choices = platform
+        .command_choices(&command(COMMAND_SELECT_RUN))
+        .unwrap();
+    assert!(
+        live_choices
+            .iter()
+            .any(|choice| choice.id == "Stable" && choice.selected)
+    );
+    assert!(!live_choices.iter().any(|choice| choice.id == "Obsolete"));
+    assert!(work.is_running());
+    assert_eq!(work.problems()[0].message, "retained diagnostic");
+    fs::write(directory.path().join("release"), "").unwrap();
+    finish(&mut platform);
+
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    execute(
+        &mut platform,
+        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
+    )
+    .unwrap();
+    open(&mut platform, directory.path());
+    assert!(choices(&platform, COMMAND_SELECT_RUN).contains(&("Stable".into(), true)));
+    assert!(
+        !choices(&platform, COMMAND_SELECT_RUN)
+            .iter()
+            .any(|(name, _)| name == "Obsolete")
+    );
+    assert!(
+        platform
+            .shell()
+            .output()
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("Dropped launch configuration Obsolete"))
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), text);
 }

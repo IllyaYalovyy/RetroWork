@@ -34,7 +34,7 @@ impl Configured {
         local_folder: Option<&Path>,
     ) -> (Self, Vec<String>) {
         let mut problems = Vec::new();
-        let (set, error) = match Set::read(config, project, provider, &facts) {
+        let (set, error) = match Set::read(config, project, provider, &facts, Some(&mut problems)) {
             Ok(set) => (set, None),
             Err(reason) => {
                 let error = format!(
@@ -202,7 +202,13 @@ impl ProjectWorkspace {
             let result = read.and_then(|text| {
                 configured.text = text;
                 let config = config::ProjectConfig::parse(&configured.text)?;
-                Set::read(&config, project, provider.as_deref(), &configured.facts)
+                Set::read(
+                    &config,
+                    project,
+                    provider.as_deref(),
+                    &configured.facts,
+                    None,
+                )
             });
             match result {
                 Ok(set) => {

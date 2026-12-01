@@ -71,7 +71,8 @@ impl ViewProvider for TreeView {
                     expanded: true,
                     children,
                 };
-                if session.build_failure.is_some()
+                if session.refresh.error.is_some()
+                    || session.build_failure.is_some()
                     || !self.0.issues(&project.root).is_empty()
                     || state
                         .discovery_failures

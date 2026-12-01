@@ -7,11 +7,15 @@ use config::{Group, LogicalRoot, ProjectConfig};
 #[derive(Default)]
 pub(super) struct Navigation {
     pub(super) roots: Vec<TreeNode>,
+    /// Logical mappings from the last configuration that loaded successfully.
+    pub(super) logical_roots: Arc<[LogicalRoot]>,
     /// Roots, relative to the project, that the project declares as generated.
     pub(super) generated: Vec<PathBuf>,
     paths: BTreeMap<String, PathBuf>,
     loaded: BTreeSet<String>,
     pending: BTreeSet<String>,
+    pub(super) revision: u64,
+    epoch: u64,
 }
 impl Navigation {
     /// Builds logical roots from explicit mappings or common build-project conventions.
@@ -25,6 +29,11 @@ impl Navigation {
         } else {
             config.roots.clone()
         };
+        Self::from_roots(&project.root, roots.into())
+    }
+
+    /// Builds a fresh tree from saved mappings and the current filesystem.
+    pub(super) fn from_roots(directory: &Path, roots: Arc<[LogicalRoot]>) -> Self {
         let mut navigation = Self {
             generated: roots
                 .iter()
@@ -34,12 +43,12 @@ impl Navigation {
             ..Self::default()
         };
         let mut groups = BTreeMap::<Group, Vec<TreeNode>>::new();
-        for root in roots {
-            let path = project.root.join(&root.path);
+        for root in roots.iter() {
+            let path = directory.join(&root.path);
             let Ok(canonical) = path.canonicalize() else {
                 continue;
             };
-            if !canonical.starts_with(&project.root) {
+            if !canonical.starts_with(directory) {
                 continue;
             }
             let id = format!("file:{}", root.path.display());
@@ -68,6 +77,7 @@ impl Navigation {
                 expanded: true,
             })
             .collect();
+        navigation.logical_roots = roots;
         navigation
     }
     pub(super) fn contains(&self, id: &str) -> bool {
@@ -89,6 +99,42 @@ impl Navigation {
         let node = find(&self.roots, id).filter(|node| !node.is_folder)?;
         self.paths.get(&node.id).cloned()
     }
+    /// Reads only the directories previously opened or awaiting their first read.
+    pub(super) fn reread(&mut self, root: &Path, previous: &BTreeSet<String>) {
+        for id in previous {
+            if self.paths.len() >= 20_000 {
+                break;
+            }
+            if let Some(path) = self.paths.get(id)
+                && let Ok(children) = read_children(root, path)
+            {
+                self.install_children(id, children);
+            }
+        }
+    }
+
+    pub(super) fn read_directories(&self) -> BTreeSet<String> {
+        self.loaded.union(&self.pending).cloned().collect()
+    }
+
+    pub(super) fn replace(&mut self, mut next: Self) {
+        next.epoch = self.epoch + 1;
+        next.revision = self.revision;
+        *self = next;
+    }
+
+    fn install_children(&mut self, id: &str, children: Vec<(TreeNode, PathBuf)>) {
+        let nodes: Vec<_> = children
+            .into_iter()
+            .map(|(node, path)| {
+                self.paths.insert(node.id.clone(), path);
+                node
+            })
+            .collect();
+        Self::insert_children(&mut self.roots, id, &nodes);
+        self.loaded.insert(id.to_owned());
+    }
+
     fn insert_children(nodes: &mut [TreeNode], id: &str, children: &[TreeNode]) {
         for node in nodes {
             if node.id == id {
@@ -102,7 +148,7 @@ impl Navigation {
 impl ProjectWorkspace {
     /// Starts at most one read per directory and routes its result to its owning project.
     pub(super) fn expand(&self, id: &str, cx: &mut CommandContext<'_>) {
-        let (project_id, root, path) = {
+        let (project_id, root, path, epoch) = {
             let mut state = self.state.borrow_mut();
             let session = &mut state.active;
             if session.navigation.pending.len() >= 4 || session.navigation.paths.len() >= 20_000 {
@@ -120,10 +166,12 @@ impl ProjectWorkspace {
                 session.navigation.pending.remove(id);
                 return;
             };
+            session.navigation.revision += 1;
             (
                 session.id,
                 session.current.as_ref().unwrap().project.root.clone(),
                 path,
+                session.navigation.epoch,
             )
         };
         let id = id.to_owned();
@@ -132,36 +180,7 @@ impl ProjectWorkspace {
         let spawned = std::thread::Builder::new()
             .name("project-files".into())
             .spawn(move || {
-                let result = (|| -> Result<Vec<(TreeNode, PathBuf)>, String> {
-                    let mut children = Vec::new();
-                    for (index, entry) in std::fs::read_dir(path)
-                        .map_err(|e| e.to_string())?
-                        .enumerate()
-                    {
-                        if index == 2000 {
-                            return Err("directory exceeds the 2000-entry navigation limit".into());
-                        }
-                        let entry = entry.map_err(|e| e.to_string())?;
-                        let kind = entry.file_type().map_err(|e| e.to_string())?;
-                        if kind.is_symlink() {
-                            continue;
-                        }
-                        let path = entry.path();
-                        let relative = path.strip_prefix(&root).map_err(|e| e.to_string())?;
-                        let node = TreeNode {
-                            id: format!("file:{}", relative.display()),
-                            label: entry.file_name().to_string_lossy().into(),
-                            children: vec![],
-                            is_folder: kind.is_dir(),
-                            expanded: false,
-                        };
-                        children.push((node, path));
-                    }
-                    children.sort_by(|a, b| {
-                        (!a.0.is_folder, &a.0.label).cmp(&(!b.0.is_folder, &b.0.label))
-                    });
-                    Ok(children)
-                })();
+                let result = read_children(&root, &path);
                 let _ = inbox.post_blocking(Box::new(move |cx| {
                     let Some(workspace) = cx.services.get::<ProjectWorkspace>() else {
                         return;
@@ -175,18 +194,12 @@ impl ProjectWorkspace {
                         };
                         session
                     };
-                    session.navigation.pending.remove(&id);
-                    match result {
-                        Ok(children) => {
-                            let nodes: Vec<_> =
-                                children.iter().map(|(node, _)| node.clone()).collect();
-                            for (node, path) in children {
-                                session.navigation.paths.insert(node.id, path);
-                            }
-                            Navigation::insert_children(&mut session.navigation.roots, &id, &nodes);
-                            session.navigation.loaded.insert(id);
+                    if session.navigation.epoch == epoch {
+                        session.navigation.pending.remove(&id);
+                        match result {
+                            Ok(children) => session.navigation.install_children(&id, children),
+                            Err(error) => cx.shell.set_status(error),
                         }
-                        Err(error) => cx.shell.set_status(error),
                     }
                 }));
             });
@@ -200,4 +213,33 @@ impl ProjectWorkspace {
             cx.shell.set_status(error.to_string());
         }
     }
+}
+
+fn read_children(root: &Path, path: &Path) -> Result<Vec<(TreeNode, PathBuf)>, String> {
+    let mut children = Vec::new();
+    for (index, entry) in std::fs::read_dir(path)
+        .map_err(|e| e.to_string())?
+        .enumerate()
+    {
+        if index == 2000 {
+            return Err("directory exceeds the 2000-entry navigation limit".into());
+        }
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+        let node = TreeNode {
+            id: format!("file:{}", relative.display()),
+            label: entry.file_name().to_string_lossy().into(),
+            children: vec![],
+            is_folder: kind.is_dir(),
+            expanded: false,
+        };
+        children.push((node, path));
+    }
+    children.sort_by(|a, b| (!a.0.is_folder, &a.0.label).cmp(&(!b.0.is_folder, &b.0.label)));
+    Ok(children)
 }

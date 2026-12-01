@@ -17,6 +17,7 @@ struct Discovered {
     project: Project,
     paths: ProjectPaths,
     provider: Option<Arc<dyn ProjectProvider>>,
+    watch: refresh::InitialWatch,
     navigation: navigation::Navigation,
     configured: configured::Configured,
     /// Problems with stored configurations, to report once opened.
@@ -250,6 +251,8 @@ impl ProjectWorkspace {
                         retry_import = false;
                     }
                     project.name = config.name.clone();
+                    let watch =
+                        refresh::InitialWatch::capture(&project, &paths, provider.as_deref());
                     let suggested = provider.as_ref().map_or_else(
                         || config::conventional_roots(&project),
                         |provider| provider.logical_roots(&project),
@@ -274,6 +277,7 @@ impl ProjectWorkspace {
                         project,
                         paths,
                         provider,
+                        watch,
                         navigation,
                         configured,
                         problems,
@@ -370,6 +374,7 @@ impl ProjectWorkspace {
             project,
             paths,
             provider,
+            watch,
             navigation,
             configured,
             problems,
@@ -434,6 +439,7 @@ impl ProjectWorkspace {
         if let Some(selected) = restoring {
             self.restored(id, selected, cx);
         }
+        self.watch_project(id, watch, cx);
         self.configurations_changed(cx);
     }
 }

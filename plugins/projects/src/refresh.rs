@@ -1,0 +1,1606 @@
+//! Background reconciliation of already open projects.
+
+use super::*;
+use notify::{Event, EventKind, RecursiveMode};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    sync::{Mutex, mpsc},
+    time::Instant,
+};
+
+const TREE: u8 = 1;
+const DISCOVER: u8 = 2;
+const ANALYSIS: u8 = 4;
+const REWATCH: u8 = 8;
+const MANUAL: u8 = 16;
+const FULL: u8 = TREE | DISCOVER | ANALYSIS;
+const DEBOUNCE: Duration = Duration::from_millis(250);
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_WATCH_DIRECTORIES: usize = 1024;
+const MAX_WALK_ENTRIES: usize = 32_768;
+
+#[derive(Clone, PartialEq, Eq)]
+struct WatchPaths {
+    roots: BTreeSet<PathBuf>,
+    files: BTreeSet<PathBuf>,
+    output: BTreeSet<PathBuf>,
+}
+
+impl WatchPaths {
+    fn new(
+        project: &Project,
+        paths: &discovery::ProjectPaths,
+        provider: Option<&dyn ProjectProvider>,
+    ) -> Self {
+        let mut roots = BTreeSet::from([project.root.clone()]);
+        for unit in &project.units {
+            if let Some(parent) = unit.manifest.parent()
+                && !parent.starts_with(&project.root)
+            {
+                roots.insert(parent.to_owned());
+            }
+        }
+        let files = paths
+            .manifests
+            .values()
+            .flatten()
+            .cloned()
+            .chain(
+                provider
+                    .into_iter()
+                    .flat_map(|provider| provider.discovery_inputs(project)),
+            )
+            .collect();
+        let output = std::iter::once(project.root.as_path())
+            .chain(
+                project
+                    .units
+                    .iter()
+                    .filter_map(|unit| unit.manifest.parent()),
+            )
+            .map(|root| root.join("target"))
+            .collect();
+        Self {
+            roots,
+            files,
+            output,
+        }
+    }
+
+    fn changed(
+        &self,
+        event: &notify::Result<Event>,
+        provider: Option<&dyn ProjectProvider>,
+        backing: &BTreeSet<PathBuf>,
+    ) -> u8 {
+        let Ok(event) = event else {
+            return TREE | DISCOVER | REWATCH | WATCH_FAILED;
+        };
+        if event.need_rescan()
+            || event.paths.is_empty()
+                && matches!(
+                    event.kind,
+                    EventKind::Any
+                        | EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(_)
+                )
+        {
+            return FULL | REWATCH;
+        }
+        if matches!(event.kind, EventKind::Access(_)) {
+            return 0;
+        }
+        let structure = matches!(
+            event.kind,
+            EventKind::Any
+                | EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Modify(
+                    notify::event::ModifyKind::Any | notify::event::ModifyKind::Name(_)
+                )
+        );
+        event.paths.iter().fold(0, |flags, path| {
+            if self.files.contains(path) || backing.contains(path) {
+                return flags | FULL | if structure { REWATCH } else { 0 };
+            }
+            if structure
+                && self
+                    .files
+                    .iter()
+                    .chain(backing)
+                    .any(|file| file.starts_with(path))
+            {
+                return flags | FULL | REWATCH;
+            }
+            let Some(relative) = self.relative_to_root(path) else {
+                return flags;
+            };
+            if relative.as_os_str().is_empty() {
+                return flags | if structure { FULL | REWATCH } else { 0 };
+            }
+            if self.excluded(path, relative) {
+                return flags;
+            }
+            if provider.is_some_and(|provider| provider.affects_discovery(path)) {
+                return flags | FULL;
+            }
+            if structure {
+                let directories_changed = !matches!(
+                    event.kind,
+                    EventKind::Create(notify::event::CreateKind::File)
+                        | EventKind::Remove(notify::event::RemoveKind::File)
+                );
+                flags | TREE | DISCOVER | if directories_changed { REWATCH } else { 0 }
+            } else {
+                flags
+            }
+        })
+    }
+
+    fn excluded(&self, path: &Path, relative: &Path) -> bool {
+        self.output.iter().any(|output| path.starts_with(output))
+            || relative
+                .components()
+                .any(|part| matches!(part.as_os_str().to_str(), Some(".git" | ".retrowork")))
+    }
+
+    /// Visits directories before reading their children, within the walk limits.
+    fn directories(
+        &self,
+        limit: usize,
+        backing: &BTreeSet<PathBuf>,
+        mut watch: impl FnMut(&Path, (u64, u64)) -> bool,
+    ) -> (BTreeSet<PathBuf>, bool) {
+        let roots = self
+            .roots
+            .iter()
+            .map(|path| (path.clone(), Some(path.clone())));
+        let parents = self.files.iter().chain(backing).filter_map(|file| {
+            let parent = file.parent()?;
+            (!self.roots.iter().any(|root| parent.starts_with(root))
+                || self
+                    .relative_to_root(parent)
+                    .is_some_and(|relative| self.excluded(parent, relative)))
+            .then(|| (parent.to_owned(), None))
+        });
+        // The same parent may serve several inputs.
+        let mut queued_parents = BTreeSet::new();
+        let parents = parents.filter(|(parent, _)| queued_parents.insert(parent.clone()));
+        let mut queue: std::collections::VecDeque<_> =
+            roots.chain(parents).take(limit + 1).collect();
+        let mut complete = queue.len() <= limit;
+        queue.truncate(limit);
+        let mut entries = 0;
+        let mut found = BTreeSet::new();
+        while let Some((path, root)) = queue.pop_front() {
+            if found.contains(&path) {
+                continue;
+            }
+            if found.len() == limit {
+                return (found, false);
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => meta,
+                _ => {
+                    complete = false;
+                    continue;
+                }
+            };
+            let identity = (meta.dev(), meta.ino());
+            found.insert(path.clone());
+            complete &= watch(&path, identity);
+            // A replacement between reading metadata and attaching the watch
+            // must not make this walk look complete.
+            if !fs::symlink_metadata(&path)
+                .is_ok_and(|current| current.is_dir() && (current.dev(), current.ino()) == identity)
+            {
+                complete = false;
+                continue;
+            }
+            let Some(root) = root else { continue };
+            let Ok(children) = fs::read_dir(&path) else {
+                complete = false;
+                continue;
+            };
+            for entry in children {
+                entries += 1;
+                if entries > MAX_WALK_ENTRIES {
+                    return (found, false);
+                }
+                let Ok(entry) = entry else {
+                    complete = false;
+                    continue;
+                };
+                let child = entry.path();
+                if self.excluded(&child, child.strip_prefix(&root).expect("child of root")) {
+                    continue;
+                }
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() && queue.len() + found.len() < limit => {
+                        queue.push_back((child, Some(root.clone())));
+                    }
+                    Ok(kind) if kind.is_dir() => complete = false,
+                    Ok(_) => {}
+                    Err(_) => complete = false,
+                }
+            }
+        }
+        // Explicit inputs reached through a skipped directory still need polling.
+        complete &= self.files.iter().chain(backing).all(|file| {
+            file.parent()
+                .is_none_or(|parent| found.contains(parent) || !parent.is_dir())
+        });
+        (found, complete)
+    }
+
+    fn relative_to_root<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        self.roots
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
+    }
+
+    /// Resolves explicitly declared inputs on the watcher thread. Missing
+    /// optional inputs are covered by their logical parents. A dangling
+    /// link or inaccessible input also needs polling.
+    fn resolve_inputs(&self) -> (BTreeSet<PathBuf>, bool) {
+        let mut backing = BTreeSet::new();
+        let mut resolved = true;
+        for path in &self.files {
+            let identity = retrowork_platform::document_file::identity(path);
+            if identity != *path {
+                backing.insert(identity);
+            }
+            if !path.is_file() {
+                resolved &= path
+                    .ancestors()
+                    .find_map(|ancestor| match fs::symlink_metadata(ancestor) {
+                        Ok(meta) => Some(!meta.is_symlink()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => Some(false),
+                    })
+                    .unwrap_or(false);
+            }
+        }
+        (backing, resolved)
+    }
+
+    /// Detects changes in both the resolved input name and the physical file.
+    fn input_stamps(&self) -> BTreeMap<PathBuf, InputStamp> {
+        self.files
+            .iter()
+            .map(|path| {
+                let backing = retrowork_platform::document_file::identity(path);
+                let file = fs::metadata(&backing).ok().map(|meta| FileStamp {
+                    identity: (meta.dev(), meta.ino()),
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                });
+                (path.clone(), InputStamp { backing, file })
+            })
+            .collect()
+    }
+
+    fn poll(&self, previous: &mut BTreeMap<PathBuf, InputStamp>) -> u8 {
+        let current = self.input_stamps();
+        let flags = if *previous == current {
+            TREE | DISCOVER
+        } else {
+            FULL | REWATCH
+        };
+        *previous = current;
+        flags
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct InputStamp {
+    backing: PathBuf,
+    file: Option<FileStamp>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    identity: (u64, u64),
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Paths whose watches the backend may have removed. An empty path list is
+/// idle. Unknown or excessive changes discard the bounded watch set.
+#[derive(Default)]
+enum Invalidations {
+    #[default]
+    None,
+    Paths(BTreeSet<PathBuf>),
+    All,
+}
+
+impl Invalidations {
+    fn record(&mut self, event: &notify::Result<Event>) {
+        use notify::event::{ModifyKind, RemoveKind, RenameMode};
+        let Ok(event) = event else {
+            *self = Self::All;
+            return;
+        };
+        if event.need_rescan()
+            || event.paths.is_empty()
+            || matches!(
+                event.kind,
+                EventKind::Any | EventKind::Modify(ModifyKind::Any)
+            )
+        {
+            *self = Self::All;
+            return;
+        }
+        let affected = match event.kind {
+            EventKind::Remove(RemoveKind::File) => return,
+            EventKind::Remove(_)
+            | EventKind::Modify(ModifyKind::Name(RenameMode::Any | RenameMode::Other)) => {
+                &event.paths[..]
+            }
+            // For paired renames only the old path may have lost a watch.
+            EventKind::Modify(ModifyKind::Name(RenameMode::From | RenameMode::Both)) => {
+                &event.paths[..1]
+            }
+            _ => return,
+        };
+        if matches!(self, Self::All) {
+            return;
+        }
+        if matches!(self, Self::None) {
+            *self = Self::Paths(BTreeSet::new());
+        }
+        if let Self::Paths(paths) = self {
+            for path in affected {
+                paths.insert(path.clone());
+                if paths.len() > MAX_WATCH_DIRECTORIES {
+                    *self = Self::All;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn contains(&self, directory: &Path) -> bool {
+        match self {
+            Self::None => false,
+            Self::Paths(paths) => directory
+                .ancestors()
+                .any(|ancestor| paths.contains(ancestor)),
+            Self::All => true,
+        }
+    }
+}
+
+/// Maintains nonrecursive watches by directory identity so an atomic replacement
+/// at an existing path gets a new watch.
+#[derive(Default)]
+struct Directories {
+    registered: BTreeMap<PathBuf, (u64, u64)>,
+    failed: BTreeMap<PathBuf, (u64, u64)>,
+}
+
+impl Directories {
+    fn follow(
+        &mut self,
+        paths: &WatchPaths,
+        backing: &BTreeSet<PathBuf>,
+        watcher: &mut dyn notify::Watcher,
+    ) -> bool {
+        let (directories, complete) =
+            paths.directories(MAX_WATCH_DIRECTORIES, backing, |path, identity| {
+                self.ensure(watcher, path, identity)
+            });
+        self.registered.retain(|path, _| {
+            if directories.contains(path) {
+                return true;
+            }
+            let _ = watcher.unwatch(path);
+            false
+        });
+        self.failed.retain(|path, _| directories.contains(path));
+        complete
+    }
+
+    fn invalidate(&mut self, changes: &Invalidations, watcher: &mut dyn notify::Watcher) {
+        self.registered.retain(|path, _| {
+            if !changes.contains(path) {
+                return true;
+            }
+            let _ = watcher.unwatch(path);
+            false
+        });
+        self.failed.retain(|path, _| !changes.contains(path));
+    }
+
+    fn ensure(
+        &mut self,
+        watcher: &mut dyn notify::Watcher,
+        path: &Path,
+        identity: (u64, u64),
+    ) -> bool {
+        if self.registered.get(path) == Some(&identity) {
+            return true;
+        }
+        if self.failed.get(path) == Some(&identity) {
+            return false;
+        }
+        if self.registered.remove(path).is_some() {
+            let _ = watcher.unwatch(path);
+        }
+        self.failed.remove(path);
+        if self.registered.len() == MAX_WATCH_DIRECTORIES {
+            return false;
+        }
+        if watcher.watch(path, RecursiveMode::NonRecursive).is_ok() {
+            self.registered.insert(path.to_owned(), identity);
+            true
+        } else {
+            self.failed.insert(path.to_owned(), identity);
+            false
+        }
+    }
+}
+
+struct WatchSignals {
+    paths: Mutex<WatchPaths>,
+    backing: Mutex<BTreeSet<PathBuf>>,
+    invalidated: Mutex<Invalidations>,
+    changes: AtomicU8,
+    #[cfg(test)]
+    before_registration: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl WatchSignals {
+    fn paths(&self) -> WatchPaths {
+        self.paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    fn register(
+        &self,
+        paths: &WatchPaths,
+        stamps: &mut BTreeMap<PathBuf, InputStamp>,
+        directories: &mut Directories,
+        watcher: Option<&mut notify::RecommendedWatcher>,
+    ) -> bool {
+        #[cfg(test)]
+        if let Some(before_registration) = self.before_registration.lock().unwrap().take() {
+            before_registration();
+        }
+        let (backing, resolved) = paths.resolve_inputs();
+        *self
+            .backing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = backing.clone();
+        let complete = watcher.is_some_and(|watcher| directories.follow(paths, &backing, watcher));
+        // A manual reload can finish while watches are unavailable. Reread the
+        // tree and compare retained inputs to catch edits that had no watch.
+        let current = paths.input_stamps();
+        let changed = current
+            .iter()
+            .any(|(path, after)| stamps.get(path).is_some_and(|before| before != after));
+        *stamps = current;
+        let catch_up = if changed { FULL } else { TREE | DISCOVER };
+        self.changes.fetch_or(catch_up, Ordering::AcqRel);
+        if complete && resolved && paths.resolve_inputs() != (backing, true) {
+            // The link may have changed before its parent watch was installed.
+            self.changes.fetch_or(FULL | REWATCH, Ordering::AcqRel);
+            return false;
+        }
+        complete && resolved
+    }
+}
+
+/// The inputs sampled on the discovery worker before the session becomes visible.
+pub(super) struct InitialWatch {
+    paths: WatchPaths,
+    stamps: BTreeMap<PathBuf, InputStamp>,
+}
+
+impl InitialWatch {
+    pub(super) fn capture(
+        project: &Project,
+        paths: &discovery::ProjectPaths,
+        provider: Option<&dyn ProjectProvider>,
+    ) -> Self {
+        let paths = WatchPaths::new(project, paths, provider);
+        let stamps = paths.input_stamps();
+        Self { paths, stamps }
+    }
+}
+
+/// One debouncer and watcher per open project. The wake channel retains only one signal.
+struct Watch {
+    signals: Arc<WatchSignals>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl Watch {
+    fn start(
+        session: &Session,
+        initial: InitialWatch,
+        inbox: retrowork_platform::Inbox,
+    ) -> std::io::Result<Self> {
+        let id = session.id;
+        let provider = session
+            .current
+            .as_ref()
+            .and_then(|current| current.provider.clone());
+        let InitialWatch { paths, mut stamps } = initial;
+        let signals = Arc::new(WatchSignals {
+            paths: Mutex::new(paths),
+            backing: Mutex::default(),
+            invalidated: Mutex::default(),
+            changes: AtomicU8::new(0),
+            #[cfg(test)]
+            before_registration: Mutex::default(),
+        });
+        let (wake, receive) = mpsc::sync_channel(1);
+        let worker = Arc::clone(&signals);
+        let notify_ui = wake.clone();
+        std::thread::Builder::new()
+            .name("project-watch".into())
+            .spawn(move || {
+                let events = Arc::clone(&worker);
+                let wakes = notify_ui.clone();
+                let mut watcher = notify::recommended_watcher(move |event| {
+                    let paths = events
+                        .paths
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let backing = events
+                        .backing
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let flags = paths.changed(&event, provider.as_deref(), &backing);
+                    if flags != 0 {
+                        let mut invalidated = events
+                            .invalidated
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if flags & REWATCH != 0 {
+                            invalidated.record(&event);
+                        }
+                        events.changes.fetch_or(flags, Ordering::AcqRel);
+                        let _ = wakes.try_send(());
+                    }
+                })
+                .ok();
+                let mut paths = worker.paths();
+                let mut directories = Directories::default();
+                let mut complete =
+                    worker.register(&paths, &mut stamps, &mut directories, watcher.as_mut());
+                let mut watch_failed = false;
+                let mut next_poll = Instant::now() + POLL_INTERVAL;
+                while worker.changes.load(Ordering::Acquire) & STOPPED == 0 {
+                    // A canonical path alone cannot prove that intermediate
+                    // links are watched. Sample linked inputs even with a complete walk.
+                    let polling =
+                        !complete || stamps.iter().any(|(path, stamp)| *path != stamp.backing);
+                    if polling && Instant::now() >= next_poll {
+                        let flags = paths.poll(&mut stamps);
+                        if !complete || flags & ANALYSIS != 0 {
+                            worker.changes.fetch_or(flags | REWATCH, Ordering::AcqRel);
+                        }
+                        next_poll = Instant::now() + POLL_INTERVAL;
+                    }
+                    let flags = worker.changes.load(Ordering::Acquire);
+                    if flags == 0 || flags & DISPATCHED != 0 {
+                        if polling && flags == 0 {
+                            let _ = receive
+                                .recv_timeout(next_poll.saturating_duration_since(Instant::now()));
+                        } else if receive.recv().is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    // A fixed window bounds work even when writes never stop.
+                    let until = Instant::now() + DEBOUNCE;
+                    while Instant::now() < until
+                        && worker.changes.load(Ordering::Acquire) & STOPPED == 0
+                    {
+                        if receive
+                            .recv_timeout(until.saturating_duration_since(Instant::now()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let (flags, invalidated) = {
+                        let mut invalidated = worker
+                            .invalidated
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let flags = worker
+                            .changes
+                            .fetch_and(!(REWATCH | WATCH_FAILED), Ordering::AcqRel);
+                        (flags, std::mem::take(&mut *invalidated))
+                    };
+                    if flags & STOPPED != 0 {
+                        return;
+                    }
+                    if let Some(watcher) = &mut watcher
+                        && !matches!(invalidated, Invalidations::None)
+                    {
+                        directories.invalidate(&invalidated, watcher);
+                    }
+                    let next = worker.paths();
+                    let inputs_changed = next != paths;
+                    paths = next;
+                    let mut rewatch = inputs_changed || flags & REWATCH != 0;
+                    if !rewatch && flags & ANALYSIS != 0 {
+                        let current = paths.input_stamps();
+                        rewatch = current.iter().any(|(path, stamp)| {
+                            stamps
+                                .get(path)
+                                .is_none_or(|before| before.backing != stamp.backing)
+                        });
+                        if !rewatch {
+                            stamps = current;
+                        }
+                    }
+                    if rewatch {
+                        complete = worker.register(
+                            &paths,
+                            &mut stamps,
+                            &mut directories,
+                            watcher.as_mut(),
+                        );
+                    }
+                    if flags & WATCH_FAILED != 0 {
+                        let poll = paths.poll(&mut stamps);
+                        let analysis = if watch_failed { 0 } else { ANALYSIS };
+                        worker.changes.fetch_or(poll | analysis, Ordering::AcqRel);
+                        watch_failed = true;
+                    }
+                    complete &= !watch_failed;
+                    if worker.changes.load(Ordering::Acquire) & WORK != 0 {
+                        worker.changes.fetch_or(DISPATCHED, Ordering::AcqRel);
+                        let signals = Arc::clone(&worker);
+                        let ack = notify_ui.clone();
+                        // Flags stay set until the UI consumes them, so writes
+                        // arriving behind this inbox entry join the same batch.
+                        if inbox
+                            .post_blocking(Box::new(move |cx| {
+                                if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+                                    workspace.start_refresh(id, &signals, cx);
+                                }
+                                signals.changes.fetch_and(!DISPATCHED, Ordering::AcqRel);
+                                let _ = ack.try_send(());
+                            }))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { signals, wake })
+    }
+
+    fn request(&self, flags: u8) {
+        self.signals.changes.fetch_or(flags, Ordering::AcqRel);
+        let _ = self.wake.try_send(());
+    }
+
+    fn follow(&self, paths: WatchPaths) {
+        let mut watched = self
+            .signals
+            .paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *watched != paths {
+            *watched = paths;
+            self.request(TREE | DISCOVER | REWATCH);
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.request(STOPPED);
+    }
+}
+
+const DISPATCHED: u8 = 32;
+const STOPPED: u8 = 64;
+const WATCH_FAILED: u8 = 128;
+const WORK: u8 = FULL | MANUAL;
+
+/// Refresh work belongs to a session. Closing the session cancels its Cargo command.
+#[derive(Default)]
+pub(super) struct Refresh {
+    watch: Option<Watch>,
+    running: Option<task::Cancellation>,
+    published: u64,
+    pub(super) error: Option<String>,
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        if let Some(running) = &self.running {
+            running.cancel();
+        }
+    }
+}
+
+/// Validated provider data. Publication keeps the original session and its tasks.
+pub(super) struct Model {
+    project: Project,
+    paths: discovery::ProjectPaths,
+    facts: serde_json::Value,
+}
+
+impl Model {
+    pub(super) fn read(
+        original: &Project,
+        provider: &dyn ProjectProvider,
+        cancellation: &task::Cancellation,
+    ) -> Result<Self, String> {
+        let (mut project, paths) =
+            discovery::discover_project(provider, &original.root, cancellation)?;
+        project.name.clone_from(&original.name);
+        let facts = discovery::configuration_facts(provider, &project, cancellation)?;
+        Ok(Self {
+            project,
+            paths,
+            facts,
+        })
+    }
+
+    pub(super) fn project(&self) -> &Project {
+        &self.project
+    }
+}
+
+struct Reconciled {
+    revision: u64,
+    published: u64,
+    nav_revision: u64,
+    model: Result<Option<Model>, String>,
+    navigation: navigation::Navigation,
+    navigation_warning: Option<String>,
+}
+
+pub(super) fn navigation(
+    project: &Project,
+    provider: Option<&dyn ProjectProvider>,
+    directories: &BTreeSet<String>,
+) -> Result<navigation::Navigation, String> {
+    let config = config::ProjectConfig::load(&project.root)?;
+    let suggested = provider.map_or_else(
+        || config::conventional_roots(project),
+        |provider| provider.logical_roots(project),
+    );
+    let mut navigation = navigation::Navigation::new(project, &config, suggested);
+    navigation.reread(&project.root, directories);
+    Ok(navigation)
+}
+
+impl State {
+    fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
+        if self.active.id == id {
+            Some(&mut self.active)
+        } else {
+            self.others.get_mut(&id)
+        }
+    }
+}
+
+impl Session {
+    pub(super) fn publish_model(&mut self, model: Model, cx: &mut CommandContext<'_>) -> bool {
+        let current = self.current.as_mut().expect("open project");
+        let changed = *current.project != model.project;
+        if changed {
+            for unit in &current.project.units {
+                if let Some(next) = model.project.unit(&unit.id) {
+                    for target in &unit.targets {
+                        if !next
+                            .targets
+                            .iter()
+                            .any(|candidate| candidate.id == target.id)
+                        {
+                            cx.shell.output().append(
+                                format!(
+                                    "Removed target {} ({}) from {}",
+                                    target.name,
+                                    target.kind.label(),
+                                    unit.name
+                                ),
+                                Tone::Warning,
+                            );
+                        }
+                    }
+                } else {
+                    cx.shell
+                        .output()
+                        .append(format!("Removed package {}", unit.name), Tone::Warning);
+                }
+            }
+            current.project = Arc::new(model.project);
+        }
+        self.refresh.published += 1;
+        for document in cx.shell.documents() {
+            if let Some(path) = document.backing_file()
+                && self.paths.manifests.get(path).is_some_and(|old| {
+                    !path.starts_with(&current.project.root)
+                        && model.paths.manifests.get(path) != Some(old)
+                })
+                && let Some(editor) = document.provider.session()
+            {
+                self.former_manifest_tabs
+                    .insert(document.id, (path.to_owned(), editor.revision()));
+            }
+        }
+        self.paths = model.paths;
+        self.changed_manifest_links.clear();
+        self.discovered_revision = self.manifest_revision;
+        self.configured.facts = model.facts;
+        self.refresh.error = None;
+        let project = &current.project;
+        self.configured.set.drop_missing_runs(project, |message| {
+            cx.shell.output().append(message, Tone::Warning);
+        });
+        if self
+            .configured
+            .local
+            .active_run
+            .as_deref()
+            .is_some_and(|name| self.configured.set.run(name).is_none())
+        {
+            self.configured.local.active_run = None;
+        }
+        if let Some(watch) = &self.refresh.watch {
+            watch.follow(WatchPaths::new(
+                project,
+                &self.paths,
+                current.provider.as_deref(),
+            ));
+        }
+        changed
+    }
+
+    pub(super) fn reconcile_selection(&mut self, cx: &mut CommandContext<'_>) {
+        let project = &self.current.as_ref().expect("open project").project;
+        let exists = match &self.scope {
+            Scope::Project => self
+                .selected
+                .as_deref()
+                .and_then(|id| id.split_once('/'))
+                .is_none_or(|(_, id)| id == PROJECT_NODE || self.navigation.contains(id)),
+            scope => project.contains_scope(scope),
+        };
+        if !exists {
+            self.scope = Scope::Project;
+            self.selected = Some(format!("p{}/project", self.id));
+            cx.shell
+                .output()
+                .append("The selected project item was removed", Tone::Warning);
+        }
+    }
+
+    pub(super) fn request_refresh(&self) {
+        if let Some(watch) = &self.refresh.watch {
+            watch.request(FULL);
+        }
+    }
+}
+
+impl ProjectWorkspace {
+    pub(super) fn watch_project(
+        &self,
+        id: u64,
+        initial: InitialWatch,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let mut state = self.state.borrow_mut();
+        let session = state.session_mut(id).expect("new project");
+        match Watch::start(session, initial, cx.services.inbox()) {
+            Ok(watch) => session.refresh.watch = Some(watch),
+            Err(error) => cx.shell.output().append(
+                format!("Cannot start monitoring project changes: {error}"),
+                Tone::Warning,
+            ),
+        }
+    }
+
+    pub(super) fn reload_project(
+        &self,
+        id: Option<u64>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (id, signals) = {
+            let mut state = self.state.borrow_mut();
+            let id = id.unwrap_or(state.active.id);
+            let session = state
+                .session_mut(id)
+                .filter(|session| session.current.is_some())
+                .ok_or_else(|| CommandError::failed("no project is open"))?;
+            (
+                id,
+                session
+                    .refresh
+                    .watch
+                    .as_ref()
+                    .map(|watch| Arc::clone(&watch.signals)),
+            )
+        };
+        if let Some(signals) = signals {
+            signals.changes.fetch_or(FULL | MANUAL, Ordering::AcqRel);
+            self.start_refresh(id, &signals, cx);
+        } else {
+            self.run_refresh(id, FULL | MANUAL, cx);
+        }
+        Ok(())
+    }
+
+    fn start_refresh(&self, id: u64, signals: &WatchSignals, cx: &mut CommandContext<'_>) {
+        let ready = {
+            let state = self.state.borrow();
+            let session = if state.active.id == id {
+                Some(&state.active)
+            } else {
+                state.others.get(&id)
+            };
+            session.is_some_and(|session| session.refresh.running.is_none())
+                && (state.active.id != id || self.preparing.borrow().is_none())
+        };
+        if ready {
+            let flags = signals.changes.fetch_and(!WORK, Ordering::AcqRel) & WORK;
+            if flags != 0 {
+                self.run_refresh(id, flags, cx);
+            }
+        }
+    }
+
+    fn run_refresh(&self, id: u64, flags: u8, cx: &mut CommandContext<'_>) {
+        let cancellation = task::Cancellation::default();
+        let (project, provider, logical_roots, directories, nav_revision, revision, published) = {
+            let mut state = self.state.borrow_mut();
+            let Some(session) = state.session_mut(id) else {
+                return;
+            };
+            let Some(current) = &session.current else {
+                return;
+            };
+            if session.refresh.running.is_some() {
+                return;
+            }
+            session.refresh.running = Some(cancellation.clone());
+            (
+                current.project.clone(),
+                current.provider.clone(),
+                Arc::clone(&session.navigation.logical_roots),
+                session.navigation.read_directories(),
+                session.navigation.revision,
+                session.manifest_revision,
+                session.refresh.published,
+            )
+        };
+        if flags & MANUAL != 0 {
+            cx.shell
+                .trace_mut()
+                .record("project.reload_started", id.to_string());
+            cx.shell.set_status("Reloading project…");
+        }
+        let inbox = cx.services.inbox();
+        let spawned = std::thread::Builder::new()
+            .name("project-refresh".into())
+            .spawn(move || {
+                let model = provider
+                    .as_ref()
+                    .filter(|_| flags & DISCOVER != 0)
+                    .map(|provider| Model::read(&project, provider.as_ref(), &cancellation))
+                    .transpose();
+                if cancellation.is_cancelled() {
+                    return;
+                }
+                let next = model
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map_or(project.as_ref(), Model::project);
+                let (navigation, navigation_warning) =
+                    match navigation(next, provider.as_deref(), &directories) {
+                        Ok(tree) => (tree, None),
+                        Err(reason) => {
+                            let mut tree =
+                                navigation::Navigation::from_roots(&next.root, logical_roots);
+                            tree.reread(&next.root, &directories);
+                            (tree, Some(reason))
+                        }
+                    };
+                let _ = inbox.post_blocking(Box::new(move |cx| {
+                    if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+                        workspace.finish_project_refresh(
+                            id,
+                            flags,
+                            Reconciled {
+                                revision,
+                                published,
+                                nav_revision,
+                                model,
+                                navigation,
+                                navigation_warning,
+                            },
+                            cx,
+                        );
+                    }
+                }));
+            });
+        if let Err(error) = spawned {
+            let mut state = self.state.borrow_mut();
+            if let Some(session) = state.session_mut(id) {
+                session.refresh.running = None;
+                report_failure(session, format!("Cannot start project reload: {error}"), cx);
+            }
+        }
+    }
+
+    fn finish_project_refresh(
+        &self,
+        id: u64,
+        flags: u8,
+        result: Reconciled,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let (previous, project, analysis) = {
+            let mut state = self.state.borrow_mut();
+            let active = state.active.id == id;
+            let Some(session) = state.session_mut(id) else {
+                return;
+            };
+            session.refresh.running = None;
+            if session.manifest_revision != result.revision
+                || session.refresh.published != result.published
+                || active && self.preparing.borrow().is_some()
+            {
+                if let Some(watch) = &session.refresh.watch {
+                    watch.request(flags);
+                }
+                return;
+            }
+            let previous = session
+                .current
+                .as_ref()
+                .expect("open project")
+                .project
+                .clone();
+            let was_unhealthy = session.refresh.error.is_some();
+            let mut analysis = false;
+            if session.navigation.revision == result.nav_revision {
+                session.navigation.replace(result.navigation);
+                if let Some(error) = result.navigation_warning {
+                    cx.shell.output().append(error, Tone::Warning);
+                }
+            } else if let Some(watch) = &session.refresh.watch {
+                watch.request(TREE);
+            }
+            match result.model {
+                Ok(Some(model)) => {
+                    analysis =
+                        session.publish_model(model, cx) || was_unhealthy || flags & ANALYSIS != 0;
+                }
+                Ok(None) => {}
+                Err(reason) => report_failure(session, reason, cx),
+            }
+            session.reconcile_selection(cx);
+            let project = &session.current.as_ref().expect("open project").project;
+            if session.refresh.error.is_none() {
+                cx.shell
+                    .trace_mut()
+                    .record("project.refreshed", &project.name);
+                if active && (was_unhealthy || flags & MANUAL != 0) {
+                    cx.shell.set_status(format!("Reloaded {}", project.name));
+                }
+            } else if active && flags & MANUAL != 0 {
+                cx.shell.set_status(format!(
+                    "Reload failed for {} · Project Health",
+                    project.name
+                ));
+            }
+            (previous, project.clone(), analysis)
+        };
+        if analysis {
+            self.project_refreshed(&previous, &project, cx);
+        }
+    }
+
+    /// Observes successful discovery that may change workspace analysis.
+    pub fn observe_refresh(
+        &self,
+        cx: &mut ActivationContext<'_>,
+        observer: RefreshObserver,
+    ) -> Result<(), ActivationError> {
+        self.refresh_observers
+            .register(cx, &format!("refresh:{}", cx.module()), observer)
+    }
+
+    pub(super) fn project_refreshed(
+        &self,
+        previous: &Project,
+        project: &Project,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let members = previous
+            .units
+            .iter()
+            .chain(&project.units)
+            .filter_map(|unit| unit.manifest.parent().map(Path::to_owned))
+            .collect();
+        for observer in self.refresh_observers.values() {
+            observer(&project.root, &members, cx);
+        }
+    }
+}
+
+pub(super) fn report_failure(session: &mut Session, reason: String, cx: &mut CommandContext<'_>) {
+    let reason: String = reason.chars().take(1024).collect();
+    if session.refresh.error.as_ref() != Some(&reason) {
+        let name = &session.current.as_ref().expect("open project").project.name;
+        let message = format!("Cannot reload {name}: {reason}");
+        cx.shell
+            .trace_mut()
+            .record("project.refresh_failed", &message);
+        cx.shell.output().append(&message, Tone::Error);
+    }
+    session.refresh.error = Some(reason);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{Flag, ModifyKind, RenameMode};
+
+    struct WatchTestProvider;
+
+    impl ProjectProvider for WatchTestProvider {
+        fn id(&self) -> &'static str {
+            "watch-test"
+        }
+
+        fn name(&self) -> &'static str {
+            "Watch Test"
+        }
+
+        fn actions(&self) -> &'static [ActionDefinition] {
+            &[]
+        }
+
+        fn detect(&self, directory: &Path) -> bool {
+            directory.join(".cargo/config.toml").is_file()
+        }
+
+        fn discovery_inputs(&self, project: &Project) -> Vec<PathBuf> {
+            vec![project.root.join(".cargo/config.toml")]
+        }
+
+        fn discovery(&self, directory: &Path) -> task::ProcessSpec {
+            task::ProcessSpec::new("/bin/true", directory)
+        }
+
+        fn parse_discovery(&self, directory: &Path, _: &task::Captured) -> Result<Project, String> {
+            Ok(Project {
+                name: "Catch-up".into(),
+                provider: self.id().into(),
+                root: directory.to_owned(),
+                units: Vec::new(),
+            })
+        }
+
+        fn availability(&self, _: &Project, _: &ActionId, _: &Scope) -> Result<(), String> {
+            Err("no actions".into())
+        }
+
+        fn plan(&self, _: &Project, _: &Request<'_>) -> Result<task::ProcessSpec, String> {
+            Err("no actions".into())
+        }
+
+        fn interpret(&self, _: &Project, _: &task::OutputLine) -> Vec<Interpretation> {
+            Vec::new()
+        }
+    }
+
+    struct WatchTestModule;
+
+    impl Module for WatchTestModule {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.watch", "Watch Test", Version::new(1, 0, 0))
+                .depends_on(Dependency::literal(MODULE_ID, "^0.1"))
+        }
+
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.require_service::<ProjectRegistry>()?
+                .register(cx, Arc::new(WatchTestProvider))?;
+            cx.require_service::<ProjectWorkspace>()?.observe_refresh(
+                cx,
+                Rc::new(|root, _, cx| {
+                    cx.shell
+                        .trace_mut()
+                        .record("test.workspace_refreshed", root.display().to_string());
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn watch_reinstallation_catches_up_after_manual_reload() {
+        use retrowork_platform::{Platform, ViewTarget};
+
+        fn settle(platform: &mut Platform, what: &str, ready: impl Fn(&Platform) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready(platform) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                platform.wait(Duration::from_millis(20));
+                platform.pump();
+            }
+        }
+
+        fn tree_lists(platform: &Platform, name: &str) -> bool {
+            let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(VIEW_TREE))
+            else {
+                return false;
+            };
+            tree.visible().iter().any(|(_, node)| node.label == name)
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let cargo = root.join(".cargo");
+        let config = cargo.join("config.toml");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&cargo).unwrap();
+        fs::write(&config, "[build]\nrustflags = []\n").unwrap();
+        fs::write(src.join("original.rs"), "").unwrap();
+        config::ProjectConfig::new("Catch-up".into(), WatchTestProvider.id().into(), Vec::new())
+            .create(&root)
+            .unwrap();
+        let mut platform = Platform::builder()
+            .module(retrowork_editor::EditorModule)
+            .module(ProjectsModule::default())
+            .module(WatchTestModule)
+            .build();
+        platform
+            .execute(
+                &CommandId::literal(COMMAND_OPEN),
+                Some(&serde_json::json!({ "directory": root })),
+            )
+            .unwrap();
+        let recorded = |platform: &Platform, after, kind| {
+            platform
+                .shell()
+                .trace()
+                .since(after)
+                .iter()
+                .any(|event| event.kind == kind)
+        };
+        settle(&mut platform, "the initial watch and read", |platform| {
+            recorded(platform, 0, "project.refreshed")
+        });
+        platform
+            .view_event(
+                &ViewTarget::View(ViewId::literal(VIEW_TREE)),
+                ViewEvent::TreeToggle("p1/file:src".into()),
+            )
+            .unwrap();
+        settle(&mut platform, "the expanded directory", |platform| {
+            tree_lists(platform, "original.rs")
+        });
+
+        let workspace = platform.services().get::<ProjectWorkspace>().unwrap();
+        let original = workspace.project().unwrap();
+        for (file, edit_config) in [("source-only.rs", false), ("new-config.rs", true)] {
+            let (registration_started, started) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            let signals = {
+                let state = workspace.state.borrow();
+                let watch = state.active.refresh.watch.as_ref().unwrap();
+                *watch.signals.before_registration.lock().unwrap() = Some(Box::new(move || {
+                    registration_started.send(()).unwrap();
+                    let _ = paused.recv_timeout(Duration::from_secs(15));
+                }));
+                *watch.signals.invalidated.lock().unwrap() =
+                    Invalidations::Paths(BTreeSet::from([src.clone(), cargo.clone()]));
+                watch.request(TREE | DISCOVER | REWATCH);
+                Arc::clone(&watch.signals)
+            };
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            let mark = platform.shell().trace().last_seq();
+            platform
+                .execute(&CommandId::literal(COMMAND_RELOAD), None)
+                .unwrap();
+            settle(
+                &mut platform,
+                "manual reload to notify analysis",
+                |platform| recorded(platform, mark, "test.workspace_refreshed"),
+            );
+            assert_eq!(signals.changes.load(Ordering::Acquire) & WORK, 0);
+            let mark = platform.shell().trace().last_seq();
+            if edit_config {
+                fs::write(&config, "[build]\nrustflags = [\"--cfg\", \"gap\"]\n").unwrap();
+            }
+            fs::write(src.join(file), "").unwrap();
+            assert!(!tree_lists(&platform, file));
+
+            resume.send(()).unwrap();
+            settle(&mut platform, "the post-registration read", |platform| {
+                tree_lists(platform, file)
+            });
+            assert!(recorded(&platform, mark, "project.refreshed"));
+            assert_eq!(
+                recorded(&platform, mark, "test.workspace_refreshed"),
+                edit_config
+            );
+            assert_eq!(workspace.project().unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn watcher_classifies_input_replacements_renames_and_event_loss() {
+        let root = PathBuf::from("/work");
+        let lockfile = root.join("Cargo.lock");
+        let paths = WatchPaths {
+            roots: BTreeSet::from([root.clone()]),
+            files: BTreeSet::from([lockfile.clone()]),
+            output: BTreeSet::from([root.join("target")]),
+        };
+        let rename = || Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)));
+        assert_eq!(
+            paths.changed(
+                &Ok(rename().add_path(root.join("new.lock")).add_path(lockfile)),
+                None,
+                &BTreeSet::new()
+            ),
+            FULL | REWATCH
+        );
+        assert_eq!(
+            paths.changed(
+                &Ok(rename()
+                    .add_path(root.join("src/old.rs"))
+                    .add_path(root.join("src/new.rs"))),
+                None,
+                &BTreeSet::new()
+            ),
+            TREE | DISCOVER | REWATCH
+        );
+        assert_eq!(
+            paths.changed(
+                &Ok(rename().add_path(root.join("target/output"))),
+                None,
+                &BTreeSet::new()
+            ),
+            0
+        );
+        assert_eq!(
+            paths.changed(
+                &Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+                None,
+                &BTreeSet::new()
+            ),
+            FULL | REWATCH
+        );
+        assert_eq!(
+            paths.changed(
+                &Err(notify::Error::generic("events lost")),
+                None,
+                &BTreeSet::new()
+            ),
+            TREE | DISCOVER | REWATCH | WATCH_FAILED
+        );
+    }
+
+    #[test]
+    fn invalidations_include_moved_descendants_and_discard_the_set_on_event_loss() {
+        let moved = Path::new("/work/src");
+        let other = Path::new("/work/tests");
+        let mut invalidated = Invalidations::default();
+        invalidated.record(&Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::From,
+        )))
+        .add_path(moved.into())));
+        assert!(invalidated.contains(moved));
+        assert!(invalidated.contains(&moved.join("nested")));
+        assert!(!invalidated.contains(other));
+        invalidated.record(&Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+        assert!(invalidated.contains(other));
+    }
+
+    #[test]
+    fn input_poll_detects_a_new_backing_path_with_the_same_file_stamp() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let link = temp.path().join("config.toml");
+        fs::write(&first, "").unwrap();
+        fs::hard_link(&first, &second).unwrap();
+        std::os::unix::fs::symlink(first, &link).unwrap();
+        let paths = WatchPaths {
+            roots: BTreeSet::new(),
+            files: BTreeSet::from([link.clone()]),
+            output: BTreeSet::new(),
+        };
+        let mut stamps = paths.input_stamps();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(second, &link).unwrap();
+        assert!(stamps[&link].file == paths.input_stamps()[&link].file);
+        assert_eq!(paths.poll(&mut stamps), FULL | REWATCH);
+        assert_eq!(paths.poll(&mut stamps), TREE | DISCOVER);
+    }
+
+    #[derive(Default)]
+    struct RecordingWatcher {
+        fail: PathBuf,
+        added: Vec<PathBuf>,
+        removed: Vec<PathBuf>,
+        create_before_watch: Option<(PathBuf, PathBuf)>,
+        backend: Option<notify::RecommendedWatcher>,
+    }
+
+    impl notify::Watcher for RecordingWatcher {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+
+        fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+            assert_eq!(mode, RecursiveMode::NonRecursive);
+            self.added.push(path.to_owned());
+            if self
+                .create_before_watch
+                .as_ref()
+                .is_some_and(|(parent, _)| parent == path)
+            {
+                let (_, child) = self.create_before_watch.take().unwrap();
+                fs::create_dir(child).unwrap();
+            }
+            if path == self.fail {
+                return Err(notify::Error::generic("watch limit"));
+            }
+            if let Some(backend) = &mut self.backend {
+                backend.watch(path, mode)?;
+            }
+            Ok(())
+        }
+
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.removed.push(path.to_owned());
+            if let Some(backend) = &mut self.backend {
+                backend.unwatch(path)?;
+            }
+            Ok(())
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    #[test]
+    fn child_created_before_parent_watch_sends_file_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let child = root.join("new");
+        let paths = WatchPaths {
+            roots: BTreeSet::from([root.clone()]),
+            files: BTreeSet::new(),
+            output: BTreeSet::new(),
+        };
+        let backing = BTreeSet::new();
+        let (send, receive) = mpsc::channel();
+        let observed = paths.clone();
+        let backend = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            if let Ok(event) = event
+                && matches!(event.kind, EventKind::Create(_))
+            {
+                let flags = observed.changed(&Ok(event.clone()), None, &BTreeSet::new());
+                let _ = send.send((event.paths, flags));
+            }
+        })
+        .unwrap();
+        let mut watcher = RecordingWatcher {
+            create_before_watch: Some((root.clone(), child.clone())),
+            backend: Some(backend),
+            ..Default::default()
+        };
+        let mut watches = Directories::default();
+        assert!(watches.follow(&paths, &backing, &mut watcher));
+        assert_eq!(watcher.added, [root, child.clone()]);
+        let file = child.join("new.rs");
+        fs::write(&file, "fn main() {}").unwrap();
+        let (changed, flags) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(changed.contains(&file));
+        assert_eq!(flags & (TREE | DISCOVER), TREE | DISCOVER);
+    }
+
+    #[test]
+    fn bounded_watches_prune_outputs_and_follow_replacements_with_an_incomplete_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let external = temp.path().join("external-member");
+        let cargo = root.join(".cargo");
+        let config = cargo.join("config.toml");
+        let failed = root.join("unwatched");
+        for directory in [
+            &cargo,
+            &failed,
+            &external.join("src"),
+            &root.join("target/huge"),
+            &root.join(".git/objects"),
+            &root.join(".retrowork/state"),
+        ] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        std::os::unix::fs::symlink(&external, root.join("link")).unwrap();
+        fs::write(&config, "[build]\nincremental = true\n").unwrap();
+        let paths = WatchPaths {
+            roots: BTreeSet::from([root.clone(), external.clone()]),
+            files: BTreeSet::from([config.clone()]),
+            output: BTreeSet::from([root.join("target")]),
+        };
+        assert!(!paths.directories(1, &BTreeSet::new(), |_, _| true).1);
+        let mut stamps = paths.input_stamps();
+        let mut watcher = RecordingWatcher {
+            fail: failed.clone(),
+            ..Default::default()
+        };
+        let mut watches = Directories::default();
+        assert!(!watches.follow(&paths, &BTreeSet::new(), &mut watcher));
+        assert_eq!(
+            watches.registered.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                root.clone(),
+                cargo.clone(),
+                external.clone(),
+                external.join("src")
+            ])
+        );
+        let first = watcher.added.len();
+        assert_eq!(paths.poll(&mut stamps), TREE | DISCOVER);
+        let lost = paths.changed(
+            &Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            None,
+            &BTreeSet::new(),
+        );
+        assert_eq!(lost, FULL | REWATCH);
+        assert!(!watches.follow(&paths, &BTreeSet::new(), &mut watcher));
+        assert_eq!(watcher.added.len(), first);
+
+        let retired = root.join("retired");
+        let replacement = root.join("replacement");
+        fs::create_dir(&replacement).unwrap();
+        fs::write(
+            replacement.join("config.toml"),
+            "[build]\nincremental = false\n",
+        )
+        .unwrap();
+        fs::rename(&cargo, &retired).unwrap();
+        fs::rename(&replacement, &cargo).unwrap();
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(replacement)
+            .add_path(cargo.clone());
+        assert_eq!(
+            paths.changed(&Ok(rename), None, &BTreeSet::new()),
+            FULL | REWATCH
+        );
+        assert_eq!(paths.poll(&mut stamps), FULL | REWATCH);
+        assert_eq!(paths.poll(&mut stamps), TREE | DISCOVER);
+        let added = external.join("new");
+        fs::create_dir(&added).unwrap();
+        assert!(!watches.follow(&paths, &BTreeSet::new(), &mut watcher));
+        assert_eq!(watcher.removed.as_slice(), std::slice::from_ref(&cargo));
+        assert!(watches.registered.contains_key(&added));
+        assert_eq!(
+            watcher.added.iter().filter(|path| **path == cargo).count(),
+            2
+        );
+        assert_eq!(
+            watcher.added.iter().filter(|path| **path == failed).count(),
+            1
+        );
+    }
+}

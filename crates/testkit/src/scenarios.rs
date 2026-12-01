@@ -242,6 +242,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: PROJECT_REFRESH,
+        proves: "Reload Project and Project Health retry rediscover a Cargo workspace in place; manifest errors keep the last good model, external lockfile, toolchain and Cargo configuration changes refresh analysis, and added, renamed and removed Rust files update the expanded tree",
+        run: project_refresh,
+        native_only: true,
+    },
+    Scenario {
         name: LANGUAGE_HEALTH,
         proves: "Project Health reports discovery, build and analysis failures and their controls recover each one; the status bar shows progress and the Tools menu opens the active project's server stderr and trace",
         run: language_health,
@@ -543,6 +549,135 @@ fn language_health(ui: &mut Ui<'_>) -> Outcome {
     retry_workspace_lookup(ui)
 }
 
+/// Native refresh and recovery of an open Cargo project.
+pub const PROJECT_REFRESH: &str = "project-refresh";
+/// Pointer fault applied to the Reload Project menu item.
+pub const DROPPED_PROJECT_RELOAD: &str = "dropped-pointer-reloading-project";
+const RELOAD_PROJECT_ITEM: &str = "menu.project.reload-project";
+const REFRESH_MANIFEST: &str = "fixtures/workspace/Cargo.toml";
+
+fn project_refresh(ui: &mut Ui<'_>) -> Outcome {
+    prepare_project_reload(ui)?;
+    ui.checkpoint("reload-menu")?;
+    choose_project_reload(ui)?;
+    ui.checkpoint("manual-reload")?;
+
+    let source = project_node("file:app/src");
+    let added = project_node("file:app/src/refresh_added.rs");
+    let renamed = project_node("file:app/src/refresh_renamed.rs");
+    ui.click(&source)?;
+    ui.expect_present(&project_node("file:app/src/main.rs"))?;
+    let main = select_workspace_main(ui)?;
+    ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")?;
+    ui.change_file(
+        "fixtures/workspace/app/src/refresh_added.rs",
+        FileChange::Write("pub const VALUE: i32 = 1;\n"),
+    )?;
+    ui.expect_present(&added)?;
+    ui.change_file(
+        "fixtures/workspace/app/src/refresh_added.rs",
+        FileChange::Rename("fixtures/workspace/app/src/refresh_renamed.rs"),
+    )?;
+    ui.expect_present(&renamed)?;
+    ui.expect_absent(&added)?;
+    ui.expect_selected(&project_node("target:app:bin:app"), true)?;
+    ui.expect_selected(&format!("doc.tab.projects.source:{main}"), true)?;
+    ui.checkpoint("renamed-source")?;
+    ui.change_file(
+        "fixtures/workspace/app/src/refresh_renamed.rs",
+        FileChange::Remove,
+    )?;
+    ui.expect_absent(&renamed)?;
+
+    let manifest = ui.read_file(REFRESH_MANIFEST)?;
+    ui.double_click(&project_node("file:Cargo.toml"))?;
+    ui.expect_text_contains("doc.source", "[workspace]")?;
+    ui.press("ctrl-home")?;
+    ui.press("home")?;
+    ui.type_text("!")?;
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-s")?;
+    ui.expect_trace(mark, &[("project.refresh_failed", "cargo metadata")])?;
+    expect_label(ui, &project_node("project"), "⚠ workspace")?;
+    ui.expect_present(&project_node("target:app:bin:app"))?;
+    reach_dock_tab(ui, "bottom", HEALTH_TAB)?;
+    let problem = health_entry(ui, "Reload", "cargo metadata")?;
+    let retry = format!("{problem}/action");
+    expect_label(ui, &retry, "↻ Reload Project")?;
+    ui.checkpoint("unhealthy")?;
+    let mark = ui.trace_mark()?;
+    ui.double_click(&retry)?;
+    ui.expect_trace(mark, &[("project.reload_started", "1")])?;
+    ui.expect_text_contains("status.message", "Reload failed for workspace")?;
+    let mark = ui.trace_mark()?;
+    ui.change_file(
+        REFRESH_MANIFEST,
+        FileChange::Replace(&manifest.replace(", \"slow\"", "")),
+    )?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("project.refreshed", "workspace"),
+            ("language-server.workspace-refreshed", "rust-analyzer"),
+        ],
+    )?;
+    ui.expect_absent(&project_node("unit:slow"))?;
+    ui.expect_absent(&problem)?;
+    ui.expect_present(&format!("doc.tab.projects.source:{main}"))?;
+    ui.checkpoint("recovered")?;
+    let mark = ui.trace_mark()?;
+    let mut expected = Vec::new();
+    for (path, text) in [
+        ("fixtures/workspace/Cargo.lock", "version = 4\n"),
+        (
+            "fixtures/workspace/rust-toolchain.toml",
+            "[toolchain]\nchannel = \"stable\"\n",
+        ),
+        (
+            "fixtures/workspace/.cargo/config.toml",
+            "[build]\nincremental = false\n",
+        ),
+    ] {
+        ui.change_file(path, FileChange::Replace(text))?;
+        expected.extend([
+            ("project.refreshed", "workspace"),
+            ("language-server.workspace-refreshed", "rust-analyzer"),
+        ]);
+        ui.expect_trace(mark, &expected)?;
+    }
+    ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")?;
+    ui.checkpoint("workspace-inputs")
+}
+
+/// Opens the new menu before introducing a fault on its Reload Project item.
+pub fn prepare_project_reload(ui: &mut Ui<'_>) -> Outcome {
+    ui.expect_present(&project_node("target:app:bin:app"))?;
+    ui.click("menu.project")?;
+    ui.expect_present(RELOAD_PROJECT_ITEM)
+}
+
+/// Uses the actual menu item and checks that its command was delivered.
+pub fn choose_project_reload(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(RELOAD_PROJECT_ITEM)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", RELOAD_PROJECT_ITEM),
+            ("command.executed", "projects.reload-project"),
+            ("project.refreshed", "workspace"),
+        ],
+    )
+}
+
+pub(crate) const WORKSPACE_RETRY_TRACE: [(&str, &str); 2] = [
+    ("command.executed", "language-server.restart-server"),
+    (
+        "language-server.workspace-lookup-failed",
+        "fixtures/repairable",
+    ),
+];
+
 fn retry_workspace_lookup(ui: &mut Ui<'_>) -> Outcome {
     const MANIFEST: &str = "fixtures/repairable/Cargo.toml";
     ui.change_file(MANIFEST, FileChange::Write("[invalid"))?;
@@ -557,19 +692,17 @@ fn retry_workspace_lookup(ui: &mut Ui<'_>) -> Outcome {
     expect_label(ui, &format!("{lookup}/action"), "↻ Retry Workspace Lookup")?;
     ui.checkpoint("workspace-lookup-failed")?;
 
-    ui.change_file(
-        MANIFEST,
-        FileChange::Write(include_str!("../../../fixtures/projects/broken/Cargo.toml")),
-    )?;
+    let mark = ui.trace_mark()?;
+    ui.double_click(&format!("{lookup}/action"))?;
+    ui.expect_trace(mark, &WORKSPACE_RETRY_TRACE)?;
+    ui.checkpoint("workspace-lookup-repeated")?;
     ui.change_file(
         "fixtures/repairable/.retrowork-e2e-loaded",
         FileChange::Write(""),
     )?;
-    let mark = ui.trace_mark()?;
-    ui.double_click(&format!("{lookup}/action"))?;
-    ui.expect_trace(
-        mark,
-        &[("command.executed", "language-server.restart-server")],
+    ui.change_file(
+        MANIFEST,
+        FileChange::Write(include_str!("../../../fixtures/projects/broken/Cargo.toml")),
     )?;
     ui.expect_text(ANALYSIS_STATUS, "broken: Analysis ready")?;
     expect_label(ui, "view.projects.tree.node.p2/project", "broken (Cargo)")?;
@@ -618,6 +751,9 @@ fn rust_analyzer_lifecycle(ui: &mut Ui<'_>) -> Outcome {
     let (library, _) = selected_document(ui, "projects.source")?;
     ui.click(LANGUAGE_SERVERS_TAB)?;
     ui.expect_selected(LANGUAGE_SERVERS_TAB, true)?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(0, &[("project.refreshed", "workspace")])
+    })?;
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
         expect_rust_analyzer(ui, "Ready", "2", "0")
     })?;

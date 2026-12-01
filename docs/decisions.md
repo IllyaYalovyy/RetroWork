@@ -801,3 +801,22 @@ organization uses the existing checked workspace edit support. The Editor
 also uses the workspace's existing `ropey` dependency for formatter replies
 so save snapshots share storage with the editor. This adds no new tool or
 library to the workspace.
+
+
+### Project refresh
+
+Projects reuses the workspace's `notify` 8.2 dependency for filesystem events,
+including atomic replacements and overflow. Projects follows File Finder's
+pattern of bounded, nonrecursive directory watches and prunes excluded paths
+before registering them. Projects follows its own tree and Cargo inputs,
+including files that Git ignores. The Settings watcher follows a
+small set of exact files, and File Finder owns a separate fuzzy-search index.
+Neither exposes project tree and Cargo discovery changes to Projects. Projects
+uses its existing Cargo metadata worker and lazy directory reader to reconcile
+its model, without adding a library or an external tool.
+
+Rust-analyzer watches source changes with its existing server-side watcher.
+Projects restarts the affected server after a metadata refresh so it can also
+pick up toolchain and Cargo configuration changes. This uses the existing
+server lifecycle and keeps source watching out of the LSP client.
+[Rust-analyzer configuration](https://rust-analyzer.github.io/book/configuration.html#rust-analyzer.files.watcher)

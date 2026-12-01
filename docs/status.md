@@ -166,7 +166,21 @@ access.
   project. Retry Workspace Lookup reruns the resolver after a manifest repair.
   Discovery failures use the folder's resolved identity where possible.
   Retrying a refused import of an already configured folder opens it.
-  Membership is not watched for changes while files remain open.
+  Open Cargo projects follow saved and external changes to workspace manifests,
+  the workspace lockfile, toolchain file and local Cargo configuration. Use
+  **Project > Reload Project** to request the same background discovery.
+  The last good model stays visible after a Cargo error, with a retry in
+  Project Health. File additions, removals and renames reconcile the open
+  logical folders, using the last valid mappings if RetroWork settings become
+  invalid. Unchanged selections, editor tabs, tasks and launch choices survive.
+  Workspace input or metadata changes refresh rust-analyzer with the current
+  editor text, including edits made before the first watch attaches.
+  Refresh covers workspace inputs on disk,
+  including member manifests, and skips watches under build output, VCS and
+  RetroWork state directories. A bounded, nonrecursive watch set covers known
+  external members and falls back to periodic reconciliation when watches are incomplete.
+  An open Rust file follows its new workspace after a membership change.
+  Reopened projects retain valid saved launch choices when a target disappears.
 - rust-analyzer's diagnostics are underlined in the editor and listed in
   Problems after the build's problems. The Go menu offers Definition,
   Declaration, Type Definition, Implementations, Call Hierarchy, References,

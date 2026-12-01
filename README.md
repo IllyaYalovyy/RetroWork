@@ -202,6 +202,20 @@ selected test, suite or the whole run, and Rerun Failed Tests
 (`Ctrl+Shift+F6`) the failures, in the same package and with the same
 arguments and run configuration.
 
+**Project > Reload Project** rediscovers the selected project in the background.
+Cargo projects also refresh after saved or external changes to workspace manifests,
+`Cargo.lock`, `rust-toolchain` or `rust-toolchain.toml`, and `.cargo/config.toml`.
+Added, renamed and deleted files appear under the project's logical folders.
+If the RetroWork configuration becomes invalid, those folders keep updating
+using the last valid mappings.
+The editor tabs, tasks and choices for surviving targets stay in place. Removed
+targets are reported in Output. Project Health shows a Cargo error while the
+last valid project tree stays visible. Save a fix or use its Reload Project
+action to retry. Workspace analysis reloads after successful metadata changes.
+Refresh reads saved files and monitors the project rather than machine-wide
+Cargo or toolchain settings. It polls for changes when directory watches reach
+their limit or are unavailable.
+
 The first Rust file opened from a Cargo workspace starts one rust-analyzer
 for the workspace. Open files from its packages share unsaved edits with
 that server. Standalone Cargo packages and nested workspaces have their own

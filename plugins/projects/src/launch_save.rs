@@ -42,14 +42,6 @@ impl Drop for Refresh {
     }
 }
 
-/// Discovered project data replaces the old model without replacing task results or choices.
-struct Refreshed {
-    project: Project,
-    paths: discovery::ProjectPaths,
-    navigation: Option<navigation::Navigation>,
-    facts: serde_json::Value,
-}
-
 /// Canonical backing files indexed by their candidate workspace paths.
 type Aliases = BTreeMap<(DocumentId, PathBuf), PathBuf>;
 
@@ -573,10 +565,15 @@ impl ProjectWorkspace {
         mut pending: PendingLaunch,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let (id, revision) = {
+        let (id, revision, nav_revision, directories) = {
             let mut state = self.state.borrow_mut();
             state.next_generation += 1;
-            (state.next_generation, state.active.manifest_revision)
+            (
+                state.next_generation,
+                state.active.manifest_revision,
+                state.active.navigation.revision,
+                state.active.navigation.read_directories(),
+            )
         };
         let cancellation = task::Cancellation::default();
         let worker_cancel = cancellation.clone();
@@ -587,35 +584,21 @@ impl ProjectWorkspace {
             .name("launch-discovery".into())
             .spawn(move || {
                 let result = (|| {
-                    let root = &original.root;
-                    let (mut project, paths) =
-                        discovery::discover_project(provider.as_ref(), root, &worker_cancel)?;
-                    project.name.clone_from(&original.name);
-                    let navigation = if project != *original {
-                        let config = config::ProjectConfig::load(root)?;
-                        Some(navigation::Navigation::new(
-                            &project,
-                            &config,
-                            provider.logical_roots(&project),
-                        ))
+                    let model = refresh::Model::read(&original, provider.as_ref(), &worker_cancel)?;
+                    let navigation = if *model.project() != *original {
+                        Some(refresh::navigation(
+                            model.project(),
+                            Some(provider.as_ref()),
+                            &directories,
+                        )?)
                     } else {
                         None
                     };
-                    let facts = discovery::configuration_facts(
-                        provider.as_ref(),
-                        &project,
-                        &worker_cancel,
-                    )?;
-                    Ok(Refreshed {
-                        project,
-                        paths,
-                        navigation,
-                        facts,
-                    })
+                    Ok((model, navigation))
                 })();
                 let _ = inbox.post_blocking(Box::new(move |cx| {
                     if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
-                        workspace.finish_refresh(id, revision, result, cx);
+                        workspace.finish_refresh(id, revision, nav_revision, result, cx);
                     }
                 }));
             })
@@ -634,7 +617,8 @@ impl ProjectWorkspace {
         &self,
         id: u64,
         revision: u64,
-        result: Result<Refreshed, String>,
+        nav_revision: u64,
+        result: Result<(refresh::Model, Option<navigation::Navigation>), String>,
         cx: &mut CommandContext<'_>,
     ) {
         let Some(mut pending) = self.take_pending_if(|pending| {
@@ -647,11 +631,7 @@ impl ProjectWorkspace {
         };
         let finish = || {
             self.check_origin(&pending)?;
-            let refreshed = result.map_err(|reason| {
-                CommandError::failed(format!(
-                    "Cannot refresh project manifests: {reason}. Fix the manifest and retry"
-                ))
-            })?;
+            let previous = pending.requested.project.clone();
             {
                 let mut state = self.state.borrow_mut();
                 let active = &mut state.active;
@@ -660,18 +640,27 @@ impl ProjectWorkspace {
                         "The manifest was saved again during discovery; request the action again",
                     ));
                 }
-                active.discovered_revision = revision;
-                active.paths = refreshed.paths;
-                active.changed_manifest_links.clear();
-                active.configured.facts = refreshed.facts;
-                if let Some(navigation) = refreshed.navigation {
-                    let project = Arc::new(refreshed.project);
-                    active.navigation = navigation;
-                    active.current.as_mut().expect("checked project").project =
-                        Arc::clone(&project);
-                    pending.requested.project = project;
+                let (model, navigation) = result.map_err(|reason| {
+                    refresh::report_failure(active, reason.clone(), cx);
+                    CommandError::failed(format!(
+                        "Cannot refresh project manifests: {reason}. Fix the manifest and retry"
+                    ))
+                })?;
+                active.publish_model(model, cx);
+                if let Some(navigation) = navigation
+                    && active.navigation.revision == nav_revision
+                {
+                    active.navigation.replace(navigation);
                 }
+                active.reconcile_selection(cx);
+                pending.requested.project = active
+                    .current
+                    .as_ref()
+                    .expect("checked project")
+                    .project
+                    .clone();
             }
+            self.project_refreshed(&previous, &pending.requested.project, cx);
             pending.refresh = None;
             self.resolve_aliases(pending, AliasStep::Select, cx)
         };
@@ -1073,12 +1062,17 @@ impl DocumentObserver for ProjectWorkspace {
                 if let Some(current) = &session.current
                     && current.provider.as_ref().is_some_and(|provider| {
                         session.paths.manifests.contains_key(path)
+                            || provider
+                                .discovery_inputs(&current.project)
+                                .iter()
+                                .any(|input| input == path || aliases.contains(input))
                             || std::iter::once(path)
                                 .chain(aliases.iter().map(PathBuf::as_path))
                                 .any(|name| is_manifest(&current.project, provider.as_ref(), name))
                     })
                 {
                     session.manifest_revision += 1;
+                    session.request_refresh();
                 }
             }
         } else if let Some(tab) = cx

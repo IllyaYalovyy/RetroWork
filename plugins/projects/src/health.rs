@@ -93,6 +93,7 @@ enum Recovery {
         import: bool,
     },
     Build(u64),
+    Reload(u64),
     Command(CommandId, serde_json::Value),
 }
 
@@ -126,6 +127,14 @@ impl HealthView {
                 continue;
             };
             let project = &current.project;
+            if let Some(reason) = &session.refresh.error {
+                entries.push(Entry {
+                    id: format!("reload-{}", session.id),
+                    title: format!("{} · Reload: {reason}", project.name),
+                    action: "Reload Project".into(),
+                    recovery: Recovery::Reload(session.id),
+                });
+            }
             if let Some((_, reason)) = &session.build_failure {
                 entries.push(Entry {
                     id: format!("build-{}", session.id),
@@ -199,6 +208,7 @@ impl ViewProvider for HealthView {
             } => self
                 .0
                 .open_directory(directory, import, Some(generation), cx),
+            Recovery::Reload(project) => self.0.reload_project(Some(project), cx),
             Recovery::Build(project) => {
                 let launch = {
                     let mut state = self.0.state.borrow_mut();

@@ -541,7 +541,8 @@ the reason for Output and Project Health. The nearest open project owns
 a failed candidate under its root. Retry Workspace Lookup drops that
 candidate's cached error and queues it on the same worker. Reopening a file
 after closing the candidate's tabs also retries discovery. Workspace membership
-is resolved on open and is not watched for manifest changes.
+is resolved on open and looked up again for affected documents after a
+project refresh.
 
 The client keys servers by adapter and canonical workspace folder. Each
 workspace or standalone package has one server and one analysis
@@ -621,6 +622,52 @@ original failure on another error and clears it on success, even when a
 restored symlink resolves to a different path. Build failures belong to the
 session that started the build. Run, Test and cancelled builds leave the
 previous finished build's health in place. The health entries are in memory.
+
+Open project sessions merge filesystem events into one batch at a time.
+A 250 ms window coalesces changes, and a pending batch survives when the
+session already has discovery or launch preparation in flight. The worker
+reads Cargo metadata and settings facts using the same limits as project
+open. It also rereads the directories the user has expanded, within the
+existing navigation bounds. If the RetroWork configuration cannot be read or
+validated, the tree uses its last valid logical mappings and reports the
+configuration error in Output. An overflow or watcher error requests full
+reconciliation and checks the current watch set. Projects watches directories
+nonrecursively, up to 1,024 per project, and inspects at most 32,768 entries
+when updating that set. The walk prunes build output, Git and RetroWork state,
+skips directory symlinks and starts explicitly at known external member roots.
+Each parent watch is installed before its children are listed. Moves and
+removals invalidate watches for the affected directories and their descendants,
+even when a directory returns to the same path. The discovery worker snapshots
+input stamps before publishing the project. Installing or restoring watches
+queues a tree and discovery read and compares current stamps with the last
+ones. A changed input refreshes analysis even when Cargo reports the same
+packages and targets. An unchanged project keeps its running analyzer.
+Lost events invalidate the bounded watch set. Explicit discovery inputs watch
+their resolved backing parents. The worker checks linked inputs every five
+seconds for changes in the resolved path, file identity, size or modification
+time. This detects intermediate link changes outside the watched directories.
+An incomplete watch set also triggers periodic reconciliation. Unchanged
+linked inputs need no discovery or analyzer restart.
+
+Publication updates only the originating session. Package names and target
+kind/name identities survive metadata changes. Open documents and running
+tasks keep their existing handles. Removed selections fall back to the
+project root, and removed launch choices are reported in Output. Reopening
+also omits choices whose target is missing and keeps the remaining choices.
+Only configuration editing writes the stored launch settings. On a
+provider error, the old metadata remains in place with the error in Project
+Health. The tree can still follow source changes using the last good
+metadata. The Rust adapter restarts the affected workspace server after
+successful changes to discovery inputs, and the new process receives the
+current open editor revisions. Open documents whose membership may have changed
+resolve their root again on the serialized lookup worker. A document that changes
+roots closes on the old server and opens on its new server with its current text.
+The previous server stops once it has neither a routed document nor an open
+project. Ordinary source edits use existing editor
+synchronization and rust-analyzer's own filesystem observation. The project
+watch tracks local workspace inputs and known member manifests. It filters
+build and version-control output and leaves machine-wide configuration
+outside its scope.
 
 The language-server log view uses the active project and falls back to a
 standalone document's server when no project is selected. For each server it

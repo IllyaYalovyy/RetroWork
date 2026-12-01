@@ -224,6 +224,16 @@ pub(crate) struct Set {
     pub(crate) runs: Vec<RunConfiguration>,
 }
 
+impl RunConfiguration {
+    fn target<'a>(&self, project: &'a Project) -> Option<&'a crate::Target> {
+        project
+            .unit(&self.unit)?
+            .targets
+            .iter()
+            .find(|target| target.id == self.target)
+    }
+}
+
 impl Set {
     /// The configurations `config` lists, or the provider's defaults when it
     /// lists no build configurations, after checking every one.
@@ -232,6 +242,7 @@ impl Set {
         project: &Project,
         provider: Option<&dyn ProjectProvider>,
         facts: &Value,
+        omissions: Option<&mut Vec<String>>,
     ) -> Result<Self, String> {
         let mut builds = (config.build.iter().cloned())
             .map(BuildConfiguration::from_table)
@@ -251,8 +262,12 @@ impl Set {
                     .map_err(|error| format!("run configuration `{name}`: {error}"))
             })
             .collect::<Result<Vec<RunConfiguration>, _>>()?;
-        let set = Self { builds, runs };
-        set.check(project, provider, facts)?;
+        let mut set = Self { builds, runs };
+        set.check_all(project, provider, facts, omissions.is_some())?;
+        if let Some(omissions) = omissions {
+            set.drop_missing_runs(project, |message| omissions.push(message));
+        }
+
         Ok(set)
     }
 
@@ -263,6 +278,16 @@ impl Set {
         project: &Project,
         provider: Option<&dyn ProjectProvider>,
         facts: &Value,
+    ) -> Result<(), String> {
+        self.check_all(project, provider, facts, false)
+    }
+
+    fn check_all(
+        &self,
+        project: &Project,
+        provider: Option<&dyn ProjectProvider>,
+        facts: &Value,
+        allow_missing: bool,
     ) -> Result<(), String> {
         if self.builds.len() > MAX_CONFIGURATIONS || self.runs.len() > MAX_CONFIGURATIONS {
             return Err(format!(
@@ -288,9 +313,23 @@ impl Set {
             {
                 return Err(format!("two run configurations are named `{}`", run.name));
             }
-            self.check_run(run, project)?;
+            self.check_run_target(run, project, allow_missing)?;
         }
         Ok(())
+    }
+
+    /// Removes choices whose target disappeared and reports each omission.
+    pub(crate) fn drop_missing_runs(&mut self, project: &Project, mut report: impl FnMut(String)) {
+        self.runs.retain(|run| {
+            if run.target(project).is_some() {
+                return true;
+            }
+            report(format!(
+                "Dropped launch configuration {} because its target was removed",
+                run.name
+            ));
+            false
+        });
     }
 
     /// Checks one build configuration; the error starts with its name.
@@ -317,25 +356,34 @@ impl Set {
         run: &RunConfiguration,
         project: &Project,
     ) -> Result<(), String> {
+        self.check_run_target(run, project, false)
+    }
+
+    fn check_run_target(
+        &self,
+        run: &RunConfiguration,
+        project: &Project,
+        allow_missing: bool,
+    ) -> Result<(), String> {
         let checked = (|| {
             check_name(&run.name)?;
             check_environment(&run.environment)?;
             check_arguments(&run.arguments)?;
-            let target = project
-                .unit(&run.unit)
-                .and_then(|unit| unit.targets.iter().find(|target| target.id == run.target))
-                .ok_or_else(|| {
-                    format!(
+            match run.target(project) {
+                Some(target) if !crate::configured::launchable(target) => {
+                    return Err(format!(
+                        "{} {} cannot be launched; choose a binary, an example or a test",
+                        target.kind.label(),
+                        target.name,
+                    ));
+                }
+                None if !allow_missing => {
+                    return Err(format!(
                         "the project has no target `{}` in `{}`",
-                        run.target, run.unit
-                    )
-                })?;
-            if !crate::configured::launchable(target) {
-                return Err(format!(
-                    "{} {} cannot be launched; choose a binary, an example or a test",
-                    target.kind.label(),
-                    target.name
-                ));
+                        run.target, run.unit,
+                    ));
+                }
+                _ => {}
             }
             if let Some(directory) = &run.working_directory
                 && (directory.as_os_str().is_empty()

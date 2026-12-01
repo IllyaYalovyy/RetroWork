@@ -402,17 +402,7 @@ impl<'a> Ui<'a> {
         let deadline = Instant::now() + self.patience();
         loop {
             let events = self.driver.trace_since(mark)?;
-            let mut remaining = expected.iter();
-            let mut next = remaining.next();
-            for event in &events {
-                if let Some((kind, detail)) = next
-                    && event.kind == *kind
-                    && event.detail.contains(detail)
-                {
-                    next = remaining.next();
-                }
-            }
-            match next {
+            match missing_trace_event(&events, expected) {
                 None => return Ok(()),
                 Some(missing) if Instant::now() >= deadline => {
                     let seen: Vec<String> = events
@@ -536,4 +526,34 @@ pub fn describe(snapshot: &UiSnapshot) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn missing_trace_event<'a>(
+    events: &[TraceEvent],
+    expected: &'a [(&str, &str)],
+) -> Option<&'a (&'a str, &'a str)> {
+    let mut events = events.iter();
+    expected.iter().find(|(kind, detail)| {
+        !events
+            .by_ref()
+            .any(|event| event.kind == *kind && event.detail.contains(detail))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_without_a_fresh_workspace_lookup_cannot_satisfy_retry() {
+        let dispatch = TraceEvent {
+            seq: 1,
+            kind: "command.executed".into(),
+            detail: "language-server.restart-server".into(),
+        };
+        assert_eq!(
+            missing_trace_event(&[dispatch], &crate::scenarios::WORKSPACE_RETRY_TRACE),
+            Some(&crate::scenarios::WORKSPACE_RETRY_TRACE[1])
+        );
+    }
 }

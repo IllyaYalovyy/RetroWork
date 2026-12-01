@@ -42,6 +42,7 @@ mod health;
 mod launch_save;
 pub mod model;
 mod navigation;
+mod refresh;
 mod registry;
 mod session;
 mod testing;
@@ -111,6 +112,8 @@ pub const COMMAND_OPEN_RECENT: &str = "projects.open-recent";
 pub const COMMAND_OPEN_ITEM: &str = "projects.open-item";
 /// Closes the selected project without deleting files.
 pub const COMMAND_CLOSE: &str = "projects.close";
+/// Rediscovers the active project without closing its session.
+pub const COMMAND_RELOAD: &str = "projects.reload-project";
 /// Builds the selected scope.
 pub const COMMAND_BUILD: &str = "projects.build";
 /// Runs the selected scope.
@@ -215,6 +218,7 @@ impl Drop for Discovery {
 /// Selection and task results owned by one open project.
 struct Session {
     navigation: navigation::Navigation,
+    refresh: refresh::Refresh,
     id: u64,
     current: Option<ProjectSession>,
     /// Ids of collapsed tree folders.
@@ -280,6 +284,7 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             navigation: navigation::Navigation::default(),
+            refresh: refresh::Refresh::default(),
             id: 0,
             current: None,
             collapsed: BTreeSet::new(),
@@ -327,8 +332,11 @@ pub struct ProjectWorkspace {
     /// Where local state of projects is stored; `None` keeps it in memory.
     local_state: Option<PathBuf>,
     observers: retrowork_platform::Registry<ConfigurationObserver>,
+    refresh_observers: retrowork_platform::Registry<RefreshObserver>,
     health: retrowork_platform::Registry<health::IssueProvider>,
 }
+
+type RefreshObserver = Rc<dyn Fn(&Path, &BTreeSet<PathBuf>, &mut CommandContext<'_>)>;
 
 const PROJECT_NODE: &str = "project";
 const UNIT_PREFIX: &str = "unit:";
@@ -354,6 +362,7 @@ impl ProjectWorkspace {
             registry,
             local_state,
             observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            refresh_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             health: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
                 active: Session::default(),
@@ -718,6 +727,23 @@ impl Module for ProjectsModule {
         }
         cx.key_binding("ctrl-o", CommandId::literal(COMMAND_OPEN), None)?;
         ProjectWorkspace::contribute_recent(cx, &workspace)?;
+        let reload = CommandId::literal(COMMAND_RELOAD);
+        let projects = Rc::clone(&workspace);
+        cx.register_command(
+            CommandDefinition::new(reload.clone(), "Reload Project", move |cx| {
+                projects.reload_project(None, cx)
+            })
+            .available_when(|_, services, _| {
+                services
+                    .get::<ProjectWorkspace>()
+                    .and_then(|workspace| workspace.project())
+                    .map(drop)
+                    .ok_or_else(|| "no project is open".into())
+            }),
+        )?;
+        let menu = MenuId::literal("project");
+        cx.menu(menu.clone(), "Project", 150)?;
+        cx.menu_item(menu, "reload-project", "Reload Project", reload, None, 0)?;
         cx.command(CommandId::literal(COMMAND_CLOSE), "Close Project", {
             let workspace = workspace.clone();
             move |cx| {
@@ -1032,7 +1058,7 @@ impl retrowork_platform::ModuleResource for ProjectWorkspace {
         self.preparing.borrow_mut().take();
         let mut state = self.state.borrow_mut();
         state.pending = None;
-        state.active.task = None;
+        state.active = Session::default();
         state.others.clear();
     }
 }

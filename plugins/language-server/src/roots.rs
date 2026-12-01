@@ -7,16 +7,16 @@ use std::{
     thread,
 };
 
-use retrowork_platform::{Inbox, OutputLog, Tone, task::Cancellation};
+use retrowork_platform::{CommandContext, Inbox, OutputLog, Tone, task::Cancellation};
 
 use crate::{LanguageServers, ServerSpec};
 
-type Key = (String, PathBuf);
+pub(crate) type Key = (String, PathBuf);
 
 /// The adapter and candidate folder selected when a document opens or moves.
 pub(crate) struct Candidate {
     pub(crate) spec: Rc<ServerSpec>,
-    key: Key,
+    pub(crate) key: Key,
 }
 
 impl Candidate {
@@ -120,7 +120,7 @@ impl Roots {
                     let result = resolve(&worker_key.1, &worker_cancellation);
                     let _ = inbox.post_blocking(Box::new(move |cx| {
                         if let Some(servers) = cx.services.get::<LanguageServers>() {
-                            servers.root_resolved(result, cx.shell.output());
+                            servers.root_resolved(result, cx);
                         }
                     }));
                 }) {
@@ -134,11 +134,31 @@ impl Roots {
     }
 
     /// Completes the current lookup. A result can arrive after cancellation.
-    pub(crate) fn complete(&mut self, result: Result<PathBuf, String>, output: &OutputLog) {
+    pub(crate) fn complete(
+        &mut self,
+        result: Result<PathBuf, String>,
+        cx: &mut CommandContext<'_>,
+    ) {
         if let Some((key, cancellation)) = self.running.take()
             && !cancellation.is_cancelled()
         {
-            self.record(key, result, output);
+            if result.is_err() {
+                cx.shell.trace_mut().record(
+                    "language-server.workspace-lookup-failed",
+                    key.1.display().to_string(),
+                );
+            }
+            self.record(key, result, cx.shell.output());
+        }
+    }
+
+    /// Invalidates cached lookups and discards in-flight reads of older inputs.
+    pub(crate) fn refresh(&mut self, matches: impl Fn(&Key) -> bool) {
+        self.resolved.retain(|key, _| !matches(key));
+        if let Some((key, cancellation)) = &self.running
+            && matches(key)
+        {
+            cancellation.cancel();
         }
     }
 

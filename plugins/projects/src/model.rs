@@ -54,6 +54,16 @@ impl Project {
     pub fn unit(&self, id: &str) -> Option<&Unit> {
         self.units.iter().find(|unit| unit.id == id)
     }
+
+    pub(crate) fn contains_scope(&self, scope: &Scope) -> bool {
+        match scope {
+            Scope::Project => true,
+            Scope::Unit(unit) => self.unit(unit).is_some(),
+            Scope::Target { unit, target } => self
+                .unit(unit)
+                .is_some_and(|unit| unit.targets.iter().any(|candidate| &candidate.id == target)),
+        }
+    }
 }
 
 /// A buildable part of a project: a Cargo package, a Maven module, a Go module.
@@ -277,6 +287,11 @@ pub trait ProjectProvider: Send + Sync {
     /// Whether writing this file can change project discovery.
     fn affects_discovery(&self, _path: &Path) -> bool {
         false
+    }
+
+    /// Additional files that can change the discovered workspace or toolchain.
+    fn discovery_inputs(&self, _project: &Project) -> Vec<PathBuf> {
+        Vec::new()
     }
 
     /// The workspace-level manifest, including for workspaces without a root unit.

@@ -49,6 +49,9 @@ impl ProjectWorkspace {
                 {
                     return Err("the current provider does not support this action".into());
                 }
+                if !project.contains_scope(scope) {
+                    return Err("the requested project item no longer exists".into());
+                }
                 provider.availability(project, action, scope)
             }
             _ => Err("no project is open; use File > Open Project".into()),

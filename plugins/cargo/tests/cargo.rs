@@ -976,8 +976,8 @@ fn hand_edited_configurations_are_checked_against_cargo_metadata() {
             "build configuration `Odd`: unknown target triple `mips-unknown-nowhere`",
         ),
         (
-            "[[build]]\nname = \"Odd\"\n[[run]]\nname = \"Gone\"\nunit = \"app\"\ntarget = \"bin:gone\"\n",
-            "run configuration `Gone`: the project has no target `bin:gone` in `app`",
+            "[[build]]\nname = \"Odd\"\n[[run]]\nname = \"Library\"\nunit = \"greeter\"\ntarget = \"lib:greeter\"\n",
+            "run configuration `Library`: lib greeter cannot be launched",
         ),
     ];
     // A project whose file is invalid opens with Debug and Release and says why.
@@ -1005,6 +1005,60 @@ fn hand_edited_configurations_are_checked_against_cargo_metadata() {
     assert!(header.contains("succeeded"), "{header}");
     assert!(lines[0].contains(invalid[0].1), "{lines:#?}");
     assert_eq!(lines[1], "Configuration: Debug");
+}
+
+#[test]
+fn missing_saved_run_target_keeps_other_cargo_configurations() {
+    let (_keep, root) = fixture("workspace");
+    let config = root.join(".retrowork/project.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let valid = format!(
+        "{original}[[build]]\nname = \"Odd\"\n[[run]]\nname = \"Stable\"\nunit = \"app\"\ntarget = \"bin:app\"\n"
+    );
+    let with_missing =
+        format!("{valid}[[run]]\nname = \"Gone\"\nunit = \"app\"\ntarget = \"bin:gone\"\n");
+    let assert_choices = |platform: &Platform| {
+        assert_eq!(
+            workspace(platform).build_configuration().unwrap().name,
+            "Odd"
+        );
+        let names: Vec<_> = platform
+            .command_choices(&CommandId::literal(COMMAND_SELECT_RUN))
+            .unwrap()
+            .into_iter()
+            .map(|choice| choice.label)
+            .collect();
+        assert_eq!(names, ["Selected target", "Stable"]);
+    };
+
+    fs::write(&config, &with_missing).unwrap();
+    let platform = opened(&root);
+    assert_choices(&platform);
+    assert!(
+        platform
+            .shell()
+            .output()
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("Dropped launch configuration Gone"))
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), with_missing);
+    drop(platform);
+
+    // Introducing a missing target while editing still rejects the new set.
+    fs::write(&config, valid).unwrap();
+    let mut platform = opened(&root);
+    fs::write(&config, &with_missing).unwrap();
+    let (header, lines) = act(&mut platform, COMMAND_BUILD);
+    assert!(header.contains("succeeded"), "{header}");
+    assert!(
+        lines[0]
+            .contains("run configuration `Gone`: the project has no target `bin:gone` in `app`"),
+        "{lines:#?}"
+    );
+    assert_eq!(lines[1], "Configuration: Odd");
+    assert_choices(&platform);
+    assert_eq!(fs::read_to_string(&config).unwrap(), with_missing);
 }
 
 #[test]

@@ -63,6 +63,7 @@ fn options(configuration: Option<&BuildConfiguration>, policy: Policy) -> Value 
         },
         "procMacro": { "enable": policy.proc_macros },
         "rustfmt": { "rangeFormatting": { "enable": true } },
+        "files": { "watcher": "server" },
         "checkOnSave": false,
         "cachePriming": { "enable": false },
     })
@@ -188,6 +189,11 @@ impl Module for RustModule {
         })?;
         let projects = Rc::downgrade(&workspace);
         let checks = Rc::downgrade(&checks);
+        let analysis = Rc::clone(&servers);
+        workspace.observe_refresh(
+            cx,
+            Rc::new(move |root, members, cx| analysis.refresh_workspace(root, members, cx)),
+        )?;
         workspace.observe_configurations(
             cx,
             Rc::new(move |cx| {
