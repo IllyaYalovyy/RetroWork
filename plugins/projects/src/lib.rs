@@ -39,6 +39,7 @@ pub mod configurations;
 mod configured;
 mod discovery;
 mod health;
+mod launch_save;
 pub mod model;
 mod navigation;
 mod registry;
@@ -223,6 +224,14 @@ struct Session {
     task: Option<RunningTask>,
     last: Option<TaskResult>,
     build_failure: Option<(actions::Launch, String)>,
+    paths: discovery::ProjectPaths,
+    /// Displaced manifest revisions that a retry must leave alone.
+    former_manifest_tabs: BTreeMap<retrowork_platform::DocumentId, (PathBuf, u64)>,
+    /// Manifest paths that need resolving before the next discovery.
+    changed_manifest_links: BTreeSet<PathBuf>,
+    /// Manifest writes observed since this session opened, and the last one discovered.
+    manifest_revision: u64,
+    discovered_revision: u64,
     /// Increases with every task so that late events of an earlier task are
     /// ignored.
     generation: u64,
@@ -279,6 +288,11 @@ impl Default for Session {
             task: None,
             last: None,
             build_failure: None,
+            paths: discovery::ProjectPaths::default(),
+            former_manifest_tabs: BTreeMap::new(),
+            changed_manifest_links: BTreeSet::new(),
+            manifest_revision: 0,
+            discovered_revision: 0,
             generation: 0,
             output: BoundedLog::default(),
             problems: Vec::new(),
@@ -307,6 +321,9 @@ type ConfigurationObserver = Rc<dyn Fn(&mut CommandContext<'_>)>;
 pub struct ProjectWorkspace {
     registry: Rc<ProjectRegistry>,
     state: RefCell<State>,
+    /// A worker holds the second reference until its filesystem scan returns.
+    alias_scan: Arc<()>,
+    preparing: RefCell<Option<launch_save::PendingLaunch>>,
     /// Where local state of projects is stored; `None` keeps it in memory.
     local_state: Option<PathBuf>,
     observers: retrowork_platform::Registry<ConfigurationObserver>,
@@ -350,6 +367,8 @@ impl ProjectWorkspace {
                 restoring: None,
                 recent: Vec::new(),
             }),
+            alias_scan: Arc::default(),
+            preparing: RefCell::default(),
         }
     }
 
@@ -630,6 +649,7 @@ impl Module for ProjectsModule {
         cx.provide(Rc::clone(&workspace))?;
         cx.manage(workspace.clone());
         cx.session_state(workspace.clone())?;
+        cx.observe_documents(workspace.clone());
 
         cx.view(
             ViewId::literal(VIEW_TREE),
@@ -865,10 +885,11 @@ impl Module for ProjectsModule {
                 move |cx| workspace.stop(cx)
             })
             .available_when(|_, services, _| {
-                if services
-                    .get::<ProjectWorkspace>()
-                    .is_some_and(|workspace| workspace.is_running() || workspace.is_discovering())
-                {
+                if services.get::<ProjectWorkspace>().is_some_and(|workspace| {
+                    workspace.is_running()
+                        || workspace.is_discovering()
+                        || workspace.preparing.borrow().is_some()
+                }) {
                     Ok(())
                 } else {
                     Err("nothing is running".into())
@@ -1008,6 +1029,7 @@ impl ProjectsModule {
 
 impl retrowork_platform::ModuleResource for ProjectWorkspace {
     fn shutdown(&self) {
+        self.preparing.borrow_mut().take();
         let mut state = self.state.borrow_mut();
         state.pending = None;
         state.active.task = None;

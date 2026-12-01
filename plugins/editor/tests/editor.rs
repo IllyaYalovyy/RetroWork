@@ -242,7 +242,7 @@ fn save_as_replaces_an_existing_file_only_after_agreement() {
 
     choose_destination(&mut platform, id, &existing);
     let refused = replace_question(&mut platform);
-    assert_eq!(refused.document(), id);
+    assert_eq!(refused.document(), Some(id));
     assert_eq!(refused.question().title, "Replace existing.src?");
     assert!(
         refused

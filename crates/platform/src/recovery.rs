@@ -54,6 +54,11 @@ pub(crate) fn live_cost(kind: &str, resource: &str, text: usize) -> usize {
     cost(kind, resource, DIGEST_LEN, text)
 }
 
+/// Counts the text and delimiters of remembered aliases.
+pub(crate) fn aliases_cost(paths: &[String]) -> usize {
+    paths.iter().map(|path| path.len() + 3).sum()
+}
+
 /// Unsaved text from an interrupted session and the saved text it was based on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecoveredText {
@@ -87,6 +92,8 @@ pub(crate) struct StoredDocument {
     /// them cannot require the opened document's key to match.
     #[serde(default)]
     pub keyed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened_paths: Vec<String>,
     /// SHA-256 of the saved text the edits started from, in lowercase hex.
     pub baseline: String,
     pub text: String,
@@ -100,7 +107,7 @@ impl StoredDocument {
             &self.resource,
             self.baseline.len(),
             self.text.len(),
-        )
+        ) + aliases_cost(&self.opened_paths)
     }
 
     /// The text in the form editors and sessions use.
@@ -126,16 +133,18 @@ pub(crate) struct Live {
     pub document: DocumentId,
     pub kind: String,
     pub resource: String,
+    pub opened_paths: Vec<String>,
     pub unsaved: crate::document_session::Unsaved,
 }
 
 impl Live {
     /// Identifies the text: a document's edit and baseline counters change with it.
-    fn key(&self) -> (DocumentId, &str, u64, u64) {
+    fn key(&self) -> (DocumentId, &str, &[String], u64, u64) {
         let unsaved = &self.unsaved;
         (
             self.document,
             &self.resource,
+            &self.opened_paths,
             unsaved.revision,
             unsaved.baseline,
         )
@@ -148,6 +157,7 @@ impl Live {
             kind: self.kind.clone(),
             resource: self.resource.clone(),
             keyed: true,
+            opened_paths: self.opened_paths.clone(),
             baseline: (self.unsaved.stale_baseline.clone())
                 .unwrap_or_else(|| digest(&self.unsaved.saved)),
             text: self.unsaved.text.to_string(),
@@ -460,6 +470,7 @@ mod tests {
             kind: "texts.text".into(),
             resource: "/source.txt".into(),
             keyed: true,
+            opened_paths: vec![],
             baseline: digest(&Rope::from("saved")),
             text: text.into(),
         }
@@ -471,6 +482,7 @@ mod tests {
             document: DocumentId(1),
             kind: "texts.text".into(),
             resource: resource.into(),
+            opened_paths: vec![],
             unsaved: crate::document_session::Unsaved {
                 revision,
                 baseline: 0,
@@ -680,6 +692,7 @@ mod tests {
             kind: worst.clone(),
             resource: worst.clone(),
             keyed: true,
+            opened_paths: vec![],
             baseline: digest(&Rope::from("saved")),
             text: worst,
         };

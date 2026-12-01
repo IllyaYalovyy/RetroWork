@@ -107,6 +107,9 @@ pub struct ServiceAccess<'a> {
     owner: Option<&'a ModuleId>,
 }
 impl ServiceAccess<'_> {
+    pub(crate) fn owner(&self) -> Option<&ModuleId> {
+        self.owner
+    }
     /// Reads a service only when its owner is a declared dependency, self or the core.
     pub fn get<T: 'static>(&self) -> Option<Rc<T>> {
         let service_owner = self.services.owner::<T>()?;

@@ -48,6 +48,11 @@ pub const BOTTOM_RECORD: &str = "dock.bottom.tab.logs.record";
 /// Element id of the Statistics tab in the bottom dock.
 pub const BOTTOM_STATISTICS: &str = "dock.bottom.tab.logstats.statistics";
 
+/// Native workflow for testing unsaved source from the editor.
+pub const CARGO_EDITOR_TEST: &str = "cargo-test-editor-revisions";
+/// Drops the click that approves saving and starting Cargo.
+pub const DROPPED_LAUNCH_CONFIRMATION: &str = "dropped-pointer-approving-cargo-save";
+
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -198,6 +203,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "project-tests",
         proves: "Test reports passing and failing test runs for the selected package",
         run: project_tests,
+        native_only: true,
+    },
+    Scenario {
+        name: CARGO_EDITOR_TEST,
+        proves: "testing from the editor asks before saving, cancellation starts no Cargo process, and Cargo tests the failing edit and the repaired revision on rerun",
+        run: cargo_test_editor_revisions,
         native_only: true,
     },
     Scenario {
@@ -3305,6 +3316,166 @@ const CONFIGURATIONS_CLOSE: &str = "dialog.projects.configurations.close";
 const TEST_RUN: &str = "view.projects.tests.node.run";
 const TEST_ITEM: &str = "view.projects.tests.node.";
 
+const SAVE_MANIFEST_MESSAGE: &str = "dialog.save-manifests-before-launch.message";
+const SAVE_MANIFEST_CONFIRM: &str = "dialog.save-manifests-before-launch.confirm";
+const SAVE_MANIFEST_CANCEL: &str = "dialog.save-manifests-before-launch.cancel";
+const SAVE_LAUNCH_MESSAGE: &str = "dialog.save-before-launch.message";
+const SAVE_LAUNCH_CONFIRM: &str = "dialog.save-before-launch.confirm";
+const TEST_SOURCE: &str = "fixtures/test-names/alpha/tests/first.rs";
+const TEST_MANIFEST: &str = "fixtures/test-names/Cargo.toml";
+const PASSING_TEST: &str = "fn smoke() {}";
+const FAILING_TEST: &str = "fn smoke() { assert_eq!(1, 2); }";
+
+fn replace_cargo_test_line(ui: &mut Ui<'_>, line: &str) -> Outcome {
+    ui.click("doc.source")?;
+    for key in ["ctrl-home", "down", "home", "shift-end"] {
+        ui.press(key)?;
+    }
+    ui.type_text(line)?;
+    ui.expect_text("doc.source", line)?;
+    ui.expect_text("doc.save-state", "Modified")
+}
+
+/// Opens a single passing test, edits it in the editor and asks to test it.
+pub fn request_unsaved_cargo_test(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("ctrl-o")?;
+    type_project(ui, "test-names", "alpha")?;
+    edit_cargo_test(ui)
+}
+
+fn edit_cargo_test(ui: &mut Ui<'_>) -> Outcome {
+    let target = project_node("target:alpha:test:first");
+    ui.double_click(&target)?;
+    ui.expect_text("doc.source", "#[test]")?;
+    ui.press("alt-f6")?;
+    expect_label(ui, TEST_RUN, "Test test first: succeeded; 1 passed")?;
+    test_item(ui, "passed  smoke")?;
+
+    ui.click(PROJECTS_TAB)?;
+    ui.double_click(&project_node("file:Cargo.toml"))?;
+    ui.expect_text_contains("doc.source", "# Tests with the same name")?;
+    ui.press("down")?;
+    ui.expect_text("doc.source", "[workspace]")?;
+    ui.press("end")?;
+    ui.type_text(" # edited in RetroWork")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.double_click(&target)?;
+    let original = ui.read_file(TEST_SOURCE)?;
+    replace_cargo_test_line(ui, FAILING_TEST)?;
+    let mark = ui.trace_mark()?;
+    ui.press("alt-f6")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "alt-f6"),
+            ("dialog.opened", "save-manifests-before-launch"),
+        ],
+    )?;
+    ui.expect_text_contains(SAVE_MANIFEST_MESSAGE, "Save workspace manifests")?;
+    ui.expect_text_contains(SAVE_MANIFEST_MESSAGE, "Cargo.toml")?;
+    ui.expect_present(SAVE_MANIFEST_CONFIRM)?;
+    ui.expect_file(TEST_SOURCE, &original)?;
+    ui.expect_no_trace(mark, "task.started")
+}
+
+/// Approves the manifest phase and waits for the separate source question.
+pub fn approve_cargo_manifest(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(SAVE_MANIFEST_CONFIRM)?;
+    ui.expect_absent(SAVE_MANIFEST_CONFIRM)?;
+    ui.expect_text_contains(SAVE_LAUNCH_MESSAGE, "alpha/tests/first.rs")?;
+    ui.expect_text("status.message", "Save files before Test?")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("dialog.closed", "save-manifests-before-launch.confirm"),
+            ("document.saved", "Cargo.toml"),
+            ("dialog.opened", "save-before-launch"),
+        ],
+    )?;
+    ui.expect_no_trace(mark, "task.started")
+}
+
+/// Clicks Save and Continue and requires the modal to close and Cargo to start.
+pub fn approve_unsaved_cargo_test(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(SAVE_LAUNCH_CONFIRM)?;
+    ui.expect_absent(SAVE_LAUNCH_CONFIRM)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("dialog.closed", "save-before-launch.confirm"),
+            ("launch.waiting-for-saves", "Test"),
+            ("document.saved", "alpha/tests/first.rs"),
+            (
+                "task.started",
+                "cargo test -p alpha --test first --profile=dev",
+            ),
+        ],
+    )
+}
+
+fn cargo_test_editor_revisions(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("ctrl-o")?;
+    type_project(ui, "test-names", "alpha")?;
+    test_cargo_editor_revisions(ui)
+}
+
+/// Tests the active revisions with the `test-names` fixture open.
+pub fn test_cargo_editor_revisions(ui: &mut Ui<'_>) -> Outcome {
+    edit_cargo_test(ui)?;
+    ui.checkpoint("save-question")?;
+    let original = ui.read_file(TEST_SOURCE)?;
+    let manifest = ui.read_file(TEST_MANIFEST)?;
+    let mark = ui.trace_mark()?;
+    ui.click(SAVE_MANIFEST_CANCEL)?;
+    ui.expect_absent(SAVE_MANIFEST_CONFIRM)?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.expect_file(TEST_SOURCE, &original)?;
+    ui.expect_file(TEST_MANIFEST, &manifest)?;
+    ui.expect_trace(
+        mark,
+        &[("dialog.closed", "save-manifests-before-launch.cancel")],
+    )?;
+    ui.expect_no_trace(mark, "task.started")?;
+    ui.checkpoint("cancelled")?;
+
+    ui.click("toolbar.projects.test")?;
+    ui.expect_text_contains(SAVE_MANIFEST_MESSAGE, "Save workspace manifests")?;
+    approve_cargo_manifest(ui)?;
+    ui.expect_file(TEST_SOURCE, &original)?;
+    ui.checkpoint("source-save-question")?;
+    approve_unsaved_cargo_test(ui)?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test test first: failed (exit code 101); 0 passed, 1 failed",
+    )?;
+    test_item(ui, "assertion `left == right` failed")?;
+    ui.expect_file(TEST_SOURCE, &original.replace(PASSING_TEST, FAILING_TEST))?;
+    ui.expect_file(
+        TEST_MANIFEST,
+        &manifest.replace("[workspace]", "[workspace] # edited in RetroWork"),
+    )?;
+    ui.checkpoint("edited-test-failed")?;
+
+    replace_cargo_test_line(ui, PASSING_TEST)?;
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-shift-f6")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "ctrl-shift-f6"),
+            ("dialog.opened", "save-before-launch"),
+        ],
+    )?;
+    approve_unsaved_cargo_test(ui)?;
+    expect_label(ui, TEST_RUN, "Test test first: succeeded; 1 passed")?;
+    test_item(ui, "passed  smoke")?;
+    ui.expect_file(TEST_SOURCE, &original)?;
+    ui.checkpoint("repaired-test-passed")
+}
+
 fn configuration_item(item: &str) -> String {
     format!("view.projects.configurations.node.{item}")
 }
@@ -3455,11 +3626,12 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         mark,
         &[
             ("ui.activate", "menu.run.rerun-failed-tests"),
+            ("command.executed", "projects.rerun-failed-tests"),
             (
                 "task.started",
                 "cargo test -p checks --lib --profile=dev --message-format=json --color never -- tests::answer_is_forty_two --exact",
             ),
-            ("command.executed", "projects.rerun-failed-tests"),
+            ("task.finished", "Test lib checks: failed (exit code 101)"),
         ],
     )?;
     ui.click(TEST_RESULTS_TAB)?;
@@ -3470,8 +3642,9 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         mark,
         &[
             ("ui.key_down", "ctrl-shift-f6"),
-            ("task.started", "-- tests::answer_is_forty_two --exact"),
             ("command.executed", "projects.rerun-failed-tests"),
+            ("task.started", "-- tests::answer_is_forty_two --exact"),
+            ("task.finished", "Test lib checks: failed (exit code 101)"),
         ],
     )?;
     expect_label(
@@ -3552,11 +3725,12 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         mark,
         &[
             ("ui.key_down", "shift-f6"),
+            ("command.executed", "projects.rerun-tests"),
             (
                 "task.started",
                 "--lib --release --features=checks/fixed --message-format=json --color never -- tests::answer_is_positive --exact",
             ),
-            ("command.executed", "projects.rerun-tests"),
+            ("task.finished", "Test lib checks: succeeded"),
         ],
     )?;
     expect_label(
@@ -3575,10 +3749,12 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         mark,
         &[
             ("ui.activate", "menu.run.rerun-tests"),
+            ("command.executed", "projects.rerun-tests"),
             (
                 "task.started",
                 "--lib --release --features=checks/fixed --message-format=json --color never -- tests::answer_is_positive --exact",
             ),
+            ("task.finished", "Test lib checks: succeeded"),
         ],
     )?;
     expect_label(

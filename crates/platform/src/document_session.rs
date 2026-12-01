@@ -25,6 +25,11 @@ pub enum SourceEvent {
     Edited(Rope),
     /// Save the current edits through the provider's worker.
     Save,
+    /// Save a known tab. Every supplied alias must still name its backing file.
+    SaveDocument {
+        document: crate::DocumentId,
+        through: Vec<PathBuf>,
+    },
     /// Install text from an interrupted session as unsaved edits once the file is loaded.
     Recover(RecoveredText),
 }
@@ -41,6 +46,8 @@ pub struct SaveStatus {
     pub dirty: bool,
     pub saving: bool,
     pub error: Option<String>,
+    /// The workspace alias that stopped the last save because it changed destination.
+    pub changed_alias: Option<PathBuf>,
     /// How the file on disk disagrees with this document, until it is resolved.
     pub external: Option<ExternalChange>,
 }
@@ -119,7 +126,7 @@ struct State {
     file: Option<DocumentFile>,
     file_identity: Option<crate::document_file::FileIdentity>,
     delivery: Arc<Mutex<Option<Saved>>>,
-    error: Option<String>,
+    error: Option<SaveError>,
     external: Option<ExternalChange>,
     dirty: bool,
     removed_by_edit: bool,
@@ -184,12 +191,28 @@ pub enum RecoveryOutcome {
 struct Saved {
     file: DocumentFile,
     text: Rope,
-    result: Result<(), String>,
+    result: Result<(), SaveError>,
+}
+
+#[derive(Debug)]
+struct SaveError {
+    message: String,
+    changed_alias: Option<PathBuf>,
+}
+
+impl From<String> for SaveError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            changed_alias: None,
+        }
+    }
 }
 
 /// An owned save request. Run it on a worker, then wake the UI to collect its result.
 /// Dropping an unexecuted request restores the file and reports cancellation.
 pub struct SaveTask {
+    required_aliases: Vec<PathBuf>,
     destination: Option<Destination>,
     saved: Option<Saved>,
     delivery: Weak<Mutex<Option<Saved>>>,
@@ -205,7 +228,8 @@ impl SaveCompletion {
         self.0
             .saved
             .as_ref()
-            .and_then(|saved| saved.result.as_ref().err().map(String::as_str))
+            .and_then(|saved| saved.result.as_ref().err())
+            .map(|error| error.message.as_str())
     }
 
     /// Whether publication succeeded, before delivering its baseline to the session.
@@ -543,7 +567,11 @@ impl DocumentSession {
         SaveStatus {
             dirty: state.dirty,
             saving: state.file.is_none(),
-            error: state.error.clone(),
+            error: state.error.as_ref().map(|error| error.message.clone()),
+            changed_alias: state
+                .error
+                .as_ref()
+                .and_then(|error| error.changed_alias.clone()),
             external: state.external.clone().or(state
                 .stale_baseline
                 .as_ref()
@@ -592,11 +620,14 @@ impl DocumentSession {
         let file = state.file.take().expect("idle sessions own their file");
         state.error = None;
         Ok(SaveTask {
+            required_aliases: Vec::new(),
             destination,
             saved: Some(Saved {
                 file,
                 text: state.current.clone(),
-                result: Err("Save cancelled; retry to save your changes".into()),
+                result: Err("Save cancelled; retry to save your changes"
+                    .to_owned()
+                    .into()),
             }),
             delivery: Arc::downgrade(&state.delivery),
         })
@@ -692,6 +723,11 @@ fn merged_diagnostics(live: &[Diagnostic], saved: &[Diagnostic]) -> Rc<[Diagnost
 }
 
 impl SaveTask {
+    /// Requires the worker to check a workspace alias immediately before writing.
+    pub fn require_aliases(&mut self, aliases: Vec<PathBuf>) {
+        self.required_aliases = aliases;
+    }
+
     /// Skips requests whose document was dropped before execution. Once started,
     /// I/O cannot be cancelled. Completion never replaces current text or undo history.
     /// Hold the returned completion until UI-side identity updates are done; dropping it
@@ -702,12 +738,26 @@ impl SaveTask {
         }
         let saved = self.saved.as_mut().expect("a save task runs once");
         let text = Arc::from(saved.text.to_string());
+        if let Some(alias) = self
+            .required_aliases
+            .iter()
+            .find(|alias| alias.canonicalize().as_deref().ok() != Some(saved.file.path()))
+        {
+            saved.result = Err(SaveError {
+                message: format!(
+                    "{} no longer points to this file. Reopen the workspace path and retry",
+                    alias.display()
+                ),
+                changed_alias: Some(alias.clone()),
+            });
+            return SaveCompletion(self);
+        }
         saved.result = match &self.destination {
             Some(Destination::New(path)) => saved.file.save_as(path, text),
             Some(Destination::Existing(target)) => saved.file.overwrite(target, text),
             None => saved.file.save(text),
         }
-        .map_err(|error| error.to_string());
+        .map_err(|error| SaveError::from(error.to_string()));
         SaveCompletion(self)
     }
 }

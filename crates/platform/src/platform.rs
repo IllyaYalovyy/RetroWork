@@ -541,10 +541,16 @@ impl Platform {
                 return Err(CommandError::RunawayChain(MAX_CHAINED_REQUESTS));
             }
             match request {
-                ShellRequest::DocumentSaved(path) => {
+                ShellRequest::DocumentSaveFinished {
+                    path,
+                    aliases,
+                    succeeded,
+                } => {
                     for (owner, observer) in &self.contributions.document_observers {
-                        observer.document_saved(
+                        observer.document_save_finished(
                             &path,
+                            &aliases,
+                            succeeded,
                             &mut CommandContext {
                                 shell: &mut self.shell,
                                 services: self.services.access(Some(owner)),
@@ -553,6 +559,11 @@ impl Platform {
                         );
                     }
                 }
+                ShellRequest::ConfirmedAction(owner, action) => action(&mut CommandContext {
+                    shell: &mut self.shell,
+                    services: self.services.access(owner.as_ref()),
+                    args: None,
+                })?,
                 ShellRequest::DocumentEvent { document, event } => {
                     let Some(doc) = self.shell.document(document) else {
                         continue;
@@ -619,9 +630,13 @@ impl Platform {
             .ok_or_else(|| {
                 CommandError::Failed(format!("no module can open documents of kind `{kind}`"))
             })?;
+        let opened_path = factory
+            .open_path(resource)
+            .and_then(|path| std::path::absolute(path).ok());
         let resource = factory.identify(resource)?;
         let resource = resource.as_str();
         if let Some(index) = self.shell.find_document(kind, resource) {
+            self.shell.remember_open_path(index, opened_path, resource);
             self.shell.activate_document(index);
             return Ok(index);
         }
@@ -657,7 +672,9 @@ impl Platform {
             provider: opened.provider,
             owner,
             backing_file,
+            opened_paths: Default::default(),
         });
+        self.shell.remember_open_path(index, opened_path, resource);
         self.shell.activate_document(index);
         Ok(index)
     }
@@ -821,6 +838,7 @@ impl Platform {
                 .map(|document| PersistedDocument {
                     kind: document.kind.to_string(),
                     resource: document.resource.clone(),
+                    opened_paths: saved_open_paths(document),
                     state: document.provider.persisted_state(),
                 })
                 .collect(),
@@ -930,7 +948,9 @@ impl Platform {
                 continue;
             };
             let kind = document.kind.as_str();
-            let cost = recovery::live_cost(kind, &document.resource, unsaved.text.len());
+            let opened_paths = saved_open_paths(document);
+            let cost = recovery::live_cost(kind, &document.resource, unsaved.text.len())
+                + recovery::aliases_cost(&opened_paths);
             if cost > budget {
                 if self.recovery.too_large.insert(document.id) {
                     self.shell.output().append(
@@ -949,6 +969,7 @@ impl Platform {
                 document: document.id,
                 kind: kind.to_owned(),
                 resource: document.resource.clone(),
+                opened_paths,
                 unsaved,
             });
         }
@@ -1166,6 +1187,8 @@ impl Platform {
                 }
                 let document = opened.id;
                 self.shell
+                    .restore_open_paths(index, &stored.opened_paths, &stored.resource);
+                self.shell
                     .requests
                     .push_back(ShellRequest::DocumentEvent { document, event });
                 self.drain_requests()?;
@@ -1339,6 +1362,11 @@ impl Platform {
                 });
             match opened {
                 Ok(index) => {
+                    self.shell.restore_open_paths(
+                        index,
+                        &document.opened_paths,
+                        &document.resource,
+                    );
                     let opened = &self.shell.documents()[index];
                     if let Some(saved) = &document.state {
                         opened.provider.restore_state(saved);
@@ -1490,6 +1518,13 @@ impl Platform {
             }
         }
     }
+}
+
+fn saved_open_paths(document: &Document) -> Vec<String> {
+    document
+        .opened_paths()
+        .filter_map(|path| path.to_str().map(str::to_owned))
+        .collect()
 }
 
 /// Detached keys are kept for draft recovery and do not name restorable files.

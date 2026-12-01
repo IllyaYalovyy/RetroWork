@@ -2884,3 +2884,368 @@ fn retry_restored_symlink(retry_before_configured: bool) {
     assert_eq!(tree(&platform).roots.len(), 1);
     assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
 }
+
+fn editor_session(platform: &mut Platform, path: &Path) -> document_session::DocumentSession {
+    retrowork_editor::open_source_file(platform.shell_mut(), path);
+    execute(platform, retrowork_platform::core::COMMAND_CLEAR_OUTPUT).unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    let session = |platform: &Platform| platform.shell().document(id).unwrap().provider.session();
+    settle(platform, "the source loads", |platform| {
+        session(platform).is_some()
+    });
+    session(platform).unwrap()
+}
+
+fn answer_launch(platform: &mut Platform, agree: bool) -> String {
+    let question = platform
+        .shell_mut()
+        .take_confirmation()
+        .expect("save question");
+    assert_eq!(question.question().agree, "Save and Continue");
+    let detail = question.question().detail.clone();
+    platform.answer_confirmation(&question, agree);
+    detail
+}
+
+fn task_started_since(platform: &Platform, mark: u64) -> bool {
+    platform
+        .shell()
+        .trace()
+        .since(mark)
+        .iter()
+        .any(|event| event.kind == "task.started")
+}
+
+#[test]
+fn launch_saves_its_manifest_and_source_but_leaves_other_project_edits_alone() {
+    let directory = project("cat fake.project tool.src > launched\n");
+    let nested_path = directory.path().join("nested");
+    fs::create_dir(&nested_path).unwrap();
+    retrowork_projects::config::ProjectConfig::new("nested".into(), "fake".into(), vec![])
+        .create(&nested_path)
+        .unwrap();
+    for name in ["fake.project", "tool.src"] {
+        fs::copy(directory.path().join(name), nested_path.join(name)).unwrap();
+    }
+    let mut platform = platform();
+    open(&mut platform, &nested_path);
+    let unrelated = editor_session(&mut platform, &nested_path.join("tool.src"));
+    unrelated.edit("other edits\n".into());
+    open(&mut platform, directory.path());
+    let manifest = directory.path().join("fake.project");
+    editor_session(&mut platform, &manifest).edit("bin tool\nlib core\nlib extra\n".into());
+    let source = directory.path().join("tool.src");
+    editor_session(&mut platform, &source).edit("chosen edit\n".into());
+
+    let mark = platform.shell().trace().last_seq();
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    let detail = answer_launch(&mut platform, false);
+    assert!(detail.contains("fake.project\ntool.src"), "{detail}");
+    assert!(!detail.contains("nested"), "{detail}");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "tool source\n");
+    assert!(!task_started_since(&platform, mark));
+    assert!(!directory.path().join("launched").exists());
+
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    answer_launch(&mut platform, true);
+    settle(
+        &mut platform,
+        "the build starts after both saves",
+        |platform| task_started_since(platform, mark),
+    );
+    finish(&mut platform);
+    assert_eq!(
+        fs::read_to_string(directory.path().join("launched")).unwrap(),
+        "bin tool\nlib core\nlib extra\nchosen edit\n"
+    );
+    assert!(unrelated.status().dirty);
+    assert_eq!(
+        fs::read_to_string(nested_path.join("tool.src")).unwrap(),
+        "tool source\n"
+    );
+}
+
+#[test]
+fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
+    for interruption in ["stop", "edit", "conflict", "configuration", "none"] {
+        let directory = project("cat tool.src > launched\n");
+        let source = directory.path().join("tool.src");
+        let marker = directory.path().join("launched");
+        let mut platform = platform();
+        open(&mut platform, directory.path());
+        let session = editor_session(&mut platform, &source);
+
+        session.edit("earlier revision\n".into());
+        let task = session.save().unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        let inbox = platform.services().inbox().clone();
+        let path = source.clone();
+        let worker = std::thread::spawn(move || {
+            if gate.recv().is_ok() {
+                let completed = task.run();
+                let _ = inbox.post_blocking(Box::new(move |cx| {
+                    let succeeded = completed.succeeded();
+                    drop(completed);
+                    cx.shell.document_save_finished(path, succeeded);
+                }));
+            }
+        });
+        session.edit("chosen revision\n".into());
+        let mark = platform.shell().trace().last_seq();
+        execute(&mut platform, COMMAND_BUILD).unwrap();
+        answer_launch(&mut platform, true);
+        assert!(platform.shell().status().contains("Waiting for files"));
+        assert!(!task_started_since(&platform, mark), "{interruption}");
+        assert!(!marker.exists(), "{interruption}");
+
+        match interruption {
+            "stop" => execute(&mut platform, COMMAND_STOP).unwrap(),
+            "edit" => session.edit("newer revision\n".into()),
+            "conflict" => fs::write(&source, "changed outside\n").unwrap(),
+            "configuration" => {
+                select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+            }
+            _ => {}
+        }
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        platform.pump();
+
+        match interruption {
+            "stop" => assert!(platform.shell().status().contains("Launch cancelled")),
+            "edit" => assert!(
+                platform
+                    .shell()
+                    .status()
+                    .contains("changed after launch was requested")
+            ),
+            "conflict" => {
+                assert!(
+                    platform.shell().status().contains("file changed on disk"),
+                    "{}",
+                    platform.shell().status()
+                );
+                assert!(session.status().dirty);
+                assert_eq!(fs::read_to_string(&source).unwrap(), "changed outside\n");
+            }
+            "configuration" => {
+                settle(
+                    &mut platform,
+                    "the old configuration is refused",
+                    |platform| {
+                        platform
+                            .shell()
+                            .status()
+                            .contains("launch configuration changed")
+                    },
+                );
+            }
+            _ => {
+                settle(&mut platform, "the build starts", |platform| {
+                    task_started_since(platform, mark)
+                });
+                finish(&mut platform);
+                assert_eq!(fs::read_to_string(&marker).unwrap(), "chosen revision\n");
+                continue;
+            }
+        }
+        assert!(!task_started_since(&platform, mark), "{interruption}");
+        assert!(!marker.exists(), "{interruption}");
+    }
+}
+
+#[test]
+fn unrelated_save_completion_does_not_advance_a_batch_and_late_edit_blocks_launch() {
+    let directory = project("cat main.src tool.src > launched\n");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    let first_path = directory.path().join("main.src");
+    let last_path = directory.path().join("tool.src");
+    let first = editor_session(&mut platform, &first_path);
+    let last = editor_session(&mut platform, &last_path);
+    first.edit("first approved\n".into());
+    last.edit("last approved\n".into());
+    let first_save = first.save().unwrap();
+    let last_save = last.save().unwrap();
+
+    let mark = platform.shell().trace().last_seq();
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    answer_launch(&mut platform, true);
+    let waiting = |platform: &Platform| {
+        platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .filter(|event| event.kind == "launch.waiting-for-saves")
+            .count()
+    };
+    let attempts = waiting(&platform);
+    let publish = |platform: &mut Platform, path: PathBuf| {
+        let inbox = platform.services().inbox();
+        inbox
+            .try_post(Box::new(move |cx| {
+                cx.shell.document_save_finished(path, true)
+            }))
+            .unwrap();
+        platform.pump();
+    };
+    publish(&mut platform, directory.path().join("unrelated.rs"));
+    assert_eq!(waiting(&platform), attempts);
+    assert!(!task_started_since(&platform, mark));
+
+    drop(std::thread::spawn(|| first_save.run()).join().unwrap());
+    publish(&mut platform, first_path);
+    first.edit("late edit\n".into());
+    drop(std::thread::spawn(|| last_save.run()).join().unwrap());
+    publish(&mut platform, last_path);
+    assert!(
+        platform
+            .shell()
+            .status()
+            .contains("changed after launch was requested")
+    );
+    assert!(!task_started_since(&platform, mark));
+    let marker = directory.path().join("launched");
+    assert!(!marker.exists());
+
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    answer_launch(&mut platform, true);
+    settle(&mut platform, "the new build starts", |platform| {
+        task_started_since(platform, mark)
+    });
+    finish(&mut platform);
+    assert_eq!(
+        fs::read_to_string(marker).unwrap(),
+        "late edit\nlast approved\n"
+    );
+}
+
+#[test]
+fn deferred_build_spawn_failure_can_retry_the_original_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = project("echo built \"$1\"\n");
+    let program = directory.path().join("missing-tool");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    let original = lines(&platform);
+    workspace(&platform)
+        .set_scope(Scope::Target {
+            unit: "core".into(),
+            target: "bin:tool".into(),
+        })
+        .unwrap();
+    editor_session(&mut platform, &directory.path().join("tool.src"))
+        .edit("saved for build\n".into());
+
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(
+            &command(COMMAND_BUILD),
+            Some(&serde_json::json!({
+                "arguments": [format!("program={}", program.display())]
+            })),
+        )
+        .unwrap();
+    answer_launch(&mut platform, true);
+    settle(
+        &mut platform,
+        "the deferred spawn error is reported",
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "launch.blocked")
+        },
+    );
+    assert!(!task_started_since(&platform, mark));
+    assert_eq!(
+        fs::read_to_string(directory.path().join("tool.src")).unwrap(),
+        "saved for build\n"
+    );
+    assert_eq!(lines(&platform), original);
+    let Some(ViewContent::Tree(health)) =
+        platform.view_content(&ViewId::literal(retrowork_projects::VIEW_HEALTH))
+    else {
+        panic!("Project Health must be a tree")
+    };
+    assert!(
+        health
+            .roots
+            .iter()
+            .any(|node| node.id == "build-1/action" && node.label.ends_with("Retry Build"))
+    );
+
+    workspace(&platform).set_scope(Scope::Project).unwrap();
+    fs::write(&program, "#!/bin/sh\nexec /bin/sh \"$@\"\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    platform
+        .view_event(
+            &view(retrowork_projects::VIEW_HEALTH),
+            ViewEvent::TreeActivate("build-1/action".into()),
+        )
+        .unwrap();
+    finish(&mut platform);
+    assert!(
+        lines(&platform)
+            .iter()
+            .any(|line| line == "built target-tool")
+    );
+}
+
+#[test]
+fn saving_a_workspace_file_elsewhere_does_not_admit_stale_source() {
+    let directory = project("cat tool.src > launched\n");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let original = directory.path().join("tool.src");
+    let destination = elsewhere.path().join("elsewhere.src");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    let session = editor_session(&mut platform, &original);
+    session.edit("moving away\n".into());
+    let id = platform.shell().active_document().unwrap().id;
+    let change = platform
+        .shell_mut()
+        .reserve_resource(
+            id,
+            destination.display().to_string(),
+            "elsewhere.src".into(),
+            None,
+        )
+        .unwrap();
+    let task = session.save_as(destination.clone()).unwrap();
+
+    let mark = platform.shell().trace().last_seq();
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    assert!(answer_launch(&mut platform, true).contains("tool.src"));
+    assert!(!task_started_since(&platform, mark));
+
+    let completed = std::thread::spawn(|| task.run()).join().unwrap();
+    assert!(completed.succeeded());
+    let written = destination.clone();
+    platform
+        .services()
+        .inbox()
+        .try_post(Box::new(move |cx| {
+            cx.shell.finish_resource_change(change, true);
+            drop(completed);
+            cx.shell.document_save_finished(written, true);
+        }))
+        .unwrap();
+    platform.pump();
+    assert!(
+        platform
+            .shell()
+            .status()
+            .contains("changed after launch was requested")
+    );
+    assert!(!task_started_since(&platform, mark));
+    assert!(!directory.path().join("launched").exists());
+    assert_eq!(fs::read_to_string(original).unwrap(), "tool source\n");
+    assert_eq!(fs::read_to_string(destination).unwrap(), "moving away\n");
+}

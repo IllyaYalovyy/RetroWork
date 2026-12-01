@@ -1,12 +1,11 @@
-//! Yes-or-no questions, such as discarding edits or replacing a file, using the
-//! component library's modal and button controls.
+//! Confirmation questions using the component library's modal and button controls.
 
 use super::*;
 use gpui::component::{WindowExt as _, button::Button, dialog::DialogFooter};
 use retrowork_platform::Confirmation;
 
 impl Workbench {
-    /// Puts a question about one document to the user. Cancel, Escape and Enter
+    /// Puts a question to the user. Cancel, Escape and Enter
     /// all refuse it; only its button agrees.
     pub(super) fn ask(
         &mut self,
@@ -14,9 +13,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if (self.platform.shell())
-            .document(confirmation.document())
-            .is_none()
+        if confirmation
+            .document()
+            .is_some_and(|document| self.platform.shell().document(document).is_none())
         {
             return;
         }
@@ -59,14 +58,20 @@ impl Workbench {
             dialog
                 .title(question.title.clone())
                 .child(
-                    div().relative().child(question.detail.clone()).child(
-                        Probe::new(
-                            message,
-                            Role::Text,
-                            format!("{} {}", question.title, question.detail),
-                        )
-                        .element(&frame),
-                    ),
+                    div()
+                        .id("confirmation-detail")
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .relative()
+                        .child(question.detail.clone())
+                        .child(
+                            Probe::new(
+                                message,
+                                Role::Text,
+                                format!("{} {}", question.title, question.detail),
+                            )
+                            .element(&frame),
+                        ),
                 )
                 .close_button(false)
                 .overlay_closable(false)

@@ -37,6 +37,9 @@ pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub struct PersistedDocument {
     pub kind: String,
     pub resource: String,
+    /// Candidate aliases remembered for the canonical resource.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<Value>,
 }
@@ -295,6 +298,7 @@ mod tests {
             documents: vec![PersistedDocument {
                 kind: "logs.source".into(),
                 resource: "sample.auth".into(),
+                opened_paths: vec![],
                 state: Some(serde_json::json!({ "filter": "level:error" })),
             }],
             active_document: Some(0),

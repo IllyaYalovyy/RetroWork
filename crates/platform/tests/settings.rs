@@ -599,6 +599,7 @@ fn restore_documents_off_opens_no_saved_documents() {
     saved.documents.push(PersistedDocument {
         kind: "missing.kind".into(),
         resource: "r".into(),
+        opened_paths: vec![],
         state: None,
     });
     store.save(&saved).unwrap();

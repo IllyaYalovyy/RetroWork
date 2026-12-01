@@ -5,7 +5,10 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -48,7 +51,14 @@ fn isolate(mut spec: ProcessSpec) -> ProcessSpec {
 }
 
 /// The real provider, with the test's environment isolation added.
-struct Isolated(CargoProvider);
+struct Isolated(CargoProvider, IsolatedCargo);
+
+/// Holds a dirty launch inside its membership scan until the test releases it.
+struct HeldScan {
+    entered: std::sync::mpsc::Sender<retrowork_platform::task::Cancellation>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    finished: std::sync::mpsc::Sender<Result<(), String>>,
+}
 
 impl ProjectProvider for Isolated {
     fn actions(&self) -> &'static [retrowork_projects::ActionDefinition] {
@@ -63,7 +73,44 @@ impl ProjectProvider for Isolated {
     fn detect(&self, directory: &Path) -> bool {
         self.0.detect(directory)
     }
+    fn affects_discovery(&self, path: &Path) -> bool {
+        self.0.affects_discovery(path)
+    }
+    fn workspace_manifest(&self, root: &Path) -> Option<PathBuf> {
+        self.0.workspace_manifest(root)
+    }
+    fn manifest_candidates(
+        &self,
+        root: &Path,
+        open_paths: &[PathBuf],
+        unsaved_paths: &std::collections::BTreeSet<PathBuf>,
+        cancellation: &retrowork_platform::task::Cancellation,
+    ) -> Result<Option<std::collections::BTreeSet<PathBuf>>, String> {
+        if let Some(scan) = &self.1.held_scan {
+            if unsaved_paths.is_empty() {
+                return Err("Clean launch requested a membership scan".into());
+            }
+            scan.entered.send(cancellation.clone()).unwrap();
+            scan.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+        let result = self
+            .0
+            .manifest_candidates(root, open_paths, unsaved_paths, cancellation);
+        if let Some(scan) = &self.1.held_scan {
+            scan.finished
+                .send(result.as_ref().map(|_| ()).map_err(Clone::clone))
+                .unwrap();
+        }
+        result
+    }
     fn discovery(&self, directory: &Path) -> ProcessSpec {
+        if let Some(count) = &self.1.discovery_calls {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
         isolate(self.0.discovery(directory))
     }
     fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
@@ -119,7 +166,11 @@ impl ProjectProvider for Isolated {
     }
 }
 
-struct IsolatedCargo;
+#[derive(Clone, Default)]
+struct IsolatedCargo {
+    discovery_calls: Option<Arc<AtomicUsize>>,
+    held_scan: Option<Arc<HeldScan>>,
+}
 
 impl Module for IsolatedCargo {
     fn manifest(&self) -> ModuleManifest {
@@ -128,7 +179,7 @@ impl Module for IsolatedCargo {
     }
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.require_service::<ProjectRegistry>()?
-            .register(cx, Arc::new(Isolated(CargoProvider)))
+            .register(cx, Arc::new(Isolated(CargoProvider, self.clone())))
     }
 }
 
@@ -177,11 +228,19 @@ fn workspace(platform: &Platform) -> std::rc::Rc<ProjectWorkspace> {
 }
 
 fn opened(directory: &Path) -> Platform {
-    let mut platform = Platform::builder()
+    let mut platform = cargo_platform().build();
+    open_project(&mut platform, directory);
+    platform
+}
+
+fn cargo_platform() -> retrowork_platform::PlatformBuilder {
+    Platform::builder()
         .module(retrowork_editor::EditorModule)
         .module(ProjectsModule::default())
-        .module(IsolatedCargo)
-        .build();
+        .module(IsolatedCargo::default())
+}
+
+fn open_project(platform: &mut Platform, directory: &Path) {
     platform
         .view_event(
             &ViewTarget::View(ViewId::literal(VIEW_TREE)),
@@ -189,12 +248,15 @@ fn opened(directory: &Path) -> Platform {
         )
         .unwrap();
     settle(
-        &mut platform,
+        platform,
         "cargo metadata finishes",
         Duration::from_secs(60),
-        |platform| workspace(platform).project().is_some(),
+        |platform| {
+            workspace(platform)
+                .project()
+                .is_some_and(|project| project.root == directory)
+        },
     );
-    platform
 }
 
 fn select(platform: &mut Platform, node: &str) {
@@ -208,15 +270,7 @@ fn select(platform: &mut Platform, node: &str) {
 
 /// Runs `command` to completion and returns the output header and lines.
 fn act(platform: &mut Platform, command: &str) -> (String, Vec<String>) {
-    platform
-        .execute(&CommandId::new(command).unwrap(), None)
-        .unwrap();
-    settle(
-        platform,
-        "cargo finishes",
-        Duration::from_secs(180),
-        |platform| !workspace(platform).is_running(),
-    );
+    run_action(platform, command, None);
     match platform.view_content(&ViewId::literal(VIEW_OUTPUT)) {
         Some(ViewContent::Text(text)) => (
             text.header.unwrap().text,
@@ -224,6 +278,25 @@ fn act(platform: &mut Platform, command: &str) -> (String, Vec<String>) {
         ),
         other => panic!("not text: {other:?}"),
     }
+}
+
+/// Waits for both asynchronous preparation and the action it starts.
+fn run_action(platform: &mut Platform, command: &str, args: Option<&serde_json::Value>) {
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::new(command).unwrap(), args)
+        .unwrap();
+    settle(
+        platform,
+        "cargo finishes",
+        Duration::from_secs(180),
+        |platform| {
+            platform.shell().trace().since(mark).iter().any(|event| {
+                assert_ne!(event.kind, "launch.blocked", "{}", event.detail);
+                event.kind == "task.finished"
+            })
+        },
+    );
 }
 
 #[test]
@@ -656,15 +729,7 @@ fn node(platform: &Platform, view: &str, prefix: &str) -> String {
 }
 
 fn rerun(platform: &mut Platform, command: &str) -> Vec<String> {
-    platform
-        .execute(&CommandId::new(command).unwrap(), None)
-        .unwrap();
-    settle(
-        platform,
-        "the rerun finishes",
-        Duration::from_secs(180),
-        |platform| !workspace(platform).is_running(),
-    );
+    run_action(platform, command, None);
     labels(platform, VIEW_TESTS)
 }
 
@@ -782,15 +847,7 @@ fn rerunning_failures_replaces_the_run_filters() {
     let both = serde_json::json!({"arguments": [
         "tests::answer_is_positive", "tests::answer_is_forty_two", "--exact",
     ]});
-    platform
-        .execute(&CommandId::literal(COMMAND_TEST), Some(&both))
-        .unwrap();
-    settle(
-        &mut platform,
-        "the tests finish",
-        Duration::from_secs(180),
-        |platform| !workspace(platform).is_running(),
-    );
+    run_action(&mut platform, COMMAND_TEST, Some(&both));
     let results = labels(&platform, VIEW_TESTS);
     assert!(
         results[0].starts_with("Test checks: failed (exit code 101); 1 passed, 1 failed"),
@@ -1071,4 +1128,1397 @@ fn cargo_arguments_cannot_override_the_settings_before_anything_runs() {
         (platform.shell().trace().since(mark).iter()).all(|event| event.kind != "task.started")
     );
     type_into(&mut platform, "b/Debug/set/cargo-arguments", "-j 2").unwrap();
+}
+
+fn source_session(
+    platform: &mut Platform,
+    path: &Path,
+) -> retrowork_platform::document_session::DocumentSession {
+    retrowork_editor::open_source_file(platform.shell_mut(), path);
+    platform
+        .execute(
+            &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
+            None,
+        )
+        .unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    let session = |platform: &Platform| platform.shell().document(id).unwrap().provider.session();
+    settle(
+        platform,
+        "the source loads",
+        Duration::from_secs(10),
+        |platform| session(platform).is_some(),
+    );
+    session(platform).unwrap()
+}
+
+fn launch_question(platform: &mut Platform) -> retrowork_platform::Confirmation {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(question) = platform.shell_mut().take_confirmation() {
+            return question;
+        }
+        assert!(Instant::now() < deadline, "{}", platform.shell().status());
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+}
+
+fn approve_launch(platform: &mut Platform, file: &str) {
+    let request = launch_question(platform);
+    assert!(
+        request.question().detail.contains(file),
+        "{:?}",
+        request.question()
+    );
+    platform.answer_confirmation(&request, true);
+}
+
+#[test]
+fn retargeted_manifest_requires_approval_for_the_new_external_test_source() {
+    for (symlinked, open_backing, save_first) in [
+        (false, false, false),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let (_keep, root) = fixture("test-names");
+        let outside = root.parent().unwrap().join("external.rs");
+        let original = "#[test]\nfn smoke() {}\n";
+        let edited = "#[test]\nfn smoke() { panic!(\"edited external source\"); }\n";
+        fs::write(&outside, original).unwrap();
+        let manifest = root.join("alpha/Cargo.toml");
+        let backing = manifest.with_file_name("manifest.toml");
+        if symlinked {
+            fs::rename(&manifest, &backing).unwrap();
+            std::os::unix::fs::symlink(&backing, &manifest).unwrap();
+        }
+        let mut platform = opened(&root);
+        select(&mut platform, "target:alpha:test:first");
+        act(&mut platform, COMMAND_TEST);
+        let command_line = platform
+            .shell()
+            .trace()
+            .since(0)
+            .into_iter()
+            .find(|event| event.kind == "task.started")
+            .unwrap()
+            .detail;
+
+        source_session(&mut platform, &outside).edit(edited.into());
+        let changed = fs::read_to_string(&manifest).unwrap()
+            + "\n[[test]]\nname = \"first\"\npath = \"../../external.rs\"\n";
+        let manifest_tab = source_session(
+            &mut platform,
+            if open_backing { &backing } else { &manifest },
+        );
+        if open_backing {
+            assert!(platform.shell().documents().iter().any(|tab| {
+                tab.backing_file() == Some(backing.as_path()) && tab.opened_paths().next().is_none()
+            }));
+        }
+        manifest_tab.edit(changed.as_str().into());
+        let mark = platform.shell().trace().last_seq();
+        let run = |platform: &mut Platform| {
+            platform
+                .execute(&CommandId::literal(COMMAND_TEST), None)
+                .unwrap()
+        };
+        if save_first {
+            platform
+                .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+                .unwrap();
+            settle(
+                &mut platform,
+                "the manual manifest write completes",
+                Duration::from_secs(10),
+                |_| !manifest_tab.status().dirty,
+            );
+        }
+        run(&mut platform);
+        if !save_first {
+            let question = launch_question(&mut platform);
+            assert_eq!(question.question().kind, "save-manifests-before-launch");
+            assert!(question.question().detail.contains("alpha/Cargo.toml"));
+            platform.answer_confirmation(&question, true);
+        }
+        let question = launch_question(&mut platform);
+        assert_eq!(question.question().kind, "save-before-launch");
+        assert!(question.question().detail.contains("external.rs"));
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), changed);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), original);
+        assert!(!task_started_after(&platform, mark));
+
+        platform.answer_confirmation(&question, true);
+        settle(
+            &mut platform,
+            "Cargo runs the external test",
+            Duration::from_secs(60),
+            |platform| {
+                platform
+                    .shell()
+                    .trace()
+                    .since(mark)
+                    .iter()
+                    .any(|event| event.kind == "task.finished")
+            },
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), edited);
+        assert!(
+            labels(&platform, VIEW_TESTS)
+                .iter()
+                .any(|label| label.contains("edited external source"))
+        );
+        let starts: Vec<_> = platform
+            .shell()
+            .trace()
+            .since(mark)
+            .into_iter()
+            .filter(|event| event.kind == "task.started")
+            .map(|event| event.detail)
+            .collect();
+        assert_eq!(starts, [command_line]);
+    }
+}
+
+#[test]
+fn retargeted_manifest_symlink_cannot_save_the_directly_opened_backing_file() {
+    for (after_prompt, invalid_replacement) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let (_keep, root) = fixture("test-names");
+        let manifest = root.join("alpha/Cargo.toml");
+        let backing = manifest.with_file_name("manifest.toml");
+        let replacement = manifest.with_file_name("new.toml");
+        let external = root.parent().unwrap().join("external.rs");
+        let original = fs::read_to_string(&manifest).unwrap();
+        let edited = format!("{original}\n# edited manifest\n");
+        let replacement_text =
+            format!("{original}\n[[test]]\nname = \"first\"\npath = \"../../external.rs\"\n");
+        let old_test = "#[test]\nfn smoke() {}\n";
+        let new_test = r##"
+#[test]
+fn smoke() {
+    let contents = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/manifest.toml"));
+    assert!(contents.contains("# later edit"), "replacement manifest source");
+}
+"##;
+        let replacement_on_disk = if invalid_replacement {
+            "[package\n"
+        } else {
+            &replacement_text
+        };
+        fs::rename(&manifest, &backing).unwrap();
+        fs::write(&replacement, replacement_on_disk).unwrap();
+        fs::write(&external, old_test).unwrap();
+        std::os::unix::fs::symlink(&backing, &manifest).unwrap();
+
+        let mut platform = opened(&root);
+        select(&mut platform, "target:alpha:test:first");
+        let external_tab = source_session(&mut platform, &external);
+        external_tab.edit(new_test.into());
+        let source = source_session(&mut platform, &backing);
+        source.edit(edited.as_str().into());
+        let retarget = || {
+            fs::remove_file(&manifest).unwrap();
+            std::os::unix::fs::symlink(&replacement, &manifest).unwrap();
+        };
+        if !after_prompt {
+            retarget();
+        }
+
+        let mark = platform.shell().trace().last_seq();
+        platform
+            .execute(&CommandId::literal(COMMAND_TEST), None)
+            .unwrap();
+        if after_prompt {
+            let question = launch_question(&mut platform);
+            assert_eq!(question.question().kind, "save-manifests-before-launch");
+            retarget();
+            platform.answer_confirmation(&question, true);
+        }
+        settle(
+            &mut platform,
+            "the manifest symlink change is reported",
+            Duration::from_secs(10),
+            |platform| {
+                let status = platform.shell().status();
+                status.contains("no longer points") && status.contains("Reopen the workspace path")
+            },
+        );
+        assert!(!task_started_after(&platform, mark));
+        assert_eq!(fs::read_to_string(&backing).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(&replacement).unwrap(),
+            replacement_on_disk
+        );
+        assert_eq!(fs::read_to_string(&external).unwrap(), old_test);
+
+        let replacement_tab = source_session(&mut platform, &manifest);
+        assert_eq!(replacement_tab.path(), replacement);
+        assert_ne!(replacement_tab, source);
+        if invalid_replacement {
+            replacement_tab.edit(replacement_text.as_str().into());
+            for approve in [false, true] {
+                platform
+                    .execute(&CommandId::literal(COMMAND_TEST), None)
+                    .unwrap();
+                let question = launch_question(&mut platform);
+                assert_eq!(question.question().kind, "save-manifests-before-launch");
+                assert!(question.question().detail.contains("alpha/Cargo.toml"));
+                assert!(!question.question().detail.contains("external.rs"));
+                assert_eq!(
+                    fs::read_to_string(&replacement).unwrap(),
+                    replacement_on_disk
+                );
+                assert!(!task_started_after(&platform, mark));
+                platform.answer_confirmation(&question, approve);
+            }
+        } else {
+            platform
+                .execute(&CommandId::literal(COMMAND_TEST), None)
+                .unwrap();
+        }
+        let question = launch_question(&mut platform);
+        assert_eq!(question.question().kind, "save-before-launch");
+        assert!(question.question().detail.contains("external.rs"));
+        assert!(!question.question().detail.contains("manifest.toml"));
+        assert_eq!(fs::read_to_string(&replacement).unwrap(), replacement_text);
+        assert_eq!(fs::read_to_string(&external).unwrap(), old_test);
+        assert!(!task_started_after(&platform, mark));
+        platform.answer_confirmation(&question, true);
+
+        settle(
+            &mut platform,
+            "Cargo runs the test from the replacement manifest",
+            Duration::from_secs(60),
+            |platform| {
+                platform
+                    .shell()
+                    .trace()
+                    .since(mark)
+                    .iter()
+                    .any(|event| event.kind == "task.finished")
+            },
+        );
+        assert!(
+            labels(&platform, VIEW_TESTS)
+                .iter()
+                .any(|label| label.contains("replacement manifest source"))
+        );
+        let starts: Vec<_> = platform
+            .shell()
+            .trace()
+            .since(mark)
+            .into_iter()
+            .filter(|event| event.kind == "task.started")
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert!(starts[0].detail.contains("-p alpha --test first"));
+        assert_eq!(fs::read_to_string(&external).unwrap(), new_test);
+        assert_eq!(fs::read_to_string(&backing).unwrap(), original);
+        assert_eq!(fs::read_to_string(&replacement).unwrap(), replacement_text);
+        assert!(source.status().dirty);
+        assert_eq!(source.text().to_string(), edited);
+
+        let later_edit = format!("{edited}\n# later edit\n");
+        source.edit(later_edit.as_str().into());
+        let mark = platform.shell().trace().last_seq();
+        platform
+            .execute(&CommandId::literal(COMMAND_TEST), None)
+            .unwrap();
+        let question = launch_question(&mut platform);
+        assert_eq!(question.question().kind, "save-before-launch");
+        assert!(question.question().detail.contains("alpha/manifest.toml"));
+        assert_eq!(fs::read_to_string(&backing).unwrap(), original);
+        assert!(!task_started_after(&platform, mark));
+        platform.answer_confirmation(&question, true);
+        settle(
+            &mut platform,
+            "Cargo runs the test against the later edit",
+            Duration::from_secs(60),
+            |platform| {
+                platform.shell().trace().since(mark).iter().any(|event| {
+                    event.kind == "task.finished" && event.detail.contains("succeeded")
+                })
+            },
+        );
+        assert_eq!(fs::read_to_string(&backing).unwrap(), later_edit);
+    }
+}
+
+#[test]
+fn build_prompts_for_a_new_members_invalid_manifest_before_discovery() {
+    for (manual_root_save, symlinked) in [(true, false), (false, false), (true, true)] {
+        let (_keep, root) = fixture("test-names");
+        let root_manifest = root.join("Cargo.toml");
+        let member = root.join("members/new");
+        let excluded = root.join("members/ignored");
+        let invalid = "[package\n";
+        let valid = "[package]\nname = 'new-member'\nversion = '0.1.0'\nedition = '2021'\n";
+        let excluded_disk = "[package]\nname = 'ignored'\nversion = '0.1.0'\n[workspace]\n";
+        for (directory, manifest) in [(&member, invalid), (&excluded, excluded_disk)] {
+            fs::create_dir_all(directory.join("src")).unwrap();
+            fs::write(directory.join("Cargo.toml"), manifest).unwrap();
+            fs::write(directory.join("src/lib.rs"), "").unwrap();
+        }
+        let mut platform = opened(&root);
+        let excluded_tab = source_session(&mut platform, &excluded.join("Cargo.toml"));
+        excluded_tab.edit(
+            format!("{excluded_disk}# outside the workspace\n")
+                .as_str()
+                .into(),
+        );
+        let manifest = member.join("Cargo.toml");
+        let backing = if symlinked {
+            let backing = member.join("manifest.toml");
+            fs::rename(&manifest, &backing).unwrap();
+            std::os::unix::fs::symlink(&backing, &manifest).unwrap();
+            backing
+        } else {
+            manifest
+        };
+        source_session(&mut platform, &backing).edit(valid.into());
+        if symlinked {
+            let tab = platform.shell().active_document().unwrap();
+            assert!(tab.opened_paths().next().is_none());
+        }
+        let root_tab = source_session(&mut platform, &root_manifest);
+        root_tab.edit(
+            "[workspace]\nresolver = '2'\nmembers = ['alpha', 'beta', 'members/*']\nexclude = ['members/ignored']\n".into(),
+        );
+        if manual_root_save {
+            platform
+                .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+                .unwrap();
+            settle(
+                &mut platform,
+                "the root manifest is saved",
+                Duration::from_secs(10),
+                |_| !root_tab.status().dirty,
+            );
+        }
+        let mark = platform.shell().trace().last_seq();
+        let request = |platform: &mut Platform| {
+            platform
+                .execute(&CommandId::literal(COMMAND_BUILD), None)
+                .unwrap()
+        };
+        request(&mut platform);
+        if !manual_root_save {
+            let question = launch_question(&mut platform);
+            assert_eq!(question.question().kind, "save-manifests-before-launch");
+            assert!(!question.question().detail.contains("members/"));
+            platform.answer_confirmation(&question, true);
+        }
+        for approve in [false, true] {
+            if approve {
+                request(&mut platform);
+            }
+            let question = launch_question(&mut platform);
+            assert_eq!(question.question().kind, "save-manifests-before-launch");
+            assert!(
+                question
+                    .question()
+                    .detail
+                    .contains("members/new/Cargo.toml")
+            );
+            assert!(!question.question().detail.contains("members/ignored"));
+            assert_eq!(
+                fs::read_to_string(member.join("Cargo.toml")).unwrap(),
+                invalid
+            );
+            assert_eq!(
+                fs::read_to_string(excluded.join("Cargo.toml")).unwrap(),
+                excluded_disk
+            );
+            assert!(!task_started_after(&platform, mark));
+            platform.answer_confirmation(&question, approve);
+        }
+        settle(
+            &mut platform,
+            "the workspace builds",
+            Duration::from_secs(60),
+            |platform| {
+                platform.shell().trace().since(mark).iter().any(|event| {
+                    event.kind == "task.finished" && event.detail.contains("succeeded")
+                })
+            },
+        );
+        assert!(
+            workspace(&platform)
+                .project()
+                .unwrap()
+                .unit("new-member")
+                .is_some()
+        );
+        assert_eq!(
+            fs::read_to_string(member.join("Cargo.toml")).unwrap(),
+            valid
+        );
+        assert_eq!(
+            fs::read_to_string(excluded.join("Cargo.toml")).unwrap(),
+            excluded_disk
+        );
+        assert!(excluded_tab.status().dirty);
+    }
+}
+
+#[test]
+fn build_leaves_a_removed_members_dirty_manifest_alone() {
+    let (_keep, root) = fixture("test-names");
+    let mut platform = opened(&root);
+    let removed = root.join("beta/Cargo.toml");
+    let disk = fs::read_to_string(&removed).unwrap();
+    let dirty = format!("{disk}\n# beta editor edit\n");
+    let removed_tab = source_session(&mut platform, &removed);
+    removed_tab.edit(dirty.as_str().into());
+    let root_tab = source_session(&mut platform, &root.join("Cargo.toml"));
+    root_tab.edit("[workspace]\nresolver = '2'\nmembers = ['alpha']\n".into());
+    platform
+        .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+        .unwrap();
+    settle(
+        &mut platform,
+        "the workspace membership is saved",
+        Duration::from_secs(10),
+        |_| !root_tab.status().dirty,
+    );
+
+    let (header, _) = act(&mut platform, COMMAND_BUILD);
+    assert!(header.contains("succeeded"), "{header}");
+    assert!(
+        workspace(&platform)
+            .project()
+            .unwrap()
+            .unit("beta")
+            .is_none()
+    );
+    assert!(removed_tab.status().dirty);
+    assert_eq!(removed_tab.text().to_string(), dirty);
+    assert_eq!(fs::read_to_string(removed).unwrap(), disk);
+}
+
+#[test]
+fn build_stages_an_invalid_path_dependency_after_saving_the_referring_manifest() {
+    let (_keep, root) = fixture("test-names");
+    let local = root.join("local");
+    let invalid = "[package\n";
+    let corrected = "[package]\nname = 'local'\nversion = '0.1.0'\nedition = '2021'\n";
+    fs::create_dir_all(local.join("src")).unwrap();
+    fs::write(local.join("src/lib.rs"), "").unwrap();
+    fs::write(local.join("Cargo.toml"), invalid).unwrap();
+    let mut platform = opened(&root);
+    let local_tab = source_session(&mut platform, &local.join("Cargo.toml"));
+    local_tab.edit(corrected.into());
+    let alpha = root.join("alpha/Cargo.toml");
+    let original = fs::read_to_string(&alpha).unwrap();
+    let changed = format!(
+        "{original}\n[target.'cfg(unix)'.dependencies]\nlocal = {{ path = '../local' }}\n",
+    );
+    let alpha_tab = source_session(&mut platform, &alpha);
+    alpha_tab.edit(changed.as_str().into());
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal(COMMAND_BUILD), None)
+        .unwrap();
+    let question = launch_question(&mut platform);
+    assert_eq!(question.question().kind, "save-manifests-before-launch");
+    assert!(question.question().detail.contains("alpha/Cargo.toml"));
+    assert!(!question.question().detail.contains("local/Cargo.toml"));
+    platform.answer_confirmation(&question, true);
+    let question = launch_question(&mut platform);
+    assert_eq!(question.question().kind, "save-manifests-before-launch");
+    assert!(question.question().detail.contains("local/Cargo.toml"));
+    assert_eq!(
+        fs::read_to_string(local.join("Cargo.toml")).unwrap(),
+        invalid
+    );
+    assert!(!task_started_after(&platform, mark));
+    platform.answer_confirmation(&question, true);
+    settle(
+        &mut platform,
+        "Build includes the corrected path dependency",
+        Duration::from_secs(60),
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "task.finished" && event.detail.contains("succeeded"))
+        },
+    );
+    assert!(
+        workspace(&platform)
+            .project()
+            .unwrap()
+            .unit("local")
+            .is_some()
+    );
+    assert_eq!(
+        fs::read_to_string(local.join("Cargo.toml")).unwrap(),
+        corrected
+    );
+
+    let local_edit = format!("{corrected}\n# keep this edit unsaved\n");
+    local_tab.edit(local_edit.as_str().into());
+    alpha_tab.edit(original.as_str().into());
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal(COMMAND_BUILD), None)
+        .unwrap();
+    let question = launch_question(&mut platform);
+    assert_eq!(question.question().kind, "save-manifests-before-launch");
+    assert!(question.question().detail.contains("alpha/Cargo.toml"));
+    assert!(!question.question().detail.contains("local/Cargo.toml"));
+    assert!(!task_started_after(&platform, mark));
+    platform.answer_confirmation(&question, true);
+    wait_for_build(&mut platform, mark);
+    assert!(
+        workspace(&platform)
+            .project()
+            .unwrap()
+            .unit("local")
+            .is_none()
+    );
+    assert_eq!(
+        fs::read_to_string(local.join("Cargo.toml")).unwrap(),
+        corrected
+    );
+    assert!(local_tab.status().dirty);
+    assert_eq!(local_tab.text().to_string(), local_edit);
+}
+
+fn wait_for_build(platform: &mut Platform, mark: u64) {
+    settle(
+        platform,
+        "Build succeeds",
+        Duration::from_secs(60),
+        |platform| {
+            platform.shell().trace().since(mark).iter().any(|event| {
+                assert_ne!(event.kind, "launch.blocked", "{}", event.detail);
+                event.kind == "task.finished" && event.detail.contains("succeeded")
+            })
+        },
+    );
+}
+
+#[test]
+fn build_offers_a_dirty_root_before_checking_saved_member_and_exclusion_patterns() {
+    for invalid in [
+        "[workspace]\nresolver = '2'\nmembers = ['crates/[']\n",
+        "[workspace]\nresolver = '2'\nmembers = ['alpha', 'beta']\nexclude = ['crates/[']\n",
+    ] {
+        let (_keep, root) = fixture("test-names");
+        let path = root.join("Cargo.toml");
+        let valid = fs::read_to_string(&path).unwrap();
+        let mut platform = opened(&root);
+        let root_tab = source_session(&mut platform, &path);
+        root_tab.edit(invalid.into());
+        platform
+            .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+            .unwrap();
+        settle(
+            &mut platform,
+            "the root edit is saved",
+            Duration::from_secs(10),
+            |_| !root_tab.status().dirty,
+        );
+        root_tab.edit(valid.as_str().into());
+        let mark = platform.shell().trace().last_seq();
+        for approve in [false, true] {
+            platform
+                .execute(&CommandId::literal(COMMAND_BUILD), None)
+                .unwrap();
+            let question = launch_question(&mut platform);
+            assert_eq!(question.question().kind, "save-manifests-before-launch");
+            assert!(question.question().detail.ends_with("\nCargo.toml"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+            assert!(!task_started_after(&platform, mark));
+            platform.answer_confirmation(&question, approve);
+        }
+        wait_for_build(&mut platform, mark);
+        assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+    }
+}
+
+#[test]
+fn build_matches_members_through_a_symlink_before_normalizing_parent_components() {
+    let (_keep, root) = fixture("test-names");
+    let mut platform = opened(&root);
+    let physical = root.join("sub/member/Cargo.toml");
+    let selected = root.join("member/Cargo.toml");
+    let unmatched = root.join("member-unmatched/Cargo.toml");
+    let invalid = "[package\n";
+    let valid = "[package]\nname = 'cargo-selected'\nversion = '0.1.0'\nedition = '2021'\n";
+    let physical_disk = "[package]\nname = 'physical'\nversion = '0.1.0'\n";
+    let unmatched_disk = "[package]\nname = 'unmatched'\nversion = '0.1.0'\n";
+    for (path, text) in [
+        (&physical, physical_disk),
+        (&selected, invalid),
+        (&unmatched, unmatched_disk),
+    ] {
+        let src = path.parent().unwrap().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("lib.rs"), "").unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::create_dir(root.join("sub/deep")).unwrap();
+    std::os::unix::fs::symlink("sub/deep", root.join("alias")).unwrap();
+    assert_eq!(
+        root.join("alias/../member/Cargo.toml")
+            .canonicalize()
+            .unwrap(),
+        physical
+    );
+    let physical_tab = source_session(&mut platform, &physical);
+    physical_tab.edit(format!("{physical_disk}# keep unsaved\n").as_str().into());
+    let unmatched_tab = source_session(&mut platform, &unmatched);
+    unmatched_tab.edit(format!("{unmatched_disk}# keep unsaved\n").as_str().into());
+    source_session(&mut platform, &selected).edit(valid.into());
+    let root_tab = source_session(&mut platform, &root.join("Cargo.toml"));
+    root_tab.edit(
+        "[workspace]\nresolver = '2'\nmembers = ['alpha', 'beta', 'alias/../member*']\n".into(),
+    );
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal(COMMAND_BUILD), None)
+        .unwrap();
+    approve_launch(&mut platform, "Cargo.toml");
+    let question = launch_question(&mut platform);
+    assert_eq!(question.question().kind, "save-manifests-before-launch");
+    assert!(question.question().detail.ends_with("\nmember/Cargo.toml"));
+    assert!(!question.question().detail.contains("sub/member"));
+    assert!(!question.question().detail.contains("member-unmatched"));
+    assert_eq!(fs::read_to_string(&selected).unwrap(), invalid);
+    assert!(!task_started_after(&platform, mark));
+    platform.answer_confirmation(&question, true);
+    wait_for_build(&mut platform, mark);
+    let project = workspace(&platform).project().unwrap();
+    assert_eq!(project.unit("cargo-selected").unwrap().manifest, selected);
+    assert!(project.unit("physical").is_none());
+    assert!(project.unit("unmatched").is_none());
+    assert_eq!(fs::read_to_string(&selected).unwrap(), valid);
+    assert_eq!(fs::read_to_string(&physical).unwrap(), physical_disk);
+    assert_eq!(fs::read_to_string(&unmatched).unwrap(), unmatched_disk);
+    assert!(physical_tab.status().dirty && unmatched_tab.status().dirty);
+}
+
+#[test]
+fn build_waits_for_save_as_from_outside_to_a_new_glob_member() {
+    use retrowork_platform::document_file::Destination;
+
+    let (_keep, root) = fixture("test-names");
+    let member = root.join("members/new");
+    let destination = member.join("Cargo.toml");
+    let outside = root.parent().unwrap().join("draft.toml");
+    let invalid = "[package\n";
+    let corrected = "[package]\nname = 'new-member'\nversion = '0.1.0'\nedition = '2021'\n";
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::write(member.join("src/lib.rs"), "").unwrap();
+    fs::write(&destination, invalid).unwrap();
+    fs::write(&outside, "# draft\n").unwrap();
+
+    let discovery_calls = Arc::new(AtomicUsize::new(0));
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(IsolatedCargo {
+            discovery_calls: Some(Arc::clone(&discovery_calls)),
+            ..Default::default()
+        })
+        .build();
+    open_project(&mut platform, &root);
+    let root_tab = source_session(&mut platform, &root.join("Cargo.toml"));
+    root_tab.edit("[workspace]\nresolver = '2'\nmembers = ['alpha', 'beta', 'members/*']\n".into());
+    platform
+        .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+        .unwrap();
+    settle(
+        &mut platform,
+        "the workspace membership is saved",
+        Duration::from_secs(10),
+        |_| !root_tab.status().dirty,
+    );
+
+    let draft = source_session(&mut platform, &outside);
+    draft.edit(corrected.into());
+    let id = platform.shell().active_document().unwrap().id;
+    let inspected = Destination::inspect(&destination).unwrap();
+    let reserved = platform
+        .shell_mut()
+        .reserve_resource(
+            id,
+            destination.display().to_string(),
+            "Cargo.toml".into(),
+            inspected.file_identity(),
+        )
+        .unwrap();
+    let Destination::Existing(replacement) = inspected else {
+        panic!("missing invalid manifest")
+    };
+    let held_write = draft.overwrite(replacement).unwrap();
+    let before = discovery_calls.load(Ordering::Relaxed);
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal(COMMAND_BUILD), None)
+        .unwrap();
+    let question = launch_question(&mut platform);
+    assert_eq!(question.question().kind, "save-manifests-before-launch");
+    assert!(
+        question
+            .question()
+            .detail
+            .contains("members/new/Cargo.toml")
+    );
+    assert!(!question.question().detail.contains("draft.toml"));
+    platform.answer_confirmation(&question, true);
+    assert!(platform.shell().status().contains("Waiting for files"));
+    assert_eq!(discovery_calls.load(Ordering::Relaxed), before);
+    assert!(!task_started_after(&platform, mark));
+    assert_eq!(fs::read_to_string(&destination).unwrap(), invalid);
+
+    let completed = std::thread::spawn(|| held_write.run()).join().unwrap();
+    assert!(completed.succeeded());
+    let written = destination.clone();
+    platform
+        .services()
+        .inbox()
+        .try_post(Box::new(move |cx| {
+            cx.shell.finish_resource_change(reserved, true);
+            drop(completed);
+            cx.shell.document_save_finished(written, true);
+        }))
+        .unwrap();
+    settle(
+        &mut platform,
+        "discovery and Build finish after Save As",
+        Duration::from_secs(60),
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "task.finished" && event.detail.contains("succeeded"))
+        },
+    );
+    assert!(discovery_calls.load(Ordering::Relaxed) > before);
+    assert!(
+        workspace(&platform)
+            .project()
+            .unwrap()
+            .unit("new-member")
+            .is_some()
+    );
+    assert_eq!(fs::read_to_string(destination).unwrap(), corrected);
+    assert_eq!(fs::read_to_string(outside).unwrap(), "# draft\n");
+}
+
+#[test]
+fn moved_manifest_with_no_dirty_old_tab_still_stages_replacement_before_source() {
+    for open_former in [false, true] {
+        let (_keep, root) = fixture("test-names");
+        let manifest = root.join("alpha/Cargo.toml");
+        let former = manifest.with_file_name("former.toml");
+        let replacement = manifest.with_file_name("replacement.toml");
+        let original = fs::read_to_string(&manifest).unwrap();
+        fs::rename(&manifest, &former).unwrap();
+        fs::write(&replacement, &original).unwrap();
+        std::os::unix::fs::symlink(&former, &manifest).unwrap();
+        let outside = root.parent().unwrap().join("external.rs");
+        let old_test = "#[test]\nfn smoke() {}\n";
+        let new_test = "#[test]\nfn smoke() { panic!(\"edited replacement source\"); }\n";
+        fs::write(&outside, old_test).unwrap();
+        let mut platform = opened(&root);
+        select(&mut platform, "target:alpha:test:first");
+        if open_former {
+            assert!(!source_session(&mut platform, &manifest).status().dirty);
+        }
+        fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(&replacement, &manifest).unwrap();
+        let changed =
+            format!("{original}\n[[test]]\nname = \"first\"\npath = \"../../external.rs\"\n");
+        source_session(&mut platform, &replacement).edit(changed.as_str().into());
+        source_session(&mut platform, &outside).edit(new_test.into());
+        let mark = platform.shell().trace().last_seq();
+        platform
+            .execute(&CommandId::literal(COMMAND_TEST), None)
+            .unwrap();
+        let question = launch_question(&mut platform);
+        assert_eq!(question.question().kind, "save-manifests-before-launch");
+        assert!(question.question().detail.contains("alpha/Cargo.toml"));
+        platform.answer_confirmation(&question, true);
+        let question = launch_question(&mut platform);
+        assert_eq!(question.question().kind, "save-before-launch");
+        assert!(question.question().detail.contains("external.rs"));
+        assert_eq!(fs::read_to_string(&outside).unwrap(), old_test);
+        assert_eq!(fs::read_to_string(&replacement).unwrap(), changed);
+        assert!(!task_started_after(&platform, mark));
+        platform.answer_confirmation(&question, true);
+        settle(
+            &mut platform,
+            "the named test finishes",
+            Duration::from_secs(60),
+            |platform| {
+                platform
+                    .shell()
+                    .trace()
+                    .since(mark)
+                    .iter()
+                    .any(|event| event.kind == "task.finished")
+            },
+        );
+        assert!(
+            labels(&platform, VIEW_TESTS)
+                .iter()
+                .any(|label| label.contains("edited replacement source"))
+        );
+        assert_eq!(fs::read_to_string(outside).unwrap(), new_test);
+        assert_eq!(fs::read_to_string(former).unwrap(), original);
+    }
+}
+
+#[test]
+fn moved_named_test_link_stops_the_approved_write_and_refreshes_on_retry() {
+    let (_keep, root) = fixture("test-names");
+    let alias = root.join("alpha/tests/first.rs");
+    let external = root.parent().unwrap();
+    let former = external.join("former.rs");
+    let replacement = external.join("replacement.rs");
+    let old_test = "#[test]\nfn smoke() {}\n";
+    let new_test = "#[test]\nfn smoke() { panic!(\"replacement test ran\"); }\n";
+    fs::write(&former, old_test).unwrap();
+    fs::write(&replacement, old_test).unwrap();
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&former, &alias).unwrap();
+    let mut platform = opened(&root);
+    select(&mut platform, "target:alpha:test:first");
+    let former_tab = source_session(&mut platform, &former);
+    former_tab.edit("// never write the former backing file\n".into());
+    let new_tab = source_session(&mut platform, &replacement);
+    new_tab.edit(new_test.into());
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal(COMMAND_TEST), None)
+        .unwrap();
+    let question = launch_question(&mut platform);
+    assert_eq!(question.question().kind, "save-before-launch");
+    assert!(question.question().detail.contains("alpha/tests/first.rs"));
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+    platform.answer_confirmation(&question, true);
+    settle(
+        &mut platform,
+        "the test link change stops launch",
+        Duration::from_secs(10),
+        |platform| platform.shell().status().contains("no longer points"),
+    );
+    assert!(!task_started_after(&platform, mark));
+    assert_eq!(fs::read_to_string(&former).unwrap(), old_test);
+    assert_eq!(fs::read_to_string(&replacement).unwrap(), old_test);
+    assert!(former_tab.status().dirty);
+
+    assert_eq!(source_session(&mut platform, &alias), new_tab);
+    platform
+        .execute(&CommandId::literal(COMMAND_TEST), None)
+        .unwrap();
+    let question = launch_question(&mut platform);
+    assert!(question.question().detail.contains("alpha/tests/first.rs"));
+    assert!(!task_started_after(&platform, mark));
+    platform.answer_confirmation(&question, true);
+    settle(
+        &mut platform,
+        "the replacement test finishes",
+        Duration::from_secs(60),
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "task.finished")
+        },
+    );
+    assert!(
+        labels(&platform, VIEW_TESTS)
+            .iter()
+            .any(|label| label.contains("replacement test ran"))
+    );
+    assert_eq!(fs::read_to_string(&replacement).unwrap(), new_test);
+    assert_eq!(fs::read_to_string(&former).unwrap(), old_test);
+    assert!(former_tab.status().dirty);
+}
+
+#[test]
+fn build_saves_an_ordinary_module_opened_through_a_workspace_symlink() {
+    let (_keep, root) = fixture("test-names");
+    let (module, alias) = symlinked_module(&root);
+    let mut platform = opened(&root);
+    let session = source_session(&mut platform, &module);
+    let spelling = root.join("alpha/src/../src/helper.rs");
+    let reactivated = source_session(&mut platform, &spelling);
+    assert_eq!(session, reactivated);
+    assert_eq!(platform.shell().documents().len(), 1);
+    session.edit("pub const fn value() -> u32 { 7 }\n".into());
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal(COMMAND_BUILD), None)
+        .unwrap();
+    approve_launch(&mut platform, "alpha/src/helper.rs");
+    settle(
+        &mut platform,
+        "Cargo builds the edited module",
+        Duration::from_secs(60),
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "task.finished" && event.detail.contains("succeeded"))
+        },
+    );
+    assert_eq!(
+        fs::read_to_string(module).unwrap(),
+        "pub const fn value() -> u32 { 7 }\n"
+    );
+    assert!(fs::symlink_metadata(alias).unwrap().is_symlink());
+}
+
+#[test]
+fn retargeted_manifest_leaves_the_former_target_in_another_project_dirty() {
+    for save_first in [false, true] {
+        let (_keep, root) = fixture("test-names");
+        let other = root.parent().unwrap().join("other");
+        fs::create_dir_all(other.join("src")).unwrap();
+        fs::write(
+            other.join("Cargo.toml"),
+            "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        retrowork_projects::config::ProjectConfig::new("other".into(), "cargo".into(), vec![])
+            .create(&other)
+            .unwrap();
+        let former = other.join("src/lib.rs");
+        let original = "#[test]\nfn smoke() { panic!(\"former disk source\"); }\n";
+        fs::write(&former, original).unwrap();
+        let manifest = root.join("alpha/Cargo.toml");
+        let local = fs::read_to_string(&manifest).unwrap();
+        fs::write(
+            &manifest,
+            format!("{local}\n[[test]]\nname = \"first\"\npath = \"../../other/src/lib.rs\"\n"),
+        )
+        .unwrap();
+
+        let mut platform = opened(&other);
+        let former_tab = source_session(&mut platform, &former);
+        former_tab.edit("#[test]\nfn smoke() { panic!(\"former editor source\"); }\n".into());
+        open_project(&mut platform, &root);
+        workspace(&platform)
+            .set_scope(Scope::Target {
+                unit: "alpha".into(),
+                target: "test:first".into(),
+            })
+            .unwrap();
+        let next = root.join("alpha/tests/first.rs");
+        source_session(&mut platform, &next)
+            .edit("#[test]\nfn smoke() { panic!(\"new local source\"); }\n".into());
+        let manifest_tab = source_session(&mut platform, &manifest);
+        manifest_tab.edit(local.as_str().into());
+
+        let mark = platform.shell().trace().last_seq();
+        if save_first {
+            platform
+                .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+                .unwrap();
+            settle(
+                &mut platform,
+                "the manual manifest save finishes",
+                Duration::from_secs(10),
+                |_| !manifest_tab.status().dirty,
+            );
+        }
+        platform
+            .execute(&CommandId::literal(COMMAND_TEST), None)
+            .unwrap();
+        if !save_first {
+            approve_launch(&mut platform, "alpha/Cargo.toml");
+        }
+        let question = launch_question(&mut platform);
+        assert!(question.question().detail.contains("alpha/tests/first.rs"));
+        assert!(!question.question().detail.contains("other/src/lib.rs"));
+        assert!(!task_started_after(&platform, mark));
+        platform.answer_confirmation(&question, true);
+        settle(
+            &mut platform,
+            "Cargo tests the local source",
+            Duration::from_secs(60),
+            |platform| {
+                platform
+                    .shell()
+                    .trace()
+                    .since(mark)
+                    .iter()
+                    .any(|event| event.kind == "task.finished")
+            },
+        );
+        assert!(
+            labels(&platform, VIEW_TESTS)
+                .iter()
+                .any(|label| label.contains("new local source"))
+        );
+        assert!(former_tab.status().dirty);
+        assert_eq!(fs::read_to_string(former).unwrap(), original);
+    }
+}
+
+fn task_started_after(platform: &Platform, mark: u64) -> bool {
+    platform
+        .shell()
+        .trace()
+        .since(mark)
+        .iter()
+        .any(|event| event.kind == "task.started")
+}
+
+#[test]
+fn refreshed_profile_choices_reject_a_removed_profile_before_build() {
+    let (_keep, root) = fixture("workspace");
+    let mut platform = opened(&root);
+    choose(&mut platform, "b/Debug/set/profile/2");
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    assert!(original.contains("[profile.profiling]"));
+    let edited = original.replace("[profile.profiling]", "[profile.replacement]");
+    source_session(&mut platform, &manifest).edit(edited.as_str().into());
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal(COMMAND_BUILD), None)
+        .unwrap();
+    approve_launch(&mut platform, "Cargo.toml");
+    settle(
+        &mut platform,
+        "the removed profile is reported",
+        Duration::from_secs(60),
+        |platform| {
+            platform
+                .shell()
+                .status()
+                .contains("unknown profile `profiling`")
+        },
+    );
+    assert!(!task_started_after(&platform, mark));
+    assert!(
+        labels(&platform, VIEW_CONFIGURATIONS)
+            .iter()
+            .any(|label| label.contains("replacement"))
+    );
+    let repaired = format!("{edited}\n[profile.profiling]\ninherits = \"release\"\n");
+    source_session(&mut platform, &manifest).edit(repaired.as_str().into());
+    platform
+        .execute(&CommandId::literal(COMMAND_BUILD), None)
+        .unwrap();
+    approve_launch(&mut platform, "Cargo.toml");
+    settle(
+        &mut platform,
+        "the restored profile builds",
+        Duration::from_secs(60),
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "task.finished" && event.detail.contains("succeeded"))
+        },
+    );
+}
+
+fn symlinked_module(root: &Path) -> (PathBuf, PathBuf) {
+    let module = root.parent().unwrap().join("shared.rs");
+    fs::write(&module, "pub fn value() -> u32 { 2 }\n").unwrap();
+    let alias = root.join("alpha/src/helper.rs");
+    std::os::unix::fs::symlink(&module, &alias).unwrap();
+    fs::write(
+        root.join("alpha/src/lib.rs"),
+        "mod helper;\npub const VALUE: u32 = helper::value();\n",
+    )
+    .unwrap();
+    (module, alias)
+}
+
+#[test]
+fn build_saves_symlinked_modules_from_session_restore_and_crash_recovery() {
+    use retrowork_platform::StateStore;
+    use retrowork_platform::document_session::SourceEvent;
+
+    for recover_dirty in [false, true] {
+        let (_keep, root) = fixture("test-names");
+        let (module, alias) = symlinked_module(&root);
+        let state = root.parent().unwrap().join("state");
+        let state_file = state.join("state.json");
+        let fixed = "pub const fn value() -> u32 { 7 }\n";
+        let build_platform = || {
+            let builder = cargo_platform();
+            if recover_dirty {
+                builder.recovery_directory(&state).build()
+            } else {
+                builder.state_store(StateStore::new(&state_file)).build()
+            }
+        };
+        let mut first = build_platform();
+        open_project(&mut first, &root);
+        source_session(&mut first, &alias);
+        if recover_dirty {
+            let id = first.shell().active_document().unwrap().id;
+            first
+                .view_event(
+                    &ViewTarget::Document(id),
+                    SourceEvent::Edited(fixed.into()).into(),
+                )
+                .unwrap();
+        }
+        first
+            .persistence()
+            .unwrap()
+            .flush(Duration::from_secs(5))
+            .unwrap();
+        drop(first);
+
+        let mut restored = build_platform();
+        if recover_dirty {
+            assert_eq!(
+                restored.take_recovery_offer().unwrap().documents,
+                [module.display().to_string()]
+            );
+            restored.answer_recovery(true);
+            open_project(&mut restored, &root);
+        }
+        let session = |platform: &Platform| {
+            let tab = platform.shell().active_document()?;
+            platform.document_content(tab.id);
+            tab.provider.session()
+        };
+        settle(
+            &mut restored,
+            "the canonical tab restores without opening its alias",
+            Duration::from_secs(20),
+            |platform| {
+                workspace(platform).project().is_some()
+                    && session(platform)
+                        .is_some_and(|session| !recover_dirty || session.status().dirty)
+            },
+        );
+        let tab = restored.shell().active_document().unwrap();
+        assert_eq!(tab.backing_file(), Some(module.as_path()));
+        assert_eq!(tab.opened_paths().collect::<Vec<_>>(), [alias.as_path()]);
+        if !recover_dirty {
+            session(&restored).unwrap().edit(fixed.into());
+        }
+        let mark = restored.shell().trace().last_seq();
+        restored
+            .execute(&CommandId::literal(COMMAND_BUILD), None)
+            .unwrap();
+        approve_launch(&mut restored, "alpha/src/helper.rs");
+        settle(
+            &mut restored,
+            "Cargo builds from the restored editor revision",
+            Duration::from_secs(60),
+            |platform| {
+                platform.shell().trace().since(mark).iter().any(|event| {
+                    event.kind == "task.finished" && event.detail.contains("succeeded")
+                })
+            },
+        );
+        assert_eq!(fs::read_to_string(&module).unwrap(), fixed);
+    }
+}
+
+#[test]
+fn clean_build_skips_membership_and_stop_bounds_dirty_launch_scans() {
+    let (_keep, root) = fixture("test-names");
+    let (entered, started) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (finished, completion) = std::sync::mpsc::channel();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(IsolatedCargo {
+            held_scan: Some(Arc::new(HeldScan {
+                entered,
+                finished,
+                release: std::sync::Mutex::new(held),
+            })),
+            ..Default::default()
+        })
+        .build();
+    open_project(&mut platform, &root);
+    let source = source_session(&mut platform, &root.join("alpha/src/lib.rs"));
+    let (header, _) = act(&mut platform, COMMAND_BUILD);
+    assert!(header.contains("succeeded"), "{header}");
+
+    source.edit("// pending change".into());
+    let mark = platform.shell().trace().last_seq();
+    let build = CommandId::literal(COMMAND_BUILD);
+    platform.execute(&build, None).unwrap();
+    let token = started.recv_timeout(Duration::from_secs(10)).unwrap();
+    platform
+        .execute(&CommandId::literal(COMMAND_STOP), None)
+        .unwrap();
+    assert!(token.is_cancelled());
+    for _ in 0..3 {
+        let error = platform.execute(&build, None).unwrap_err();
+        assert!(error.to_string().contains("check is stopping"), "{error}");
+    }
+    release.send(()).unwrap();
+    assert_eq!(
+        completion.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Err("Workspace manifest scan stopped".into())
+    );
+    platform.pump();
+    assert!(source.status().dirty);
+    assert!(!task_started_after(&platform, mark));
+}
+
+#[test]
+fn moving_an_in_workspace_module_link_after_consent_is_requested_blocks_the_write() {
+    let (_keep, root) = fixture("test-names");
+    let former = root.join("alpha/src/former.rs");
+    let replacement = root.join("alpha/src/new.rs");
+    let alias = root.join("alpha/src/helper.rs");
+    fs::write(&former, "// former").unwrap();
+    fs::write(&replacement, "// replacement").unwrap();
+    std::os::unix::fs::symlink(&former, &alias).unwrap();
+    let mut platform = opened(&root);
+    let source = source_session(&mut platform, &alias);
+    source.edit("// edited".into());
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal(COMMAND_BUILD), None)
+        .unwrap();
+    let confirmation = launch_question(&mut platform);
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+    platform.answer_confirmation(&confirmation, true);
+    settle(
+        &mut platform,
+        "the moved module blocks the save",
+        Duration::from_secs(10),
+        |platform| platform.shell().status().contains("no longer points"),
+    );
+    assert!(source.status().dirty);
+    assert!(!task_started_after(&platform, mark));
+    assert_eq!(fs::read_to_string(former).unwrap(), "// former");
+    assert_eq!(fs::read_to_string(replacement).unwrap(), "// replacement");
+}
+
+#[test]
+fn retargeted_symlink_cannot_authorize_writing_the_old_backing_file() {
+    for before_consent in [true, false] {
+        let (_keep, root) = fixture("test-names");
+        let (module, alias) = symlinked_module(&root);
+        let replacement = module.with_file_name("new.rs");
+        fs::write(&replacement, "pub const fn value() -> u32 { 9 }\n").unwrap();
+        let mut platform = opened(&root);
+        let source = source_session(&mut platform, &alias);
+        source.edit("pub const fn value() -> u32 { 7 }\n".into());
+        let retarget = || {
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        };
+        if before_consent {
+            retarget();
+        }
+        let mark = platform.shell().trace().last_seq();
+        platform
+            .execute(&CommandId::literal(COMMAND_BUILD), None)
+            .unwrap();
+        if !before_consent {
+            let confirmation = launch_question(&mut platform);
+            retarget();
+            platform.answer_confirmation(&confirmation, true);
+        }
+        settle(
+            &mut platform,
+            "the retargeted alias is reported",
+            Duration::from_secs(10),
+            |platform| platform.shell().status().contains("no longer points"),
+        );
+        assert!(!task_started_after(&platform, mark));
+        assert!(source.status().dirty);
+        assert_eq!(
+            fs::read_to_string(&module).unwrap(),
+            "pub fn value() -> u32 { 2 }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&replacement).unwrap(),
+            "pub const fn value() -> u32 { 9 }\n"
+        );
+        let new_tab = source_session(&mut platform, &alias);
+        assert_ne!(source, new_tab);
+        let (header, _) = act(&mut platform, COMMAND_BUILD);
+        assert!(header.contains("succeeded"), "{header}");
+        assert!(source.status().dirty);
+        assert_eq!(
+            fs::read_to_string(&module).unwrap(),
+            "pub fn value() -> u32 { 2 }\n"
+        );
+    }
+}
+
+#[test]
+fn build_offers_the_corrected_manifest_when_discovery_on_disk_would_fail() {
+    let (_keep, root) = fixture("test-names");
+    let manifest = root.join("Cargo.toml");
+    let valid = fs::read_to_string(&manifest).unwrap();
+    let invalid = "[workspace\n";
+    let mut platform = opened(&root);
+    let tab = source_session(&mut platform, &manifest);
+    tab.edit(invalid.into());
+    platform
+        .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+        .unwrap();
+    settle(
+        &mut platform,
+        "the invalid manifest is saved",
+        Duration::from_secs(10),
+        |_| !tab.status().dirty,
+    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), invalid);
+    tab.edit(valid.as_str().into());
+
+    let build = |platform: &mut Platform| {
+        platform
+            .execute(&CommandId::literal(COMMAND_BUILD), None)
+            .unwrap()
+    };
+    let mark = platform.shell().trace().last_seq();
+    build(&mut platform);
+    let question = launch_question(&mut platform);
+    assert_eq!(question.question().kind, "save-manifests-before-launch");
+    platform.answer_confirmation(&question, false);
+    assert!(tab.status().dirty);
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), invalid);
+    assert!(!task_started_after(&platform, mark));
+
+    build(&mut platform);
+    approve_launch(&mut platform, "Cargo.toml");
+    settle(
+        &mut platform,
+        "Build runs using the corrected manifest",
+        Duration::from_secs(60),
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "task.finished" && event.detail.contains("succeeded"))
+        },
+    );
+    assert!(task_started_after(&platform, mark));
+    assert_eq!(fs::read_to_string(manifest).unwrap(), valid);
 }

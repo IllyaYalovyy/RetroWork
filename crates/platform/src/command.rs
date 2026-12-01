@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::{
     id::{CommandId, ModuleId},
     services::ServiceAccess,
-    shell::Shell,
+    shell::{Question, Shell},
 };
 
 /// A registered command, without its handler.
@@ -28,6 +28,16 @@ pub struct CommandContext<'a> {
 }
 
 impl CommandContext<'_> {
+    /// Runs an action after explicit consent with this command's service access.
+    pub fn confirm_action(
+        &mut self,
+        question: Question,
+        action: impl FnOnce(&mut CommandContext<'_>) -> Result<(), CommandError> + 'static,
+    ) -> Result<(), String> {
+        self.shell
+            .confirm_action(self.services.owner().cloned(), question, action)
+    }
+
     /// Reads a required string argument.
     pub fn string_arg(&self, name: &str) -> Result<&str, CommandError> {
         self.args

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    CommandContext, CommandError,
     contribution::ViewLocation,
     document_file::FileIdentity,
     id::{CommandId, DocumentKind, ModuleId, ViewId},
@@ -27,8 +28,7 @@ pub(crate) const DETACHED_RESOURCE_PREFIX: &str = "retrowork:detached:";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DocumentId(pub(crate) u64);
 
-/// The wording of a yes-or-no question asked before something is lost. The
-/// front end refuses it unless the user explicitly chooses to agree.
+/// The wording of a question that requires explicit consent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
     /// Names the question in control ids and the trace, such as `discard`.
@@ -39,17 +39,17 @@ pub struct Question {
     pub agree: &'static str,
 }
 
-/// One question about one document, for the front end to put to the user.
+/// One question for the front end to put to the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confirmation {
     sequence: u64,
-    document: DocumentId,
+    document: Option<DocumentId>,
     question: Question,
 }
 
 impl Confirmation {
-    /// The document the question is about.
-    pub fn document(&self) -> DocumentId {
+    /// The document the question is about, if it is tied to one tab.
+    pub fn document(&self) -> Option<DocumentId> {
         self.document
     }
 
@@ -59,6 +59,8 @@ impl Confirmation {
     }
 }
 
+type ConfirmedAction = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<(), CommandError>>;
+
 /// Work authorized by agreeing; only the platform retains its payload.
 enum Consent {
     /// Close a document and lose the edits of one revision.
@@ -67,6 +69,8 @@ enum Consent {
     Discard { event: ViewEvent, revision: u64 },
     /// Deliver an event that a module asked about.
     Event(ViewEvent),
+    /// Run the agreed action even when it concerns several tabs.
+    Action(Option<ModuleId>, ConfirmedAction),
 }
 
 /// A document open in the centre area.
@@ -79,9 +83,31 @@ pub struct Document {
     pub provider: Rc<dyn ViewProvider>,
     pub owner: ModuleId,
     pub(crate) backing_file: Option<PathBuf>,
+    pub(crate) opened_paths: BTreeSet<PathBuf>,
 }
 
 impl Document {
+    const MAX_OPEN_PATHS: usize = 16;
+
+    fn accepts_open_path(&self, path: &Path, key: &str) -> bool {
+        self.resource == key
+            && self
+                .backing_file
+                .as_deref()
+                .is_some_and(|backing| backing != path)
+            && (self.opened_paths.len() < Self::MAX_OPEN_PATHS || self.opened_paths.contains(path))
+            && path.is_absolute()
+            && path.as_os_str().len() <= 4096
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+    }
+
+    /// Other paths used to open this file, including paths through symlinks.
+    pub fn opened_paths(&self) -> impl Iterator<Item = &Path> {
+        self.opened_paths.iter().map(PathBuf::as_path)
+    }
+
     /// The normalized path recorded for this tab, if it has a backing file.
     pub fn backing_file(&self) -> Option<&Path> {
         self.backing_file.as_deref()
@@ -91,7 +117,12 @@ impl Document {
 /// Something a handler asks the platform to do once the handler has returned.
 /// Deferring keeps handlers from re-entering the platform.
 pub(crate) enum ShellRequest {
-    DocumentSaved(PathBuf),
+    DocumentSaveFinished {
+        path: PathBuf,
+        aliases: Vec<PathBuf>,
+        succeeded: bool,
+    },
+    ConfirmedAction(Option<ModuleId>, ConfirmedAction),
     DocumentEvent {
         document: DocumentId,
         event: ViewEvent,
@@ -332,7 +363,34 @@ impl Default for Shell {
 impl Shell {
     /// Announces a successful write to observers after the handler returns.
     pub fn document_saved(&mut self, path: PathBuf) {
-        self.requests.push_back(ShellRequest::DocumentSaved(path));
+        self.document_save_finished(path, true);
+    }
+
+    /// Announces a write attempt after the document can collect its result.
+    pub fn document_save_finished(&mut self, path: PathBuf, succeeded: bool) {
+        self.document_save_finished_with_aliases(path, Vec::new(), succeeded);
+    }
+
+    /// Announces a save with aliases the writer verified against the destination.
+    pub fn document_save_finished_with_aliases(
+        &mut self,
+        path: PathBuf,
+        aliases: Vec<PathBuf>,
+        succeeded: bool,
+    ) {
+        self.trace.record(
+            if succeeded {
+                "document.saved"
+            } else {
+                "document.save-failed"
+            },
+            path.display().to_string(),
+        );
+        self.requests.push_back(ShellRequest::DocumentSaveFinished {
+            path,
+            aliases,
+            succeeded,
+        });
     }
 
     /// Requests a directory picker; confirmation invokes the command with a `directory` argument.
@@ -471,6 +529,11 @@ impl Shell {
         }
     }
 
+    /// The file a document is saving under a new name, until publication finishes.
+    pub fn pending_save_path(&self, id: DocumentId) -> Option<&Path> {
+        self.resource_changes.get(&id)?.backing_file.as_deref()
+    }
+
     pub(crate) fn publish_document_resource(&mut self, id: DocumentId, path: &Path, exists: bool) {
         let resource = path.to_string_lossy().into_owned();
         let title = path.file_name().map_or_else(
@@ -496,6 +559,9 @@ impl Shell {
         if let Some(index) = self.document_index(id) {
             self.documents[index].resource = resource;
             self.documents[index].title = title;
+            if self.documents[index].backing_file != backing_file {
+                self.documents[index].opened_paths.clear();
+            }
             self.documents[index].backing_file = backing_file;
             self.trace.record(
                 "document.retargeted",
@@ -553,11 +619,14 @@ impl Shell {
 
     /// Finds an open document by identity, independent of tab position.
     pub fn document(&self, id: DocumentId) -> Option<&Document> {
-        self.documents.iter().find(|document| document.id == id)
+        self.document_index(id).map(|index| &self.documents[index])
     }
 
     pub(crate) fn document_index(&self, id: DocumentId) -> Option<usize> {
-        self.documents.iter().position(|document| document.id == id)
+        // Tabs are appended in document ID order and may be removed.
+        self.documents
+            .binary_search_by_key(&id, |document| document.id)
+            .ok()
     }
 
     /// Index of the active document in [`Self::documents`].
@@ -645,14 +714,31 @@ impl Shell {
         event: ViewEvent,
     ) -> Result<(), String> {
         self.document(document).ok_or("Document is closed")?;
-        if self
-            .consent
-            .as_ref()
-            .is_some_and(|(asked, _)| self.document(asked.document).is_some())
-        {
+        self.check_question()?;
+        self.ask(Some(document), question, Consent::Event(event));
+        Ok(())
+    }
+
+    /// Runs an action only if the user agrees to a question independent of any tab.
+    pub(crate) fn confirm_action(
+        &mut self,
+        owner: Option<ModuleId>,
+        question: Question,
+        action: impl FnOnce(&mut CommandContext<'_>) -> Result<(), CommandError> + 'static,
+    ) -> Result<(), String> {
+        self.check_question()?;
+        self.ask(None, question, Consent::Action(owner, Box::new(action)));
+        Ok(())
+    }
+
+    fn check_question(&self) -> Result<(), String> {
+        if self.consent.as_ref().is_some_and(|(asked, _)| {
+            asked
+                .document
+                .is_none_or(|document| self.document(document).is_some())
+        }) {
             return Err("Answer the open question first".into());
         }
-        self.ask(document, question, Consent::Event(event));
         Ok(())
     }
 
@@ -674,12 +760,12 @@ impl Shell {
                     .into(),
                 agree: "Discard",
             };
-            self.ask(document.id, question, consent(*revision));
+            self.ask(Some(document.id), question, consent(*revision));
         }
     }
 
     /// Queues a newly numbered question and keeps what agreeing would authorize.
-    fn ask(&mut self, document: DocumentId, question: Question, consent: Consent) {
+    fn ask(&mut self, document: Option<DocumentId>, question: Question, consent: Consent) {
         self.next_request_sequence = self
             .next_request_sequence
             .checked_add(1)
@@ -709,7 +795,15 @@ impl Shell {
             self.set_status(format!("{} cancelled", confirmation.question.agree));
             return;
         }
-        let Some(index) = self.document_index(confirmation.document) else {
+        if let Consent::Action(owner, action) = consent {
+            self.requests
+                .push_back(ShellRequest::ConfirmedAction(owner, action));
+            return;
+        }
+        let Some(document) = confirmation.document else {
+            return;
+        };
+        let Some(index) = self.document_index(document) else {
             return;
         };
         if let Consent::Close { revision, .. } | Consent::Discard { revision, .. } = &consent
@@ -728,6 +822,7 @@ impl Shell {
                 Consent::Close { .. } => "document.discarded",
                 Consent::Discard { .. } => "document.discard-approved",
                 Consent::Event(_) => "document.confirmed",
+                Consent::Action(..) => unreachable!(),
             },
             self.documents[index].resource.clone(),
         );
@@ -739,11 +834,10 @@ impl Shell {
                 }
             }
             Consent::Discard { event, .. } | Consent::Event(event) => {
-                self.requests.push_back(ShellRequest::DocumentEvent {
-                    document: confirmation.document,
-                    event,
-                });
+                self.requests
+                    .push_back(ShellRequest::DocumentEvent { document, event });
             }
+            Consent::Action(..) => unreachable!(),
         }
     }
 
@@ -756,6 +850,34 @@ impl Shell {
                         .get(&document.id)
                         .is_some_and(|change| change.resource == resource))
         })
+    }
+
+    /// Restores candidate aliases without opening them as document resources.
+    pub(crate) fn restore_open_paths(&mut self, index: usize, paths: &[String], key: &str) {
+        let document = &mut self.documents[index];
+        for path in paths
+            .iter()
+            .take(Document::MAX_OPEN_PATHS)
+            .map(PathBuf::from)
+        {
+            if document.accepts_open_path(&path, key) {
+                document.opened_paths.insert(path);
+            }
+        }
+    }
+
+    pub(crate) fn remember_open_path(&mut self, index: usize, path: Option<PathBuf>, key: &str) {
+        let Some(path) = path.filter(|path| self.documents[index].accepts_open_path(path, key))
+        else {
+            return;
+        };
+        // A live open resolved this path. It no longer belongs to a different tab.
+        for (other, document) in self.documents.iter_mut().enumerate() {
+            if other != index {
+                document.opened_paths.remove(&path);
+            }
+        }
+        self.documents[index].opened_paths.insert(path);
     }
 
     /// Adds `document` as the last tab without activating it, records
@@ -1007,6 +1129,7 @@ mod tests {
                 provider: Rc::new(Blank),
                 owner: ModuleId::literal("test"),
                 backing_file: None,
+                opened_paths: BTreeSet::new(),
             });
         }
         shell
@@ -1328,7 +1451,7 @@ mod tests {
                 .contains("open question")
         );
         let asked = shell.take_confirmation().unwrap();
-        assert_eq!(asked.document(), first);
+        assert_eq!(asked.document(), Some(first));
         assert_eq!(asked.question(), &question);
         assert!(shell.take_confirmation().is_none());
         shell.answer_confirmation(&asked, false);

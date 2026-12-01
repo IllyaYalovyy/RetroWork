@@ -18,6 +18,7 @@
 
 mod settings;
 mod test_output;
+mod workspace_manifests;
 pub use settings::CargoSettings;
 
 use std::{
@@ -386,6 +387,24 @@ impl ProjectProvider for CargoProvider {
 
     fn detect(&self, directory: &Path) -> bool {
         directory.join("Cargo.toml").is_file()
+    }
+
+    fn affects_discovery(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|name| name == "Cargo.toml")
+    }
+
+    fn workspace_manifest(&self, root: &Path) -> Option<PathBuf> {
+        Some(root.join("Cargo.toml"))
+    }
+
+    fn manifest_candidates(
+        &self,
+        root: &Path,
+        open_paths: &[PathBuf],
+        unsaved_paths: &BTreeSet<PathBuf>,
+        cancellation: &Cancellation,
+    ) -> Result<Option<BTreeSet<PathBuf>>, String> {
+        workspace_manifests::candidates(root, open_paths, unsaved_paths, cancellation)
     }
 
     fn discovery(&self, directory: &Path) -> ProcessSpec {

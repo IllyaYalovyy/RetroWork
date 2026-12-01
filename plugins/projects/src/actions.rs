@@ -27,6 +27,9 @@ impl ProjectWorkspace {
 
     /// Explains why `action` cannot run on `scope` of the active project.
     pub(super) fn available_on(&self, action: &ActionId, scope: &Scope) -> Result<(), String> {
+        if self.preparing.borrow().is_some() {
+            return Err("an action is waiting for files to save; stop it first".into());
+        }
         if self.is_running() {
             return Err("a task is already running; stop it first".into());
         }
@@ -177,33 +180,6 @@ impl ProjectWorkspace {
         self.launch(&ActionId::TEST, launch, cx)
     }
 
-    /// The build configuration `launch` uses, with the environment values of
-    /// this machine, after checking it and the run configuration against
-    /// the project. `None` for projects without build configurations.
-    fn configuration_for(&self, launch: &Launch) -> Result<Option<BuildConfiguration>, String> {
-        let state = self.state.borrow();
-        let session = &state.active;
-        let ProjectSession { project, provider } =
-            (session.current.as_ref()).ok_or("no project is open")?;
-        let configured = &session.configured;
-        let build = match launch.run.as_ref().and_then(|run| run.build.as_deref()) {
-            Some(name) => Some(configured.set.build(name).ok_or_else(|| {
-                format!("the build configuration `{name}` of this run no longer exists")
-            })?),
-            None => configured.active_build(),
-        };
-        if let Some(run) = &launch.run {
-            configured.set.check_run(run, project)?;
-        }
-        let Some(build) = build else {
-            return Ok(None);
-        };
-        configured
-            .set
-            .check_build(build, project, provider.as_deref(), &configured.facts)?;
-        Ok(Some(configured.effective_build(build)))
-    }
-
     /// Plans `action` for `launch` with the build configuration in effect
     /// and starts it. Every action starts here, so all of them use the
     /// active build configuration the same way.
@@ -216,86 +192,163 @@ impl ProjectWorkspace {
         self.reload(cx);
         self.available_on(action, &launch.scope)
             .map_err(CommandError::Failed)?;
-        let result = self.spawn_action(action, &launch, cx);
-        if *action == ActionId::BUILD
-            && let Err(error) = &result
-        {
-            self.state.borrow_mut().active.build_failure = Some((launch, error.to_string()));
-        }
-        result
+        let requested = self.requested_action(action, &launch)?;
+        self.save_before_launch(action.clone(), launch, requested, cx)
     }
 
-    /// Plans and starts an admitted action using the current configuration.
-    fn spawn_action(
+    /// Keeps the failed request for Project Health without replacing task results.
+    fn record_build_failure(&self, action: &ActionId, launch: &Launch, reason: String) {
+        if *action == ActionId::BUILD {
+            self.state.borrow_mut().active.build_failure = Some((launch.clone(), reason));
+        }
+    }
+
+    /// Captures selections without requiring the current manifest to validate them.
+    pub(super) fn requested_action(
         &self,
         action: &ActionId,
         launch: &Launch,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        let build = self
-            .configuration_for(launch)
-            .map_err(CommandError::Failed)?;
-        let (project, provider, directory, mut environment, local, warning, facts) = {
-            let state = self.state.borrow();
-            let session = state
-                .active
-                .current
-                .as_ref()
-                .ok_or_else(|| CommandError::failed("no project is open"))?;
-            let configured = &state.active.configured;
-            let run = launch.run.as_ref();
-            let directory =
-                run.and_then(|run| configured.working_directory(run, &session.project.root));
-            if let Some(directory) = &directory
-                && !directory.is_dir()
-            {
-                return Err(CommandError::Failed(format!(
-                    "run configuration `{}`: working directory {} does not exist",
-                    run.map_or("", |run| run.name.as_str()),
-                    directory.display()
-                )));
-            }
-            let environment = run
-                .map(|run| configured.run_environment(run))
-                .unwrap_or_default();
-            let local = configured.local_names(
-                build.as_ref().map(|build| build.name.as_str()),
-                run.map(|run| run.name.as_str()),
-            );
-            (
-                Arc::clone(&session.project),
-                Arc::clone(session.provider.as_ref().ok_or_else(|| {
-                    CommandError::failed("this project has no build-tool provider")
-                })?),
-                directory,
-                environment,
-                local,
-                configured.error.clone(),
-                configured.facts.clone(),
-            )
-        };
+    ) -> Result<RequestedAction, CommandError> {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let current = session
+            .current
+            .as_ref()
+            .ok_or_else(|| CommandError::failed("no project is open"))?;
+        let provider = current
+            .provider
+            .as_ref()
+            .ok_or_else(|| CommandError::failed("this project has no build-tool provider"))?;
         let definition = provider
             .actions()
             .iter()
             .find(|definition| definition.id == action.as_str())
             .ok_or_else(|| CommandError::failed("provider does not declare this action"))?;
+        let configured = &session.configured;
+        let run = launch.run.as_ref();
+        let build = match run.and_then(|run| run.build.as_deref()) {
+            Some(name) => Some(configured.set.build(name).ok_or_else(|| {
+                CommandError::failed(format!(
+                    "the build configuration `{name}` of this run no longer exists"
+                ))
+            })?),
+            None => configured.active_build(),
+        };
+        Ok(RequestedAction {
+            project: Arc::clone(&current.project),
+            provider: Arc::clone(provider),
+            definition,
+            build: build.map(|build| configured.effective_build(build)),
+            directory: run.and_then(|run| configured.working_directory(run, &current.project.root)),
+            environment: run
+                .map(|run| configured.run_environment(run))
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Checks and starts the request against the current project and provider facts.
+    pub(super) fn start_requested(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+        requested: RequestedAction,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let planned = self
+            .plan_action(action, launch, requested)
+            .inspect_err(|error| {
+                self.record_build_failure(action, launch, error.to_string());
+            })?;
+        self.spawn_action(action, launch, planned, cx)
+    }
+
+    fn plan_action(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+        requested: RequestedAction,
+    ) -> Result<PreparedAction, CommandError> {
+        let state = self.state.borrow();
+        let configured = &state.active.configured;
+        let RequestedAction {
+            project,
+            provider,
+            definition,
+            build,
+            directory,
+            mut environment,
+        } = requested;
+        let run = launch.run.as_ref();
+        if let Some(run) = run {
+            configured
+                .set
+                .check_run(run, &project)
+                .map_err(CommandError::failed)?;
+        }
+        if let Some(build) = &build {
+            configured
+                .set
+                .check_build(build, &project, Some(provider.as_ref()), &configured.facts)
+                .map_err(CommandError::failed)?;
+        }
+        if let Some(directory) = &directory
+            && !directory.is_dir()
+        {
+            return Err(CommandError::Failed(format!(
+                "run configuration `{}`: working directory {} does not exist",
+                run.map_or("", |run| run.name.as_str()),
+                directory.display()
+            )));
+        }
         let request = Request {
             action,
             scope: &launch.scope,
             arguments: &launch.arguments,
             build: build.as_ref(),
             working_directory: directory.as_deref(),
-            facts: &facts,
+            facts: &configured.facts,
         };
         let mut spec = provider
             .plan(&project, &request)
             .map_err(CommandError::Failed)?;
+        let local = configured.local_names(
+            build.as_ref().map(|build| build.name.as_str()),
+            run.map(|run| run.name.as_str()),
+        );
         if let Some(build) = &build {
             let mut variables = build.environment.clone();
             variables.append(&mut environment);
             environment = variables;
         }
         spec.env.extend(environment);
+        Ok(PreparedAction {
+            project,
+            provider,
+            definition,
+            spec,
+            build,
+            local,
+            warning: configured.error.clone(),
+        })
+    }
+
+    /// Starts an admitted action after its editor revisions are on disk.
+    fn spawn_action(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+        prepared: PreparedAction,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let PreparedAction {
+            project,
+            provider,
+            definition,
+            spec,
+            build,
+            local,
+            warning,
+        } = prepared;
         let target = Self::describe(&project, &launch.scope);
         let testing = *action == ActionId::TEST;
         let build_launch = (*action == ActionId::BUILD).then(|| launch.clone());
@@ -325,7 +378,10 @@ impl ProjectWorkspace {
                 }
             }));
         })
-        .map_err(CommandError::Failed)?;
+        .map_err(|reason| {
+            self.record_build_failure(action, launch, reason.clone());
+            CommandError::Failed(reason)
+        })?;
 
         // The session changes only once the process runs, so a tool that
         // cannot start leaves the last results in place. Its events arrive
@@ -458,6 +514,14 @@ impl ProjectWorkspace {
     }
 
     pub(super) fn stop(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        if self.preparing.borrow_mut().take().is_some() {
+            cx.shell
+                .trace_mut()
+                .record("launch.cancelled", "waiting for saves");
+            cx.shell
+                .set_status("Launch cancelled. Writes already requested will finish.");
+            return Ok(());
+        }
         let state = self.state.borrow();
         if let Some(discovery) = &state.pending {
             if !discovery.cancel() {
@@ -520,6 +584,36 @@ impl ProjectWorkspace {
         }
         line
     }
+}
+
+/// The workspace and configuration captured before any save or refresh.
+pub(super) struct RequestedAction {
+    pub(super) project: Arc<Project>,
+    pub(super) provider: Arc<dyn ProjectProvider>,
+    pub(super) definition: &'static ActionDefinition,
+    build: Option<BuildConfiguration>,
+    directory: Option<PathBuf>,
+    environment: BTreeMap<String, String>,
+}
+
+impl RequestedAction {
+    /// Reports whether the effective build or run settings changed while waiting.
+    pub(super) fn same_configuration(&self, other: &Self) -> bool {
+        self.build == other.build
+            && self.directory == other.directory
+            && self.environment == other.environment
+    }
+}
+
+/// The process and reporting context for the scope and configuration the user requested.
+struct PreparedAction {
+    pub(super) project: Arc<Project>,
+    pub(super) provider: Arc<dyn ProjectProvider>,
+    pub(super) definition: &'static ActionDefinition,
+    spec: task::ProcessSpec,
+    pub(super) build: Option<BuildConfiguration>,
+    local: BTreeSet<String>,
+    warning: Option<String>,
 }
 
 /// What a launch runs: its scope, arguments and run configuration.

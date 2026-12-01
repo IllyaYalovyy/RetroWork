@@ -2,9 +2,20 @@
 
 use super::*;
 
+/// Logical workspace paths grouped by canonical backing file.
+pub(super) type PathBindings = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
+
+/// Logical paths grouped by the backing files used during discovery.
+#[derive(Clone, Default)]
+pub(super) struct ProjectPaths {
+    pub manifests: PathBindings,
+    pub targets: PathBindings,
+}
+
 /// Validated project data ready to become a workspace session.
 struct Discovered {
     project: Project,
+    paths: ProjectPaths,
     provider: Option<Arc<dyn ProjectProvider>>,
     navigation: navigation::Navigation,
     configured: configured::Configured,
@@ -54,6 +65,63 @@ fn retry_directory(directory: &Path) -> PathBuf {
 #[cfg(test)]
 pub(super) fn resolve_directory(text: &str) -> Result<PathBuf, String> {
     existing_directory(&absolute_directory(text)?)
+}
+
+/// Queries and validates a provider model with the same limits for open and refresh.
+pub(super) fn discover_project(
+    provider: &dyn ProjectProvider,
+    root: &Path,
+    cancellation: &task::Cancellation,
+) -> Result<(Project, ProjectPaths), String> {
+    let captured = task::capture_with_cancel(
+        &provider.discovery(root),
+        MAX_DISCOVERY_BYTES,
+        DISCOVERY_TIMEOUT,
+        cancellation,
+    )?;
+    let mut project = provider.parse_discovery(root, &captured)?;
+    project.validate(provider.id())?;
+    if project.root != root {
+        return Err(format!(
+            "select the build workspace root: {}",
+            project.root.display()
+        ));
+    }
+    let mut paths = ProjectPaths::default();
+    let workspace_manifest = provider.workspace_manifest(root);
+    for target in project.units.iter_mut().flat_map(|unit| &mut unit.targets) {
+        if let Some(source) = &mut target.source {
+            let backing = retrowork_platform::document_file::identity(source);
+            if workspace_manifest.is_some() || backing != *source {
+                paths
+                    .targets
+                    .entry(backing.clone())
+                    .or_default()
+                    .insert(source.clone());
+            }
+            *source = backing;
+        }
+    }
+    for path in workspace_manifest
+        .into_iter()
+        .chain(project.units.iter().map(|unit| unit.manifest.clone()))
+        .filter(|path| provider.affects_discovery(path))
+    {
+        let backing = retrowork_platform::document_file::identity(&path);
+        paths.manifests.entry(backing).or_default().insert(path);
+    }
+    Ok((project, paths))
+}
+
+/// Collects provider configuration choices with the discovery limits.
+pub(super) fn configuration_facts(
+    provider: &dyn ProjectProvider,
+    project: &Project,
+    cancellation: &task::Cancellation,
+) -> Result<serde_json::Value, String> {
+    provider.configuration_facts(project, &mut |spec| {
+        task::capture_with_cancel(spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT, cancellation)
+    })
 }
 
 impl ProjectWorkspace {
@@ -137,7 +205,7 @@ impl ProjectWorkspace {
                     let plain = configured.as_ref().map_or(matches.is_empty(), |config| {
                         config.provider == "projects.files"
                     });
-                    let (mut project, provider) = if plain {
+                    let (mut project, paths, provider) = if plain {
                         (
                             Project {
                                 provider: "projects.files".into(),
@@ -149,6 +217,7 @@ impl ProjectWorkspace {
                                 root: directory.clone(),
                                 units: Vec::new(),
                             },
+                            ProjectPaths::default(),
                             None,
                         )
                     } else {
@@ -159,21 +228,9 @@ impl ProjectWorkspace {
                             );
                         }
                         let provider = matches.into_iter().next().unwrap();
-                        let captured = task::capture_with_cancel(
-                            &provider.discovery(&directory),
-                            MAX_DISCOVERY_BYTES,
-                            DISCOVERY_TIMEOUT,
-                            &cancellation,
-                        )?;
-                        let project = provider.parse_discovery(&directory, &captured)?;
-                        project.validate(provider.id())?;
-                        if project.root != directory {
-                            return Err(format!(
-                                "select the build workspace root: {}",
-                                project.root.display()
-                            ));
-                        }
-                        (project, Some(provider))
+                        let (project, paths) =
+                            discover_project(provider.as_ref(), &directory, &cancellation)?;
+                        (project, paths, Some(provider))
                     };
                     let config = configured.unwrap_or_else(|| {
                         config::ProjectConfig::new(
@@ -199,14 +256,9 @@ impl ProjectWorkspace {
                     );
                     let navigation = navigation::Navigation::new(&project, &config, suggested);
                     let facts = match &provider {
-                        Some(provider) => provider.configuration_facts(&project, &mut |spec| {
-                            task::capture_with_cancel(
-                                spec,
-                                MAX_DISCOVERY_BYTES,
-                                DISCOVERY_TIMEOUT,
-                                &cancellation,
-                            )
-                        })?,
+                        Some(provider) => {
+                            configuration_facts(provider.as_ref(), &project, &cancellation)?
+                        }
                         None => serde_json::Value::Null,
                     };
                     let text = config::ProjectConfig::read_text(&directory)?;
@@ -220,6 +272,7 @@ impl ProjectWorkspace {
                     );
                     Ok(Discovered {
                         project,
+                        paths,
                         provider,
                         navigation,
                         configured,
@@ -315,6 +368,7 @@ impl ProjectWorkspace {
     ) {
         let Discovered {
             project,
+            paths,
             provider,
             navigation,
             configured,
@@ -363,6 +417,7 @@ impl ProjectWorkspace {
         let next = Session {
             navigation,
             id,
+            paths,
             current: Some(ProjectSession {
                 project: Arc::new(project),
                 provider,

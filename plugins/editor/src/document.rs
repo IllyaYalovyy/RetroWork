@@ -104,6 +104,7 @@ enum Job {
     Save {
         task: Box<SaveTask>,
         path: PathBuf,
+        aliases: Vec<PathBuf>,
         change: Option<ResourceChange>,
         inbox: Inbox,
     },
@@ -408,10 +409,15 @@ impl SourceFactory {
                         Job::Save {
                             task,
                             path,
+                            mut aliases,
                             change,
                             inbox,
                         } => {
                             let completed = (*task).run();
+                            let succeeded = completed.succeeded();
+                            aliases.retain(|alias| {
+                                succeeded && alias.canonicalize().as_ref().ok() == Some(&path)
+                            });
                             let _ = inbox.post_blocking(Box::new(move |cx| {
                                 if let Some(error) = completed.error() {
                                     let message =
@@ -419,7 +425,6 @@ impl SourceFactory {
                                     cx.shell.set_status(&message);
                                     cx.shell.output().append(message, Tone::Error);
                                 }
-                                let succeeded = completed.succeeded();
                                 if succeeded && is_config_file(&path) {
                                     broadcast(IndentationFileSaved, cx);
                                 }
@@ -427,9 +432,8 @@ impl SourceFactory {
                                     cx.shell.finish_resource_change(change, succeeded);
                                 }
                                 drop(completed);
-                                if succeeded {
-                                    cx.shell.document_saved(path);
-                                }
+                                cx.shell
+                                    .document_save_finished_with_aliases(path, aliases, succeeded);
                             }));
                             continue;
                         }
@@ -551,6 +555,18 @@ impl DocumentFactory for SourceFactory {
                 "cannot open {resource}: its resolved path is not valid UTF-8, so it has no document key"
             ))
         })
+    }
+
+    fn open_path(&self, resource: &str) -> Option<PathBuf> {
+        let path = Path::new(resource);
+        if path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            // Resolve the directory as the filesystem sees it and keep the final link.
+            return Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+        }
+        Some(path.to_owned())
     }
 
     fn backing_file(&self, resource: &str) -> Option<PathBuf> {
@@ -932,7 +948,7 @@ impl ViewProvider for SourceDocument {
                         }
                     }
                 }
-                Some(SourceEvent::Save) => {
+                Some(event @ (SourceEvent::Save | SourceEvent::SaveDocument { .. })) => {
                     if let Some(reason) = self.pending.get() {
                         return Err(CommandError::failed(reason));
                     }
@@ -942,13 +958,28 @@ impl ViewProvider for SourceDocument {
                         .as_ref()
                         .ok_or_else(|| CommandError::failed("Source is not loaded"))?;
                     check_workspace_reservation(session, cx.shell)?;
-                    let task = session.save().map_err(CommandError::failed)?;
+                    let mut task = session.save().map_err(CommandError::failed)?;
+                    let path = session.path();
+                    let tab = if let SourceEvent::SaveDocument { document, through } = event {
+                        task.require_aliases(through.clone());
+                        cx.shell.document(*document)
+                    } else {
+                        cx.shell.documents().iter().find(|tab| {
+                            tab.kind.as_str() == DOCUMENT_SOURCE
+                                && tab.backing_file() == Some(path.as_path())
+                        })
+                    };
+                    let aliases = tab
+                        .filter(|tab| tab.backing_file() == Some(path.as_path()))
+                        .map(|tab| tab.opened_paths().map(Path::to_owned).collect())
+                        .unwrap_or_default();
                     self.sender
                         .upgrade()
                         .ok_or_else(|| CommandError::failed("Source worker is closed"))?
                         .try_send(Job::Save {
                             task: Box::new(task),
-                            path: session.path(),
+                            path,
+                            aliases,
                             change: None,
                             inbox: cx.services.inbox(),
                         })
@@ -1365,6 +1396,7 @@ impl SourceDocument {
                 .try_send(Job::Save {
                     task: Box::new(task),
                     path: path.to_owned(),
+                    aliases: Vec::new(),
                     change: Some(change.clone()),
                     inbox: cx.services.inbox(),
                 })

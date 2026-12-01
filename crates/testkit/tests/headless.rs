@@ -10,7 +10,7 @@
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
@@ -43,6 +43,7 @@ struct Headless {
     cx: TestAppContext,
     window: AnyWindowHandle,
     workbench: Entity<Workbench>,
+    files: Option<PathBuf>,
 }
 
 impl Headless {
@@ -67,6 +68,7 @@ impl Headless {
             cx: cx.clone(),
             window,
             workbench,
+            files: None,
         }
     }
 
@@ -105,6 +107,8 @@ impl UiDriver for Headless {
     }
 
     fn trace_since(&mut self, after: u64) -> Outcome<Vec<TraceEvent>> {
+        // The workbench yields between inbox batches until the next frame.
+        self.frame();
         let workbench = self.workbench.clone();
         Ok(self
             .cx
@@ -256,6 +260,11 @@ impl UiDriver for Headless {
             self.frame();
         }
         Ok(())
+    }
+
+    fn read_file(&mut self, path: &str) -> Outcome<String> {
+        let folder = self.files.as_ref().ok_or("no private fixture directory")?;
+        fs::read_to_string(folder.join(path)).map_err(|error| error.to_string())
     }
 
     fn pause(&mut self) {
@@ -2521,12 +2530,22 @@ fn configured_cargo_window(
     folder: &Path,
     configurations: &str,
 ) -> Headless {
+    cargo_fixture_window(cx, folder, "workspace", configurations)
+}
+
+fn cargo_fixture_window(
+    cx: &mut TestAppContext,
+    folder: &Path,
+    name: &str,
+    configurations: &str,
+) -> Headless {
     let fixture = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/projects/workspace"
-    ));
-    let workspace = folder.join("workspace");
-    copy_dir(fixture, &workspace);
+        "/../../fixtures/projects"
+    ))
+    .join(name);
+    let workspace = folder.join("fixtures").join(name);
+    copy_dir(&fixture, &workspace);
     let shared = workspace.join(".retrowork/project.toml");
     let written = fs::read_to_string(&shared).unwrap() + configurations;
     fs::write(&shared, written).unwrap();
@@ -2551,7 +2570,17 @@ fn configured_cargo_window(
         platform.wait(Duration::from_millis(20));
         platform.pump();
     }
-    Headless::launch(cx, platform)
+    let mut driver = Headless::launch(cx, platform);
+    driver.files = Some(folder.to_owned());
+    driver
+}
+
+#[gpui::test]
+fn cargo_tests_the_unsaved_edit_and_reruns_the_repair(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut window = cargo_fixture_window(cx, folder.path(), "test-names", "");
+    scenarios::test_cargo_editor_revisions(&mut Ui::new(&mut window)).unwrap();
 }
 
 /// A run configuration may be named like the id of the built-in "Selected

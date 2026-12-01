@@ -1462,6 +1462,11 @@ fn run_negative_controls(
             "file-finder-live-changes",
         ),
         (
+            scenarios::DROPPED_LAUNCH_CONFIRMATION,
+            Fault::DropPointer,
+            scenarios::CARGO_EDITOR_TEST,
+        ),
+        (
             "dropped-pointer-configuring-cargo",
             Fault::DropPointer,
             "cargo-configuration-and-test-results",
@@ -1550,6 +1555,9 @@ fn run_negative_controls(
                     ui.click("menu.run")?;
                     ui.expect_present("menu.run.rust-project-settings")?;
                 }
+                if scenario == scenarios::CARGO_EDITOR_TEST {
+                    scenarios::request_unsaved_cargo_test(&mut Ui::new(&mut app))?;
+                }
                 let outcome = {
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
@@ -1581,6 +1589,9 @@ fn run_negative_controls(
                             scenarios::edit_workspace_configurations(&mut ui)
                         }
                         (scenarios::RUST_POLICY, _) => scenarios::choose_rust_policy(&mut ui),
+                        (scenarios::CARGO_EDITOR_TEST, _) => {
+                            scenarios::approve_cargo_manifest(&mut ui)
+                        }
                         _ => run(&mut ui),
                     }
                 };
@@ -1620,6 +1631,9 @@ fn run_negative_controls(
                         }
                         "dropped-pointer-opening-rust-policy" => {
                             "trace has no `ui.activate menu.run.rust-project-settings`"
+                        }
+                        scenarios::DROPPED_LAUNCH_CONFIRMATION => {
+                            "timed out waiting for `dialog.save-manifests-before-launch.confirm`"
                         }
                         _ => "",
                     };

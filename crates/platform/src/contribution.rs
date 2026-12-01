@@ -172,6 +172,11 @@ pub trait DocumentFactory {
         Ok(resource.to_owned())
     }
 
+    /// The file path in the original request, before identity resolution, if any.
+    fn open_path(&self, _resource: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// The normalized backing file of the identified resource, if any.
     /// The platform uses it to protect the file during Save As across document kinds.
     /// This runs before opening the document and may read filesystem metadata.
@@ -258,6 +263,20 @@ pub trait DocumentObserver {
 
     /// Receives a successful save after the saved path and baseline are installed.
     fn document_saved(&self, _path: &std::path::Path, _cx: &mut CommandContext<'_>) {}
+
+    /// Receives a save result on the UI thread. On success, `aliases` are the
+    /// paths the writer verified to name the same backing file.
+    fn document_save_finished(
+        &self,
+        path: &std::path::Path,
+        _aliases: &[std::path::PathBuf],
+        succeeded: bool,
+        cx: &mut CommandContext<'_>,
+    ) {
+        if succeeded {
+            self.document_saved(path, cx);
+        }
+    }
 }
 
 /// A validated key chord in canonical form, e.g. `ctrl-shift-s` or `f5`.

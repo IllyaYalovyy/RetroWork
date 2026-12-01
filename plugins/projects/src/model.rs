@@ -274,6 +274,29 @@ pub trait ProjectProvider: Send + Sync {
     /// it only looks at files.
     fn detect(&self, directory: &Path) -> bool;
 
+    /// Whether writing this file can change project discovery.
+    fn affects_discovery(&self, _path: &Path) -> bool {
+        false
+    }
+
+    /// The workspace-level manifest, including for workspaces without a root unit.
+    fn workspace_manifest(&self, _root: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    /// Reads saved workspace membership to find manifests eligible before discovery.
+    /// Runs on a worker. Returns no membership for an unreadable root so the
+    /// user can still correct it in the editor. Errors stop launch preparation.
+    fn manifest_candidates(
+        &self,
+        _root: &Path,
+        _open_paths: &[PathBuf],
+        _unsaved_paths: &std::collections::BTreeSet<PathBuf>,
+        _cancellation: &retrowork_platform::task::Cancellation,
+    ) -> Result<Option<std::collections::BTreeSet<PathBuf>>, String> {
+        Ok(None)
+    }
+
     /// The tool invocation that describes the project in `directory`.
     fn discovery(&self, directory: &Path) -> ProcessSpec;
 

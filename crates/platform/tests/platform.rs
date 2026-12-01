@@ -1561,3 +1561,46 @@ fn choosing_commands_list_their_values_and_dialog_views_open_and_close() {
     assert_eq!(ViewLocation::parse("dialog"), None);
     assert_eq!(platform.persisted_state().active_views.get("dialog"), None);
 }
+
+#[test]
+fn confirmed_action_and_its_completion_retain_the_command_owner() {
+    let mut platform = Platform::builder()
+        .module(module("visible", &[], |cx| cx.provide(Rc::new(42_u32))))
+        .module(module("private", &[], |cx| cx.provide(Rc::new(23_u64))))
+        .module(module("requester", &["visible"], |cx| {
+            cx.command(command("requester.confirm"), "Confirm", |cx| {
+                cx.confirm_action(
+                    retrowork_platform::Question {
+                        kind: "test-consent",
+                        title: "Continue?".into(),
+                        detail: "Run the confirmed command".into(),
+                        agree: "Continue",
+                    },
+                    |cx| {
+                        assert_eq!(cx.services.get::<u32>().as_deref(), Some(&42));
+                        assert!(cx.services.get::<u64>().is_none());
+                        cx.services
+                            .inbox()
+                            .try_post(Box::new(|cx| {
+                                assert_eq!(cx.services.get::<u32>().as_deref(), Some(&42));
+                                assert!(cx.services.get::<u64>().is_none());
+                                cx.shell.set_status("Confirmed completion");
+                            }))
+                            .expect("queue the completion");
+                        cx.shell.set_status("Confirmed action");
+                        Ok(())
+                    },
+                )
+                .map_err(CommandError::failed)
+            })
+        }))
+        .build();
+    platform
+        .execute(&command("requester.confirm"), None)
+        .unwrap();
+    let confirmation = platform.shell_mut().take_confirmation().unwrap();
+    platform.answer_confirmation(&confirmation, true);
+    assert_eq!(platform.shell().status(), "Confirmed action");
+    platform.pump();
+    assert_eq!(platform.shell().status(), "Confirmed completion");
+}

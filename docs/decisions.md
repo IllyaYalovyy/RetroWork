@@ -432,6 +432,19 @@ field rather than a form. File reads and writes are bounded to 64 KiB and
 happen on the UI thread. Ninja has no build settings, so its projects have no
 configurations.
 
+## Cargo launch manifest selection
+
+Cargo launch preparation uses the existing TOML parser and the `glob`
+crate already in the lockfile to expand workspace member patterns. This
+lets the IDE offer to save an open member manifest before
+running Cargo metadata, which requires every member manifest to parse.
+The worker expands declared patterns before normalizing matched paths,
+as Cargo does, and applies Cargo's literal directory exclusions. It checks
+open and pending document paths and follows saved in-workspace path
+dependencies until it reaches a manifest with unsaved edits or a write in
+progress. Saving those manifests allows the next pass to use the updated
+dependencies. Manifest reads and retained paths are bounded.
+
 ## Cargo workspace roots for Rust analysis
 
 The Cargo adapter uses the existing Cargo executable with

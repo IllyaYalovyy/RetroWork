@@ -5977,6 +5977,7 @@ dependencies = [
 name = "retrowork-cargo"
 version = "0.1.0"
 dependencies = [
+ "glob",
  "retrowork-editor",
  "retrowork-platform",
  "retrowork-projects",

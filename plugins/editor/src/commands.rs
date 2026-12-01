@@ -23,7 +23,15 @@ use std::path::Path;
 /// Saves the target document on its worker.
 pub(crate) fn save(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     let (document, _) = save_target(cx.shell, cx.args).map_err(CommandError::failed)?;
-    deliver(document, SourceEvent::Save.into(), cx)
+    deliver(
+        document,
+        SourceEvent::SaveDocument {
+            document,
+            through: Vec::new(),
+        }
+        .into(),
+        cx,
+    )
 }
 
 /// Hands `event` to an open document that [`save_target`] has just validated.
@@ -121,11 +129,21 @@ pub(crate) fn can_save_all(shell: &Shell) -> Result<(), String> {
 /// Admission failures are reported individually; accepted writes finish asynchronously.
 pub(crate) fn save_all(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     let sources: Vec<_> = pending_sources(cx.shell)
-        .map(|document| (document.resource.clone(), document.provider.clone()))
+        .map(|document| {
+            (
+                document.id,
+                document.resource.clone(),
+                document.provider.clone(),
+            )
+        })
         .collect();
     let mut rejected = false;
-    for (resource, provider) in sources {
-        if let Err(error) = provider.handle(SourceEvent::Save.into(), cx) {
+    for (document, resource, provider) in sources {
+        let event = SourceEvent::SaveDocument {
+            document,
+            through: Vec::new(),
+        };
+        if let Err(error) = provider.handle(event.into(), cx) {
             rejected = true;
             cx.shell
                 .output()
