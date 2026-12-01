@@ -239,6 +239,7 @@ impl<'a> ActivationContext<'a> {
                 availability: definition.availability,
                 choices: definition.choices,
                 requires_arguments: definition.requires_arguments,
+                hide_when_unavailable: definition.hide_when_unavailable,
             },
         );
         Ok(())

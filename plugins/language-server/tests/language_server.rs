@@ -45,6 +45,7 @@ fn fake_root(file: &Path) -> Option<PathBuf> {
 
 /// An adapter that registers the fake server for `.fake` files.
 struct FakeAdapter {
+    name: &'static str,
     program: String,
     args: Vec<String>,
     start_timeout: Duration,
@@ -63,7 +64,7 @@ impl Module for FakeAdapter {
         servers.register(
             cx,
             ServerSpec {
-                name: "fake".into(),
+                name: self.name.into(),
                 language_id: "fake".into(),
                 extensions: vec!["fake".into()],
                 program: self.program.clone(),
@@ -150,6 +151,7 @@ impl Project {
         let mut args = vec!["--log".to_owned(), self.log().display().to_string()];
         args.extend(flags.iter().map(|flag| (*flag).to_owned()));
         FakeAdapter {
+            name: "fake",
             program: program.into(),
             args,
             start_timeout,
@@ -292,6 +294,527 @@ fn edit(platform: &mut Platform, id: DocumentId, text: &str) {
             SourceEvent::Edited(text.into()).into(),
         )
         .unwrap();
+}
+
+#[test]
+fn formatting_uses_utf16_and_replaces_the_buffer_once() {
+    use retrowork_language_server::{
+        COMMAND_FORMAT_DOCUMENT, COMMAND_FORMAT_SELECTION, COMMAND_ORGANIZE_IMPORTS,
+    };
+
+    let project = Project::new();
+    let file = project.file("main.fake");
+    let source = "🚀  let value=1;\nnext()";
+    fs::write(&file, source).unwrap();
+    let uri = project.uri("main.fake");
+    let uri = uri.as_str();
+    let insert = |at, new_text| json!({ "range": columns(at, at), "newText": new_text });
+    let answers = json!({
+        "organizeImports": true,
+        "textDocument/formatting": [
+            insert(13, " "),
+            insert(14, " ")
+        ],
+        "textDocument/rangeFormatting": [
+            { "range": columns(2, 4), "newText": " " }
+        ],
+        "textDocument/codeAction": [
+            { "title": "A different action", "kind": "quickfix",
+                "edit": { "changes": { uri: [insert(0, "wrong")] } } },
+            { "title": "Organize imports", "kind": "source.organizeImports",
+                "edit": { "changes": { uri: [insert(0, "imports\n")] } } }
+        ]
+    });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+    let session = session(&platform, id).unwrap();
+    session.set_cursor(TextPoint::new(1, 9));
+    run_until(
+        &mut platform,
+        COMMAND_FORMAT_DOCUMENT,
+        "Formatting complete",
+    );
+    assert_eq!(session.text(), "🚀  let value = 1;\nnext()");
+    assert_eq!(session.replacement_cursor(), Some(TextPoint::new(1, 9)));
+    assert_eq!(session.replacements(), 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+
+    session.set_selection(TextPoint::new(1, 4), 4..6);
+    run_until(
+        &mut platform,
+        COMMAND_FORMAT_SELECTION,
+        "Formatting complete",
+    );
+    assert_eq!(session.text(), "🚀 let value = 1;\nnext()");
+    assert_eq!(session.replacements(), 2);
+    let requests = project.received();
+    let range_request = requests
+        .iter()
+        .find(|request| request["method"] == "textDocument/rangeFormatting")
+        .unwrap();
+    assert_eq!(range_request["params"]["range"], columns(2, 4));
+
+    run_until(
+        &mut platform,
+        COMMAND_ORGANIZE_IMPORTS,
+        "Applied `Organize imports`",
+    );
+    assert_eq!(session.text(), "imports\n🚀 let value = 1;\nnext()");
+    let requests = project.received();
+    let organize = requests
+        .iter()
+        .find(|request| request["method"] == "textDocument/codeAction")
+        .unwrap();
+    assert_eq!(
+        organize["params"]["context"]["only"],
+        json!(["source.organizeImports"])
+    );
+    assert_eq!(
+        organize["params"]["range"]["end"],
+        json!({ "line": 1, "character": 6 })
+    );
+}
+
+fn columns(start: u32, end: u32) -> Value {
+    json!({
+        "start": { "line": 0, "character": start },
+        "end": { "line": 0, "character": end },
+    })
+}
+
+#[test]
+fn format_on_save_preserves_the_write_across_failure_timeout_and_retry() {
+    use retrowork_editor::COMMAND_SAVE;
+
+    let project = Project::new();
+    let file = project.file("main.fake");
+    let answers = project.file("answers.json");
+    let settings = project.file("settings.toml");
+    let format = "textDocument/formatting";
+    let edits = json!([{ "range": columns(0, 3), "newText": "formatted" }]);
+    let reply = |value| fs::write(&answers, json!({ format: value }).to_string()).unwrap();
+    reply(edits.clone());
+    let mut platform = Platform::builder()
+        .user_settings(&settings)
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .module(project.adapter(
+            FAKE,
+            &["--answers", answers.to_str().unwrap()],
+            Duration::from_secs(8),
+        ))
+        .build();
+    let id = open_ready(&mut platform, &project);
+    let session = session(&platform, id).unwrap();
+    let saved = |platform: &mut Platform, expected| {
+        settle(platform, expected, |_| !session.status().saving);
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+    };
+    edit(&mut platform, id, "off");
+    execute(&mut platform, COMMAND_SAVE);
+    saved(&mut platform, "off");
+    assert!(
+        !project
+            .received()
+            .iter()
+            .any(|entry| entry["method"] == format)
+    );
+
+    fs::write(settings, "[editor]\nformat-on-save = true\n").unwrap();
+    settle(&mut platform, "format on save enabled", |platform| {
+        platform
+            .settings()
+            .entries()
+            .iter()
+            .any(|row| row.key == "editor.format-on-save" && row.value == "true")
+    });
+    reply(json!({ "error": "rustfmt could not parse the file" }));
+    edit(&mut platform, id, "bad");
+    execute(&mut platform, COMMAND_SAVE);
+    saved(&mut platform, "bad");
+    assert!(output(&platform).contains("without formatting"));
+    assert!(output(&platform).contains("could not parse"));
+
+    reply(json!({ "hold": true, "late": edits }));
+    edit(&mut platform, id, "old");
+    execute(&mut platform, COMMAND_SAVE);
+    assert!(session.status().saving);
+    assert!(run(&mut platform, COMMAND_SAVE).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "bad");
+    saved(&mut platform, "old");
+    assert!(output(&platform).contains("did not answer textDocument/formatting"));
+    settle_log(
+        &mut platform,
+        &project,
+        "late formatting answer",
+        |entries| entries.iter().any(|entry| entry.get("lateReply").is_some()),
+    );
+    assert_eq!(session.text(), "old");
+
+    edit(&mut platform, id, "raw");
+    execute(&mut platform, COMMAND_SAVE);
+    settle_log(
+        &mut platform,
+        &project,
+        "format requested for raw",
+        |entries| {
+            entries
+                .iter()
+                .filter(|entry| entry["method"] == format)
+                .count()
+                == 3
+        },
+    );
+    edit(&mut platform, id, "new");
+    saved(&mut platform, "raw");
+    assert_eq!(session.text(), "new");
+    assert!(session.status().dirty);
+    assert!(output(&platform).contains("the document changed before the language server answered"));
+
+    reply(edits);
+    execute(&mut platform, COMMAND_SAVE);
+    saved(&mut platform, "formatted");
+    assert_eq!(session.text(), "formatted");
+    assert_eq!(session.replacements(), 1);
+    assert!(!session.status().dirty);
+
+    edit(&mut platform, id, "run");
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::SaveForLaunch {
+                document: id,
+                through: Vec::new(),
+            }
+            .into(),
+        )
+        .unwrap();
+    saved(&mut platform, "run");
+    assert_eq!(session.replacements(), 1);
+}
+
+/// Runs a scripted control request and pumps through its acknowledgement.
+fn server_control(platform: &mut Platform, id: DocumentId, method: &'static str, params: Value) {
+    let done = Rc::new(std::cell::Cell::new(false));
+    let acknowledged = Rc::clone(&done);
+    servers(platform)
+        .request(
+            platform.shell(),
+            id,
+            method,
+            |_| params,
+            move |result, _| {
+                // The released edit can change the document before the acknowledgement.
+                assert!(
+                    result.is_ok()
+                        || (method == "fake/reply" && result == Err(RequestError::Outdated)),
+                    "{result:?}"
+                );
+                acknowledged.set(true);
+            },
+        )
+        .unwrap();
+    settle(platform, "control acknowledged", |_| done.get());
+}
+
+#[test]
+fn rustfmt_null_replies_keep_concurrent_snapshots_and_late_stderr_separate() {
+    use retrowork_editor::COMMAND_SAVE_ALL;
+    use retrowork_language_server::{COMMAND_FORMAT_DOCUMENT, COMMAND_FORMAT_SELECTION, VIEW_LOG};
+
+    let project = Project::new();
+    let second_file = project.file("second.fake");
+    fs::write(&second_file, "two").unwrap();
+    let settings = project.file("settings.toml");
+    fs::write(&settings, "[editor]\nformat-on-save = true\n").unwrap();
+    let format = "textDocument/formatting";
+    let selection = "textDocument/rangeFormatting";
+    let flags = answering(
+        &project,
+        &json!({ format: { "hold": true }, selection: null }),
+    );
+    let flags: Vec<_> = flags.iter().map(String::as_str).collect();
+    let adapter = FakeAdapter {
+        name: "rust-analyzer",
+        ..project.adapter(FAKE, &flags, Duration::from_secs(8))
+    };
+    let mut platform = Platform::builder()
+        .user_settings(settings)
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .module(adapter)
+        .build();
+    let main = open_ready(&mut platform, &project);
+    let second = open(&mut platform, &second_file);
+    edit(&mut platform, main, "first original");
+    edit(&mut platform, second, "second original");
+    execute(&mut platform, COMMAND_SAVE_ALL);
+    settle_log(
+        &mut platform,
+        &project,
+        "both saves asked for formatting",
+        |entries| {
+            entries
+                .iter()
+                .filter(|entry| entry["method"] == format)
+                .count()
+                == 2
+        },
+    );
+    let pending = project.received_of(format);
+    let release = |platform: &mut Platform, request: &Value| {
+        server_control(
+            platform,
+            main,
+            "fake/reply",
+            json!({ "id": request["id"], "result": null }),
+        );
+    };
+
+    release(&mut platform, &pending[0]);
+    let status = platform.shell().status().to_owned();
+    assert!(
+        status.contains("Formatting could not be confirmed"),
+        "{status}"
+    );
+    assert!(status.contains("rustup component add rustfmt"), "{status}");
+    // The other save remains pending while an error arrives on shared stderr.
+    let late = format!(
+        "ERROR rustfmt failed command=cd {:?} captured_stderr=late formatter diagnostic",
+        project.root()
+    );
+    server_control(&mut platform, main, "fake/stderr", json!({ "text": late }));
+    let view = ViewId::literal(VIEW_LOG);
+    settle(&mut platform, "late stderr in the server log", |platform| {
+        matches!(platform.view_content(&view), Some(ViewContent::Text(log))
+            if log.lines.iter().any(|line| line.text == format!("stderr: {late}")))
+    });
+    release(&mut platform, &pending[1]);
+    settle(&mut platform, "both snapshots written", |platform| {
+        [main, second]
+            .iter()
+            .all(|id| !session(platform, *id).unwrap().status().saving)
+    });
+    for (name, expected) in [
+        ("main.fake", "first original"),
+        ("second.fake", "second original"),
+    ] {
+        assert_eq!(fs::read_to_string(project.file(name)).unwrap(), expected);
+        let report = output(&platform);
+        assert!(
+            report.lines().any(|line| line.contains(name)
+                && line.contains(
+                    "without formatting: No edits returned. Formatting could not be confirmed."
+                )),
+            "{report}"
+        );
+    }
+    assert!(!output(&platform).contains("late formatter diagnostic"));
+    assert!(
+        !platform
+            .shell()
+            .status()
+            .contains("late formatter diagnostic")
+    );
+
+    session(&platform, second)
+        .unwrap()
+        .set_selection(TextPoint::new(1, 4), 0..3);
+    run_until(
+        &mut platform,
+        COMMAND_FORMAT_SELECTION,
+        "Format Selection: No edits returned.",
+    );
+    assert!(
+        platform
+            .shell()
+            .status()
+            .contains("requires nightly rustfmt")
+    );
+    assert!(
+        platform
+            .shell()
+            .status()
+            .contains("rustup component add rustfmt")
+    );
+
+    fs::write(
+        project.directory.path().join("answers.json"),
+        json!({format: []}).to_string(),
+    )
+    .unwrap();
+    run_until(
+        &mut platform,
+        COMMAND_FORMAT_DOCUMENT,
+        "No formatting changes",
+    );
+    assert_eq!(session(&platform, second).unwrap().replacements(), 0);
+}
+
+#[test]
+fn organize_imports_discovers_both_generic_capabilities_and_refreshes_stale_results() {
+    use retrowork_language_server::COMMAND_ORGANIZE_IMPORTS;
+
+    const METHOD: &str = "textDocument/codeAction";
+    for capability in [json!(true), json!({ "resolveProvider": false })] {
+        let project = Project::new();
+        let uri = project.uri("main.fake");
+        let offered = json!([{
+            "title": "Organize imports", "kind": "source.organizeImports",
+            "edit": { "changes": { uri: [{ "range": columns(0, 0), "newText": "imports " }] } }
+        }]);
+        let mut flags = answering(
+            &project,
+            &json!({ "codeActionProvider": capability, METHOD: offered }),
+        );
+        flags.push("--defer-answers".into());
+        let mut platform = platform_with_flags(&project, &flags);
+        let id = open_ready(&mut platform, &project);
+        let available = |platform: &Platform| {
+            platform
+                .command_disabled_reason(&CommandId::literal(COMMAND_ORGANIZE_IMPORTS), None)
+                .is_none()
+        };
+        let wait_for_request = |platform: &mut Platform, count: usize| {
+            settle_log(platform, &project, "organize-imports probe", |entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry["method"] == METHOD)
+                    .count()
+                    == count
+            });
+            project.received_of(METHOD)[count - 1]["id"].clone()
+        };
+
+        wait_for_request(&mut platform, 1);
+        for _ in 0..3 {
+            platform.activate_document(id);
+            assert!(!available(&platform));
+        }
+        server_control(&mut platform, id, "fake/echo", Value::Null);
+        assert_eq!(project.received_of(METHOD).len(), 1);
+        let first = &project.received_of(METHOD)[0];
+        assert_eq!(
+            first["params"]["context"]["only"],
+            json!(["source.organizeImports"])
+        );
+        assert_eq!(first["params"]["range"], columns(0, 3));
+
+        // didChange releases the first, actionable reply after its revision is stale.
+        edit(&mut platform, id, "changed");
+        let probe = wait_for_request(&mut platform, 2);
+        server_control(&mut platform, id, "fake/echo", Value::Null);
+        assert!(!available(&platform));
+        server_control(
+            &mut platform,
+            id,
+            "fake/progress",
+            json!({ "kind": "begin", "title": "Indexing" }),
+        );
+        server_control(
+            &mut platform,
+            id,
+            "fake/reply",
+            json!({ "id": probe, "result": [] }),
+        );
+        assert!(!available(&platform));
+        assert_eq!(project.received_of(METHOD).len(), 2);
+        server_control(&mut platform, id, "fake/progress", json!({ "kind": "end" }));
+        let probe = wait_for_request(&mut platform, 3);
+        server_control(
+            &mut platform,
+            id,
+            "fake/reply",
+            json!({ "id": probe, "result": [] }),
+        );
+        platform.activate_document(id);
+        server_control(&mut platform, id, "fake/echo", Value::Null);
+        assert!(!available(&platform));
+        assert_eq!(project.received_of(METHOD).len(), 3);
+
+        let revision = session(&platform, id).unwrap().revision();
+        server_control(
+            &mut platform,
+            id,
+            "fake/progress",
+            json!({ "kind": "begin", "title": "Indexing again" }),
+        );
+        assert!(!available(&platform));
+        server_control(&mut platform, id, "fake/echo", Value::Null);
+        assert_eq!(project.received_of(METHOD).len(), 3);
+        server_control(&mut platform, id, "fake/progress", json!({ "kind": "end" }));
+        let probe = wait_for_request(&mut platform, 4);
+        let discovery = &project.received_of(METHOD)[3]["params"];
+        assert_eq!(
+            discovery["context"]["only"],
+            json!(["source.organizeImports"])
+        );
+        assert_eq!(discovery["range"], columns(0, 7));
+        server_control(
+            &mut platform,
+            id,
+            "fake/reply",
+            json!({ "id": probe, "result": offered }),
+        );
+        assert!(available(&platform));
+        assert_eq!(platform.shell().active_document().unwrap().id, id);
+        assert_eq!(session(&platform, id).unwrap().revision(), revision);
+        server_control(&mut platform, id, "fake/echo", Value::Null);
+        assert_eq!(project.received_of(METHOD).len(), 4);
+
+        edit(&mut platform, id, "retry");
+        let probe = wait_for_request(&mut platform, 5);
+        server_control(
+            &mut platform,
+            id,
+            "fake/reply",
+            json!({ "id": probe, "error": "analysis busy" }),
+        );
+        assert!(!available(&platform));
+        settle(&mut platform, "retry backoff elapsed", {
+            let started = Instant::now();
+            move |_| started.elapsed() >= Duration::from_secs(1)
+        });
+        platform.activate_document(id);
+        let probe = wait_for_request(&mut platform, 6);
+        server_control(
+            &mut platform,
+            id,
+            "fake/reply",
+            json!({ "id": probe, "result": offered }),
+        );
+        assert!(available(&platform));
+        assert_eq!(session(&platform, id).unwrap().text(), "retry");
+
+        execute(&mut platform, COMMAND_ORGANIZE_IMPORTS);
+        let invoked = wait_for_request(&mut platform, 7);
+        server_control(
+            &mut platform,
+            id,
+            "fake/reply",
+            json!({ "id": invoked, "result": offered }),
+        );
+        assert_eq!(session(&platform, id).unwrap().text(), "imports retry");
+
+        let probe = wait_for_request(&mut platform, 8);
+        server_control(
+            &mut platform,
+            id,
+            "fake/reply",
+            json!({ "id": probe, "result": offered }),
+        );
+        assert!(available(&platform));
+        execute(&mut platform, COMMAND_RESTART);
+        let probe = wait_for_request(&mut platform, 9);
+        assert!(!available(&platform));
+        server_control(
+            &mut platform,
+            id,
+            "fake/reply",
+            json!({ "id": probe, "result": [] }),
+        );
+        assert!(!available(&platform));
+    }
 }
 
 type Replies = Rc<RefCell<Vec<(String, Result<Value, RequestError>)>>>;
@@ -932,6 +1455,7 @@ fn server_names_are_unique() {
         .module(EditorModule)
         .module(LanguageServerModule)
         .module(FakeAdapter {
+            name: "fake",
             program: FAKE.into(),
             args: Vec::new(),
             start_timeout: Duration::from_secs(1),

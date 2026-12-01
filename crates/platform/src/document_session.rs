@@ -30,6 +30,11 @@ pub enum SourceEvent {
         document: crate::DocumentId,
         through: Vec<PathBuf>,
     },
+    /// Save exactly the revision approved for a project launch.
+    SaveForLaunch {
+        document: crate::DocumentId,
+        through: Vec<PathBuf>,
+    },
     /// Install text from an interrupted session as unsaved edits once the file is loaded.
     Recover(RecoveredText),
 }
@@ -723,6 +728,11 @@ fn merged_diagnostics(live: &[Diagnostic], saved: &[Diagnostic]) -> Rc<[Diagnost
 }
 
 impl SaveTask {
+    /// Uses a formatted snapshot before the write starts.
+    pub fn set_text(&mut self, text: Rope) {
+        self.saved.as_mut().expect("a save task runs once").text = text;
+    }
+
     /// Requires the worker to check a workspace alias immediately before writing.
     pub fn require_aliases(&mut self, aliases: Vec<PathBuf>) {
         self.required_aliases = aliases;

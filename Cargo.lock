@@ -6017,6 +6017,7 @@ dependencies = [
  "ec4rs",
  "notify",
  "retrowork-platform",
+ "ropey",
  "rustix",
  "semver",
  "serde_json",

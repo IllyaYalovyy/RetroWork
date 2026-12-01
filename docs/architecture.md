@@ -726,6 +726,39 @@ meanwhile. Shown diagnostics are kept across edits until newer ones arrive
 rather than cleared at every edit, which would leave a document without the
 errors it still has.
 
+### Formatting
+
+The Language Servers module sends `textDocument/formatting` or
+`textDocument/rangeFormatting` for the synchronized buffer. It converts the
+selection and received edits with the server's position encoding and reuses
+the language edit range checks. A reply must still match the document's path
+and revision. The editor installs the result through its existing single
+undoable replacement and maps the caret through the edits. rust-analyzer picks
+the Cargo crate edition and runs rustfmt from the source directory, so the
+project rustfmt configuration applies. Its range formatter requires nightly.
+An explicit organize-imports action kind adds the Code menu item. For a
+generic code-action provider, the document observer probes only that source
+action after synchronizing the active buffer. It keeps at most one pending
+probe and scopes its result to the document path, text revision, server
+process and analysis cycle. The server records each transition from idle
+to active analysis as it handles progress. This expires previous results
+even when progress begins and ends in one inbox batch. Discovery resumes
+when analysis is idle. A later turn can retry a transient failure. An
+applicable edit adds the menu item. Invoking it requests the action anew
+and uses the checked language edit flow.
+
+The Editor owns the pre-save formatter registry. Its language-server entry
+checks `editor.format-on-save`, off by default. Save and Save All reserve a
+single write and keep the original snapshot until formatting succeeds for the
+same revision. The save worker receives the formatted snapshot on success or
+the original on failure, timeout or stale reply. A newer editor revision
+remains dirty. Save As uses its destination transaction, and project launches
+save their approved revisions directly. Explicit request errors retain their
+diagnostic. A null rust-analyzer result leaves formatting unconfirmed and
+uses the original snapshot. Separate process diagnostics remain in the
+bounded Language Server Log. An explicit empty edit list completes
+formatting without a replacement.
+
 ### Explicit assistance
 
 `assist.rs` runs Complete, Signature Help, Show Documentation, Rename Symbol

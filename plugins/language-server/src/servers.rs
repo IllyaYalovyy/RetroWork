@@ -63,6 +63,17 @@ pub const MAX_DIAGNOSTICS: usize = 1000;
 /// Where users restart a server, for error messages.
 const RESTART_HINT: &str = "Use Tools > Restart Language Servers to start it again.";
 
+/// What a ready server advertises about the organize-imports source action.
+pub(crate) enum OrganizeImports {
+    Supported,
+    Unsupported,
+    Unspecified {
+        generation: u64,
+        analysis_cycle: u64,
+        loading: bool,
+    },
+}
+
 /// How a server is doing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerState {
@@ -179,6 +190,7 @@ enum Pending {
         method: String,
         deadline: Instant,
         loading: bool,
+        background: bool,
         reply: Reply,
     },
 }
@@ -242,6 +254,8 @@ struct Server {
     /// Last interactive timeout on this process, with the time it was reported.
     timeout: Option<(Instant, String)>,
     progress: Progress,
+    /// Counts transitions from idle to active work within this process.
+    analysis_cycle: u64,
     trace: VecDeque<String>,
     stderr: Vec<String>,
     accepts: Accepts,
@@ -328,6 +342,14 @@ impl Server {
                     CodeActionProviderCapability::Simple(true)
                         | CodeActionProviderCapability::Options(_)
                 )
+            ),
+            Formatting::METHOD => matches!(
+                caps.document_formatting_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            RangeFormatting::METHOD => matches!(
+                caps.document_range_formatting_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
             ),
             _ => true,
         };
@@ -812,12 +834,36 @@ impl LanguageServers {
         self.request_with_overlay(shell, (document, method), None, params, reply)
     }
 
+    /// Discovers command availability without updating interactive timeout status.
+    pub(crate) fn probe_synced(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+        method: &str,
+        params: impl FnOnce(TextDocumentIdentifier) -> Value,
+        reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
+    ) -> Result<RequestHandle, RequestError> {
+        self.send_request(shell, (document, method), None, true, params, reply)
+    }
+
     /// Opens exact closed-file contents before queuing a retry on the same server.
     pub(crate) fn request_with_overlay(
         &self,
         shell: &Shell,
+        target: (DocumentId, &str),
+        overlay: Option<(u64, Vec<(PathBuf, ropey::Rope)>)>,
+        params: impl FnOnce(TextDocumentIdentifier) -> Value,
+        reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
+    ) -> Result<RequestHandle, RequestError> {
+        self.send_request(shell, target, overlay, false, params, reply)
+    }
+
+    fn send_request(
+        &self,
+        shell: &Shell,
         (document, method): (DocumentId, &str),
         overlay: Option<(u64, Vec<(PathBuf, ropey::Rope)>)>,
+        background: bool,
         params: impl FnOnce(TextDocumentIdentifier) -> Value,
         reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
     ) -> Result<RequestHandle, RequestError> {
@@ -904,6 +950,7 @@ impl LanguageServers {
                 method: method.to_owned(),
                 deadline: Instant::now() + request_timeout(loading),
                 loading,
+                background,
                 reply: Box::new(reply),
             },
         );
@@ -932,6 +979,42 @@ impl LanguageServers {
             ServerState::Ready if server.accepts.opens => server.check_method(method),
             ServerState::Ready => Err(RequestError::NotServed),
             _ => Err(server.not_ready()),
+        }
+    }
+
+    /// Distinguishes explicit source-action kinds from a generic provider.
+    pub(crate) fn organize_imports(&self, document: DocumentId) -> OrganizeImports {
+        use lsp_types::CodeActionProviderCapability::{Options, Simple};
+
+        let state = self.state.borrow();
+        let Some(server) = state
+            .documents
+            .get(&document)
+            .and_then(|tracked| state.servers.get(tracked.server?))
+            .filter(|server| {
+                server.state == ServerState::Ready && server.accepts.opens && !server.retiring
+            })
+        else {
+            return OrganizeImports::Unsupported;
+        };
+        let unspecified = || OrganizeImports::Unspecified {
+            generation: server.generation,
+            analysis_cycle: server.analysis_cycle,
+            loading: server.progress.is_active(),
+        };
+        match &server.capabilities.code_action_provider {
+            Some(Options(options))
+                if options.code_action_kinds.as_ref().is_some_and(|kinds| {
+                    kinds
+                        .iter()
+                        .any(|kind| crate::assist::is_organize_imports(kind.as_str()))
+                }) =>
+            {
+                OrganizeImports::Supported
+            }
+            Some(Simple(true)) => unspecified(),
+            Some(Options(options)) if options.code_action_kinds.is_none() => unspecified(),
+            _ => OrganizeImports::Unsupported,
         }
     }
 
@@ -1306,9 +1389,15 @@ impl LanguageServers {
                     );
                 }
                 Event::Progress(params) => {
+                    let was_active = server.progress.is_active();
                     let text = server.progress.update(params);
+                    let active = server.progress.is_active();
+                    // The observer may see begin and end in one inbox batch.
+                    if active && !was_active {
+                        server.analysis_cycle += 1;
+                    }
                     server.record(&text);
-                    if server.state == ServerState::Ready && server.progress.is_active() {
+                    if server.state == ServerState::Ready && active {
                         server.note_work();
                     }
                 }
@@ -1560,10 +1649,16 @@ impl LanguageServers {
         }
     }
 
-    fn candidate(&self, path: &Path) -> Option<Candidate> {
+    pub(crate) fn handles_extension(&self, path: &Path) -> Option<Rc<ServerSpec>> {
         let extension = path.extension()?.to_str()?;
-        let spec = (self.specs.values().into_iter())
-            .find(|spec| spec.extensions.iter().any(|known| known == extension))?;
+        self.specs
+            .values()
+            .into_iter()
+            .find(|spec| spec.extensions.iter().any(|known| known == extension))
+    }
+
+    fn candidate(&self, path: &Path) -> Option<Candidate> {
+        let spec = self.handles_extension(path)?;
         let folder = (spec.root)(path)?;
         Some(Candidate::new(spec, folder))
     }
@@ -1598,6 +1693,7 @@ impl LanguageServers {
             overlay: None,
             timeout: None,
             progress: Progress::default(),
+            analysis_cycle: 0,
             trace: VecDeque::new(),
             stderr: Vec::new(),
             accepts: Accepts::default(),
@@ -1729,6 +1825,7 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     let id = RequestId::from(next_request(state));
     let server = &mut state.servers[index];
     server.generation = generation;
+    server.analysis_cycle = 0;
     server.overlay = None;
     server.stderr.clear();
     server.trace.clear();
@@ -1874,6 +1971,7 @@ fn answer(
             method,
             deadline,
             loading,
+            background,
             reply,
         } => {
             let current =
@@ -1891,6 +1989,7 @@ fn answer(
                 })
             };
             if result.is_ok()
+                && !background
                 && method != DocumentDiagnosticRequest::METHOD
                 && server
                     .timeout
@@ -1936,6 +2035,7 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
         let Some(Pending::Request {
             method,
             loading,
+            background,
             reply,
             ..
         }) = server.pending.remove(&id)
@@ -1951,6 +2051,11 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
             "did not answer {method} within {} seconds",
             request_timeout(loading).as_secs(),
         );
+        if background {
+            server.record(&format!("Availability probe {reason}"));
+            replies.push((reply, Err(RequestError::TimedOut(reason))));
+            continue;
+        }
         shell.trace_mut().record("language-server.timeout", &reason);
         server.record(&reason);
         shell

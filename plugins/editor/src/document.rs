@@ -2,7 +2,7 @@
 //! reads, watches and saves their files off the UI thread.
 
 use crate::{
-    DOCUMENT_SOURCE, MAX_SOURCE_BYTES,
+    DOCUMENT_SOURCE, MAX_SOURCE_BYTES, SaveFormatters,
     history::History,
     indentation::{FileIndentation, is_config_file},
     settings::StyleOf,
@@ -948,43 +948,11 @@ impl ViewProvider for SourceDocument {
                         }
                     }
                 }
-                Some(event @ (SourceEvent::Save | SourceEvent::SaveDocument { .. })) => {
-                    if let Some(reason) = self.pending.get() {
-                        return Err(CommandError::failed(reason));
-                    }
-                    self.hint.borrow_mut().clear();
-                    let editing = self.editing.borrow();
-                    let session = editing
-                        .as_ref()
-                        .ok_or_else(|| CommandError::failed("Source is not loaded"))?;
-                    check_workspace_reservation(session, cx.shell)?;
-                    let mut task = session.save().map_err(CommandError::failed)?;
-                    let path = session.path();
-                    let tab = if let SourceEvent::SaveDocument { document, through } = event {
-                        task.require_aliases(through.clone());
-                        cx.shell.document(*document)
-                    } else {
-                        cx.shell.documents().iter().find(|tab| {
-                            tab.kind.as_str() == DOCUMENT_SOURCE
-                                && tab.backing_file() == Some(path.as_path())
-                        })
-                    };
-                    let aliases = tab
-                        .filter(|tab| tab.backing_file() == Some(path.as_path()))
-                        .map(|tab| tab.opened_paths().map(Path::to_owned).collect())
-                        .unwrap_or_default();
-                    self.sender
-                        .upgrade()
-                        .ok_or_else(|| CommandError::failed("Source worker is closed"))?
-                        .try_send(Job::Save {
-                            task: Box::new(task),
-                            path,
-                            aliases,
-                            change: None,
-                            inbox: cx.services.inbox(),
-                        })
-                        .map_err(|_| CommandError::failed("Source worker is busy; retry Save"))?;
-                }
+                Some(
+                    event @ (SourceEvent::Save
+                    | SourceEvent::SaveDocument { .. }
+                    | SourceEvent::SaveForLaunch { .. }),
+                ) => self.save(event, cx)?,
                 Some(SourceEvent::Recover(text)) => {
                     *self.recovered.borrow_mut() = Some(text.clone());
                     self.apply_recovery(cx.shell);
@@ -997,6 +965,104 @@ impl ViewProvider for SourceDocument {
 }
 
 impl SourceDocument {
+    /// Reserves one write before asking for formatting. If typing continues
+    /// while the request is pending, only the original snapshot may be saved.
+    fn save(&self, event: &SourceEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        if let Some(reason) = self.pending.get() {
+            return Err(CommandError::failed(reason));
+        }
+        self.hint.borrow_mut().clear();
+        let session = self
+            .editing
+            .borrow()
+            .clone()
+            .ok_or_else(|| CommandError::failed("Source is not loaded"))?;
+        check_workspace_reservation(&session, cx.shell)?;
+        let sender = self
+            .sender
+            .upgrade()
+            .ok_or_else(|| CommandError::failed("Source worker is closed"))?;
+        let path = session.path();
+        let revision = session.revision();
+        let mut task = session.save().map_err(CommandError::failed)?;
+        let tab = match event {
+            SourceEvent::SaveDocument { document, through }
+            | SourceEvent::SaveForLaunch { document, through } => {
+                task.require_aliases(through.clone());
+                cx.shell.document(*document)
+            }
+            _ => cx.shell.documents().iter().find(|tab| {
+                tab.kind.as_str() == DOCUMENT_SOURCE && tab.backing_file() == Some(path.as_path())
+            }),
+        }
+        .filter(|tab| tab.backing_file() == Some(path.as_path()));
+        let aliases = tab
+            .map(|tab| tab.opened_paths().map(Path::to_owned).collect())
+            .unwrap_or_default();
+        let formatter = tab.and_then(|tab| {
+            if matches!(event, SourceEvent::SaveForLaunch { .. }) {
+                return None;
+            }
+            let registry = cx.services.get::<SaveFormatters>()?;
+            let formatter = registry
+                .values()
+                .into_iter()
+                .find(|entry| entry.enabled(&path))?;
+            Some((tab.id, formatter))
+        });
+        let inbox = cx.services.inbox();
+        let write = move |task| {
+            sender
+                .try_send(Job::Save {
+                    task: Box::new(task),
+                    path,
+                    aliases,
+                    change: None,
+                    inbox,
+                })
+                .map_err(|_| CommandError::failed("Source worker is busy; retry Save"))
+        };
+        let Some((document, formatter)) = formatter else {
+            return write(task);
+        };
+        cx.shell.set_status("Formatting before saving…");
+        let path = session.path();
+        formatter.format(
+            document,
+            Box::new(move |result, cx| {
+                let formatted = result.and_then(|edit| {
+                    if let Some((text, cursor)) = edit {
+                        session.replace(revision, text.clone(), Some(cursor))?;
+                        task.set_text(text);
+                    }
+                    Ok(())
+                });
+                if let Err(ref reason) = formatted {
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy();
+                    cx.shell
+                        .set_status(format!("Saving {name} without formatting: {reason}"));
+                    cx.shell.output().append(
+                        format!("Saving {} without formatting: {reason}", path.display()),
+                        Tone::Warning,
+                    );
+                }
+                if let Err(error) = write(task) {
+                    let message = format!("Cannot save {}: {error}", path.display());
+                    cx.shell.set_status(&message);
+                    cx.shell.output().append(message, Tone::Error);
+                    cx.shell.document_save_finished(path, false);
+                } else if formatted.is_ok() {
+                    cx.shell.set_status(format!("Saving {}…", path.display()));
+                }
+            }),
+            cx,
+        );
+        Ok(())
+    }
+
     /// Asks the editor to move the cursor to `point`.
     fn reveal_at(&self, point: TextPoint) {
         let serial = self.serial.get() + 1;

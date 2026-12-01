@@ -108,6 +108,9 @@ impl Workbench {
             let disabled = self
                 .platform
                 .command_disabled_reason(&command, args.as_ref());
+            if disabled.is_some() && self.platform.command_hidden_when_unavailable(&command) {
+                continue;
+            }
             let Some(choices) = self.platform.command_choices(&command) else {
                 rows.push(self.menu_row(
                     MenuRow {

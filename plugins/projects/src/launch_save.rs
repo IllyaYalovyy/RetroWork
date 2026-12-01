@@ -477,7 +477,7 @@ impl ProjectWorkspace {
                     continue;
                 }
                 let provider = tab.expect("checked open tab").provider.clone();
-                let event = SourceEvent::SaveDocument {
+                let event = SourceEvent::SaveForLaunch {
                     document: id,
                     through: source.guards.clone(),
                 };

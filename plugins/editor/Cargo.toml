@@ -10,6 +10,7 @@ publish.workspace = true
 ec4rs = { workspace = true }
 notify = { workspace = true }
 retrowork-platform = { workspace = true }
+ropey = { workspace = true }
 rustix = { workspace = true }
 semver = { workspace = true }
 serde_json = { workspace = true }

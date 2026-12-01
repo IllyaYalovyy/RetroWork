@@ -62,6 +62,7 @@ fn options(configuration: Option<&BuildConfiguration>, policy: Policy) -> Value 
             "extraEnv": environment.unwrap_or_default(),
         },
         "procMacro": { "enable": policy.proc_macros },
+        "rustfmt": { "rangeFormatting": { "enable": true } },
         "checkOnSave": false,
         "cachePriming": { "enable": false },
     })

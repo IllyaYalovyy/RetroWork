@@ -44,6 +44,7 @@ mod assist;
 mod connection;
 mod edits;
 mod files;
+mod formatting;
 mod found;
 mod navigation;
 mod progress;
@@ -69,6 +70,7 @@ use retrowork_platform::{
 use semver::Version;
 use serde_json::Value;
 
+pub use formatting::{COMMAND_FORMAT_DOCUMENT, COMMAND_FORMAT_SELECTION};
 pub use navigation::MAX_RESULTS;
 pub use servers::{
     LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, REQUEST_TIMEOUT, RequestError,
@@ -148,6 +150,9 @@ pub const COMMAND_RENAME: &str = "language-server.rename";
 /// Lists code actions for the selection or caret; picking one applies it (Code > Code
 /// Actions).
 pub const COMMAND_CODE_ACTIONS: &str = "language-server.code-actions";
+
+/// Runs an organize-imports action advertised by the active language server.
+pub const COMMAND_ORGANIZE_IMPORTS: &str = "language-server.organize-imports";
 
 /// Takes back the last edit that a language server made, in every document
 /// it changed (Code > Undo Language Edit).
@@ -322,10 +327,12 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.provide(Rc::clone(&navigation))?;
     cx.observe_documents(navigation.clone());
     activate_navigation(cx, navigation)?;
-    let assist = Rc::new(Assist::new(servers));
+    let assist = Rc::new(Assist::new(Rc::clone(&servers)));
     cx.provide(Rc::clone(&assist))?;
     cx.manage(assist.clone());
-    activate_assist(cx, assist)
+    cx.observe_documents(assist.clone());
+    activate_assist(cx, assist)?;
+    formatting::activate(cx, servers)
 }
 
 struct ServerLog(Rc<LanguageServers>);
@@ -500,6 +507,25 @@ fn activate_assist(
         )?;
         cx.key_binding(key, CommandId::literal(id), None)?;
     }
+    let organize = Action::OrganizeImports;
+    let (runner, checker) = (Rc::clone(&assist), Rc::clone(&assist));
+    cx.register_command(
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_ORGANIZE_IMPORTS),
+            organize.title(),
+            move |cx| runner.run(organize, cx),
+        )
+        .available_when(move |shell, _, _| checker.available(shell, organize))
+        .hide_when_unavailable(),
+    )?;
+    cx.menu_item(
+        MenuId::literal(MENU_CODE),
+        "organize-imports",
+        organize.title(),
+        CommandId::literal(COMMAND_ORGANIZE_IMPORTS),
+        None,
+        12,
+    )?;
     let (undoer, checker) = (Rc::clone(&assist), assist);
     cx.register_command(
         CommandDefinition::new(

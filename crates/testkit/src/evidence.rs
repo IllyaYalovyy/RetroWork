@@ -47,6 +47,20 @@ pub struct Subject {
 /// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
+        scenario: crate::scenarios::RUST_FORMATTING,
+        control: crate::scenarios::DROPPED_FORMAT_SHORTCUT,
+        checkpoints: &[
+            "code-menu",
+            "shortcut-formatted",
+            "selection-formatted",
+            "imports-organized",
+            "format-on-save-enabled",
+            "formatted-on-save",
+            "missing-rustfmt",
+        ],
+        prefix: "rust-formatting",
+    },
+    Subject {
         scenario: "rust-analyzer-diagnostics-and-navigation",
         control: "dropped-keyboard-navigating-rust",
         checkpoints: &[
@@ -401,7 +415,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::CARGO_EDITOR_TEST];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::RUST_FORMATTING];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -543,6 +557,18 @@ fn collect_subject(
         files,
         problems,
     );
+    if subject.scenario == crate::scenarios::RUST_FORMATTING {
+        let scenario = crate::scenarios::RUSTFMT_PROJECT_STYLE;
+        collect_scenario(
+            report,
+            e2e,
+            scenario,
+            &[scenario],
+            scenario,
+            files,
+            problems,
+        );
+    }
     if subject.scenario == crate::scenarios::LANGUAGE_EDIT_PREVIEW {
         let resource = crate::scenarios::LANGUAGE_RESOURCE_PREVIEW;
         collect_scenario(
@@ -956,6 +982,12 @@ mod tests {
             }));
             controls.push(serde_json::json!({ "name": subject.control, "detected": true }));
         }
+        let style = crate::scenarios::RUSTFMT_PROJECT_STYLE;
+        let checkpoint = format!("01-{style}");
+        write_checkpoint(&e2e.join(style), &checkpoint);
+        scenarios.push(serde_json::json!({
+            "name": style, "status": "passed", "evidence": [format!("{checkpoint}.png")],
+        }));
         let resource = crate::scenarios::LANGUAGE_RESOURCE_PREVIEW;
         let folder = e2e.join(resource);
         let evidence: Vec<_> = RESOURCE_CHECKPOINTS
@@ -1091,10 +1123,12 @@ mod tests {
     /// chooser screenshot and the control's 3 parts.
     fn exported_by(subject: &Subject) -> usize {
         let disclosure = usize::from(subject.scenario == LANGUAGE_EDIT_PREVIEW);
+        let style = usize::from(subject.scenario == crate::scenarios::RUST_FORMATTING);
         subject.checkpoints.len() * 3
             + 1
             + (1 + disclosure) * 3
             + disclosure * RESOURCE_CHECKPOINTS.len() * 3
+            + style * 3
     }
 
     #[test]

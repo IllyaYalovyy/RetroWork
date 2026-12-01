@@ -57,6 +57,7 @@
 
 mod commands;
 mod document;
+mod formatting;
 mod history;
 mod indentation;
 mod settings;
@@ -72,6 +73,8 @@ use retrowork_platform::{
     core::MENU_FILE,
 };
 use semver::Version;
+
+pub use formatting::{FormatReply, FormatResult, SaveFormatter, SaveFormatters};
 
 /// Module id that modules opening source documents depend on.
 pub const MODULE_ID: &str = "retrowork.editor";
@@ -183,6 +186,7 @@ impl Module for EditorModule {
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.provide(Rc::new(SaveFormatters::new(cx.module().clone())))?;
         let style_of = settings::EditorSettings::register(cx)?.style_of();
         let history = Rc::new(history::History::default());
         cx.observe_documents(history.clone());

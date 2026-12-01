@@ -290,6 +290,18 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_FORMATTING,
+        proves: "Code menu and shortcut format the editor buffer with one undo step, selection formatting remains local, Organize Imports applies an advertised source action, and the Settings file enables formatting before Save",
+        run: rust_formatting,
+        native_only: true,
+    },
+    Scenario {
+        name: RUSTFMT_PROJECT_STYLE,
+        proves: "Real rust-analyzer and rustfmt use the Cargo package edition and its rustfmt.toml to format unsaved Rust",
+        run: rustfmt_project_style,
+        native_only: true,
+    },
+    Scenario {
         name: LANGUAGE_RESOURCE_PREVIEW,
         proves: "A scripted code action renders Create, Rename and Delete paths with their changed lines and can be cancelled without changing files",
         run: language_resource_preview,
@@ -1170,6 +1182,148 @@ pub fn request_rust_extraction(ui: &mut Ui<'_>) -> Outcome {
 
 /// Native scenario that confirms and cancels cross-package language edits.
 pub const LANGUAGE_EDIT_PREVIEW: &str = "language-edit-preview";
+/// Native workflow exercising all formatting controls through the protocol.
+pub const RUST_FORMATTING: &str = "rust-formatting";
+/// Native workflow with the installed rust-analyzer and rustfmt.
+pub const RUSTFMT_PROJECT_STYLE: &str = "rustfmt-project-style";
+/// Negative control that drops Format Document's shortcut.
+pub const DROPPED_FORMAT_SHORTCUT: &str = "dropped-keyboard-formatting-rust";
+
+/// Initial text used by the native formatting scenarios.
+pub const UNFORMATTED_RUST: &str =
+    "use std::io;\nuse std::fmt;\nfn main() {\nlet future=async{1};\nlet _=future;\n}\n";
+/// Formatted line expected from the scripted selection and document replies.
+pub const FORMATTED_RUST_LINE: &str = "  let future = async { 1 };";
+
+/// Opens the fixture and places the caret on the name the formatter moves.
+pub fn prepare_rust_formatting(ui: &mut Ui<'_>) -> Outcome<String> {
+    ui.double_click(&project_node("target:app:bin:app"))?;
+    ui.expect_text("doc.source", "use std::io;")?;
+    let (tab, _) = selected_document(ui, "projects.source")?;
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    ui.click("doc.source")?;
+    go_to_position(ui, "4:5", "Ln 4, Col 5")?;
+    ui.expect_text("doc.source", "let future=async{1};")?;
+    Ok(tab["doc.tab.projects.source:".len()..].to_owned())
+}
+
+/// Invokes the shortcut and checks that it reached the format command.
+pub fn format_document_by_shortcut(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.press("alt-shift-f")?;
+    ui.expect_trace(mark, &[("ui.activate", "key.alt-shift-f")])?;
+    ui.expect_text("doc.source", FORMATTED_RUST_LINE)?;
+    ui.expect_text_contains("doc.position", "Ln 4, Col 7")
+}
+
+fn rust_formatting(ui: &mut Ui<'_>) -> Outcome {
+    let main = prepare_rust_formatting(ui)?;
+    ui.click("menu.code")?;
+    ui.expect_present("menu.code.format-document")?;
+    ui.expect_present("menu.code.format-selection")?;
+    ui.expect_present("menu.code.organize-imports")?;
+    ui.checkpoint("code-menu")?;
+    ui.press("escape")?;
+    format_document_by_shortcut(ui)?;
+    ui.checkpoint("shortcut-formatted")?;
+    ui.press("ctrl-z")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_file(&main, UNFORMATTED_RUST)?;
+
+    go_to_position(ui, "4:5", "Ln 4, Col 5")?;
+    choose(ui, "code", "format-document")?;
+    ui.expect_text("doc.source", FORMATTED_RUST_LINE)?;
+    ui.press("ctrl-z")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+
+    go_to_position(ui, "4:1", "Ln 4, Col 1")?;
+    ui.press("shift-end")?;
+    choose(ui, "code", "format-selection")?;
+    ui.expect_text("doc.source", FORMATTED_RUST_LINE)?;
+    ui.checkpoint("selection-formatted")?;
+    ui.press("ctrl-s")?;
+    let selected = UNFORMATTED_RUST.replace("let future=async{1};", FORMATTED_RUST_LINE);
+    ui.expect_file(&main, &selected)?;
+    ui.expect_text("doc.save-state", "Saved")?;
+
+    choose(ui, "code", "organize-imports")?;
+    ui.expect_text_contains("status.message", "Organize imports")?;
+    go_to_position(ui, "1:1", "Ln 1, Col 1")?;
+    ui.expect_text("doc.source", "use std::fmt;")?;
+    ui.checkpoint("imports-organized")?;
+    ui.press("ctrl-z")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+
+    ui.press("ctrl-alt-p")?;
+    let setting = "doc.setting.editor.format-on-save";
+    expect_setting(ui, setting, "false (default)")?;
+    edit_settings_file(
+        ui,
+        "doc.open-user",
+        "# RetroWork user settings.",
+        &["[editor]", "format-on-save = true"],
+    )?;
+    ui.press("ctrl-alt-p")?;
+    expect_setting(ui, setting, "true (user file)")?;
+    ui.checkpoint("format-on-save-enabled")?;
+    ui.click(&format!("doc.tab.projects.source:{main}"))?;
+    go_to_position(ui, "4:1", "Ln 4, Col 1")?;
+    ui.press("shift-end")?;
+    ui.type_text("let future=async{1};")?;
+    ui.press("ctrl-s")?;
+    ui.expect_file(
+        &main,
+        &selected.replace("let _=future;", "  let _ = future;"),
+    )?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.checkpoint("formatted-on-save")?;
+
+    ui.change_file(
+        "fixtures/workspace/.retrowork-e2e-answers.json",
+        FileChange::Replace(
+            r#"{"textDocument/formatting":{"error":"rustfmt component is not installed"}}"#,
+        ),
+    )?;
+    go_to_position(ui, "4:1", "Ln 4, Col 1")?;
+    ui.press("shift-end")?;
+    ui.type_text("let future=async{2};")?;
+    ui.press("ctrl-s")?;
+    ui.expect_text_contains("status.message", "rustup component add rustfmt")?;
+    ui.expect_file(
+        &main,
+        &selected
+            .replace(FORMATTED_RUST_LINE, "let future=async{2};")
+            .replace("let _=future;", "  let _ = future;"),
+    )?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.checkpoint("missing-rustfmt")
+}
+
+fn rustfmt_project_style(ui: &mut Ui<'_>) -> Outcome {
+    let main = prepare_rust_formatting(ui)?;
+    ui.click("menu.code")?;
+    ui.expect_absent("menu.code.organize-imports")?;
+    ui.press("escape")?;
+    // First analysis may still be loading the Cargo edition when the server is ready.
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.wait_for("rust-analyzer finished loading", |snapshot| {
+            snapshot
+                .text(ANALYSIS_STATUS)
+                .is_some_and(|status| status.contains("ready"))
+        })
+    })?;
+    format_document_by_shortcut(ui)?;
+    ui.press("ctrl-s")?;
+    let expected = UNFORMATTED_RUST
+        .replace("use std::io;\nuse std::fmt;", "use std::fmt;\nuse std::io;")
+        .replace("let future=async{1};", FORMATTED_RUST_LINE)
+        .replace("let _=future;", "  let _ = future;");
+    ui.expect_file(&main, &expected)?;
+    ui.checkpoint("rustfmt-project-style")
+}
 /// Negative control for the diff component's file disclosure.
 pub const DROPPED_EDIT_DISCLOSURE: &str = "dropped-pointer-collapsing-language-preview";
 const EDIT_APPLY: &str = "view.language-server.assist.preview.apply";

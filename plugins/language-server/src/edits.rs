@@ -362,7 +362,13 @@ impl Planned {
             .file
             .as_mut()
             .ok_or_else(|| invalid(&name, "the file does not exist"))?;
-        let (after, cursor) = edited(&Rope::from_str(planned.image.text()), file, encoding, &name)?;
+        let (after, cursor) = edited(
+            &Rope::from_str(planned.image.text()),
+            file,
+            encoding,
+            &name,
+            None,
+        )?;
         planned.image = planned.image.with_text(Arc::from(after.to_string()));
         self.cursor = cursor;
         self.edited = true;
@@ -515,12 +521,16 @@ pub(crate) fn plan(
 /// `text` with the edits of `file` applied, and where the cursor goes. The
 /// edits' ranges must lie in the text, on character boundaries, and must not
 /// overlap; insertions at one place keep their order.
-fn edited(
+pub(crate) fn edited(
     text: &Rope,
     file: &FileEdit,
     encoding: Encoding,
     name: &str,
+    cursor_before: Option<usize>,
 ) -> Result<(Rope, Option<TextPoint>), EditError> {
+    if file.edits.len() > MAX_EDITS {
+        return Err(EditError::TooMany);
+    }
     let invalid = |reason| EditError::Invalid {
         file: name.to_owned(),
         reason,
@@ -543,7 +553,8 @@ fn edited(
     if ranges.windows(2).any(|pair| pair[1].0 < pair[0].1) {
         return Err(invalid("two changes overlap"));
     }
-    let cursor = cursor_offset(&ranges, file.cursor_after);
+    let cursor = cursor_offset(&ranges, file.cursor_after)
+        .or_else(|| cursor_before.map(|offset| follow_cursor(text, &ranges, offset)));
     let mut after = text.clone();
     for (start, end, new_text, _) in ranges.into_iter().rev() {
         after.remove(start..end);
@@ -554,6 +565,32 @@ fn edited(
     }
     let cursor = cursor.map(|offset| text::point_at(&after, offset));
     Ok((after, cursor))
+}
+
+/// Follows the original byte offset across disjoint edits. Inside a replacement,
+/// use the number of non-whitespace characters before the cursor as an anchor.
+fn follow_cursor(text: &Rope, ranges: &[(usize, usize, &String, usize)], offset: usize) -> usize {
+    let mut growth = 0_isize;
+    for &(start, end, replacement, _) in ranges {
+        if offset < start {
+            break;
+        }
+        if offset < end {
+            let rank = text
+                .slice(start..offset)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count();
+            let relative = replacement
+                .char_indices()
+                .filter(|(_, c)| !c.is_whitespace())
+                .nth(rank)
+                .map_or(replacement.len(), |(index, _)| index);
+            return (start as isize + growth) as usize + relative;
+        }
+        growth += replacement.len() as isize - (end - start) as isize;
+    }
+    (offset as isize + growth) as usize
 }
 
 /// Where the end of the edit numbered `wanted` lies in the edited text: its

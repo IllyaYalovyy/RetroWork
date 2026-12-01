@@ -491,6 +491,14 @@ impl Platform {
             })
     }
 
+    /// Whether a menu should omit this command when it is unavailable.
+    pub fn command_hidden_when_unavailable(&self, command: &CommandId) -> bool {
+        self.contributions
+            .commands
+            .get(command)
+            .is_some_and(|command| command.hide_when_unavailable)
+    }
+
     /// The values a choosing command can run with now, or `None` for a
     /// command that is not a choice.
     pub fn command_choices(&self, command: &CommandId) -> Option<Vec<crate::command::Choice>> {

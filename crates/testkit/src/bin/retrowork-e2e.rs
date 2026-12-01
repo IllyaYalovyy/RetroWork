@@ -468,6 +468,8 @@ fn launch_shared_app<'a>(
         scenarios::RUST_SYMBOL_NAVIGATION
         | scenarios::RUST_COMPLETION_IMPORT
         | scenarios::RUST_EXTRACT_FUNCTION
+        | scenarios::RUST_FORMATTING
+        | scenarios::RUSTFMT_PROJECT_STYLE
         | scenarios::LANGUAGE_EDIT_PREVIEW
         | scenarios::LANGUAGE_RESOURCE_PREVIEW => {
             let workspace = directory.join("fixtures/workspace");
@@ -498,9 +500,18 @@ fn launch_shared_app<'a>(
         })),
         "seed the saved project session",
     )?;
+    if matches!(
+        scenario,
+        scenarios::RUST_FORMATTING | scenarios::RUSTFMT_PROJECT_STYLE
+    ) {
+        copy_dir(&setup.fixtures, &directory.join("fixtures"))?;
+        seed_formatting(&workspace, scenario == scenarios::RUST_FORMATTING)?;
+    }
     if !matches!(
         scenario,
-        scenarios::LANGUAGE_HEALTH | scenarios::LANGUAGE_RESOURCE_PREVIEW
+        scenarios::LANGUAGE_HEALTH
+            | scenarios::LANGUAGE_RESOURCE_PREVIEW
+            | scenarios::RUST_FORMATTING
     ) {
         return App::launch(server, setup, &state, directory, "app");
     }
@@ -525,6 +536,57 @@ fn launch_shared_app<'a>(
         "link the fake server",
     )?;
     App::launch_with_tool_path(server, setup, &state, directory, &tools)
+}
+
+fn seed_formatting(workspace: &Path, scripted: bool) -> Outcome {
+    let main = workspace.join("app/src/main.rs");
+    io(
+        fs::write(&main, scenarios::UNFORMATTED_RUST),
+        "seed Rust source",
+    )?;
+    io(
+        fs::write(workspace.join("app/rustfmt.toml"), "tab_spaces = 2\n"),
+        "seed the package rustfmt configuration",
+    )?;
+    if scripted {
+        let uri = url::Url::from_file_path(&main)
+            .expect("absolute source path")
+            .to_string();
+        let edit = |line, end, text| {
+            serde_json::json!({
+                "range": {
+                    "start": { "line": line, "character": 0 },
+                    "end": { "line": line, "character": end }
+                },
+                "newText": text
+            })
+        };
+        let selected = edit(
+            3,
+            "let future=async{1};".len(),
+            scenarios::FORMATTED_RUST_LINE,
+        );
+        let answers = serde_json::json!({
+            "codeActionProvider": true,
+            "textDocument/formatting": [selected, edit(4, "let _=future;".len(), "  let _ = future;")],
+            "textDocument/rangeFormatting": [selected],
+            "textDocument/codeAction": [{
+                "title": "Organize imports", "kind": "source.organizeImports",
+                "edit": { "changes": { uri: [
+                    edit(0, "use std::io;".len(), "use std::fmt;"),
+                    edit(1, "use std::fmt;".len(), "use std::io;")
+                ] } }
+            }]
+        });
+        io(
+            fs::write(
+                workspace.join(".retrowork-e2e-answers.json"),
+                answers.to_string(),
+            ),
+            "seed the formatting replies",
+        )?;
+    }
+    Ok(())
 }
 
 fn seed_resource_action(workspace: &Path) -> Outcome {
@@ -1442,6 +1504,11 @@ fn run_negative_controls(
             scenarios::RUST_EXTRACT_FUNCTION,
         ),
         (
+            scenarios::DROPPED_FORMAT_SHORTCUT,
+            Fault::DropKeyboard,
+            scenarios::RUST_FORMATTING,
+        ),
+        (
             "dropped-keyboard-assisting-rust",
             Fault::DropKeyboard,
             "rust-analyzer-assistance",
@@ -1546,6 +1613,9 @@ fn run_negative_controls(
                 if scenario == scenarios::RUST_EXTRACT_FUNCTION {
                     scenarios::prepare_rust_extraction(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::RUST_FORMATTING {
+                    scenarios::prepare_rust_formatting(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::RUST_COMPLETION_IMPORT {
                     scenarios::prepare_rust_completion_import(&mut Ui::new(&mut app))?;
                 }
@@ -1581,6 +1651,9 @@ fn run_negative_controls(
                         }
                         (scenarios::RUST_EXTRACT_FUNCTION, _) => {
                             scenarios::request_rust_extraction(&mut ui)
+                        }
+                        (scenarios::RUST_FORMATTING, _) => {
+                            scenarios::format_document_by_shortcut(&mut ui)
                         }
                         (scenarios::RUST_COMPLETION_IMPORT, _) => {
                             scenarios::accept_rust_completion_import(&mut ui)
@@ -1619,6 +1692,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_EXTRACT_SHORTCUT => {
                             "trace has no `ui.activate key.alt-enter`"
+                        }
+                        scenarios::DROPPED_FORMAT_SHORTCUT => {
+                            "trace has no `ui.activate key.alt-shift-f`"
                         }
                         scenarios::DROPPED_COMPLETION_PICK => {
                             "timed out waiting for `status.message`"

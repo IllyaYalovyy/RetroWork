@@ -1,16 +1,25 @@
 //! Language assistance on request: completion, signature help,
 //! documentation, rename and code actions.
 //!
-//! Each starts only when the user runs its command in the
-//! active document, and the answer is shown in the Assistance view. Nothing
-//! appears while typing and nothing is inserted into the text unasked.
+//! Assistance actions run from commands on the active document. The import
+//! probe only determines whether the Organize Imports command can be offered.
+//! Changes to the text still require a user command.
 //! Edits to multiple files or closed files require confirmation. Undo Language
 //! Edit takes the last applied change back across every affected file.
 
-use std::{cell::RefCell, collections::BTreeSet, ops, path::PathBuf, rc::Rc, sync::Arc, thread};
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    ops,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use lsp_types::{
-    CodeActionContext, CodeActionParams, CodeActionTriggerKind, CompletionContext,
+    CodeActionContext, CodeActionKind, CodeActionParams, CodeActionTriggerKind, CompletionContext,
     CompletionParams, CompletionTriggerKind, Diagnostic as ProtocolDiagnostic, DiagnosticSeverity,
     HoverParams, Position, Range, RenameParams, SignatureHelpContext, SignatureHelpParams,
     SignatureHelpTriggerKind, TextDocumentIdentifier, TextDocumentPositionParams,
@@ -35,6 +44,7 @@ use crate::{
     edits::{DiskSnapshot, EditError, Known, Operation},
     found::file_name,
     navigation::{active_session, available},
+    servers::OrganizeImports,
     text::{self, Encoding},
 };
 
@@ -46,6 +56,7 @@ pub(crate) enum Action {
     Documentation,
     Rename,
     CodeActions,
+    OrganizeImports,
 }
 
 impl Action {
@@ -57,6 +68,7 @@ impl Action {
             Self::Documentation => "Show Documentation",
             Self::Rename => "Rename Symbol",
             Self::CodeActions => "Code Actions",
+            Self::OrganizeImports => "Organize Imports",
         }
     }
 
@@ -66,7 +78,7 @@ impl Action {
             Self::Signature => SignatureHelpRequest::METHOD,
             Self::Documentation => HoverRequest::METHOD,
             Self::Rename => Rename::METHOD,
-            Self::CodeActions => CodeActionRequest::METHOD,
+            Self::CodeActions | Self::OrganizeImports => CodeActionRequest::METHOD,
         }
     }
 
@@ -113,13 +125,18 @@ impl Action {
                 new_name: name.to_owned(),
                 work_done_progress_params: Default::default(),
             }),
-            Self::CodeActions => {
-                let range = match &spot.selection {
-                    Some(bytes) => Range::new(
+            Self::CodeActions | Self::OrganizeImports => {
+                let organize = self == Self::OrganizeImports;
+                let range = match (organize, &spot.selection) {
+                    (true, _) => Range::new(
+                        Position::default(),
+                        text::position_at(&text, text.len(), spot.encoding),
+                    ),
+                    (false, Some(bytes)) => Range::new(
                         text::position_at(&text, bytes.start, spot.encoding),
                         text::position_at(&text, bytes.end, spot.encoding),
                     ),
-                    None => Range::new(at.position, at.position),
+                    (false, None) => Range::new(at.position, at.position),
                 };
                 let point = |position| text::point(Some(&text), position, spot.encoding);
                 let selection = point(range.start)..point(range.end);
@@ -127,8 +144,12 @@ impl Action {
                     text_document: document,
                     range,
                     context: CodeActionContext {
-                        diagnostics: diagnostics_in(&session.diagnostics(), selection, position),
-                        only: None,
+                        diagnostics: if organize {
+                            Vec::new()
+                        } else {
+                            diagnostics_in(&session.diagnostics(), selection, position)
+                        },
+                        only: organize.then(|| vec![CodeActionKind::SOURCE_ORGANIZE_IMPORTS]),
                         trigger_kind: Some(CodeActionTriggerKind::INVOKED),
                     },
                     work_done_progress_params: Default::default(),
@@ -148,6 +169,7 @@ impl Action {
         let (one, many, relation) = match self {
             Self::Complete => ("completion", "completions", " for"),
             Self::CodeActions => ("code action", "code actions", " at"),
+            Self::OrganizeImports => ("organize-imports action", "organize-imports actions", ""),
             Self::Signature => return found_or_none(count, "Signature help", &subject(" for")),
             Self::Documentation => {
                 return found_or_none(count, "Documentation", &subject(" for"));
@@ -160,6 +182,12 @@ impl Action {
             count => format!("{count} {many}{}", subject(relation)),
         }
     }
+}
+
+pub(crate) fn is_organize_imports(kind: &str) -> bool {
+    let family = CodeActionKind::SOURCE_ORGANIZE_IMPORTS;
+    kind.strip_prefix(family.as_str())
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
 }
 
 /// `what` and `subject`, or that there is no `what`.
@@ -208,6 +236,7 @@ impl Spot {
 /// A request that was sent, and what the server had when it was sent.
 #[derive(Clone)]
 struct Asked {
+    action: Action,
     spot: Spot,
     known: Known,
     disk: Arc<DiskSnapshot>,
@@ -237,10 +266,44 @@ struct Preview {
     applied_summary: String,
 }
 
+/// The document revision and server analysis for which a probe is valid.
+#[derive(Clone, PartialEq, Eq)]
+struct ImportTarget {
+    document: DocumentId,
+    path: PathBuf,
+    revision: u64,
+    generation: u64,
+    analysis_cycle: u64,
+}
+
+impl ImportTarget {
+    fn new(
+        document: DocumentId,
+        session: &DocumentSession,
+        generation: u64,
+        analysis_cycle: u64,
+    ) -> Self {
+        Self {
+            document,
+            path: session.path(),
+            revision: session.revision(),
+            generation,
+            analysis_cycle,
+        }
+    }
+}
+
+enum ImportProbe {
+    Pending(RequestHandle),
+    Known(bool),
+    Retry(Instant),
+}
+
 /// The assistance of the application and the edit that can be undone.
 pub(crate) struct Assist {
     servers: Rc<LanguageServers>,
     pending: RefCell<Option<RequestHandle>>,
+    imports: Rc<RefCell<Option<(ImportTarget, ImportProbe)>>>,
     shown: RefCell<Shown>,
     last_edit: RefCell<Option<Preview>>,
     snapshot: RefCell<Option<Cancellation>>,
@@ -253,6 +316,7 @@ impl Assist {
         Self {
             servers,
             pending: RefCell::default(),
+            imports: Rc::default(),
             shown: RefCell::default(),
             last_edit: RefCell::default(),
             snapshot: RefCell::default(),
@@ -264,7 +328,30 @@ impl Assist {
     /// Why assistance cannot be asked for now, for command availability.
     pub(crate) fn available(&self, shell: &Shell, action: Action) -> Result<(), String> {
         self.idle()?;
-        available(&self.servers, shell, action.method())
+        available(&self.servers, shell, action.method())?;
+        if action == Action::OrganizeImports {
+            let (id, session) = active_session(shell).map_err(|error| error.to_string())?;
+            match self.servers.organize_imports(id) {
+                OrganizeImports::Supported => {}
+                OrganizeImports::Unspecified {
+                    generation,
+                    analysis_cycle,
+                    ..
+                } => {
+                    let target = ImportTarget::new(id, &session, generation, analysis_cycle);
+                    if !matches!(&*self.imports.borrow(), Some((key, ImportProbe::Known(true))) if *key == target)
+                    {
+                        return Err(
+                            "No Organize Imports action is available for this revision".into()
+                        );
+                    }
+                }
+                OrganizeImports::Unsupported => {
+                    return Err("The language server does not support Organize Imports".into());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn idle(&self) -> Result<(), String> {
@@ -334,8 +421,10 @@ impl Assist {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         self.withdraw();
-        if matches!(action, Action::Rename | Action::CodeActions)
-            && let Some(root) = self.servers.root(spot.document)
+        if matches!(
+            action,
+            Action::Rename | Action::CodeActions | Action::OrganizeImports
+        ) && let Some(root) = self.servers.root(spot.document)
         {
             let cancellation = Cancellation::default();
             let worker = cancellation.clone();
@@ -392,6 +481,7 @@ impl Assist {
             _ => spot.point,
         };
         let asked = Asked {
+            action,
             known: self.servers.known(cx.shell, spot.document),
             disk: Arc::new(disk),
             generation: self.servers.generation(spot.document).unwrap_or_default(),
@@ -552,7 +642,7 @@ impl Assist {
     }
 
     fn reply(
-        &self,
+        self: &Rc<Self>,
         action: Action,
         asked: Asked,
         result: Result<crate::servers::Answered, RequestError>,
@@ -563,6 +653,13 @@ impl Assist {
             .map_err(|error| error.to_string())
             .and_then(|answer| self.present(action, asked, answer, cx.shell));
         match shown {
+            Ok(mut shown) if action == Action::OrganizeImports && shown.choices.len() == 1 => {
+                let choice = shown.choices.pop().expect("one action");
+                let asked = shown.asked.expect("actions have a request");
+                if let Err(error) = self.apply_choice(choice, asked, cx) {
+                    report(cx.shell, action, &error);
+                }
+            }
             Ok(shown) => self.show(shown, cx.shell),
             Err(error) => report(cx.shell, action, &error),
         }
@@ -600,7 +697,7 @@ impl Assist {
                 shown.lines = answers::signatures(value)?;
                 shown.lines.len()
             }
-            Action::Complete | Action::CodeActions => {
+            Action::Complete | Action::CodeActions | Action::OrganizeImports => {
                 let session = spot
                     .session(shell)
                     .ok_or(RequestError::Outdated.to_string())?;
@@ -616,7 +713,9 @@ impl Assist {
                             .is_ok(),
                     )?
                 } else {
-                    answers::code_actions(value)?
+                    answers::code_actions(value, |kind| {
+                        action != Action::OrganizeImports || is_organize_imports(kind)
+                    })?
                 };
                 shown.choices = choices;
                 let count = shown.choices.len();
@@ -826,9 +925,18 @@ impl Assist {
             let shown = self.shown.borrow();
             (shown.choices.get(index).cloned(), shown.asked.clone())
         };
-        let (Some(mut choice), Some(asked)) = (choice, asked) else {
+        let (Some(choice), Some(asked)) = (choice, asked) else {
             return Ok(());
         };
+        self.apply_choice(choice, asked, cx)
+    }
+
+    fn apply_choice(
+        self: &Rc<Self>,
+        mut choice: Choice,
+        asked: Asked,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         let not_applied = |reason: &dyn std::fmt::Display| {
             CommandError::failed(format!("`{}` was not applied: {reason}", choice.label))
         };
@@ -845,7 +953,11 @@ impl Assist {
         if !matches!(choice.files.as_slice(), [Operation::Edit(file)] if file.path == asked.spot.path)
             && self.retry(
                 asked.clone(),
-                Action::CodeActions,
+                if asked.action == Action::OrganizeImports {
+                    asked.action
+                } else {
+                    Action::CodeActions
+                },
                 "",
                 Some(choice.clone()),
                 &choice.files,
@@ -994,9 +1106,97 @@ impl Assist {
     }
 }
 
+impl retrowork_platform::DocumentObserver for Assist {
+    fn documents_changed(&self, shell: &Shell) {
+        // The server observer runs first and synchronizes the revision we probe.
+        let current = Spot::active(shell).ok().and_then(|(spot, session)| {
+            let OrganizeImports::Unspecified {
+                generation,
+                analysis_cycle,
+                loading,
+            } = self.servers.organize_imports(spot.document)
+            else {
+                return None;
+            };
+            let target = ImportTarget::new(spot.document, &session, generation, analysis_cycle);
+            Some((target, spot, session, loading))
+        });
+        let mut imports = self.imports.borrow_mut();
+        if imports
+            .as_ref()
+            .is_some_and(|(key, _)| current.as_ref().is_none_or(|(target, ..)| key != target))
+            && let Some((_, ImportProbe::Pending(request))) = imports.take()
+        {
+            self.servers.cancel(&request);
+        }
+        let Some((target, mut spot, session, loading)) = current else {
+            return;
+        };
+        if loading
+            || matches!(
+                &*imports,
+                Some((_, ImportProbe::Pending(_) | ImportProbe::Known(_)))
+            )
+            || matches!(&*imports, Some((_, ImportProbe::Retry(at))) if *at > Instant::now())
+        {
+            return;
+        }
+        let action = Action::OrganizeImports;
+        let pending = Rc::downgrade(&self.imports);
+        spot.encoding = self.servers.encoding(spot.document);
+        let requested = target.clone();
+        let reply = self.servers.probe_synced(
+            shell,
+            spot.document,
+            action.method(),
+            |identifier| action.params(identifier, &spot, &session, ""),
+            move |result, _| {
+                let Some(pending) = pending.upgrade() else {
+                    return;
+                };
+                let mut pending = pending.borrow_mut();
+                let Some((key, probe @ ImportProbe::Pending(_))) = pending.as_mut() else {
+                    return;
+                };
+                if *key != requested {
+                    return;
+                }
+                *probe = match result {
+                    Ok(answer) => match answers::code_actions(answer.value, is_organize_imports) {
+                        Ok(choices)
+                            if choices.choices.iter().any(|choice| {
+                                choice.files.iter().any(|file|
+                            matches!(file, Operation::Edit(edit) if !edit.edits.is_empty()))
+                            }) =>
+                        {
+                            ImportProbe::Known(true)
+                        }
+                        Ok(_) if answer.loading.is_some() => ImportProbe::Retry(Instant::now()),
+                        Ok(_) => ImportProbe::Known(false),
+                        Err(_) => retry_import_probe(),
+                    },
+                    Err(_) => retry_import_probe(),
+                };
+            },
+        );
+        *imports = Some((
+            target,
+            reply.map_or_else(|_| retry_import_probe(), ImportProbe::Pending),
+        ));
+    }
+}
+
+/// Backs off on transient failures until a later platform turn.
+fn retry_import_probe() -> ImportProbe {
+    ImportProbe::Retry(Instant::now() + Duration::from_secs(1))
+}
+
 impl ModuleResource for Assist {
     fn shutdown(&self) {
         self.withdraw();
+        if let Some((_, ImportProbe::Pending(request))) = self.imports.borrow_mut().take() {
+            self.servers.cancel(&request);
+        }
     }
 
     fn begin_shutdown(&self) -> Option<thread::JoinHandle<()>> {

@@ -600,6 +600,27 @@ validated: Nucleo for matching, `ignore` for traversal and ignore rules, and
   Find File menu item and shortcut is operated by those scenarios. The module is
   inside the line-coverage scope. No performance run was made.
 
+### Rust formatting
+
+- **Code > Format Document** (`Alt+Shift+F`) and **Format Selection** format the
+  current editor text with rust-analyzer. Each successful change is one undo
+  step. The cursor follows the returned edits. Rust selection formatting
+  uses nightly rustfmt. The formatter takes its options from the package's
+  `rustfmt.toml` and its Rust edition from Cargo analysis.
+- `editor.format-on-save` defaults to false. When enabled, **Save** and
+  **Save All** give the server a chance to format the saved revision. Failure,
+  timeout or typing during the request leaves the original save snapshot
+  intact. The status and Output give the reason. Save As writes the current
+  text to the chosen destination, and launch preparation uses the exact
+  revisions the user approved.
+- **Organize Imports** appears when the server advertises the source action.
+  When the server leaves the kinds unspecified, RetroWork looks for an
+  applicable edit for the current revision before showing the item.
+- A null rust-analyzer reply leaves the outcome unconfirmed. RetroWork
+  keeps any separate diagnostic in the Language Server Log and reports
+  `rustup component add rustfmt` as guidance if the component is missing.
+  An explicit empty edit list is a successful no-op.
+
 ### Explicit language assistance
 
 The Language Servers module gained a Code menu, an Assistance view and six

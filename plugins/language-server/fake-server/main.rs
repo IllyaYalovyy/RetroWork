@@ -7,6 +7,8 @@
 //! - `initialize` with full text synchronization, `shutdown` with `null`, and
 //!   `exit` by exiting with 0 after `shutdown` was answered, 1 otherwise;
 //! - `fake/echo` with its parameters;
+//! - `fake/stderr` by writing the supplied text to stderr and acknowledging it;
+//! - `fake/reply` by releasing a deferred request with the supplied result or error;
 //! - `fake/progress` by publishing a work-done update, then with `null`;
 //! - `fake/held` only when the next `textDocument/didOpen`, `didChange` or
 //!   `didClose` arrives, with that message's version. Cancellation is logged
@@ -166,6 +168,8 @@ const SCRIPTED: &[&str] = &[
     "textDocument/signatureHelp",
     "textDocument/rename",
     "textDocument/codeAction",
+    "textDocument/formatting",
+    "textDocument/rangeFormatting",
 ];
 
 fn send(message: impl Into<Message>) {
@@ -236,9 +240,20 @@ fn initialize_result(options: &Options) -> Value {
             "hoverProvider": true,
             "signatureHelpProvider": {},
             "renameProvider": true,
-            "codeActionProvider": true
+            "codeActionProvider": { "codeActionKinds": ["quickfix", "refactor"] }
         })
     });
+    if options.capabilities.is_none() && options.answers.is_some() {
+        capabilities["documentFormattingProvider"] = json!(true);
+        capabilities["documentRangeFormattingProvider"] = json!(true);
+        let actions = navigation_answer(options, "codeActionProvider");
+        if !actions.is_null() {
+            capabilities["codeActionProvider"] = actions;
+        } else if navigation_answer(options, "organizeImports") == true {
+            capabilities["codeActionProvider"] =
+                json!({ "codeActionKinds": ["source.organizeImports"] });
+        }
+    }
     capabilities["textDocumentSync"] = sync;
     capabilities["positionEncoding"] = json!(encoding);
     if options.pull {
@@ -358,6 +373,27 @@ fn main() {
                     });
                 }
                 "fake/echo" => send(Response::new_ok(request.id, request.params)),
+                "fake/stderr" => {
+                    eprintln!("{}", request.params["text"].as_str().expect("stderr text"));
+                    send(Response::new_ok(request.id, Value::Null));
+                }
+                "fake/reply" => {
+                    let index = deferred
+                        .iter()
+                        .position(|(id, _)| json!(id) == request.params["id"])
+                        .expect("a deferred request");
+                    let (id, _) = deferred.remove(index);
+                    if let Some(error) = request.params["error"].as_str() {
+                        send(Response::new_err(
+                            id,
+                            ErrorCode::RequestFailed as i32,
+                            error.into(),
+                        ));
+                    } else {
+                        send(Response::new_ok(id, request.params["result"].clone()));
+                    }
+                    send(Response::new_ok(request.id, Value::Null));
+                }
                 "fake/progress" => {
                     progress(request.params);
                     send(Response::new_ok(request.id, Value::Null));
@@ -397,6 +433,20 @@ fn main() {
                         .is_some_and(|file| Path::new(file).exists()) =>
                 {
                     deferred.push((request.id, request.method));
+                }
+                "textDocument/formatting" | "textDocument/rangeFormatting" => {
+                    let reply = navigation_answer(&options, &request.method);
+                    if reply["hold"] == true {
+                        deferred.push((request.id, request.method));
+                    } else if let Some(error) = reply["error"].as_str() {
+                        send(Response::new_err(
+                            request.id,
+                            ErrorCode::RequestFailed as i32,
+                            error.into(),
+                        ));
+                    } else {
+                        send(Response::new_ok(request.id, reply));
+                    }
                 }
                 method if SCRIPTED.contains(&method) && options.defer_answers => {
                     deferred.push((request.id, request.method));
@@ -482,14 +532,16 @@ fn main() {
                         ));
                     }
                 }
-                "$/cancelRequest" if options.hold_definitions.is_some() => {
+                "$/cancelRequest" => {
                     let id = &notification.params["id"];
-                    if let Some(index) = deferred.iter().position(|(key, _)| json!(key) == *id) {
+                    if let Some(index) = deferred.iter().position(|(key, method)| {
+                        (options.hold_definitions.is_some() || method == "textDocument/formatting")
+                            && json!(key) == *id
+                    }) {
                         let (id, method) = deferred.remove(index);
-                        send(Response::new_ok(
-                            id.clone(),
-                            navigation_answer(&options, &method),
-                        ));
+                        let reply = navigation_answer(&options, &method);
+                        let value = reply.get("late").cloned().unwrap_or(reply);
+                        send(Response::new_ok(id.clone(), value));
                         log.record(&json!({ "lateReply": id }));
                     }
                 }

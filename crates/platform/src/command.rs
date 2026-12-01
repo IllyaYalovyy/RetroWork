@@ -99,6 +99,7 @@ pub struct CommandDefinition {
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
     pub(crate) requires_arguments: bool,
+    pub(crate) hide_when_unavailable: bool,
 }
 impl CommandDefinition {
     /// Defines a command that is available unless a predicate is added.
@@ -114,6 +115,7 @@ impl CommandDefinition {
             availability: None,
             choices: None,
             requires_arguments: false,
+            hide_when_unavailable: false,
         }
     }
     /// Says that the command fails without arguments, so a control that
@@ -128,6 +130,11 @@ impl CommandDefinition {
         check: impl Fn(&Shell, &ServiceAccess<'_>, Option<&Value>) -> Result<(), String> + 'static,
     ) -> Self {
         self.availability = Some(Rc::new(check));
+        self
+    }
+    /// Omits this command's menu item when its availability check refuses it.
+    pub fn hide_when_unavailable(mut self) -> Self {
+        self.hide_when_unavailable = true;
         self
     }
     /// Makes the command a choice among values: toolbar buttons and menu
@@ -149,4 +156,5 @@ pub(crate) struct RegisteredCommand {
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
     pub(crate) requires_arguments: bool,
+    pub(crate) hide_when_unavailable: bool,
 }

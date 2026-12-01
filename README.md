@@ -229,8 +229,27 @@ the active project's recent server stderr and protocol trace. The log is
 bounded and starts fresh when the server restarts.
 
 In Rust files of Cargo projects, rust-analyzer's errors and warnings are
-underlined in the editor and listed in *Problems* with the build's. The Go
-menu offers Go to Definition (`F12`), Go to Declaration, Go to Type
+underlined in the editor and listed in *Problems* with the build's.
+
+Use **Code > Format Document** (`Alt+Shift+F`) to format the current buffer,
+or **Code > Format Selection** for selected lines. Selection formatting with
+rust-analyzer requires nightly rustfmt. rust-analyzer runs rustfmt using the
+file's project configuration and the Cargo crate's edition. Each formatting
+change is one undo step, and the editor follows the cursor through the edits.
+**Code > Organize Imports** appears when the server advertises that source
+action or returns an applicable edit when RetroWork checks for it.
+Install a missing formatter with `rustup component add rustfmt`.
+
+To format before **Save** and **Save All**, set `format-on-save = true` under
+`[editor]` in Settings. The default is off. A failed or timed-out formatter
+leaves the save snapshot unchanged and reports the reason. Later typing
+stays unsaved. Save As writes the current text to the chosen destination.
+Build, Run and Test save the exact revisions you approved.
+If rust-analyzer returns a null reply, RetroWork reports that formatting
+could not be confirmed. **Tools > Show Language Server Log** shows any
+separate diagnostics from the formatter process.
+
+The Go menu offers Go to Definition (`F12`), Go to Declaration, Go to Type
 Definition, Go to Implementations, Show Call Hierarchy, Find References
 (`Shift+F12`) and Document Symbols (`Ctrl+Shift+O`). A single definition,
 declaration, type or implementation opens at once. Other results appear in

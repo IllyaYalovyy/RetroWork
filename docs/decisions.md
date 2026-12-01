@@ -789,3 +789,15 @@ Completion imports use the existing `lsp-types` capability and edit types
 and retain the server's completion payload in `serde_json` for the resolve
 request. The editor applies the insertion and import edits through the
 existing workspace edit transaction, so they share one undo step.
+
+## Rust formatting
+
+Reuse the installed **rust-analyzer** and **rustfmt** through the existing
+`lsp-types` client. rust-analyzer already has the unsaved text, Cargo crate
+edition and working directory for `rustfmt.toml`. Running `cargo fmt` would
+require writing the buffer first and could change other files on disk.
+The editor uses its existing text replacement and save worker. Import
+organization uses the existing checked workspace edit support. The Editor
+also uses the workspace's existing `ropey` dependency for formatter replies
+so save snapshots share storage with the editor. This adds no new tool or
+library to the workspace.

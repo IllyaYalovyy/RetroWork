@@ -222,8 +222,15 @@ fn completion_edit(
 
 /// Lists edit-only code actions, including file operations. Hides disabled
 /// or command-bearing actions because applying the edit alone is incomplete.
-pub(crate) fn code_actions(value: Value) -> Result<Choices, String> {
-    let offered = read::<Vec<CodeActionOrCommand>>(value)?.unwrap_or_default();
+pub(crate) fn code_actions(
+    value: Value,
+    accepts_kind: impl Fn(&str) -> bool,
+) -> Result<Choices, String> {
+    let mut offered = read::<Vec<CodeActionOrCommand>>(value)?.unwrap_or_default();
+    offered.retain(|item| match item {
+        CodeActionOrCommand::CodeAction(action) => accepts_kind(action_key(action).1),
+        CodeActionOrCommand::Command(_) => accepts_kind(""),
+    });
     let total = offered.len();
     let mut ambiguous = vec![false; total];
     let mut first = HashMap::new();
@@ -313,10 +320,10 @@ mod tests {
         let selected = action("Fix greeting");
         let mut offered = vec![selected.clone()];
         offered.extend((1..MAX_RESULTS).map(|index| action(&format!("Action {index}"))));
-        let first = code_actions(json!(offered)).unwrap();
+        let first = code_actions(json!(offered), |_| true).unwrap();
         assert!(!first.choices[0].ambiguous);
         offered.push(selected.clone());
-        let duplicate = code_actions(json!(offered)).unwrap();
+        let duplicate = code_actions(json!(offered), |_| true).unwrap();
         assert_eq!(duplicate.choices.len(), MAX_RESULTS);
         assert!(duplicate.choices[0].ambiguous);
         assert!(retried_code_action(json!(offered), &first.choices[0]).is_err());
@@ -386,7 +393,7 @@ mod tests {
             { "title": "disabled", "edit": edit, "disabled": { "reason": "no" } },
             command,
         ]);
-        let found = code_actions(answer).unwrap();
+        let found = code_actions(answer, |_| true).unwrap();
         let labels: Vec<&str> = found.choices.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["edit"]);
         assert_eq!(found.hidden, 4);
