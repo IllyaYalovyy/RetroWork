@@ -406,6 +406,17 @@ impl<'a> Ui<'a> {
         Ok(self.driver.snapshot()?.trace_seq)
     }
 
+    /// Returns the visible failure of a command dispatched by a control.
+    pub(crate) fn command_failure(&mut self, mark: u64, command: &str) -> Outcome<Option<String>> {
+        let prefix = format!("Command `{command}` failed:");
+        Ok(self
+            .driver
+            .trace_since(mark)?
+            .into_iter()
+            .find(|event| event.kind == "command.failed" && event.detail.starts_with(&prefix))
+            .map(|event| event.detail))
+    }
+
     /// Checks that the trace after `mark` contains events matching `expected`
     /// in this order (other events may lie between). Each expectation is
     /// `(kind, detail-substring)`.

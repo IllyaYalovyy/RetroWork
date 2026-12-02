@@ -843,3 +843,12 @@ runner keeps cancellation and results under one action.
 The Projects module captures effective settings when a process starts so
 Rerun Last can preserve them across changes to the active project or
 configuration. This uses the existing toolchain and dependencies.
+
+## Everyday Rust workflow
+
+Reuse the multi-crate Cargo fixture and the existing XTEST runner for the
+whole edit and test workflow. The runner imports a private copy of the
+workspace so it can create project metadata and edit files through the IDE.
+The installed rust-analyzer supplies completion, extraction and rename,
+rustfmt formats the unsaved module, and Cargo tests the revision saved by
+the IDE. These steps use the existing libraries and toolchain.

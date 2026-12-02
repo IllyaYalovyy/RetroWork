@@ -469,6 +469,19 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::EVERYDAY_RUST => {
+            let fixtures = directory.join("fixtures");
+            copy_dir(&setup.fixtures, &fixtures)?;
+            io(
+                fs::remove_file(
+                    fixtures
+                        .join("workspace")
+                        .join(retrowork_projects::config::CONFIG_PATH),
+                ),
+                "prepare an unconfigured Cargo workspace for import",
+            )?;
+            return App::launch(server, setup, &state, directory, "app");
+        }
         scenarios::PROJECT_REFRESH
         | scenarios::RUST_SYMBOL_NAVIGATION
         | scenarios::RUST_COMPLETION_IMPORT
@@ -1630,6 +1643,11 @@ fn run_negative_controls(
             scenarios::CURSOR_RUN,
         ),
         (
+            scenarios::DROPPED_EVERYDAY_RENAME,
+            Fault::DropPointer,
+            scenarios::EVERYDAY_RUST,
+        ),
+        (
             "dropped-pointer-configuring-cargo",
             Fault::DropPointer,
             "cargo-configuration-and-test-results",
@@ -1730,6 +1748,9 @@ fn run_negative_controls(
                 if scenario == scenarios::CARGO_EDITOR_TEST {
                     scenarios::request_unsaved_cargo_test(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::EVERYDAY_RUST {
+                    scenarios::prepare_everyday_rename(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::SOURCE_FILES {
                     scenarios::prepare_file_rename_control(&mut Ui::new(&mut app))?;
                 }
@@ -1771,6 +1792,7 @@ fn run_negative_controls(
                         }
                         (scenarios::RUST_POLICY, _) => scenarios::choose_rust_policy(&mut ui),
                         (scenarios::CURSOR_RUN, _) => scenarios::request_rerun_shortcut(&mut ui),
+                        (scenarios::EVERYDAY_RUST, _) => scenarios::apply_everyday_rename(&mut ui),
                         (scenarios::CARGO_EDITOR_TEST, _) => {
                             scenarios::approve_cargo_manifest(&mut ui)
                         }
@@ -1780,6 +1802,9 @@ fn run_negative_controls(
                         _ => run(&mut ui),
                     }
                 };
+                if scenario == scenarios::EVERYDAY_RUST && outcome.is_err() {
+                    scenarios::expect_everyday_rename_unapplied(&mut Ui::new(&mut app))?;
+                }
                 app.screenshot("after")?;
                 Ok::<_, String>(outcome)
             })();
@@ -1824,6 +1849,9 @@ fn run_negative_controls(
                             "trace has no `ui.activate menu.run.rust-project-settings`"
                         }
                         scenarios::DROPPED_RERUN_SHORTCUT => "trace has no `ui.key_down ctrl-f6`",
+                        scenarios::DROPPED_EVERYDAY_RENAME => {
+                            "trace has no `ui.activate view.language-server.assist.preview.apply`"
+                        }
                         scenarios::DROPPED_LAUNCH_CONFIRMATION => {
                             "timed out waiting for `dialog.save-manifests-before-launch.confirm`"
                         }

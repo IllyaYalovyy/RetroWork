@@ -16,6 +16,12 @@ use retrowork_workbench::{
 
 use crate::driver::{FileChange, Outcome, Ui};
 
+mod everyday;
+use everyday::everyday_rust;
+pub use everyday::{
+    apply_everyday_rename, expect_everyday_rename_unapplied, prepare_everyday_rename,
+};
+
 /// One user workflow.
 pub struct Scenario {
     /// Stable name, used on the command line and in reports.
@@ -58,8 +64,19 @@ pub const SOURCE_FILES: &str = "create-open-and-rename-source-files";
 /// Pointer fault applied to the Rename button.
 pub const DROPPED_FILE_RENAME: &str = "dropped-pointer-confirming-file-rename";
 
+/// Native Rust editing and testing in one workspace session.
+pub const EVERYDAY_RUST: &str = "everyday-rust-edit-and-test";
+/// Drops the Apply click in the everyday workflow's rename preview.
+pub const DROPPED_EVERYDAY_RENAME: &str = "dropped-pointer-applying-everyday-rename";
+
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: EVERYDAY_RUST,
+        proves: "imports a Cargo workspace, creates a module, completes a type with its import, extracts and renames across crates, undoes and reapplies the rename, and formats, tests and repairs the new source",
+        run: everyday_rust,
+        native_only: true,
+    },
     Scenario {
         name: SOURCE_FILES,
         proves: "creates and opens files with the system choosers, navigates a new module with rust-analyzer, and keeps unsaved text through a collision, Cancel, filesystem rename, Save and restart",
@@ -1409,11 +1426,15 @@ fn is_import_completion(line: &str) -> bool {
 
 fn request_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
     place_cursor(ui, 2, 37)?;
+    reveal_import_completion(ui, is_import_completion)
+}
+
+fn reveal_import_completion(ui: &mut Ui<'_>, matches: fn(&str) -> bool) -> Outcome {
     let complete = Control::new("ctrl-space", "complete", "complete");
     assist_until(ui, &complete, true, |snapshot| {
-        assistance(snapshot).into_iter().any(is_import_completion)
+        assistance(snapshot).into_iter().any(matches)
     })?;
-    let row = assistance_row(ui, is_import_completion)?;
+    let row = assistance_row(ui, matches)?;
     let area = ui.visible("dock.bottom")?.bounds.center();
     for _ in 0..64 {
         let snapshot = ui.wait_for("the import completion", |snapshot| {
@@ -1423,7 +1444,7 @@ fn request_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
         if target.visible.is_some() {
             return Ok(());
         }
-        let notches = if target.bounds.y > area.1 { 3 } else { -3 };
+        let notches = if target.bounds.y > area.1 { 1 } else { -1 };
         ui.scroll_at(area, notches)?;
     }
     Err("the import completion did not scroll into view".into())
@@ -1784,6 +1805,11 @@ fn enlarge_bottom_dock(ui: &mut Ui<'_>, height: f32) -> Outcome {
 /// Opens a cross-package preview by mouse or keyboard, with the library closed.
 pub fn prepare_workspace_rename(ui: &mut Ui<'_>, by_keyboard: bool) -> Outcome {
     prepare_rust_assistance(ui)?;
+    request_rename(ui, by_keyboard, "salutation")?;
+    expect_preview_files(ui, &["app/src/main.rs", "greeter/src/lib.rs"])
+}
+
+fn request_rename(ui: &mut Ui<'_>, by_keyboard: bool, name: &str) -> Outcome {
     let rename = Control::new("f2", "rename", "rename");
     assist_until_then(
         ui,
@@ -1793,11 +1819,10 @@ pub fn prepare_workspace_rename(ui: &mut Ui<'_>, by_keyboard: bool) -> Outcome {
         |ui| {
             ui.expect_focused(ASSISTANCE_INPUT)?;
             ui.press("ctrl-a")?;
-            ui.type_text("salutation")?;
+            ui.type_text(name)?;
             ui.press("enter")
         },
-    )?;
-    expect_preview_files(ui, &["app/src/main.rs", "greeter/src/lib.rs"])
+    )
 }
 
 fn expect_preview_files(ui: &mut Ui<'_>, paths: &[&str]) -> Outcome {
@@ -1855,10 +1880,14 @@ pub fn set_preview_file_collapsed(ui: &mut Ui<'_>, collapsed: bool) -> Outcome {
 
 /// Clicks Apply and requires a trace from the actual preview control.
 pub fn apply_workspace_rename(ui: &mut Ui<'_>) -> Outcome {
+    apply_rename_preview(ui, "Renamed `greeting` in 3 files")
+}
+
+fn apply_rename_preview(ui: &mut Ui<'_>, result: &str) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.click(EDIT_APPLY)?;
     ui.expect_trace(mark, &[("ui.activate", EDIT_APPLY)])?;
-    ui.expect_text("status.message", "Renamed `greeting` in 3 files")?;
+    ui.expect_text("status.message", result)?;
     ui.expect_absent(EDIT_APPLY)
 }
 
@@ -2115,13 +2144,17 @@ fn assist_until_then(
             choose(ui, "code", control.item)?;
             format!("menu.code.{}", control.item)
         };
-        ui.expect_trace(
-            mark,
-            &[
-                ("ui.activate", &activation),
-                ("command.executed", &control.command),
-            ],
-        )?;
+        ui.expect_trace(mark, &[("ui.activate", &activation)])?;
+        if let Some(failure) = ui.command_failure(mark, &control.command)? {
+            if !failure.ends_with("rust-analyzer is busy; try again")
+                || std::time::Instant::now() >= deadline
+            {
+                return Err(failure);
+            }
+            ui.expect_text_contains(ANALYSIS_STATUS, "Analysis ready")?;
+            continue;
+        }
+        ui.expect_trace(mark, &[("command.executed", &control.command)])?;
         then(ui)?;
         let snapshot = ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
             ui.wait_for("an answer from rust-analyzer", |snapshot| {
@@ -3888,6 +3921,14 @@ pub fn approve_cargo_manifest(ui: &mut Ui<'_>) -> Outcome {
 
 /// Clicks Save and Continue and requires the modal to close and Cargo to start.
 pub fn approve_unsaved_cargo_test(ui: &mut Ui<'_>) -> Outcome {
+    approve_source_save(
+        ui,
+        "alpha/tests/first.rs",
+        "cargo test -p alpha --test first --profile=dev",
+    )
+}
+
+fn approve_source_save(ui: &mut Ui<'_>, path: &str, invocation: &str) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.click(SAVE_LAUNCH_CONFIRM)?;
     ui.expect_absent(SAVE_LAUNCH_CONFIRM)?;
@@ -3896,11 +3937,8 @@ pub fn approve_unsaved_cargo_test(ui: &mut Ui<'_>) -> Outcome {
         &[
             ("dialog.closed", "save-before-launch.confirm"),
             ("launch.waiting-for-saves", "Test"),
-            ("document.saved", "alpha/tests/first.rs"),
-            (
-                "task.started",
-                "cargo test -p alpha --test first --profile=dev",
-            ),
+            ("document.saved", path),
+            ("task.started", invocation),
         ],
     )
 }
