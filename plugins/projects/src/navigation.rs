@@ -2,6 +2,43 @@
 
 use super::*;
 use config::{Group, LogicalRoot, ProjectConfig};
+use std::{borrow::Cow, ffi::OsString, fmt::Write as _, os::unix::ffi::OsStringExt as _};
+
+const FILE_ID: &str = "file:";
+const FILE_BYTES_ID: &str = "file-bytes:";
+
+/// Identifies a relative path without folding raw filename bytes into display text.
+pub(super) fn file_id(path: &Path) -> String {
+    if let Some(path) = path.to_str() {
+        return format!("{FILE_ID}{path}");
+    }
+    let mut id = String::from(FILE_BYTES_ID);
+    for byte in path.as_os_str().as_encoded_bytes() {
+        write!(&mut id, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    id
+}
+
+/// Whether the row represents a path, whose children are loaded on expansion.
+pub(super) fn is_file_id(id: &str) -> bool {
+    id.starts_with(FILE_ID) || id.starts_with(FILE_BYTES_ID)
+}
+
+/// Recovers a relative path from a saved row key.
+fn file_id_path(id: &str) -> Option<Cow<'_, Path>> {
+    if let Some(path) = id.strip_prefix(FILE_ID) {
+        return Some(Cow::Borrowed(Path::new(path)));
+    }
+    let (pairs, rest) = id.strip_prefix(FILE_BYTES_ID)?.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let bytes = pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Some(Cow::Owned(PathBuf::from(OsString::from_vec(bytes))))
+}
 
 /// Cached navigation for one project; directories are read only when expanded.
 #[derive(Default)]
@@ -11,6 +48,7 @@ pub(super) struct Navigation {
     pub(super) logical_roots: Arc<[LogicalRoot]>,
     /// Roots, relative to the project, that the project declares as generated.
     pub(super) generated: Vec<PathBuf>,
+    mapped_files: BTreeSet<PathBuf>,
     paths: BTreeMap<String, PathBuf>,
     loaded: BTreeSet<String>,
     pending: BTreeSet<String>,
@@ -51,7 +89,11 @@ impl Navigation {
             if !canonical.starts_with(directory) {
                 continue;
             }
-            let id = format!("file:{}", root.path.display());
+            let id = file_id(&root.path);
+            let is_folder = canonical.is_dir();
+            if !is_folder {
+                navigation.mapped_files.insert(canonical.clone());
+            }
             if navigation
                 .paths
                 .insert(id.clone(), canonical.clone())
@@ -62,7 +104,7 @@ impl Navigation {
             groups.entry(root.group).or_default().push(TreeNode {
                 id,
                 label: root.path.display().to_string(),
-                is_folder: canonical.is_dir(),
+                is_folder,
                 expanded: false,
                 children: vec![],
             });
@@ -99,13 +141,83 @@ impl Navigation {
         let node = find(&self.roots, id).filter(|node| !node.is_folder)?;
         self.paths.get(&node.id).cloned()
     }
+
+    /// A rename must leave every configured file root pointing to an existing entry.
+    /// Check the row ID as well as its target so a selected symlink root cannot
+    /// turn into a rename of the regular file it points to.
+    pub(super) fn rename_leaf(&self, id: &str) -> Result<PathBuf, String> {
+        let path = self.leaf(id).ok_or("Select a file in Projects")?;
+        if self.mapped_files.contains(&path)
+            || self
+                .roots
+                .iter()
+                .flat_map(|group| &group.children)
+                .any(|root| !root.is_folder && root.id == id)
+        {
+            return Err("Files mapped directly in the project tree cannot be renamed".into());
+        }
+        Ok(path)
+    }
+
+    /// Reads the tree ancestors required to show a saved file selection.
+    pub(super) fn read_selection(&mut self, root: &Path, selected: &str) {
+        let Some(relative) = file_id_path(selected) else {
+            return;
+        };
+        if relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return;
+        }
+        let mut directories: BTreeSet<_> = relative
+            .ancestors()
+            .skip(1)
+            .map(|ancestor| {
+                let name = if ancestor.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    ancestor
+                };
+                file_id(name)
+            })
+            .collect();
+        // The saved child path is canonical. Its configured root can use an alias.
+        let selected_path = root.join(relative);
+        directories.extend(
+            self.roots
+                .iter()
+                .flat_map(|group| &group.children)
+                .filter(|node| node.is_folder)
+                .filter_map(|node| {
+                    let target = self.paths.get(&node.id)?;
+                    (selected_path != *target && selected_path.starts_with(target))
+                        .then(|| node.id.clone())
+                }),
+        );
+        self.reread(root, &directories);
+    }
+
     /// Reads only the directories previously opened or awaiting their first read.
     pub(super) fn reread(&mut self, root: &Path, previous: &BTreeSet<String>) {
-        for id in previous {
+        // Load configured aliases first, then UTF-8 ancestors of encoded paths.
+        // Within each encoding a directory key sorts before its descendants.
+        let roots: Vec<_> = self
+            .roots
+            .iter()
+            .flat_map(|group| &group.children)
+            .filter(|node| previous.contains(&node.id))
+            .map(|node| node.id.clone())
+            .collect();
+        let (encoded, plain) = previous
+            .iter()
+            .partition::<Vec<_>, _>(|id| id.starts_with(FILE_BYTES_ID));
+        for id in roots.iter().chain(plain).chain(encoded) {
             if self.paths.len() >= 20_000 {
                 break;
             }
-            if let Some(path) = self.paths.get(id)
+            if !self.loaded.contains(id)
+                && let Some(path) = self.paths.get(id)
                 && let Ok(children) = read_children(root, path)
             {
                 self.install_children(id, children);
@@ -232,7 +344,7 @@ fn read_children(root: &Path, path: &Path) -> Result<Vec<(TreeNode, PathBuf)>, S
         let path = entry.path();
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
         let node = TreeNode {
-            id: format!("file:{}", relative.display()),
+            id: file_id(relative),
             label: entry.file_name().to_string_lossy().into(),
             children: vec![],
             is_folder: kind.is_dir(),

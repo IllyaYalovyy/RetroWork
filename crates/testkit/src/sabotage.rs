@@ -131,6 +131,13 @@ impl UiDriver for Sabotage<'_> {
         }
     }
 
+    fn choose_file(&mut self, path: Option<&str>) -> Outcome {
+        match self.fault {
+            Fault::DropKeyboard => self.inject(),
+            _ => self.inner.choose_file(path),
+        }
+    }
+
     fn choose_save_path(&mut self, path: Option<&str>) -> Outcome {
         match self.fault {
             Fault::DropKeyboard => self.inject(),

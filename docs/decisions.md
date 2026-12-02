@@ -820,3 +820,10 @@ Projects restarts the affected server after a metadata refresh so it can also
 pick up toolchain and Cargo configuration changes. This uses the existing
 server lifecycle and keeps source watching out of the LSP client.
 [Rust-analyzer configuration](https://rust-analyzer.github.io/book/configuration.html#rust-analyzer.files.watcher)
+
+### Exclusive file rename
+
+The editor uses the existing `rustix::fs::renameat_with` API with
+`RenameFlags::NOREPLACE` on Linux. The same-directory move preserves the file
+and rejects a destination created by another process. The workbench uses GPUI's
+file pickers and dialog controls.

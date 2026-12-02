@@ -799,7 +799,7 @@ impl<'a> App<'a> {
             return Err("system dialogs require operating-system input".into());
         }
         let mark = self.snapshot()?.trace_seq;
-        let dialog = poll("the system folder picker", STARTUP_PATIENCE, || {
+        let dialog = poll("the system path picker", STARTUP_PATIENCE, || {
             let tree = text(text(self.server.connection.query_tree(self.server.root))?.reply())?;
             for child in tree.children {
                 if child == self.window {
@@ -1360,6 +1360,11 @@ impl UiDriver for App<'_> {
 
     fn choose_folder(&mut self, path: Option<&str>) -> Outcome {
         let prompt = self.prepare_folder(path)?;
+        self.finish_picker(prompt)
+    }
+
+    fn choose_file(&mut self, path: Option<&str>) -> Outcome {
+        let prompt = self.prepare_picker(path, "open-file")?;
         self.finish_picker(prompt)
     }
 

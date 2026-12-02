@@ -87,6 +87,23 @@ pub const MODULE_ID: &str = "retrowork.editor";
 /// Document kind of a source file; its resource is the file's path.
 pub const DOCUMENT_SOURCE: &str = "projects.source";
 
+/// Creates an empty source at a path chosen in the system picker.
+pub const COMMAND_NEW_FILE: &str = "editor.new-file";
+/// Opens a source at a path chosen in the system picker.
+pub const COMMAND_OPEN_FILE: &str = "editor.open-file";
+
+/// Renames a sibling file on the editor worker, preserving its open session if present.
+/// After an admitted move, calls `finished` on the UI thread with its new path
+/// on success or `None` on failure. An unchanged name completes immediately.
+pub fn rename_source(
+    source: &Path,
+    name: &str,
+    finished: impl FnOnce(Option<&Path>, &mut retrowork_platform::CommandContext<'_>) + Send + 'static,
+    cx: &mut retrowork_platform::CommandContext<'_>,
+) -> Result<(), retrowork_platform::CommandError> {
+    document::rename_source(source, name, Box::new(finished), cx)
+}
+
 /// Saves the active source document, or the one named by a `document` argument.
 pub const COMMAND_SAVE: &str = "projects.save";
 /// Saves the active source under a new name through the system dialog. A
@@ -195,9 +212,20 @@ impl Module for EditorModule {
                 .map_err(|error| ActivationError::new(error.to_string()))?,
         );
         cx.manage(factory.clone());
+        cx.provide(factory.clone())?;
         cx.document_factory(DocumentKind::literal(DOCUMENT_SOURCE), factory)?;
 
         let commands = [
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_NEW_FILE),
+                "New File",
+                commands::new_file,
+            ),
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_OPEN_FILE),
+                "Open File",
+                commands::open_file,
+            ),
             CommandDefinition::new(CommandId::literal(COMMAND_SAVE), "Save", commands::save)
                 .available_when(|shell, _, args| commands::can_save(shell, args)),
             CommandDefinition::new(
@@ -227,6 +255,20 @@ impl Module for EditorModule {
         register_line_commands(cx)?;
         register_clipboard(cx)?;
         let items = [
+            (
+                COMMAND_NEW_FILE,
+                "new-file",
+                "New File…",
+                Some("ctrl-n"),
+                -20,
+            ),
+            (
+                COMMAND_OPEN_FILE,
+                "open-file",
+                "Open File…",
+                Some("ctrl-alt-o"),
+                -19,
+            ),
             (COMMAND_SAVE, "save", "Save", Some("ctrl-s"), 90),
             (
                 COMMAND_SAVE_AS,

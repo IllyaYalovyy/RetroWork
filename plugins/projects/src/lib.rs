@@ -110,6 +110,8 @@ pub const COMMAND_IMPORT: &str = "projects.import";
 pub const COMMAND_OPEN_RECENT: &str = "projects.open-recent";
 /// Opens the file or target source selected in Projects in the editor.
 pub const COMMAND_OPEN_ITEM: &str = "projects.open-item";
+/// Renames the selected file in its directory.
+pub const COMMAND_RENAME_FILE: &str = "projects.rename-file";
 /// Closes the selected project without deleting files.
 pub const COMMAND_CLOSE: &str = "projects.close";
 /// Rediscovers the active project without closing its session.
@@ -215,6 +217,12 @@ impl Drop for Discovery {
     }
 }
 
+/// Tracks a selected leaf until its move is reflected in a fresh tree.
+struct RenameSelection {
+    old: String,
+    destination: Option<PathBuf>,
+}
+
 /// Selection and task results owned by one open project.
 struct Session {
     navigation: navigation::Navigation,
@@ -224,6 +232,7 @@ struct Session {
     /// Ids of collapsed tree folders.
     collapsed: BTreeSet<String>,
     selected: Option<String>,
+    rename_selection: Option<RenameSelection>,
     scope: Scope,
     task: Option<RunningTask>,
     last: Option<TaskResult>,
@@ -289,6 +298,7 @@ impl Default for Session {
             current: None,
             collapsed: BTreeSet::new(),
             selected: None,
+            rename_selection: None,
             scope: Scope::Project,
             task: None,
             last: None,
@@ -601,6 +611,69 @@ impl ProjectWorkspace {
             .ok_or_else(|| "The selected item is not a file".into())
     }
 
+    /// Captures only a file entry from the tree, independent of build targets.
+    fn selected_file(&self) -> Result<PathBuf, String> {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let local = session
+            .selected
+            .as_deref()
+            .and_then(|node| node.split_once('/'))
+            .map(|(_, local)| local)
+            .ok_or("Select a file in Projects")?;
+        session.navigation.rename_leaf(local)
+    }
+
+    /// Prompts for a new name or renames the exact file captured by the prompt.
+    fn rename_file(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let source = self.selected_file().map_err(CommandError::failed)?;
+        if source.to_str().is_none() {
+            return Err(CommandError::failed("Selected file path is not UTF-8"));
+        }
+        if let Some(args) = cx.args {
+            let captured = args
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .map(Path::new);
+            let name = args.get("name").and_then(serde_json::Value::as_str);
+            if captured != Some(source.as_path()) {
+                return Err(CommandError::failed("The selected file has changed"));
+            }
+            let name = name.ok_or_else(|| CommandError::failed("Enter a new file name"))?;
+            if source.file_name().is_some_and(|original| original == name) {
+                return Ok(());
+            }
+            let (id, old) = {
+                let state = self.state.borrow();
+                (
+                    state.active.id,
+                    state.active.selected.clone().expect("selected file"),
+                )
+            };
+            retrowork_editor::rename_source(
+                &source,
+                name,
+                move |destination, cx| {
+                    if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+                        workspace.finish_file_rename(id, destination, cx);
+                    }
+                },
+                cx,
+            )?;
+            self.state.borrow_mut().active.rename_selection = Some(RenameSelection {
+                old,
+                destination: None,
+            });
+            return Ok(());
+        }
+        cx.shell
+            .choose_rename_path(retrowork_platform::RenamePathRequest {
+                source,
+                command: CommandId::literal(COMMAND_RENAME_FILE),
+            });
+        Ok(())
+    }
+
     /// Opens the item selected in Projects in the editor.
     fn open_selected(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let file = self.selected_source().map_err(CommandError::Failed)?;
@@ -800,6 +873,29 @@ impl Module for ProjectsModule {
             CommandId::literal(COMMAND_OPEN_ITEM),
             None,
             0,
+        )?;
+
+        let rename = CommandId::literal(COMMAND_RENAME_FILE);
+        let renamed = workspace.clone();
+        cx.register_command(
+            CommandDefinition::new(rename.clone(), "Rename File", move |cx| {
+                renamed.rename_file(cx)
+            })
+            .available_when(|_, services, _| {
+                services
+                    .get::<ProjectWorkspace>()
+                    .ok_or("project service unavailable")?
+                    .selected_file()
+                    .map(drop)
+            }),
+        )?;
+        cx.context_menu_item(
+            project_items.clone(),
+            "rename-file",
+            "Rename File…",
+            rename,
+            None,
+            5,
         )?;
 
         cx.menu(MenuId::literal(MENU_RUN), "Run", 160)?;

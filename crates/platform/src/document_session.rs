@@ -351,6 +351,29 @@ impl DocumentSession {
             && state.saved == *file.text()
     }
 
+    /// Returns the saved baseline for a filesystem rename, leaving the buffer in place.
+    pub fn rename_baseline(&self) -> Result<DocumentFile, String> {
+        let status = self.status();
+        let state = self.0.borrow();
+        if status.saving || state.removed_by_edit || status.external.is_some() {
+            return Err("The source has a pending save or a disk conflict".into());
+        }
+        if state.stale_baseline.is_some() {
+            return Err("Resolve the recovered file conflict before renaming".into());
+        }
+        Ok(state
+            .file
+            .as_ref()
+            .expect("idle session owns its file")
+            .clone())
+    }
+
+    /// Rebinds the saved baseline after a filesystem rename. Live edits and
+    /// their undo history stay with the session.
+    pub fn renamed(&self, file: DocumentFile) {
+        self.workspace_resource(Some(file));
+    }
+
     /// Installs a checked resource publication without replacing the live text.
     pub(crate) fn workspace_resource(&self, file: Option<DocumentFile>) {
         let mut state = self.0.borrow_mut();

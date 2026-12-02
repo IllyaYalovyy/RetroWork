@@ -128,23 +128,32 @@ fn ready(platform: &mut Platform) {
 }
 
 /// The names of the symbols rust-analyzer finds in the document now. Retries
-/// while it answers that the content changed under it.
+/// while the document's workspace is being located and while rust-analyzer
+/// answers that the content changed under it. The workspace can reload at
+/// any time after a manifest edit: rust-analyzer then rewrites `Cargo.lock`,
+/// which is itself a workspace change.
 fn symbols(platform: &mut Platform, id: DocumentId) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let answer: Rc<RefCell<Option<Result<Value, RequestError>>>> = Rc::default();
         let slot = Rc::clone(&answer);
         let servers = platform.services().get::<LanguageServers>().unwrap();
-        servers
-            .request(
-                platform.shell(),
-                id,
-                "textDocument/documentSymbol",
-                |document| json!({ "textDocument": document }),
-                move |result, _| *slot.borrow_mut() = Some(result),
-            )
-            .unwrap();
-        settle(platform, "the symbols", |_| answer.borrow().is_some());
+        let sent = servers.request(
+            platform.shell(),
+            id,
+            "textDocument/documentSymbol",
+            |document| json!({ "textDocument": document }),
+            move |result, _| *slot.borrow_mut() = Some(result),
+        );
+        match sent {
+            Ok(_) => settle(platform, "the symbols", |_| answer.borrow().is_some()),
+            Err(RequestError::Loading(_)) if Instant::now() < deadline => {
+                platform.wait(Duration::from_millis(20));
+                platform.pump();
+                continue;
+            }
+            Err(refused) => panic!("request refused: {refused:?}"),
+        }
         let result = answer.borrow_mut().take().unwrap();
         match result {
             Ok(Value::Array(symbols)) => {

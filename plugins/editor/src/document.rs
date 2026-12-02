@@ -101,6 +101,16 @@ enum Job {
         check: AliasCheck,
         inbox: Inbox,
     },
+    PrepareCreate {
+        path: PathBuf,
+        inbox: Inbox,
+    },
+    Create {
+        destination: PathBuf,
+        lease: Arc<()>,
+        inbox: Inbox,
+    },
+    Rename(Box<Rename>),
     Save {
         task: Box<SaveTask>,
         path: PathBuf,
@@ -108,6 +118,207 @@ enum Job {
         change: Option<ResourceChange>,
         inbox: Inbox,
     },
+}
+
+/// Reports an admitted move after its document resource and reservation are settled.
+type RenameFinished = Box<dyn FnOnce(Option<&Path>, &mut CommandContext<'_>) + Send>;
+
+/// A sibling move holds both paths until the UI installs the new baseline.
+struct Rename {
+    source: PathBuf,
+    destination: PathBuf,
+    baseline: Option<DocumentFile>,
+    document: Option<(DocumentId, ResourceChange)>,
+    lease: Arc<()>,
+    finished: RenameFinished,
+    inbox: Inbox,
+}
+
+impl Rename {
+    fn run(self) {
+        let Self {
+            source,
+            destination,
+            baseline,
+            document,
+            lease,
+            finished,
+            inbox,
+        } = self;
+        let result = DocumentFile::rename(&source, &destination, baseline);
+        let _ = inbox.post_blocking(Box::new(move |cx| {
+            if let Some((id, change)) = document {
+                if let Ok(Some(file)) = &result {
+                    cx.shell
+                        .document(id)
+                        .and_then(|tab| tab.provider.session())
+                        .expect("reserved document keeps its session")
+                        .renamed(file.clone());
+                }
+                cx.shell.finish_resource_change(change, result.is_ok());
+            }
+            drop(lease);
+            finished(result.as_ref().ok().map(|_| destination.as_path()), cx);
+            match result {
+                Ok(_) => {
+                    if let Some(factory) = cx.services.get::<SourceFactory>() {
+                        factory.history.renamed(&source, &destination);
+                    }
+                    cx.shell
+                        .trace_mut()
+                        .record("file.renamed", destination.display().to_string());
+                    cx.shell
+                        .set_status(format!("Renamed to {}", destination.display()));
+                }
+                Err(error) => report_file_error(cx, "rename", &source, &error),
+            }
+        }));
+    }
+}
+
+fn report_file_error(
+    cx: &mut CommandContext<'_>,
+    action: &str,
+    path: &Path,
+    error: &dyn std::fmt::Display,
+) {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    let message = format!("Cannot {action} {name}: {error}");
+    cx.shell.set_status(&message);
+    cx.shell
+        .output()
+        .append(format!("{message} ({})", path.display()), Tone::Error);
+}
+
+/// Checks document ownership and keeps the path reserved through publication.
+fn publish_new_file(destination: PathBuf, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    let factory = cx
+        .services
+        .get::<SourceFactory>()
+        .ok_or_else(|| CommandError::failed("Source worker is closed"))?;
+    let sender = factory.sender.borrow();
+    let sender = sender
+        .as_ref()
+        .ok_or_else(|| CommandError::failed("Source worker is closed"))?;
+    if destination.to_str().is_none() {
+        return Err(CommandError::failed(
+            "Resolved destination path is not UTF-8",
+        ));
+    }
+    if cx.shell.file_path_in_use(&destination) {
+        return Err(CommandError::failed("Destination is already in use"));
+    }
+    let lease = cx
+        .shell
+        .reserve_edit(vec![(destination.clone(), None)])
+        .ok_or_else(|| CommandError::failed("A workspace edit is in progress"))?;
+    sender
+        .try_send(Job::Create {
+            destination,
+            lease,
+            inbox: cx.services.inbox(),
+        })
+        .map_err(|_| CommandError::failed("Source worker is busy; retry New File"))
+}
+
+/// Checks the selected path and reserves it before the worker can move it.
+pub(crate) fn rename_source(
+    source: &Path,
+    name: &str,
+    finished: RenameFinished,
+    cx: &mut CommandContext<'_>,
+) -> Result<(), CommandError> {
+    let mut components = Path::new(name).components();
+    if name.contains('\0')
+        || !matches!(components.next(), Some(std::path::Component::Normal(part)) if part == name)
+        || components.next().is_some()
+    {
+        return Err(CommandError::failed(
+            "Enter a file name in the same directory",
+        ));
+    }
+    let destination = source.with_file_name(name);
+    if destination == source {
+        finished(Some(source), cx);
+        return Ok(());
+    }
+    let resource = destination
+        .to_str()
+        .ok_or_else(|| CommandError::failed("Destination path is not UTF-8"))?;
+    let factory = cx
+        .services
+        .get::<SourceFactory>()
+        .ok_or_else(|| CommandError::failed("Source worker is closed"))?;
+    let sender = factory.sender.borrow();
+    let sender = sender
+        .as_ref()
+        .ok_or_else(|| CommandError::failed("Source worker is closed"))?;
+    let tab = cx
+        .shell
+        .documents()
+        .iter()
+        .find(|tab| tab.backing_file() == Some(source));
+    let (id, baseline) = if let Some(tab) = tab {
+        if let Err(retrowork_platform::CloseError::Blocked(reason)) = tab.provider.can_close() {
+            return Err(CommandError::failed(reason));
+        }
+        let session = tab
+            .provider
+            .session()
+            .ok_or_else(|| CommandError::failed("Source is read-only or still loading"))?;
+        (
+            Some(tab.id),
+            Some(session.rename_baseline().map_err(CommandError::failed)?),
+        )
+    } else {
+        (None, None)
+    };
+    let identity = baseline.as_ref().and_then(DocumentFile::file_identity);
+    if cx.shell.file_reserved(source, identity) {
+        return Err(CommandError::failed(
+            "The source is busy; retry Rename File",
+        ));
+    }
+    if cx.shell.file_path_in_use(&destination) {
+        return Err(CommandError::failed("Destination is already in use"));
+    }
+    let document = id
+        .map(|id| {
+            cx.shell
+                .reserve_resource(id, resource.to_owned(), name.to_owned(), None)
+                .map(|change| (id, change))
+        })
+        .transpose()
+        .map_err(CommandError::failed)?;
+    let admitted = (|| {
+        let lease = cx
+            .shell
+            .reserve_edit(vec![
+                (source.to_owned(), identity),
+                (destination.clone(), None),
+            ])
+            .ok_or_else(|| CommandError::failed("A workspace edit is in progress"))?;
+        sender
+            .try_send(Job::Rename(Box::new(Rename {
+                source: source.to_owned(),
+                destination,
+                baseline,
+                document: document.clone(),
+                lease,
+                finished,
+                inbox: cx.services.inbox(),
+            })))
+            .map_err(|_| CommandError::failed("Source worker is busy; retry Rename File"))
+    })();
+    if admitted.is_err()
+        && let Some((_, change)) = document
+    {
+        cx.shell.finish_resource_change(change, false);
+    }
+    admitted
 }
 
 /// Reloads the owning document after the platform has checked discard consent.
@@ -341,6 +552,23 @@ fn next_job(
 }
 
 impl SourceFactory {
+    /// Queues an exclusive empty-file creation, then opens it through the editor.
+    pub(crate) fn create(
+        &self,
+        path: PathBuf,
+        cx: &CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.sender
+            .borrow()
+            .as_ref()
+            .ok_or_else(|| CommandError::failed("Source worker is closed"))?
+            .try_send(Job::PrepareCreate {
+                path,
+                inbox: cx.services.inbox(),
+            })
+            .map_err(|_| CommandError::failed("Source worker is busy; retry New File"))
+    }
+
     pub(crate) fn new(style_of: StyleOf, history: Rc<History>) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
         let sender = Arc::new(sender);
@@ -404,6 +632,41 @@ impl SourceFactory {
                                     cx,
                                 )
                             }));
+                            continue;
+                        }
+                        Job::PrepareCreate { path, inbox } => {
+                            let result = DocumentFile::new_path(&path);
+                            let _ = inbox.post_blocking(Box::new(move |cx| match result {
+                                Ok(destination) => {
+                                    if let Err(error) = publish_new_file(destination, cx) {
+                                        report_file_error(cx, "create", &path, &error);
+                                    }
+                                }
+                                Err(error) => report_file_error(cx, "create", &path, &error),
+                            }));
+                            continue;
+                        }
+                        Job::Create {
+                            destination,
+                            lease,
+                            inbox,
+                        } => {
+                            let result = DocumentFile::create_empty(&destination);
+                            let _ = inbox.post_blocking(Box::new(move |cx| {
+                                drop(lease);
+                                if let Err(error) = result {
+                                    report_file_error(cx, "create", &destination, &error);
+                                } else {
+                                    cx.shell
+                                        .trace_mut()
+                                        .record("file.created", destination.display().to_string());
+                                    crate::open_source_file(cx.shell, &destination);
+                                }
+                            }));
+                            continue;
+                        }
+                        Job::Rename(rename) => {
+                            rename.run();
                             continue;
                         }
                         Job::Save {

@@ -47,6 +47,20 @@ pub struct Subject {
 /// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
+        scenario: crate::scenarios::SOURCE_FILES,
+        control: crate::scenarios::DROPPED_FILE_RENAME,
+        checkpoints: &[
+            "empty-module",
+            "module-definition",
+            "collision-preserved",
+            "rename-dialog",
+            "renamed-dirty-tab",
+            "moved-module-definition",
+            "final",
+        ],
+        prefix: "source-files",
+    },
+    Subject {
         scenario: crate::scenarios::PROJECT_REFRESH,
         control: crate::scenarios::DROPPED_PROJECT_RELOAD,
         checkpoints: &[
@@ -429,10 +443,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[
-    crate::scenarios::PROJECT_REFRESH,
-    crate::scenarios::LANGUAGE_HEALTH,
-];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::SOURCE_FILES];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

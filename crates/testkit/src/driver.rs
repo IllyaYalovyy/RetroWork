@@ -57,6 +57,12 @@ pub trait UiDriver {
         Err("system folder input is unavailable in this driver".into())
     }
 
+    /// Selects or cancels the system Open File dialog through native input.
+    fn choose_file(&mut self, path: Option<&str>) -> Outcome {
+        let _ = path;
+        Err("system file input is unavailable in this driver".into())
+    }
+
     /// Selects or cancels the system Save As dialog through native input.
     fn choose_save_path(&mut self, path: Option<&str>) -> Outcome {
         let _ = path;
@@ -138,6 +144,11 @@ impl<'a> Ui<'a> {
     /// Completes the system folder dialog without calling an application command.
     pub fn choose_folder(&mut self, path: Option<&str>) -> Outcome {
         self.driver.choose_folder(path)
+    }
+
+    /// Completes the system Open File dialog with native input.
+    pub fn choose_file(&mut self, path: Option<&str>) -> Outcome {
+        self.driver.choose_file(path)
     }
 
     /// Completes the system Save As dialog without calling an application command.

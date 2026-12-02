@@ -80,7 +80,7 @@ impl Workbench {
 
     /// Tells the platform the dialog closed and lets the library finish
     /// dismissal before another dialog can open.
-    fn close_dialog_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_dialog_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dialog_open {
             return;
         }

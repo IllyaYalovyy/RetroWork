@@ -70,6 +70,168 @@ fn execute(platform: &mut Platform, id: &str) -> Result<(), CommandError> {
 }
 
 #[test]
+fn new_and_open_file_use_pickers_without_an_active_document() {
+    use retrowork_editor::{COMMAND_NEW_FILE, COMMAND_OPEN_FILE};
+    use retrowork_platform::PathRequest;
+
+    let directory = sources();
+    let mut platform = platform();
+    execute(&mut platform, COMMAND_NEW_FILE).unwrap();
+    let Some(PathRequest::New(prompt)) = platform.shell_mut().take_path_request() else {
+        panic!("expected a new file picker");
+    };
+    assert_eq!(prompt.name, "untitled.rs");
+    assert!(platform.shell().documents().is_empty());
+
+    let existing = directory.path().join("tool.src");
+    platform
+        .execute(
+            &prompt.command,
+            Some(&serde_json::json!({"path": existing})),
+        )
+        .unwrap();
+    settle(&mut platform, "new file collision is reported", |p| {
+        p.shell().status().contains("already exists")
+    });
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "tool source\n");
+    assert!(platform.shell().documents().is_empty());
+
+    let created = directory.path().join("module.rs");
+    platform
+        .execute(&prompt.command, Some(&serde_json::json!({"path": created})))
+        .unwrap();
+    settle(&mut platform, "empty module opens", |p| {
+        p.shell().active_document().is_some_and(|tab| {
+            matches!(p.document_content(tab.id), Some(ViewContent::Source(model)) if model.editing.is_some())
+        })
+    });
+    assert_eq!(fs::read_to_string(&created).unwrap(), "");
+    assert_eq!(
+        platform.shell().active_document().unwrap().title,
+        "module.rs"
+    );
+
+    execute(&mut platform, COMMAND_OPEN_FILE).unwrap();
+    let Some(PathRequest::File(command)) = platform.shell_mut().take_path_request() else {
+        panic!("expected an open file picker");
+    };
+    platform
+        .execute(&command, Some(&serde_json::json!({"path": existing})))
+        .unwrap();
+    settle(&mut platform, "existing source opens", |p| {
+        p.shell().active_document().is_some_and(|tab| {
+            matches!(p.document_content(tab.id), Some(ViewContent::Source(model)) if model.text.as_ref() == "tool source\n")
+        })
+    });
+    assert_eq!(platform.shell().documents().len(), 2);
+}
+
+#[test]
+fn new_file_preserves_the_dirty_tab_for_a_removed_source() {
+    use retrowork_editor::COMMAND_NEW_FILE;
+    use retrowork_platform::document_session::SourceEvent;
+
+    let directory = sources();
+    let path = directory.path().canonicalize().unwrap().join("tool.src");
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
+    let mut platform = platform();
+    let id = open_source(&mut platform, &path);
+    let session = platform
+        .shell()
+        .document(id)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    let text = "unsaved changes";
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::Edited(text.into()).into(),
+        )
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+
+    platform
+        .execute(
+            &command(COMMAND_NEW_FILE),
+            Some(&serde_json::json!({"path": alias.join("tool.src")})),
+        )
+        .unwrap();
+    settle(&mut platform, "the open destination is refused", |p| {
+        p.shell().output().lines().iter().any(|line| {
+            line.text
+                .contains("Cannot create tool.src: Destination is already in use")
+        })
+    });
+    assert!(!path.exists());
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(platform.shell().documents().len(), 1);
+    assert!(session.status().dirty);
+    assert_eq!(session.text().to_string(), text);
+}
+
+#[test]
+fn new_file_can_retry_after_a_pending_path_reservation_is_released() {
+    use retrowork_editor::COMMAND_NEW_FILE;
+
+    let directory = sources();
+    let path = directory.path().canonicalize().unwrap().join("module.rs");
+    let mut platform = platform();
+    let lease = platform
+        .shell_mut()
+        .reserve_edit(vec![(path.clone(), None)])
+        .unwrap();
+    let args = serde_json::json!({"path": path});
+    platform
+        .execute(&command(COMMAND_NEW_FILE), Some(&args))
+        .unwrap();
+    settle(&mut platform, "the reserved destination is refused", |p| {
+        p.shell().status().contains("Destination is already in use")
+    });
+    assert!(!path.exists());
+    assert!(platform.shell().documents().is_empty());
+
+    drop(lease);
+    platform
+        .execute(&command(COMMAND_NEW_FILE), Some(&args))
+        .unwrap();
+    settle(&mut platform, "the released destination opens", |p| {
+        p.shell()
+            .active_document()
+            .is_some_and(|tab| tab.backing_file() == Some(&path))
+    });
+    assert_eq!(fs::read_to_string(&path).unwrap(), "");
+}
+
+#[test]
+fn new_file_rejects_a_non_utf8_resolved_parent() {
+    use retrowork_editor::COMMAND_NEW_FILE;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let directory = sources();
+    let parent = directory.path().join(OsStr::from_bytes(b"invalid-\xff"));
+    let alias = directory.path().join("alias");
+    fs::create_dir(&parent).unwrap();
+    std::os::unix::fs::symlink(&parent, &alias).unwrap();
+    let mut platform = platform();
+    platform
+        .execute(
+            &command(COMMAND_NEW_FILE),
+            Some(&serde_json::json!({"path": alias.join("module.rs")})),
+        )
+        .unwrap();
+    settle(&mut platform, "the resolved path is refused", |p| {
+        p.shell()
+            .status()
+            .contains("Resolved destination path is not UTF-8")
+    });
+    assert!(!parent.join("module.rs").exists());
+    assert!(platform.shell().documents().is_empty());
+}
+
+#[test]
 fn edited_sources_save_on_the_worker_and_block_close_until_saved() {
     use retrowork_platform::{
         core::{COMMAND_CLOSE_DOCUMENT, COMMAND_EXIT},

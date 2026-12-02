@@ -249,7 +249,11 @@ fn run(args: Args) -> Outcome<bool> {
     for scenario in SCENARIOS.iter().filter(|scenario| wanted(scenario.name)) {
         // Only what a passing scenario operated counts as exercised.
         let mut seen = Coverage::default();
-        let report = run_shared(&server, &setup, &artifacts, scenario, &mut seen);
+        let report = if scenario.name == scenarios::SOURCE_FILES {
+            run_source_files(&server, &setup, &artifacts, scenario, &mut seen)
+        } else {
+            run_shared(&server, &setup, &artifacts, scenario, &mut seen)
+        };
         coverage.merge(seen, report.status == "passed");
         reports.push(report);
     }
@@ -661,6 +665,70 @@ fn run_shared(
         save_state(&mut app, &directory, "app", &mut evidence, coverage);
         evidence.extend(app.screenshots().iter().cloned());
         outcome.and(shot.map(drop))
+    })();
+    finish(
+        scenario.name,
+        scenario.proves,
+        started,
+        outcome,
+        evidence,
+        &directory,
+    )
+}
+
+fn run_source_files(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    scenario: &Scenario,
+    coverage: &mut Coverage,
+) -> ScenarioReport {
+    let started = Instant::now();
+    let directory = artifacts.join(scenario.name);
+    let state = directory.join("state");
+    let mut evidence = Vec::new();
+    let outcome = (|| {
+        let mut app = App::launch(server, setup, &state, &directory, "first")?;
+        instance(
+            &mut app,
+            &directory,
+            "first",
+            &mut evidence,
+            coverage,
+            |ui| {
+                (scenario.run)(ui)?;
+                ui.click("menu.file")?;
+                ui.click("menu.file.exit")
+            },
+        )?;
+        confirm_exit(&mut app, &MENU_EXIT, coverage)?;
+        keep_state(&state, &directory, "renamed", &mut evidence)?;
+
+        let mut app = App::launch(server, setup, &state, &directory, "second")?;
+        instance(
+            &mut app,
+            &directory,
+            "second",
+            &mut evidence,
+            coverage,
+            |ui| {
+                let tab = format!(
+                    "doc.tab.projects.source:{}",
+                    directory.join(scenarios::MOVED_MODULE).display()
+                );
+                ui.expect_selected(&tab, true)?;
+                ui.expect_selected(
+                    &scenarios::project_node("file:app/src/moved_module.rs"),
+                    true,
+                )?;
+                ui.expect_text("doc.source", scenarios::MOVED_MODULE_TEXT)?;
+                ui.expect_text("doc.save-state", "Saved")?;
+                if scenarios::source_tabs(ui)?.len() != 2 {
+                    return Err("restart did not restore exactly two source documents".into());
+                }
+                ui.checkpoint("final")
+            },
+        )
     })();
     finish(
         scenario.name,
@@ -1451,6 +1519,11 @@ fn run_negative_controls(
 ) -> Vec<ControlReport> {
     let controls = [
         (
+            scenarios::DROPPED_FILE_RENAME,
+            Fault::DropPointer,
+            scenarios::SOURCE_FILES,
+        ),
+        (
             "dropped-pointer",
             Fault::DropPointer,
             "tree-selection-opens-log",
@@ -1649,6 +1722,9 @@ fn run_negative_controls(
                 if scenario == scenarios::CARGO_EDITOR_TEST {
                     scenarios::request_unsaved_cargo_test(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::SOURCE_FILES {
+                    scenarios::prepare_file_rename_control(&mut Ui::new(&mut app))?;
+                }
                 let outcome = {
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
@@ -1688,6 +1764,9 @@ fn run_negative_controls(
                         (scenarios::RUST_POLICY, _) => scenarios::choose_rust_policy(&mut ui),
                         (scenarios::CARGO_EDITOR_TEST, _) => {
                             scenarios::approve_cargo_manifest(&mut ui)
+                        }
+                        (scenarios::SOURCE_FILES, _) => {
+                            scenarios::confirm_file_rename(&mut ui, scenarios::MOVED_MODULE)
                         }
                         _ => run(&mut ui),
                     }
@@ -1738,6 +1817,7 @@ fn run_negative_controls(
                         scenarios::DROPPED_LAUNCH_CONFIRMATION => {
                             "timed out waiting for `dialog.save-manifests-before-launch.confirm`"
                         }
+                        scenarios::DROPPED_FILE_RENAME => "trace has no `file.renamed",
                         _ => "",
                     };
                     (failure.starts_with(expected), Some(failure))

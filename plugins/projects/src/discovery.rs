@@ -149,6 +149,7 @@ impl ProjectWorkspace {
         if self.is_discovering() {
             return Err(CommandError::failed("project discovery is already running"));
         }
+        let saved_selection = self.restoring_selection().flatten();
         let providers = self.registry.providers();
         let local_state = self.local_state.clone();
         let cancellation = task::Cancellation::default();
@@ -257,7 +258,10 @@ impl ProjectWorkspace {
                         || config::conventional_roots(&project),
                         |provider| provider.logical_roots(&project),
                     );
-                    let navigation = navigation::Navigation::new(&project, &config, suggested);
+                    let mut navigation = navigation::Navigation::new(&project, &config, suggested);
+                    if let Some(selected) = &saved_selection {
+                        navigation.read_selection(&project.root, selected);
+                    }
                     let facts = match &provider {
                         Some(provider) => {
                             configuration_facts(provider.as_ref(), &project, &cancellation)?
@@ -420,6 +424,7 @@ impl ProjectWorkspace {
         state.next_id += 1;
         let id = state.next_id;
         let next = Session {
+            collapsed: navigation.read_directories(),
             navigation,
             id,
             paths,

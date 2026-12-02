@@ -630,3 +630,64 @@ fn destinations_that_cannot_be_replaced_are_refused_with_a_reason() {
     }
     assert_eq!(fs::read_to_string(&target).unwrap(), "target");
 }
+
+#[test]
+fn file_rename_rejects_collisions_and_read_only_sources_without_moving_either_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().canonicalize().unwrap();
+    let source = directory.join("main.rs");
+    let destination = directory.join("renamed.rs");
+    fs::write(&source, "source").unwrap();
+    fs::write(&destination, "destination").unwrap();
+    let file = DocumentFile::open(&source, 64).unwrap();
+    assert!(matches!(
+        DocumentFile::rename(&source, &destination, Some(file.clone())),
+        Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(fs::read_to_string(&source).unwrap(), "source");
+    assert_eq!(fs::read_to_string(&destination).unwrap(), "destination");
+
+    fs::remove_file(&destination).unwrap();
+    let writable = fs::metadata(&source).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&source, read_only).unwrap();
+    assert!(matches!(
+        DocumentFile::rename(&source, &destination, None),
+        Err(FileError::ReadOnly)
+    ));
+    assert!(!destination.exists());
+
+    fs::set_permissions(&source, writable).unwrap();
+    fs::write(&source, "revised").unwrap();
+    assert!(matches!(
+        DocumentFile::rename(&source, &destination, Some(file)),
+        Err(FileError::Conflict)
+    ));
+    assert!(!destination.exists());
+    assert!(
+        DocumentFile::rename(&source, &destination, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read_to_string(&destination).unwrap(), "revised");
+    assert!(!source.exists());
+
+    let alias = directory.join("alias.rs");
+    fs::hard_link(&destination, &alias).unwrap();
+    let file = DocumentFile::open(&destination, 64).unwrap();
+    let identity = file
+        .file_identity()
+        .expect("the source has a file identity");
+    let moved = DocumentFile::rename(&destination, &source, Some(file))
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.path(), source);
+    assert_eq!(moved.file_identity(), Some(identity));
+    assert_eq!(
+        DocumentFile::open(&source, 64).unwrap().file_identity(),
+        Some(identity)
+    );
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "revised");
+    assert!(!destination.exists());
+}

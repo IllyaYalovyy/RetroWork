@@ -629,6 +629,55 @@ impl DocumentFile {
         }
     }
 
+    /// Creates an empty file at an already resolved path without replacing an entry.
+    /// Rejects a changed parent resolution. Performs filesystem I/O.
+    pub fn create_empty(path: &Path) -> Result<(), FileError> {
+        if resolve(path)? != path {
+            return Err(FileError::Conflict);
+        }
+        create_new_file(path, "").map(drop)
+    }
+
+    /// Renames a regular writable file within its directory without clobbering any entry.
+    /// An open document supplies its saved baseline to reject a replaced or modified source.
+    /// Performs filesystem I/O; call it on a worker thread.
+    pub fn rename(
+        source: &Path,
+        destination: &Path,
+        baseline: Option<Self>,
+    ) -> Result<Option<Self>, FileError> {
+        if resolve(source)? != source
+            || resolve(destination)? != destination
+            || source.parent() != destination.parent()
+        {
+            return Err(FileError::Conflict);
+        }
+        let (current, metadata) = if let Some(file) = &baseline {
+            if file.path != source {
+                return Err(FileError::Conflict);
+            }
+            file.check_writable_version()?
+        } else {
+            let (file, metadata) = open_regular(source)?;
+            check_writable(source, &metadata)?;
+            (file, metadata)
+        };
+        let (named, identity) = named_file(source)?;
+        if stamp(&metadata) != stamp(&named)
+            || descriptor_identity(&current) != identity
+            || baseline
+                .as_ref()
+                .is_some_and(|file| file.identity != identity)
+        {
+            return Err(FileError::Conflict);
+        }
+        rename_without_replacing(source, destination)?;
+        Ok(baseline.map(|mut file| {
+            file.path = destination.to_owned();
+            file
+        }))
+    }
+
     /// Creates a new file without replacing any existing entry, then moves this baseline.
     /// Accepts a resolved path and rejects parent resolution changes.
     /// The original stays untouched. A failed write can leave a partial file.
@@ -837,13 +886,19 @@ impl DocumentFile {
         Ok(published)
     }
 
-    /// Verifies the saved baseline and rejects unsupported replacement targets.
-    fn check_current(&self) -> Result<(File, Metadata), FileError> {
+    /// Verifies the saved text and checks that the source can be written.
+    fn check_writable_version(&self) -> Result<(File, Metadata), FileError> {
         let (text, file, metadata) = read(&self.path, self.limit)?;
         if text != self.text {
             return Err(FileError::Conflict);
         }
         check_writable(&self.path, &metadata)?;
+        Ok((file, metadata))
+    }
+
+    /// Verifies the saved baseline and rejects unsupported replacement targets.
+    fn check_current(&self) -> Result<(File, Metadata), FileError> {
+        let (file, metadata) = self.check_writable_version()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -853,6 +908,12 @@ impl DocumentFile {
         }
         Ok((file, metadata))
     }
+}
+
+/// Uses the filesystem's exclusive rename so a concurrent creator cannot be overwritten.
+fn rename_without_replacing(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
 #[cfg(target_os = "linux")]

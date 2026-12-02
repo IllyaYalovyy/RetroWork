@@ -9,16 +9,71 @@
 //! front end to change the selected lines of the active editable source.
 
 use crate::{
-    COMMAND_SAVE_AS, DOCUMENT_SOURCE,
-    document::{PathEvent, Reload},
+    COMMAND_NEW_FILE, COMMAND_OPEN_FILE, COMMAND_SAVE_AS, DOCUMENT_SOURCE,
+    document::{PathEvent, Reload, SourceFactory},
 };
 use retrowork_platform::{
     CloseError, CommandContext, CommandError, CommandId, Document, DocumentId, FocusTarget,
-    LineCommand, LineEdit, NativeValue, SavePathRequest, Shell, SourceModel, Tone, ViewContent,
-    ViewEvent,
+    LineCommand, LineEdit, NativeValue, NewPathRequest, SavePathRequest, SettingSource, Settings,
+    Shell, SourceModel, Tone, ViewContent, ViewEvent,
     document_session::{DocumentSession, SourceEvent},
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Requests an empty file or creates the path confirmed by the system picker.
+pub(crate) fn new_file(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    if let Some(path) = chosen_path(cx)? {
+        return cx
+            .services
+            .get::<SourceFactory>()
+            .ok_or_else(|| CommandError::failed("Source worker is closed"))?
+            .create(path, cx);
+    }
+    let directory = cx
+        .shell
+        .active_document()
+        .and_then(|tab| tab.backing_file())
+        .and_then(Path::parent)
+        .map(Path::to_owned)
+        .or_else(|| {
+            let file = cx
+                .services
+                .get::<Settings>()?
+                .file(SettingSource::Project)?;
+            file.parent()?.parent().map(Path::to_owned)
+        })
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    cx.shell.choose_new_path(NewPathRequest {
+        directory,
+        name: "untitled.rs".into(),
+        command: CommandId::literal(COMMAND_NEW_FILE),
+    });
+    Ok(())
+}
+
+/// Opens any selected path through the editor's ordinary document factory.
+pub(crate) fn open_file(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    if let Some(path) = chosen_path(cx)? {
+        crate::open_source_file(cx.shell, &path);
+    } else {
+        cx.shell.choose_file(CommandId::literal(COMMAND_OPEN_FILE));
+    }
+    Ok(())
+}
+
+fn chosen_path(cx: &CommandContext<'_>) -> Result<Option<PathBuf>, CommandError> {
+    cx.args
+        .and_then(|args| args.get("path"))
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| CommandError::failed("Invalid file path"))
+        })
+        .transpose()
+}
 
 /// Saves the target document on its worker.
 pub(crate) fn save(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {

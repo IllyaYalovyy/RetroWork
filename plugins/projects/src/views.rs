@@ -8,7 +8,7 @@ impl ViewProvider for TreeView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         let state = self.0.state.borrow();
         fn qualify(node: &mut TreeNode, session: &Session) {
-            node.expanded = if node.id.starts_with("file:") {
+            node.expanded = if navigation::is_file_id(&node.id) {
                 session.collapsed.contains(&node.id)
             } else {
                 !session.collapsed.contains(&node.id) && node.expanded

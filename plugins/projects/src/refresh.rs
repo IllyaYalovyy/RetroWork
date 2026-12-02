@@ -864,8 +864,41 @@ impl Session {
         changed
     }
 
+    /// Remaps the old selection once a tree read after the completed move arrives.
+    fn select_renamed_file(&mut self) {
+        let Some(rename) = self
+            .rename_selection
+            .take_if(|rename| rename.destination.is_some())
+        else {
+            return;
+        };
+        if self.selected.as_ref() != Some(&rename.old) {
+            return;
+        }
+        let project = &self.current.as_ref().expect("open project").project;
+        let local = rename
+            .destination
+            .as_deref()
+            .and_then(|destination| destination.strip_prefix(&project.root).ok())
+            .map(navigation::file_id)
+            .filter(|local| self.navigation.contains(local));
+        self.selected = Some(format!(
+            "p{}/{}",
+            self.id,
+            local.as_deref().unwrap_or(PROJECT_NODE)
+        ));
+    }
+
     pub(super) fn reconcile_selection(&mut self, cx: &mut CommandContext<'_>) {
         let project = &self.current.as_ref().expect("open project").project;
+        // An in-flight refresh can omit the old name before the editor reports the move.
+        if self
+            .rename_selection
+            .as_ref()
+            .is_some_and(|rename| self.selected.as_ref() == Some(&rename.old))
+        {
+            return;
+        }
         let exists = match &self.scope {
             Scope::Project => self
                 .selected
@@ -891,6 +924,36 @@ impl Session {
 }
 
 impl ProjectWorkspace {
+    /// Carries a completed move into the next tree read of the same project.
+    pub(super) fn finish_file_rename(
+        &self,
+        id: u64,
+        destination: Option<&Path>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(session) = state.session_mut(id) else {
+                return;
+            };
+            match (destination, &mut session.rename_selection) {
+                (Some(destination), Some(rename))
+                    if session.selected.as_ref() == Some(&rename.old) =>
+                {
+                    rename.destination = Some(destination.to_owned());
+                }
+                _ => session.rename_selection = None,
+            }
+            // A read started before this callback may still contain the old name.
+            session.navigation.revision += 1;
+            if let Some(watch) = &session.refresh.watch {
+                watch.request(TREE);
+                return;
+            }
+        }
+        self.run_refresh(id, TREE, cx);
+    }
+
     pub(super) fn watch_project(
         &self,
         id: u64,
@@ -1048,7 +1111,7 @@ impl ProjectWorkspace {
         result: Reconciled,
         cx: &mut CommandContext<'_>,
     ) {
-        let (previous, project, analysis) = {
+        let (previous, project, analysis, retry_tree) = {
             let mut state = self.state.borrow_mut();
             let active = state.active.id == id;
             let Some(session) = state.session_mut(id) else {
@@ -1072,7 +1135,8 @@ impl ProjectWorkspace {
                 .clone();
             let was_unhealthy = session.refresh.error.is_some();
             let mut analysis = false;
-            if session.navigation.revision == result.nav_revision {
+            let fresh_tree = session.navigation.revision == result.nav_revision;
+            if fresh_tree {
                 session.navigation.replace(result.navigation);
                 if let Some(error) = result.navigation_warning {
                     cx.shell.output().append(error, Tone::Warning);
@@ -1087,6 +1151,9 @@ impl ProjectWorkspace {
                 }
                 Ok(None) => {}
                 Err(reason) => report_failure(session, reason, cx),
+            }
+            if fresh_tree {
+                session.select_renamed_file();
             }
             session.reconcile_selection(cx);
             let project = &session.current.as_ref().expect("open project").project;
@@ -1103,8 +1170,12 @@ impl ProjectWorkspace {
                     project.name
                 ));
             }
-            (previous, project.clone(), analysis)
+            let retry_tree = !fresh_tree && session.refresh.watch.is_none();
+            (previous, project.clone(), analysis, retry_tree)
         };
+        if retry_tree {
+            self.run_refresh(id, TREE, cx);
+        }
         if analysis {
             self.project_refreshed(&previous, &project, cx);
         }

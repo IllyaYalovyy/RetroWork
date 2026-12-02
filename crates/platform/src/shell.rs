@@ -155,10 +155,28 @@ pub struct SavePathRequest {
     pub command: CommandId,
 }
 
-/// A system path chooser requested by a plugin.
+/// A new file picker with an initial directory and name.
+#[derive(Clone, Debug)]
+pub struct NewPathRequest {
+    pub directory: PathBuf,
+    pub name: String,
+    pub command: CommandId,
+}
+
+/// A file rename prompt tied to the source selected when it opened.
+#[derive(Clone, Debug)]
+pub struct RenamePathRequest {
+    pub source: PathBuf,
+    pub command: CommandId,
+}
+
+/// A path chooser requested by a plugin.
 #[derive(Clone, Debug)]
 pub enum PathRequest {
     Folder(FolderRequest),
+    File(CommandId),
+    New(NewPathRequest),
+    Rename(RenamePathRequest),
     Save(SavePathRequest),
 }
 
@@ -401,6 +419,21 @@ impl Shell {
     pub fn choose_save_path(&mut self, request: SavePathRequest) {
         self.path_request = Some(PathRequest::Save(request));
     }
+    /// Requests a file picker, returning a single `path` to its command.
+    pub fn choose_file(&mut self, command: CommandId) {
+        self.path_request = Some(PathRequest::File(command));
+    }
+
+    /// Requests a new file picker, returning a single `path` to its command.
+    pub fn choose_new_path(&mut self, request: NewPathRequest) {
+        self.path_request = Some(PathRequest::New(request));
+    }
+
+    /// Requests a sibling name, returning `source` and `name` to its command.
+    pub fn choose_rename_path(&mut self, request: RenamePathRequest) {
+        self.path_request = Some(PathRequest::Rename(request));
+    }
+
     /// Takes the pending system picker request for the front end.
     pub fn take_path_request(&mut self) -> Option<PathRequest> {
         self.path_request.take()
@@ -408,9 +441,23 @@ impl Shell {
 
     /// Whether another document uses the path or captured identity, or is saving to it.
     pub fn file_in_use(&self, id: DocumentId, path: &Path, identity: Option<FileIdentity>) -> bool {
+        self.file_in_use_except(Some(id), path, identity)
+    }
+
+    /// Whether any document or pending file operation owns the resolved path.
+    pub fn file_path_in_use(&self, path: &Path) -> bool {
+        self.file_in_use_except(None, path, None)
+    }
+
+    fn file_in_use_except(
+        &self,
+        except: Option<DocumentId>,
+        path: &Path,
+        identity: Option<FileIdentity>,
+    ) -> bool {
         self.edit_file_reserved(path, identity)
             || self.documents.iter().any(|other| {
-                other.id != id
+                Some(other.id) != except
                     && (other.backing_file.as_deref() == Some(path)
                         || (identity.is_some() && other.provider.file_identity() == identity)
                         || (other.backing_file.is_none()
@@ -457,10 +504,7 @@ impl Shell {
     }
 
     /// Keeps closed targets under one worker's ownership until its lease is dropped.
-    pub(crate) fn reserve_edit(
-        &mut self,
-        files: Vec<(PathBuf, Option<FileIdentity>)>,
-    ) -> Option<Arc<()>> {
+    pub fn reserve_edit(&mut self, files: Vec<(PathBuf, Option<FileIdentity>)>) -> Option<Arc<()>> {
         if self.edit_lease.strong_count() != 0 {
             return None;
         }

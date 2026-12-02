@@ -8,6 +8,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    path::Path,
 };
 
 use retrowork_platform::{
@@ -58,6 +59,20 @@ pub(crate) struct History {
 }
 
 impl History {
+    /// Navigation continues to use the moved file's new path.
+    pub(crate) fn renamed(&self, source: &Path, destination: &Path) {
+        for place in self
+            .back
+            .borrow_mut()
+            .iter_mut()
+            .chain(self.forward.borrow_mut().iter_mut())
+        {
+            if Path::new(&place.resource) == source {
+                place.resource = destination.display().to_string();
+            }
+        }
+    }
+
     fn places(&self, direction: Direction) -> &RefCell<VecDeque<Location>> {
         match direction {
             Direction::Back => &self.back,

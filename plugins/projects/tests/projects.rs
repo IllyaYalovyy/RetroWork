@@ -1241,6 +1241,444 @@ fn logical_directories_load_lazily_and_files_open_as_documents() {
 }
 
 #[test]
+fn renaming_a_dirty_tree_file_preserves_the_session_after_a_collision() {
+    use retrowork_editor::COMMAND_SAVE;
+    use retrowork_projects::COMMAND_RENAME_FILE;
+
+    let directory = project("echo ok");
+    let sources = directory.path().canonicalize().unwrap().join("src");
+    fs::create_dir(&sources).unwrap();
+    let source = sources.join("lib.rs");
+    let occupied = sources.join("occupied.rs");
+    let destination = sources.join("renamed.rs");
+    fs::write(&source, "pub fn original() {}").unwrap();
+    fs::write(&occupied, "occupied").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let mut platform = restarted(state.path(), false);
+    open(&mut platform, directory.path());
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeToggle("p1/file:src".into()),
+        )
+        .unwrap();
+    settle(&mut platform, "the tree lists the source", |p| {
+        tree(p)
+            .visible()
+            .iter()
+            .any(|(_, node)| node.label == "lib.rs")
+    });
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeActivate("p1/file:src/lib.rs".into()),
+        )
+        .unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    settle(
+        &mut platform,
+        "the source is loaded",
+        |p| matches!(p.document_content(id), Some(ViewContent::Source(source)) if source.editing.is_some()),
+    );
+    let session = platform
+        .shell()
+        .document(id)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    let edited = "pub fn edited() {}";
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            document_session::SourceEvent::Edited(edited.into()).into(),
+        )
+        .unwrap();
+
+    execute(&mut platform, COMMAND_RENAME_FILE).unwrap();
+    let Some(retrowork_platform::PathRequest::Rename(request)) =
+        platform.shell_mut().take_path_request()
+    else {
+        panic!("expected a file rename prompt");
+    };
+    assert_eq!(request.source, source);
+
+    let rename = |platform: &mut Platform, name| {
+        platform.execute(
+            &request.command,
+            Some(&serde_json::json!({"source": request.source, "name": name})),
+        )
+    };
+    assert!(rename(&mut platform, "../escaped.rs").is_err());
+    rename(&mut platform, "occupied.rs").unwrap();
+    settle(&mut platform, "the collision is reported", |p| {
+        p.shell()
+            .output()
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("Cannot rename") && line.text.contains("exists"))
+    });
+    assert_eq!(
+        tree(&platform).selected.as_deref(),
+        Some("p1/file:src/lib.rs")
+    );
+    assert_eq!(session.path(), source);
+    assert_eq!(fs::read_to_string(&occupied).unwrap(), "occupied");
+    assert!(session.status().dirty);
+    assert_eq!(session.text().to_string(), edited);
+
+    rename(&mut platform, "renamed.rs").unwrap();
+    platform.close_document(id);
+    assert!(platform.shell().document(id).is_some());
+    settle(
+        &mut platform,
+        "the document follows the renamed file",
+        |p| p.shell().document(id).unwrap().backing_file() == Some(&destination),
+    );
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(platform.shell().documents().len(), 1);
+    assert_eq!(session.path(), destination);
+    assert_eq!(session.text().to_string(), edited);
+    assert!(session.status().dirty);
+    assert_eq!(
+        fs::read_to_string(&destination).unwrap(),
+        "pub fn original() {}"
+    );
+    assert!(!source.exists());
+    assert_eq!(
+        platform.persisted_state().documents[0].resource,
+        destination.to_str().unwrap()
+    );
+    execute(&mut platform, COMMAND_SAVE).unwrap();
+    settle(&mut platform, "the moved file is saved", |_| {
+        !session.status().saving
+    });
+    assert_eq!(fs::read_to_string(&destination).unwrap(), edited);
+    assert!(!source.exists());
+
+    settle(
+        &mut platform,
+        "the tree selects the moved file after refresh",
+        |p| tree(p).selected.as_deref() == Some("p1/file:src/renamed.rs"),
+    );
+    assert!(
+        !output_lines(&platform)
+            .iter()
+            .any(|line| line.contains("The selected project item was removed"))
+    );
+
+    drop(platform);
+    let platform = restarted(state.path(), false);
+    let restored = tree(&platform);
+    assert_eq!(restored.selected.as_deref(), Some("p1/file:src/renamed.rs"));
+    assert!(
+        restored
+            .visible()
+            .iter()
+            .any(|(_, node)| node.id == "p1/file:src/renamed.rs")
+    );
+    assert!(
+        !output_lines(&platform)
+            .iter()
+            .any(|line| line.contains("selected in the last session no longer exists"))
+    );
+}
+
+#[test]
+fn rename_refuses_a_file_mapped_directly_in_the_project_tree() {
+    use retrowork_projects::COMMAND_RENAME_FILE;
+
+    let directory = project("echo ok");
+    let root = directory.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/real.rs"), "original").unwrap();
+    std::os::unix::fs::symlink("src/real.rs", root.join("alias.rs")).unwrap();
+    for mapped in ["src/real.rs", "alias.rs"] {
+        map_sources(root, &[mapped]);
+        let mut platform = platform();
+        open(&mut platform, root);
+        platform
+            .view_event(
+                &view(VIEW_TREE),
+                ViewEvent::TreeSelect(format!("p1/file:{mapped}")),
+            )
+            .unwrap();
+
+        let error = execute(&mut platform, COMMAND_RENAME_FILE).unwrap_err();
+        assert!(error.to_string().contains("mapped directly"));
+        assert!(platform.shell_mut().take_path_request().is_none());
+        assert_eq!(
+            fs::read_link(root.join("alias.rs")).unwrap(),
+            Path::new("src/real.rs")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/real.rs")).unwrap(),
+            "original"
+        );
+        assert!(!root.join("src/renamed.rs").exists());
+        assert!(!root.join("renamed.rs").exists());
+    }
+}
+
+fn map_sources(root: &Path, paths: &[&str]) {
+    use retrowork_projects::config::{Group, LogicalRoot, ProjectConfig};
+
+    let mut config = ProjectConfig::load(root).unwrap();
+    config.roots = paths
+        .iter()
+        .map(|path| LogicalRoot {
+            group: Group::Sources,
+            path: (*path).into(),
+        })
+        .collect();
+    fs::write(
+        root.join(".retrowork/project.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn restart_restores_the_renamed_selection_under_a_directory_alias() {
+    use retrowork_projects::COMMAND_RENAME_FILE;
+
+    let directory = project("echo ok");
+    let root = directory.path();
+    fs::create_dir_all(root.join("real/nested")).unwrap();
+    fs::write(
+        root.join("real/nested/module.rs"),
+        "pub const ANSWER: i32 = 42;",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("real", root.join("source-alias")).unwrap();
+    map_sources(root, &["source-alias"]);
+    let state = tempfile::tempdir().unwrap();
+    let mut platform = restarted(state.path(), false);
+    open(&mut platform, root);
+    for (parent, child) in [
+        ("p1/file:source-alias", "p1/file:real/nested"),
+        ("p1/file:real/nested", "p1/file:real/nested/module.rs"),
+    ] {
+        platform
+            .view_event(&view(VIEW_TREE), ViewEvent::TreeToggle(parent.into()))
+            .unwrap();
+        settle(&mut platform, "the child appears", |p| {
+            tree(p).visible().iter().any(|(_, node)| node.id == child)
+        });
+    }
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeSelect("p1/file:real/nested/module.rs".into()),
+        )
+        .unwrap();
+    execute(&mut platform, COMMAND_RENAME_FILE).unwrap();
+    let Some(retrowork_platform::PathRequest::Rename(request)) =
+        platform.shell_mut().take_path_request()
+    else {
+        panic!("expected a file rename prompt");
+    };
+    platform
+        .execute(
+            &request.command,
+            Some(&serde_json::json!({"source": request.source, "name": "renamed.rs"})),
+        )
+        .unwrap();
+    let renamed = "p1/file:real/nested/renamed.rs";
+    settle(&mut platform, "the renamed file is selected", |p| {
+        tree(p).selected.as_deref() == Some(renamed)
+    });
+    drop(platform);
+    let reopened = restarted(state.path(), false);
+    assert_eq!(tree(&reopened).selected.as_deref(), Some(renamed));
+    assert!(
+        tree(&reopened)
+            .visible()
+            .iter()
+            .any(|(_, node)| node.id == renamed)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("source-alias/nested/renamed.rs")).unwrap(),
+        "pub const ANSWER: i32 = 42;"
+    );
+    assert!(!root.join("real/nested/module.rs").exists());
+}
+
+#[test]
+fn rename_refuses_raw_filename_with_a_matching_utf8_display_name() {
+    use retrowork_projects::COMMAND_RENAME_FILE;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    for raw_first in [true, false] {
+        let directory = project("echo ok");
+        let root = directory.path();
+        let source = root.join("src");
+        fs::create_dir(&source).unwrap();
+        let raw = source.join(OsStr::from_bytes(b"\xff.rs"));
+        let utf8 = source.join("�.rs");
+        let entries = [(&raw, "raw"), (&utf8, "utf8")];
+        for index in if raw_first { [0, 1] } else { [1, 0] } {
+            let (path, text) = entries[index];
+            fs::write(path, text).unwrap();
+        }
+        let mut platform = platform();
+        open(&mut platform, root);
+        show_source_rows(&mut platform, 2);
+        let rows = tree(&platform);
+        assert_eq!(
+            rows.visible()
+                .iter()
+                .filter(|(_, node)| node.label == "�.rs")
+                .count(),
+            2
+        );
+        let raw_row = rows
+            .visible()
+            .into_iter()
+            .find(|(_, node)| node.id.starts_with("p1/file-bytes:"))
+            .unwrap()
+            .1;
+        platform
+            .view_event(&view(VIEW_TREE), ViewEvent::TreeSelect(raw_row.id.clone()))
+            .unwrap();
+        let error = execute(&mut platform, COMMAND_RENAME_FILE).unwrap_err();
+        assert!(error.to_string().contains("not UTF-8"));
+        assert!(platform.shell_mut().take_path_request().is_none());
+        assert_eq!(fs::read_to_string(&raw).unwrap(), "raw");
+        assert_eq!(fs::read_to_string(&utf8).unwrap(), "utf8");
+    }
+}
+
+#[test]
+fn rename_protects_a_mapped_symlink_target_after_a_raw_sibling_is_indexed() {
+    use retrowork_projects::COMMAND_RENAME_FILE;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let directory = project("echo ok");
+    let root = directory.path();
+    let source = root.join("src");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("target.rs"), "target").unwrap();
+    let raw = source.join(OsStr::from_bytes(b"\xff.rs"));
+    fs::write(&raw, "raw").unwrap();
+    let alias = source.join("�.rs");
+    std::os::unix::fs::symlink("target.rs", &alias).unwrap();
+    map_sources(root, &["src", "src/�.rs"]);
+    let mut platform = platform();
+    open(&mut platform, root);
+    show_source_rows(&mut platform, 2);
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeSelect("p1/file:src/target.rs".into()),
+        )
+        .unwrap();
+
+    let error = execute(&mut platform, COMMAND_RENAME_FILE).unwrap_err();
+    assert!(error.to_string().contains("mapped directly"));
+    assert!(platform.shell_mut().take_path_request().is_none());
+    assert_eq!(fs::read_link(&alias).unwrap(), Path::new("target.rs"));
+    assert_eq!(fs::read_to_string(alias).unwrap(), "target");
+    assert_eq!(fs::read_to_string(raw).unwrap(), "raw");
+}
+
+#[test]
+fn rename_to_a_matching_display_name_selects_only_the_destination_after_restart() {
+    use retrowork_projects::COMMAND_RENAME_FILE;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let directory = project("echo ok");
+    let root = directory.path();
+    let source = root.join("src");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("module.rs"), "module").unwrap();
+    let raw = source.join(OsStr::from_bytes(b"\xff.rs"));
+    fs::write(&raw, "raw").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let mut platform = restarted(state.path(), false);
+    open(&mut platform, root);
+    show_source_rows(&mut platform, 2);
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeActivate("p1/file:src/module.rs".into()),
+        )
+        .unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    settle(&mut platform, "the module opens", |p| {
+        p.shell().document(id).unwrap().provider.session().is_some()
+    });
+    execute(&mut platform, COMMAND_RENAME_FILE).unwrap();
+    let Some(retrowork_platform::PathRequest::Rename(request)) =
+        platform.shell_mut().take_path_request()
+    else {
+        panic!("expected a file rename prompt");
+    };
+    platform
+        .execute(
+            &request.command,
+            Some(&serde_json::json!({"source": request.source, "name": "�.rs"})),
+        )
+        .unwrap();
+    let renamed = "p1/file:src/�.rs";
+    settle(&mut platform, "the renamed file is selected", |p| {
+        tree(p).selected.as_deref() == Some(renamed)
+    });
+    let assert_selection = |platform: &Platform| {
+        let tree = tree(platform);
+        assert_eq!(tree.selected.as_deref(), Some(renamed));
+        let rows = tree.visible();
+        assert_eq!(
+            rows.iter().filter(|(_, node)| node.id == renamed).count(),
+            1
+        );
+        assert_eq!(
+            rows.iter().filter(|(_, node)| node.label == "�.rs").count(),
+            2
+        );
+    };
+    assert_selection(&platform);
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(fs::read_to_string(source.join("�.rs")).unwrap(), "module");
+    assert_eq!(fs::read_to_string(raw).unwrap(), "raw");
+    assert!(!source.join("module.rs").exists());
+    drop(platform);
+    let mut reopened = restarted(state.path(), false);
+    assert_selection(&reopened);
+
+    let raw_id = tree(&reopened)
+        .visible()
+        .into_iter()
+        .find(|(_, node)| node.id.starts_with("p1/file-bytes:"))
+        .unwrap()
+        .1
+        .id
+        .clone();
+    reopened
+        .view_event(&view(VIEW_TREE), ViewEvent::TreeSelect(raw_id.clone()))
+        .unwrap();
+    drop(reopened);
+    assert_eq!(
+        tree(&restarted(state.path(), false)).selected.as_deref(),
+        Some(raw_id.as_str())
+    );
+}
+
+/// Expands the source directory and waits for every enumerated child.
+fn show_source_rows(platform: &mut Platform, count: usize) {
+    const SOURCE: &str = "p1/file:src";
+    platform
+        .view_event(&view(VIEW_TREE), ViewEvent::TreeToggle(SOURCE.into()))
+        .unwrap();
+    settle(platform, "the children of src are listed", |p| {
+        tree(p)
+            .visible()
+            .iter()
+            .any(|(_, node)| node.id == SOURCE && node.children.len() == count)
+    });
+}
+
+#[test]
 fn a_plain_folder_imports_without_a_tool_and_reopens_with_its_configuration() {
     use retrowork_projects::{COMMAND_CLOSE, COMMAND_IMPORT, config::ProjectConfig};
     let directory = tempfile::tempdir().unwrap();
@@ -2756,6 +3194,8 @@ fn the_open_item_command_opens_the_selected_file_and_refuses_folders() {
 
 #[test]
 fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
+    use retrowork_projects::COMMAND_RENAME_FILE;
+
     let platform = platform();
     let contributions = platform.contributions();
     let items = |view: &'static str| -> Vec<(String, String)> {
@@ -2769,6 +3209,7 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
         items(VIEW_TREE),
         [
             pair("open", COMMAND_OPEN_ITEM),
+            pair("rename-file", COMMAND_RENAME_FILE),
             pair("build", COMMAND_BUILD),
             pair("run", COMMAND_RUN),
             pair("test", COMMAND_TEST),

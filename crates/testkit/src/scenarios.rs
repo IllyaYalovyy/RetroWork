@@ -53,8 +53,19 @@ pub const CARGO_EDITOR_TEST: &str = "cargo-test-editor-revisions";
 /// Drops the click that approves saving and starting Cargo.
 pub const DROPPED_LAUNCH_CONFIRMATION: &str = "dropped-pointer-approving-cargo-save";
 
+/// Native file creation, opening and renaming with Rust analysis.
+pub const SOURCE_FILES: &str = "create-open-and-rename-source-files";
+/// Pointer fault applied to the Rename button.
+pub const DROPPED_FILE_RENAME: &str = "dropped-pointer-confirming-file-rename";
+
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: SOURCE_FILES,
+        proves: "creates and opens files with the system choosers, navigates a new module with rust-analyzer, and keeps unsaved text through a collision, Cancel, filesystem rename, Save and restart",
+        run: source_files,
+        native_only: true,
+    },
     Scenario {
         name: "source-edit-save-and-close",
         proves: "typing, undo, save and redo preserve text; dirty tabs block close and exit",
@@ -741,6 +752,189 @@ pub const RESTART_LANGUAGE_SERVERS: &str = "menu.tools.restart-language-servers"
 /// standard library, which takes more than a minute on a host busy with the
 /// other tests of the suite.
 const RUST_ANALYZER_PATIENCE: Duration = Duration::from_secs(180);
+
+const ADDED_MODULE: &str = "fixtures/workspace/app/src/added_module.rs";
+/// Path where the new Rust module ends up after the filesystem rename.
+pub const MOVED_MODULE: &str = "fixtures/workspace/app/src/moved_module.rs";
+const OCCUPIED: &str = "fixtures/workspace/app/src/occupied.rs";
+const MODULE_TEXT: &str = "pub const ANSWER: i32 = 42;";
+/// Text saved to the new path after editing the module.
+pub const MOVED_MODULE_TEXT: &str = "pub const ANSWER: i32 = 43;";
+const RENAME_NAME: &str = "dialog.rename-file.name";
+const RENAME_CONFIRM: &str = "dialog.rename-file.confirm";
+
+fn source_files(ui: &mut Ui<'_>) -> Outcome {
+    open_project(ui, "workspace", "workspace")?;
+    ui.click(&project_node("file:app/src"))?;
+    ui.expect_present(&project_node("file:app/src/main.rs"))?;
+
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-n")?;
+    ui.choose_save_path(None)?;
+    ui.expect_no_trace(mark, "file.created")?;
+    ui.expect_count("doc.tab.projects.source:", 0)?;
+    choose(ui, "file", "new-file")?;
+    ui.choose_save_path(Some(ADDED_MODULE))?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("command.executed", "editor.new-file"),
+            ("file.created", ADDED_MODULE),
+        ],
+    )?;
+    let (added_tab, _) = selected_document(ui, "projects.source")?;
+    ui.expect_text("doc.source", "")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_file(ADDED_MODULE, "")?;
+    ui.checkpoint("empty-module")?;
+    replace_source_text(ui, MODULE_TEXT)?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+
+    ui.press("ctrl-alt-o")?;
+    ui.choose_file(None)?;
+    ui.expect_selected(&added_tab, true)?;
+    ui.change_file("outside.rs", FileChange::Write("// outside the project\n"))?;
+    choose(ui, "file", "open-file")?;
+    ui.choose_file(Some("outside.rs"))?;
+    ui.expect_text("doc.source", "// outside the project")?;
+    let (outside, _) = selected_document(ui, "projects.source")?;
+    ui.click(&format!("{outside}.close"))?;
+
+    const CRATE_ROOT: &str = "fixtures/workspace/app/src/main.rs";
+    ui.press("ctrl-alt-o")?;
+    ui.choose_file(Some(CRATE_ROOT))?;
+    ui.expect_text_contains("doc.source", "fn main()")?;
+    let (main_tab, _) = selected_document(ui, "projects.source")?;
+    let main_text = ui.read_file(CRATE_ROOT)?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.type_text("mod added_module;")?;
+    ui.press("enter")?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_file(CRATE_ROOT, &format!("mod added_module;\n{main_text}"))?;
+    navigate_to_module(ui, &added_tab)?;
+    ui.expect_text("doc.source", MODULE_TEXT)?;
+    ui.checkpoint("module-definition")?;
+    ui.press("ctrl-p")?;
+    find_files(ui, "added_module", 1)?;
+    ui.expect_text_contains("doc.row.0", "app/src/added_module.rs")?;
+    ui.press("ctrl-enter")?;
+    ui.expect_selected(&added_tab, true)?;
+
+    replace_source_text(ui, MOVED_MODULE_TEXT)?;
+    const OCCUPIED_TEXT: &str = "// preserve this file\n";
+    ui.change_file(OCCUPIED, FileChange::Write(OCCUPIED_TEXT))?;
+    ui.expect_present(&project_node("file:app/src/added_module.rs"))?;
+    enter_file_rename(ui, "file:app/src/added_module.rs", "occupied.rs")?;
+    ui.click(RENAME_CONFIRM)?;
+    ui.expect_text_contains("status.message", "Cannot rename")?;
+    ui.expect_text_contains("status.message", "exists")?;
+    ui.expect_selected(&added_tab, true)?;
+    ui.expect_text("doc.source", MOVED_MODULE_TEXT)?;
+    ui.expect_file(OCCUPIED, OCCUPIED_TEXT)?;
+    ui.expect_file(ADDED_MODULE, MODULE_TEXT)?;
+    ui.checkpoint("collision-preserved")?;
+
+    enter_file_rename(ui, "file:app/src/added_module.rs", "moved_module.rs")?;
+    ui.checkpoint("rename-dialog")?;
+    let mark = ui.trace_mark()?;
+    ui.click("dialog.rename-file.cancel")?;
+    ui.expect_absent(RENAME_CONFIRM)?;
+    ui.expect_trace(mark, &[("dialog.closed", "rename-file.cancel")])?;
+    ui.expect_no_trace(mark, "file.renamed")?;
+    ui.expect_selected(&added_tab, true)?;
+    ui.expect_text("doc.source", MOVED_MODULE_TEXT)?;
+    ui.expect_file(ADDED_MODULE, MODULE_TEXT)?;
+    expect_missing_file(ui, MOVED_MODULE)?;
+
+    enter_file_rename(ui, "file:app/src/added_module.rs", "moved_module.rs")?;
+    confirm_file_rename(ui, MOVED_MODULE)?;
+    let (moved_tab, _) = selected_document(ui, "projects.source")?;
+    ui.expect_absent(&added_tab)?;
+    ui.expect_text("doc.source", MOVED_MODULE_TEXT)?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.expect_selected(&project_node("file:app/src/moved_module.rs"), true)?;
+    ui.expect_absent(&project_node("file:app/src/added_module.rs"))?;
+    expect_missing_file(ui, ADDED_MODULE)?;
+    ui.expect_file(MOVED_MODULE, MODULE_TEXT)?;
+    ui.checkpoint("renamed-dirty-tab")?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_file(MOVED_MODULE, MOVED_MODULE_TEXT)?;
+
+    ui.press("ctrl-p")?;
+    find_files(ui, "added_module", 0)?;
+    find_files(ui, "moved_module", 1)?;
+    ui.expect_text_contains("doc.row.0", "app/src/moved_module.rs")?;
+    ui.press("ctrl-enter")?;
+    ui.expect_selected(&moved_tab, true)?;
+    ui.click(&main_tab)?;
+    ui.expect_text_contains("doc.source", "mod added_module;")?;
+    ui.expect_file(CRATE_ROOT, &format!("mod added_module;\n{main_text}"))?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.press("shift-end")?;
+    ui.type_text("mod moved_module;")?;
+    ui.expect_text("doc.source", "mod moved_module;")?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    navigate_to_module(ui, &moved_tab)?;
+    ui.expect_text("doc.source", MOVED_MODULE_TEXT)?;
+    if source_tabs(ui)?.len() != 2 {
+        return Err("expected one tab for the renamed source and one for the crate root".into());
+    }
+    ui.checkpoint("moved-module-definition")
+}
+
+fn navigate_to_module(ui: &mut Ui<'_>, target: &str) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    for _ in 0..6 {
+        ui.press("right")?;
+    }
+    ui.expect_text_contains("doc.position", "Ln 1, Col 7")?;
+    let mark = ui.trace_mark()?;
+    until_answered(
+        ui,
+        |ui| ui.press("f12"),
+        |snapshot| snapshot.find(target).is_some_and(|tab| tab.selected),
+    )?;
+    ui.expect_trace(mark, &[("command.executed", "language-server.definition")])
+}
+
+fn enter_file_rename(ui: &mut Ui<'_>, node: &str, name: &str) -> Outcome {
+    ui.click(PROJECTS_TAB)?;
+    ui.right_click(&project_node(node))?;
+    choose_context(ui, PROJECT_MENU, "rename-file", "projects.rename-file")?;
+    ui.click(RENAME_NAME)?;
+    ui.press("ctrl-a")?;
+    ui.type_text(name)?;
+    ui.expect_text(RENAME_NAME, name)
+}
+
+/// Prepares the rename dialog before faulting its confirmation click.
+pub fn prepare_file_rename_control(ui: &mut Ui<'_>) -> Outcome {
+    open_project(ui, "workspace", "workspace")?;
+    ui.click(&project_node("file:app/src"))?;
+    enter_file_rename(ui, "file:app/src/main.rs", "moved_module.rs")
+}
+
+/// Clicks the Rename button and requires a filesystem move in the trace.
+pub fn confirm_file_rename(ui: &mut Ui<'_>, destination: &str) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(RENAME_CONFIRM)?;
+    ui.expect_trace(mark, &[("file.renamed", destination)])
+}
+
+fn expect_missing_file(ui: &mut Ui<'_>, path: &str) -> Outcome {
+    match ui.read_file(path) {
+        Err(error) if error.contains("No such file or directory") => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(format!("{path} still exists")),
+    }
+}
 
 /// Opens files in two packages, restarts their shared server from Tools,
 /// and closes the workspace through the File menu.
