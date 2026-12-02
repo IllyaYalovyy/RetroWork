@@ -191,7 +191,17 @@ impl<'a> Ui<'a> {
         what: &str,
         condition: impl Fn(&UiSnapshot) -> bool,
     ) -> Outcome<UiSnapshot> {
-        let deadline = Instant::now() + self.patience();
+        self.wait_for_up_to(self.patience(), what, condition)
+    }
+
+    /// Waits for a UI change with a deadline specific to the interaction.
+    pub(crate) fn wait_for_up_to(
+        &mut self,
+        limit: Duration,
+        what: &str,
+        condition: impl Fn(&UiSnapshot) -> bool,
+    ) -> Outcome<UiSnapshot> {
+        let deadline = Instant::now() + limit;
         loop {
             let snapshot = self.driver.snapshot()?;
             if condition(&snapshot) {

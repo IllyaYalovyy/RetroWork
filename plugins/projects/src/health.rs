@@ -25,6 +25,7 @@ pub(super) struct DiscoveryFailure {
     pub(super) directory: PathBuf,
     import: bool,
     reason: String,
+    details: Vec<String>,
 }
 
 impl DiscoveryFailure {
@@ -69,11 +70,21 @@ impl ProjectWorkspace {
         if failures.len() == MAX_DISCOVERY_FAILURES {
             failures.remove(0);
         }
+        let mut lines = reason.lines();
         failures.push(DiscoveryFailure {
             generation,
             directory,
             import,
-            reason: reason.chars().take(1024).collect(),
+            reason: lines
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(1024)
+                .collect(),
+            details: lines
+                .take(12)
+                .map(|line| line.chars().take(1024).collect())
+                .collect(),
         });
     }
 
@@ -158,7 +169,7 @@ impl HealthView {
 
 impl ViewProvider for HealthView {
     fn content(&self, _shell: &Shell) -> ViewContent {
-        let roots = self
+        let mut roots: Vec<_> = self
             .entries()
             .into_iter()
             .flat_map(|entry| {
@@ -180,6 +191,44 @@ impl ViewProvider for HealthView {
                 ]
             })
             .collect();
+        let state = self.0.state.borrow();
+        for failure in &state.discovery_failures {
+            roots.extend(
+                failure
+                    .details
+                    .iter()
+                    .enumerate()
+                    .map(|(index, detail)| TreeNode {
+                        id: format!("discovery-detail-{}-{index}", failure.generation),
+                        label: format!("{} · {detail}", failure.name()),
+                        is_folder: false,
+                        expanded: false,
+                        children: vec![],
+                    }),
+            );
+        }
+        for session in std::iter::once(&state.active).chain(state.others.values()) {
+            let Some(ProjectSession {
+                project,
+                provider: Some(provider),
+            }) = &session.current
+            else {
+                continue;
+            };
+            roots.extend(
+                provider
+                    .project_details(&session.configured.facts)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, detail)| TreeNode {
+                        id: format!("details-{}-{index}", session.id),
+                        label: format!("{} · {detail}", project.name),
+                        is_folder: false,
+                        expanded: false,
+                        children: vec![],
+                    }),
+            );
+        }
         ViewContent::Tree(TreeModel {
             roots,
             selected: None,

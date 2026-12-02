@@ -276,6 +276,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: PROJECT_TOOLCHAIN,
+        proves: "Project Health reports each workspace's toolchain and missing components and refreshes while its manifest is invalid. A member with a conflicting toolchain still gets analysis, and hovering in Build Output reveals each pinned command.",
+        run: project_toolchain,
+        native_only: true,
+    },
+    Scenario {
         name: PROJECT_REFRESH,
         proves: "Reload Project and Project Health retry rediscover a Cargo workspace in place; manifest errors keep the last good model, external lockfile, toolchain and Cargo configuration changes refresh analysis, and added, renamed and removed Rust files update the expanded tree",
         run: project_refresh,
@@ -581,6 +587,152 @@ fn language_health(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_absent(&build)?;
     ui.checkpoint("build-retried")?;
     retry_workspace_lookup(ui)
+}
+
+/// Project toolchain selection, missing-component guidance and tool launches.
+pub const PROJECT_TOOLCHAIN: &str = "project-rust-toolchain";
+/// Control that drops the click on the Project Health menu item.
+pub const DROPPED_TOOLCHAIN_HEALTH: &str = "dropped-pointer-opening-project-toolchain";
+
+/// Selects Project Health from the open Project menu.
+pub fn choose_toolchain_health(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click("menu.project.project-health")?;
+    ui.expect_selected(HEALTH_TAB, true)?;
+    ui.expect_trace(mark, &[("command.executed", "projects.show-health")])
+}
+
+fn project_toolchain(ui: &mut Ui<'_>) -> Outcome {
+    select_workspace_main(ui)?;
+    ui.click("menu.project")?;
+    choose_toolchain_health(ui)?;
+    let details = "view.projects.health.node.details-";
+    let toolchain = "workspace · Rust toolchain";
+    health_entry(ui, toolchain, "beta-")?;
+    health_entry(ui, toolchain, "rustc ")?;
+    health_entry(ui, toolchain, "rust-toolchain.toml")?;
+    let missing = health_entry(
+        ui,
+        "workspace · clippy is missing",
+        "rustup component add clippy --toolchain beta-",
+    )?;
+    health_entry(ui, "broken · Rust toolchain", "· default")?;
+    health_entry(
+        ui,
+        "workspace · rust-src is missing",
+        "rustup component add rust-src --toolchain beta-",
+    )?;
+    ui.checkpoint("selection-and-missing-component")?;
+
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")
+    })?;
+    ui.expect_file("rustup/analyzer-selection", "beta")?;
+    ui.expect_file("rustup/install-attempt", "")?;
+    let mark = ui.trace_mark()?;
+    ui.press("f11")?;
+    expect_task(ui, "Build bin app: succeeded")?;
+    ui.expect_trace(mark, &[("task.started", "beta-")])?;
+    expect_stopped_output(
+        ui,
+        &[
+            "beta-",
+            "/bin/cargo build",
+            "/bin/rust-analyzer",
+            "IDE supplies a private Rust tool PATH prefix",
+        ],
+    )?;
+    ui.checkpoint("pinned-build-and-analysis")?;
+    inspect_command_tooltip(
+        ui,
+        "/bin/cargo build",
+        "--message-format=json",
+        "cargo-command",
+    )?;
+    inspect_command_tooltip(
+        ui,
+        "/bin/rust-analyzer",
+        "rustup run beta-",
+        "analyzer-command",
+    )?;
+
+    let manifest = ui.read_file(REFRESH_MANIFEST)?;
+    ui.change_file(REFRESH_MANIFEST, FileChange::Replace("[invalid"))?;
+    ui.click("menu.project")?;
+    choose_toolchain_health(ui)?;
+    let reload = health_entry(ui, "workspace · Reload", "expected")?;
+    let mark = ui.trace_mark()?;
+    ui.change_file("fixtures/workspace/rust-toolchain.toml", FileChange::Remove)?;
+    health_entry(ui, toolchain, "stable-")?;
+    health_entry(ui, toolchain, "· default")?;
+    ui.expect_absent(&missing)?;
+    ui.expect_trace(
+        mark,
+        &[("language-server.workspace-refreshed", "rust-analyzer")],
+    )?;
+    ui.wait_for("both project toolchains", |snapshot| {
+        snapshot.with_prefix(details).len() == 2
+    })?;
+    ui.expect_present(&reload)?;
+    ui.expect_present(&project_node("target:app:bin:app"))?;
+    ui.checkpoint("updated-toolchain")?;
+    ui.change_file(REFRESH_MANIFEST, FileChange::Replace(&manifest))?;
+    ui.expect_absent(&reload)?;
+    health_entry(ui, toolchain, "· default")?;
+    ui.expect_file("rustup/analyzer-selection", "stable")?;
+    ui.expect_file("rustup/competing-cargo-used", "")?;
+    ui.change_file("rustup/analyzer-selection", FileChange::Replace(""))?;
+    ui.change_file("rustup/remove-sources", FileChange::Replace("armed"))?;
+    ui.click("menu.tools")?;
+    ui.click(RESTART_LANGUAGE_SERVERS)?;
+    ui.expect_file("rustup/remove-sources", "removed")?;
+    ui.expect_file("rustup/analyzer-selection", "stable")?;
+    health_entry(
+        ui,
+        "workspace · rust-src is missing",
+        "rustup component add rust-src --toolchain stable-",
+    )?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")
+    })?;
+    ui.expect_file("rustup/install-attempt", "")?;
+    ui.expect_file("rustup/competing-cargo-used", "")?;
+    ui.checkpoint("sources-removed-during-launch")
+}
+
+fn inspect_command_tooltip(
+    ui: &mut Ui<'_>,
+    command: &str,
+    arguments: &str,
+    checkpoint: &str,
+) -> Outcome {
+    let snapshot = ui.wait_for("the command row in Build Output", |snapshot| {
+        snapshot.with_prefix(OUTPUT_LINE).iter().any(|row| {
+            !row.id.ends_with(".tooltip") && row.visible.is_some() && row.label.contains(command)
+        })
+    })?;
+    let row = snapshot
+        .with_prefix(OUTPUT_LINE)
+        .into_iter()
+        .find(|row| {
+            !row.id.ends_with(".tooltip") && row.visible.is_some() && row.label.contains(command)
+        })
+        .expect("the command is visible");
+    ui.scroll_at(row.visible.expect("visible row").center(), 0)?;
+    let id = format!("{}.tooltip", row.id);
+    ui.wait_for_up_to(
+        Duration::from_secs(5),
+        "the full command under the pointer",
+        |snapshot| {
+            snapshot.find(&id).is_some_and(|tooltip| {
+                tooltip.visible == Some(tooltip.bounds)
+                    && tooltip.label.contains(command)
+                    && tooltip.label.contains(arguments)
+            })
+        },
+    )?;
+    ui.expect_painted(&id, "command text", true, |[r, g, b]| r.max(g).max(b) < 80)?;
+    ui.checkpoint(checkpoint)
 }
 
 /// Native refresh and recovery of an open Cargo project.
@@ -2339,7 +2491,7 @@ fn expect_build_line(ui: &mut Ui<'_>, part: &str) -> Outcome {
 /// Prefix of the lines of Build Output.
 const OUTPUT_LINE: &str = "view.projects.output.line.";
 
-/// Most wheel turns spent looking for the first line of Build Output.
+/// Most wheel turns for a traversal of Build Output.
 const MAX_OUTPUT_SCROLLS: usize = 400;
 
 /// With the task stopped, so that Build Output no longer follows new lines,
@@ -2357,35 +2509,49 @@ fn expect_stopped_output(ui: &mut Ui<'_>, parts: &[&str]) -> Outcome {
             })
             .collect()
     };
-    let lines = |ui: &mut Ui<'_>| {
-        let snapshot = ui.wait_for("Build Output lines", |snapshot| !shown(snapshot).is_empty())?;
-        Ok::<_, String>(shown(&snapshot))
-    };
     let area = ui.visible("dock.bottom")?;
-    let area = area.visible.expect("`visible` returned it").center();
-    let mut turns = 0;
-    while !lines(ui)?.iter().any(|(index, _)| *index == 0) {
-        if turns == MAX_OUTPUT_SCROLLS {
-            return Err("Build Output did not scroll back to its first line".into());
+    let area = area.visible.expect("visible returned it").center();
+    let mut snapshot = ui.wait_for("Build Output lines", |snapshot| !shown(snapshot).is_empty())?;
+    for _ in 0..MAX_OUTPUT_SCROLLS {
+        let first = shown(&snapshot)
+            .iter()
+            .map(|(index, _)| *index)
+            .min()
+            .expect("visible output");
+        if first == 0 {
+            break;
         }
         ui.scroll_at(area, -10)?;
-        turns += 1;
+        snapshot = ui.wait_for_up_to(
+            Duration::from_secs(5),
+            "Build Output to scroll up",
+            |snapshot| shown(snapshot).iter().any(|(index, _)| *index < first),
+        )?;
     }
+    if !shown(&snapshot).iter().any(|(index, _)| *index == 0) {
+        return Err("Build Output did not scroll back to its first line".into());
+    }
+
     let mut missing = parts.to_vec();
-    let mut last = None;
-    loop {
-        let lines = lines(ui)?;
+    for _ in 0..MAX_OUTPUT_SCROLLS {
+        let lines = shown(&snapshot);
         missing.retain(|part| !lines.iter().any(|(_, label)| label.contains(part)));
         if missing.is_empty() {
             return Ok(());
         }
-        let bottom = lines.iter().map(|(index, _)| *index).max();
-        if bottom == last {
-            return Err(format!("Build Output has no line containing {missing:?}"));
-        }
-        last = bottom;
-        ui.scroll_at(area, 3)?;
+        let bottom = lines
+            .iter()
+            .map(|(index, _)| *index)
+            .max()
+            .expect("visible output");
+        ui.scroll_at(area, 1)?;
+        snapshot = ui.wait_for_up_to(
+            Duration::from_secs(5),
+            &format!("more Build Output while looking for {missing:?}"),
+            |snapshot| shown(snapshot).iter().any(|(index, _)| *index > bottom),
+        )?;
     }
+    Err(format!("Build Output has no line containing {missing:?}"))
 }
 
 fn expect_task(ui: &mut Ui<'_>, part: &str) -> Outcome {
@@ -4520,7 +4686,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("ui.activate", "toolbar.projects.test"),
             (
                 "task.started",
-                "Test cargo test -p checks --release --features=checks/fixed --message-format=json --color never",
+                "cargo test -p checks --release --features=checks/fixed --message-format=json --color never",
             ),
         ],
     )?;
@@ -4629,7 +4795,8 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         ui,
         &[
             "Configuration: Debug (run configuration slow)",
-            "SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --profile=dev --message-format=json --color never -- --greeting 'two words'",
+            "SLOW_GREETING=<value on this machine>",
+            "cargo run -p slow --bin slow --profile=dev --message-format=json --color never -- --greeting 'two words'",
             "arguments: --greeting | two words",
             "greeting: hello",
         ],
@@ -4915,7 +5082,8 @@ pub fn edit_workspace_configurations(ui: &mut Ui<'_>) -> Outcome {
         ui,
         &[
             "Configuration: Profiling (run configuration app)",
-            "SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --profile=profiling",
+            "SLOW_GREETING=<value on this machine>",
+            "cargo run -p slow --bin slow --profile=profiling",
             "greeting: machine-only",
             "directory: slow",
         ],

@@ -32,6 +32,7 @@ impl WatchPaths {
         project: &Project,
         paths: &discovery::ProjectPaths,
         provider: Option<&dyn ProjectProvider>,
+        facts: &serde_json::Value,
     ) -> Self {
         let mut roots = BTreeSet::from([project.root.clone()]);
         for unit in &project.units {
@@ -46,11 +47,12 @@ impl WatchPaths {
             .values()
             .flatten()
             .cloned()
-            .chain(
+            .chain(provider.into_iter().flat_map(|provider| {
                 provider
+                    .discovery_inputs(project)
                     .into_iter()
-                    .flat_map(|provider| provider.discovery_inputs(project)),
-            )
+                    .chain(provider.configuration_inputs(facts))
+            }))
             .collect();
         let output = std::iter::once(project.root.as_path())
             .chain(
@@ -158,7 +160,7 @@ impl WatchPaths {
             .iter()
             .map(|path| (path.clone(), Some(path.clone())));
         let parents = self.files.iter().chain(backing).filter_map(|file| {
-            let parent = file.parent()?;
+            let parent = file.parent()?.ancestors().find(|path| path.is_dir())?;
             (!self.roots.iter().any(|root| parent.starts_with(root))
                 || self
                     .relative_to_root(parent)
@@ -270,15 +272,7 @@ impl WatchPaths {
     fn input_stamps(&self) -> BTreeMap<PathBuf, InputStamp> {
         self.files
             .iter()
-            .map(|path| {
-                let backing = retrowork_platform::document_file::identity(path);
-                let file = fs::metadata(&backing).ok().map(|meta| FileStamp {
-                    identity: (meta.dev(), meta.ino()),
-                    size: meta.len(),
-                    modified: meta.modified().ok(),
-                });
-                (path.clone(), InputStamp { backing, file })
-            })
+            .map(|path| (path.clone(), InputStamp::read(path)))
             .collect()
     }
 
@@ -298,6 +292,18 @@ impl WatchPaths {
 struct InputStamp {
     backing: PathBuf,
     file: Option<FileStamp>,
+}
+
+impl InputStamp {
+    fn read(path: &Path) -> Self {
+        let backing = retrowork_platform::document_file::identity(path);
+        let file = fs::metadata(&backing).ok().map(|meta| FileStamp {
+            identity: (meta.dev(), meta.ino()),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        });
+        Self { backing, file }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -484,6 +490,8 @@ impl WatchSignals {
             .iter()
             .any(|(path, after)| stamps.get(path).is_some_and(|before| before != after));
         *stamps = current;
+        // Facts-dependent paths are first sampled after the tool query.
+        // Even unchanged stamps need a read with the new watches attached.
         let catch_up = if changed { FULL } else { TREE | DISCOVER };
         self.changes.fetch_or(catch_up, Ordering::AcqRel);
         if complete && resolved && paths.resolve_inputs() != (backing, true) {
@@ -507,9 +515,23 @@ impl InitialWatch {
         paths: &discovery::ProjectPaths,
         provider: Option<&dyn ProjectProvider>,
     ) -> Self {
-        let paths = WatchPaths::new(project, paths, provider);
+        let paths = WatchPaths::new(project, paths, provider, &serde_json::Value::Null);
         let stamps = paths.input_stamps();
         Self { paths, stamps }
+    }
+
+    /// Adds facts-dependent inputs while retaining samples made before the fact queries.
+    pub(super) fn include_configuration(
+        &mut self,
+        provider: &dyn ProjectProvider,
+        facts: &serde_json::Value,
+    ) {
+        for path in provider.configuration_inputs(facts) {
+            if self.paths.files.insert(path.clone()) {
+                let stamp = InputStamp::read(&path);
+                self.stamps.insert(path, stamp);
+            }
+        }
     }
 }
 
@@ -762,6 +784,7 @@ struct Reconciled {
     published: u64,
     nav_revision: u64,
     model: Result<Option<Model>, String>,
+    fallback_facts: Option<serde_json::Value>,
     navigation: navigation::Navigation,
     navigation_warning: Option<String>,
 }
@@ -839,6 +862,7 @@ impl Session {
         self.paths = model.paths;
         self.changed_manifest_links.clear();
         self.discovered_revision = self.manifest_revision;
+        let facts_changed = self.configured.facts != model.facts;
         self.configured.facts = model.facts;
         self.refresh.error = None;
         let project = &current.project;
@@ -859,9 +883,10 @@ impl Session {
                 project,
                 &self.paths,
                 current.provider.as_deref(),
+                &self.configured.facts,
             ));
         }
-        changed
+        changed || facts_changed
     }
 
     /// Remaps the old selection once a tree read after the completed move arrives.
@@ -1022,7 +1047,16 @@ impl ProjectWorkspace {
 
     fn run_refresh(&self, id: u64, flags: u8, cx: &mut CommandContext<'_>) {
         let cancellation = task::Cancellation::default();
-        let (project, provider, logical_roots, directories, nav_revision, revision, published) = {
+        let (
+            project,
+            provider,
+            logical_roots,
+            directories,
+            nav_revision,
+            revision,
+            published,
+            previous_facts,
+        ) = {
             let mut state = self.state.borrow_mut();
             let Some(session) = state.session_mut(id) else {
                 return;
@@ -1042,6 +1076,7 @@ impl ProjectWorkspace {
                 session.navigation.revision,
                 session.manifest_revision,
                 session.refresh.published,
+                session.configured.facts.clone(),
             )
         };
         if flags & MANUAL != 0 {
@@ -1059,6 +1094,19 @@ impl ProjectWorkspace {
                     .filter(|_| flags & DISCOVER != 0)
                     .map(|provider| Model::read(&project, provider.as_ref(), &cancellation))
                     .transpose();
+                let fallback_facts = if model.is_err() {
+                    provider.as_ref().and_then(|provider| {
+                        discovery::refresh_configuration_facts(
+                            provider.as_ref(),
+                            &project,
+                            &previous_facts,
+                            &cancellation,
+                        )
+                        .ok()
+                    })
+                } else {
+                    None
+                };
                 if cancellation.is_cancelled() {
                     return;
                 }
@@ -1087,6 +1135,7 @@ impl ProjectWorkspace {
                                 published,
                                 nav_revision,
                                 model,
+                                fallback_facts,
                                 navigation,
                                 navigation_warning,
                             },
@@ -1150,7 +1199,24 @@ impl ProjectWorkspace {
                         session.publish_model(model, cx) || was_unhealthy || flags & ANALYSIS != 0;
                 }
                 Ok(None) => {}
-                Err(reason) => report_failure(session, reason, cx),
+                Err(reason) => {
+                    if let Some(facts) = result.fallback_facts
+                        && facts != session.configured.facts
+                    {
+                        session.configured.facts = facts;
+                        let current = session.current.as_ref().expect("open project");
+                        if let Some(watch) = &session.refresh.watch {
+                            watch.follow(WatchPaths::new(
+                                &current.project,
+                                &session.paths,
+                                current.provider.as_deref(),
+                                &session.configured.facts,
+                            ));
+                        }
+                        analysis = true;
+                    }
+                    report_failure(session, reason, cx);
+                }
             }
             if fresh_tree {
                 session.select_renamed_file();
@@ -1250,6 +1316,30 @@ mod tests {
             vec![project.root.join(".cargo/config.toml")]
         }
 
+        fn configuration_facts(
+            &self,
+            project: &Project,
+            _: &mut dyn FnMut(&task::ProcessSpec) -> Result<task::Captured, String>,
+        ) -> Result<serde_json::Value, String> {
+            let input = project.root.join("rustup-settings.toml");
+            if !input.exists() {
+                return Ok(serde_json::Value::Null);
+            }
+            let selection = fs::read_to_string(&input).unwrap();
+            if selection == "before" {
+                fs::write(&input, "after").unwrap();
+            }
+            Ok(serde_json::json!({"selection": selection, "input": input}))
+        }
+
+        fn configuration_inputs(&self, facts: &serde_json::Value) -> Vec<PathBuf> {
+            facts["input"]
+                .as_str()
+                .map(PathBuf::from)
+                .into_iter()
+                .collect()
+        }
+
         fn discovery(&self, directory: &Path) -> task::ProcessSpec {
             task::ProcessSpec::new("/bin/true", directory)
         }
@@ -1295,6 +1385,41 @@ mod tests {
                         .record("test.workspace_refreshed", root.display().to_string());
                 }),
             )
+        }
+    }
+
+    #[test]
+    fn initial_watch_revalidates_facts_changed_before_the_first_stamp() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".cargo")).unwrap();
+        fs::write(root.join(".cargo/config.toml"), "").unwrap();
+        fs::write(root.join("rustup-settings.toml"), "before").unwrap();
+        config::ProjectConfig::new("Catch-up".into(), WatchTestProvider.id().into(), Vec::new())
+            .create(&root)
+            .unwrap();
+        let mut platform = retrowork_platform::Platform::builder()
+            .module(retrowork_editor::EditorModule)
+            .module(ProjectsModule::default())
+            .module(WatchTestModule)
+            .build();
+        platform
+            .execute(
+                &CommandId::literal(COMMAND_OPEN),
+                Some(&serde_json::json!({ "directory": root })),
+            )
+            .unwrap();
+        let workspace = platform.services().get::<ProjectWorkspace>().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while workspace.with_project_facts(&root, |facts| facts["selection"] == "after")
+            != Some(true)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "watch registration never refreshed the old selection"
+            );
+            platform.wait(Duration::from_millis(20));
+            platform.pump();
         }
     }
 

@@ -44,9 +44,9 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     io::PipeWriter,
-    io::{BufRead, BufReader, Read},
-    os::unix::process::CommandExt as _,
-    path::PathBuf,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, process::CommandExt as _},
+    path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, PoisonError,
@@ -57,7 +57,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use rustix::{
+    fs::{Access, AtFlags, CWD, accessat},
+    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
+};
 
 /// Default number of bytes kept from an output line.
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -85,6 +88,12 @@ pub struct ProcessSpec {
     pub env: BTreeMap<String, String>,
     /// Variables removed from the inherited environment.
     pub env_remove: Vec<String>,
+    /// Executables to make available before the effective PATH, by file name.
+    pub path_tools: BTreeMap<String, PathBuf>,
+    /// Inserts the effective PATH assignment at this argument index if a launcher rewrites PATH.
+    pub path_assignment: Option<usize>,
+    /// Exposes the private tool directory to the process under this variable name.
+    pub tool_path_env: Option<String>,
     /// Sends standard error into the standard output pipe, so that lines
     /// keep the order the tool and its children wrote them in, also across
     /// the two streams. They are then all reported as [`Stream::Stdout`].
@@ -101,6 +110,9 @@ impl ProcessSpec {
             cwd: cwd.into(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            path_tools: BTreeMap::new(),
+            path_assignment: None,
+            tool_path_env: None,
             merge_output: false,
         }
     }
@@ -111,8 +123,8 @@ impl ProcessSpec {
         self
     }
 
-    /// The invocation as a user would type it into a POSIX shell, which
-    /// splits it back into the same program and arguments.
+    /// The logical invocation, quoted for a POSIX shell. Launch-time
+    /// environment and the generated PATH assignment are omitted.
     pub fn command_line(&self) -> String {
         let program = shlex::try_quote(&self.program)
             .map_or_else(|_| self.program.clone(), |quoted| quoted.into_owned());
@@ -126,14 +138,88 @@ impl ProcessSpec {
             .join(" ")
     }
 
-    fn command(&self) -> Command {
+    fn command(&self, tools: Option<&Path>) -> Result<Command, String> {
         let mut command = Command::new(&self.program);
-        command.args(&self.args).current_dir(&self.cwd);
+        command.current_dir(&self.cwd);
         for name in &self.env_remove {
             command.env_remove(name);
         }
         command.envs(&self.env);
-        command
+        if let (Some(tools), Some(variable)) = (tools, &self.tool_path_env) {
+            command.env(variable, tools);
+        }
+        if tools.is_none() && self.path_assignment.is_none() {
+            command.args(&self.args);
+            return Ok(command);
+        }
+        let path = self
+            .env
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| {
+                if self.env_remove.iter().any(|name| name == "PATH") {
+                    None
+                } else {
+                    std::env::var_os("PATH")
+                }
+            });
+        let paths = tools
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(path.iter().flat_map(std::env::split_paths));
+        let path = std::env::join_paths(paths)
+            .map_err(|error| format!("cannot set PATH for `{}`: {error}", self.program))?;
+        command.env("PATH", &path);
+        if let Some(index) = self.path_assignment {
+            let (before, after) = self
+                .args
+                .split_at_checked(index)
+                .ok_or("invalid PATH argument position")?;
+            let mut assignment = std::ffi::OsString::from("PATH=");
+            assignment.push(path);
+            command.args(before).arg(assignment).args(after);
+        } else {
+            command.args(&self.args);
+        }
+        Ok(command)
+    }
+
+    /// Creates a private directory containing only the selected executable names.
+    fn tool_path(&self) -> Result<Option<tempfile::TempDir>, String> {
+        if self.path_tools.is_empty() && self.tool_path_env.is_none() {
+            return Ok(None);
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("retrowork-tools-")
+            .tempdir()
+            .map_err(|error| format!("cannot prepare selected tools: {error}"))?;
+        for (name, target) in &self.path_tools {
+            if Path::new(name).file_name() != Some(name.as_ref()) || !target.is_absolute() {
+                return Err(format!("invalid executable selection: {name}"));
+            }
+            let target = shlex::bytes::try_quote(target.as_os_str().as_bytes())
+                .map_err(|error| format!("cannot quote selected {name}: {error}"))?;
+            // Exec the original path so wrappers see their own directory in $0.
+            let mut script = Vec::from(&b"#!/bin/sh\nexec "[..]);
+            script.extend_from_slice(&target);
+            script.extend_from_slice(b" \"$@\"\n");
+            let launcher = directory.path().join(name);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&launcher)
+                .and_then(|mut file| file.write_all(&script))
+                .map_err(|error| format!("cannot select {name}: {error}"))?;
+            // A PATH search can skip an inaccessible launcher and use another tool.
+            accessat(CWD, &launcher, Access::EXEC_OK, AtFlags::EACCESS).map_err(|error| {
+                format!(
+                    "cannot execute selected tool {name} from {}: {error}. Set TMPDIR to a writable directory that allows execution and restart RetroWork.",
+                    directory.path().display()
+                )
+            })?;
+        }
+        Ok(Some(directory))
     }
 }
 
@@ -257,6 +343,7 @@ struct Group {
     pid: Pid,
     /// `None` once the leader has been reaped.
     leader: Mutex<Option<Child>>,
+    _tool_path: Option<tempfile::TempDir>,
 }
 
 /// The pipe a started group's standard output, and merged error, is read from.
@@ -295,7 +382,8 @@ impl Group {
         input: bool,
         output: Option<PipeWriter>,
     ) -> Result<Launched, String> {
-        let mut command = spec.command();
+        let tool_path = spec.tool_path()?;
+        let mut command = spec.command(tool_path.as_ref().map(tempfile::TempDir::path))?;
         command
             .stdin(if input { Stdio::piped() } else { Stdio::null() })
             .process_group(0);
@@ -328,6 +416,7 @@ impl Group {
             Arc::new(Self {
                 pid,
                 leader: Mutex::new(Some(child)),
+                _tool_path: tool_path,
             }),
             stdin,
             stdout,

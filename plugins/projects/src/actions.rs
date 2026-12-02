@@ -490,10 +490,12 @@ impl ProjectWorkspace {
         let mut spec = provider
             .plan(project, &request)
             .map_err(CommandError::Failed)?;
+        let provider_environment = std::mem::take(&mut spec.env);
         if let Some(build) = build {
-            spec.env.extend(build.environment.clone());
+            spec.env.clone_from(&build.environment);
         }
         spec.env.extend(requested.environment.clone());
+        spec.env.extend(provider_environment);
         Ok(PreparedAction {
             spec,
             warning: configured.error.clone(),
@@ -575,13 +577,29 @@ impl ProjectWorkspace {
             let session = &mut state.active;
             session.generation = generation;
             session.output.clear();
+            for line in session.tool_commands.values() {
+                session.output.push(line.text.clone(), line.tone);
+            }
             if let Some(warning) = warning {
                 session.output.push(warning, Tone::Warning);
             }
             if let Some(configuration) = configuration_label(build.as_ref(), launch.run.as_ref()) {
                 session.output.push(configuration, Tone::Muted);
             }
+            if let Some(detail) = requested
+                .provider
+                .project_details(&session.configured.facts)
+                .into_iter()
+                .next()
+            {
+                session.output.push(detail, Tone::Muted);
+            }
             session.output.push(format!("> {shown}"), Tone::Muted);
+            if !process.path_tools.is_empty() {
+                session
+                    .output
+                    .push(PRIVATE_TOOL_PATH_NOTE.into(), Tone::Muted);
+            }
             session.problems.clear();
             session.selected_problem = None;
             if showing_results {
@@ -930,6 +948,8 @@ impl Launch {
         }
     }
 }
+
+pub(super) const PRIVATE_TOOL_PATH_NOTE: &str = "IDE supplies a private Rust tool PATH prefix";
 
 /// The command line of `spec` as Build Output shows it: the working
 /// directory when it is not the project root, the variables it sets, and

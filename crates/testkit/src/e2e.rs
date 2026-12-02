@@ -568,11 +568,29 @@ impl Drop for App<'_> {
     }
 }
 
-fn tool_path(prefix: &Path) -> Outcome<std::ffi::OsString> {
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    text(std::env::join_paths(
-        std::iter::once(prefix.to_owned()).chain(std::env::split_paths(&inherited)),
-    ))
+/// Makes a fixture-local toolchain that shares the installed compiler, Cargo
+/// and standard library. Individual tool links may be replaced by a scenario.
+pub fn link_toolchain(directory: &Path) -> Outcome {
+    let result = text(Command::new("rustc").args(["--print", "sysroot"]).output())?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+    }
+    let output = text(String::from_utf8(result.stdout))?;
+    let sysroot = Path::new(output.trim());
+    let bin = directory.join("bin");
+    text(fs::create_dir_all(&bin))?;
+    for entry in text(fs::read_dir(sysroot.join("bin")))? {
+        let entry = text(entry)?;
+        text(std::os::unix::fs::symlink(
+            entry.path(),
+            bin.join(entry.file_name()),
+        ))?;
+    }
+    text(std::os::unix::fs::symlink(
+        sysroot.join("lib"),
+        directory.join("lib"),
+    ))?;
+    Ok(())
 }
 
 impl<'a> App<'a> {
@@ -606,17 +624,16 @@ impl<'a> App<'a> {
         })
     }
 
-    /// Uses a fixture-local PATH prefix to run a deterministic language server.
-    pub fn launch_with_tool_path(
+    /// Uses a fixture-local toolchain to run a deterministic language server.
+    pub fn launch_with_toolchain(
         server: &'a XServer,
         setup: &Setup,
         state_dir: &Path,
         evidence: &Path,
         path: &Path,
     ) -> Outcome<Self> {
-        let path = tool_path(path)?;
         Self::launch_configured(server, setup, state_dir, evidence, "app", |command| {
-            command.env("PATH", path);
+            command.env("RUSTUP_TOOLCHAIN", path);
         })
     }
 
@@ -629,15 +646,15 @@ impl<'a> App<'a> {
         tools: &Path,
         marker: &Path,
     ) -> Outcome<Self> {
-        let path = tool_path(tools)?;
         Self::launch_configured(server, setup, state_dir, evidence, "first", |command| {
             command
-                .env("PATH", path)
+                .env("RUSTUP_TOOLCHAIN", tools)
                 .env("RETROWORK_TEST_PAUSE_WORKSPACE_EDIT", marker);
         })
     }
 
-    fn launch_configured(
+    /// Configures the fixture process before starting its native window.
+    pub fn launch_configured(
         server: &'a XServer,
         setup: &Setup,
         state_dir: &Path,

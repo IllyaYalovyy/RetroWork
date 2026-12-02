@@ -7,7 +7,7 @@
 
 use std::{
     collections::BTreeSet,
-    fs,
+    env, fs,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -508,6 +508,12 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
+        scenarios::PROJECT_TOOLCHAIN => {
+            let workspace = directory.join("fixtures/workspace");
+            let broken = directory.join("fixtures/broken");
+            let open = serde_json::json!([{ "root": workspace }, { "root": broken }]);
+            (workspace, open)
+        }
         scenarios::LANGUAGE_HEALTH => {
             let workspace = directory.join("fixtures/workspace");
             let repairable = directory.join("fixtures/repairable");
@@ -527,6 +533,28 @@ fn launch_shared_app<'a>(
         })),
         "seed the saved project session",
     )?;
+    if scenario == scenarios::PROJECT_TOOLCHAIN {
+        copy_dir(&setup.fixtures, &directory.join("fixtures"))?;
+        let rustup = seed_project_toolchain(directory, &workspace)?;
+        let path = env::var_os("PATH").unwrap_or_default();
+        let real_rustup = env::split_paths(&path)
+            .map(|directory| directory.join("rustup"))
+            .find(|candidate| candidate.is_file())
+            .ok_or("rustup is required by the toolchain fixture")?;
+        let paths = env::join_paths(
+            std::iter::once(rustup.join("probe-bin")).chain(env::split_paths(&path)),
+        )
+        .map_err(|error| error.to_string())?;
+        return App::launch_configured(server, setup, &state, directory, "app", |command| {
+            command
+                .env("CARGO_HOME", rustup.join("competing-cargo"))
+                .env("RUSTUP_HOME", rustup)
+                .env("PATH", paths)
+                .env("RETROWORK_REAL_RUSTUP", real_rustup)
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env_remove("RUSTUP_TOOLCHAIN_SOURCE");
+        });
+    }
     if matches!(
         scenario,
         scenarios::RUST_FORMATTING | scenarios::RUSTFMT_PROJECT_STYLE
@@ -571,12 +599,11 @@ fn launch_shared_app<'a>(
         ));
     }
     let tools = directory.join("tools");
+    retrowork_testkit::e2e::link_toolchain(&tools)?;
+    let analyzer = tools.join("bin/rust-analyzer");
+    io(fs::remove_file(&analyzer), "unlink the real analyzer")?;
     io(
-        fs::create_dir_all(&tools),
-        "create the fixture's tool directory",
-    )?;
-    io(
-        std::os::unix::fs::symlink(fake, tools.join("rust-analyzer")),
+        std::os::unix::fs::symlink(fake, analyzer),
         "link the fake server",
     )?;
     if scenario == EDIT_RECOVERY {
@@ -589,8 +616,180 @@ fn launch_shared_app<'a>(
             &directory.join(EDIT_PAUSE),
         )
     } else {
-        App::launch_with_tool_path(server, setup, &state, directory, &tools)
+        App::launch_with_toolchain(server, setup, &state, directory, &tools)
     }
+}
+
+/// Sets a private rustup default, a project override and probes for tool selection.
+fn seed_project_toolchain(directory: &Path, workspace: &Path) -> Outcome<PathBuf> {
+    let output = io(
+        std::process::Command::new("rustc")
+            .args(["--print", "host-tuple"])
+            .output(),
+        "read the Rust host tuple",
+    )?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    let host = String::from_utf8_lossy(&output.stdout);
+    let host = host.trim();
+    let rustup = directory.join("rustup");
+    let stable = rustup.join(format!("toolchains/stable-{host}"));
+    let beta = rustup.join(format!("toolchains/beta-{host}"));
+    for toolchain in [&stable, &beta] {
+        retrowork_testkit::e2e::link_toolchain(toolchain)?;
+    }
+    io(
+        fs::remove_file(beta.join("bin/cargo-clippy")),
+        "omit clippy from beta",
+    )?;
+    fixture_sysroot(&beta, false)?;
+    fixture_sysroot(&stable, true)?;
+    let probe_bin = rustup.join("probe-bin");
+    io(fs::create_dir(&probe_bin), "create probe tools directory")?;
+    fixture_script(
+        &probe_bin.join("rustup"),
+        r#"if [ "$1 $2 $3" = "component add rust-src" ]; then
+    echo attempted > "$RUSTUP_HOME/install-attempt"
+    exit 1
+fi
+exec "$RETROWORK_REAL_RUSTUP" "$@""#,
+    )?;
+    let competing = rustup.join("competing-cargo/bin");
+    io(
+        fs::create_dir_all(&competing),
+        "create competing Cargo home",
+    )?;
+    io(
+        std::os::unix::fs::symlink(probe_bin.join("rustup"), competing.join("rustup")),
+        "watch for attempts through Cargo's bin directory",
+    )?;
+    fixture_script(
+        &competing.join("cargo"),
+        r#"echo attempted > "$RUSTUP_HOME/competing-cargo-used"
+exit 1"#,
+    )?;
+    for toolchain in [&stable, &beta] {
+        let cargo = toolchain.join("bin/cargo");
+        io(
+            fs::rename(&cargo, toolchain.join("bin/real-cargo")),
+            "move selected Cargo behind the probe",
+        )?;
+        fixture_script(
+            &cargo,
+            r#"if [ "$1" = metadata ] && [ "${RETROWORK_TOOLCHAIN_PROBE:-}" = on ] &&
+    [ "$CARGO_HOME" = "$RUSTUP_HOME/competing-cargo" ]; then
+    printf '%s' "${RUSTUP_TOOLCHAIN%%-*}" > "$RUSTUP_HOME/analyzer-selection"
+fi
+exec "${0%/*}/real-cargo" "$@""#,
+        )?;
+    }
+    let analyzer = stable.join("bin/rust-analyzer");
+    io(
+        fs::rename(&analyzer, stable.join("bin/real-rust-analyzer")),
+        "move stable analyzer behind the source removal probe",
+    )?;
+    fixture_script(
+        &analyzer,
+        r#"marker="$RUSTUP_HOME/remove-sources"
+if [ -n "${RUST_SRC_PATH:-}" ] && [ "$(cat "$marker")" = armed ]; then
+    rm "${0%/bin/rust-analyzer}/lib/rustlib/src" || exit 1
+    printf removed > "$marker"
+fi
+exec "${0%/*}/real-rust-analyzer" "$@""#,
+    )?;
+    for marker in [
+        "install-attempt",
+        "analyzer-selection",
+        "competing-cargo-used",
+        "remove-sources",
+    ] {
+        io(
+            fs::write(rustup.join(marker), ""),
+            "initialize toolchain probe",
+        )?;
+    }
+    let config = workspace.join(retrowork_projects::config::CONFIG_PATH);
+    let contents = io(fs::read_to_string(&config), "read workspace configuration")?;
+    io(
+        fs::write(
+            config,
+            format!(
+                "{contents}\n[[build]]\nname = \"Debug\"\n[build.environment]\nRUSTUP_TOOLCHAIN = \"stable-{host}\"\nRETROWORK_TOOLCHAIN_PROBE = \"on\"\n"
+            ),
+        ),
+        "give analysis a competing named-configuration toolchain",
+    )?;
+    io(
+        fs::write(
+            rustup.join("settings.toml"),
+            format!("version = \"12\"\ndefault_toolchain = \"stable-{host}\"\n"),
+        ),
+        "set the fixture default toolchain",
+    )?;
+    io(
+        fs::write(
+            workspace.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"beta\"\n",
+        ),
+        "set the workspace toolchain file",
+    )?;
+    io(
+        fs::write(workspace.join("app/rust-toolchain"), "nightly-2000-01-01\n"),
+        "set a conflicting uninstalled member toolchain",
+    )?;
+    Ok(rustup)
+}
+
+/// Keeps the selected fixture's source link separate from the installed sysroot.
+fn fixture_sysroot(toolchain: &Path, with_sources: bool) -> Outcome {
+    let lib = toolchain.join("lib");
+    let installed_lib = io(fs::read_link(&lib), "locate the installed sysroot")?;
+    io(fs::remove_file(&lib), "unlink fixture sysroot library")?;
+    io(
+        fs::create_dir_all(lib.join("rustlib")),
+        "create fixture sysroot library",
+    )?;
+    for (source, target, omitted) in [
+        (installed_lib.clone(), lib.clone(), "rustlib"),
+        (installed_lib.join("rustlib"), lib.join("rustlib"), "src"),
+    ] {
+        for entry in io(fs::read_dir(source), "read sysroot files")? {
+            let entry = io(entry, "read a sysroot entry")?;
+            if (omitted == "src" && with_sources) || entry.file_name() != omitted {
+                io(
+                    std::os::unix::fs::symlink(entry.path(), target.join(entry.file_name())),
+                    "link sysroot entry",
+                )?;
+            }
+        }
+    }
+    let compiler = toolchain.join("bin/rustc");
+    io(
+        fs::rename(&compiler, toolchain.join("bin/real-rustc")),
+        "move fixture compiler behind the probe",
+    )?;
+    fixture_script(
+        &compiler,
+        r#"sysroot="$RUSTUP_HOME/toolchains/$RUSTUP_TOOLCHAIN"
+if [ "$1 $2" = "--print sysroot" ]; then
+    printf '%s\n' "$sysroot"
+    exit 0
+fi
+exec "$sysroot/bin/real-rustc" "$@""#,
+    )?;
+    Ok(())
+}
+
+fn fixture_script(path: &Path, body: &str) -> Outcome {
+    io(
+        fs::write(path, format!("#!/bin/sh\n{body}\n")),
+        "write fixture tool",
+    )?;
+    io(
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)),
+        "make fixture tool executable",
+    )
 }
 
 /// Scripts only the language server's answer; the app still plans and applies the edit.
@@ -2142,6 +2341,11 @@ fn run_negative_controls(
     }
     for (control, name, fault) in [
         (
+            &TOOLCHAIN_HEALTH_CONTROL,
+            scenarios::DROPPED_TOOLCHAIN_HEALTH,
+            Fault::DropPointer,
+        ),
+        (
             &LANGUAGE_HEALTH_CONTROL,
             "dropped-pointer-opening-language-server-log",
             Fault::DropPointer,
@@ -2359,6 +2563,14 @@ const OVERWRITE_KEY_CONTROL: SourceControl = SourceControl {
     steps: scenarios::escape_the_replace_question,
 };
 
+/// Drops only the new Project Health menu item activation.
+const TOOLCHAIN_HEALTH_CONTROL: SourceControl = SourceControl {
+    scenario: scenarios::PROJECT_TOOLCHAIN,
+    named: &["dock.bottom.tab.projects.health", "projects.show-health"],
+    prepare: |ui| ui.click("menu.project"),
+    steps: scenarios::choose_toolchain_health,
+};
+
 /// Drops the click on the log command after Tools is open.
 const LANGUAGE_HEALTH_CONTROL: SourceControl = SourceControl {
     scenario: scenarios::LANGUAGE_HEALTH,
@@ -2386,6 +2598,8 @@ fn source_control(
             let mut ui = Ui::new(&mut app);
             if scenario == scenarios::LANGUAGE_HEALTH {
                 scenarios::open_health_main(&mut ui)?;
+            } else if scenario == scenarios::PROJECT_TOOLCHAIN {
+                scenarios::select_workspace_main(&mut ui)?;
             } else {
                 scenarios::open_workspace_main(&mut ui)?;
             }

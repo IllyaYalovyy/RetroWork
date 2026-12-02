@@ -18,8 +18,10 @@
 
 mod settings;
 mod test_output;
+mod toolchain;
 mod workspace_manifests;
 pub use settings::CargoSettings;
+pub use toolchain::{Toolchain, without_install};
 
 use std::{
     collections::BTreeSet,
@@ -51,7 +53,16 @@ const CARGO: &str = "cargo";
 /// Asks Cargo for the canonical workspace folder of the manifest in
 /// `package`. Runs on a worker. Does not resolve dependencies or build code.
 pub fn workspace_root(package: &Path, cancellation: &Cancellation) -> Result<PathBuf, String> {
-    let spec = ProcessSpec::new(CARGO, package).args([
+    let capture = |spec: &ProcessSpec| {
+        capture_with_cancel(spec, 64 * 1024, Duration::from_secs(10), cancellation)
+    };
+    let spec = toolchain::check_cargo(package, &mut { capture }, ProcessSpec::new(CARGO, package))?;
+    locate_workspace(spec, cancellation)
+}
+
+/// Locates a workspace using an already selected Cargo invocation.
+pub fn locate_workspace(spec: ProcessSpec, cancellation: &Cancellation) -> Result<PathBuf, String> {
+    let spec = spec.args([
         "locate-project",
         "--workspace",
         "--frozen",
@@ -298,6 +309,7 @@ impl CheckTool {
     pub fn plan(
         self,
         project: &Project,
+        toolchain: Option<&Toolchain>,
         configuration: Option<&BuildConfiguration>,
         artifacts: &Path,
     ) -> Result<ProcessSpec, String> {
@@ -327,7 +339,10 @@ impl CheckTool {
                 toml::Value::String(target.to_owned())
             ),
         ]);
-        Ok(spec)
+        match toolchain {
+            Some(toolchain) => toolchain.pin(spec),
+            None => Ok(without_install(spec)),
+        }
     }
 }
 
@@ -396,15 +411,13 @@ impl ProjectProvider for CargoProvider {
     }
 
     fn discovery_inputs(&self, project: &Project) -> Vec<PathBuf> {
-        [
-            "Cargo.lock",
-            "rust-toolchain",
-            "rust-toolchain.toml",
-            ".cargo/config",
-            ".cargo/config.toml",
-        ]
-        .map(|name| project.root.join(name))
-        .into()
+        ["Cargo.lock", ".cargo/config", ".cargo/config.toml"]
+            .map(|name| project.root.join(name))
+            .into_iter()
+            .chain(project.root.ancestors().flat_map(|directory| {
+                ["rust-toolchain", "rust-toolchain.toml"].map(|name| directory.join(name))
+            }))
+            .collect()
     }
 
     fn workspace_manifest(&self, root: &Path) -> Option<PathBuf> {
@@ -430,6 +443,36 @@ impl ProjectProvider for CargoProvider {
             "--color",
             "never",
         ])
+    }
+
+    fn prepare_discovery(
+        &self,
+        root: &Path,
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Result<ProcessSpec, String> {
+        toolchain::check_cargo(root, query, self.discovery(root))
+    }
+
+    fn describe_discovery_failure(
+        &self,
+        root: &Path,
+        reason: String,
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> String {
+        let (toolchain, _) = toolchain::inspect(root, query);
+        let reason = reason.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        let mut lines = vec![
+            reason.clone(),
+            format!("Rust toolchain: {}", toolchain.summary()),
+        ];
+        lines.extend(
+            toolchain
+                .problems()
+                .into_iter()
+                .map(|detail| detail.lines().map(str::trim).collect::<Vec<_>>().join(" "))
+                .filter(|detail| detail != &reason),
+        );
+        lines.join("\n")
     }
 
     fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
@@ -634,7 +677,10 @@ impl ProjectProvider for CargoProvider {
         // Test results follow Cargo's suite lines only when both streams
         // keep their order.
         spec.merge_output = *action == ActionId::TEST;
-        Ok(spec)
+        match Toolchain::from_facts(facts) {
+            Some(toolchain) => toolchain.pin(spec),
+            None => Ok(without_install(spec)),
+        }
     }
 
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
@@ -727,7 +773,32 @@ impl ProjectProvider for CargoProvider {
         project: &Project,
         query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
     ) -> Result<Value, String> {
-        settings::facts(project, query)
+        settings::facts(
+            &project.root,
+            settings::read_profiles(&project.root)?,
+            query,
+        )
+    }
+
+    fn refresh_configuration_facts(
+        &self,
+        project: &Project,
+        previous: &Value,
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Result<Value, String> {
+        settings::facts(&project.root, settings::previous_profiles(previous), query)
+    }
+
+    fn configuration_inputs(&self, facts: &Value) -> Vec<PathBuf> {
+        Toolchain::from_facts(facts).map_or_else(Vec::new, |toolchain| toolchain.inputs())
+    }
+
+    fn project_details(&self, facts: &Value) -> Vec<String> {
+        Toolchain::from_facts(facts).map_or_else(Vec::new, |toolchain| {
+            std::iter::once(format!("Rust toolchain: {}", toolchain.summary()))
+                .chain(toolchain.problems())
+                .collect()
+        })
     }
 
     fn build_settings(&self, project: &Project, facts: &Value) -> Vec<SettingField> {
@@ -1297,73 +1368,26 @@ mod tests {
     }
 
     #[test]
-    fn facts_name_the_manifest_profiles_and_the_compiler_targets() {
+    fn custom_profiles_are_read_from_the_manifest() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
             directory.path().join("Cargo.toml"),
             "[workspace]\n[profile.profiling]\ninherits = \"release\"\n",
         )
         .unwrap();
-        let project = Project {
-            root: directory.path().to_owned(),
-            ..project()
-        };
-        let mut asked = Vec::new();
-        let facts = CargoProvider
-            .configuration_facts(&project, &mut |spec| {
-                asked.push(spec.command_line());
-                let stdout = match spec.args[0].as_str() {
-                    "-vV" => "rustc 1.90.0\nhost: x86_64-unknown-linux-gnu\n",
-                    _ => "a-b-c\nx86_64-unknown-linux-gnu\n",
-                };
-                Ok(captured(stdout, TaskOutcome::Exited(0), ""))
-            })
-            .unwrap();
-        assert_eq!(asked, ["rustc --print target-list", "rustc -vV"]);
         assert_eq!(
-            facts,
-            json!({
-                "profiles": ["profiling"],
-                "targets": ["a-b-c", "x86_64-unknown-linux-gnu"],
-                "targets_error": null,
-                "host": "x86_64-unknown-linux-gnu",
-                "host_error": null,
-            })
-        );
-        let silent = CargoProvider
-            .configuration_facts(&project, &mut |_| {
-                Ok(captured("rustc 1.90.0\n", TaskOutcome::Exited(0), ""))
-            })
-            .unwrap();
-        assert_eq!(silent["host_error"], "rustc -vV names no host");
-        let failed = CargoProvider
-            .configuration_facts(&project, &mut |_| {
-                Ok(captured("", TaskOutcome::Exited(1), "no toolchain"))
-            })
-            .unwrap();
-        assert_eq!(
-            failed["targets_error"],
-            "rustc --print target-list failed: no toolchain"
-        );
-        assert_eq!(failed["host_error"], "rustc -vV failed: no toolchain");
-        let missing = CargoProvider
-            .configuration_facts(&project, &mut |_| Err("not found".into()))
-            .unwrap();
-        assert_eq!(
-            missing["targets_error"],
-            "rustc --print target-list failed: not found"
+            settings::read_profiles(directory.path()).unwrap(),
+            ["profiling"]
         );
         std::fs::write(directory.path().join("Cargo.toml"), "[broken").unwrap();
         assert!(
-            CargoProvider
-                .configuration_facts(&project, &mut |_| Err("unused".into()))
+            settings::read_profiles(directory.path())
                 .unwrap_err()
                 .contains("cannot read Cargo.toml")
         );
         std::fs::remove_file(directory.path().join("Cargo.toml")).unwrap();
         assert!(
-            CargoProvider
-                .configuration_facts(&project, &mut |_| Err("unused".into()))
+            settings::read_profiles(directory.path())
                 .unwrap_err()
                 .contains("cannot read")
         );

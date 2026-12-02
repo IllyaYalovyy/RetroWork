@@ -25,9 +25,11 @@ use std::{
 };
 
 use policy::Policy;
-use retrowork_cargo::{CargoSettings, workspace_root};
-use retrowork_language_server::{LanguageServers, ServerSpec};
-use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
+use retrowork_cargo::{CargoSettings, Toolchain, locate_workspace, workspace_root};
+use retrowork_language_server::{LanguageServers, ResolvedWorkspace, ServerSpec};
+use retrowork_platform::{
+    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, task::ProcessSpec,
+};
 use retrowork_projects::{BuildConfiguration, ProjectWorkspace};
 use save_checks::SaveChecks;
 use semver::Version;
@@ -85,14 +87,67 @@ fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
         extensions: vec!["rs".into()],
         program: "rust-analyzer".into(),
         args: Vec::new(),
-        initialization_options: Rc::new(options_at),
+        process: None,
+        initialization_options: Rc::new(move |root, process| {
+            let mut value = options_at(root);
+            if let Some(process) = process {
+                let cargo = &mut value["cargo"];
+                // An explicit source path bypasses the installer even if the
+                // directory disappears after the toolchain probe.
+                if let Some(sources) = process.env.get("RUST_SRC_PATH") {
+                    cargo["sysrootSrc"] = json!(sources);
+                } else {
+                    cargo["sysroot"] = Value::Null;
+                }
+                if let Some(environment) = cargo["extraEnv"].as_object_mut() {
+                    environment.retain(|key, _| {
+                        !matches!(
+                            key.as_str(),
+                            "PATH"
+                                | "RUSTUP_TOOLCHAIN"
+                                | "RUSTUP_TOOLCHAIN_SOURCE"
+                                | "RUSTUP_HOME"
+                                | "RUSTUP_AUTO_INSTALL"
+                                | "RUST_SRC_PATH"
+                                | "CARGO"
+                                | "RUSTC"
+                                | "RUSTFMT"
+                                | "RUSTDOC"
+                        )
+                    });
+                    // Keep Cargo's real cache and config out of the analyzer's
+                    // proxy lookup, but available to the commands it runs.
+                    environment
+                        .entry("CARGO_HOME")
+                        .or_insert_with(|| json!(std::env::var("CARGO_HOME").ok()));
+                }
+            }
+            value
+        }),
         root: cargo_root,
-        workspace_root: Some(workspace_root),
+        workspace_root: Some(resolve_analyzer),
+        workspace_command: None,
         start_timeout: Duration::from_secs(30),
         install_hint: "Install it with `rustup component add rust-analyzer`, \
                        then use Tools > Restart Language Servers."
             .into(),
     }
+}
+
+fn resolve_analyzer(
+    folder: &Path,
+    command: Option<ProcessSpec>,
+    cancellation: &retrowork_platform::task::Cancellation,
+) -> Result<ResolvedWorkspace, String> {
+    let root = match command {
+        Some(command) => locate_workspace(command, cancellation)?,
+        None => workspace_root(folder, cancellation)?,
+    };
+    let process = Toolchain::probe(&root, cancellation).analyzer(&root);
+    Ok(ResolvedWorkspace {
+        root,
+        process: Some(process),
+    })
 }
 
 /// The nearest folder above `file` that has a `Cargo.toml`. Looks at file
@@ -133,18 +188,44 @@ impl Module for RustModule {
         cx.manage(checks.clone());
         cx.observe_documents(checks.clone());
         let projects = Rc::downgrade(&workspace);
-        servers.register(
-            cx,
-            server(move |root| {
-                let Some(projects) = projects.upgrade() else {
-                    return analysis_options(None);
-                };
-                options(
-                    projects.build_configuration_for_root(root).as_ref(),
-                    Policy::at(&projects, root),
-                )
-            }),
-        )?;
+        let mut analyzer = server(move |root| {
+            let Some(projects) = projects.upgrade() else {
+                return analysis_options(None);
+            };
+            options(
+                projects.build_configuration_for_root(root).as_ref(),
+                Policy::at(&projects, root),
+            )
+        });
+        let projects = Rc::downgrade(&workspace);
+        analyzer.process = Some(Rc::new(move |root| {
+            let projects = projects.upgrade()?;
+            let toolchain = projects
+                .with_project_facts(root, Toolchain::from_facts)
+                .flatten()?;
+            let launch = toolchain.analyzer(root).map(|mut spec| {
+                if let Some(path) = projects
+                    .build_configuration_for_root(root)
+                    .and_then(|configuration| configuration.environment.get("PATH").cloned())
+                {
+                    spec.env.insert("PATH".into(), path);
+                }
+                spec
+            });
+            Some(launch.inspect(|spec| {
+                projects.record_tool_command(root, "rust-analyzer", &toolchain.summary(), spec);
+            }))
+        }));
+        let projects = Rc::downgrade(&workspace);
+        analyzer.workspace_command = Some(Rc::new(move |folder| {
+            let projects = projects.upgrade()?;
+            let project = projects.project_for_package("cargo", folder)?;
+            let toolchain = projects
+                .with_project_facts(&project.root, Toolchain::from_facts)
+                .flatten()?;
+            Some(toolchain.pin(ProcessSpec::new("cargo", folder)))
+        }));
+        servers.register(cx, analyzer)?;
         let projects = Rc::downgrade(&workspace);
         servers.register_project_names(cx, move || {
             projects

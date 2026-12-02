@@ -9,7 +9,7 @@ use std::{
 
 use retrowork_platform::{CommandContext, Inbox, OutputLog, Tone, task::Cancellation};
 
-use crate::{LanguageServers, ServerSpec};
+use crate::{LanguageServers, ResolvedWorkspace, ServerSpec};
 
 pub(crate) type Key = (String, PathBuf);
 
@@ -17,12 +17,18 @@ pub(crate) type Key = (String, PathBuf);
 pub(crate) struct Candidate {
     pub(crate) spec: Rc<ServerSpec>,
     pub(crate) key: Key,
+    /// Lookup with an open project's tools, selected before leaving the UI thread.
+    pub(crate) command: Option<Result<retrowork_platform::task::ProcessSpec, String>>,
 }
 
 impl Candidate {
     pub(crate) fn new(spec: Rc<ServerSpec>, folder: PathBuf) -> Self {
         let key = (spec.name.clone(), folder);
-        Self { spec, key }
+        let command = spec
+            .workspace_command
+            .as_ref()
+            .and_then(|choose| choose(&key.1));
+        Self { spec, key, command }
     }
 
     /// The nearest candidate folder, before workspace resolution.
@@ -34,7 +40,7 @@ impl Candidate {
 #[derive(Default)]
 pub(crate) struct Roots {
     /// Results, including failures, are retained only while a candidate is in use.
-    resolved: HashMap<Key, Result<PathBuf, String>>,
+    resolved: HashMap<Key, Result<ResolvedWorkspace, String>>,
     /// A cancelled lookup keeps this slot until its worker finishes.
     running: Option<(Key, Cancellation)>,
 }
@@ -42,10 +48,27 @@ pub(crate) struct Roots {
 impl Roots {
     pub(crate) fn get<'a>(&'a self, candidate: &'a Candidate) -> Option<&'a PathBuf> {
         if candidate.spec.workspace_root.is_some() {
-            self.resolved.get(&candidate.key)?.as_ref().ok()
+            self.resolved
+                .get(&candidate.key)?
+                .as_ref()
+                .ok()
+                .map(|workspace| &workspace.root)
         } else {
             Some(&candidate.key.1)
         }
+    }
+
+    /// The process selected by the root resolver, if the adapter supplies one.
+    pub(crate) fn process(
+        &self,
+        candidate: &Candidate,
+    ) -> Option<&Result<retrowork_platform::task::ProcessSpec, String>> {
+        self.resolved
+            .get(&candidate.key)?
+            .as_ref()
+            .ok()?
+            .process
+            .as_ref()
     }
 
     /// Whether this document still needs its workspace resolved.
@@ -57,7 +80,7 @@ impl Roots {
     pub(crate) fn may_belong(&self, candidate: &Candidate, root: &Path) -> bool {
         candidate.spec.workspace_root.is_some()
             && match self.resolved.get(&candidate.key) {
-                Some(Ok(found)) => found == root,
+                Some(Ok(found)) => found.root == root,
                 Some(Err(_)) => candidate.folder().starts_with(root),
                 None => true,
             }
@@ -97,7 +120,12 @@ impl Roots {
         output: &OutputLog,
     ) {
         let candidates: HashMap<_, _> = candidates
-            .filter_map(|candidate| Some((&candidate.key, candidate.spec.workspace_root?)))
+            .filter_map(|candidate| {
+                Some((
+                    &candidate.key,
+                    (candidate.spec.workspace_root?, &candidate.command),
+                ))
+            })
             .collect();
         self.resolved.retain(|key, _| candidates.contains_key(key));
         if let Some((key, cancellation)) = &self.running {
@@ -106,7 +134,7 @@ impl Roots {
             }
             return;
         }
-        for (key, resolve) in candidates {
+        for (key, (resolve, command)) in candidates {
             if self.resolved.contains_key(key) {
                 continue;
             }
@@ -114,10 +142,13 @@ impl Roots {
             let worker_key = key.clone();
             let worker_cancellation = cancellation.clone();
             let inbox = inbox.clone();
+            let command = command.clone();
             match thread::Builder::new()
                 .name("language-server-root".into())
                 .spawn(move || {
-                    let result = resolve(&worker_key.1, &worker_cancellation);
+                    let result = command
+                        .transpose()
+                        .and_then(|command| resolve(&worker_key.1, command, &worker_cancellation));
                     let _ = inbox.post_blocking(Box::new(move |cx| {
                         if let Some(servers) = cx.services.get::<LanguageServers>() {
                             servers.root_resolved(result, cx);
@@ -136,7 +167,7 @@ impl Roots {
     /// Completes the current lookup. A result can arrive after cancellation.
     pub(crate) fn complete(
         &mut self,
-        result: Result<PathBuf, String>,
+        result: Result<ResolvedWorkspace, String>,
         cx: &mut CommandContext<'_>,
     ) {
         if let Some((key, cancellation)) = self.running.take()
@@ -162,7 +193,7 @@ impl Roots {
         }
     }
 
-    fn record(&mut self, key: Key, result: Result<PathBuf, String>, output: &OutputLog) {
+    fn record(&mut self, key: Key, result: Result<ResolvedWorkspace, String>, output: &OutputLog) {
         if let Err(reason) = &result {
             output.append(
                 format!(

@@ -82,7 +82,7 @@ fn rust_analyzer_never_runs_project_code() {
         ("rust-analyzer", "rust", "rust-analyzer")
     );
     assert_eq!(spec.extensions, ["rs"]);
-    let options = (spec.initialization_options)(Path::new("/work"));
+    let options = (spec.initialization_options)(Path::new("/work"), None);
     assert_eq!(options["cargo"]["buildScripts"]["enable"], false);
     assert_eq!(options["procMacro"]["enable"], false);
     assert_eq!(options["checkOnSave"], false);
@@ -127,12 +127,19 @@ fn ready(platform: &mut Platform) {
     });
 }
 
-/// The names of the symbols rust-analyzer finds in the document now. Retries
-/// while the document's workspace is being located and while rust-analyzer
-/// answers that the content changed under it. The workspace can reload at
-/// any time after a manifest edit: rust-analyzer then rewrites `Cargo.lock`,
-/// which is itself a workspace change.
+/// The names of the symbols rust-analyzer finds in the current document.
 fn symbols(platform: &mut Platform, id: DocumentId) -> Vec<String> {
+    symbols_during_workspace_reload(platform, id, &[])
+}
+
+/// Resends a request interrupted by a workspace refresh after the expected
+/// servers reopen their documents. Cargo can rewrite the lockfile after a
+/// manifest edit, causing a second refresh after the first server is ready.
+fn symbols_during_workspace_reload(
+    platform: &mut Platform,
+    id: DocumentId,
+    roots: &[(&Path, usize)],
+) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let answer: Rc<RefCell<Option<Result<Value, RequestError>>>> = Rc::default();
@@ -161,7 +168,18 @@ fn symbols(platform: &mut Platform, id: DocumentId) -> Vec<String> {
                     .map(|symbol| symbol["name"].as_str().unwrap().to_owned())
                     .collect();
             }
-            Err(RequestError::Outdated) if Instant::now() < deadline => {}
+            Ok(Value::Null) | Err(RequestError::Outdated) if Instant::now() < deadline => {
+                platform.wait(Duration::from_millis(20));
+                platform.pump();
+            }
+            Err(RequestError::Stopped(reason))
+                if Instant::now() < deadline
+                    && roots.iter().any(|(root, _)| {
+                        reason == format!("rust-analyzer for {} workspace changed", root.display())
+                    }) =>
+            {
+                ready_roots(platform, roots);
+            }
             other => panic!("unexpected answer: {other:?}"),
         }
     }
@@ -180,6 +198,116 @@ fn processes() -> impl Iterator<Item = PathBuf> {
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().parse::<u32>().is_ok())
         .map(|entry| entry.path())
+}
+
+#[test]
+fn discovery_reports_missing_tools_and_restart_rechecks_standalone_analyzer() {
+    const TEST: &str = "discovery_reports_missing_tools_and_restart_rechecks_standalone_analyzer";
+    if std::env::var_os("RUSTUP_TOOLCHAIN").is_some() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env_remove("RUSTUP_TOOLCHAIN_SOURCE")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let fixture = package();
+    let root = fixture.path().canonicalize().unwrap();
+    let toolchain = root.join("toolchain");
+    let bin = toolchain.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let output = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout).unwrap();
+    let sysroot = Path::new(output.trim());
+    std::os::unix::fs::symlink(sysroot.join("bin/rustc"), bin.join("rustc")).unwrap();
+    std::os::unix::fs::symlink(sysroot.join("lib"), toolchain.join("lib")).unwrap();
+    fs::write(
+        root.join("rust-toolchain.toml"),
+        format!("[toolchain]\npath = {}\n", json!(toolchain)),
+    )
+    .unwrap();
+
+    retrowork_projects::config::ProjectConfig::new("Missing tools".into(), "cargo".into(), vec![])
+        .create(&root)
+        .unwrap();
+    let mut platform = platform();
+    let health = ViewId::literal(retrowork_projects::VIEW_HEALTH);
+    platform
+        .execute(
+            &CommandId::literal(COMMAND_OPEN),
+            Some(&json!({"directory": root})),
+        )
+        .unwrap();
+    settle(
+        &mut platform,
+        "all missing tools on the failed project",
+        |platform| {
+            let Some(ViewContent::Tree(tree)) = platform.view_content(&health) else {
+                return false;
+            };
+            [
+                "Rust toolchain:",
+                "rustc ",
+                "cargo is missing",
+                "rust-analyzer is missing",
+                "rustfmt is missing",
+                "clippy is missing",
+                "Retry Discovery",
+            ]
+            .into_iter()
+            .all(|text| tree.roots.iter().any(|row| row.label.contains(text)))
+        },
+    );
+
+    std::os::unix::fs::symlink(sysroot.join("bin/cargo"), bin.join("cargo")).unwrap();
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, "[invalid").unwrap();
+    platform
+        .execute(
+            &CommandId::literal(COMMAND_OPEN),
+            Some(&json!({"directory": root})),
+        )
+        .unwrap();
+    settle(
+        &mut platform,
+        "manifest error alongside missing tools",
+        |platform| {
+            let Some(ViewContent::Tree(tree)) = platform.view_content(&health) else {
+                return false;
+            };
+            [
+                "unclosed table",
+                "Rust toolchain:",
+                "rust-analyzer is missing",
+                "Retry Discovery",
+            ]
+            .into_iter()
+            .all(|text| tree.roots.iter().any(|row| row.label.contains(text)))
+        },
+    );
+    fs::write(&manifest, original).unwrap();
+    let id = open(&mut platform, &root.join("src/lib.rs"));
+    settle(
+        &mut platform,
+        "standalone analyzer is missing",
+        |platform| matches!(state(platform), Some(ServerState::Failed(reason)) if reason.contains("rust-analyzer is missing")),
+    );
+    std::os::unix::fs::symlink(sysroot.join("bin/rust-analyzer"), bin.join("rust-analyzer"))
+        .unwrap();
+    platform
+        .execute(&CommandId::literal(COMMAND_RESTART), None)
+        .unwrap();
+    ready(&mut platform);
+    assert_eq!(symbols(&mut platform, id), ["existing"]);
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
 }
 
 /// Linux's process-group field follows the state and parent PID in /proc.
@@ -660,14 +788,18 @@ fn open_member_moves_to_its_standalone_server_and_keeps_syncing() {
     open_project(&mut platform, &root);
     let other = open(&mut platform, &root.join("app/src/main.rs"));
     let document = open(&mut platform, &member.join("src/lib.rs"));
-    ready_roots(&mut platform, &[(&root, 2)]);
+    let joined = [(&root as &Path, 2)];
+    ready_roots(&mut platform, &joined);
     platform
         .view_event(
             &ViewTarget::Document(document),
             SourceEvent::Edited("pub fn before_move() {}\n".into()).into(),
         )
         .unwrap();
-    assert_eq!(symbols(&mut platform, document), ["before_move"]);
+    assert_eq!(
+        symbols_during_workspace_reload(&mut platform, document, &joined),
+        ["before_move"]
+    );
 
     let manifest = root.join("Cargo.toml");
     let original = fs::read_to_string(&manifest).unwrap();
@@ -679,20 +811,30 @@ fn open_member_moves_to_its_standalone_server_and_keeps_syncing() {
         ),
     )
     .unwrap();
-    ready_roots(&mut platform, &[(&root, 1), (&member, 1)]);
+    let split = [(&root as &Path, 1), (&member as &Path, 1)];
+    ready_roots(&mut platform, &split);
     assert!(platform.shell().document(other).is_some());
-    assert_eq!(symbols(&mut platform, document), ["before_move"]);
+    assert_eq!(
+        symbols_during_workspace_reload(&mut platform, document, &split),
+        ["before_move"]
+    );
     platform
         .view_event(
             &ViewTarget::Document(document),
             SourceEvent::Edited("pub fn after_move() {}\n".into()).into(),
         )
         .unwrap();
-    assert_eq!(symbols(&mut platform, document), ["after_move"]);
+    assert_eq!(
+        symbols_during_workspace_reload(&mut platform, document, &split),
+        ["after_move"]
+    );
     let standalone = rust_analyzers_in(&member).pop().unwrap();
     fs::write(manifest, original).unwrap();
-    ready_roots(&mut platform, &[(&root, 2)]);
-    assert_eq!(symbols(&mut platform, document), ["after_move"]);
+    ready_roots(&mut platform, &joined);
+    assert_eq!(
+        symbols_during_workspace_reload(&mut platform, document, &joined),
+        ["after_move"]
+    );
     settle(&mut platform, "the standalone analyzer is reaped", |_| {
         !standalone.exists()
     });
@@ -1414,7 +1556,7 @@ fn analysis_takes_features_target_and_environment_from_the_build_configuration()
     );
     let spec = rust_analyzer(move |_| Some(listed.clone()));
     assert_eq!(
-        (spec.initialization_options)(Path::new("/work"))["cargo"]["target"],
+        (spec.initialization_options)(Path::new("/work"), None)["cargo"]["target"],
         "x86_64-unknown-linux-gnu"
     );
 }
@@ -1430,10 +1572,6 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
         .unwrap();
     let mut platform = platform();
     open_project(&mut platform, &root);
-    let manifest = root.join("Cargo.toml");
-    let original = fs::read(&manifest).unwrap();
-    fs::write(&manifest, "[invalid").unwrap();
-    open(&mut platform, &root.join("src/lib.rs"));
     let health = ViewId::literal(VIEW_HEALTH);
     let tree = |p: &Platform, id: &ViewId| {
         let Some(ViewContent::Tree(tree)) = p.view_content(id) else {
@@ -1441,6 +1579,16 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
         };
         tree
     };
+    let healthy = tree(&platform, &health).roots;
+    assert!(
+        healthy
+            .iter()
+            .any(|row| row.label.starts_with("Workspace retry · Rust toolchain:"))
+    );
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read(&manifest).unwrap();
+    fs::write(&manifest, "[invalid").unwrap();
+    open(&mut platform, &root.join("src/lib.rs"));
     settle(
         &mut platform,
         "the lookup failure appears in Project Health",
@@ -1493,12 +1641,16 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
         },
     );
     fs::write(manifest, original).unwrap();
-    settle(&mut platform, "the repaired workspace has analysis", |p| {
-        p.contributions()
-            .status_items(p.shell())
-            .any(|s| s == "Workspace retry: Analysis ready")
-    });
-    assert!(tree(&platform, &health).roots.is_empty());
+    settle(
+        &mut platform,
+        "analysis and Project Health recover after the manifest repair",
+        |p| {
+            tree(p, &health).roots == healthy
+                && p.contributions()
+                    .status_items(p.shell())
+                    .any(|s| s == "Workspace retry: Analysis ready")
+        },
+    );
     assert!(
         !tree(&platform, &ViewId::literal(VIEW_TREE)).roots[0]
             .label
@@ -1775,6 +1927,29 @@ fn checked(platform: &mut Platform, tool: &str, message: &str) {
 fn check_on_save_replaces_results_and_respects_the_selected_tool() {
     let fixture = policy_fixture();
     let root = fixture.path().canonicalize().unwrap();
+    let cargo_home = root.join("competing-cargo");
+    fs::create_dir_all(cargo_home.join("bin")).unwrap();
+    let competitor = cargo_home.join("bin/cargo-clippy");
+    let marker = root.join("selected-wrong-clippy");
+    fs::write(
+        &competitor,
+        format!(
+            "#!/bin/sh\n: > {}\nexit 1\n",
+            retrowork_platform::task::shell_word(marker.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&competitor, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = root.join(".retrowork/project.toml");
+    fs::write(
+        &config,
+        format!(
+            "{}\n[[build]]\nname = \"Debug\"\n[build.environment]\nCARGO_HOME = {}\n",
+            fs::read_to_string(&config).unwrap(),
+            json!(cargo_home),
+        ),
+    )
+    .unwrap();
     let mut platform = platform();
     open_project(&mut platform, &root);
     open_policy(&mut platform);
@@ -1845,6 +2020,7 @@ fn check_on_save_replaces_results_and_respects_the_selected_tool() {
     let long_line = format!("{warning} // {}\n", "x".repeat(20 * 1024));
     save_policy_source(&mut platform, document, &session, &long_line);
     checked(&mut platform, "cargo clippy", "length comparison to zero");
+    assert!(!marker.exists());
     assert!(
         session
             .diagnostics()
@@ -2039,14 +2215,54 @@ fn completed_save_checks_reuse_artifacts_until_disabled_or_closed() {
 
 #[test]
 fn a_new_save_cancels_the_running_check_and_replaces_the_pending_check() {
+    if std::env::var_os("RUSTUP_TOOLCHAIN").is_some() {
+        // Cargo can pass its own override to test binaries. The fixture
+        // exercises selection from a toolchain file in a separate process.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_new_save_cancels_the_running_check_and_replaces_the_pending_check",
+            ])
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env_remove("RUSTUP_TOOLCHAIN_SOURCE")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let fixture = policy_fixture();
     let root = fixture.path().canonicalize().unwrap();
-    let tools = root.join("tools");
-    fs::create_dir(&tools).unwrap();
+    let toolchain = root.join("tools");
+    let tools = toolchain.join("bin");
+    let output = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let sysroot = String::from_utf8(output.stdout).unwrap();
+    let sysroot = Path::new(sysroot.trim());
+    fs::create_dir_all(&tools).unwrap();
+    for entry in fs::read_dir(sysroot.join("bin")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "cargo" {
+            std::os::unix::fs::symlink(entry.path(), tools.join(entry.file_name())).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(sysroot.join("lib"), toolchain.join("lib")).unwrap();
+    fs::write(
+        root.join("rust-toolchain.toml"),
+        format!(
+            "[toolchain]\npath = {}\n",
+            serde_json::to_string(&toolchain).unwrap()
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(sysroot.join("bin/cargo"), tools.join("real-cargo")).unwrap();
     let wrapper = tools.join("cargo");
     fs::write(
         &wrapper,
         r#"#!/bin/sh
+REAL_CARGO="${0%/*}/real-cargo"
 if [ "$1" = check ]; then
     for arg do
         case "$arg" in --target-dir=*) printf '%s\n' "${arg#*=}" >> check-artifacts ;; esac
@@ -2067,14 +2283,11 @@ exec "$REAL_CARGO" "$@"
     .unwrap();
     fs::set_permissions(wrapper, fs::Permissions::from_mode(0o700)).unwrap();
     let configuration = root.join(".retrowork/project.toml");
-    let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
     fs::write(
         &configuration,
         format!(
-            "{}\n[[build]]\nname = \"Debug\"\ncargo-arguments = [\"--target-dir=target/retrowork-check\"]\n[build.environment]\nPATH = {}\nREAL_CARGO = {}\n",
+            "{}\n[[build]]\nname = \"Debug\"\ncargo-arguments = [\"--target-dir=target/retrowork-check\"]\n",
             fs::read_to_string(&configuration).unwrap(),
-            serde_json::to_string(&path).unwrap(),
-            serde_json::to_string(env!("CARGO")).unwrap(),
         ),
     )
     .unwrap();

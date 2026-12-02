@@ -333,6 +333,25 @@ pub trait ProjectProvider: Send + Sync {
     /// The tool invocation that describes the project in `directory`.
     fn discovery(&self, directory: &Path) -> ProcessSpec;
 
+    /// Prepares discovery on a worker, using bounded tool queries if needed.
+    fn prepare_discovery(
+        &self,
+        directory: &Path,
+        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Result<ProcessSpec, String> {
+        Ok(self.discovery(directory))
+    }
+
+    /// Adds diagnostic lines when opening a project fails during discovery.
+    fn describe_discovery_failure(
+        &self,
+        _directory: &Path,
+        reason: String,
+        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> String {
+        reason
+    }
+
     /// Reads what the discovery invocation printed. Errors are shown to the
     /// user as the reason the project could not be opened.
     fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String>;
@@ -407,6 +426,26 @@ pub trait ProjectProvider: Send + Sync {
         _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
     ) -> Result<serde_json::Value, String> {
         Ok(serde_json::Value::Null)
+    }
+
+    /// Refreshes tool facts after discovery fails, preserving the previous project model.
+    fn refresh_configuration_facts(
+        &self,
+        _project: &Project,
+        previous: &serde_json::Value,
+        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Result<serde_json::Value, String> {
+        Ok(previous.clone())
+    }
+
+    /// Files outside the project model that can invalidate provider facts.
+    fn configuration_inputs(&self, _facts: &serde_json::Value) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Read-only details and recovery guidance for the project health view.
+    fn project_details(&self, _facts: &serde_json::Value) -> Vec<String> {
+        Vec::new()
     }
 
     /// The provider-owned settings of a build configuration, as the

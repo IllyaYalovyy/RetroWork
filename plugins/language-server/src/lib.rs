@@ -158,9 +158,36 @@ pub const COMMAND_ORGANIZE_IMPORTS: &str = "language-server.organize-imports";
 /// it changed (Code > Undo Language Edit).
 pub const COMMAND_UNDO_EDIT: &str = "language-server.undo-edit";
 
+/// The folder a language server owns and a launch selected on a worker.
+pub struct ResolvedWorkspace {
+    /// Canonical workspace folder.
+    pub root: PathBuf,
+    /// A launch for standalone use, or a selection error to show on the server.
+    pub process: Option<Result<retrowork_platform::task::ProcessSpec, String>>,
+}
+
+impl From<PathBuf> for ResolvedWorkspace {
+    fn from(root: PathBuf) -> Self {
+        Self {
+            root,
+            process: None,
+        }
+    }
+}
+
 /// Resolves a workspace from a candidate folder on a background thread.
-pub type WorkspaceRoot =
-    fn(&Path, &retrowork_platform::task::Cancellation) -> Result<PathBuf, String>;
+pub type WorkspaceRoot = fn(
+    &Path,
+    Option<retrowork_platform::task::ProcessSpec>,
+    &retrowork_platform::task::Cancellation,
+) -> Result<ResolvedWorkspace, String>;
+
+/// Constructs a launch from open project state on the UI thread, when available.
+pub type ServerProcess =
+    Rc<dyn Fn(&Path) -> Option<Result<retrowork_platform::task::ProcessSpec, String>>>;
+
+/// Configures a server from its workspace and the resolved launch, if available.
+pub type ServerOptions = Rc<dyn Fn(&Path, Option<&retrowork_platform::task::ProcessSpec>) -> Value>;
 
 /// How to run and configure a language server, registered by an adapter.
 pub struct ServerSpec {
@@ -174,10 +201,12 @@ pub struct ServerSpec {
     /// The program to run; found on `PATH` unless it is a path.
     pub program: String,
     pub args: Vec<String>,
+    /// Overrides the worker-selected launch when the project is open.
+    pub process: Option<ServerProcess>,
     /// The initialization options sent with `initialize` to the server of
     /// a root folder. Called on the UI thread when the server starts and by
     /// [`LanguageServers::reconfigure`], so it must be cheap.
-    pub initialization_options: Rc<dyn Fn(&Path) -> Value>,
+    pub initialization_options: ServerOptions,
     /// The file's candidate folder, or the server root without a resolver.
     /// `None` means no server handles the file. Called on the UI thread when a
     /// document first opens, so it may look at file metadata but must not
@@ -186,6 +215,8 @@ pub struct ServerSpec {
     /// Resolves a candidate folder to the shared workspace root. Servers
     /// with this resolver follow the open roots supplied by the adapter.
     pub workspace_root: Option<WorkspaceRoot>,
+    /// Selects the worker's lookup command from a known open project.
+    pub workspace_command: Option<ServerProcess>,
     /// How long the server may take to answer `initialize`.
     pub start_timeout: Duration,
     /// Added to the error when the program cannot be started, such as how to

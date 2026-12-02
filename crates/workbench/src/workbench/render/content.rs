@@ -461,6 +461,7 @@ impl Workbench {
                         let line = &lines[index];
                         let is_selected = selected == Some(index);
                         div()
+                            .id(eid(format!("{prefix}.line.{index}")))
                             .relative()
                             .h(px(ROW_HEIGHT))
                             .w_full()
@@ -472,6 +473,28 @@ impl Workbench {
                                     this.bg(selection()).text_color(selection_text())
                                 } else {
                                     this.text_color(theme::tone(line.tone))
+                                }
+                            })
+                            .tooltip({
+                                let lines = Rc::clone(&lines);
+                                let frame = this.frame.clone();
+                                let id = format!("{prefix}.line.{index}.tooltip");
+                                move |window, cx| {
+                                    let label = lines[index].text.clone();
+                                    let frame = frame.clone();
+                                    let id = id.clone();
+                                    Tooltip::element(move |_, _| {
+                                        div()
+                                            .relative()
+                                            .max_w(px(960.))
+                                            .whitespace_normal()
+                                            .child(label.clone())
+                                            .child(
+                                                Probe::new(id.clone(), Role::Text, label.clone())
+                                                    .element(&frame),
+                                            )
+                                    })
+                                    .build(window, cx)
                                 }
                             })
                             .child(div().truncate().child(line.text.clone()))

@@ -232,7 +232,24 @@ impl SaveChecks {
         let inbox = self.inbox.clone();
         let launched = (|| {
             let directory = self.artifacts(&project.root)?;
-            let spec = tool.plan(&project, request.settings.build.as_ref(), directory.path())?;
+            let toolchain = self
+                .workspace
+                .with_project_facts(&project.root, retrowork_cargo::Toolchain::from_facts)
+                .flatten();
+            let spec = tool.plan(
+                &project,
+                toolchain.as_ref(),
+                request.settings.build.as_ref(),
+                directory.path(),
+            )?;
+            if let Some(toolchain) = toolchain {
+                self.workspace.record_tool_command(
+                    &project.root,
+                    tool.label(),
+                    &toolchain.summary(),
+                    &spec,
+                );
+            }
             // Retain the directory until Cargo is reaped even if checking is disabled.
             let mut artifacts = Some(directory);
             let mut diagnostics = Vec::new();

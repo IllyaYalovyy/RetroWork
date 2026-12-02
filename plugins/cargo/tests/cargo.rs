@@ -268,13 +268,51 @@ fn select(platform: &mut Platform, node: &str) {
         .unwrap();
 }
 
+/// Removes the pinned toolchain wrapper when checking Cargo's own arguments.
+fn cargo_line(line: &str) -> String {
+    let Some((prefix, invocation)) = line.split_once(" run ") else {
+        return line.replace("RUSTUP_AUTO_INSTALL=0 ", "");
+    };
+    let Some((_, arguments)) = invocation.split_once("/bin/cargo ") else {
+        return line.to_owned();
+    };
+    let prefix = prefix.rsplit_once(' ').map_or("", |(prefix, _)| prefix);
+    let env = shlex::split(prefix).unwrap_or_default();
+    let prefix = env
+        .iter()
+        .filter(|word| {
+            !word.starts_with("RUSTUP_AUTO_INSTALL=")
+                && !word.starts_with("RUSTUP_HOME=")
+                && !word.starts_with("RUSTUP_TOOLCHAIN=")
+        })
+        .map(|word| {
+            // The displayed local value is a placeholder spanning several words.
+            if matches!(word.as_str(), ">" | "&&") || word.contains("<value") || word.ends_with('>')
+            {
+                word.clone()
+            } else {
+                retrowork_platform::task::shell_word(word).into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if prefix.is_empty() {
+        format!("cargo {arguments}")
+    } else {
+        format!("{prefix} cargo {arguments}")
+    }
+}
+
 /// Runs `command` to completion and returns the output header and lines.
 fn act(platform: &mut Platform, command: &str) -> (String, Vec<String>) {
     run_action(platform, command, None);
     match platform.view_content(&ViewId::literal(VIEW_OUTPUT)) {
         Some(ViewContent::Text(text)) => (
             text.header.unwrap().text,
-            text.lines.iter().map(|line| line.text.clone()).collect(),
+            text.lines
+                .iter()
+                .map(|line| cargo_line(&line.text))
+                .collect(),
         ),
         other => panic!("not text: {other:?}"),
     }
@@ -504,7 +542,7 @@ fn workspace_dependencies_build_scripts_and_target_actions_work_together() {
 fn labels(platform: &Platform, view: &str) -> Vec<String> {
     fn walk(nodes: &[retrowork_platform::TreeNode], out: &mut Vec<String>) {
         for node in nodes {
-            out.push(node.label.clone());
+            out.push(cargo_line(&node.label));
             walk(&node.children, out);
         }
     }
@@ -700,7 +738,11 @@ fn build_configurations_shape_every_cargo_action() {
 
 fn output(platform: &Platform) -> Vec<String> {
     match platform.view_content(&ViewId::literal(VIEW_OUTPUT)) {
-        Some(ViewContent::Text(text)) => text.lines.iter().map(|line| line.text.clone()).collect(),
+        Some(ViewContent::Text(text)) => text
+            .lines
+            .iter()
+            .map(|line| cargo_line(&line.text))
+            .collect(),
         _ => Vec::new(),
     }
 }

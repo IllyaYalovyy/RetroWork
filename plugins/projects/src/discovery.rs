@@ -74,12 +74,11 @@ pub(super) fn discover_project(
     root: &Path,
     cancellation: &task::Cancellation,
 ) -> Result<(Project, ProjectPaths), String> {
-    let captured = task::capture_with_cancel(
-        &provider.discovery(root),
-        MAX_DISCOVERY_BYTES,
-        DISCOVERY_TIMEOUT,
-        cancellation,
-    )?;
+    let mut query = |spec: &task::ProcessSpec| {
+        task::capture_with_cancel(spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT, cancellation)
+    };
+    let spec = provider.prepare_discovery(root, &mut query)?;
+    let captured = query(&spec)?;
     let mut project = provider.parse_discovery(root, &captured)?;
     project.validate(provider.id())?;
     if project.root != root {
@@ -121,6 +120,18 @@ pub(super) fn configuration_facts(
     cancellation: &task::Cancellation,
 ) -> Result<serde_json::Value, String> {
     provider.configuration_facts(project, &mut |spec| {
+        task::capture_with_cancel(spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT, cancellation)
+    })
+}
+
+/// Refreshes provider facts with the same bounds when the project model cannot be read.
+pub(super) fn refresh_configuration_facts(
+    provider: &dyn ProjectProvider,
+    project: &Project,
+    previous: &serde_json::Value,
+    cancellation: &task::Cancellation,
+) -> Result<serde_json::Value, String> {
+    provider.refresh_configuration_facts(project, previous, &mut |spec| {
         task::capture_with_cancel(spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT, cancellation)
     })
 }
@@ -231,7 +242,24 @@ impl ProjectWorkspace {
                         }
                         let provider = matches.into_iter().next().unwrap();
                         let (project, paths) =
-                            discover_project(provider.as_ref(), &directory, &cancellation)?;
+                            discover_project(provider.as_ref(), &directory, &cancellation)
+                                .map_err(|reason| {
+                                    if cancellation.is_cancelled() {
+                                        return reason;
+                                    }
+                                    provider.describe_discovery_failure(
+                                        &directory,
+                                        reason,
+                                        &mut |spec| {
+                                            task::capture_with_cancel(
+                                                spec,
+                                                MAX_DISCOVERY_BYTES,
+                                                DISCOVERY_TIMEOUT,
+                                                &cancellation,
+                                            )
+                                        },
+                                    )
+                                })?;
                         (project, paths, Some(provider))
                     };
                     let config = configured.unwrap_or_else(|| {
@@ -252,7 +280,7 @@ impl ProjectWorkspace {
                         retry_import = false;
                     }
                     project.name = config.name.clone();
-                    let watch =
+                    let mut watch =
                         refresh::InitialWatch::capture(&project, &paths, provider.as_deref());
                     let suggested = provider.as_ref().map_or_else(
                         || config::conventional_roots(&project),
@@ -268,6 +296,9 @@ impl ProjectWorkspace {
                         }
                         None => serde_json::Value::Null,
                     };
+                    if let Some(provider) = &provider {
+                        watch.include_configuration(provider.as_ref(), &facts);
+                    }
                     let text = config::ProjectConfig::read_text(&directory)?;
                     let (configured, problems) = configured::Configured::open(
                         &config,

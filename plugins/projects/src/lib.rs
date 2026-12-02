@@ -254,6 +254,7 @@ struct Session {
     generation: u64,
     output: BoundedLog,
     problems: Vec<Diagnostic>,
+    tool_commands: BTreeMap<&'static str, TextLine>,
     background_problems: Option<(&'static str, Vec<Diagnostic>)>,
     selected_problem: Option<usize>,
     /// The build and run configurations and the active choices.
@@ -326,6 +327,7 @@ impl Default for Session {
             generation: 0,
             output: BoundedLog::default(),
             problems: Vec::new(),
+            tool_commands: BTreeMap::new(),
             background_problems: None,
             selected_problem: None,
             configured: configured::Configured::default(),
@@ -435,6 +437,70 @@ impl ProjectWorkspace {
             })
             .max_by_key(|project| project.root == folder)
             .cloned()
+    }
+
+    /// Reads the provider facts for the open project at exactly this root.
+    pub fn with_project_facts<T>(
+        &self,
+        root: &Path,
+        read: impl FnOnce(&serde_json::Value) -> T,
+    ) -> Option<T> {
+        let state = self.state.borrow();
+        let session = std::iter::once(&state.active)
+            .chain(state.others.values())
+            .find(|session| {
+                session
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.project.root == root)
+            })?;
+        Some(read(&session.configured.facts))
+    }
+
+    /// Keeps the most recent launch of a background tool in the project's Build Output.
+    pub fn record_tool_command(
+        &self,
+        root: &Path,
+        tool: &'static str,
+        toolchain: &str,
+        process: &retrowork_platform::task::ProcessSpec,
+    ) {
+        let prefix = if process.path_tools.is_empty() {
+            String::new()
+        } else {
+            format!("{} · ", actions::PRIVATE_TOOL_PATH_NOTE)
+        };
+        let command = format!(
+            "{tool} · {toolchain} · {prefix}> {}",
+            process.command_line()
+        );
+        let mut state = self.state.borrow_mut();
+        let State { active, others, .. } = &mut *state;
+        if let Some(session) = std::iter::once(active)
+            .chain(others.values_mut())
+            .find(|session| {
+                session
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.project.root == root)
+            })
+        {
+            if session
+                .tool_commands
+                .get(tool)
+                .is_some_and(|line| line.text == command)
+            {
+                return;
+            }
+            session.output.push(command.clone(), Tone::Muted);
+            session.tool_commands.insert(
+                tool,
+                TextLine {
+                    text: command,
+                    tone: Tone::Muted,
+                },
+            );
+        }
     }
 
     /// Replaces a project's background tool results independently of explicit tasks.
@@ -834,7 +900,20 @@ impl Module for ProjectsModule {
         )?;
         let menu = MenuId::literal("project");
         cx.menu(menu.clone(), "Project", 150)?;
-        cx.menu_item(menu, "reload-project", "Reload Project", reload, None, 0)?;
+        cx.menu_item(
+            menu.clone(),
+            "reload-project",
+            "Reload Project",
+            reload,
+            None,
+            0,
+        )?;
+        let health = CommandId::literal("projects.show-health");
+        cx.command(health.clone(), "Project Health", |cx| {
+            cx.shell.show_view(ViewId::literal(VIEW_HEALTH));
+            Ok(())
+        })?;
+        cx.menu_item(menu, "project-health", "Project Health", health, None, 1)?;
         cx.command(CommandId::literal(COMMAND_CLOSE), "Close Project", {
             let workspace = workspace.clone();
             move |cx| {

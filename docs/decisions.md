@@ -860,3 +860,27 @@ workspace so it can create project metadata and edit files through the IDE.
 The installed rust-analyzer supplies completion, extraction and rename,
 rustfmt formats the unsaved module, and Cargo tests the revision saved by
 the IDE. These steps use the existing libraries and toolchain.
+
+
+### Project Rust toolchain
+
+Use the installed rustup CLI for selection, precedence and the reason
+shown to users. Its output also supplies the installed compiler location.
+Reimplementing toolchain-file and override resolution would duplicate rustup
+behavior. Use the existing rustc queries for compiler facts, the platform's
+bounded subprocess runner for rustup and the project watcher for refresh.
+The CLI runs with automatic installation disabled. Systems without rustup
+use their PATH tools. Reuse the platform's existing tempfile dependency
+to expose just the selected Rust executables. POSIX shell launchers exec
+the original executable paths so compiler wrappers can locate sibling
+tools. A whole directory would take precedence over SDK tools, and a
+symbolic link would change the path a script sees. Reuse GNU coreutils
+`env` to restore this PATH after rustup sets up the toolchain. Keep
+rust-analyzer's Cargo proxy lookup in the private directory while passing
+the original Cargo home to its workspace commands. Supply the probed
+source path explicitly because automatic discovery can install rust-src
+if the path disappears.
+This adds no library or external tool dependency.
+
+[Rustup override precedence](https://rust-lang.github.io/rustup/overrides.html)
+and [rustup environment variables](https://rust-lang.github.io/rustup/environment-variables.html).

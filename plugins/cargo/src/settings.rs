@@ -7,7 +7,7 @@
 //! is where Cargo reads custom profiles from. Target triples are the ones
 //! `rustc --print target-list` names.
 
-use std::{collections::BTreeSet, io::Read as _};
+use std::{collections::BTreeSet, io::Read as _, path::Path};
 
 use retrowork_platform::task::{Captured, ProcessSpec};
 use retrowork_projects::{BuildConfiguration, Project, SettingField, SettingKind};
@@ -119,6 +119,8 @@ struct Facts {
     host: Option<String>,
     /// Why the host triple is unknown.
     host_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    toolchain: Option<crate::Toolchain>,
 }
 
 impl Facts {
@@ -144,32 +146,46 @@ fn manifest_profiles(manifest: &str) -> Result<Vec<String>, String> {
         .unwrap_or_default())
 }
 
-/// Reads the profile names of the workspace manifest and asks the compiler
-/// for the target triples it knows and its own. A compiler that cannot
-/// answer leaves them unknown rather than failing the project.
-pub(crate) fn facts(
-    project: &Project,
-    query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
-) -> Result<Value, String> {
-    let path = project.root.join("Cargo.toml");
+/// Reads the custom build profiles from the root manifest.
+pub(super) fn read_profiles(root: &Path) -> Result<Vec<String>, String> {
+    let path = root.join("Cargo.toml");
     let mut manifest = String::new();
     std::fs::File::open(&path)
         .and_then(|file| file.take(MAX_MANIFEST_BYTES).read_to_string(&mut manifest))
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let profiles = manifest_profiles(&manifest)?;
-    let mut ask = |arguments: &[&str]| {
-        let spec = ProcessSpec::new("rustc", &project.root).args(arguments.iter().copied());
-        let failed = |reason: &str| format!("{} failed: {reason}", spec.command_line());
-        match query(&spec) {
-            Ok(output) if output.outcome.succeeded() => Ok(output.stdout),
-            Ok(output) => Err(failed(output.stderr.trim())),
-            Err(error) => Err(failed(&error)),
-        }
-    };
-    let (targets, targets_error) = match ask(&["--print", "target-list"]) {
+    manifest_profiles(&manifest)
+}
+
+/// Reads compiler facts independently of the manifest, whose last valid profiles may be retained.
+pub(crate) fn facts(
+    root: &Path,
+    profiles: Vec<String>,
+    query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+) -> Result<Value, String> {
+    let (toolchain, version) = crate::toolchain::inspect(root, query);
+    let targets = toolchain
+        .pin(ProcessSpec::new("rustc", root).args(["--print", "target-list"]))
+        .and_then(|spec| crate::toolchain::ask(query, spec));
+    let mut facts = compiler_facts(profiles, version, targets);
+    facts.toolchain = Some(toolchain);
+    serde_json::to_value(facts).map_err(|error| error.to_string())
+}
+
+/// The last published custom profiles, usable while the manifest is invalid.
+pub(super) fn previous_profiles(facts: &Value) -> Vec<String> {
+    Facts::read(facts).profiles
+}
+
+fn compiler_facts(
+    profiles: Vec<String>,
+    version: Result<String, String>,
+    targets: Result<String, String>,
+) -> Facts {
+    let (targets, targets_error) = match targets {
         Ok(list) => (
             Some(
-                (list.lines().map(str::trim))
+                list.lines()
+                    .map(str::trim)
                     .filter(|line| !line.is_empty())
                     .map(str::to_owned)
                     .collect(),
@@ -178,8 +194,8 @@ pub(crate) fn facts(
         ),
         Err(error) => (None, Some(error)),
     };
-    let (host, host_error) = match ask(&["-vV"]).map(|version| {
-        (version.lines()).find_map(|line| {
+    let (host, host_error) = match version.map(|version| {
+        version.lines().find_map(|line| {
             line.strip_prefix("host: ")
                 .map(|host| host.trim().to_owned())
         })
@@ -188,14 +204,14 @@ pub(crate) fn facts(
         Ok(None) => (None, Some("rustc -vV names no host".to_owned())),
         Err(error) => (None, Some(error)),
     };
-    serde_json::to_value(Facts {
+    Facts {
         profiles,
         targets,
         targets_error,
         host,
         host_error,
-    })
-    .map_err(|error| error.to_string())
+        toolchain: None,
+    }
 }
 
 /// The target triple that `settings` build for: their own, or the host's.
@@ -360,4 +376,36 @@ pub(crate) fn check(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod compiler_tests {
+    use super::*;
+
+    #[test]
+    fn compiler_reports_host_and_targets_or_the_query_error() {
+        let facts = compiler_facts(
+            vec!["profiling".into()],
+            Ok("rustc 1.90.0\nhost: x86_64-unknown-linux-gnu\n".into()),
+            Ok("a-b-c\n\n x86_64-unknown-linux-gnu \n".into()),
+        );
+        assert_eq!(facts.profiles, ["profiling"]);
+        assert_eq!(facts.host.as_deref(), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(
+            facts.targets.unwrap(),
+            ["a-b-c".to_owned(), "x86_64-unknown-linux-gnu".to_owned()].into()
+        );
+        assert!(facts.host_error.is_none() && facts.targets_error.is_none());
+
+        let facts = compiler_facts(vec![], Ok("rustc 1.90.0\n".into()), Err("not found".into()));
+        assert_eq!(facts.host_error.as_deref(), Some("rustc -vV names no host"));
+        assert_eq!(facts.targets_error.as_deref(), Some("not found"));
+        let failed = compiler_facts(
+            vec![],
+            Err("no toolchain".into()),
+            Err("no toolchain".into()),
+        );
+        assert_eq!(failed.host_error.as_deref(), Some("no toolchain"));
+        assert!(failed.host.is_none() && failed.targets.is_none());
+    }
 }

@@ -650,6 +650,39 @@ restored symlink resolves to a different path. Build failures belong to the
 session that started the build. Run, Test and cancelled builds leave the
 previous finished build's health in place. The health entries are in memory.
 
+The Cargo provider asks rustup for the active toolchain at the workspace
+root and its reason, then queries that compiler for its version, host and
+targets. Discovery and workspace lookup use bounded subprocess captures.
+Configuration facts carry the selected toolchain and availability into
+project health, explicit actions, automatic checks and the Rust server
+adapter. The lookup worker uses the open workspace's selected Cargo for known
+members and resolves standalone launches itself. An explicit restart repeats
+the standalone lookup before launching a replacement. Rustup launches use an
+explicit toolchain and executable. Managed and system toolchains put only the
+selected Rust executable names on a private PATH prefix. Each launcher execs
+the original path so wrappers can find sibling tools. SDK tools keep their
+configured lookup order. Build Output identifies the private prefix. The task
+runner keeps the launchers until the process group is reaped. It checks
+their execute permissions before starting a tool and reports how to set
+`TMPDIR` if execution is denied. Checks on save invoke the resolved Clippy
+executable, whose driver must be alongside the actual binary. The analyzer uses a private Cargo home for tool lookup and passes the
+configured or inherited Cargo home to workspace commands for configuration and
+caches. Rustup invocations disable automatic installation. The analyzer
+receives an explicit source path when available and skips sysroot discovery
+when sources are missing. Neither case invokes its installer.
+
+Projects watches ancestor toolchain files, rustup settings and paths for
+the selected compiler and checked components. The existing project refresh
+publishes new facts and reloads the affected Rust server with current
+documents. A read after initial watch registration catches tool changes before
+the first watch was attached. Initial discovery failures include available
+toolchain diagnostics alongside the manifest error. On reload, toolchain
+facts can still update while the last valid target tree and profiles stay
+in use. A running action keeps its original process specification. Build Output keeps the latest background tool
+invocation when it starts a new foreground action. Component recovery
+commands apply to rustup-managed toolchains. PATH and custom installations
+use their own package or distribution instructions.
+
 Open project sessions merge filesystem events into one batch at a time.
 A 250 ms window coalesces changes, and a pending batch survives when the
 session already has discovery or launch preparation in flight. The worker

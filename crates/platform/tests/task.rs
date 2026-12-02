@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
@@ -143,6 +143,74 @@ fn output_streams_are_kept_apart_in_order_and_the_exit_code_is_reported() {
     );
     assert_eq!(texts(&lines, Stream::Stderr), ["oops"]);
     assert_eq!(outcome, TaskOutcome::Exited(3));
+}
+
+#[test]
+fn selected_executables_use_a_private_path_that_is_removed_after_exit() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut spec = shell(
+        "printf '%s' \"$PATH\"; selected >/dev/null",
+        directory.path(),
+    );
+    spec.env_remove.push("PATH".into());
+    spec.path_tools
+        .insert("selected".into(), "/bin/true".into());
+    for configured in [None, Some("/usr/bin:/bin")] {
+        spec.env
+            .extend(configured.map(|path| ("PATH".to_owned(), path.to_owned())));
+        let result = capture(&spec, 8192, Duration::from_secs(5)).unwrap();
+        assert!(result.outcome.succeeded());
+        let (pinned, remaining) = result
+            .stdout
+            .split_once(':')
+            .unwrap_or((&result.stdout, ""));
+        assert_eq!(remaining, configured.unwrap_or(""));
+        assert!(!Path::new(pinned).exists());
+    }
+}
+
+#[test]
+fn rust_tool_lookup_rejects_noexec_storage_before_starting_the_command() {
+    use rustix::fs::{StatVfsMountFlags, statvfs};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let noexec = statvfs(root)
+        .unwrap()
+        .f_flag
+        .contains(StatVfsMountFlags::NOEXEC);
+    let alternate = root.join("rustc");
+    std::os::unix::fs::symlink("/bin/touch", alternate).unwrap();
+
+    let mut spec = shell(": > command-started; rustc alternate-ran", root);
+    spec.env
+        .insert("PATH".into(), root.to_str().unwrap().into());
+
+    // The competitor is executable even on a noexec mount because its link
+    // resolves to a binary on executable storage.
+    let result = capture(&spec, 8192, Duration::from_secs(5)).unwrap();
+    assert!(result.outcome.succeeded());
+    fs::remove_file(root.join("alternate-ran")).unwrap();
+    fs::remove_file(root.join("command-started")).unwrap();
+
+    spec.path_tools.insert("rustc".into(), "/bin/true".into());
+    let result = capture(&spec, 8192, Duration::from_secs(5));
+    assert!(
+        !root.join("alternate-ran").exists(),
+        "the competing compiler ran"
+    );
+    if noexec {
+        assert!(!root.join("command-started").exists());
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("cannot execute selected tool rustc"),
+            "{error}"
+        );
+        assert!(error.contains("Set TMPDIR"), "{error}");
+    } else {
+        assert!(result.unwrap().outcome.succeeded());
+        assert!(root.join("command-started").exists());
+    }
 }
 
 #[test]
@@ -582,18 +650,28 @@ fn cancelling_capture_reaps_its_process_and_pre_cancelled_work_never_starts() {
     use retrowork_platform::task::{Cancellation, capture_with_cancel};
     let directory = tempfile::tempdir().unwrap();
     let pid_file = directory.path().join("capture.pid");
-    let spec = shell(
-        &format!("echo $$ > {}; sleep 60", pid_file.display()),
+    let tool_path = directory.path().join("capture.path");
+    let mut spec = shell(
+        &format!(
+            r#"selected && printf '%s' "${{PATH%%:*}}" > {} && echo $$ > {}; sleep 60"#,
+            tool_path.display(),
+            pid_file.display()
+        ),
         directory.path(),
     );
+    spec.path_tools
+        .insert("selected".into(), "/bin/true".into());
     let cancellation = Cancellation::default();
     let worker_cancel = cancellation.clone();
     let worker = std::thread::spawn(move || {
         capture_with_cancel(&spec, 1024, Duration::from_secs(10), &worker_cancel)
     });
     let process = Process::from_file(&pid_file);
+    let pinned = PathBuf::from(fs::read_to_string(&tool_path).unwrap());
+    assert!(pinned.join("selected").exists());
     cancellation.cancel();
     assert!(worker.join().unwrap().unwrap_err().contains("cancelled"));
+    assert!(!pinned.exists());
     assert!(!process.running());
     assert!(!process.zombie());
     let marker = directory.path().join("unexpected");

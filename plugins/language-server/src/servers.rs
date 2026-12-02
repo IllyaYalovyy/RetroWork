@@ -240,6 +240,12 @@ struct Server {
     root: PathBuf,
     /// The initialization options the current process started with.
     options: Value,
+    /// Selection made by the workspace worker before a project is open.
+    standalone: Option<Result<ProcessSpec, String>>,
+    /// Waits for a fresh standalone lookup before replacing the process.
+    awaiting_lookup: bool,
+    /// The launch last attempted for this server.
+    launch: Option<Result<ProcessSpec, String>>,
     /// Identifies the current process. Events of an earlier one are ignored.
     generation: u64,
     state: ServerState,
@@ -274,6 +280,18 @@ struct Server {
 }
 
 impl Server {
+    fn process(&self) -> Result<ProcessSpec, String> {
+        self.spec
+            .process
+            .as_ref()
+            .and_then(|process| process(&self.root))
+            .or_else(|| self.standalone.clone())
+            .unwrap_or_else(|| {
+                Ok(ProcessSpec::new(&self.spec.program, &self.root)
+                    .args(self.spec.args.iter().cloned()))
+            })
+    }
+
     /// Checks the static capabilities for commands the workbench provides.
     /// Other methods, including adapter requests, keep their own policy.
     fn check_method(&self, method: &str) -> Result<(), RequestError> {
@@ -1280,9 +1298,29 @@ impl LanguageServers {
                     &mut state.servers[index],
                     &format!("{label} was restarted"),
                 ));
+                if state.servers[index].standalone.is_some()
+                    && !state.open_projects.contains(&state.servers[index].root)
+                {
+                    let keys: HashSet<_> = state
+                        .documents
+                        .values()
+                        .filter(|document| document.server == Some(index))
+                        .filter_map(|document| Some(document.candidate.as_ref()?.key.clone()))
+                        .collect();
+                    if !keys.is_empty() {
+                        state.roots.refresh(|key| keys.contains(key));
+                        let server = &mut state.servers[index];
+                        server.awaiting_lookup = true;
+                        server.restarts += 1;
+                        server.state = ServerState::Starting;
+                        restarted.push(label);
+                        continue;
+                    }
+                }
                 restart(&mut state, index, &self.inbox, cx.shell.output());
                 restarted.push(label);
             }
+            state.update_roots(&self.inbox, cx.shell.output());
         }
         cx.shell.set_status(match (only, restarted.as_slice()) {
             (Some(_), [label]) => format!("Restarting {label}"),
@@ -1403,6 +1441,22 @@ impl LanguageServers {
                     .collect();
                 state.closed_projects.insert(root.clone(), retained);
             }
+            let mut changed = HashSet::new();
+            for tracked in state.documents.values_mut() {
+                if let Some(candidate) = &mut tracked.candidate {
+                    let command = candidate
+                        .spec
+                        .workspace_command
+                        .as_ref()
+                        .and_then(|choose| choose(candidate.folder()));
+                    if candidate.command != command {
+                        changed.insert(candidate.key.clone());
+                        candidate.command = command;
+                    }
+                }
+            }
+            state.roots.refresh(|key| changed.contains(key));
+            state.update_roots(&self.inbox, cx.shell.output());
             let State {
                 open_projects,
                 closed_projects,
@@ -1410,7 +1464,7 @@ impl LanguageServers {
             } = &mut *state;
             closed_projects.retain(|root, _| !open_projects.contains(root));
             for index in (0..state.servers.len()).rev() {
-                let server = &mut state.servers[index];
+                let server = &state.servers[index];
                 if server.spec.workspace_root.is_none() {
                     continue;
                 }
@@ -1458,10 +1512,8 @@ impl LanguageServers {
         finish(replies, cx);
     }
 
-    /// Restarts each server whose initialization options for its root
-    /// differ from those its process started with, such as after the build
-    /// configuration of its project changed. The new process gets the open
-    /// documents again with their current, possibly unsaved, text.
+    /// Restarts servers whose launch or initialization options have changed.
+    /// A replacement receives the current text of open documents, including unsaved edits.
     pub fn reconfigure(&self, cx: &mut CommandContext<'_>) {
         let mut replies = Vec::new();
         {
@@ -1471,9 +1523,13 @@ impl LanguageServers {
             }
             for index in 0..state.servers.len() {
                 let server = &state.servers[index];
-                if server.retiring
-                    || server.stopping && server.state == ServerState::Starting
-                    || (server.spec.initialization_options)(&server.root) == server.options
+                if server.retiring || server.stopping && server.state == ServerState::Starting {
+                    continue;
+                }
+                let process = server.process();
+                if (server.spec.initialization_options)(&server.root, process.as_ref().ok())
+                    == server.options
+                    && (server.spec.process.is_none() || server.launch.as_ref() == Some(&process))
                 {
                     continue;
                 }
@@ -1536,7 +1592,7 @@ impl LanguageServers {
     /// Installs a lookup result and lets the next document sync route it.
     pub(crate) fn root_resolved(
         &self,
-        result: Result<PathBuf, String>,
+        result: Result<crate::ResolvedWorkspace, String>,
         cx: &mut CommandContext<'_>,
     ) {
         let mut state = self.state.borrow_mut();
@@ -1571,7 +1627,7 @@ impl LanguageServers {
                         server.stopping = false;
                         server.stderr = stderr;
                         server.record(&format!("Process stopped: {reason}"));
-                        if server.state == ServerState::Starting {
+                        if server.state == ServerState::Starting && !server.awaiting_lookup {
                             start(&mut state, index, &self.inbox, output);
                         }
                     }
@@ -1826,14 +1882,17 @@ impl LanguageServers {
             (tracked.uri.is_some()
                 && (candidate.spec.workspace_root.is_none()
                     || !state.closed_projects.contains_key(root)))
-            .then_some((&candidate.spec, root))
+            .then_some((&candidate.spec, root, state.roots.process(candidate)))
         });
         let same = tracked.server.is_some_and(|index| {
             let server = &state.servers[index];
-            route.is_some_and(|(spec, root)| server.spec.name == spec.name && &server.root == root)
+            route.is_some_and(|(spec, root, _)| {
+                server.spec.name == spec.name && &server.root == root
+            })
         });
         if !same {
-            let route = route.map(|(spec, root)| (Rc::clone(spec), root.clone()));
+            let route = route
+                .map(|(spec, root, process)| (Rc::clone(spec), root.clone(), process.cloned()));
             if let Some(previous) = tracked.server {
                 if !close(state, id, output) {
                     return;
@@ -1841,10 +1900,21 @@ impl LanguageServers {
                 clear_diagnostics(session);
                 state.servers[previous].retire_if_unused = true;
             }
-            let index = route.and_then(|(spec, root)| self.route(state, spec, root, output));
+            let index = route
+                .and_then(|(spec, root, process)| self.route(state, spec, root, process, output));
             let tracked = state.documents.get_mut(&id).expect("tracked above");
             tracked.server = index;
             tracked.generation = 0;
+        } else if let Some(index) = tracked.server
+            && state.servers[index].awaiting_lookup
+        {
+            let updated = route.and_then(|(_, _, process)| process).cloned();
+            let server = &mut state.servers[index];
+            server.standalone = updated;
+            server.awaiting_lookup = false;
+            if !server.stopping {
+                start(state, index, &self.inbox, output);
+            }
         }
         let State {
             servers, documents, ..
@@ -1918,6 +1988,7 @@ impl LanguageServers {
         state: &mut State,
         spec: Rc<ServerSpec>,
         root: PathBuf,
+        standalone: Option<Result<ProcessSpec, String>>,
         output: &OutputLog,
     ) -> Option<usize> {
         if let Some((index, server)) = state
@@ -1932,6 +2003,9 @@ impl LanguageServers {
             spec,
             root,
             options: Value::Null,
+            standalone,
+            awaiting_lookup: false,
+            launch: None,
             generation: 0,
             state: ServerState::Starting,
             connection: None,
@@ -2082,7 +2156,8 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     server.trace.clear();
     server.record("Sent initialize");
     server.state = ServerState::Starting;
-    server.options = (server.spec.initialization_options)(&server.root);
+    let process = server.process();
+    server.options = (server.spec.initialization_options)(&server.root, process.as_ref().ok());
     server.accepts = Accepts::default();
     server.capabilities = Default::default();
     server.encoding = Encoding::default();
@@ -2100,8 +2175,14 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
         Initialize::METHOD.into(),
         initialize_params(&server.root, root_uri, server.options.clone()),
     );
-    let process =
-        ProcessSpec::new(&server.spec.program, &server.root).args(server.spec.args.iter().cloned());
+    server.launch = Some(process.clone());
+    let process = match process {
+        Ok(spec) => spec,
+        Err(reason) => {
+            fail(server, &reason, output);
+            return;
+        }
+    };
     let inbox = inbox.clone();
     let deliver = move |event: Event| {
         let _ = inbox.post_blocking(Box::new(move |cx| {

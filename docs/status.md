@@ -149,6 +149,25 @@ access.
   successful discovery or build, or when restarting the failed server.
   The last ten distinct discovery failures and current project health are
   kept for this application session.
+- **Project > Project Health** reports the Rust toolchain, `rustc` version
+  and rustup selection reason for each Cargo workspace. Cargo actions,
+  checks on save and rust-analyzer use the reported workspace toolchain.
+  Build Output includes their invocations and identifies the private Rust
+  tool PATH prefix. A missing component has a
+  toolchain-specific install command when rustup manages the installation.
+  Systems without rustup use PATH. Both modes preserve the configured
+  lookup order for non-Rust tools. Installing tools is a manual step.
+  Missing Rust sources limit standard library analysis. Initial discovery
+  errors include toolchain details alongside Retry Discovery.
+  Toolchain files, rustup settings and installed tool changes refresh the
+  project in the background even if the manifest is temporarily invalid.
+  Existing tasks continue with their original launch. Known members use
+  the workspace's Cargo for lookup. Restart Language Servers checks tools
+  again for standalone Cargo workspaces. The native `project-rust-toolchain`
+  scenario covers the Project Health menu, missing-component guidance,
+  command tooltips, analyzer subprocess selection, manual source recovery
+  and a toolchain-file change while the manifest is invalid.
+  Its negative control drops the Project Health menu item click.
 - **Tools > Show Language Server Log** opens the active project's server
   stderr tail and a recent protocol trace. An interactive request that waits
   eight seconds for an answer is cancelled. Server-reported work gives the

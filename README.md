@@ -223,6 +223,27 @@ its captured settings and arguments. You can leave a different document or
 project active. The original project must still be open and the target
 must still exist. Usual save prompts and Cargo validation still apply.
 
+**Project > Project Health** shows each open Cargo workspace's Rust toolchain,
+compiler version and rustup's selection reason. Rustup can select a toolchain
+through a workspace or ancestor toolchain file, a directory override, the
+environment or its default. Build Output shows the chosen toolchain and the
+commands for Cargo actions, checks on save and rust-analyzer. Hover over an
+output line to read the command. Build Output also identifies the private PATH
+prefix that the IDE supplies for Rust subprocesses. A workspace uses one toolchain, including when a Run configuration changes directories.
+Selection and missing components update after filesystem changes or **Reload
+Project**. Existing tasks finish with the toolchain they started with.
+
+Project Health lists missing tools and the command to add a component to a
+rustup-managed toolchain. RetroWork installs nothing. With a system Rust
+installation, RetroWork selects tools from the workspace's inherited PATH
+and keeps that selection when Run changes directory or sets PATH. The
+configured PATH still controls the lookup order for tools such as C
+compilers and linkers. Install missing system or custom-toolchain tools
+through their distribution. If Rust sources are missing, rust-analyzer can
+still analyze the project, with reduced standard library support.
+Project Health shows toolchain details and missing tools beside the error
+and Retry Discovery when the project cannot read its Cargo manifest.
+
 **Project > Reload Project** rediscovers the selected project in the background.
 Cargo projects also refresh after saved or external changes to workspace manifests,
 `Cargo.lock`, `rust-toolchain` or `rust-toolchain.toml`, and `.cargo/config.toml`.

@@ -2172,12 +2172,14 @@ impl Module for MissingServer {
         servers.register(
             cx,
             retrowork_language_server::ServerSpec {
+                process: None,
+                workspace_command: None,
                 name: "missing-server".into(),
                 language_id: "fake".into(),
                 extensions: vec!["fake".into()],
                 program: "/nonexistent/retrowork-language-server".into(),
                 args: Vec::new(),
-                initialization_options: std::rc::Rc::new(|_| serde_json::Value::Null),
+                initialization_options: std::rc::Rc::new(|_, _| serde_json::Value::Null),
                 root: |file| file.parent().map(Path::to_path_buf),
                 workspace_root: None,
                 start_timeout: Duration::from_secs(5),

@@ -1,0 +1,672 @@
+//! Resolves Rust tools without installing toolchains or components.
+
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+use retrowork_platform::task::{Captured, ProcessSpec, shell_word};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+type Query<'a> = dyn FnMut(&ProcessSpec) -> Result<Captured, String> + 'a;
+
+const COMPONENTS: [(&str, &str); 5] = [
+    ("cargo", "bin/cargo"),
+    ("rust-analyzer", "bin/rust-analyzer"),
+    ("rust-src", "lib/rustlib/src/rust/library/Cargo.toml"),
+    ("rustfmt", "bin/rustfmt"),
+    ("clippy", "bin/cargo-clippy"),
+];
+
+const PROGRAMS: [&str; 7] = [
+    "rustc",
+    "cargo",
+    "rust-analyzer",
+    "rustfmt",
+    "cargo-clippy",
+    "clippy-driver",
+    "rustdoc",
+];
+const RUST_SOURCE: &str = "lib/rustlib/src/rust/library";
+
+/// The selection at the workspace root and the installed tools it provides.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Toolchain {
+    name: Option<String>,
+    reason: String,
+    version: Option<String>,
+    rustup: Option<PathBuf>,
+    home: Option<PathBuf>,
+    sysroot: Option<PathBuf>,
+    custom: bool,
+    missing: Vec<String>,
+    path_inputs: Vec<PathBuf>,
+    path_tools: BTreeMap<String, PathBuf>,
+    error: Option<String>,
+}
+
+impl Toolchain {
+    /// Inspects the workspace toolchain on a worker before a project is open.
+    pub fn probe(root: &Path, cancellation: &retrowork_platform::task::Cancellation) -> Self {
+        inspect(root, &mut |spec| {
+            retrowork_platform::task::capture_with_cancel(
+                spec,
+                64 * 1024,
+                std::time::Duration::from_secs(10),
+                cancellation,
+            )
+        })
+        .0
+    }
+
+    /// Reads the toolchain recorded by the Cargo provider.
+    pub fn from_facts(facts: &Value) -> Option<Self> {
+        serde_json::from_value(facts.get("toolchain")?.clone()).ok()
+    }
+
+    /// The selected toolchain, compiler version and selection reason.
+    pub fn summary(&self) -> String {
+        let name = self.name.as_deref().unwrap_or(if self.rustup.is_some() {
+            "Unknown"
+        } else {
+            "PATH"
+        });
+        let version = self
+            .version
+            .as_deref()
+            .unwrap_or("rustc version unavailable");
+        format!("{name} · {version} · {}", self.reason)
+    }
+
+    /// Describes each missing tool and its manual recovery.
+    pub fn problems(&self) -> Vec<String> {
+        self.error
+            .iter()
+            .cloned()
+            .chain(self.rustup.is_none().then(|| {
+                "rustup is missing from PATH. Install rustup from https://rustup.rs/ to manage Rust components.".into()
+            }))
+            .chain(self.missing.iter().map(|name| self.missing_message(name)))
+            .collect()
+    }
+
+    fn missing_message(&self, name: &str) -> String {
+        match &self.name {
+            Some(toolchain) if self.custom => {
+                format!(
+                    "{name} is missing from custom toolchain {toolchain}. Add it to that toolchain's installation."
+                )
+            }
+            Some(toolchain) => format!(
+                "{name} is missing. Run `rustup component add {name} --toolchain {}`.",
+                shell_word(toolchain)
+            ),
+            None => format!(
+                "{name} is missing from the PATH toolchain. Install it with your Rust distribution, or set up rustup and run `rustup component add {name}`."
+            ),
+        }
+    }
+
+    /// Applies the root selection to a process that may run in another folder.
+    pub fn pin(&self, mut spec: ProcessSpec) -> Result<ProcessSpec, String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        let clippy =
+            spec.program == "cargo" && spec.args.first().is_some_and(|arg| arg == "clippy");
+        let component = if clippy { "clippy" } else { &spec.program };
+        if self.missing.iter().any(|name| name == component) {
+            return Err(self.missing_message(component));
+        }
+        let binary = if clippy {
+            "cargo-clippy"
+        } else {
+            &spec.program
+        };
+        let program = self
+            .program(binary)
+            .ok_or_else(|| self.missing_message(component))?;
+        if clippy {
+            let cargo = self
+                .program("cargo")
+                .ok_or_else(|| self.missing_message("cargo"))?;
+            spec.env.insert("CARGO".into(), path_string(&cargo)?);
+        }
+        spec.path_tools.clone_from(&self.path_tools);
+        if let (Some(rustup), Some(name)) = (&self.rustup, &self.name) {
+            spec.args.splice(
+                ..0,
+                [
+                    "run".into(),
+                    name.clone(),
+                    "/usr/bin/env".into(),
+                    path_string(&program)?,
+                ],
+            );
+            spec.path_assignment = Some(3);
+            spec.program = path_string(rustup)?;
+            spec.env.insert("RUSTUP_TOOLCHAIN".into(), name.clone());
+            if let Some(home) = &self.home {
+                spec.env.insert("RUSTUP_HOME".into(), path_string(home)?);
+            }
+        } else {
+            spec.program = path_string(&program)?;
+        }
+        Ok(without_install(spec))
+    }
+
+    fn program(&self, name: &str) -> Option<PathBuf> {
+        self.path_tools.get(name).cloned()
+    }
+
+    /// Pins analyzer launch and records the source tree that it may load.
+    pub fn analyzer(&self, root: &Path) -> Result<ProcessSpec, String> {
+        let mut spec = self.pin(ProcessSpec::new("rust-analyzer", root))?;
+        // The analyzer looks in CARGO_HOME/bin before using the pinned CARGO.
+        // Its workspace commands receive the original Cargo home separately.
+        spec.tool_path_env = Some("CARGO_HOME".into());
+        for (variable, program) in [
+            ("CARGO", "cargo"),
+            ("RUSTC", "rustc"),
+            ("RUSTFMT", "rustfmt"),
+            ("RUSTDOC", "rustdoc"),
+        ] {
+            if let Some(path) = self.program(program) {
+                spec.env.insert(variable.into(), path_string(&path)?);
+            } else {
+                spec.env_remove.push(variable.into());
+            }
+        }
+        if let Some(sources) = self
+            .sysroot
+            .as_ref()
+            .filter(|_| !self.missing.iter().any(|name| name == "rust-src"))
+        {
+            spec.env.insert(
+                "RUST_SRC_PATH".into(),
+                path_string(&sources.join(RUST_SOURCE))?,
+            );
+        } else {
+            spec.env_remove.push("RUST_SRC_PATH".into());
+        }
+        Ok(spec)
+    }
+
+    pub(super) fn inputs(&self) -> Vec<PathBuf> {
+        let mut inputs = Vec::new();
+        if let Some(home) = &self.home {
+            inputs.push(home.join("settings.toml"));
+            if let Some(name) = &self.name
+                && !Path::new(name).is_absolute()
+            {
+                inputs.push(home.join("toolchains").join(name));
+            }
+        }
+        if let Some(sysroot) = &self.sysroot {
+            inputs.extend(["bin/rustc", "bin/clippy-driver"].map(|name| sysroot.join(name)));
+            inputs.extend(COMPONENTS.map(|(_, path)| sysroot.join(path)));
+        }
+        inputs.extend(self.rustup.iter().cloned());
+        inputs.extend(self.path_inputs.iter().cloned());
+        inputs
+    }
+}
+
+fn path_string(path: &Path) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("Rust tool path is not UTF-8: {}", path.display()))
+}
+
+/// Disables rustup's automatic installation even for unpinned PATH commands.
+pub fn without_install(mut spec: ProcessSpec) -> ProcessSpec {
+    spec.env.insert("RUSTUP_AUTO_INSTALL".into(), "0".into());
+    spec
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn candidates<'a>(
+    root: &'a Path,
+    paths: &'a std::ffi::OsStr,
+    program: &'a str,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    std::env::split_paths(paths).map(move |dir| root.join(dir).join(program))
+}
+
+fn on_path(root: &Path, paths: &std::ffi::OsStr, program: &str) -> Option<PathBuf> {
+    candidates(root, paths, program).find(|path| executable(path))
+}
+
+pub(super) fn ask(query: &mut Query<'_>, spec: ProcessSpec) -> Result<String, String> {
+    let spec = without_install(spec);
+    let failure = |reason: &str| format!("{} failed: {reason}", spec.command_line());
+    let output = query(&spec).map_err(|reason| failure(&reason))?;
+    if output.outcome.succeeded() {
+        Ok(output.stdout)
+    } else {
+        Err(failure(output.stderr.trim()))
+    }
+}
+
+/// Rustup knows the precedence of files, directory overrides and the default.
+/// Keep its reason intact, including the path of the winning file or override.
+fn active(output: &str) -> Option<(&str, &str)> {
+    let (name, reason) = output.trim().strip_suffix(')')?.split_once(" (")?;
+    Some((name, reason))
+}
+
+fn selection_reason(root: &Path, reason: &str) -> String {
+    if let Some(path) = reason
+        .strip_prefix("overridden by '")
+        .and_then(|reason| reason.strip_suffix("'"))
+    {
+        let path = Path::new(path);
+        if let Some(name @ ("rust-toolchain" | "rust-toolchain.toml")) =
+            path.file_name().and_then(|name| name.to_str())
+        {
+            return if path.parent() == Some(root) {
+                name.to_owned()
+            } else {
+                format!("{name} at {}", path.display())
+            };
+        }
+    }
+    reason.to_owned()
+}
+
+fn resolve(root: &Path, paths: &std::ffi::OsStr, query: &mut Query<'_>) -> Toolchain {
+    let rustup = on_path(root, paths, "rustup");
+    let mut toolchain = Toolchain {
+        name: None,
+        reason: "Found on PATH".into(),
+        version: None,
+        home: None,
+        rustup,
+        sysroot: None,
+        custom: false,
+        missing: Vec::new(),
+        path_inputs: Vec::new(),
+        path_tools: BTreeMap::new(),
+        error: None,
+    };
+    if toolchain.rustup.is_none() {
+        for directory in std::env::split_paths(paths).map(|dir| root.join(dir)) {
+            for program in PROGRAMS.into_iter().chain(["rustup"]) {
+                if toolchain.path_tools.contains_key(program) {
+                    continue;
+                }
+                let path = directory.join(program);
+                toolchain.path_inputs.push(path.clone());
+                if executable(&path) {
+                    toolchain.path_tools.insert(program.to_owned(), path);
+                }
+            }
+        }
+    }
+    if let Some(rustup) = &toolchain.rustup {
+        let select = |args: &[&str], query: &mut Query<'_>| {
+            ask(
+                query,
+                ProcessSpec::new(path_string(rustup)?, root).args(args.iter().copied()),
+            )
+        };
+        toolchain.home = select(&["show", "home"], query)
+            .ok()
+            .map(|home| PathBuf::from(home.trim()))
+            .filter(|home| home.is_absolute());
+        let selected = select(&["show", "active-toolchain"], query);
+        match selected.as_deref().map(active) {
+            Ok(Some((name, reason))) => {
+                toolchain.name = Some(name.to_owned());
+                toolchain.custom = Path::new(name).is_absolute()
+                    || toolchain
+                        .home
+                        .as_ref()
+                        .is_some_and(|home| home.join("toolchains").join(name).is_symlink());
+                toolchain.reason = selection_reason(root, reason);
+                let path =
+                    ProcessSpec::new(rustup.to_string_lossy(), root).args(["which", "rustc"]);
+                let mut path = path;
+                path.env.insert("RUSTUP_TOOLCHAIN".into(), name.to_owned());
+                path.env_remove.push("RUSTUP_TOOLCHAIN_SOURCE".into());
+                match ask(query, path) {
+                    Ok(path) => {
+                        let compiler = Path::new(path.trim());
+                        toolchain.sysroot = compiler
+                            .parent()
+                            .and_then(Path::parent)
+                            .filter(|sysroot| sysroot.is_absolute())
+                            .map(Path::to_owned);
+                        if toolchain.sysroot.is_some() {
+                            toolchain
+                                .path_tools
+                                .insert("rustc".into(), compiler.to_path_buf());
+                        } else {
+                            toolchain.error =
+                                Some("rustup did not report an absolute compiler path.".into());
+                        }
+                    }
+                    Err(reason) => {
+                        toolchain.error =
+                            Some(format!("{reason}. {}", toolchain.missing_message("rustc")));
+                    }
+                }
+            }
+            _ => {
+                toolchain.reason = "Reported by rustup".into();
+                let reason = selected
+                    .err()
+                    .unwrap_or_else(|| "No active toolchain".into());
+                let missing = reason.split_once("toolchain '").and_then(|(_, tail)| {
+                    let (name, rest) = tail.split_once('\'')?;
+                    rest.starts_with(" is not installed").then_some(name)
+                });
+                toolchain.name = missing.map(str::to_owned);
+                toolchain.error = Some(
+                    if let Some(name) = missing.filter(|name| !Path::new(name).is_absolute()) {
+                        format!(
+                            "{reason}. Run `rustup toolchain install {}`.",
+                            shell_word(name)
+                        )
+                    } else {
+                        reason
+                    },
+                );
+            }
+        }
+    }
+    if let Some(root) = &toolchain.sysroot {
+        toolchain
+            .path_tools
+            .extend(PROGRAMS.into_iter().filter_map(|name| {
+                let path = root.join("bin").join(name);
+                executable(&path).then_some((name.to_owned(), path))
+            }));
+    }
+    toolchain
+}
+
+pub(super) fn inspect(root: &Path, query: &mut Query<'_>) -> (Toolchain, Result<String, String>) {
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    inspect_on_path(root, &paths, query)
+}
+
+fn inspect_on_path(
+    root: &Path,
+    paths: &std::ffi::OsStr,
+    query: &mut Query<'_>,
+) -> (Toolchain, Result<String, String>) {
+    let mut toolchain = resolve(root, paths, query);
+    let rustc = |args: &[&str]| ProcessSpec::new("rustc", root).args(args.iter().copied());
+    let version = toolchain
+        .pin(rustc(&["-vV"]))
+        .and_then(|spec| ask(query, spec));
+    if let Ok(version) = &version {
+        toolchain.version = version.lines().next().map(str::to_owned);
+    }
+    if toolchain.rustup.is_none() {
+        toolchain.sysroot = toolchain
+            .pin(rustc(&["--print", "sysroot"]))
+            .and_then(|spec| ask(query, spec))
+            .ok()
+            .map(|path| PathBuf::from(path.trim()))
+            .filter(|path| path.is_absolute());
+    }
+    if toolchain.error.is_some() {
+        return (toolchain, version);
+    }
+    let driver = toolchain
+        .program("cargo-clippy")
+        .and_then(|program| program.canonicalize().ok())
+        .map(|binary| binary.with_file_name("clippy-driver"));
+    toolchain.path_inputs.extend(driver.iter().cloned());
+    for (name, path) in COMPONENTS {
+        let present = match name {
+            "rust-src" => toolchain
+                .sysroot
+                .as_ref()
+                .is_some_and(|root| root.join(path).is_file()),
+            "clippy" => driver.as_deref().is_some_and(executable),
+            _ => toolchain.program(path.trim_start_matches("bin/")).is_some(),
+        };
+        if !present {
+            toolchain.missing.push(name.to_owned());
+        }
+    }
+    (toolchain, version)
+}
+
+pub(super) fn check_cargo(
+    root: &Path,
+    query: &mut Query<'_>,
+    spec: ProcessSpec,
+) -> Result<ProcessSpec, String> {
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let mut toolchain = resolve(root, &paths, query);
+    if toolchain.program("cargo").is_none() {
+        toolchain.missing.push("cargo".into());
+    }
+    toolchain.pin(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, time::Duration};
+
+    use retrowork_platform::task::{TaskOutcome, capture};
+
+    use super::*;
+
+    fn script(path: &Path, body: &str) {
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn path_tools_work_without_rustup() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        script(&bin.join("rustc"), r#"exec "${0%/*}/real-rustc" "$@""#);
+        script(
+            &bin.join("real-rustc"),
+            "if [ \"$1\" = -vV ]; then echo 'rustc 1.95.0'; else echo \"$PWD\"; fi",
+        );
+        script(&bin.join("cargo"), "echo PATH-Cargo; rustc -vV; cc");
+        script(&bin.join("cc"), "echo toolchain compiler");
+        let working_directory = root.join("run");
+        let alternate = working_directory.join("bin");
+        fs::create_dir_all(&alternate).unwrap();
+        script(&alternate.join("cargo"), "echo other Cargo");
+        script(&alternate.join("rustc"), "echo other compiler");
+        script(&alternate.join("cc"), "echo SDK compiler");
+        script(&bin.join("cargo-clippy"), "echo selected Clippy");
+        script(&alternate.join("clippy-driver"), "echo unrelated driver");
+        let mut query = |spec: &ProcessSpec| {
+            assert_eq!(spec.env["RUSTUP_AUTO_INSTALL"], "0");
+            capture(spec, 8192, Duration::from_secs(5))
+        };
+        let (toolchain, _) = inspect_on_path(root, "bin:run/bin".as_ref(), &mut query);
+        assert_eq!(toolchain.summary(), "PATH · rustc 1.95.0 · Found on PATH");
+        assert!(
+            toolchain
+                .problems()
+                .iter()
+                .any(|message| message.contains("rustup is missing from PATH"))
+        );
+        let mut spec = ProcessSpec::new("cargo", &working_directory);
+        spec.env.insert("PATH".into(), "bin".into());
+        let spec = toolchain.pin(spec).unwrap();
+        assert_eq!(spec.program, bin.join("cargo").to_str().unwrap());
+        assert_eq!(
+            query(&spec).unwrap().stdout,
+            "PATH-Cargo\nrustc 1.95.0\nSDK compiler\n"
+        );
+        assert!(
+            toolchain
+                .problems()
+                .iter()
+                .any(|problem| problem.contains("clippy is missing"))
+        );
+        script(&bin.join("clippy-driver"), "echo selected driver");
+        let (toolchain, _) = inspect_on_path(root, "bin:run/bin".as_ref(), &mut query);
+        let spec = toolchain
+            .pin(ProcessSpec::new("cargo", root).args(["clippy"]))
+            .unwrap();
+        assert_eq!(query(&spec).unwrap().stdout, "selected Clippy\n");
+        assert!(
+            toolchain
+                .pin(ProcessSpec::new("rust-analyzer", root))
+                .unwrap_err()
+                .contains("rust-analyzer is missing from the PATH toolchain")
+        );
+        assert!(toolchain.inputs().contains(&bin.join("rustup")));
+    }
+
+    #[test]
+    fn custom_rustup_toolchain_preserves_sdk_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sysroot = root.join("linked");
+        let bin = sysroot.join("bin");
+        let sdk = root.join("sdk");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir(&sdk).unwrap();
+        script(&bin.join("rustc"), "echo selected Rust");
+        script(&bin.join("cargo"), "rustc -vV; cc");
+        script(&bin.join("cc"), "echo toolchain compiler");
+        script(&sdk.join("cc"), "echo SDK compiler");
+        script(&sdk.join("rustc"), "echo SDK Rust");
+        script(
+            &root.join("rustup"),
+            r#"case "$1 $2" in
+                'show home') printf '%s\n' "$PWD" ;;
+                'show active-toolchain') printf '%s (default)\n' "$PWD/linked" ;;
+                'which rustc') printf '%s\n' "$PWD/linked/bin/rustc" ;;
+                run*) shift 2; export PATH="$PWD/linked/bin:$PATH"; exec "$@" ;;
+                *) exit 1 ;;
+            esac"#,
+        );
+        let mut query = |spec: &ProcessSpec| capture(spec, 8192, Duration::from_secs(5));
+        let (toolchain, _) = inspect_on_path(root, root.as_os_str(), &mut query);
+        let mut spec = ProcessSpec::new("cargo", root);
+        spec.env.insert("PATH".into(), sdk.to_str().unwrap().into());
+        let output = query(&toolchain.pin(spec).unwrap()).unwrap();
+        assert!(output.outcome.succeeded());
+        assert_eq!(output.stdout, "selected Rust\nSDK compiler\n");
+    }
+
+    #[test]
+    fn rustup_selection_pins_commands_and_reports_each_missing_component_until_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let rustup = bin.join("rustup");
+        script(&rustup, "exit 1");
+        let sysroot = root.join("sysroot");
+        fs::create_dir_all(sysroot.join("bin")).unwrap();
+        let mut query = |spec: &ProcessSpec| {
+            assert_eq!(spec.env["RUSTUP_AUTO_INSTALL"], "0");
+            let output = match spec
+                .args
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["show", "home"] => format!("{}\n", root.display()),
+                ["show", "active-toolchain"] => {
+                    "beta-fixture (directory override for '/project')\n".into()
+                }
+                ["which", "rustc"] => {
+                    assert_eq!(spec.env["RUSTUP_TOOLCHAIN"], "beta-fixture");
+                    format!("{}\n", sysroot.join("bin/rustc").display())
+                }
+                ["run", "beta-fixture", "/usr/bin/env", _, "-vV"] => {
+                    "rustc 1.96.0\nhost: fixture-host\n".into()
+                }
+                other => panic!("unexpected tool query: {other:?}"),
+            };
+            Ok(Captured {
+                outcome: TaskOutcome::Exited(0),
+                stdout: output,
+                stderr: String::new(),
+            })
+        };
+        let (toolchain, _) = inspect_on_path(root, bin.as_os_str(), &mut query);
+        assert_eq!(
+            toolchain.summary(),
+            "beta-fixture · rustc 1.96.0 · directory override for '/project'"
+        );
+        for (component, _) in COMPONENTS {
+            assert!(
+                toolchain
+                    .problems()
+                    .iter()
+                    .any(|message| message.contains(&format!(
+                        "rustup component add {component} --toolchain beta-fixture"
+                    )))
+            );
+        }
+        let working_directory = root.join("work");
+        let build = || ProcessSpec::new("cargo", &working_directory).args(["run"]);
+        assert!(
+            toolchain
+                .pin(build())
+                .unwrap_err()
+                .contains("cargo is missing")
+        );
+        script(&sysroot.join("bin/cargo"), "exit 0");
+        let (toolchain, _) = inspect_on_path(root, bin.as_os_str(), &mut query);
+        let spec = toolchain.pin(build()).unwrap();
+        assert_eq!(spec.program, rustup.to_str().unwrap());
+        assert_eq!(
+            spec.args,
+            [
+                "run",
+                "beta-fixture",
+                "/usr/bin/env",
+                sysroot.join("bin/cargo").to_str().unwrap(),
+                "run"
+            ]
+        );
+        assert_eq!(spec.path_tools["cargo"], sysroot.join("bin/cargo"));
+        assert_eq!(spec.cwd, working_directory);
+        assert!(toolchain.inputs().contains(&root.join("settings.toml")));
+        assert!(
+            toolchain
+                .pin(ProcessSpec::new("cargo", root).args(["clippy"]))
+                .unwrap_err()
+                .contains("clippy is missing")
+        );
+    }
+
+    #[test]
+    fn an_uninstalled_selected_toolchain_names_the_install_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        script(&root.join("rustup"), "exit 1");
+        let mut query = |spec: &ProcessSpec| {
+            assert_eq!(spec.env["RUSTUP_AUTO_INSTALL"], "0");
+            assert_eq!(spec.args[0], "show");
+            Ok(Captured {
+                outcome: TaskOutcome::Exited(1),
+                stdout: String::new(),
+                stderr: "error: override toolchain 'nightly-fixture' is not installed: the toolchain file at '/project/rust-toolchain' specifies an uninstalled toolchain".into(),
+            })
+        };
+        let (toolchain, _) = inspect_on_path(root, root.as_os_str(), &mut query);
+        assert!(toolchain.summary().starts_with("nightly-fixture"));
+        assert_eq!(toolchain.problems().len(), 1);
+        assert!(toolchain.problems()[0].contains("rustup toolchain install nightly-fixture"));
+        assert!(toolchain.pin(ProcessSpec::new("cargo", root)).is_err());
+    }
+}

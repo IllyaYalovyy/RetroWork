@@ -64,13 +64,15 @@ impl Module for FakeAdapter {
         servers.register(
             cx,
             ServerSpec {
+                process: None,
+                workspace_command: None,
                 name: self.name.into(),
                 language_id: "fake".into(),
                 extensions: vec!["fake".into()],
                 program: self.program.clone(),
                 args: self.args.clone(),
                 // The mode is what `project.fake` says, `test` when empty.
-                initialization_options: Rc::new(|root| {
+                initialization_options: Rc::new(|root, _| {
                     let mode = fs::read_to_string(root.join("project.fake")).unwrap_or_default();
                     let mode = if mode.is_empty() { "test" } else { mode.trim() };
                     json!({ "mode": mode })
@@ -103,8 +105,15 @@ impl Module for FakeAdapter {
 const RECONFIGURE: &str = "test.reconfigure";
 const SET_PROJECT: &str = "test.set-project";
 
-fn fake_workspace_root(folder: &Path, _: &Cancellation) -> Result<PathBuf, String> {
-    folder.canonicalize().map_err(|error| error.to_string())
+fn fake_workspace_root(
+    folder: &Path,
+    _: Option<retrowork_platform::task::ProcessSpec>,
+    _: &Cancellation,
+) -> Result<retrowork_language_server::ResolvedWorkspace, String> {
+    folder
+        .canonicalize()
+        .map(Into::into)
+        .map_err(|error| error.to_string())
 }
 
 /// A project folder with a fake source, a text file and the server's log.
@@ -1434,12 +1443,14 @@ impl Module for DuplicateAdapter {
         servers.register(
             cx,
             ServerSpec {
+                process: None,
+                workspace_command: None,
                 name: "fake".into(),
                 language_id: "fake".into(),
                 extensions: vec!["fake".into()],
                 program: FAKE.into(),
                 args: Vec::new(),
-                initialization_options: Rc::new(|_| Value::Null),
+                initialization_options: Rc::new(|_, _| Value::Null),
                 root: fake_root,
                 workspace_root: None,
                 start_timeout: Duration::from_secs(1),
@@ -5326,11 +5337,11 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
         &["--progress-until", "loaded"],
         Duration::from_secs(20),
     );
-    adapter.workspace_root = Some(|folder, cancellation| {
+    adapter.workspace_root = Some(|folder, command, cancellation| {
         if folder.join("broken-lookup").exists() {
             return Err("workspace manifest is invalid".into());
         }
-        fake_workspace_root(folder, cancellation)
+        fake_workspace_root(folder, command, cancellation)
     });
     let mut platform = Platform::builder()
         .module(EditorModule)
