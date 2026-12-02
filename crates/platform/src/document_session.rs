@@ -290,6 +290,20 @@ impl DocumentSession {
         })
     }
 
+    /// Projects the recovery state of a checked replacement without changing the session.
+    pub(crate) fn workspace_draft(&self, text: Rope, retargeted: bool) -> Unsaved {
+        let state = self.0.borrow();
+        Unsaved {
+            revision: state.revision + u64::from(text != state.current) + u64::from(retargeted),
+            baseline: state.baseline.load(Ordering::Acquire) + u64::from(retargeted),
+            stale_baseline: (text != state.saved)
+                .then(|| state.stale_baseline.clone())
+                .flatten(),
+            saved: state.saved.clone(),
+            text,
+        }
+    }
+
     /// Whether [`Self::recover`] installed `recovered` or found it already saved.
     pub fn accepted(&self, recovered: &RecoveredText) -> bool {
         self.0.borrow().accepted.as_ref() == Some(recovered)

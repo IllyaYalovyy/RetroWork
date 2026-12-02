@@ -1214,3 +1214,711 @@ fn a_baseline_that_is_not_a_digest_sets_the_file_aside_and_new_edits_stay_recove
     assert!(fs::read(&moved).unwrap() == stored.as_bytes());
     assert_eq!(fs::read_to_string(fixture.source()).unwrap(), "original");
 }
+
+/// Runs a checked mixed edit in a child and exits at a controlled boundary.
+#[test]
+fn interrupted_workspace_edit_child() {
+    use retrowork_platform::workspace_edit::WorkspaceEdit;
+    thread_local! {
+        static EDIT: RefCell<Option<WorkspaceEdit>> = const { RefCell::new(None) };
+    }
+
+    let Some(root) = std::env::var_os("RETROWORK_TEST_EDIT_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let phase = std::env::var("RETROWORK_TEST_EDIT_PHASE").unwrap();
+    let reopened = phase.starts_with("reopened-");
+    let phase = phase.strip_prefix("reopened-").unwrap_or(&phase);
+    let state = root.join("state");
+    let mut platform = Platform::builder()
+        .module(TextsModule)
+        .recovery_directory(&state)
+        .build();
+    if phase.starts_with("overflow") {
+        commit_two_edits_with_an_omitted_draft(&mut platform, &root, phase);
+        std::process::exit(42);
+    }
+    let source = root.join("source.txt");
+    let clean = root.join("clean.txt");
+    let document = open(&mut platform, source.to_str().unwrap());
+    let reassigned = phase.starts_with("reassigned-");
+    if phase == "reassigned-first-write" {
+        open(&mut platform, clean.to_str().unwrap());
+    }
+    let dirty = if reassigned {
+        let destination = reassign_path(&mut platform, &root, &source, document, phase);
+        if phase != "reassigned-first-write" {
+            std::process::exit(42);
+        }
+        destination
+    } else {
+        source
+    };
+    if reopened {
+        for revision in 0..20 {
+            edit(
+                &mut platform,
+                document,
+                &format!("discarded draft {revision}"),
+            );
+        }
+        flush(&platform);
+        let snapshot = fs::read_dir(&state)
+            .unwrap()
+            .find_map(|entry| {
+                let path = entry.ok()?.path();
+                (path.extension()? == "json").then_some(path)
+            })
+            .unwrap();
+        fs::copy(&snapshot, root.join("stale-snapshot.json")).unwrap();
+        fs::write(
+            root.join("stale-snapshot-name"),
+            snapshot.file_name().unwrap().as_encoded_bytes(),
+        )
+        .unwrap();
+        platform.close_document(document);
+        let request = platform.shell_mut().take_confirmation().unwrap();
+        platform.answer_confirmation(&request, true);
+        assert!(platform.shell().document(document).is_none());
+        open(&mut platform, dirty.to_str().unwrap());
+    }
+
+    if phase == "clean-rename" {
+        checked_removal(&platform, &dirty, Some(root.join("renamed.txt")))
+            .apply(platform.shell_mut())
+            .unwrap();
+        std::process::exit(42);
+    }
+    if !reassigned {
+        open(&mut platform, clean.to_str().unwrap());
+    }
+    if phase != "clean-first-write" && !reassigned {
+        // Bypass the periodic writer so the journal is the sole copy of this draft.
+        session(&platform, 0).edit(Rope::from("previously unsaved"));
+    }
+    let refactor = [
+        (&dirty, "refactored dirty call and previously unsaved"),
+        (&clean, "refactored clean call"),
+        (&root.join("first.txt"), "refactored"),
+        (&root.join("second.txt"), "refactored"),
+    ];
+    let edit = checked_edit(&platform, &refactor);
+    let fail = phase == "marker-failure";
+    let partial = phase.ends_with("first-write");
+    platform.shell_mut().before_workspace_write(move |path| {
+        if path.ends_with("second.txt") {
+            if partial {
+                std::process::exit(42);
+            }
+            if fail {
+                let journal = fs::read_dir(&state)?
+                    .find_map(|entry| {
+                        let path = entry.ok()?.path();
+                        path.file_name()?
+                            .to_str()?
+                            .starts_with("workspace-edit-")
+                            .then_some(path)
+                    })
+                    .expect("the journal is published before the first write");
+                fs::create_dir(journal.join("committed.json"))?;
+            }
+        }
+        Ok(())
+    });
+    let worker = edit.prepare(platform.shell_mut(), true).unwrap();
+    EDIT.set(Some(edit));
+    let worker = worker
+        .spawn(
+            platform.services().inbox().clone(),
+            move |cx, published| {
+                assert!(!partial, "interrupted edit cannot commit buffers");
+                let result = EDIT.with_borrow_mut(|edit| {
+                    edit.as_mut()
+                        .unwrap()
+                        .commit_buffers(cx.shell, true, published)
+                });
+                assert_eq!(result.is_err(), fail);
+                let text = |index: usize| {
+                    cx.shell.documents()[index]
+                        .provider
+                        .session()
+                        .unwrap()
+                        .text()
+                };
+                if fail {
+                    assert_eq!(text(0), "previously unsaved");
+                    assert_eq!(text(1), "clean call");
+                } else {
+                    assert_eq!(text(0), "refactored dirty call and previously unsaved");
+                    assert_eq!(text(1), "refactored clean call");
+                }
+                // Terminate before the UI can submit the ordinary recovery snapshot
+                // or the worker can roll back after a rejected commit.
+                std::process::exit(42);
+            },
+            |_, _| panic!("interrupted edit cannot deliver a completion"),
+        )
+        .unwrap();
+    if phase == "reassigned-first-write" {
+        // Let the worker reach the disk hook before another UI turn can
+        // submit a snapshot that retires the earlier journal.
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("worker never reached the controlled interruption");
+    }
+    while !worker.is_finished() {
+        platform.pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+    panic!("worker never reached the controlled interruption");
+}
+
+const REASSIGNED_DRAFT: &str = "unsaved text from the older tab";
+
+/// Vacates a newer tab's path, then gives it to an older, dirty tab.
+fn reassign_path(
+    platform: &mut Platform,
+    root: &Path,
+    source: &Path,
+    document: retrowork_platform::DocumentId,
+    phase: &str,
+) -> PathBuf {
+    let destination = root.join("vacated.txt");
+    fs::write(&destination, "previous occupant").unwrap();
+    open(platform, destination.to_str().unwrap());
+    session(platform, 0).edit(Rope::from(REASSIGNED_DRAFT));
+    let moved = phase != "reassigned-after-delete";
+    checked_removal(
+        platform,
+        &destination,
+        moved.then(|| root.join("moved.txt")),
+    )
+    .apply(platform.shell_mut())
+    .unwrap();
+
+    if phase == "reassigned-first-write" {
+        let session = session(platform, 0);
+        let baseline = session.rename_baseline().unwrap();
+        let change = platform
+            .shell_mut()
+            .reserve_resource(
+                document,
+                destination.to_str().unwrap().into(),
+                "vacated.txt".into(),
+                baseline.file_identity(),
+            )
+            .unwrap();
+        let file = DocumentFile::rename(source, &destination, Some(baseline))
+            .unwrap()
+            .unwrap();
+        session.renamed(file);
+        platform.shell_mut().finish_resource_change(change, true);
+    } else {
+        checked_removal(platform, source, Some(destination.clone()))
+            .apply(platform.shell_mut())
+            .unwrap();
+    }
+    destination
+}
+
+fn commit_two_edits_with_an_omitted_draft(platform: &mut Platform, root: &Path, phase: &str) {
+    let unrelated = root.join("unrelated.txt");
+    let open_path = root.join("source.txt");
+    let closed = root.join("first.txt");
+    fs::write(&unrelated, "unrelated on disk").unwrap();
+    let document = open(platform, unrelated.to_str().unwrap());
+    let text = "x".repeat(retrowork_platform::recovery::MAX_RECOVERY_BYTES - 1024);
+    edit(platform, document, &text);
+    flush(platform);
+    open(platform, open_path.to_str().unwrap());
+    let first = "first refactor ".repeat(128);
+    let second = "second refactor ".repeat(128);
+    checked_edit(platform, &[(&open_path, &first), (&closed, "first")])
+        .apply(platform.shell_mut())
+        .unwrap();
+    let edit = match phase {
+        "overflow-rename" => checked_removal(platform, &open_path, Some(root.join("renamed.txt"))),
+        "overflow-delete" => checked_removal(platform, &open_path, None),
+        _ => checked_edit(platform, &[(&open_path, &second), (&closed, "second")]),
+    };
+    let mut edit = edit;
+    edit.apply(platform.shell_mut()).unwrap();
+    platform
+        .execute(
+            &retrowork_platform::CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
+            None,
+        )
+        .unwrap();
+    flush(platform);
+    let journals = fs::read_dir(root.join("state"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("workspace-edit-")
+        })
+        .count();
+    assert_eq!(journals, 2, "both commits still own the omitted buffer");
+}
+
+fn checked_removal(
+    platform: &Platform,
+    source: &Path,
+    destination: Option<PathBuf>,
+) -> retrowork_platform::workspace_edit::WorkspaceEdit {
+    use retrowork_platform::workspace_edit::{FileImage, Target, WorkspaceEdit};
+    use std::sync::Arc;
+
+    let target = Target::capture(platform.shell(), source.to_owned(), 1024 * 1024).unwrap();
+    let (_, source_session, _) = target.open().unwrap();
+    let text = source_session.text().to_string();
+    let mut changes = vec![
+        target
+            .remove(destination.clone(), "remove source".into())
+            .unwrap(),
+    ];
+    if let Some(path) = destination {
+        changes.push(
+            Target::capture(platform.shell(), path, 1024 * 1024)
+                .unwrap()
+                .change(Some(FileImage::new(Arc::from(text))), None, None)
+                .unwrap(),
+        );
+    }
+    WorkspaceEdit::new(changes).unwrap()
+}
+
+fn checked_edit(
+    platform: &Platform,
+    changes: &[(&PathBuf, &str)],
+) -> retrowork_platform::workspace_edit::WorkspaceEdit {
+    use retrowork_platform::workspace_edit::{FileImage, Target, WorkspaceEdit};
+    use std::sync::Arc;
+
+    WorkspaceEdit::new(
+        changes
+            .iter()
+            .map(|(path, text)| {
+                Target::capture(platform.shell(), (*path).clone(), 1024 * 1024)
+                    .unwrap()
+                    .change(Some(FileImage::new(Arc::from(*text))), None, None)
+                    .unwrap()
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+
+fn run_interrupted_workspace_edit(root: &Path, phase: &str) {
+    for (name, text) in [
+        ("clean.txt", "clean call"),
+        ("first.txt", "first original"),
+        ("second.txt", "second original"),
+    ] {
+        fs::write(root.join(name), text).unwrap();
+    }
+    let status = with_no_other_sessions(|| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "interrupted_workspace_edit_child"])
+            .env("RETROWORK_TEST_EDIT_ROOT", root)
+            .env("RETROWORK_TEST_EDIT_PHASE", phase)
+            .status()
+            .unwrap()
+    });
+    assert_eq!(status.code(), Some(42));
+    if phase.starts_with("reopened-") {
+        // The writer may have caught up on a fast machine. Restore the actual
+        // saved checkpoint from before closing the tab to reproduce that boundary.
+        let name = fs::read_to_string(root.join("stale-snapshot-name")).unwrap();
+        fs::copy(
+            root.join("stale-snapshot.json"),
+            root.join("state").join(name),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn workspace_edit_restart_recovers_an_unsaved_draft_and_the_first_disk_write() {
+    let fixture = Fixture::before_children("on disk");
+    let root = fixture.directory.path().canonicalize().unwrap();
+    let first = root.join("first.txt");
+    let second = root.join("second.txt");
+    run_interrupted_workspace_edit(&root, "first-write");
+    assert_eq!(fs::read_to_string(&first).unwrap(), "refactored");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "second original");
+    assert_eq!(fs::read_to_string(fixture.source()).unwrap(), "on disk");
+
+    let mut platform = fixture.platform();
+    assert_eq!(fs::read_to_string(&first).unwrap(), "first original");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "second original");
+    assert!(
+        output(&platform)
+            .iter()
+            .any(|line| line.contains("Recovered interrupted workspace edit"))
+    );
+    assert_eq!(
+        platform.take_recovery_offer().unwrap().documents,
+        [fixture.source()]
+    );
+    platform.answer_recovery(true);
+    assert_eq!(session(&platform, 0).text(), "previously unsaved");
+    assert!(session(&platform, 0).status().dirty);
+    assert_eq!(fs::read_to_string(fixture.source()).unwrap(), "on disk");
+    flush(&platform);
+    terminate(platform);
+    wait_for_locks_released(&fixture);
+
+    fs::write(&first, "newer work after recovery").unwrap();
+    let mut platform = fixture.platform();
+    assert_eq!(
+        fs::read_to_string(first).unwrap(),
+        "newer work after recovery"
+    );
+    assert_eq!(
+        platform.take_recovery_offer().unwrap().documents,
+        [fixture.source()]
+    );
+    assert!(
+        !output(&platform)
+            .iter()
+            .any(|line| line.contains("Recovered interrupted workspace edit"))
+    );
+}
+
+#[test]
+fn workspace_edit_commit_recovers_post_edit_clean_and_dirty_open_buffers() {
+    let fixture = Fixture::before_children("on disk");
+    let root = fixture.directory.path().canonicalize().unwrap();
+    run_interrupted_workspace_edit(&root, "committed");
+    assert!(
+        fixture.files().is_empty(),
+        "the ordinary recovery writer has not run"
+    );
+
+    let mut platform = fixture.platform();
+    assert_eq!(
+        fs::read_to_string(root.join("first.txt")).unwrap(),
+        "refactored"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("second.txt")).unwrap(),
+        "refactored"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("clean.txt")).unwrap(),
+        "clean call"
+    );
+    assert_eq!(platform.take_recovery_offer().unwrap().documents.len(), 2);
+    platform.answer_recovery(true);
+    assert_eq!(
+        session(&platform, 0).text(),
+        "refactored dirty call and previously unsaved"
+    );
+    assert_eq!(session(&platform, 1).text(), "refactored clean call");
+    assert!(session(&platform, 0).status().dirty);
+    assert!(session(&platform, 1).status().dirty);
+}
+
+#[test]
+fn workspace_edit_failed_commit_marker_recovers_both_sides_to_pre_edit_state() {
+    let fixture = Fixture::before_children("on disk");
+    let root = fixture.directory.path().canonicalize().unwrap();
+    run_interrupted_workspace_edit(&root, "marker-failure");
+    assert_eq!(
+        fs::read_to_string(root.join("second.txt")).unwrap(),
+        "refactored"
+    );
+    let mut platform = fixture.platform();
+    assert_eq!(
+        fs::read_to_string(root.join("first.txt")).unwrap(),
+        "first original"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("second.txt")).unwrap(),
+        "second original"
+    );
+    assert_eq!(
+        platform.take_recovery_offer().unwrap().documents,
+        [fixture.source()]
+    );
+    platform.answer_recovery(true);
+    assert_eq!(session(&platform, 0).text(), "previously unsaved");
+}
+
+#[test]
+fn workspace_edit_disk_journals_retire_with_an_unrelated_oversized_draft() {
+    let fixture = Fixture::new("on disk");
+    let mut platform = fixture.platform();
+    let document = open(&mut platform, &fixture.source());
+    let oversized = "x".repeat(retrowork_platform::recovery::MAX_RECOVERY_BYTES + 1);
+    edit(&mut platform, document, &oversized);
+    let root = fixture.directory.path().canonicalize().unwrap();
+    let first = root.join("first.txt");
+    let second = root.join("second.txt");
+    fs::write(&first, "original").unwrap();
+    fs::write(&second, "original").unwrap();
+    for number in 0..12 {
+        let text = number.to_string();
+        checked_edit(&platform, &[(&first, &text), (&second, &text)])
+            .apply(platform.shell_mut())
+            .unwrap();
+        platform
+            .execute(
+                &retrowork_platform::CommandId::literal(
+                    retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
+                ),
+                None,
+            )
+            .unwrap();
+        flush(&platform);
+        assert!(!fs::read_dir(fixture.state()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("workspace-edit-")
+        }));
+    }
+    assert_eq!(session(&platform, 0).text().len(), oversized.len());
+    assert_eq!(fs::read_to_string(first).unwrap(), "11");
+}
+
+#[test]
+fn workspace_edit_recovers_reopened_tab_with_an_older_high_revision_snapshot() {
+    for (phase, closed, draft) in [
+        (
+            "reopened-first-write",
+            "first original",
+            "previously unsaved",
+        ),
+        (
+            "reopened-committed",
+            "refactored",
+            "refactored dirty call and previously unsaved",
+        ),
+    ] {
+        let fixture = Fixture::before_children("on disk");
+        let root = fixture.directory.path().canonicalize().unwrap();
+        run_interrupted_workspace_edit(&root, phase);
+        let mut platform = fixture.platform();
+        assert_eq!(fs::read_to_string(root.join("first.txt")).unwrap(), closed);
+        let offered = platform.take_recovery_offer().unwrap().documents;
+        assert_eq!(
+            offered
+                .iter()
+                .filter(|path| **path == fixture.source())
+                .count(),
+            1
+        );
+        platform.answer_recovery(true);
+        assert_eq!(session(&platform, 0).text(), draft);
+    }
+}
+
+#[test]
+fn workspace_edit_recovers_only_the_newest_draft_across_overflow_files() {
+    let fixture = Fixture::before_children("on disk");
+    let root = fixture.directory.path().canonicalize().unwrap();
+    run_interrupted_workspace_edit(&root, "overflow");
+    let mut platform = fixture.platform();
+    assert_eq!(
+        fs::read_to_string(root.join("first.txt")).unwrap(),
+        "second"
+    );
+    let mut offered = platform.take_recovery_offer().unwrap().documents;
+    offered.sort();
+    assert_eq!(
+        offered,
+        [
+            fixture.source(),
+            root.join("unrelated.txt").to_str().unwrap().to_owned()
+        ]
+    );
+    platform.answer_recovery(true);
+    let draft = platform
+        .shell()
+        .documents()
+        .iter()
+        .find(|doc| doc.resource == fixture.source())
+        .unwrap();
+    assert_eq!(
+        draft.provider.session().unwrap().text(),
+        "second refactor ".repeat(128).as_str()
+    );
+    assert!(
+        !output(&platform)
+            .iter()
+            .any(|line| line.contains("already has unsaved edits"))
+    );
+}
+
+#[test]
+fn workspace_edit_does_not_restore_discarded_text_after_reopening_clean() {
+    for phase in ["reopened-clean-first-write", "reopened-clean-rename"] {
+        let fixture = Fixture::before_children("on disk");
+        let root = fixture.directory.path().canonicalize().unwrap();
+        let former = root.join("source.txt");
+        run_interrupted_workspace_edit(&root, phase);
+        if phase.ends_with("rename") {
+            assert!(!former.exists());
+            assert_eq!(
+                fs::read_to_string(root.join("renamed.txt")).unwrap(),
+                "on disk"
+            );
+            fs::write(&former, "new file at former path").unwrap();
+        } else {
+            assert_eq!(
+                fs::read_to_string(root.join("first.txt")).unwrap(),
+                "refactored"
+            );
+            assert_eq!(fs::read_to_string(&former).unwrap(), "on disk");
+        }
+        let mut platform = fixture.platform();
+        assert!(platform.take_recovery_offer().is_none());
+        assert_eq!(
+            fs::read_to_string(root.join("first.txt")).unwrap(),
+            "first original"
+        );
+        terminate(platform);
+        wait_for_locks_released(&fixture);
+        assert!(fixture.platform().take_recovery_offer().is_none());
+    }
+}
+
+#[test]
+fn workspace_edit_recovers_only_the_retargeted_draft_across_overflow_files() {
+    for phase in ["overflow-rename", "overflow-delete"] {
+        let fixture = Fixture::before_children("on disk");
+        let root = fixture.directory.path().canonicalize().unwrap();
+        let former = root.join("source.txt");
+        run_interrupted_workspace_edit(&root, phase);
+        assert!(!former.exists());
+        fs::write(&former, "new file at former path").unwrap();
+
+        let mut platform = fixture.platform();
+        let mut offered = platform.take_recovery_offer().unwrap().documents;
+        let unrelated = root.join("unrelated.txt");
+        offered.retain(|resource| Path::new(resource) != unrelated);
+        assert_eq!(offered.len(), 1, "{offered:?}");
+        let resource = &offered[0];
+        if phase.ends_with("rename") {
+            assert_eq!(Path::new(resource), root.join("renamed.txt"));
+            platform.answer_recovery(true);
+            let renamed = platform
+                .shell()
+                .documents()
+                .iter()
+                .find(|doc| doc.resource == *resource)
+                .unwrap();
+            assert_eq!(
+                renamed.provider.session().unwrap().text(),
+                "first refactor ".repeat(128).as_str()
+            );
+        } else {
+            assert!(resource.starts_with("retrowork:detached:"), "{resource}");
+            assert!(resource.ends_with(former.to_str().unwrap()), "{resource}");
+            platform.answer_recovery(true);
+            let refused = platform.refused_drafts();
+            assert_eq!(refused.len(), 1);
+            assert_eq!(refused[0].resource, *resource);
+        }
+        assert_eq!(
+            fs::read_to_string(former).unwrap(),
+            "new file at former path"
+        );
+    }
+}
+
+#[test]
+fn workspace_edit_recovers_the_latest_occupant_of_a_reassigned_path() {
+    for phase in [
+        "reassigned-after-rename",
+        "reassigned-after-delete",
+        "reassigned-first-write",
+    ] {
+        let fixture = Fixture::before_children("on disk");
+        let root = fixture.directory.path().canonicalize().unwrap();
+        let destination = root.join("vacated.txt");
+        let destination_key = destination.to_str().unwrap();
+        run_interrupted_workspace_edit(&root, phase);
+        assert!(!root.join("source.txt").exists());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "on disk");
+        let state = fixture.state();
+        let journals = fs::read_dir(state)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("workspace-edit-")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(journals.len(), 2, "{phase}");
+        let commits = journals
+            .iter()
+            .filter(|path| path.join("committed.json").exists())
+            .count();
+        if phase == "reassigned-first-write" {
+            assert_eq!(commits, 1);
+            assert_eq!(
+                fs::read_to_string(root.join("first.txt")).unwrap(),
+                "refactored"
+            );
+        } else {
+            assert_eq!(commits, 2);
+        }
+
+        let mut platform = fixture.platform();
+        let offer = platform.take_recovery_offer().unwrap();
+        assert!(
+            offer
+                .documents
+                .iter()
+                .any(|resource| resource == destination_key),
+            "{phase}"
+        );
+        assert_eq!(
+            offer.documents.len(),
+            if phase == "reassigned-after-delete" {
+                2
+            } else {
+                1
+            }
+        );
+        platform.answer_recovery(true);
+        let tab = platform
+            .shell()
+            .documents()
+            .iter()
+            .find(|tab| tab.resource == destination_key)
+            .unwrap();
+        assert_eq!(tab.provider.session().unwrap().text(), REASSIGNED_DRAFT);
+        if phase == "reassigned-after-delete" {
+            let refused = platform.refused_drafts();
+            assert_eq!(refused.len(), 1);
+            assert!(refused[0].resource.starts_with("retrowork:detached:"));
+            let copy = root.join("detached-copy.txt");
+            platform.save_draft_copy(refused[0].id, copy.clone());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !output(&platform)
+                .iter()
+                .any(|line| line.contains("detached-copy.txt"))
+                && std::time::Instant::now() < deadline
+            {
+                platform.pump();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(fs::read_to_string(copy).unwrap(), "previous occupant");
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("first.txt")).unwrap(),
+            "first original"
+        );
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "on disk");
+    }
+}

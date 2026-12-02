@@ -873,7 +873,7 @@ impl Assist {
         let Some(mut preview) = self.disk_task.take() else {
             return;
         };
-        match preview.edit.finish(result) {
+        match preview.edit.finish(result, shell) {
             Ok(_) if forward => self.record_applied(preview, shell),
             Ok(changed) => self.record_undone(changed, &preview.applied_summary, shell),
             Err(error) => {

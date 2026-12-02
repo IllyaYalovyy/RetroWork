@@ -1683,7 +1683,8 @@ fn rustfmt_project_style(ui: &mut Ui<'_>) -> Outcome {
 }
 /// Negative control for the diff component's file disclosure.
 pub const DROPPED_EDIT_DISCLOSURE: &str = "dropped-pointer-collapsing-language-preview";
-const EDIT_APPLY: &str = "view.language-server.assist.preview.apply";
+/// The Apply button for a checked workspace change.
+pub const EDIT_APPLY: &str = "view.language-server.assist.preview.apply";
 const EDIT_CANCEL: &str = "view.language-server.assist.preview.cancel";
 
 fn language_edit_preview(ui: &mut Ui<'_>) -> Outcome {
@@ -1746,6 +1747,35 @@ fn language_edit_preview(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("status.message", undone)?;
     assistance_row(ui, |line| line == undone)?;
     ui.checkpoint("undone")
+}
+
+/// Native recovery after stopping a mixed open and closed file edit.
+pub const WORKSPACE_EDIT_RECOVERY: &str = "workspace-edit-recovery";
+/// Dropped Apply click in the workspace edit recovery scenario.
+pub const DROPPED_EDIT_RECOVERY: &str = "dropped-pointer-applying-interrupted-edit";
+
+/// The scripted refactoring offered in the workspace recovery fixture.
+pub const RECOVERY_REFACTOR: &str = "Rename greeting throughout the workspace";
+
+/// Opens a checked workspace refactor from the Code Actions shortcut.
+pub fn prepare_recovery_refactor(ui: &mut Ui<'_>) -> Outcome {
+    prepare_rust_assistance(ui)?;
+    let actions = Control::new("alt-enter", "code-actions", "code-actions");
+    let is_refactor = |line: &str| line.split("  ").next() == Some(RECOVERY_REFACTOR);
+    assist_until(ui, &actions, true, |snapshot| {
+        assistance(snapshot).into_iter().any(is_refactor)
+    })?;
+    let choice = assistance_row(ui, is_refactor)?;
+    ui.double_click(&choice)?;
+    expect_preview_files(ui, &["app/src/main.rs", "greeter/src/lib.rs"])
+}
+
+/// Applies the preview and checks that the clicked control reached the application.
+pub fn start_workspace_refactor(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(EDIT_APPLY)?;
+    ui.expect_trace(mark, &[("ui.activate", EDIT_APPLY)])?;
+    ui.expect_text("status.message", "Applying language edit…")
 }
 
 /// Native preview of the resource operations in one scripted code action.
@@ -3253,7 +3283,7 @@ fn choose_edit(ui: &mut Ui<'_>, item: &str) -> Outcome {
 }
 
 /// Selects everything to read the source's text, then returns to its start.
-fn expect_document(ui: &mut Ui<'_>, text: &str) -> Outcome {
+pub fn expect_document(ui: &mut Ui<'_>, text: &str) -> Outcome {
     ui.press("ctrl-a")?;
     ui.expect_text("doc.selection", text)?;
     ui.press("ctrl-home")
@@ -3614,7 +3644,12 @@ pub fn restore_recovered_source(
 ) -> Outcome {
     answer_recovery(ui, resource, control, true)?;
     ui.expect_selected(&format!("doc.tab.projects.source:{resource}"), true)?;
-    ui.expect_text("doc.source", text)?;
+    if text.contains('\n') {
+        ui.click("doc.source")?;
+        expect_document(ui, text)?;
+    } else {
+        ui.expect_text("doc.source", text)?;
+    }
     ui.expect_text("doc.save-state", state)?;
     ui.checkpoint("recovery-restored")
 }

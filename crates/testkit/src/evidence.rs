@@ -47,6 +47,18 @@ pub struct Subject {
 /// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
+        scenario: crate::scenarios::WORKSPACE_EDIT_RECOVERY,
+        control: crate::scenarios::DROPPED_EDIT_RECOVERY,
+        checkpoints: &[
+            "edit-preview",
+            "first-disk-write",
+            "rolled-back",
+            "conflict",
+            "second-restart",
+        ],
+        prefix: "workspace-edit-recovery",
+    },
+    Subject {
         scenario: crate::scenarios::EVERYDAY_RUST,
         control: crate::scenarios::DROPPED_EVERYDAY_RENAME,
         checkpoints: &[
@@ -475,7 +487,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::EVERYDAY_RUST];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::WORKSPACE_EDIT_RECOVERY];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

@@ -140,6 +140,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 }
                 println!("{:<44} {}", PERSISTENCE, PERSISTENCE_PROVES);
                 println!("{:<44} {}", RECOVERY, RECOVERY_PROVES);
+                println!("{:<44} {}", EDIT_RECOVERY, EDIT_RECOVERY_PROVES);
                 println!("{:<44} {}", SESSION, SESSION_PROVES);
                 return Ok(None);
             }
@@ -162,6 +163,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         && scenarios::find(only).is_none()
         && only != PERSISTENCE
         && only != RECOVERY
+        && only != EDIT_RECOVERY
         && only != SESSION
     {
         return Err(format!("no scenario `{only}`; see --list"));
@@ -266,6 +268,12 @@ fn run(args: Args) -> Outcome<bool> {
     if wanted(RECOVERY) {
         let mut seen = Coverage::default();
         let report = run_recovery(&server, &setup, &artifacts, &mut seen);
+        coverage.merge(seen, report.status == "passed");
+        reports.push(report);
+    }
+    if wanted(EDIT_RECOVERY) {
+        let mut seen = Coverage::default();
+        let report = run_edit_recovery(&server, &setup, &artifacts, &mut seen);
         coverage.merge(seen, report.status == "passed");
         reports.push(report);
     }
@@ -489,6 +497,7 @@ fn launch_shared_app<'a>(
         | scenarios::RUST_FORMATTING
         | scenarios::RUSTFMT_PROJECT_STYLE
         | scenarios::LANGUAGE_EDIT_PREVIEW
+        | EDIT_RECOVERY
         | scenarios::LANGUAGE_RESOURCE_PREVIEW => {
             let workspace = directory.join("fixtures/workspace");
             let open = serde_json::json!([{ "root": workspace }]);
@@ -542,8 +551,13 @@ fn launch_shared_app<'a>(
             | scenarios::PROJECT_REFRESH
             | scenarios::LANGUAGE_RESOURCE_PREVIEW
             | scenarios::RUST_FORMATTING
+            | EDIT_RECOVERY
     ) {
         return App::launch(server, setup, &state, directory, "app");
+    }
+    if scenario == EDIT_RECOVERY {
+        copy_dir(&setup.fixtures, &directory.join("fixtures"))?;
+        seed_recovery_refactor(&workspace)?;
     }
     if scenario == scenarios::LANGUAGE_RESOURCE_PREVIEW {
         copy_dir(&setup.fixtures, &directory.join("fixtures"))?;
@@ -565,7 +579,68 @@ fn launch_shared_app<'a>(
         std::os::unix::fs::symlink(fake, tools.join("rust-analyzer")),
         "link the fake server",
     )?;
-    App::launch_with_tool_path(server, setup, &state, directory, &tools)
+    if scenario == EDIT_RECOVERY {
+        App::launch_with_edit_pause(
+            server,
+            setup,
+            &state,
+            directory,
+            &tools,
+            &directory.join(EDIT_PAUSE),
+        )
+    } else {
+        App::launch_with_tool_path(server, setup, &state, directory, &tools)
+    }
+}
+
+/// Scripts only the language server's answer; the app still plans and applies the edit.
+fn seed_recovery_refactor(workspace: &Path) -> Outcome {
+    let main = workspace.join("app/src/main.rs");
+    let original = io(
+        fs::read_to_string(&main),
+        "read the main refactoring fixture",
+    )?;
+    io(
+        fs::write(&main, format!("{original}{LOCAL_NOTE}")),
+        "seed a note in the refactoring fixture",
+    )?;
+    let mut changes = serde_json::Map::new();
+    for source in [
+        "app/src/main.rs",
+        "greeter/src/lib.rs",
+        "greeter/tests/greeting.rs",
+    ] {
+        let path = workspace.join(source);
+        let original = io(fs::read_to_string(&path), "read a rename fixture")?;
+        let uri = url::Url::from_file_path(path).expect("absolute fixture path");
+        let mut edits = Vec::new();
+        for (line, text) in original.lines().enumerate() {
+            for (start, _) in text.match_indices("greeting(") {
+                edits.push(serde_json::json!({
+                    "range": {
+                        "start": {"line": line, "character": start},
+                        "end": {"line": line, "character": start + "greeting".len()}
+                    },
+                    "newText": "salutation"
+                }));
+            }
+        }
+        changes.insert(uri.to_string(), edits.into());
+    }
+    let answer = serde_json::json!({
+        "textDocument/codeAction": [{
+            "title": scenarios::RECOVERY_REFACTOR,
+            "kind": "refactor.rewrite",
+            "edit": { "changes": changes },
+        }]
+    });
+    io(
+        fs::write(
+            workspace.join(".retrowork-e2e-answers.json"),
+            answer.to_string(),
+        ),
+        "seed the rename reply",
+    )
 }
 
 fn seed_formatting(workspace: &Path, scripted: bool) -> Outcome {
@@ -847,6 +922,190 @@ fn run_persistence(
         evidence,
         &directory,
     )
+}
+
+const EDIT_RECOVERY: &str = scenarios::WORKSPACE_EDIT_RECOVERY;
+const EDIT_RECOVERY_PROVES: &str = "keyboard Code Actions and mouse Apply are interrupted after the first disk write; restarting restores the workspace and offers the unsaved editor text, and external changes survive";
+const EDIT_PAUSE: &str = "paused-edit";
+const LOCAL_NOTE: &str = "// Local note kept through recovery.\n";
+const NEWER_LIBRARY: &str = "// Library changed externally after the interruption.\n";
+
+/// Opens and edits the workspace main file before requesting a refactor.
+fn prepare_interrupted_edit(ui: &mut Ui<'_>) -> Outcome<(String, String, String)> {
+    let resource = scenarios::select_workspace_main(ui)?;
+    let original = ui.read_file(&resource)?;
+    let draft = format!("{original}{LOCAL_NOTE}");
+    ui.click("doc.source")?;
+    ui.press("ctrl-end")?;
+    ui.press("up")?;
+    ui.press("ctrl-shift-down")?;
+    scenarios::expect_document(ui, &draft)?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    scenarios::enlarge_edit_preview(ui)?;
+    scenarios::prepare_recovery_refactor(ui)?;
+    if scenarios::source_tabs(ui)?.len() != 1 {
+        return Err("the refactor must have exactly one open source tab".into());
+    }
+    Ok((resource, original, draft))
+}
+
+fn run_edit_recovery(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    coverage: &mut Coverage,
+) -> ScenarioReport {
+    let started = Instant::now();
+    let directory = artifacts.join(EDIT_RECOVERY);
+    let mut evidence = Vec::new();
+    let outcome = (|| {
+        for (case, conflict) in [("normal", false), ("external", true)] {
+            let sandbox = directory.join(case);
+            let state = sandbox.join("state");
+            let marker = sandbox.join(EDIT_PAUSE);
+            let library = sandbox.join("fixtures/workspace/greeter/src/lib.rs");
+            let tests = sandbox.join("fixtures/workspace/greeter/tests/greeting.rs");
+            let mut app = launch_shared_app(server, setup, &sandbox, EDIT_RECOVERY)?;
+            let lib_before = io(fs::read_to_string(&library), "read the original library")?;
+            let tests_before = io(fs::read_to_string(&tests), "read the original tests")?;
+            let mut captured = Vec::new();
+            let (resource, original, draft) =
+                instance(&mut app, &sandbox, "first", &mut captured, coverage, |ui| {
+                    let (resource, original, draft) = prepare_interrupted_edit(ui)?;
+                    if !conflict {
+                        ui.checkpoint("edit-preview")?;
+                    }
+                    scenarios::start_workspace_refactor(ui)?;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !marker.is_file() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    expect_file(&marker, tests.to_str().unwrap())?;
+                    expect_file(&library, &lib_before.replace("greeting(", "salutation("))?;
+                    expect_file(&tests, &tests_before)?;
+                    expect_file(Path::new(&resource), &original)?;
+                    ui.click("doc.source")?;
+                    scenarios::expect_document(ui, &draft)?;
+                    if !conflict {
+                        ui.checkpoint("first-disk-write")?;
+                    }
+                    Ok((resource, original, draft))
+                })?;
+            crash(&mut app, &sandbox, "first", &mut captured)?;
+            if conflict {
+                io(
+                    fs::write(&library, NEWER_LIBRARY),
+                    "change the interrupted library",
+                )?;
+            }
+            let expected = if conflict { NEWER_LIBRARY } else { &lib_before };
+            let mut app = App::launch(server, setup, &state, &sandbox, "second")?;
+            instance(
+                &mut app,
+                &sandbox,
+                "second",
+                &mut captured,
+                coverage,
+                |ui| {
+                    expect_file(&library, expected)?;
+                    expect_file(&tests, &tests_before)?;
+                    expect_file(Path::new(&resource), &original)?;
+                    scenarios::restore_recovered_source(
+                        ui,
+                        &resource,
+                        scenarios::RECOVERY_RESTORE,
+                        &draft,
+                        "Modified",
+                    )?;
+                    ui.click(BOTTOM_OUTPUT)?;
+                    let outcome = if conflict {
+                        "Workspace edit recovery conflict"
+                    } else {
+                        "Recovered interrupted workspace edit"
+                    };
+                    ui.expect_output_contains(outcome)?;
+                    ui.expect_trace(0, &[("workspace_edit.recovery", outcome)])?;
+                    if conflict {
+                        let original = conflict_original(&state)?;
+                        if original != lib_before {
+                            return Err(
+                                "the retained original differs from the pre-edit library".into()
+                            );
+                        }
+                        io(
+                            fs::write(
+                                sandbox.join("retained-original.json"),
+                                serde_json::json!({
+                                    "path": library,
+                                    "original": original,
+                                    "current": expected,
+                                })
+                                .to_string(),
+                            ),
+                            "record the retained original",
+                        )?;
+                    }
+                    ui.checkpoint(if conflict { "conflict" } else { "rolled-back" })?;
+                    ui.press("ctrl-s")?;
+                    ui.expect_text("doc.save-state", "Saved")?;
+                    expect_recovered(&state, &[])
+                },
+            )?;
+            crash(&mut app, &sandbox, "second", &mut captured)?;
+            let mut app = App::launch(server, setup, &state, &sandbox, "third")?;
+            instance(&mut app, &sandbox, "third", &mut captured, coverage, |ui| {
+                ui.expect_absent(scenarios::RECOVERY_RESTORE)?;
+                expect_file(&library, expected)?;
+                expect_file(&tests, &tests_before)?;
+                expect_file(Path::new(&resource), &draft)?;
+                ui.expect_no_trace(0, "workspace_edit.recovery")?;
+                if !conflict {
+                    ui.checkpoint("second-restart")?;
+                }
+                Ok(())
+            })?;
+            if conflict {
+                captured.push("retained-original.json".into());
+            }
+            for file in captured {
+                let name = format!("{case}-{file}");
+                io(
+                    fs::rename(sandbox.join(file), directory.join(&name)),
+                    "keep restart evidence",
+                )?;
+                evidence.push(name);
+            }
+        }
+        Ok(())
+    })();
+    finish(
+        EDIT_RECOVERY,
+        EDIT_RECOVERY_PROVES,
+        started,
+        outcome,
+        evidence,
+        &directory,
+    )
+}
+
+fn conflict_original(state: &Path) -> Outcome<String> {
+    for entry in io(fs::read_dir(state), "read the workspace edit state")? {
+        let entry = io(entry, "read the workspace edit directory entry")?;
+        let path = entry.path();
+        if path.join("archived.json").is_file() {
+            let data = io(
+                fs::read(path.join("originals.json")),
+                "read the retained originals",
+            )?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+            return value["originals"][0]["text"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "the conflicted original was missing from the journal".into());
+        }
+    }
+    Err("no archived workspace edit found".into())
 }
 
 const RECOVERY: &str = "recovery-after-forced-termination";
@@ -1976,6 +2235,9 @@ fn run_negative_controls(
             ));
         }
     }
+    if wanted(EDIT_RECOVERY) {
+        reports.push(edit_recovery_control(server, setup, artifacts));
+    }
     for (name, fault, control) in [
         (
             "dropped-pointer-restoring-recovered-text",
@@ -2155,6 +2417,51 @@ fn source_control(
         name,
         fault: format!("{fault:?}"),
         scenario,
+        detected,
+        failure,
+    }
+}
+
+/// Drops only the Apply click after the keyboard opens the refactoring preview.
+fn edit_recovery_control(server: &XServer, setup: &Setup, artifacts: &Path) -> ControlReport {
+    let name = scenarios::DROPPED_EDIT_RECOVERY;
+    let directory = artifacts.join("negative-controls").join(name);
+    let fault = Fault::DropPointer;
+    let result = (|| {
+        let mut app = launch_shared_app(server, setup, &directory, EDIT_RECOVERY)?;
+        {
+            let mut ui = Ui::new(&mut app);
+            prepare_interrupted_edit(&mut ui)?;
+            ui.visible(scenarios::EDIT_APPLY)?;
+        }
+        let failure = {
+            let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
+            scenarios::start_workspace_refactor(&mut Ui::new(&mut broken))
+        };
+        let failure = match failure {
+            Err(reason) if !reason.contains("trace has no `ui.activate") => return Err(reason),
+            failure => failure,
+        };
+        Ui::new(&mut app).expect_present(scenarios::EDIT_APPLY)?;
+        if directory.join(EDIT_PAUSE).exists() {
+            return Err("the refactor reached the disk despite the dropped click".into());
+        }
+        app.screenshot("after")?;
+        Ok::<_, String>(failure)
+    })();
+    let (detected, failure) = match result {
+        Ok(Err(reason)) => (true, Some(reason)),
+        Ok(Ok(())) => (false, None),
+        Err(reason) => (false, Some(reason)),
+    };
+    println!(
+        "  {} negative control {name}",
+        if detected { "PASS" } else { "FAIL" }
+    );
+    ControlReport {
+        name,
+        fault: format!("{fault:?}"),
+        scenario: EDIT_RECOVERY,
         detected,
         failure,
     }

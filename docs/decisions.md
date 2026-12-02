@@ -790,6 +790,14 @@ and retain the server's completion payload in `serde_json` for the resolve
 request. The editor applies the insertion and import edits through the
 existing workspace edit transaction, so they share one undo step.
 
+Workspace edit recovery uses the existing owner-only, atomic JSON state
+store and session locks. The journal reuses SHA-256 and the staged
+`DocumentFile` writes to identify the transaction's published files and
+preserve originals when a path changes externally. Drafts pass through the
+existing unsaved-document recovery writer. The native scenario uses the
+existing scripted language server and XTEST harness to interrupt the real
+workbench between writes. No new library is required.
+
 ## Rust formatting
 
 Reuse the installed **rust-analyzer** and **rustfmt** through the existing

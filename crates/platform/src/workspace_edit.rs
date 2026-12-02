@@ -4,7 +4,11 @@ use std::{
     collections::HashSet,
     fs::File,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -14,6 +18,8 @@ use crate::{
     CommandContext, DocumentId, Inbox, NativeValue, Shell, TextPoint, ViewEvent,
     document_file::{DocumentFile, FileError, FileIdentity},
     document_session::DocumentSession,
+    recovery::{self, Live},
+    workspace_recovery::{Journal, Location, MAX_PATHS, Original, Pending},
 };
 
 /// The file and reason for a refused edit, including any failed restoration.
@@ -354,12 +360,12 @@ impl FileChange<Baseline> {
         shell: &mut Shell,
     ) {
         if let Baseline::Open(open) = &mut self.baseline {
-            let image = if forward {
-                self.after.as_ref().or(moved_text).or(self.before.as_ref())
-            } else {
-                self.before.as_ref()
-            };
-            let text = image.expect("open documents retain their text").text();
+            let text = open_text(
+                self.before.as_ref(),
+                self.after.as_ref(),
+                forward,
+                moved_text,
+            );
             let cursor = if forward { self.cursor } else { None };
             open.session
                 .replace(open.revision, Rope::from_str(text), cursor)
@@ -367,7 +373,7 @@ impl FileChange<Baseline> {
             if let Some(resource) = &open.resource {
                 let path = open.path(&self.path, !forward);
                 let file = published
-                    .0
+                    .files
                     .iter()
                     .find(|(target, _)| target == path)
                     .expect("open resource has a disk change")
@@ -378,12 +384,27 @@ impl FileChange<Baseline> {
                     open.document,
                     path,
                     !(forward && resource.destination.is_none()),
+                    published.resource_sequence,
                 );
                 open.saved = open.session.baseline().load(Ordering::Acquire);
             }
             open.revision = open.session.revision();
         }
     }
+}
+
+fn open_text<'a>(
+    before: Option<&'a FileImage>,
+    after: Option<&'a FileImage>,
+    forward: bool,
+    moved: Option<&'a FileImage>,
+) -> &'a str {
+    let image = if forward {
+        after.or(moved).or(before)
+    } else {
+        before
+    };
+    image.expect("open documents retain their text").text()
 }
 
 impl Open {
@@ -410,18 +431,117 @@ impl FileChange<Disk> {
         .map_err(|error| EditError::at(&self.path, error))
     }
 
-    fn write(&mut self, forward: bool) -> Result<Option<tempfile::NamedTempFile>, EditError> {
+    fn original(&self, remaining: &mut usize) -> Result<Original, EditError> {
+        let text = self.baseline.file.as_ref().map(|(file, _)| file.text());
+        let cost = self.path.as_os_str().len() + text.as_ref().map_or(0, |text| text.len()) + 256;
+        *remaining = remaining.checked_sub(cost).ok_or_else(|| {
+            EditError::at(
+                &self.path,
+                "workspace edit exceeds the crash recovery limit",
+            )
+        })?;
+        #[cfg(unix)]
+        let mode = self
+            .baseline
+            .file
+            .as_ref()
+            .map(|(_, file)| {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.metadata()
+                    .map(|metadata| metadata.permissions().mode())
+            })
+            .transpose()
+            .map_err(|error| EditError::at(&self.path, error))?;
+        #[cfg(not(unix))]
+        let mode = None;
+        Ok(Original {
+            path: self.path.clone(),
+            parent: self.baseline.parent,
+            text: text.map(|text| text.to_string()),
+            mode,
+        })
+    }
+
+    fn write(
+        &mut self,
+        forward: bool,
+        mut journal: Option<&mut Journal>,
+    ) -> Result<Option<tempfile::NamedTempFile>, EditError> {
         let Disk {
             file: current,
             parent,
         } = &mut self.baseline;
         check_parent(&self.path, *parent)?;
-        let backup = current
+        let stage = journal
+            .as_mut()
+            .map(|journal| journal.stage_directory(&self.path, *parent))
+            .transpose()
+            .map_err(|error| EditError::at(&self.path, error))?;
+        let original = current
             .as_ref()
-            .map(|(file, _)| file.workspace_backup())
+            .map(|(file, _)| match &stage {
+                Some(directory) => file.workspace_backup_in(directory),
+                None => file.workspace_backup(),
+            })
             .transpose()
             .map_err(|error| EditError::at(&self.path, error))?;
         let to = if forward { &self.after } else { &self.before };
+        if let Some((journal, stage)) = journal.zip(stage) {
+            let temporary = to
+                .as_ref()
+                .map(|image| {
+                    if image.text.len() > recovery::MAX_RECOVERY_BYTES {
+                        return Err(FileError::TooLarge(recovery::MAX_RECOVERY_BYTES as u64));
+                    }
+                    let source = current
+                        .as_ref()
+                        .map(|(_, file)| file.as_ref())
+                        .or(image.source.as_deref());
+                    DocumentFile::workspace_stage_in(&stage, image.text(), source)
+                })
+                .transpose()
+                .map_err(|error| EditError::at(&self.path, error))?;
+            let slot = if to.is_none() && current.is_some() {
+                Some(
+                    tempfile::NamedTempFile::new_in(&stage)
+                        .map_err(|error| EditError::at(&self.path, error))?,
+                )
+            } else {
+                None
+            };
+            journal
+                .intent(
+                    original.as_ref(),
+                    temporary
+                        .as_ref()
+                        .zip(to.as_ref())
+                        .map(|(file, image)| (file, image.text())),
+                    slot.as_ref()
+                        .zip(current.as_ref())
+                        .map(|(path, (document, file))| (path, file.as_ref(), document.text())),
+                )
+                .map_err(|error| EditError::at(&self.path, error))?;
+            if let Some((temporary, image)) = temporary.zip(to.as_ref()) {
+                let (file, held) = DocumentFile::workspace_publish(
+                    &self.path,
+                    image.text.clone(),
+                    self.limit,
+                    current.as_ref().map(|(file, _)| file),
+                    temporary,
+                )
+                .map_err(|error| EditError::at(&self.path, error))?;
+                *current = Some((file, held));
+            } else if let Some((slot, (file, _))) = slot.zip(current.as_ref()) {
+                let slot = slot
+                    .into_temp_path()
+                    .keep()
+                    .map_err(|error| EditError::at(&self.path, error))?;
+                file.workspace_move_out(&slot)
+                    .map_err(|error| EditError::at(&self.path, error))?;
+                *current = None;
+            }
+            return Ok(original);
+        }
         match (current.as_mut(), to) {
             (Some((file, held)), Some(image)) => file
                 .workspace_save(image.text.clone())
@@ -437,7 +557,12 @@ impl FileChange<Disk> {
             (None, None) => Ok(()),
         }
         .map_err(|error| EditError::at(&self.path, error))?;
-        Ok(backup)
+        Ok(original)
+    }
+
+    fn sync_parent(&self) -> Result<(), EditError> {
+        crate::state::sync_directory(self.path.parent().expect("workspace path has a parent"))
+            .map_err(|error| EditError::at(&self.path, error))
     }
 
     fn restore(
@@ -606,17 +731,20 @@ impl WorkspaceEdit {
             return Ok(0);
         }
         self.check_shell(shell, forward)?;
+        self.check_recovery_capacity(shell)?;
+        let resource_sequence = shell.next_resource_sequence();
         let job = DiskJob {
             changes: self.disk_changes(),
             forward,
             lease: Arc::new(()),
-            #[cfg(feature = "test-support")]
+            resource_sequence,
+            recovery: self.recovery(shell, forward, resource_sequence),
             before_write: None,
         };
         let completed = job.run(before_write, |published| {
             self.commit_buffers(shell, forward, &published)
         });
-        self.finish(completed)
+        self.finish(completed, shell)
     }
 
     /// Whether this edit includes changes requiring disk I/O.
@@ -628,6 +756,7 @@ impl WorkspaceEdit {
     pub fn prepare(&self, shell: &mut Shell, forward: bool) -> Result<DiskJob, EditError> {
         self.check_execution()?;
         self.check_shell(shell, forward)?;
+        self.check_recovery_capacity(shell)?;
         let changes = self.disk_changes();
         let path = changes
             .first()
@@ -654,11 +783,13 @@ impl WorkspaceEdit {
         let lease = shell
             .reserve_edit(targets)
             .ok_or_else(|| EditError::at(path, "another workspace edit is running"))?;
+        let resource_sequence = shell.next_resource_sequence();
         Ok(DiskJob {
             changes,
             forward,
             lease,
-            #[cfg(feature = "test-support")]
+            resource_sequence,
+            recovery: self.recovery(shell, forward, resource_sequence),
             before_write: shell.edit_write_hook.clone(),
         })
     }
@@ -678,26 +809,47 @@ impl WorkspaceEdit {
         let moved_text: Vec<_> = self
             .changes
             .iter()
-            .map(|change| {
-                let Baseline::Open(open) = &change.baseline else {
-                    return None;
-                };
-                let destination = open.resource.as_ref()?.destination.as_ref()?;
-                self.changes
-                    .iter()
-                    .find(|target| &target.path == destination)?
-                    .after
-                    .clone()
-            })
+            .map(|change| self.moved_text(change).cloned())
             .collect();
-        for (change, image) in self.changes.iter_mut().zip(moved_text) {
-            change.replace_open(forward, image.as_ref(), published, shell);
+        let commit = published
+            .commit
+            .as_ref()
+            .map_or(Ok(()), |commit| commit.save());
+        if commit.is_ok() || published.commit.as_ref().is_some_and(Commit::published) {
+            for (change, image) in self.changes.iter_mut().zip(moved_text) {
+                change.replace_open(forward, image.as_ref(), published, shell);
+            }
         }
-        Ok(())
+        commit
+    }
+
+    fn moved_text(&self, change: &FileChange<Baseline>) -> Option<&FileImage> {
+        let Baseline::Open(open) = &change.baseline else {
+            return None;
+        };
+        let destination = open.resource.as_ref()?.destination.as_ref()?;
+        self.changes
+            .iter()
+            .find(|target| &target.path == destination)?
+            .after
+            .as_ref()
     }
 
     /// Takes back the worker's baselines and releases the reservation.
-    pub fn finish(&mut self, result: DiskCompletion) -> Result<usize, EditError> {
+    pub fn finish(
+        &mut self,
+        result: DiskCompletion,
+        shell: &mut Shell,
+    ) -> Result<usize, EditError> {
+        if let Some(journal) = result.journal {
+            if result.unresolved {
+                shell.unresolved_edits.push(journal);
+            } else {
+                shell
+                    .recovered_edits
+                    .push(Pending::new(journal, result.drafts));
+            }
+        }
         let targets = self
             .changes
             .iter_mut()
@@ -709,6 +861,112 @@ impl WorkspaceEdit {
         result.result?;
         self.applied = result.forward;
         Ok(self.len())
+    }
+
+    fn check_recovery_capacity(&self, shell: &Shell) -> Result<(), EditError> {
+        if !self.has_disk_changes() {
+            return Ok(());
+        }
+        let label = Path::new("workspace edit");
+        if let Some(error) = &shell.edit_recovery_error {
+            return Err(EditError::at(
+                label,
+                format!("crash recovery is unavailable: {error}"),
+            ));
+        }
+        if shell
+            .recovered_edits
+            .iter()
+            .filter(|edit| !edit.done())
+            .count()
+            + shell.unresolved_edits.len()
+            >= 8
+        {
+            return Err(EditError::at(label, "too many outstanding recovery writes"));
+        }
+        Ok(())
+    }
+
+    fn recovery(&self, shell: &Shell, forward: bool, resource_sequence: u64) -> Option<EditDrafts> {
+        let location = shell.edit_recovery.clone()?;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for change in &self.changes {
+            let Baseline::Open(open) = &change.baseline else {
+                continue;
+            };
+            let document = shell
+                .document(open.document)
+                .expect("checked document is open");
+            let live = |resource, opened_paths, unsaved, clean, resource_sequence| Live {
+                document: document.id,
+                resource_sequence,
+                kind: document.kind.as_str().to_owned(),
+                resource,
+                opened_paths,
+                unsaved,
+                clean,
+            };
+            let paths = || {
+                document
+                    .opened_paths()
+                    .filter_map(|path| path.to_str().map(str::to_owned))
+                    .collect()
+            };
+            let prior = open.session.workspace_draft(open.session.text(), false);
+            let clean = !open.session.removed_by_edit() && prior.text == prior.saved;
+            before.push(live(
+                document.resource.clone(),
+                paths(),
+                prior,
+                clean,
+                document.resource_sequence,
+            ));
+            let target = open.resource.as_ref().map(|resource| {
+                let path = open.path(&change.path, !forward);
+                let exists = !forward || resource.destination.is_some();
+                (
+                    Shell::workspace_resource_key(document.id, path, exists),
+                    exists.then_some(path),
+                )
+            });
+            let (resource, aliases) = target.map_or_else(
+                || (document.resource.clone(), paths()),
+                |(key, path)| {
+                    let aliases = if path == document.backing_file() {
+                        paths()
+                    } else {
+                        Vec::new()
+                    };
+                    (key, aliases)
+                },
+            );
+            let text = open_text(
+                change.before.as_ref(),
+                change.after.as_ref(),
+                forward,
+                self.moved_text(change),
+            );
+            let projected = open
+                .session
+                .workspace_draft(Rope::from_str(text), open.resource.is_some());
+            let backed = match &open.resource {
+                Some(change) => !forward || change.destination.is_some(),
+                None => !open.session.removed_by_edit(),
+            };
+            let clean = backed && projected.text == projected.saved;
+            let sequence = if open.resource.is_some() {
+                resource_sequence
+            } else {
+                document.resource_sequence
+            };
+            after.push(live(resource, aliases, projected, clean, sequence));
+        }
+        Some(EditDrafts {
+            location,
+            before,
+            after,
+        })
     }
 
     fn disk_changes(&self) -> Vec<FileChange<Disk>> {
@@ -753,10 +1011,8 @@ impl WorkspaceEdit {
     }
 }
 
-#[cfg(feature = "test-support")]
 pub(crate) type WriteHook = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 
-#[cfg(feature = "test-support")]
 impl Shell {
     /// Installs a deterministic gate before each workspace disk write in tests.
     pub fn before_workspace_write(
@@ -772,12 +1028,43 @@ pub struct DiskJob {
     changes: Vec<FileChange<Disk>>,
     forward: bool,
     lease: Arc<()>,
-    #[cfg(feature = "test-support")]
+    resource_sequence: u64,
+    recovery: Option<EditDrafts>,
     before_write: Option<WriteHook>,
 }
 
 /// The final published files handed to the UI after the worker checks them.
-pub struct PublishedFiles(Vec<(PathBuf, Option<DocumentFile>)>);
+pub struct PublishedFiles {
+    files: Vec<(PathBuf, Option<DocumentFile>)>,
+    resource_sequence: u64,
+    commit: Option<Commit>,
+}
+
+struct EditDrafts {
+    location: Location,
+    before: Vec<Live>,
+    after: Vec<Live>,
+}
+
+// Only the marker is written in the UI turn. The worker already flushed the
+// projected buffers, and no editor event can run between the check and replace.
+struct Commit {
+    path: PathBuf,
+    published: Arc<AtomicBool>,
+}
+
+impl Commit {
+    fn save(&self) -> Result<(), EditError> {
+        crate::StateStore::new(&self.path)
+            .save_observed(&true, || self.published.store(true, Ordering::Release))
+            .map_err(|error| EditError::at(&self.path, error))?;
+        Ok(())
+    }
+
+    fn published(&self) -> bool {
+        self.published.load(Ordering::Acquire)
+    }
+}
 
 /// Result of a disk job, including the baselines after commit or rollback.
 pub struct DiskCompletion {
@@ -786,6 +1073,9 @@ pub struct DiskCompletion {
     _lease: Arc<()>,
     result: Result<(), EditError>,
     restoration_failure: Option<(PathBuf, String)>,
+    drafts: Vec<DocumentId>,
+    unresolved: bool,
+    journal: Option<Journal>,
 }
 
 impl DiskJob {
@@ -802,11 +1092,9 @@ impl DiskJob {
         thread::Builder::new()
             .name("workspace-edit".into())
             .spawn(move || {
-                #[cfg(feature = "test-support")]
                 let before_write = self.before_write.clone();
                 let completed = self.run(
                     |_path| {
-                        #[cfg(feature = "test-support")]
                         if let Some(hook) = &before_write {
                             hook(_path).map_err(|error| EditError::at(_path, error))?;
                         }
@@ -835,13 +1123,69 @@ impl DiskJob {
         ready: impl FnOnce(PublishedFiles) -> Result<(), EditError>,
     ) -> DiskCompletion {
         let mut backups = Vec::with_capacity(self.changes.len());
+        let mut journal = None;
+        let mut draft_ids = Vec::new();
+        let committed = Arc::new(AtomicBool::new(false));
         let result = (|| {
             for change in &self.changes {
                 change.check_disk()?;
             }
-            for change in &mut self.changes {
+            if let Some(EditDrafts {
+                location,
+                before,
+                after,
+            }) = self.recovery.take()
+                && let Some(first) = self.changes.first()
+            {
+                let draft_bytes = before
+                    .iter()
+                    .chain(&after)
+                    .map(|draft| {
+                        recovery::live_cost(
+                            &draft.kind,
+                            &draft.resource,
+                            if draft.clean {
+                                0
+                            } else {
+                                draft.unsaved.text.len()
+                            },
+                        ) + recovery::aliases_cost(&draft.opened_paths)
+                    })
+                    .fold(0usize, usize::saturating_add);
+                let mut remaining = recovery::MAX_RECOVERY_BYTES
+                    .checked_sub(draft_bytes)
+                    .filter(|_| self.changes.len() <= MAX_PATHS)
+                    .ok_or_else(|| {
+                        EditError::at(
+                            &first.path,
+                            "workspace edit exceeds the crash recovery limit",
+                        )
+                    })?;
+                let originals = self
+                    .changes
+                    .iter()
+                    .map(|change| change.original(&mut remaining))
+                    .collect::<Result<_, _>>()?;
+                draft_ids.extend(after.iter().map(|draft| draft.document));
+                journal = Some(
+                    Journal::create(
+                        &location,
+                        originals,
+                        before.iter().map(Live::stored).collect(),
+                        after.iter().map(Live::stored).collect(),
+                    )
+                    .map_err(|error| EditError::at(&first.path, error))?,
+                );
+            }
+            for (index, change) in self.changes.iter_mut().enumerate() {
                 before_write(&change.path)?;
-                backups.push(change.write(self.forward)?);
+                backups.push(change.write(self.forward, journal.as_mut())?);
+                if let Some(journal) = &journal {
+                    change.sync_parent()?;
+                    journal
+                        .sync_stage(index)
+                        .map_err(|error| EditError::at(&change.path, error))?;
+                }
             }
             for change in &self.changes {
                 change.check_disk()?;
@@ -856,13 +1200,48 @@ impl DiskJob {
                     )
                 })
                 .collect();
-            ready(PublishedFiles(published))
+            ready(PublishedFiles {
+                files: published,
+                resource_sequence: self.resource_sequence,
+                commit: journal.as_ref().map(|journal| Commit {
+                    path: journal.commit_path(),
+                    published: Arc::clone(&committed),
+                }),
+            })?;
+            if journal.is_some() && !committed.load(Ordering::Acquire) {
+                return Err(EditError::at(
+                    Path::new("workspace edit"),
+                    "the commit was not recorded",
+                ));
+            }
+            Ok(())
         })();
         let mut restoration_failure = None;
         let result = result.map_err(|mut error| {
+            if committed.load(Ordering::Acquire) {
+                restoration_failure = Some((error.path.clone(), error.reason.clone()));
+                return error;
+            }
             let written = backups.len();
-            for (done, backup) in self.changes[..written].iter_mut().zip(backups).rev() {
-                if let Err(restore) = done.restore(self.forward, backup) {
+            for (index, (done, original)) in self.changes[..written]
+                .iter_mut()
+                .zip(backups.drain(..))
+                .enumerate()
+                .rev()
+            {
+                let restored = done.restore(self.forward, original).and_then(|()| {
+                    if let Some(journal) = journal.as_mut() {
+                        done.sync_parent()?;
+                        journal
+                            .sync_stage(index)
+                            .map_err(|error| EditError::at(&done.path, error))?;
+                        journal
+                            .restored(index)
+                            .map_err(|error| EditError::at(&done.path, error))?;
+                    }
+                    Ok(())
+                });
+                if let Err(restore) = restored {
                     error
                         .reason
                         .push_str(&format!("\nCould not restore {restore}"));
@@ -871,12 +1250,16 @@ impl DiskJob {
             }
             error
         });
+        let unresolved = restoration_failure.is_some() && !committed.load(Ordering::Acquire);
         DiskCompletion {
             changes: self.changes,
             forward: self.forward,
             _lease: self.lease,
             result,
             restoration_failure,
+            drafts: draft_ids,
+            unresolved,
+            journal,
         }
     }
 }

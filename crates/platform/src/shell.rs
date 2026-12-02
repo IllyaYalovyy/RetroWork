@@ -79,6 +79,7 @@ pub struct Document {
     pub kind: DocumentKind,
     /// The lookup and persistence key. A detached draft uses a key of its own.
     pub resource: String,
+    pub(crate) resource_sequence: u64,
     pub title: String,
     pub provider: Rc<dyn ViewProvider>,
     pub owner: ModuleId,
@@ -326,9 +327,13 @@ pub struct Shell {
     resource_changes: BTreeMap<DocumentId, ResourceChange>,
     edit_files: Vec<(PathBuf, Option<FileIdentity>)>,
     edit_lease: Weak<()>,
-    #[cfg(feature = "test-support")]
+    pub(crate) unresolved_edits: Vec<crate::workspace_recovery::Journal>,
+    pub(crate) recovered_edits: Vec<crate::workspace_recovery::Pending>,
+    pub(crate) edit_recovery: Option<crate::workspace_recovery::Location>,
+    pub(crate) edit_recovery_error: Option<String>,
     pub(crate) edit_write_hook: Option<crate::workspace_edit::WriteHook>,
     next_document_id: u64,
+    resource_sequence: u64,
     documents: Vec<Document>,
     active_document: Option<usize>,
     active_views: BTreeMap<ViewLocation, ViewId>,
@@ -357,9 +362,13 @@ impl Default for Shell {
             resource_changes: BTreeMap::new(),
             edit_files: Vec::new(),
             edit_lease: Weak::new(),
-            #[cfg(feature = "test-support")]
+            unresolved_edits: Vec::new(),
+            recovered_edits: Vec::new(),
+            edit_recovery: None,
+            edit_recovery_error: None,
             edit_write_hook: None,
             next_document_id: 0,
+            resource_sequence: 0,
             documents: Vec::new(),
             active_document: None,
             active_views: BTreeMap::new(),
@@ -564,11 +573,13 @@ impl Shell {
         }
         self.resource_changes.remove(&change.document);
         if succeeded {
+            let sequence = self.next_resource_sequence();
             self.set_document_resource(
                 change.document,
                 change.resource,
                 change.title,
                 change.backing_file,
+                sequence,
             );
         }
     }
@@ -578,19 +589,36 @@ impl Shell {
         self.resource_changes.get(&id)?.backing_file.as_deref()
     }
 
-    pub(crate) fn publish_document_resource(&mut self, id: DocumentId, path: &Path, exists: bool) {
-        let resource = path.to_string_lossy().into_owned();
-        let title = path.file_name().map_or_else(
-            || resource.clone(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let backing_file = exists.then(|| path.to_owned());
-        let resource = if exists {
-            resource
+    pub(crate) fn workspace_resource_key(id: DocumentId, path: &Path, exists: bool) -> String {
+        if exists {
+            path.to_string_lossy().into_owned()
         } else {
-            format!("{DETACHED_RESOURCE_PREFIX}{}:{resource}", id.0)
-        };
-        self.set_document_resource(id, resource, title, backing_file);
+            format!("{DETACHED_RESOURCE_PREFIX}{}:{}", id.0, path.display())
+        }
+    }
+
+    /// Reserves the order of a path assignment within this workbench session.
+    /// Workspace edits reserve their paths before persisting the projected assignments.
+    pub(crate) fn next_resource_sequence(&mut self) -> u64 {
+        self.resource_sequence += 1;
+        self.resource_sequence
+    }
+
+    pub(crate) fn publish_document_resource(
+        &mut self,
+        id: DocumentId,
+        path: &Path,
+        exists: bool,
+        sequence: u64,
+    ) {
+        let title = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let backing_file = exists.then(|| path.to_owned());
+        let resource = Self::workspace_resource_key(id, path, exists);
+        self.set_document_resource(id, resource, title, backing_file, sequence);
     }
 
     fn set_document_resource(
@@ -599,9 +627,11 @@ impl Shell {
         resource: String,
         title: String,
         backing_file: Option<PathBuf>,
+        sequence: u64,
     ) {
         if let Some(index) = self.document_index(id) {
             self.documents[index].resource = resource;
+            self.documents[index].resource_sequence = sequence;
             self.documents[index].title = title;
             if self.documents[index].backing_file != backing_file {
                 self.documents[index].opened_paths.clear();
@@ -929,6 +959,7 @@ impl Shell {
     pub(crate) fn push_document(&mut self, mut document: Document) -> usize {
         self.next_document_id += 1;
         document.id = DocumentId(self.next_document_id);
+        document.resource_sequence = self.next_resource_sequence();
         self.trace.record(
             "document.opened",
             format!("{}:{}", document.kind, document.resource),
@@ -1167,6 +1198,7 @@ mod tests {
         for resource in resources {
             shell.push_document(Document {
                 id: DocumentId(0),
+                resource_sequence: 0,
                 kind: DocumentKind::literal("test.doc"),
                 resource: (*resource).to_owned(),
                 title: (*resource).to_owned(),

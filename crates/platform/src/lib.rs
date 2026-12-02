@@ -69,6 +69,7 @@ pub mod state;
 pub mod task;
 pub mod text_search;
 pub mod workspace_edit;
+mod workspace_recovery;
 
 pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
 pub use command::{Choice, CommandContext, CommandDefinition, CommandError, CommandSpec};

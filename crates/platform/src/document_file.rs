@@ -65,7 +65,7 @@ pub fn identity(path: &Path) -> PathBuf {
 }
 
 /// Identifies one existing file independently of how its name is spelled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct FileIdentity {
     volume: u64,
     index: u64,
@@ -558,22 +558,48 @@ impl DocumentFile {
         if Self::new_path(path)? != path {
             return Err(FileError::Conflict);
         }
+        let temporary = Self::workspace_stage(path, &text, source)?;
+        Self::workspace_publish(path, text, limit, None, temporary)
+    }
+
+    /// Prepares a flushed file in the destination directory before publication.
+    pub(crate) fn workspace_stage(
+        path: &Path,
+        text: &str,
+        source: Option<&File>,
+    ) -> Result<tempfile::NamedTempFile, FileError> {
         let directory = path.parent().expect("a resolved file has a parent");
-        let temporary = if let Some(source) = source {
-            stage(directory, &text, source, &source.metadata()?)?
+        Self::workspace_stage_in(directory, text, source)
+    }
+
+    /// Flushes a staged workspace file in a transaction-owned directory.
+    pub(crate) fn workspace_stage_in(
+        directory: &Path,
+        text: &str,
+        source: Option<&File>,
+    ) -> Result<tempfile::NamedTempFile, FileError> {
+        if let Some(source) = source {
+            Ok(stage(directory, text, source, &source.metadata()?)?)
         } else {
             let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
             temporary.write_all(text.as_bytes())?;
             temporary.as_file().sync_all()?;
-            temporary
-        };
-        Self::workspace_publish(path, text, limit, None, temporary)
+            Ok(temporary)
+        }
     }
 
     /// Holds a flushed copy ready for rollback before replacing or deleting this file.
     pub(crate) fn workspace_backup(&self) -> Result<tempfile::NamedTempFile, FileError> {
-        let (source, metadata) = self.workspace_current()?;
         let directory = self.path.parent().expect("a resolved file has a parent");
+        self.workspace_backup_in(directory)
+    }
+
+    /// Holds a checked backup inside the transaction's staging directory.
+    pub(crate) fn workspace_backup_in(
+        &self,
+        directory: &Path,
+    ) -> Result<tempfile::NamedTempFile, FileError> {
+        let (source, metadata) = self.workspace_current()?;
         stage(directory, &self.text, &source, &metadata)
     }
 
@@ -605,6 +631,23 @@ impl DocumentFile {
             identity: descriptor_identity(&published),
         };
         Ok((file, Arc::new(published)))
+    }
+
+    /// Moves the checked file into the edit's private staging slot.
+    pub(crate) fn workspace_move_out(&self, slot: &Path) -> Result<(), FileError> {
+        let _current = self.workspace_current()?;
+        fs::rename(&self.path, slot)?;
+        Ok(())
+    }
+
+    /// Restores a checked deletion from its staging directory without replacing a newer entry.
+    pub(crate) fn workspace_restore_removed(&self, path: &Path) -> Result<(), FileError> {
+        let _current = self.workspace_current()?;
+        if Self::new_path(path)? != path {
+            return Err(FileError::Conflict);
+        }
+        rename_without_replacing(&self.path, path)?;
+        Ok(())
     }
 
     /// Removes the named file after checking the workspace baseline again.

@@ -245,7 +245,17 @@ impl PlatformBuilder {
                 platform.shell.set_active_view(location, first);
             }
         }
+        let recovered_edit = self
+            .recovery
+            .as_deref()
+            .and_then(|directory| platform.recover_workspace_edits(directory));
         platform.restore_state(!self.start_empty);
+        if let Some(message) = recovered_edit {
+            platform.shell.set_status(message);
+        }
+        if let Some(directory) = &self.recovery {
+            platform.start_recovery(directory);
+        }
         if let Some(store) = platform.store.take()
             && !store.is_read_only()
         {
@@ -256,9 +266,6 @@ impl PlatformBuilder {
                     .output()
                     .append(format!("Cannot start state writer: {error}"), Tone::Error),
             }
-        }
-        if let Some(directory) = self.recovery {
-            platform.start_recovery(&directory);
         }
         platform
     }
@@ -325,7 +332,7 @@ struct Export {
 /// What reading an interrupted session's recovery file found.
 enum Adoption {
     /// Text this session now offers; the file keeps it until it is resolved.
-    Text(Vec<StoredDocument>),
+    Text(recovery::RecoveryFile),
     /// Nothing to keep; the file can go now.
     Empty,
     /// A file that cannot be read safely; it stays as it is.
@@ -674,6 +681,7 @@ impl Platform {
         )?;
         let index = self.shell.push_document(Document {
             id: DocumentId(0),
+            resource_sequence: 0,
             kind: kind.clone(),
             resource: resource.to_owned(),
             title: opened.title,
@@ -950,6 +958,7 @@ impl Platform {
         };
         let mut budget = MAX_RECOVERY_BYTES;
         let mut live = Vec::new();
+        let mut omitted = std::collections::HashSet::new();
         for document in self.shell.documents() {
             let Some(unsaved) = (document.provider.session()).and_then(|session| session.unsaved())
             else {
@@ -960,6 +969,7 @@ impl Platform {
             let cost = recovery::live_cost(kind, &document.resource, unsaved.text.len())
                 + recovery::aliases_cost(&opened_paths);
             if cost > budget {
+                omitted.insert(document.id);
                 if self.recovery.too_large.insert(document.id) {
                     self.shell.output().append(
                         format!(
@@ -975,10 +985,12 @@ impl Platform {
             budget -= cost;
             live.push(recovery::Live {
                 document: document.id,
+                resource_sequence: document.resource_sequence,
                 kind: kind.to_owned(),
                 resource: document.resource.clone(),
                 opened_paths,
                 unsaved,
+                clean: false,
             });
         }
         let mut adopted = vec![Vec::new(); self.recovery.adopted];
@@ -986,13 +998,26 @@ impl Platform {
             let fate = advance(stored, &self.shell, &live);
             adopted[stored.file].push((Arc::clone(&stored.document), fate));
         }
-        let changed = !live.is_empty()
+        self.shell.recovered_edits.retain(|edit| !edit.done());
+        let edits: Vec<_> = self
+            .shell
+            .recovered_edits
+            .iter()
+            .filter(|edit| edit.covered(&omitted))
+            .cloned()
+            .collect();
+        let changed = !edits.is_empty()
+            || !live.is_empty()
             || (adopted.iter().flatten()).any(|(_, fate)| *fate != recovery::Fate::Keep);
         if !changed && !self.recovery.written {
             return;
         }
         self.recovery.written = true;
-        writer.submit(Snapshot { live, adopted });
+        writer.submit(Snapshot {
+            live,
+            adopted,
+            edits,
+        });
         report_write_error(
             &mut self.shell,
             &mut self.recovery.last_error,
@@ -1002,6 +1027,35 @@ impl Platform {
         );
     }
 
+    /// Rolls back interrupted disk edits before opening documents and reports the outcome.
+    fn recover_workspace_edits(&mut self, directory: &Path) -> Option<String> {
+        let notices = match crate::workspace_recovery::recover(directory) {
+            Ok(notices) => notices,
+            Err(error) => vec![crate::workspace_recovery::Notice {
+                message: format!("Cannot inspect interrupted workspace edits: {error}"),
+                warning: true,
+            }],
+        };
+        let mut status = None;
+        for notice in notices {
+            self.shell
+                .trace_mut()
+                .record("workspace_edit.recovery", &notice.message);
+            self.shell.output().append(
+                &notice.message,
+                if notice.warning {
+                    Tone::Warning
+                } else {
+                    Tone::Info
+                },
+            );
+            if status.is_none() || notice.warning {
+                status = Some(notice.message);
+            }
+        }
+        status
+    }
+
     /// Takes over the recovery files of interrupted sessions in `directory`
     /// and starts writing this session's own file. A file that cannot be read
     /// safely is left untouched; a live session's file is never opened.
@@ -1009,6 +1063,7 @@ impl Platform {
         let sessions = match recovery::open(directory) {
             Ok(sessions) => sessions,
             Err(error) => {
+                self.shell.edit_recovery_error = Some(error.to_string());
                 self.shell.output().append(
                     format!(
                         "Cannot keep unsaved changes for crash recovery in {}: {error}",
@@ -1019,32 +1074,44 @@ impl Platform {
                 return;
             }
         };
+        self.shell.edit_recovery = Some(crate::workspace_recovery::Location {
+            directory: directory.to_owned(),
+            drafts: sessions.own.store.path().to_owned(),
+        });
         for problem in sessions.problems {
             self.shell.output().append(problem, Tone::Warning);
         }
-        let mut adopted = Vec::new();
+        let mut loaded = Vec::new();
         for mut session in sessions.abandoned {
             match self.adopt(&mut session) {
-                Adoption::Text(documents) => {
-                    let file = adopted.len();
-                    let documents: Vec<_> = documents.into_iter().map(Arc::new).collect();
-                    (self.recovery.stored).extend(documents.iter().map(|document| Stored {
-                        file,
-                        document: Arc::clone(document),
-                        progress: Progress::Offered,
-                    }));
-                    adopted.push((session, documents));
-                }
-                Adoption::Empty => {
-                    if let Err(error) = session.retire() {
-                        self.shell.output().append(
-                            format!("Cannot remove {}: {error}", session.store.path().display()),
-                            Tone::Warning,
-                        );
-                    }
-                }
+                Adoption::Text(file) => loaded.push((session, file)),
+                Adoption::Empty => self.retire_recovery(&session),
                 Adoption::Untouched => {}
             }
+        }
+        if let Err(error) = recovery::discard_superseded(&mut loaded) {
+            self.shell.output().append(
+                format!("Cannot prepare recovered drafts: {error}. Drafts remain on disk."),
+                Tone::Warning,
+            );
+            loaded.clear();
+        }
+        let mut adopted = Vec::new();
+        for (session, recovered) in loaded {
+            if recovered.documents.is_empty() {
+                self.retire_recovery(&session);
+                continue;
+            }
+            let file = adopted.len();
+            let documents: Vec<_> = recovered.documents.into_iter().map(Arc::new).collect();
+            self.recovery
+                .stored
+                .extend(documents.iter().map(|document| Stored {
+                    file,
+                    document: Arc::clone(document),
+                    progress: Progress::Offered,
+                }));
+            adopted.push((session, documents));
         }
         self.recovery.adopted = adopted.len();
         self.recovery.undecided = !self.recovery.stored.is_empty();
@@ -1077,13 +1144,22 @@ impl Platform {
         }
     }
 
+    fn retire_recovery(&self, session: &recovery::Owned) {
+        if let Err(error) = session.retire() {
+            self.shell.output().append(
+                format!("Cannot remove {}: {error}", session.store.path().display()),
+                Tone::Warning,
+            );
+        }
+    }
+
     /// Reads one interrupted session's file and takes over its text.
     fn adopt(&mut self, session: &mut recovery::Owned) -> Adoption {
         let path = session.store.path().display().to_string();
         match recovery::load(&mut session.store) {
             Ok(LoadOutcome::Fresh) => Adoption::Empty,
             Ok(LoadOutcome::Loaded(file)) if file.documents.is_empty() => Adoption::Empty,
-            Ok(LoadOutcome::Loaded(file)) => Adoption::Text(file.documents),
+            Ok(LoadOutcome::Loaded(file)) => Adoption::Text(file),
             Ok(LoadOutcome::Quarantined { moved_to, reason }) => {
                 self.shell.output().append(
                     format!(

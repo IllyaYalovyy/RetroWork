@@ -568,6 +568,13 @@ impl Drop for App<'_> {
     }
 }
 
+fn tool_path(prefix: &Path) -> Outcome<std::ffi::OsString> {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    text(std::env::join_paths(
+        std::iter::once(prefix.to_owned()).chain(std::env::split_paths(&inherited)),
+    ))
+}
+
 impl<'a> App<'a> {
     /// Starts the application with `state_dir` and waits until its window is
     /// drawn and has keyboard focus. `tag` names its log files.
@@ -607,12 +614,26 @@ impl<'a> App<'a> {
         evidence: &Path,
         path: &Path,
     ) -> Outcome<Self> {
-        let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let path = text(std::env::join_paths(
-            std::iter::once(path.to_owned()).chain(std::env::split_paths(&inherited)),
-        ))?;
+        let path = tool_path(path)?;
         Self::launch_configured(server, setup, state_dir, evidence, "app", |command| {
             command.env("PATH", path);
+        })
+    }
+
+    /// Starts a native test instance that pauses before the second workspace write.
+    pub fn launch_with_edit_pause(
+        server: &'a XServer,
+        setup: &Setup,
+        state_dir: &Path,
+        evidence: &Path,
+        tools: &Path,
+        marker: &Path,
+    ) -> Outcome<Self> {
+        let path = tool_path(tools)?;
+        Self::launch_configured(server, setup, state_dir, evidence, "first", |command| {
+            command
+                .env("PATH", path)
+                .env("RETROWORK_TEST_PAUSE_WORKSPACE_EDIT", marker);
         })
     }
 
@@ -702,7 +723,7 @@ impl<'a> App<'a> {
             })?;
             let (window, origin, size) =
                 poll("the application's X window", STARTUP_PATIENCE, || {
-                    find_window(server)
+                    find_window(server, child.id())
                 })?;
             Ok((automation, snapshot, window, origin, size))
         })();
@@ -834,7 +855,7 @@ impl<'a> App<'a> {
         ))?;
         self.server.sync()?;
         poll("the system chooser to paint", STARTUP_PATIENCE, || {
-            let (_, _, pixels) = self.dialog_pixels(dialog)?;
+            let (_, _, pixels) = self.drawable_pixels(dialog)?;
             let colours: std::collections::BTreeSet<_> =
                 pixels.as_chunks::<4>().0.iter().step_by(16).collect();
             Ok((colours.len() > 8).then_some(()))
@@ -859,10 +880,10 @@ impl<'a> App<'a> {
     /// A chooser that never settles is used as it is.
     fn wait_for_steady_chooser(&self, dialog: xproto::Window) -> Outcome {
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut previous = self.dialog_pixels(dialog)?.2;
+        let mut previous = self.drawable_pixels(dialog)?.2;
         while Instant::now() < deadline {
             thread::sleep(Duration::from_millis(250));
-            let current = self.dialog_pixels(dialog)?.2;
+            let current = self.drawable_pixels(dialog)?.2;
             if current == previous {
                 return Ok(());
             }
@@ -887,7 +908,7 @@ impl<'a> App<'a> {
             self.text(&self.evidence.join(path).display().to_string())?;
             // Captures of the chooser lag behind the keys, so look until the entry appears.
             let shown = poll("the typed location entry", PICKER_ENTRY_PATIENCE, || {
-                let (width, _, pixels) = self.dialog_pixels(dialog)?;
+                let (width, _, pixels) = self.drawable_pixels(dialog)?;
                 Ok((location_entry_has_focus(&pixels, width)
                     && location_entry_has_text(&pixels, width))
                 .then_some(()))
@@ -909,7 +930,7 @@ impl<'a> App<'a> {
 
     /// Saves the chooser's current drawable as evidence.
     fn save_dialog_view(&self, dialog: xproto::Window, file: &str) -> Outcome {
-        let (width, height, pixels) = self.dialog_pixels(dialog)?;
+        let (width, height, pixels) = self.drawable_pixels(dialog)?;
         text(image::save_buffer(
             self.evidence.join(file),
             &pixels,
@@ -1047,8 +1068,8 @@ impl<'a> App<'a> {
         self.server.sync()
     }
 
-    /// Reads the system chooser's drawable after it has mapped on the test display.
-    fn dialog_pixels(&self, window: xproto::Window) -> Outcome<(u16, u16, Vec<u8>)> {
+    /// Reads a mapped window's drawable from the test display.
+    fn drawable_pixels(&self, window: xproto::Window) -> Outcome<(u16, u16, Vec<u8>)> {
         let geometry = text(text(self.server.connection.get_geometry(window))?.reply())?;
         let reply = text(
             text(self.server.connection.get_image(
@@ -1063,7 +1084,7 @@ impl<'a> App<'a> {
             .reply(),
         )?;
         if reply.data.len() != usize::from(geometry.width) * usize::from(geometry.height) * 4 {
-            return Err("unsupported system chooser image format".into());
+            return Err("unsupported X window image format".into());
         }
         Ok((
             geometry.width,
@@ -1080,6 +1101,10 @@ impl<'a> App<'a> {
 
     /// Reads the window pixels from the X server.
     pub fn capture_pixels(&self) -> Outcome<(u16, u16, Vec<u8>)> {
+        // An external rootless Xwayland display has no drawable root image.
+        if self.server.kind == "external" {
+            return self.drawable_pixels(self.window);
+        }
         let geometry = text(text(self.server.connection.get_geometry(self.server.root))?.reply())?;
         let x = self.origin.0.clamp(0, i32::from(geometry.width)) as i16;
         let y = self.origin.1.clamp(0, i32::from(geometry.height)) as i16;
@@ -1216,11 +1241,40 @@ impl<'a> App<'a> {
 /// A window with its origin on the root window and its size, in device pixels.
 type PlacedWindow = (xproto::Window, (i32, i32), (u16, u16));
 
-/// The application's top-level window: the one large, mapped child of the root.
-fn find_window(server: &XServer) -> Outcome<Option<PlacedWindow>> {
+/// Finds the mapped window belonging to the spawned process.
+fn find_window(server: &XServer, pid: u32) -> Outcome<Option<PlacedWindow>> {
     let connection = &server.connection;
+    let pid_atom = text(text(connection.intern_atom(false, b"_NET_WM_PID"))?.reply())?.atom;
+    let client_list = text(text(connection.intern_atom(false, b"_NET_CLIENT_LIST"))?.reply())?.atom;
+    let managed = text(
+        text(connection.get_property(
+            false,
+            server.root,
+            client_list,
+            xproto::AtomEnum::WINDOW,
+            0,
+            1024,
+        ))?
+        .reply(),
+    )?;
     let tree = text(text(connection.query_tree(server.root))?.reply())?;
-    for child in tree.children {
+    for child in managed.value32().into_iter().flatten().chain(tree.children) {
+        let belongs_to_app = text(connection.get_property(
+            false,
+            child,
+            pid_atom,
+            xproto::AtomEnum::CARDINAL,
+            0,
+            1,
+        ))?
+        .reply()
+        .ok()
+        .is_some_and(|property| {
+            property.value32().and_then(|mut values| values.next()) == Some(pid)
+        });
+        if !belongs_to_app {
+            continue;
+        }
         let Ok(attributes) = text(connection.get_window_attributes(child))?.reply() else {
             continue;
         };

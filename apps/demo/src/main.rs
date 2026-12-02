@@ -21,7 +21,12 @@ fn main() -> ExitCode {
 
     gpui::application().run(move |cx| {
         retrowork_workbench::init(cx);
-        let platform = build_platform(&options);
+        let mut platform = build_platform(&options);
+        if options.automation_socket.is_some()
+            && let Some(marker) = std::env::var_os("RETROWORK_TEST_PAUSE_WORKSPACE_EDIT")
+        {
+            pause_workspace_edit(platform.shell_mut(), marker.into());
+        }
         let (width, height) = options.window_size;
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -58,4 +63,28 @@ fn main() -> ExitCode {
         cx.activate(true);
     });
     ExitCode::SUCCESS
+}
+
+/// Gives the native runner a stable interruption point between disk writes.
+fn pause_workspace_edit(shell: &mut retrowork_platform::Shell, marker: std::path::PathBuf) {
+    use std::{
+        io,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    let writes = AtomicUsize::new(0);
+    shell.before_workspace_write(move |path| {
+        if writes.fetch_add(1, Ordering::Relaxed) != 1 {
+            return Ok(());
+        }
+        std::fs::write(&marker, path.as_os_str().as_encoded_bytes())?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while marker.try_exists()? && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(io::Error::other(
+            "native test interrupted before the second workspace write",
+        ))
+    });
 }

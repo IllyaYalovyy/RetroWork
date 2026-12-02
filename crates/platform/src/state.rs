@@ -199,6 +199,15 @@ impl StateStore {
     /// exactly as it was; a failure syncing the directory after the rename
     /// means the new state is in place but may not survive a power loss.
     pub fn save(&self, state: &impl Serialize) -> io::Result<bool> {
+        self.save_observed(state, || {})
+    }
+
+    /// Calls `published` after replacement and before syncing the directory.
+    pub(crate) fn save_observed(
+        &self,
+        state: &impl Serialize,
+        published: impl FnOnce(),
+    ) -> io::Result<bool> {
         if self.read_only {
             return Ok(false);
         }
@@ -241,6 +250,7 @@ impl StateStore {
                 format!("state was not saved, the previous file is unchanged: {error}"),
             ));
         }
+        published();
         sync_directory(directory).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -262,7 +272,7 @@ pub(crate) fn owner_only() -> OpenOptions {
 
 /// Makes the rename durable. Directories cannot be opened for syncing on
 /// Windows, where the rename is journalled by the file system instead.
-fn sync_directory(directory: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(directory)?.sync_all()

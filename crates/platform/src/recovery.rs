@@ -42,7 +42,7 @@ const DIGEST_LEN: usize = 64;
 /// writes any byte in at most six (`\u0001`), and six allowances cover a
 /// document's layout, so everything [`MAX_RECOVERY_BYTES`] admits fits, with
 /// 1 KiB for the file's own layout.
-const MAX_FILE_BYTES: u64 = 6 * MAX_RECOVERY_BYTES as u64 + 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 6 * MAX_RECOVERY_BYTES as u64 + 1024;
 
 /// The bytes one document counts against [`MAX_RECOVERY_BYTES`].
 pub(crate) fn cost(kind: &str, resource: &str, baseline: usize, text: usize) -> usize {
@@ -97,9 +97,32 @@ pub(crate) struct StoredDocument {
     /// SHA-256 of the saved text the edits started from, in lowercase hex.
     pub baseline: String,
     pub text: String,
+    /// A version that supersedes earlier drafts but has no text to offer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
+    /// The payload was retired, but this version still orders other records.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superseded: bool,
+    /// The tab instance within the originating session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<u64>,
+    /// Orders assignments and vacancies of a resource within one session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_sequence: Option<u64>,
+    /// The session file name when a journal hands the draft off in a separate file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Orders snapshots within one tab instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
 }
 
 impl StoredDocument {
+    /// Orders versions within one tab, with a fallback for older recovery files.
+    pub(crate) fn version(&self) -> (Option<u64>, Option<u64>) {
+        (self.instance, self.revision)
+    }
+
     /// What this document counts against [`MAX_RECOVERY_BYTES`].
     pub(crate) fn cost(&self) -> usize {
         cost(
@@ -125,24 +148,30 @@ pub(crate) struct RecoveryFile {
     pub schema: u32,
     #[serde(default)]
     pub documents: Vec<StoredDocument>,
+    /// Completed edits covered by this snapshot, awaiting journal deletion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finished_edits: Vec<String>,
 }
 
 /// The unsaved edits of one open document.
 #[derive(Clone, Debug)]
 pub(crate) struct Live {
     pub document: DocumentId,
+    pub resource_sequence: u64,
     pub kind: String,
     pub resource: String,
     pub opened_paths: Vec<String>,
     pub unsaved: crate::document_session::Unsaved,
+    pub clean: bool,
 }
 
 impl Live {
     /// Identifies the text: a document's edit and baseline counters change with it.
-    fn key(&self) -> (DocumentId, &str, &[String], u64, u64) {
+    fn key(&self) -> (DocumentId, u64, &str, &[String], u64, u64) {
         let unsaved = &self.unsaved;
         (
             self.document,
+            self.resource_sequence,
             &self.resource,
             &self.opened_paths,
             unsaved.revision,
@@ -152,15 +181,31 @@ impl Live {
 
     /// The edits as stored. Copies and hashes text, so this runs on the
     /// writer thread.
-    fn stored(&self) -> StoredDocument {
+    pub(crate) fn stored(&self) -> StoredDocument {
         StoredDocument {
             kind: self.kind.clone(),
             resource: self.resource.clone(),
             keyed: true,
             opened_paths: self.opened_paths.clone(),
-            baseline: (self.unsaved.stale_baseline.clone())
-                .unwrap_or_else(|| digest(&self.unsaved.saved)),
-            text: self.unsaved.text.to_string(),
+            baseline: if self.clean {
+                digest(&Rope::new())
+            } else {
+                self.unsaved
+                    .stale_baseline
+                    .clone()
+                    .unwrap_or_else(|| digest(&self.unsaved.saved))
+            },
+            text: if self.clean {
+                String::new()
+            } else {
+                self.unsaved.text.to_string()
+            },
+            clean: self.clean,
+            superseded: false,
+            instance: Some(self.document.0),
+            resource_sequence: Some(self.resource_sequence),
+            origin: None,
+            revision: Some(self.unsaved.revision),
         }
     }
 }
@@ -183,6 +228,7 @@ pub(crate) struct Snapshot {
     /// Unsaved edits of open documents, for this session's file, within
     /// [`MAX_RECOVERY_BYTES`].
     pub live: Vec<Live>,
+    pub edits: Vec<crate::workspace_recovery::Pending>,
     /// Every document of each adopted file, by the file's position, with what
     /// should happen to it. A file only ever loses documents, so it always
     /// fits where it was read from.
@@ -200,7 +246,8 @@ impl PartialEq for Snapshot {
                     Arc::ptr_eq(left, right) && left_fate == right_fate
                 })
         };
-        self.live.len() == other.live.len()
+        self.edits == other.edits
+            && self.live.len() == other.live.len()
             && self
                 .live
                 .iter()
@@ -213,10 +260,11 @@ impl PartialEq for Snapshot {
 }
 
 /// A recovery file holding `documents`.
-fn file_of(documents: Vec<StoredDocument>) -> RecoveryFile {
+pub(crate) fn file_of(documents: Vec<StoredDocument>) -> RecoveryFile {
     RecoveryFile {
         schema: RECOVERY_SCHEMA_VERSION,
         documents,
+        finished_edits: Vec::new(),
     }
 }
 
@@ -263,7 +311,7 @@ const LEGACY_NAME: &str = "recovery.json";
 /// Whether `name` is a recovery file this platform writes: the legacy
 /// `recovery.json` or a session's `recovery-<pid>-<nanoseconds>.json`. Other
 /// files in the directory are never opened, moved or deleted.
-fn is_recovery_name(name: &str) -> bool {
+pub(crate) fn is_recovery_name(name: &str) -> bool {
     let decimal = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     name == LEGACY_NAME
         || name
@@ -283,7 +331,7 @@ pub(crate) struct Owned {
 impl Owned {
     /// Takes the lock of the recovery file at `path` without waiting.
     /// Returns `None` while a live process holds it.
-    fn claim(path: PathBuf) -> io::Result<Option<Self>> {
+    pub(crate) fn claim(path: PathBuf) -> io::Result<Option<Self>> {
         let mut lock = path.clone().into_os_string();
         lock.push(".lock");
         let lock = PathBuf::from(lock);
@@ -328,6 +376,87 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Retires superseded drafts before offering them. A draft must be current
+/// both for its tab and for the resource it occupied. The winning copy stays
+/// on disk throughout the rewrites.
+pub(crate) fn discard_superseded(files: &mut [(Owned, RecoveryFile)]) -> io::Result<()> {
+    use std::collections::HashMap;
+
+    let mut by_tab = HashMap::new();
+    let mut by_path = HashMap::new();
+    let mut keep: Vec<Vec<bool>> = files
+        .iter()
+        .map(|(_, file)| vec![true; file.documents.len()])
+        .collect();
+    for (file_index, (owned, file)) in files.iter().enumerate() {
+        let name = owned
+            .store
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str());
+        for (index, document) in file.documents.iter().enumerate() {
+            if document.clean || document.superseded {
+                keep[file_index][index] = false;
+            }
+            let (Some(origin), Some(instance)) =
+                (document.origin.as_deref().or(name), document.instance)
+            else {
+                continue;
+            };
+            let candidate = ((document.version(), document.clean), file_index, index);
+            let tab = by_tab.entry((origin, instance)).or_insert(candidate);
+            *tab = (*tab).max(candidate);
+            let assignment = (document.resource_sequence, candidate);
+            let path = by_path
+                .entry((origin, document.kind.as_str(), document.resource.as_str()))
+                .or_insert(assignment);
+            *path = (*path).max(assignment);
+        }
+    }
+    for (file_index, (owned, file)) in files.iter().enumerate() {
+        let name = owned
+            .store
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str());
+        for (index, document) in file.documents.iter().enumerate() {
+            let Some(origin) = document.origin.as_deref().or(name) else {
+                continue;
+            };
+            let path = by_path.get(&(origin, document.kind.as_str(), document.resource.as_str()));
+            if let Some(instance) = document.instance {
+                let candidate = ((document.version(), document.clean), file_index, index);
+                let assignment = (document.resource_sequence, candidate);
+                keep[file_index][index] &=
+                    by_tab[&(origin, instance)] == candidate && path == Some(&assignment);
+            } else if path.is_some() {
+                keep[file_index][index] = false;
+            }
+        }
+    }
+    // A record that loses at one key can still suppress older versions at
+    // the other. Retain its ordering information until all obsolete text is gone.
+    for ((owned, file), flags) in files.iter_mut().zip(&keep) {
+        let mut changed = false;
+        for (document, keep) in file.documents.iter_mut().zip(flags) {
+            if !keep && !document.clean && !document.superseded {
+                document.superseded = true;
+                document.text.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            owned.store.save(file)?;
+        }
+    }
+    // The writer can now remove the markers as it resolves the offered text.
+    for ((_, file), flags) in files.iter_mut().zip(keep) {
+        let mut flags = flags.into_iter();
+        file.documents.retain(|_| flags.next().unwrap());
+    }
+    Ok(())
+}
+
 /// An interrupted session's file and how many documents it holds now.
 struct Adopted {
     owned: Owned,
@@ -364,7 +493,17 @@ impl Files {
     /// file still holds it and the next snapshot tries again.
     pub(crate) fn save(&mut self, snapshot: &Snapshot) -> io::Result<()> {
         let live = snapshot.live.iter().map(Live::stored).collect();
-        self.own.store.save(&file_of(live))?;
+        let mut file = file_of(live);
+        file.finished_edits = snapshot
+            .edits
+            .iter()
+            .filter(|edit| !edit.done())
+            .map(|edit| edit.id.clone())
+            .collect();
+        self.own.store.save(&file)?;
+        for edit in &snapshot.edits {
+            edit.retire()?;
+        }
         for (slot, wanted) in self.adopted.iter_mut().zip(&snapshot.adopted) {
             let Some(adopted) = slot else { continue };
             let leaving = |document: &Arc<StoredDocument>| {
@@ -399,15 +538,20 @@ pub(crate) struct Sessions {
     pub problems: Vec<String>,
 }
 
-/// Creates this session's recovery file in `directory` and takes over the
-/// files of every session that has ended.
-pub(crate) fn open(directory: &Path) -> io::Result<Sessions> {
-    fs::create_dir_all(directory)?;
+/// Names a recovery file for a new session or a journal's draft handoff.
+pub(crate) fn new_recovery_name() -> String {
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let name = format!("recovery-{}-{started}.json", std::process::id());
+    format!("recovery-{}-{started}.json", std::process::id())
+}
+
+/// Creates this session's recovery file in `directory` and takes over the
+/// files of every session that has ended.
+pub(crate) fn open(directory: &Path) -> io::Result<Sessions> {
+    fs::create_dir_all(directory)?;
+    let name = new_recovery_name();
     let own = Owned::claim(directory.join(name))?
         .ok_or_else(|| io::Error::other("a new recovery file is already locked"))?;
     let found = candidates(directory)?;
@@ -473,16 +617,98 @@ mod tests {
             opened_paths: vec![],
             baseline: digest(&Rope::from("saved")),
             text: text.into(),
+            clean: false,
+            superseded: false,
+            instance: None,
+            resource_sequence: None,
+            origin: None,
+            revision: None,
         }
+    }
+
+    #[test]
+    fn retry_keeps_the_witness_that_suppresses_a_draft_at_a_former_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let origin = "recovery-1-1.json";
+        let draft = |resource: &str, instance, revision, text: &str, clean| StoredDocument {
+            resource: resource.into(),
+            instance: Some(instance),
+            revision: Some(revision),
+            origin: Some(origin.into()),
+            clean,
+            ..document(text)
+        };
+        let mut files = [
+            (
+                "recovery-1-2.json",
+                vec![draft("/new", 1, 2, "moved draft", false)],
+            ),
+            (
+                "recovery-1-3.json",
+                vec![draft("/old", 1, 1, "obsolete draft", false)],
+            ),
+            (
+                "recovery-1-4.json",
+                vec![
+                    draft("/new", 2, 0, "", true),
+                    draft("/kept", 3, 1, "", true),
+                ],
+            ),
+            (
+                "recovery-1-5.json",
+                vec![draft("/kept", 3, 2, "newer draft", false)],
+            ),
+        ]
+        .map(|(name, drafts)| {
+            let owned = Owned::claim(root.join(name)).unwrap().unwrap();
+            let file = file_of(drafts);
+            owned.store.save(&file).unwrap();
+            (owned, file)
+        });
+        let blocked = files[1].0.store.path().to_owned();
+        let saved = root.join("unreconciled");
+        let original = blocked.clone();
+        let checkpoint = saved.clone();
+        files[1].0.store = StateStore::new(&blocked).before_save(move || {
+            fs::rename(&original, &checkpoint).unwrap();
+            fs::create_dir(&original).unwrap();
+        });
+
+        assert!(discard_superseded(&mut files).is_err());
+        fs::remove_dir(&blocked).unwrap();
+        fs::rename(saved, blocked).unwrap();
+        drop(files);
+
+        let mut files: Vec<_> = open(root)
+            .unwrap()
+            .abandoned
+            .into_iter()
+            .map(|mut owned| {
+                let crate::LoadOutcome::Loaded(file) = load(&mut owned.store).unwrap() else {
+                    panic!("expected an interrupted recovery file");
+                };
+                (owned, file)
+            })
+            .collect();
+        discard_superseded(&mut files).unwrap();
+        let offered: Vec<_> = files
+            .iter()
+            .flat_map(|(_, file)| file.documents.iter())
+            .map(|document| document.text.as_str())
+            .collect();
+        assert_eq!(offered, ["newer draft"]);
     }
 
     /// Unsaved edits of one open document, numbered by `revision`.
     fn live(resource: &str, text: &str, revision: u64) -> Live {
         Live {
             document: DocumentId(1),
+            resource_sequence: 1,
             kind: "texts.text".into(),
             resource: resource.into(),
             opened_paths: vec![],
+            clean: false,
             unsaved: crate::document_session::Unsaved {
                 revision,
                 baseline: 0,
@@ -533,6 +759,7 @@ mod tests {
         let read = vec![Arc::clone(&transferred), Arc::clone(&unresolved)];
         let mut files = Files::new(sessions.own, vec![(adopted, read)]);
         let snapshot = |revision: u64| Snapshot {
+            edits: Vec::new(),
             live: vec![live("/transferred", &format!("edit {revision}"), revision)],
             adopted: vec![vec![
                 (Arc::clone(&transferred), Fate::Replaced),
@@ -695,6 +922,12 @@ mod tests {
             opened_paths: vec![],
             baseline: digest(&Rope::from("saved")),
             text: worst,
+            clean: false,
+            superseded: false,
+            instance: None,
+            resource_sequence: None,
+            origin: None,
+            revision: None,
         };
         assert_eq!(
             document.cost(),
@@ -703,11 +936,13 @@ mod tests {
         let file = RecoveryFile {
             schema: RECOVERY_SCHEMA_VERSION,
             documents: vec![document.clone(), document.clone()],
+            finished_edits: Vec::new(),
         };
         let written = serde_json::to_vec_pretty(&file).unwrap().len() + 1;
         let empty = RecoveryFile {
             schema: RECOVERY_SCHEMA_VERSION,
             documents: vec![],
+            finished_edits: Vec::new(),
         };
         assert!(serde_json::to_vec_pretty(&empty).unwrap().len() < 1024);
         assert!(written as u64 <= 6 * 2 * document.cost() as u64 + 1024);
