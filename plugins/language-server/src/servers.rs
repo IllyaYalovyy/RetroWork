@@ -253,6 +253,8 @@ struct Server {
     /// Keeps the last diagnostics while a workspace replacement opens its documents.
     refreshing: bool,
     pending: HashMap<RequestId, Pending>,
+    /// Earliest requested wake-up for document observers.
+    observer_wake: Option<Instant>,
     /// Closed documents kept in sync until the retry answers or is cancelled.
     overlay: Option<(RequestId, Vec<Uri>)>,
     /// Last interactive timeout on this process, with the time it was reported.
@@ -404,6 +406,7 @@ impl Server {
                         Pending::Request { deadline, .. } => Some(*deadline),
                         Pending::Initialize => None,
                     })
+                    .chain(self.observer_wake)
                     .min(),
             );
         }
@@ -821,6 +824,86 @@ impl LanguageServers {
         self.request_with_loading(shell, document, method, params, move |result, cx| {
             reply(result.map(|answer| answer.value), cx);
         })
+    }
+
+    /// Requests information for command availability without changing interactive
+    /// timeout status. A document observer can call this after synchronization.
+    pub fn probe(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+        method: &str,
+        params: impl FnOnce(TextDocumentIdentifier) -> Value,
+        reply: impl FnOnce(Result<Value, RequestError>, &mut CommandContext<'_>) + 'static,
+    ) -> Result<RequestHandle, RequestError> {
+        self.probe_synced(shell, document, method, params, move |result, cx| {
+            reply(
+                result.and_then(|answer| match answer.loading {
+                    Some(name) => Err(RequestError::Loading(name)),
+                    None => Ok(answer.value),
+                }),
+                cx,
+            );
+        })
+    }
+
+    /// Schedules a platform turn for document observers on the serving process's
+    /// timer. The earliest wake wins. Observers can rearm later work on that turn.
+    pub fn wake_observers_at(&self, document: DocumentId, deadline: Instant) {
+        let mut state = self.state.borrow_mut();
+        let Some(index) = state
+            .documents
+            .get(&document)
+            .and_then(|tracked| tracked.server)
+        else {
+            return;
+        };
+        let server = &mut state.servers[index];
+        if server.state == ServerState::Ready
+            && !server.retiring
+            && server.observer_wake.is_none_or(|when| deadline < when)
+        {
+            server.observer_wake = Some(deadline);
+            server.arm_deadline();
+        }
+    }
+
+    /// Identifies the ready server and analysis cycle for cached adapter
+    /// results. While the server is loading, availability must be checked later.
+    pub fn analysis_epoch(
+        &self,
+        document: DocumentId,
+        method: &str,
+    ) -> Result<(u64, u64), RequestError> {
+        self.check(document, method)?;
+        let state = self.state.borrow();
+        let tracked = &state.documents[&document];
+        let server = &state.servers[tracked.server.ok_or(RequestError::NotServed)?];
+        if tracked.candidate.as_ref().is_none_or(|candidate| {
+            state.roots.is_pending(candidate) || state.roots.get(candidate) != Some(&server.root)
+        }) {
+            return Err(unrouted(&state.roots, tracked.candidate.as_ref()));
+        }
+        if server.progress.is_active() {
+            return Err(RequestError::Loading(server.spec.name.clone()));
+        }
+        Ok((server.generation, server.analysis_cycle))
+    }
+
+    /// Returns the URI and caret position in the serving client's encoding.
+    pub fn document_position(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+    ) -> Option<(Uri, lsp_types::Position)> {
+        let session = session_of(shell, document)?;
+        let state = self.state.borrow();
+        let tracked = state.documents.get(&document)?;
+        let server = state.servers.get(tracked.server?)?;
+        Some((
+            tracked.uri.clone()?,
+            text::position(&session.text(), session.cursor(), server.encoding),
+        ))
     }
 
     /// Supplies loading context so the action can interpret its decoded result.
@@ -1857,6 +1940,7 @@ impl LanguageServers {
             retire_if_unused: false,
             refreshing: false,
             pending: HashMap::new(),
+            observer_wake: None,
             overlay: None,
             timeout: None,
             progress: Progress::default(),
@@ -2052,6 +2136,7 @@ fn stop(server: &mut Server, reason: &str) -> Vec<Finished> {
         server.stopping = true;
     }
     server.progress = Progress::default();
+    server.observer_wake = None;
     server.timeout = None;
     server
         .pending
@@ -2191,6 +2276,9 @@ fn request_timeout(loading: bool) -> Duration {
 /// reply nor the server's failure to read the cancellation can retain a slot.
 fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
     let now = Instant::now();
+    if server.observer_wake.is_some_and(|deadline| deadline <= now) {
+        server.observer_wake = None;
+    }
     let expired: Vec<_> = server
         .pending
         .iter()

@@ -41,6 +41,7 @@ mod discovery;
 mod health;
 mod launch_save;
 pub mod model;
+mod module_tests;
 mod navigation;
 mod refresh;
 mod registry;
@@ -79,8 +80,8 @@ use semver::Version;
 
 pub use crate::model::{
     ActionDefinition, ActionId, BuildConfiguration, Diagnostic, Interpretation, Location, Project,
-    ProjectProvider, Request, STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity, Target,
-    TargetKind, TestCounts, TestEvent, TestOutcome, Unit,
+    ProjectProvider, Request, STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity,
+    SourceRunnable, Target, TargetKind, TestCounts, TestEvent, TestModulePlan, TestOutcome, Unit,
 };
 
 /// Module id that build-tool plugins depend on.
@@ -131,6 +132,8 @@ pub const COMMAND_SELECT_BUILD: &str = "projects.select-build-configuration";
 pub const COMMAND_SELECT_RUN: &str = "projects.select-run-configuration";
 /// Opens the build and run configurations dialog.
 pub const COMMAND_EDIT_CONFIGURATIONS: &str = "projects.edit-configurations";
+/// Repeats the last Run or Test launch after showing its saved context.
+pub const COMMAND_RERUN_LAST: &str = "projects.rerun-last";
 /// Reruns the tests selected in Test Results, or the whole last test run.
 pub const COMMAND_RERUN_TESTS: &str = "projects.rerun-tests";
 /// Reruns the failed tests of the last test run.
@@ -172,6 +175,7 @@ struct RunningTask {
     action: &'static ActionDefinition,
     target: String,
     build: Option<actions::Launch>,
+    batches: Option<module_tests::BatchRun>,
 }
 
 /// How the last task ended.
@@ -256,11 +260,14 @@ struct Session {
     configured: configured::Configured,
     /// The last test run.
     tests: Option<testing::TestRun>,
+    /// A cursor program result shown in front of the last test run.
+    program_result: Option<testing::TestRun>,
 }
 
 /// Open projects and the one pending discovery operation.
 struct State {
     active: Session,
+    last_launch: Option<Rc<actions::LastLaunch>>,
     others: BTreeMap<u64, Session>,
     next_id: u64,
     next_generation: u64,
@@ -274,6 +281,14 @@ struct State {
     recent: Vec<PathBuf>,
 }
 impl State {
+    fn session(&self, id: u64) -> Option<&Session> {
+        if self.active.id == id {
+            Some(&self.active)
+        } else {
+            self.others.get(&id)
+        }
+    }
+
     fn activate(&mut self, id: u64) -> Result<(), CommandError> {
         if self.active.id == id {
             return Ok(());
@@ -315,6 +330,7 @@ impl Default for Session {
             selected_problem: None,
             configured: configured::Configured::default(),
             tests: None,
+            program_result: None,
         }
     }
 }
@@ -375,6 +391,7 @@ impl ProjectWorkspace {
             refresh_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             health: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
+                last_launch: None,
                 active: Session::default(),
                 others: BTreeMap::new(),
                 next_id: 0,
@@ -693,6 +710,7 @@ enum Update {
     Finished {
         outcome: TaskOutcome,
         duration: Duration,
+        listed: Option<Result<Vec<String>, String>>,
     },
 }
 
@@ -951,6 +969,29 @@ impl Module for ProjectsModule {
             )?;
             cx.key_binding(key, CommandId::literal(command), None)?;
         }
+        let rerun_last = CommandId::literal(COMMAND_RERUN_LAST);
+        let latest = workspace.clone();
+        cx.register_command(
+            CommandDefinition::new(rerun_last.clone(), "Rerun Last", move |cx| {
+                latest.confirm_rerun(cx)
+            })
+            .available_when(|_, services, _| {
+                services
+                    .get::<ProjectWorkspace>()
+                    .ok_or("project service unavailable")?
+                    .last_launch()
+                    .map(drop)
+            }),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_RUN),
+            "rerun-last",
+            "Rerun Last",
+            rerun_last.clone(),
+            None,
+            23,
+        )?;
+        cx.key_binding("ctrl-f6", rerun_last, None)?;
         let reruns = [
             (
                 COMMAND_RERUN_TESTS,

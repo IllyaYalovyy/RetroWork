@@ -251,7 +251,7 @@ Build and run configurations are part of the Projects contract. A
 `BuildConfiguration` has a name, environment variables and provider-owned
 settings; a `RunConfiguration` names a launchable target, its arguments,
 working directory and environment, and may pin a build configuration. Every
-action starts in one place, `ProjectWorkspace::launch`: it rereads the shared
+action uses the Projects save and admission pipeline. It rereads the shared
 file, checks the configurations, gives the build configuration and working
 directory to `plan` in a `Request`, adds the environment and writes the
 configuration name and the command line to Build Output. Shared
@@ -265,6 +265,33 @@ with choices. Other modules read the configuration in effect with
 `build_configuration_at` and observe changes with `observe_configurations`;
 the Rust module restarts rust-analyzer when the options it derives change.
 Providers without build settings, such as Ninja, have no configurations.
+
+The Rust module probes `experimental/runnables` for the active document after
+the language client synchronizes it. The cache belongs to the document
+revision and server analysis cycle. The adapter checks the caret against
+the reply's source ranges in the negotiated position encoding and chooses
+the innermost range. It translates Cargo package and target selectors into
+a Projects scope and retains supported harness arguments. Shell commands,
+package-wide runnables and doctests are outside this path. For a module, Projects saves the approved files, then lists tests in
+the resolved Cargo package and target with the selected configuration.
+It selects only names under the fully qualified module path and runs exact
+matches in bounded batches. A single task owns the listing and all batches,
+streams their results into Test Results, and stops queued batches on cancellation.
+The same target and configuration apply throughout. A rerun of failed
+tests can select exact names across batches in that target and uses the
+same invocation bounds.
+
+Projects retains the last successfully started Run or Test in memory,
+including its project session ID, target scope, executable arguments,
+effective configuration, working directory and environment. The confirmation
+shows the project and configuration labels, the original scope, and any
+test names explicitly selected in Test Results. It reopens that project's
+results on approval, keeping the editor tab and configuration selections. Replay uses the captured settings
+and current project metadata. Cancelling or failing before spawn leaves the
+previous launch available. A closed project, removed scope or invalid tool
+setting prevents replay. Cursor program exits appear in Test Results, and
+the same task's streamed output appears in Build Output. The project keeps
+the previous test run for the two test-specific rerun commands.
 
 The current session is separate from pending discovery. Its tree stays visible
 while another directory is discovered; actions wait for discovery to finish.

@@ -5416,6 +5416,61 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
 }
 
 #[test]
+fn background_probe_timeout_wakes_a_retry_without_input() {
+    let project = Project::new();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    let service = servers(&platform);
+    let expired = Rc::new(std::cell::Cell::new(false));
+    let timed_out = expired.clone();
+    service
+        .probe(
+            platform.shell(),
+            id,
+            "fake/held",
+            |_| Value::Null,
+            move |result, _| {
+                assert!(matches!(result, Err(RequestError::TimedOut(_))));
+                timed_out.set(true);
+            },
+        )
+        .unwrap();
+    settle(&mut platform, "the background probe times out", |_| {
+        expired.get()
+    });
+    assert_eq!(state(&platform), Some(ServerState::Ready));
+
+    let deadline = Instant::now() + Duration::from_millis(100);
+    service.wake_observers_at(id, deadline);
+    loop {
+        assert!(
+            platform.wait(Duration::from_secs(5)),
+            "the retry did not wake the platform"
+        );
+        assert!(platform.pump() > 0);
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+
+    let answered = Rc::new(RefCell::new(None));
+    let result = answered.clone();
+    service
+        .probe(
+            platform.shell(),
+            id,
+            "fake/echo",
+            |_| json!("retried"),
+            move |reply, _| *result.borrow_mut() = Some(reply),
+        )
+        .unwrap();
+    settle(&mut platform, "the idle retry answers", |_| {
+        answered.borrow().is_some()
+    });
+    assert_eq!(answered.borrow_mut().take().unwrap(), Ok(json!("retried")));
+}
+
+#[test]
 fn interactive_timeout_cancels_and_restart_accepts_only_the_new_process_answer() {
     use retrowork_language_server::REQUEST_TIMEOUT;
 

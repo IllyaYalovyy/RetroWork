@@ -174,7 +174,7 @@ or is saved under a new name and when one of them is saved in RetroWork; a
 change made by another program applies after the document is reloaded or
 reopened. A font family that is not installed is replaced by another font.
 
-Every action uses the active *build configuration*. Cargo projects start with
+New project actions use the active *build configuration*. Cargo projects start with
 Debug and Release; the *Build Configuration* selector on the toolbar and the
 Run menu switch between them. A build configuration holds the Cargo profile
 (dev, release or a custom profile from the workspace manifest), features, all
@@ -201,6 +201,27 @@ failure's `at` line to open its source. Rerun Tests (`Shift+F6`) repeats the
 selected test, suite or the whole run, and Rerun Failed Tests
 (`Ctrl+Shift+F6`) the failures, in the same package and with the same
 arguments and run configuration.
+
+**Run > Run at Cursor** and **Test at Cursor** use rust-analyzer to run
+the innermost test function, test module or `main` containing the caret.
+Open the file's Cargo project first. The cursor commands use that project's
+active build configuration and the target identified by rust-analyzer. Tests
+and the program's exit status appear in *Test Results*. Program output stays
+in *Build Output*. Disabled menu items explain when analysis is unavailable
+or the caret has no supported runnable. Module launches use the module path
+reported by rust-analyzer. RetroWork lists tests in the resolved Cargo package
+and target, then runs the module's fully qualified test names in bounded
+batches of exact matches. A module listing is bounded to 20,000 test names
+and 2 MiB of name text. A program exit leaves the previous test run
+available to Rerun Tests and Rerun Failed Tests.
+
+**Run > Rerun Last** (`Ctrl+F6`) shows the original project, scope and
+configuration before you confirm, including test names selected in Test
+Results. It repeats the last Run or Test started during this session,
+including cursor and Test Results actions, with
+its captured settings and arguments. You can leave a different document or
+project active. The original project must still be open and the target
+must still exist. Usual save prompts and Cargo validation still apply.
 
 **Project > Reload Project** rediscovers the selected project in the background.
 Cargo projects also refresh after saved or external changes to workspace manifests,

@@ -262,6 +262,21 @@ impl UiDriver for Headless {
         Ok(())
     }
 
+    fn choose_folder(&mut self, path: Option<&str>) -> Outcome {
+        self.frame();
+        if !self.cx.did_prompt_for_paths() {
+            return Err("the workbench did not open a folder picker".into());
+        }
+        let folder = self.files.as_ref().ok_or("no private fixture directory")?;
+        let choice = path.map(|path| vec![folder.join(path)]);
+        self.cx.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            choice
+        });
+        self.frame();
+        Ok(())
+    }
+
     fn read_file(&mut self, path: &str) -> Outcome<String> {
         let folder = self.files.as_ref().ok_or("no private fixture directory")?;
         fs::read_to_string(folder.join(path)).map_err(|error| error.to_string())
@@ -2633,6 +2648,24 @@ fn palette_rows_stay_distinct_for_a_configuration_named_like_a_choice(cx: &mut T
         .unwrap();
         ui.expect_text(scenarios::RUN_SELECTOR, selected).unwrap();
     }
+}
+
+#[gpui::test]
+fn cursor_menu_and_cross_project_rerun_use_the_workbench_controls(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let fixtures = folder.path().join("fixtures");
+    let (platform, _) = rust_platform(&fixtures);
+    copy_dir(
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/projects/test-names"
+        )),
+        &fixtures.join("test-names"),
+    );
+    let mut window = Headless::launch(cx, platform);
+    window.files = Some(folder.path().to_owned());
+    (scenarios::find(scenarios::CURSOR_RUN).unwrap().run)(&mut Ui::new(&mut window)).unwrap();
 }
 
 #[gpui::test]

@@ -7,7 +7,7 @@ use super::*;
 use crate::model::{TestCounts, TestEvent, TestOutcome};
 
 /// Tests kept per run; later results are counted, not listed.
-const MAX_TESTS: usize = 20_000;
+pub(super) const MAX_TESTS: usize = 20_000;
 /// Captured output lines kept per test.
 const MAX_LINES_PER_TEST: usize = 500;
 
@@ -181,8 +181,11 @@ pub(crate) struct TestRun {
     /// What the run launched, so a rerun runs the same tests in the same
     /// project whatever is selected now.
     pub(crate) launch: crate::actions::Launch,
+    /// Whether this result is an exit status for a program.
+    pub(crate) program: bool,
     title: String,
     command: String,
+    error: Option<String>,
     suites: Vec<Suite>,
     /// Tests kept in all suites, at most [`MAX_TESTS`].
     kept: usize,
@@ -211,8 +214,10 @@ impl TestRun {
         Self {
             generation,
             launch,
+            program: false,
             title,
             command,
+            error: None,
             suites: Vec::new(),
             kept: 0,
             capturing: None,
@@ -446,6 +451,14 @@ impl TestRun {
         }
     }
 
+    pub(super) fn set_command(&mut self, command: String) {
+        self.command = command;
+    }
+
+    pub(super) fn set_error(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
     pub(crate) fn finish(&mut self, outcome: TaskOutcome) {
         self.restore();
         self.capturing = None;
@@ -513,7 +526,8 @@ impl TestRun {
     }
 
     /// The scope that reruns only the `chosen` tests. Tests of one suite
-    /// rerun in that suite's scope. Otherwise the names select tests in
+    /// rerun in that suite's scope. Exact batches share their planned
+    /// target and never repeat a name. Otherwise the names select tests in
     /// every suite of the run, so that is safe only when the run finished
     /// every suite, which a successful exit shows, and no chosen name also
     /// belongs to a test that was not chosen.
@@ -524,6 +538,12 @@ impl TestRun {
             .filter(|name| seen.insert(name.as_str()))
             .cloned()
             .collect();
+        if self.launch.batches_exact_tests() {
+            return Ok(Selection {
+                scope: self.launch.scope.clone(),
+                tests,
+            });
+        }
         let one_suite = chosen
             .first()
             .map(|(suite, _)| *suite)
@@ -581,7 +601,6 @@ impl TestRun {
     }
 
     fn summary(&self) -> String {
-        let (counts, running) = self.totals();
         let state = match &self.outcome {
             None => "running".to_owned(),
             Some(TaskOutcome::Exited(0)) => "succeeded".to_owned(),
@@ -589,6 +608,13 @@ impl TestRun {
             Some(TaskOutcome::Signalled(signal)) => format!("failed (signal {signal})"),
             Some(TaskOutcome::Cancelled) => "stopped".to_owned(),
         };
+        if self.program {
+            return format!("{}: {state} (see Build Output)", self.title);
+        }
+        if let Some(error) = &self.error {
+            return format!("{}: {error}", self.title);
+        }
+        let (counts, running) = self.totals();
         let mut text = format!("{}: {state}; {}", self.title, counts_text(counts));
         if running > 0 {
             let word = if self.outcome.is_some() {
@@ -708,7 +734,9 @@ pub(super) struct TestResultsView(pub(super) Rc<ProjectWorkspace>);
 impl ViewProvider for TestResultsView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         let state = self.0.state.borrow();
-        let (roots, selected) = match (&state.active.tests, &state.active.current) {
+        let session = &state.active;
+        let result = session.program_result.as_ref().or(session.tests.as_ref());
+        let (roots, selected) = match (result, &session.current) {
             (Some(run), Some(session)) => (run.tree(&session.project.root), run.selected.clone()),
             _ => (Vec::new(), None),
         };
@@ -722,7 +750,8 @@ impl ViewProvider for TestResultsView {
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let mut state = self.0.state.borrow_mut();
-        let Some(run) = state.active.tests.as_mut() else {
+        let session = &mut state.active;
+        let Some(run) = session.program_result.as_mut().or(session.tests.as_mut()) else {
             return Ok(());
         };
         match event {
@@ -755,6 +784,8 @@ mod tests {
             arguments: Vec::new(),
             base: Vec::new(),
             run: None,
+            source: None,
+            selected_tests: None,
         }
     }
 

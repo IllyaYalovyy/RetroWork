@@ -47,6 +47,20 @@ pub struct Subject {
 /// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
+        scenario: crate::scenarios::CURSOR_RUN,
+        control: crate::scenarios::DROPPED_RERUN_SHORTCUT,
+        checkpoints: &[
+            "cursor-menu-disabled",
+            "cursor-test-function",
+            "cursor-test-module",
+            "cursor-main",
+            "rerun-failed-selection",
+            "rerun-original-context",
+            "rerun-original-result",
+        ],
+        prefix: "cursor-run",
+    },
+    Subject {
         scenario: crate::scenarios::SOURCE_FILES,
         control: crate::scenarios::DROPPED_FILE_RENAME,
         checkpoints: &[
@@ -443,7 +457,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::SOURCE_FILES];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::CURSOR_RUN];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

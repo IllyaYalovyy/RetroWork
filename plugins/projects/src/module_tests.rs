@@ -1,0 +1,190 @@
+//! Exact test batches share one task and may begin with a target listing.
+
+use std::collections::VecDeque;
+
+use retrowork_platform::Inbox;
+use task::{OutputLine, ProcessSpec, Stream};
+
+use super::*;
+
+/// Delivers a tool's output under the generation of its logical task.
+#[derive(Clone)]
+pub(super) struct Runner {
+    pub(super) generation: u64,
+    pub(super) project: Arc<Project>,
+    pub(super) provider: Arc<dyn ProjectProvider>,
+    pub(super) inbox: Inbox,
+}
+
+impl Runner {
+    pub(super) fn spawn(
+        &self,
+        spec: &ProcessSpec,
+        mut listing: Option<Listing>,
+    ) -> Result<TaskHandle, String> {
+        let runner = self.clone();
+        task::spawn(spec, move |event| {
+            let update = match event {
+                TaskEvent::Output(batch) => {
+                    let is_listing = listing.is_some();
+                    let lines = batch
+                        .lines
+                        .iter()
+                        .filter(|line| listing.as_mut().is_none_or(|list| list.keep_line(line)))
+                        .map(|line| {
+                            let mut items = runner.provider.interpret(&runner.project, line);
+                            if is_listing {
+                                items.retain(|item| !matches!(item, Interpretation::Test(_)));
+                            }
+                            items
+                        })
+                        .collect();
+                    Update::Output { lines, batch }
+                }
+                TaskEvent::Finished { outcome, duration } => Update::Finished {
+                    listed: listing.take().map(Listing::names),
+                    outcome,
+                    duration,
+                },
+            };
+            let generation = runner.generation;
+            let _ = runner.inbox.post_blocking(Box::new(move |cx| {
+                if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+                    workspace.apply(generation, update, cx);
+                }
+            }));
+        })
+    }
+}
+
+/// Collects only test paths directly descended from the selected module.
+/// Listing text from Cargo and unrelated test names do not enter the selection.
+pub(super) struct Listing {
+    prefix: String,
+    test_name: fn(&OutputLine) -> Option<&str>,
+    names: BTreeSet<String>,
+    bytes: usize,
+    overflow: bool,
+}
+
+impl Listing {
+    pub(super) fn new(module: &str, test_name: fn(&OutputLine) -> Option<&str>) -> Self {
+        let path = module
+            .split("::")
+            .map(|part| part.strip_prefix("r#").unwrap_or(part))
+            .collect::<Vec<_>>()
+            .join("::");
+        Self {
+            prefix: format!("{path}::"),
+            test_name,
+            names: BTreeSet::new(),
+            bytes: 0,
+            overflow: false,
+        }
+    }
+
+    /// Returns whether to forward the line to the provider as ordinary output.
+    fn keep_line(&mut self, line: &OutputLine) -> bool {
+        if line.stream == Stream::Stdout && line.truncated && !line.text.starts_with('{') {
+            self.overflow = true;
+            return false;
+        }
+        let Some(name) = (self.test_name)(line) else {
+            return true;
+        };
+        if !self.overflow && name.starts_with(&self.prefix) && !self.names.contains(name) {
+            self.bytes += name.len();
+            if self.names.len() >= testing::MAX_TESTS || self.bytes > 2 * 1024 * 1024 {
+                self.overflow = true;
+            } else {
+                self.names.insert(name.to_owned());
+            }
+        }
+        false
+    }
+
+    fn names(self) -> Result<Vec<String>, String> {
+        if self.overflow {
+            return Err("the module's test listing exceeded the supported size".into());
+        }
+        if self.names.is_empty() {
+            return Err("the selected target lists no tests in this module".into());
+        }
+        Ok(self.names.into_iter().collect())
+    }
+}
+
+/// Carries the original process settings and outcome across listing and batches.
+pub(super) struct BatchRun {
+    runner: Runner,
+    spec: ProcessSpec,
+    remaining: VecDeque<Vec<String>>,
+    outcome: TaskOutcome,
+    duration: Duration,
+    pub(super) stopped: bool,
+}
+
+impl BatchRun {
+    pub(super) fn new(runner: Runner, spec: ProcessSpec) -> Self {
+        Self {
+            runner,
+            spec,
+            remaining: VecDeque::new(),
+            outcome: TaskOutcome::Exited(0),
+            duration: Duration::ZERO,
+            stopped: false,
+        }
+    }
+
+    pub(super) fn queue(&mut self, tests: &[String]) -> Result<(), String> {
+        self.remaining = self
+            .runner
+            .provider
+            .plan_exact_test_batches(&self.spec, tests)?;
+        Ok(())
+    }
+
+    pub(super) fn next(&mut self) -> Option<ProcessSpec> {
+        let args = self.remaining.pop_front()?;
+        let mut spec = self.spec.clone();
+        spec.args = args;
+        Some(spec)
+    }
+
+    /// Records a stage outcome and starts the next stage, if any. Stop takes
+    /// effect even when the preceding process exited before its event arrived.
+    pub(super) fn advance(
+        &mut self,
+        outcome: TaskOutcome,
+        duration: Duration,
+        listed: Option<Result<Vec<String>, String>>,
+    ) -> Result<Option<(TaskHandle, String)>, String> {
+        self.duration += duration;
+        if self.stopped || outcome == TaskOutcome::Cancelled {
+            self.outcome = TaskOutcome::Cancelled;
+            return Ok(None);
+        }
+        if !outcome.succeeded() {
+            self.outcome = outcome.clone();
+        }
+        if let Some(listed) = listed {
+            if !outcome.succeeded() {
+                return Ok(None);
+            }
+            self.queue(&listed?)?;
+        } else if matches!(outcome, TaskOutcome::Signalled(_)) {
+            return Ok(None);
+        }
+        let Some(spec) = self.next() else {
+            return Ok(None);
+        };
+        let command = spec.command_line();
+        self.runner
+            .spawn(&spec, None)
+            .map(|handle| Some((handle, command)))
+    }
+
+    pub(super) fn result(self) -> (TaskOutcome, Duration) {
+        (self.outcome, self.duration)
+    }
+}

@@ -8,6 +8,7 @@
 
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     path::{Path, PathBuf},
 };
 
@@ -265,6 +266,23 @@ pub enum TestEvent {
     Summary(TestCounts),
 }
 
+/// Source scope resolved by a language adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceRunnable {
+    /// A program or a test function with its display label.
+    Item(String),
+    /// A fully qualified test module in a resolved target.
+    TestModule(String),
+}
+
+/// How the provider lists the tests of one target.
+pub struct TestModulePlan {
+    /// Lists the tests of the same target and configuration as the run.
+    pub listing: ProcessSpec,
+    /// Extracts a test name from a listing line.
+    pub test_name: fn(&OutputLine) -> Option<&str>,
+}
+
 /// Knows one kind of project.
 ///
 /// Implementations must be pure: they describe tool invocations and read
@@ -341,6 +359,22 @@ pub trait ProjectProvider: Send + Sync {
     /// What one line of output from a planned invocation means. May return
     /// several items, e.g. a diagnostic and the lines that render it.
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation>;
+
+    /// Plans listing for a test module. The launch spec
+    /// already names the target, configuration and harness options.
+    fn plan_test_module(&self, _spec: &ProcessSpec) -> Result<TestModulePlan, String> {
+        Err("this provider cannot run a test module".into())
+    }
+
+    /// Builds complete argument lists that run only the given names in the
+    /// resolved target. Each invocation must respect the tool's argument limits.
+    fn plan_exact_test_batches(
+        &self,
+        _spec: &ProcessSpec,
+        _tests: &[String],
+    ) -> Result<VecDeque<Vec<String>>, String> {
+        Err("this provider cannot batch exact tests".into())
+    }
 
     /// Test harness arguments that run only the tests named `tests`, from
     /// the arguments of an earlier test run, for a rerun planned on `scope`.

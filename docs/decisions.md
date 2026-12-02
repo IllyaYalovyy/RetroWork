@@ -827,3 +827,19 @@ The editor uses the existing `rustix::fs::renameat_with` API with
 `RenameFlags::NOREPLACE` on Linux. The same-directory move preserves the file
 and rejects a destination created by another process. The workbench uses GPUI's
 file pickers and dialog controls.
+
+
+## Rust runnables and rerun
+
+Use rust-analyzer's [runnables extension](https://rust-analyzer.github.io/book/contributing/lsp-extensions.html#runnables)
+through the existing language client and `lsp-types`. The reply has ranges
+and Cargo target selectors even for unsaved source. A text scan would miss
+semantic and configuration information. Use Cargo's existing test harness
+listing for module descendants. It resolves the package and target together,
+including same-named targets, and reflects the tests compiled under the
+launch configuration. Exact, bounded batches exclude unrelated modules and
+keep each invocation within the harness argument limit. The existing task
+runner keeps cancellation and results under one action.
+The Projects module captures effective settings when a process starts so
+Rerun Last can preserve them across changes to the active project or
+configuration. This uses the existing toolchain and dependencies.

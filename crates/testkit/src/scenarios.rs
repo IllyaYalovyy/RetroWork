@@ -223,6 +223,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: CURSOR_RUN,
+        proves: "Run and Test at Cursor use rust-analyzer to select one test, a module, or main; Rerun Last previews and repeats the original launch across projects and configurations",
+        run: cursor_run_and_rerun,
+        native_only: true,
+    },
+    Scenario {
         name: "cargo-configuration-and-test-results",
         proves: "Test Results lists each test with its output and place, which opens; reruns by menu and keyboard keep the tested package; a feature added to Release in the configurations dialog and chosen in the Run menu makes Test pass; a run configuration created, renamed, duplicated and deleted in the dialog passes arguments and a machine-local environment value to Run with Debug pinned; the Run menu and the toolbar selectors switch run and build configurations; Stop keeps finished results and names what is missing",
         run: cargo_configuration_and_test_results,
@@ -4048,6 +4054,254 @@ fn close_configurations(ui: &mut Ui<'_>) -> Outcome {
     ui.click(CONFIGURATIONS_CLOSE)?;
     ui.expect_absent(CONFIGURATIONS_CLOSE)?;
     ui.expect_trace(mark, &[("view.closed", "projects.configurations")])
+}
+
+/// Native cursor launch and cross-project rerun workflow.
+pub const CURSOR_RUN: &str = "rust-cursor-run-and-rerun";
+/// Dropping the rerun shortcut must prevent its confirmation from opening.
+pub const DROPPED_RERUN_SHORTCUT: &str = "dropped-rerun-last-shortcut";
+
+const RUN_CURSOR: &str = "menu.run.run-at-cursor";
+const TEST_CURSOR: &str = "menu.run.test-at-cursor";
+const RERUN_MESSAGE: &str = "dialog.rerun-last.message";
+const RERUN_CONFIRM: &str = "dialog.rerun-last.confirm";
+const RERUN_CANCEL: &str = "dialog.rerun-last.cancel";
+
+fn wait_for_cursor_menu(ui: &mut Ui<'_>, item: &str, reason: Option<&str>) -> Outcome {
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.wait_for(
+            &format!("{item} with availability {reason:?}"),
+            |snapshot| {
+                snapshot.find(item).is_some_and(|node| match reason {
+                    None => node.disabled_reason.is_none(),
+                    Some(reason) => node
+                        .disabled_reason
+                        .as_ref()
+                        .is_some_and(|shown| shown.contains(reason)),
+                })
+            },
+        )
+    })
+    .map(drop)
+}
+
+fn choose_cursor_action(ui: &mut Ui<'_>, item: &str, command: &str, invocation: &str) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    wait_for_cursor_menu(ui, item, None)?;
+    ui.click(item)?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(
+            mark,
+            &[
+                ("ui.activate", item),
+                ("command.executed", command),
+                ("task.started", invocation),
+                ("task.finished", ""),
+            ],
+        )
+    })?;
+    ui.expect_selected(TEST_RESULTS_TAB, true)
+}
+
+const CURSOR_TEST: &str = "tests::answer_is_positive";
+const CURSOR_TEST_RESULT: &str = "Test lib checks · tests::answer_is_positive: succeeded; 1 passed";
+
+fn run_cursor_function(ui: &mut Ui<'_>) -> Outcome {
+    place_cursor(ui, 9, 12)?;
+    choose_cursor_action(
+        ui,
+        RUN_CURSOR,
+        "rust.run-at-cursor",
+        "-- tests::answer_is_positive --exact",
+    )?;
+    expect_label(ui, TEST_RUN, CURSOR_TEST_RESULT)?;
+    test_item(ui, "passed  tests::answer_is_positive").map(drop)
+}
+
+fn open_cursor_tests(ui: &mut Ui<'_>) -> Outcome {
+    open_workspace_main(ui)?;
+    ui.double_click(&project_node("target:checks:lib:checks"))?;
+    ui.expect_text_contains("doc.source", "pub fn answer()")
+}
+
+/// Starts the test that the shortcut would rerun in the dropped-input control.
+pub fn prepare_rerun_shortcut(ui: &mut Ui<'_>) -> Outcome {
+    open_cursor_tests(ui)?;
+    run_cursor_function(ui)
+}
+
+/// Opens the preview using the registered shortcut and waits for its input trace.
+pub fn request_rerun_shortcut(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-f6")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "ctrl-f6"),
+            ("command.executed", "projects.rerun-last"),
+            ("dialog.opened", "rerun-last"),
+        ],
+    )
+}
+
+fn cursor_run_and_rerun(ui: &mut Ui<'_>) -> Outcome {
+    open_cursor_tests(ui)?;
+    place_cursor(ui, 2, 8)?;
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    wait_for_cursor_menu(
+        ui,
+        RUN_CURSOR,
+        Some("no runnable test or main function contains the cursor"),
+    )?;
+    expect_disabled(ui, "menu.run", "test-at-cursor", "no runnable")?;
+    expect_disabled(ui, "menu.run", "rerun-last", "no run or test has started")?;
+    ui.checkpoint("cursor-menu-disabled")?;
+    ui.click(TEST_CURSOR)?;
+    ui.expect_no_trace(mark, "task.started")?;
+
+    run_cursor_function(ui)?;
+    ui.checkpoint("cursor-test-function")?;
+
+    place_cursor(ui, 6, 6)?;
+    choose_cursor_action(
+        ui,
+        TEST_CURSOR,
+        "rust.test-at-cursor",
+        "tests::answer_is_forty_two tests::answer_is_positive --exact",
+    )?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib checks · tests: failed (exit code 101); 1 passed, 1 failed",
+    )?;
+    ui.checkpoint("cursor-test-module")?;
+
+    select_workspace_main(ui)?;
+    place_cursor(ui, 2, 8)?;
+    choose_cursor_action(
+        ui,
+        RUN_CURSOR,
+        "rust.run-at-cursor",
+        "cargo run -p app --bin app",
+    )?;
+    expect_label(ui, TEST_RUN, "Run bin app · main: succeeded")?;
+    ui.checkpoint("cursor-main")?;
+    ui.click(BUILD_OUTPUT_TAB)?;
+    expect_build_line(ui, "Hello, RetroWork!")?;
+
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.rerun-tests")?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(
+            mark,
+            &[
+                (
+                    "task.started",
+                    "tests::answer_is_forty_two tests::answer_is_positive --exact",
+                ),
+                ("task.finished", "Test lib checks · tests: failed"),
+            ],
+        )
+    })?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib checks · tests: failed (exit code 101); 1 passed, 1 failed",
+    )?;
+
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.rerun-failed-tests")?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(
+            mark,
+            &[
+                ("task.started", "--exact tests::answer_is_forty_two"),
+                ("task.finished", ""),
+            ],
+        )
+    })?;
+    request_rerun_shortcut(ui)?;
+    ui.expect_text_contains(RERUN_MESSAGE, "Tests: tests::answer_is_forty_two")?;
+    ui.checkpoint("rerun-failed-selection")?;
+    ui.click(RERUN_CANCEL)?;
+    ui.expect_absent(RERUN_MESSAGE)?;
+
+    ui.double_click(&project_node("target:checks:lib:checks"))?;
+    place_cursor(ui, 6, 6)?;
+    choose_cursor_action(
+        ui,
+        TEST_CURSOR,
+        "rust.test-at-cursor",
+        "tests::answer_is_forty_two tests::answer_is_positive --exact",
+    )?;
+    let selected = test_item(ui, "passed  tests::answer_is_positive")?;
+    ui.click(&selected)?;
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.rerun-tests")?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(
+            mark,
+            &[
+                ("task.started", "--exact tests::answer_is_positive"),
+                ("task.finished", ""),
+            ],
+        )
+    })?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.build-configuration.Release")?;
+    ui.expect_text(BUILD_SELECTOR, "Release")?;
+    ui.click(&project_node("project"))?;
+    ui.expect_text(&project_node("project"), "collapsed")?;
+    open_project(ui, "test-names", "test-names")?;
+    ui.double_click("view.projects.tree.node.p2/target:alpha:test:first")?;
+    ui.expect_text_contains("doc.source", "#[test]")?;
+
+    let cancelled = ui.trace_mark()?;
+    request_rerun_shortcut(ui)?;
+    ui.expect_text_contains(RERUN_MESSAGE, &format!("Tests: {CURSOR_TEST}"))?;
+    ui.expect_text_contains(RERUN_MESSAGE, "Project: workspace")?;
+    ui.expect_text_contains(RERUN_MESSAGE, "Configuration: Debug")?;
+    ui.checkpoint("rerun-original-context")?;
+    ui.click(RERUN_CANCEL)?;
+    ui.expect_absent(RERUN_MESSAGE)?;
+    ui.expect_no_trace(cancelled, "task.started")?;
+    ui.expect_text_contains("doc.source", "#[test]")?;
+
+    let accepted = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.rerun-last")?;
+    ui.expect_trace(
+        accepted,
+        &[
+            ("ui.activate", "menu.run.rerun-last"),
+            ("command.executed", "projects.rerun-last"),
+            ("dialog.opened", "rerun-last"),
+        ],
+    )?;
+    ui.expect_text_contains(RERUN_MESSAGE, "Configuration: Debug")?;
+    ui.expect_no_trace(accepted, "task.started")?;
+    ui.click(RERUN_CONFIRM)?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(accepted, &[
+            ("dialog.closed", "rerun-last.confirm"),
+            ("task.started", "cargo test -p checks --lib --profile=dev --message-format=json --color never --"),
+            ("task.finished", "Test lib checks: succeeded"),
+        ])
+    })?;
+    ui.expect_text(BUILD_SELECTOR, "Release")?;
+    ui.expect_text_contains("doc.source", "#[test]")?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib checks: succeeded; 1 passed, 0 failed",
+    )?;
+    test_item(ui, "passed  tests::answer_is_positive")?;
+    ui.checkpoint("rerun-original-result")
 }
 
 fn cargo_configuration_and_test_results(ui: &mut Ui<'_>) -> Outcome {

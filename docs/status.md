@@ -225,6 +225,22 @@ access.
   Failed Tests (Ctrl+Shift+F6) repeat the run's project and options, and
   output the harness did not report in a recognized form is flagged, not
   guessed.
+- Run at Cursor and Test at Cursor use rust-analyzer runnables for the
+  active Rust document in an open Cargo project. The innermost runnable
+  supplies the Cargo target and test function, test module, or program entry
+  point. Module launches list one Cargo target and run the exact names of
+  its module descendants in bounded batches.
+  The active build configuration applies. The commands show a disabled
+  reason while analysis is unavailable or no supported item contains
+  the caret. Test Results shows test cases or the program exit status and
+  retains the previous test run for test-specific reruns.
+- Rerun Last (Ctrl+F6) previews the original project, scope, configuration
+  and any test names explicitly selected in Test Results. It repeats the last
+  started Run or Test after confirmation, even from a
+  different active project. Its captured settings survive configuration
+  changes in the same app session. Closing the original project or removing
+  its target prevents replay. The native `rust-cursor-run-and-rerun`
+  scenario exercises the menus, shortcut, cancellation and cross-project replay.
 - Ninja exercises the same project/task infrastructure, including provider-owned
   target IDs, targets without source paths, shared actions and a custom Clean
   action contributed without changing a central action enum.

@@ -2198,3 +2198,369 @@ exec "$REAL_CARGO" "$@"
     assert!(!leader.exists());
     assert_eq!(trace(&platform, "rust.check.published").len(), 1);
 }
+
+/// A standalone Cargo project for cursor actions.
+fn cursor_package(source: &str) -> tempfile::TempDir {
+    let package = package();
+    let config = package.path().join(".retrowork");
+    fs::create_dir(&config).unwrap();
+    fs::write(
+        config.join("project.toml"),
+        "version = 1\nname = \"sample\"\nprovider = \"cargo\"\n",
+    )
+    .unwrap();
+    fs::write(package.path().join("src/lib.rs"), source).unwrap();
+    package
+}
+
+#[test]
+fn cursor_actions_follow_the_runnable_revision_and_server_lifecycle() {
+    let package = cursor_package("fn helper() {}\n\n#[test]\nfn chosen() {}\n");
+    let path = package.path().join("src/lib.rs");
+
+    let mut platform = platform();
+    open_project(&mut platform, package.path());
+    let id = open(&mut platform, &path);
+    let session = active(&platform).1.unwrap();
+    let run = CommandId::literal("rust.run-at-cursor");
+    let test = CommandId::literal("rust.test-at-cursor");
+    let enabled = |platform: &Platform| {
+        platform.command_disabled_reason(&run, None).is_none()
+            && platform.command_disabled_reason(&test, None).is_none()
+    };
+    session.set_cursor(TextPoint::new(4, 6));
+    settle(&mut platform, "the test runnable", enabled);
+
+    session.set_cursor(TextPoint::new(1, 5));
+    for command in [&run, &test] {
+        let reason = platform.command_disabled_reason(command, None).unwrap();
+        assert!(reason.contains("no runnable"), "{reason}");
+    }
+
+    session.set_cursor(TextPoint::new(4, 6));
+    platform
+        .execute(&CommandId::literal(COMMAND_RESTART), None)
+        .unwrap();
+    assert!(!enabled(&platform));
+    settle(&mut platform, "the restarted server's runnable", enabled);
+
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            SourceEvent::Edited("fn helper() {}\n\n\nfn chosen() {}\n".into()).into(),
+        )
+        .unwrap();
+    assert!(!enabled(&platform));
+    settle(&mut platform, "the non-test revision", |platform| {
+        platform
+            .command_disabled_reason(&test, None)
+            .is_some_and(|reason| reason.contains("no runnable"))
+    });
+    assert!(platform.execute(&run, None).is_err());
+}
+
+#[test]
+fn cursor_module_runs_exact_descendants_after_stopping_the_listing() {
+    let package = cursor_package(
+        r#"fn helper() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn passes() {}
+}
+
+#[cfg(test)]
+mod other {
+    mod tests {
+        #[test]
+        fn fails() { panic!("outside the selected module"); }
+    }
+}
+"#,
+    );
+    let mut platform = platform();
+    open_project(&mut platform, package.path());
+    open(&mut platform, &package.path().join("src/lib.rs"));
+    let session = active(&platform).1.unwrap();
+    let command = CommandId::literal("rust.test-at-cursor");
+    let module = TextPoint::new(4, 5);
+    session.set_cursor(module);
+    settle(&mut platform, "the module runnable", |platform| {
+        platform.command_disabled_reason(&command, None).is_none()
+    });
+
+    platform.execute(&command, None).unwrap();
+    settle(&mut platform, "the test listing starts", |platform| {
+        platform
+            .shell()
+            .trace()
+            .since(0)
+            .iter()
+            .any(|event| event.kind == "task.listing-tests")
+    });
+    platform
+        .execute(&CommandId::literal(retrowork_projects::COMMAND_STOP), None)
+        .unwrap();
+    settle(&mut platform, "the stopped listing finishes", |platform| {
+        platform
+            .shell()
+            .trace()
+            .since(0)
+            .iter()
+            .any(|event| event.kind == "task.finished")
+    });
+    assert!(
+        platform
+            .shell()
+            .trace()
+            .since(0)
+            .iter()
+            .all(|event| event.kind != "task.started")
+    );
+
+    let after_stop = platform.shell().trace().since(0).last().unwrap().seq;
+    session.set_cursor(TextPoint::new(1, 5));
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_RERUN_LAST),
+            None,
+        )
+        .unwrap();
+    let confirmation = platform.shell_mut().take_confirmation().unwrap();
+    assert!(
+        confirmation
+            .question()
+            .detail
+            .contains("lib sample · tests")
+    );
+    platform.answer_confirmation(&confirmation, true);
+    wait_for_module_result(&mut platform, after_stop);
+    let Some(ViewContent::Tree(results)) =
+        platform.view_content(&ViewId::literal(retrowork_projects::VIEW_TESTS))
+    else {
+        panic!("missing Test Results")
+    };
+    let labels: Vec<_> = results
+        .visible()
+        .into_iter()
+        .map(|(_, node)| node.label.as_str())
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("1 passed, 0 failed")),
+        "{labels:?}"
+    );
+    assert!(labels.contains(&"passed  tests::passes"), "{labels:?}");
+    assert!(
+        labels
+            .iter()
+            .all(|label| !label.contains("other::tests::fails")),
+        "{labels:?}"
+    );
+}
+
+fn wait_for_module_result(platform: &mut Platform, after: u64) {
+    settle(platform, "the module's tests finish", |platform| {
+        platform
+            .shell()
+            .trace()
+            .since(after)
+            .iter()
+            .any(|event| event.kind == "task.finished")
+    });
+}
+
+#[test]
+fn cursor_modules_use_the_resolved_package_and_run_all_exact_batches() {
+    use std::fmt::Write as _;
+
+    let workspace = cursor_package("");
+    let root = workspace.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for member in ["alpha", "beta"] {
+        let package = root.join(member);
+        fs::create_dir_all(package.join("tests")).unwrap();
+        fs::write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        let mut source = "mod tests {\n".to_owned();
+        if member == "alpha" {
+            source.push_str("#[test] fn only_alpha() {}\n");
+        } else {
+            // Keep the harness outcome but suppress fixture panic output.
+            source.push_str(
+                r#"
+                fn fail() {
+                    static HOOK: std::sync::Once = std::sync::Once::new();
+                    HOOK.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+                    panic!("inside");
+                }
+                #[test] fn beta_000() { fail(); }
+            "#,
+            );
+            for index in 1..129 {
+                writeln!(
+                    source,
+                    r#"#[test] fn beta_{index:03}() {{
+                        if std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/fail-all")).exists() {{
+                            fail();
+                        }}
+                    }}"#
+                ).unwrap();
+            }
+            source.push_str("#[test] fn beta_129() { fail(); }\n");
+        }
+        source.push_str(
+            "}\nmod other { mod tests { #[test] fn outside() { panic!(\"outside\"); } } }\n",
+        );
+        fs::write(package.join("tests/checks.rs"), source).unwrap();
+    }
+
+    let mut platform = platform();
+    open_project(&mut platform, root);
+    let view = ViewId::literal(retrowork_projects::VIEW_TESTS);
+    for (member, command, expected) in [
+        ("alpha", "rust.run-at-cursor", "1 passed, 0 failed"),
+        ("beta", "rust.test-at-cursor", "128 passed, 2 failed"),
+    ] {
+        open(&mut platform, &root.join(member).join("tests/checks.rs"));
+        active(&platform)
+            .1
+            .unwrap()
+            .set_cursor(TextPoint::new(1, 5));
+        let command = CommandId::literal(command);
+        settle(
+            &mut platform,
+            "the integration target's module runnable",
+            |platform| platform.command_disabled_reason(&command, None).is_none(),
+        );
+        let after = platform.shell().trace().since(0).last().unwrap().seq;
+        platform.execute(&command, None).unwrap();
+        wait_for_module_result(&mut platform, after);
+        let events = platform.shell().trace().since(after);
+        let target = format!("-p {member} --test checks");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "task.listing-tests" && event.detail.contains(&target))
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "task.test-batch")
+                .count(),
+            usize::from(member == "beta")
+        );
+        let Some(ViewContent::Tree(results)) = platform.view_content(&view) else {
+            panic!("missing Test Results")
+        };
+        let labels: Vec<_> = results
+            .visible()
+            .into_iter()
+            .map(|(_, node)| node.label.as_str())
+            .collect();
+        assert!(labels[0].contains(expected), "{:?}", labels[0]);
+        assert!(
+            labels
+                .iter()
+                .all(|label| !label.contains("other::tests::outside"))
+        );
+        if member == "alpha" {
+            assert!(labels.contains(&"passed  tests::only_alpha"));
+        } else {
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.starts_with("FAILED  tests::beta_129"))
+            );
+            assert!(!labels.contains(&"passed  tests::only_alpha"));
+        }
+    }
+
+    let failed = CommandId::literal(retrowork_projects::COMMAND_RERUN_FAILED);
+    let after = run_module_action(&mut platform, &failed);
+    let events = platform.shell().trace().since(after);
+    let command = &events
+        .iter()
+        .find(|event| event.kind == "task.started")
+        .unwrap()
+        .detail;
+    assert!(command.contains("-p beta --test checks"), "{command}");
+    let (_, arguments) = command.split_once(" -- ").unwrap();
+    assert_eq!(
+        arguments
+            .split_whitespace()
+            .filter(|arg| !arg.starts_with('-'))
+            .collect::<Vec<_>>(),
+        ["tests::beta_000", "tests::beta_129"]
+    );
+    assert!(arguments.split_whitespace().any(|arg| arg == "--exact"));
+    assert!(!events.iter().any(|event| matches!(
+        event.kind.as_str(),
+        "task.listing-tests" | "task.test-batch"
+    )));
+    assert_test_counts(&platform, &view, "0 passed, 2 failed");
+
+    let marker = root.join("beta/fail-all");
+    fs::write(&marker, "").unwrap();
+    run_module_action(&mut platform, &CommandId::literal("rust.test-at-cursor"));
+    assert_test_counts(&platform, &view, "0 passed, 130 failed");
+    fs::remove_file(marker).unwrap();
+
+    let after = run_module_action(&mut platform, &failed);
+    let events = platform.shell().trace().since(after);
+    let batches: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event.kind.as_str(), "task.started" | "task.test-batch"))
+        .map(|event| {
+            assert!(
+                event.detail.contains("-p beta --test checks"),
+                "{}",
+                event.detail
+            );
+            let (_, arguments) = event.detail.split_once(" -- ").unwrap();
+            let arguments: Vec<_> = arguments.split_whitespace().collect();
+            assert!(arguments.len() <= 128);
+            assert!(arguments.contains(&"--exact"));
+            arguments
+        })
+        .collect();
+    assert_eq!(batches.len(), 2);
+    let mut names: Vec<_> = batches
+        .into_iter()
+        .flatten()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        (0..130)
+            .map(|index| format!("tests::beta_{index:03}"))
+            .collect::<Vec<_>>()
+    );
+    assert_test_counts(&platform, &view, "128 passed, 2 failed");
+}
+
+fn run_module_action(platform: &mut Platform, command: &CommandId) -> u64 {
+    let after = platform.shell().trace().since(0).last().unwrap().seq;
+    assert_eq!(platform.command_disabled_reason(command, None), None);
+    platform.execute(command, None).unwrap();
+    wait_for_module_result(platform, after);
+    after
+}
+
+fn assert_test_counts(platform: &Platform, view: &ViewId, expected: &str) {
+    let Some(ViewContent::Tree(results)) = platform.view_content(view) else {
+        panic!("missing Test Results");
+    };
+    let label = &results.roots[0].label;
+    assert!(label.contains(expected), "{label}");
+}

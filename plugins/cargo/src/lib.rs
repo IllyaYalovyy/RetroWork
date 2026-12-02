@@ -362,9 +362,11 @@ fn find_target<'a>(project: &'a Project, unit: &str, id: &str) -> Result<&'a Tar
         .ok_or_else(|| format!("package `{unit}` has no target `{id}`"))
 }
 
+const MAX_HARNESS_ARGUMENTS: usize = 128;
+
 /// Checks program or test harness arguments: bounded and without NUL.
 fn check_arguments(arguments: &[String]) -> Result<(), String> {
-    if arguments.len() > 128
+    if arguments.len() > MAX_HARNESS_ARGUMENTS
         || (arguments.iter()).any(|argument| argument.len() > 8192 || argument.contains('\0'))
     {
         return Err("too many or oversized program arguments".into());
@@ -668,6 +670,33 @@ impl ProjectProvider for CargoProvider {
         items
     }
 
+    fn plan_test_module(
+        &self,
+        spec: &ProcessSpec,
+    ) -> Result<retrowork_projects::TestModulePlan, String> {
+        let (cargo, _) = harness_arguments(&spec.args);
+        let mut listing = spec.clone();
+        listing.args.truncate(cargo.len());
+        listing.args.extend(["--".to_owned(), "--list".to_owned()]);
+        listing.merge_output = false;
+        Ok(retrowork_projects::TestModulePlan {
+            listing,
+            test_name: |line| {
+                (line.stream == Stream::Stdout)
+                    .then(|| line.text.strip_suffix(": test"))
+                    .flatten()
+            },
+        })
+    }
+
+    fn plan_exact_test_batches(
+        &self,
+        spec: &ProcessSpec,
+        tests: &[String],
+    ) -> Result<std::collections::VecDeque<Vec<String>>, String> {
+        exact_test_batches(spec, tests)
+    }
+
     fn select_tests(
         &self,
         arguments: &[String],
@@ -713,6 +742,63 @@ impl ProjectProvider for CargoProvider {
     ) -> Result<(), String> {
         settings::check(project, facts, configuration)
     }
+}
+
+/// Separates Cargo arguments from the executable arguments after `--`.
+fn harness_arguments(arguments: &[String]) -> (&[String], &[String]) {
+    match arguments.iter().position(|argument| argument == "--") {
+        Some(split) => (&arguments[..split], &arguments[split + 1..]),
+        None => (arguments, &[]),
+    }
+}
+
+/// Partitions exact names so each invocation stays within the argument limits.
+fn exact_test_batches(
+    spec: &ProcessSpec,
+    tests: &[String],
+) -> Result<std::collections::VecDeque<Vec<String>>, String> {
+    const MAX_NAME_BYTES_PER_BATCH: usize = 64 * 1024;
+    if tests
+        .iter()
+        .any(|name| name.is_empty() || name.starts_with('-'))
+    {
+        return Err("invalid exact test name".into());
+    }
+    let (cargo, options) = harness_arguments(&spec.args);
+    let add_exact = !options.iter().any(|option| option == "--exact");
+    let names_per_batch = MAX_HARNESS_ARGUMENTS
+        .checked_sub(options.len() + usize::from(add_exact))
+        .filter(|count| *count > 0)
+        .ok_or("too many test harness options for exact selection")?;
+    let mut batches = std::collections::VecDeque::new();
+    let mut remaining = tests;
+    while !remaining.is_empty() {
+        let mut bytes = 0;
+        let count = remaining
+            .iter()
+            .take(names_per_batch)
+            .take_while(|name| {
+                bytes += name.len() + 1;
+                bytes <= MAX_NAME_BYTES_PER_BATCH
+            })
+            .count();
+        if count == 0 {
+            return Err("an exact test name exceeds the batch size".into());
+        }
+        let (names, rest) = remaining.split_at(count);
+        let mut arguments = options.to_vec();
+        arguments.extend_from_slice(names);
+        if add_exact {
+            arguments.push("--exact".into());
+        }
+        check_arguments(&arguments)?;
+        let mut args = cargo.to_vec();
+        args.push("--".into());
+        args.extend(arguments);
+        batches.push_back(args);
+        remaining = rest;
+    }
+    Ok(batches)
 }
 
 /// Test harness options whose value is the next argument.

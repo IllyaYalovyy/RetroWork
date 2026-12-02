@@ -522,11 +522,13 @@ impl ProjectWorkspace {
         self.check_origin(&pending)?;
         self.available_on(&pending.action, &pending.launch.scope)
             .map_err(CommandError::failed)?;
-        let requested = self.requested_action(&pending.action, &pending.launch)?;
-        if !requested.same_configuration(&pending.requested) {
-            return Err(CommandError::failed(
-                "The launch configuration changed; request the action again",
-            ));
+        if !pending.requested.frozen {
+            let current = self.requested_action(&pending.action, &pending.launch)?;
+            if !current.same_configuration(&pending.requested) {
+                return Err(CommandError::failed(
+                    "The launch configuration changed; request the action again",
+                ));
+            }
         }
         let mut checked = 0;
         for tab in cx.shell.documents() {
@@ -556,7 +558,7 @@ impl ProjectWorkspace {
             ));
         }
 
-        self.start_requested(&pending.action, &pending.launch, requested, cx)
+        self.start_requested(&pending.action, &pending.launch, pending.requested, cx)
     }
 
     /// Refreshes ownership off the UI thread. A cancelled or superseded result cannot launch.

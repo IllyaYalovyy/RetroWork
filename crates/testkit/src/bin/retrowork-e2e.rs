@@ -1625,6 +1625,11 @@ fn run_negative_controls(
             scenarios::CARGO_EDITOR_TEST,
         ),
         (
+            scenarios::DROPPED_RERUN_SHORTCUT,
+            Fault::DropKeyboard,
+            scenarios::CURSOR_RUN,
+        ),
+        (
             "dropped-pointer-configuring-cargo",
             Fault::DropPointer,
             "cargo-configuration-and-test-results",
@@ -1719,6 +1724,9 @@ fn run_negative_controls(
                     ui.click("menu.run")?;
                     ui.expect_present("menu.run.rust-project-settings")?;
                 }
+                if scenario == scenarios::CURSOR_RUN {
+                    scenarios::prepare_rerun_shortcut(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::CARGO_EDITOR_TEST {
                     scenarios::request_unsaved_cargo_test(&mut Ui::new(&mut app))?;
                 }
@@ -1762,6 +1770,7 @@ fn run_negative_controls(
                             scenarios::edit_workspace_configurations(&mut ui)
                         }
                         (scenarios::RUST_POLICY, _) => scenarios::choose_rust_policy(&mut ui),
+                        (scenarios::CURSOR_RUN, _) => scenarios::request_rerun_shortcut(&mut ui),
                         (scenarios::CARGO_EDITOR_TEST, _) => {
                             scenarios::approve_cargo_manifest(&mut ui)
                         }
@@ -1814,6 +1823,7 @@ fn run_negative_controls(
                         "dropped-pointer-opening-rust-policy" => {
                             "trace has no `ui.activate menu.run.rust-project-settings`"
                         }
+                        scenarios::DROPPED_RERUN_SHORTCUT => "trace has no `ui.key_down ctrl-f6`",
                         scenarios::DROPPED_LAUNCH_CONFIRMATION => {
                             "timed out waiting for `dialog.save-manifests-before-launch.confirm`"
                         }

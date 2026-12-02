@@ -15,6 +15,7 @@
 //! checks on save use the Cargo module's compiler diagnostics.
 
 mod policy;
+mod runnables;
 mod save_checks;
 
 use std::{
@@ -126,6 +127,7 @@ impl Module for RustModule {
         let servers: Rc<LanguageServers> = cx.require_service()?;
         let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
         policy::contribute(cx, &workspace)?;
+        runnables::contribute(cx, &servers, &workspace)?;
         let checks = Rc::new(SaveChecks::new(Rc::clone(&workspace), cx.inbox()));
         cx.provide(Rc::clone(&checks))?;
         cx.manage(checks.clone());
