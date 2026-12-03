@@ -474,6 +474,28 @@ impl<'a> ActivationContext<'a> {
             .push((self.manifest.id.clone(), observer));
     }
 
+    /// Receives primary clicks in the source gutter, including on unmarked
+    /// lines. Each module may register one handler. Handlers run in module ID
+    /// order with their own command context.
+    pub fn on_gutter_click(
+        &mut self,
+        handler: impl Fn(
+            crate::GutterClick,
+            &mut crate::CommandContext<'_>,
+        ) -> Result<(), crate::CommandError>
+        + 'static,
+    ) -> Result<(), ActivationError> {
+        if self.staged.gutter_handlers.contains_key(&self.manifest.id) {
+            return Err(ActivationError::new(
+                "the module already handles gutter clicks",
+            ));
+        }
+        self.staged
+            .gutter_handlers
+            .insert(self.manifest.id.clone(), Rc::new(handler));
+        Ok(())
+    }
+
     /// Saves `state` with the session and hands it back at the next start.
     /// Fails if this module already registered one.
     pub fn session_state(&mut self, state: Rc<dyn SessionState>) -> Result<(), ActivationError> {

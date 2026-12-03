@@ -1,8 +1,9 @@
 //! Editable snapshots with one outstanding save and an independently tracked baseline.
 
 use crate::{
-    Severity, TextPoint,
+    CommandError, ModuleId, PlacedGutterMark, Severity, TextPoint,
     document_file::{Destination, Disk, DocumentFile, Replacement},
+    gutter::GutterMarks,
     recovery::RecoveredText,
 };
 use ropey::Rope;
@@ -43,6 +44,17 @@ impl From<SourceEvent> for crate::ViewEvent {
     fn from(event: SourceEvent) -> Self {
         Self::Native(crate::NativeValue::new(event))
     }
+}
+
+/// A single source edit and the snapshot immediately after it.
+#[derive(Clone, Debug)]
+pub struct SourceEdit {
+    /// The byte range replaced in the previous snapshot.
+    pub old_range: Range<usize>,
+    /// The byte offset after the replacement in `text`.
+    pub new_end: usize,
+    /// The complete source text after this edit.
+    pub text: Rope,
 }
 
 /// A document's current save state. Errors never clear unsaved changes.
@@ -154,6 +166,7 @@ struct State {
     diagnostics: Rc<[Diagnostic]>,
     /// Diagnostics for one saved revision, merged with live analysis for painting.
     saved_diagnostics: Option<SavedDiagnostics>,
+    gutter: GutterMarks,
 }
 
 #[derive(Debug)]
@@ -162,6 +175,18 @@ struct SavedDiagnostics {
     baseline: u64,
     items: Vec<Diagnostic>,
     merged: Rc<[Diagnostic]>,
+}
+
+impl State {
+    fn install_text(&mut self, text: Rope, edit: Option<(Range<usize>, usize)>) {
+        self.gutter.remap(&self.current, &text, edit);
+        self.current = text;
+    }
+
+    fn reload_text(&mut self, text: Rope) {
+        self.gutter.reload(&self.current, &text);
+        self.current = text;
+    }
 }
 
 /// Unsaved edits and the saved text they started from.
@@ -272,6 +297,7 @@ impl DocumentSession {
             selection: None,
             diagnostics: Rc::from([]),
             saved_diagnostics: None,
+            gutter: GutterMarks::default(),
         })))
     }
 
@@ -513,7 +539,7 @@ impl DocumentSession {
             .revision
             .checked_add(1)
             .expect("document revision exhausted");
-        state.current = text.clone();
+        state.reload_text(text.clone());
         state.saved = text;
         state.selection = None;
         state.echo = None;
@@ -537,6 +563,17 @@ impl DocumentSession {
     /// The editor's report of the text that a [`Self::replace`] just put in
     /// is not another edit and changes nothing.
     pub fn edit(&self, text: Rope) {
+        self.edit_text(text, &[]);
+    }
+
+    /// Accepts a batch of edits in application order as one revision.
+    pub fn edit_ranges(&self, edits: &[SourceEdit]) {
+        if let Some(last) = edits.last() {
+            self.edit_text(last.text.clone(), edits);
+        }
+    }
+
+    fn edit_text(&self, text: Rope, edits: &[SourceEdit]) {
         let mut state = self.0.borrow_mut();
         if state.echo.take().is_some_and(|echo| echo == text) {
             return;
@@ -549,8 +586,56 @@ impl DocumentSession {
         if !state.dirty {
             state.stale_baseline = None;
         }
-        state.current = text;
+        if edits.is_empty() {
+            state.install_text(text, None);
+        } else {
+            for edit in edits {
+                state.install_text(
+                    edit.text.clone(),
+                    Some((edit.old_range.clone(), edit.new_end)),
+                );
+            }
+        }
         state.selection = None;
+    }
+
+    /// Visible marks ordered by line, plugin ID, kind and description.
+    pub fn gutter_marks(&self) -> Rc<[PlacedGutterMark]> {
+        self.0.borrow().gutter.visible()
+    }
+
+    pub(crate) fn accepts_gutter_line(&self, revision: u64, line: usize) -> bool {
+        let state = self.0.borrow();
+        state.revision == revision
+            && (1..=state.current.len_lines(ropey::LineType::LF)).contains(&line)
+    }
+
+    pub(crate) fn set_gutter_mark(
+        &self,
+        owner: &ModuleId,
+        revision: u64,
+        line: usize,
+        kind: &str,
+        description: Option<&str>,
+    ) -> Result<(), CommandError> {
+        if !self.accepts_gutter_line(revision, line) {
+            return Err(CommandError::failed(
+                "Gutter mark does not name a line in the current revision",
+            ));
+        }
+        let mut state = self.0.borrow_mut();
+        let byte = state
+            .current
+            .line_to_byte_idx(line - 1, ropey::LineType::LF);
+        state.gutter.set(owner, line, byte, kind, description)
+    }
+
+    pub(crate) fn clear_gutter_owner(&self, owner: &ModuleId) {
+        self.0.borrow_mut().gutter.clear_owner(owner);
+    }
+
+    pub(crate) fn clear_gutter(&self) {
+        self.0.borrow_mut().gutter = GutterMarks::default();
     }
 
     /// Replaces the whole text if the document still has `revision`, for tools

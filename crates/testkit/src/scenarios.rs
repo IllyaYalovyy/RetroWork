@@ -69,8 +69,19 @@ pub const EVERYDAY_RUST: &str = "everyday-rust-edit-and-test";
 /// Drops the Apply click in the everyday workflow's rename preview.
 pub const DROPPED_EVERYDAY_RENAME: &str = "dropped-pointer-applying-everyday-rename";
 
+/// Click and edit a source with the sample gutter plugin active.
+pub const GUTTER_MARKS: &str = "source-gutter-marks";
+/// Drops the click on the sample gutter after opening the source.
+pub const DROPPED_GUTTER_CLICK: &str = "dropped-source-gutter-click";
+
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: GUTTER_MARKS,
+        proves: "toggles a sample plugin mark with the pointer, follows the marked line through a keyboard edit and undo, and leaves the source unchanged when toggling",
+        run: source_gutter_marks,
+        native_only: true,
+    },
     Scenario {
         name: EVERYDAY_RUST,
         proves: "imports a Cargo workspace, creates a module, completes a type with its import, extracts and renames across crates, undoes and reapplies the rename, and formats, tests and repairs the new source",
@@ -3438,6 +3449,93 @@ const LINE_TEXT: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
 /// Replaces the active source's text with four short lines.
 pub fn prepare_line_source(ui: &mut Ui<'_>) -> Outcome {
     type_lines(ui, &LINE_TEXT)
+}
+
+fn source_gutter_marks(ui: &mut Ui<'_>) -> Outcome {
+    select_workspace_main(ui)?;
+    prepare_gutter_marks(ui)?;
+    exercise_gutter_marks(ui)?;
+    restore_gutter_mark_with_pastes(ui)
+}
+
+/// Pastes back a deleted block one line at a time using the editor clipboard.
+fn restore_gutter_mark_with_pastes(ui: &mut Ui<'_>) -> Outcome {
+    let first_column = |ui: &mut Ui<'_>, line| -> Outcome {
+        ui.press("ctrl-home")?;
+        for _ in 1..line {
+            ui.press("down")?;
+        }
+        ui.press("home")
+    };
+    type_lines(
+        ui,
+        &["alpha", "beta", "gamma", "delta", "beta", "gamma", "tail"],
+    )?;
+    ui.click("doc.gutter.3")?;
+    ui.expect_selected("doc.gutter.3", true)?;
+    first_column(ui, 2)?;
+    ui.press("shift-down")?;
+    ui.press("shift-down")?;
+    ui.expect_text("doc.selection", "beta\ngamma\n")?;
+    ui.press("delete")?;
+    expect_document(ui, "alpha\ndelta\nbeta\ngamma\ntail")?;
+    ui.expect_selected("doc.gutter.2", false)?;
+    ui.expect_selected("doc.gutter.4", false)?;
+
+    for (copy_line, paste_line) in [(3, 2), (5, 3)] {
+        first_column(ui, copy_line)?;
+        ui.press("shift-down")?;
+        ui.press("ctrl-c")?;
+        first_column(ui, paste_line)?;
+        ui.press("ctrl-v")?;
+        ui.expect_selected("doc.gutter.3", paste_line == 3)?;
+    }
+    expect_document(ui, "alpha\nbeta\ngamma\ndelta\nbeta\ngamma\ntail")?;
+    ui.expect_selected("doc.gutter.6", false)?;
+    ui.checkpoint("restored-after-separate-pastes")
+}
+
+/// Sets up a known buffer through real input before the gutter is exercised.
+pub fn prepare_gutter_marks(ui: &mut Ui<'_>) -> Outcome {
+    prepare_line_source(ui)?;
+    expect_document(ui, &LINE_TEXT.join("\n"))?;
+    ui.expect_selected("doc.gutter.2", false)
+}
+
+/// Clicks the second line's mark strip and waits for the routed event.
+pub fn toggle_gutter_mark(ui: &mut Ui<'_>, selected: bool) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click("doc.gutter.2")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("gutter.clicked", "line 2 revision "),
+        ],
+    )?;
+    ui.expect_selected("doc.gutter.2", selected)
+}
+
+/// Runs the same gutter input and keyboard workflow in both kinds of window.
+pub fn exercise_gutter_marks(ui: &mut Ui<'_>) -> Outcome {
+    toggle_gutter_mark(ui, true)?;
+    ui.expect_text("doc.gutter.2", "sample.gutter · bookmark · Bookmark")?;
+    ui.expect_focused("doc.source")?;
+    expect_line(ui, 1, "alpha")?;
+    ui.checkpoint("marked")?;
+
+    ui.press("enter")?;
+    ui.expect_selected("doc.gutter.2", false)?;
+    ui.expect_selected("doc.gutter.3", true)?;
+    ui.checkpoint("moved-after-edit")?;
+
+    ui.press("ctrl-z")?;
+    ui.expect_selected("doc.gutter.2", true)?;
+    ui.expect_selected("doc.gutter.3", false)?;
+    expect_document(ui, &LINE_TEXT.join("\n"))?;
+    toggle_gutter_mark(ui, false)?;
+    expect_document(ui, &LINE_TEXT.join("\n"))?;
+    ui.checkpoint("cleared-after-undo")
 }
 
 /// Chooses an item of the Edit menu with the pointer.

@@ -383,6 +383,22 @@ pub trait ViewProvider {
         Ok(())
     }
 
+    /// Accepts native source edits. Providers that only use snapshots receive
+    /// the final text via the regular source event.
+    fn source_edits(
+        &self,
+        edits: &[crate::document_session::SourceEdit],
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        if let Some(last) = edits.last() {
+            self.handle(
+                crate::document_session::SourceEvent::Edited(last.text.clone()).into(),
+                cx,
+            )?;
+        }
+        Ok(())
+    }
+
     /// The editing session of a document. The platform keeps its unsaved text
     /// for crash recovery and, after a restore, keeps the recovered text stored
     /// until this session reports it accepted. `None` while loading or for

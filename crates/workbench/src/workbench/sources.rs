@@ -11,6 +11,8 @@
 //! whose text has since changed. Closing the document drops the editor and
 //! with it the parser, its tree and any pending parse.
 
+mod gutter;
+
 use super::{find::SearchBar, *};
 use gpui::component::{
     ActiveTheme as _, Rope,
@@ -24,7 +26,7 @@ use gpui::component::{
 use retrowork_platform::{
     DocumentId, Indentation, Reveal, Severity, SourceModel, TextPoint,
     brackets::{MAX_SCANNED_BYTES, matching_bracket},
-    document_session::{Diagnostic, DocumentSession},
+    document_session::{Diagnostic, DocumentSession, SourceEdit},
 };
 use std::sync::Arc;
 
@@ -44,6 +46,7 @@ pub(super) struct SourceEditor {
     /// placed for.
     diagnostics: Option<(Rc<[Diagnostic]>, u64)>,
     brackets: BracketMatch,
+    gutter: Option<gutter::SourceGutter>,
     _observation: Subscription,
     _edits: Subscription,
 }
@@ -119,18 +122,22 @@ impl Workbench {
                 &input,
                 window,
                 move |this, _, event: &InputEditsEvent, window, cx| {
-                    if let Some((_, text)) = event.edits().last() {
+                    if !event.edits().is_empty() && this.shutdown.is_none() {
                         if let Some(editor) = this.source_editors.get_mut(&id) {
                             editor.brackets.cursor = None;
                         }
                         this.refresh_search(id, false, cx);
-                        this.view_event(
-                            &ViewTarget::Document(id),
-                            retrowork_platform::document_session::SourceEvent::Edited(text.clone())
-                                .into(),
-                            window,
-                            cx,
-                        );
+                        let edits: Vec<_> = event
+                            .edits()
+                            .iter()
+                            .map(|(edit, text)| SourceEdit {
+                                old_range: edit.start_byte..edit.old_end_byte,
+                                new_end: edit.new_end_byte,
+                                text: text.clone(),
+                            })
+                            .collect();
+                        let _ = this.platform.source_edits(id, &edits);
+                        this.after_change(window, cx);
                     }
                 },
             );
@@ -163,6 +170,7 @@ impl Workbench {
                 replacements: 0,
                 diagnostics: None,
                 brackets: BracketMatch::default(),
+                gutter: None,
                 _observation: observation,
                 _edits: edits,
             }
@@ -215,6 +223,26 @@ impl Workbench {
             editor.show_replacement(session, window, cx);
             editor.show_diagnostics(session, cx);
         }
+        let clickable = self.platform.has_gutter_handlers();
+        let gutter = match model
+            .editing
+            .as_ref()
+            .map(|session| (session, session.gutter_marks()))
+        {
+            Some((session, marks)) if clickable || !marks.is_empty() => {
+                let gutter = editor
+                    .gutter
+                    .get_or_insert_with(|| gutter::SourceGutter::new(&editor.input, cx));
+                gutter.show(marks, session.revision(), &editor.input, cx);
+                Some(gutter.controls(id, &editor.input, &self.frame, cx.weak_entity(), clickable))
+            }
+            _ => {
+                if let Some(gutter) = editor.gutter.take() {
+                    gutter.remove(cx);
+                }
+                None
+            }
+        };
         let matched = editor.show_brackets(model.language, cx);
         let state = editor.input.read(cx);
         let cursor = state.cursor();
@@ -324,6 +352,7 @@ impl Workbench {
                             .bordered(false)
                             .h(gpui::relative(1.)),
                     )
+                    .children(gutter)
                     .child(
                         Probe::new("doc.source", Role::TextField, "Source")
                             .value(current)

@@ -30,6 +30,7 @@
 //! | `doc.filter` | filter field of the active document; value is its text |
 //! | `doc.summary` | summary line of the active document |
 //! | `doc.caret` | the caret of the active source, as the editor last laid it out |
+//! | `doc.gutter.<line>` | visible mark strip for a one-based source line |
 //! | `context.<context>` | the open context menu: `editor`, `tree.<view>` or `list.<view>` |
 //! | `context.<context>.<item>` | item of the open context menu |
 //! | `palette.query` | search field of the command palette; value is its text |

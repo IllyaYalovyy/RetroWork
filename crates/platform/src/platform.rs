@@ -701,6 +701,28 @@ impl Platform {
         target: &ViewTarget,
         event: ViewEvent,
     ) -> Result<(), CommandError> {
+        self.dispatch_view_event(target, |provider, cx| provider.handle(event, cx))
+    }
+
+    /// Delivers a batch of native source edits to the identified document.
+    pub fn source_edits(
+        &mut self,
+        document: DocumentId,
+        edits: &[crate::document_session::SourceEdit],
+    ) -> Result<(), CommandError> {
+        self.dispatch_view_event(&ViewTarget::Document(document), |provider, cx| {
+            provider.source_edits(edits, cx)
+        })
+    }
+
+    fn dispatch_view_event(
+        &mut self,
+        target: &ViewTarget,
+        deliver: impl FnOnce(
+            &dyn crate::ViewProvider,
+            &mut CommandContext<'_>,
+        ) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
         if self.shutting_down.get() {
             return Err(CommandError::failed("platform is shutting down"));
         }
@@ -716,16 +738,15 @@ impl Platform {
                 .map(|document| (document.owner.clone(), Rc::clone(&document.provider))),
         };
         let result = match provider {
-            Some((owner, provider)) => provider
-                .handle(
-                    event,
-                    &mut CommandContext {
-                        shell: &mut self.shell,
-                        services: self.services.access(Some(&owner)),
-                        args: None,
-                    },
-                )
-                .and_then(|()| self.drain_requests()),
+            Some((owner, provider)) => deliver(
+                provider.as_ref(),
+                &mut CommandContext {
+                    shell: &mut self.shell,
+                    services: self.services.access(Some(&owner)),
+                    args: None,
+                },
+            )
+            .and_then(|()| self.drain_requests()),
             None => Err(CommandError::Failed(format!(
                 "no such view target: {target:?}"
             ))),
@@ -735,6 +756,52 @@ impl Platform {
         }
         self.save_if_changed();
         result
+    }
+
+    /// Whether active plugins have requested clicks in the source gutter.
+    pub fn has_gutter_handlers(&self) -> bool {
+        !self.shutting_down.get() && !self.contributions.gutter_handlers.is_empty()
+    }
+
+    /// Delivers a primary click from the gutter to registered plugins. Stale
+    /// clicks, closed or inactive documents, and out-of-range lines are ignored.
+    pub fn gutter_click(&mut self, click: crate::GutterClick) {
+        if !self.has_gutter_handlers()
+            || !self
+                .shell
+                .active_document()
+                .filter(|document| document.id == click.document)
+                .and_then(|document| document.provider.session())
+                .is_some_and(|session| session.accepts_gutter_line(click.revision, click.line))
+        {
+            return;
+        }
+        self.shell.trace_mut().record(
+            "gutter.clicked",
+            format!("line {} revision {}", click.line, click.revision),
+        );
+        let mut errors = Vec::new();
+        for (owner, handler) in &self.contributions.gutter_handlers {
+            let pending = self.shell.requests.len();
+            if let Err(error) = handler(
+                click,
+                &mut CommandContext {
+                    shell: &mut self.shell,
+                    services: self.services.access(Some(owner)),
+                    args: None,
+                },
+            ) {
+                self.shell.requests.truncate(pending);
+                errors.push(error);
+            }
+        }
+        if let Err(error) = self.drain_requests() {
+            errors.push(error);
+        }
+        for error in errors {
+            self.report_failure("Gutter click failed", &error);
+        }
+        self.save_if_changed();
     }
 
     /// Current content of a docked view.
@@ -912,6 +979,11 @@ impl Platform {
         }
         let workers = if !self.shutting_down.replace(true) {
             self.services.reader().close();
+            for document in self.shell.documents() {
+                if let Some(session) = document.provider.session() {
+                    session.clear_gutter();
+                }
+            }
             self.services.shutdown()
         } else {
             Vec::new()

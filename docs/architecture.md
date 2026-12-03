@@ -461,6 +461,48 @@ The workbench hands the indentation to the editor widget with `set_tab_size`,
 so the widget's own Tab and automatic indent insert it, and the font to its
 text style. The status line shows `Spaces: N (origin)` or `Tabs: N (origin)`.
 
+### Gutter marks
+
+Bundled Rust modules can use `CommandContext::set_gutter_mark` and
+`remove_gutter_mark` with a document ID, its current revision, a one-based
+line and a plugin-defined kind. A mark also carries a short description.
+Ownership follows the command or completion's module. A module can clear
+its own marks, including hidden ones, with `clear_gutter_marks`. The platform
+rejects stale revisions and limits each editable document to 256 marks.
+
+`ActivationContext::on_gutter_click` subscribes to primary clicks in the
+strip, including unmarked rows. The platform checks the active document,
+line and revision before delivering the event in module ID order. Marks on
+the same line share one indicator, and its tooltip lists them by module ID,
+kind and description. The gutter uses the editor's display layout and
+decoration strip. Changing a mark leaves the text and caret in place.
+
+The editing session tracks byte positions through typing and undo so marks
+can return to their original lines after a join is undone. The document
+keeps affected positions for up to 1,000 edit groups, including undoable tool
+replacements. Adjacent same-line insertions and adjacent Backspace or Delete
+changes share a group, up to 1,000 changes. Edits share identical position
+snapshots. To bound memory, the document also drops the oldest groups when
+it would exceed 256,000 saved positions. An inverse edit restores the
+positions from the latest record. A reload resets the history. Whole lines
+that disappear hide their marks. Both sides of the deletion gap track edits.
+Matching lines added to the gap or returned by a replacement can restore
+hidden marks and their columns.
+Each returning line restores marks from one original row, including marks
+from multiple plugins on that row. When identical deleted lines return in
+stages, the gap retains returning rows and the marks stay hidden until every
+removed copy is back, because one copy cannot show which occurrence it is.
+Related changed regions share the same occurrence count, including earlier
+rows with no marks. Restoring by matching text is a best effort for text
+that returns by typing, pasting or reload. Only undo restores exact positions.
+Whole-line replacements and reload align lines. An unambiguous moved line
+keeps its mark, and remaining lines can be paired by position within a
+changed region. Alignment work is bounded for large replacements. Marks
+sharing a search range use one scan, which retains only the requested
+occurrences and enough matches to decide uniqueness.
+The platform discards the marks when a tab closes or modules shut down.
+Marks live in memory for the open document.
+
 ### Navigation history
 
 There is one path for jumps. `open_source` delivers `ViewEvent::Jump(point)`

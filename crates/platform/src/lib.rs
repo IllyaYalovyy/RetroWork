@@ -30,6 +30,7 @@
 //! | A docked panel | [`ActivationContext::view`] with a [`ViewProvider`] |
 //! | A document type for the centre area | [`ActivationContext::document_factory`] |
 //! | Following open documents as they change | [`ActivationContext::observe_documents`] |
+//! | Source editor gutter clicks | [`ActivationContext::on_gutter_click`] |
 //! | An API for other modules | [`ActivationContext::provide`] / [`ActivationContext::require_service`] |
 //! | A data hook other modules and packages can fill | [`ActivationContext::extension_point`] |
 //! | A setting people can change in a settings file | [`ActivationContext::setting`] |
@@ -47,6 +48,7 @@ pub mod core;
 pub mod document_file;
 pub mod document_session;
 pub mod external;
+mod gutter;
 pub mod id;
 pub mod layout;
 pub mod line_edit;
@@ -78,6 +80,7 @@ pub use contribution::{
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, ToolbarItem, ViewLocation,
     ViewSpec,
 };
+pub use gutter::{GutterClick, GutterMark, MAX_GUTTER_MARKS, PlacedGutterMark};
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};
 pub use line_edit::{LineCommand, LineEdit, TextChange};

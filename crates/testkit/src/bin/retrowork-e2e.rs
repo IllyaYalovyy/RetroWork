@@ -496,6 +496,7 @@ fn launch_shared_app<'a>(
         | scenarios::RUST_EXTRACT_FUNCTION
         | scenarios::RUST_FORMATTING
         | scenarios::RUSTFMT_PROJECT_STYLE
+        | scenarios::GUTTER_MARKS
         | scenarios::LANGUAGE_EDIT_PREVIEW
         | EDIT_RECOVERY
         | scenarios::LANGUAGE_RESOURCE_PREVIEW => {
@@ -1990,6 +1991,11 @@ fn run_negative_controls(
 ) -> Vec<ControlReport> {
     let controls = [
         (
+            scenarios::DROPPED_GUTTER_CLICK,
+            Fault::DropPointer,
+            scenarios::GUTTER_MARKS,
+        ),
+        (
             scenarios::DROPPED_FILE_RENAME,
             Fault::DropPointer,
             scenarios::SOURCE_FILES,
@@ -2212,6 +2218,11 @@ fn run_negative_controls(
                 if scenario == scenarios::SOURCE_FILES {
                     scenarios::prepare_file_rename_control(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::GUTTER_MARKS {
+                    let mut ui = Ui::new(&mut app);
+                    scenarios::select_workspace_main(&mut ui)?;
+                    scenarios::prepare_gutter_marks(&mut ui)?;
+                }
                 let outcome = {
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
@@ -2256,6 +2267,9 @@ fn run_negative_controls(
                         }
                         (scenarios::SOURCE_FILES, _) => {
                             scenarios::confirm_file_rename(&mut ui, scenarios::MOVED_MODULE)
+                        }
+                        (scenarios::GUTTER_MARKS, _) => {
+                            scenarios::toggle_gutter_mark(&mut ui, true)
                         }
                         _ => run(&mut ui),
                     }
@@ -2314,6 +2328,7 @@ fn run_negative_controls(
                             "timed out waiting for `dialog.save-manifests-before-launch.confirm`"
                         }
                         scenarios::DROPPED_FILE_RENAME => "trace has no `file.renamed",
+                        scenarios::DROPPED_GUTTER_CLICK => "trace has no `ui.mouse_down",
                         _ => "",
                     };
                     (failure.starts_with(expected), Some(failure))

@@ -59,12 +59,17 @@ This starts the project workbench without sample packages or a separate plugin
 build. `cargo run -- --help` lists the options. Startup never searches the
 working directory for packages.
 
-To run the optional log and native-view samples explicitly:
+To run the optional log, native-view and editor gutter samples:
 
 ```sh
 cargo build -p retrowork-plugin-sample
 cargo run -- --samples --packages "$PWD/packages"
 ```
+
+With `--samples`, click the strip beside an editable source's line numbers to
+toggle a bookmark. Hover a mark to read its description. These marks follow
+source edits, undo and reload while the tab is open. Closing the tab or
+restarting clears them.
 
 The process sample is found beside the application executable, including
 when Cargo uses a custom target directory. Installed packages can be selected

@@ -65,12 +65,13 @@ regex = "1.13"
 # The regex crate's own replacement-template routine, to build an expansion
 # within a size bound.
 regex-automata = { version = "0.4.18", default-features = false, features = ["alloc"] }
-ropey = "=2.0.0-beta.1"
+ropey = { version = "=2.0.0-beta.1", features = ["metric_lines_lf"] }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.144"
 # Shell-style splitting of typed program and test arguments.
 shlex = "2.0.1"
+similar = "2.7.0"
 # Digests that recognize the saved text recovered edits were based on.
 sha2 = "0.10.9"
 # Rust parser for the source-rule tests.

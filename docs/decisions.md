@@ -884,3 +884,25 @@ This adds no library or external tool dependency.
 
 [Rustup override precedence](https://rust-lang.github.io/rustup/overrides.html)
 and [rustup environment variables](https://rust-lang.github.io/rustup/environment-variables.html).
+
+## Editor gutter marks
+
+Use the source editor's `GutterDecorationCollection` from the pinned
+`gpui-component` 0.10.0 API. It reserves and paints the strip beside line
+numbers and accounts for scrolling and folding. `DiffGutterMarker` renders
+in the separate diff viewer and addresses lines on a side of a diff. The
+diagnostic API underlines text ranges and presents diagnostic messages.
+The source gutter decoration API only paints, so the workbench places stock
+GPUI pointer targets and tooltips over the strip using the editor's layout.
+
+Keep anchors in the platform so plugins can publish and inspect marks
+without a GPUI dependency. Reuse Ropey's LF metric to match the editor's
+line numbering, and reuse `similar` 2.7.0, already used for workspace edit
+previews, for aligning changed lines on reload and snapshot replacement.
+Native input provides edit ranges, which narrow alignment during typing and
+undo. The edit events expose individual changes, so the platform groups
+adjacent same-line insertions and adjacent deletions for history retention.
+It keeps the edit boundaries for individual deletion replay and separate
+undos, and shares identical position snapshots within a group.
+This uses the existing rope and diff libraries and needs no additional
+rendering library or test tool.

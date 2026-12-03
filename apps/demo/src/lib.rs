@@ -5,6 +5,7 @@
 //! the window.
 
 mod custom_view;
+mod gutter_sample;
 
 use std::{
     ffi::OsString,
@@ -28,7 +29,7 @@ RetroWork: a native project workbench built on the RetroWork platform.
 Usage: retrowork-demo [OPTIONS]
 
 Options:
-  --samples                  Enable the optional log and native-view demonstrations
+  --samples                  Enable the optional log, native-view and gutter demonstrations
   --packages <DIR>            Directory of packages to load
                               [default: $RETROWORK_PACKAGES, otherwise none]
   --state-dir <DIR>           Directory for persisted state, crash recovery and
@@ -188,7 +189,8 @@ pub fn build_platform(options: &Options) -> Platform {
         builder = builder
             .module(LogsModule)
             .module(LogStatsModule)
-            .module(custom_view::CustomViewModule);
+            .module(custom_view::CustomViewModule)
+            .module(gutter_sample::GutterSample);
     }
     let mut problems = Vec::new();
     if let Some(directory) = &options.packages {

@@ -407,6 +407,7 @@ pub struct Contributions {
     pub(crate) extension_points: BTreeMap<String, (ModuleId, ExtensionPointHandler)>,
     pub(crate) status_items: Vec<StatusItem>,
     pub(crate) document_observers: Vec<(ModuleId, Rc<dyn DocumentObserver>)>,
+    pub(crate) gutter_handlers: BTreeMap<ModuleId, crate::gutter::GutterHandler>,
     pub(crate) session_states: BTreeMap<ModuleId, Rc<dyn SessionState>>,
 }
 
@@ -538,6 +539,7 @@ impl Contributions {
         self.extension_points.extend(staged.extension_points);
         self.status_items.extend(staged.status_items);
         self.document_observers.extend(staged.document_observers);
+        self.gutter_handlers.extend(staged.gutter_handlers);
         self.session_states.extend(staged.session_states);
     }
 

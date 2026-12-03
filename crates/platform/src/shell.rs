@@ -745,6 +745,9 @@ impl Shell {
     /// Removes an approved document and selects its neighbour.
     fn remove_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
+        if let Some(session) = document.provider.session() {
+            session.clear_gutter();
+        }
         self.selections.remove(&document.id);
         self.cursors.remove(&document.id);
         self.trace.record(

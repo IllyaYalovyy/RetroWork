@@ -390,6 +390,112 @@ scenario_tests! {
 }
 
 #[gpui::test]
+fn source_gutter_toggles_with_pointer_input_and_tracks_undo(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("sample.txt");
+    fs::write(&source, "original\n").unwrap();
+    let packages = sample_packages();
+    let mut platform = demo_platform(packages.path(), None);
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        source.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "original").unwrap();
+    scenarios::prepare_gutter_marks(&mut ui).unwrap();
+    scenarios::exercise_gutter_marks(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn gutter_marks_survive_undoing_a_long_typing_run(cx: &mut TestAppContext) {
+    undo_gutter_edit_run(cx, "x", "");
+}
+
+#[gpui::test]
+fn gutter_marks_survive_undoing_a_long_backspace_run(cx: &mut TestAppContext) {
+    undo_gutter_edit_run(cx, "backspace", &"x".repeat(1000));
+}
+
+#[gpui::test]
+fn gutter_marks_survive_undoing_a_long_forward_delete_run(cx: &mut TestAppContext) {
+    undo_gutter_edit_run(cx, "delete", &"x".repeat(1000));
+}
+
+fn undo_gutter_edit_run(cx: &mut TestAppContext, key: &str, initial_tail: &str) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("sample.txt");
+    fs::write(&source, format!("alpha\nbeta\nTAIL{initial_tail}")).unwrap();
+    let packages = sample_packages();
+    let mut platform = demo_platform(packages.path(), None);
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        source.to_str().unwrap(),
+    );
+    platform
+        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+        .unwrap();
+
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.gutter.1").unwrap();
+    ui.click("doc.gutter.2").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    ui.press("home").unwrap();
+    ui.press("backspace").unwrap();
+    scenarios::expect_document(&mut ui, &format!("alphabeta\nTAIL{initial_tail}")).unwrap();
+
+    for _ in 0..6 {
+        ui.press("shift-right").unwrap();
+    }
+    ui.type_text("X").unwrap();
+    ui.press("ctrl-end").unwrap();
+
+    if key == "delete" {
+        ui.press("home").unwrap();
+        for _ in 0..4 {
+            ui.press("right").unwrap();
+        }
+    }
+    let keystroke = Keystroke {
+        modifiers: Modifiers::default(),
+        key: key.into(),
+        key_char: (key == "x").then(|| key.into()),
+    };
+    for _ in 0..1000 {
+        driver
+            .cx
+            .dispatch_keystroke(driver.window, keystroke.clone());
+    }
+    driver.cx.run_until_parked();
+    let mut ui = Ui::new(&mut driver);
+    let edited_tail = if key == "x" {
+        "x".repeat(1000)
+    } else {
+        String::new()
+    };
+    scenarios::expect_document(&mut ui, &format!("Xeta\nTAIL{edited_tail}")).unwrap();
+    ui.press("ctrl-z").unwrap();
+    scenarios::expect_document(&mut ui, &format!("Xeta\nTAIL{initial_tail}")).unwrap();
+    ui.press("ctrl-z").unwrap();
+    scenarios::expect_document(&mut ui, &format!("alphabeta\nTAIL{initial_tail}")).unwrap();
+    ui.expect_selected("doc.gutter.1", true).unwrap();
+    ui.expect_selected("doc.gutter.2", false).unwrap();
+    ui.press("ctrl-z").unwrap();
+    scenarios::expect_document(&mut ui, &format!("alpha\nbeta\nTAIL{initial_tail}")).unwrap();
+    ui.expect_selected("doc.gutter.1", true).unwrap();
+    ui.expect_selected("doc.gutter.2", true).unwrap();
+}
+
+#[gpui::test]
 fn system_folder_prompt_survives_background_work_before_layout(cx: &mut TestAppContext) {
     let packages = sample_packages();
     let platform = demo_platform(packages.path(), None);

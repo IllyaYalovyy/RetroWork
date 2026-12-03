@@ -28,6 +28,62 @@ pub struct CommandContext<'a> {
 }
 
 impl CommandContext<'_> {
+    /// Adds or updates this plugin's mark of the same kind on this line.
+    /// Rejects stale revisions, invalid marks and additions beyond the document limit.
+    pub fn set_gutter_mark(
+        &mut self,
+        document: crate::DocumentId,
+        revision: u64,
+        mark: crate::GutterMark,
+    ) -> Result<(), CommandError> {
+        let (owner, session) = self.gutter_session(document)?;
+        session.set_gutter_mark(
+            owner,
+            revision,
+            mark.line,
+            &mark.kind,
+            Some(&mark.description),
+        )
+    }
+
+    /// Removes this plugin's marks of this kind on the line at the given revision.
+    /// Returns success if this plugin had no such mark.
+    pub fn remove_gutter_mark(
+        &mut self,
+        document: crate::DocumentId,
+        revision: u64,
+        line: usize,
+        kind: &str,
+    ) -> Result<(), CommandError> {
+        let (owner, session) = self.gutter_session(document)?;
+        session.set_gutter_mark(owner, revision, line, kind, None)
+    }
+
+    /// Removes all of this plugin's marks in the document, including hidden marks.
+    pub fn clear_gutter_marks(&mut self, document: crate::DocumentId) -> Result<(), CommandError> {
+        let (owner, session) = self.gutter_session(document)?;
+        session.clear_gutter_owner(owner);
+        Ok(())
+    }
+
+    fn gutter_session(
+        &self,
+        document: crate::DocumentId,
+    ) -> Result<(&ModuleId, crate::document_session::DocumentSession), CommandError> {
+        let owner = self
+            .services
+            .owner()
+            .ok_or_else(|| CommandError::failed("Gutter marks require a plugin owner"))?;
+        let session = self
+            .shell
+            .document(document)
+            .and_then(|document| document.provider.session())
+            .ok_or_else(|| {
+                CommandError::failed("Gutter marks require an open source editing session")
+            })?;
+        Ok((owner, session))
+    }
+
     /// Runs an action after explicit consent with this command's service access.
     pub fn confirm_action(
         &mut self,

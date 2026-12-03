@@ -1202,14 +1202,7 @@ impl ViewProvider for SourceDocument {
             }
             match event.get::<SourceEvent>() {
                 Some(SourceEvent::Edited(text)) => {
-                    if let Some(session) = self.editing.borrow().as_ref() {
-                        session.edit(text.clone());
-                        let status = session.status();
-                        if status.external.is_some() && !status.dirty {
-                            // Undo made the buffer clean, so the disk copy it ignored can now be adopted.
-                            self.monitor.recheck();
-                        }
-                    }
+                    self.edit_source(|session| session.edit(text.clone()));
                 }
                 Some(
                     event @ (SourceEvent::Save
@@ -1225,9 +1218,29 @@ impl ViewProvider for SourceDocument {
         }
         Ok(())
     }
+
+    fn source_edits(
+        &self,
+        edits: &[retrowork_platform::document_session::SourceEdit],
+        _: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.edit_source(|session| session.edit_ranges(edits));
+        Ok(())
+    }
 }
 
 impl SourceDocument {
+    fn edit_source(&self, edit: impl FnOnce(&DocumentSession)) {
+        if let Some(session) = self.editing.borrow().as_ref() {
+            edit(session);
+            let status = session.status();
+            if status.external.is_some() && !status.dirty {
+                // Undo can make it possible to adopt the pending disk change.
+                self.monitor.recheck();
+            }
+        }
+    }
+
     /// Reserves one write before asking for formatting. If typing continues
     /// while the request is pending, only the original snapshot may be saved.
     fn save(&self, event: &SourceEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {

@@ -55,6 +55,13 @@ access.
   Disk, external-change detection and recovered-text restoration, and needs
   no other module. Projects keeps discovery, actions, Build Output and Problems
   and opens files through the editor's `open_source`.
+- Bundled Rust plugins can add marks beside the line numbers of an editable
+  source and receive pointer clicks with the line and document revision.
+  Marks from several plugins share an indicator and are listed in its tooltip.
+  The limit is 256 marks per document, including temporarily hidden marks
+  on deleted lines. A sample bookmark toggles with a click when `--samples`
+  is enabled. Marks follow edits, undo and reload during the open session.
+  Closing the tab or exiting clears them.
 - Edit > Find (Ctrl+F), Replace (Ctrl+H) and Go to Line (Ctrl+G) work on the
   active source document, through a bar above its editor. Search covers case,
   whole word and regular expression, steps with Enter, Shift+Enter or the
