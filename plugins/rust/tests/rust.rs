@@ -92,14 +92,17 @@ fn rust_analyzer_never_runs_project_code() {
     );
 }
 
-fn platform() -> Platform {
+fn platform_builder() -> retrowork_platform::PlatformBuilder {
     Platform::builder()
         .module(EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
         .module(retrowork_cargo::CargoModule)
         .module(LanguageServerModule)
         .module(RustModule)
-        .build()
+}
+
+fn platform() -> Platform {
+    platform_builder().build()
 }
 
 fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
@@ -2776,4 +2779,635 @@ fn assert_test_counts(platform: &Platform, view: &ViewId, expected: &str) {
     };
     let label = &results.roots[0].label;
     assert!(label.contains(expected), "{label}");
+}
+
+fn debug_fixture() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/debug-rust");
+    for name in ["src", ".retrowork", "run-here"] {
+        fs::create_dir(directory.path().join(name)).unwrap();
+    }
+    for file in ["Cargo.toml", "src/main.rs", ".retrowork/project.toml"] {
+        fs::copy(template.join(file), directory.path().join(file)).unwrap();
+    }
+    directory
+}
+
+fn debug_command(platform: &mut Platform, id: &'static str) {
+    platform.execute(&CommandId::literal(id), None).unwrap();
+}
+
+fn debug_trace(platform: &Platform, mark: u64, kind: &str, detail: &str) -> bool {
+    platform
+        .shell()
+        .trace()
+        .since(mark)
+        .iter()
+        .any(|event| event.kind == kind && event.detail.contains(detail))
+}
+
+fn debug_status(platform: &mut Platform, kind: &str, detail: &str, mark: u64) {
+    settle(platform, detail, |platform| {
+        let status = platform.shell().status();
+        assert!(!debug_trace(platform, mark, "debug.failed", ""), "{status}");
+        debug_trace(platform, mark, kind, detail)
+    });
+}
+
+#[test]
+fn gdb_debugs_the_saved_binary_steps_and_stops() {
+    let fixture = debug_fixture();
+    let mut platform = platform();
+    let root = fixture.path();
+    platform
+        .execute(
+            &CommandId::literal(COMMAND_OPEN),
+            Some(&json!({ "directory": root })),
+        )
+        .unwrap();
+    settle(&mut platform, "the debug project opens", |platform| {
+        platform
+            .services()
+            .get::<ProjectWorkspace>()
+            .unwrap()
+            .project()
+            .is_some()
+    });
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_SELECT_RUN),
+            Some(&json!({ "name": "Debug fixture" })),
+        )
+        .unwrap();
+    let file = root.join("src/main.rs");
+    let id = open(&mut platform, &file);
+    let session = platform
+        .shell()
+        .document(id)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    platform.gutter_click(retrowork_platform::GutterClick {
+        document: id,
+        line: 13,
+        revision: session.revision(),
+    });
+    session.edit(
+        fs::read_to_string(&file)
+            .unwrap()
+            .replace("original", "approved")
+            .into(),
+    );
+    debug_command(&mut platform, "rust.debug");
+    settle(&mut platform, "the shared save prompt", |platform| {
+        platform
+            .shell()
+            .status()
+            .starts_with("Save files before Debug build")
+    });
+    let question = platform
+        .shell_mut()
+        .take_confirmation()
+        .expect("shared save prompt");
+    assert_eq!(question.question().agree, "Save and Continue");
+    platform.answer_confirmation(&question, true);
+    debug_status(&mut platform, "debug.location", "main.rs:13", 0);
+    assert!(
+        session
+            .gutter_marks()
+            .iter()
+            .any(|mark| mark.mark.line == 13 && mark.mark.description == "Verified breakpoint")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("run-here/debug-result")).unwrap(),
+        "approved:two words:from configuration"
+    );
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.into");
+    debug_status(&mut platform, "debug.location", "main.rs:3", mark);
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.over");
+    debug_status(&mut platform, "debug.location", "main.rs:4", mark);
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.stop");
+    debug_status(&mut platform, "debug.ended", "Debugging stopped", mark);
+    for kind in ["debug.starting", "debug.process"] {
+        let pid = platform
+            .shell()
+            .trace()
+            .since(0)
+            .into_iter()
+            .find(|event| event.kind == kind)
+            .expect("trace records the process")
+            .detail;
+        assert!(
+            !Path::new("/proc").join(&pid).exists(),
+            "{kind} {pid} survived Stop"
+        );
+    }
+}
+
+#[test]
+fn debug_launch_waits_after_an_unresolved_save_conflict_and_can_retry() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    let file = root.join("src/main.rs");
+    let mut platform = platform();
+    platform
+        .execute(
+            &CommandId::literal(COMMAND_OPEN),
+            Some(&json!({ "directory": root })),
+        )
+        .unwrap();
+    settle(&mut platform, "the debug project opens", |platform| {
+        platform
+            .services()
+            .get::<ProjectWorkspace>()
+            .unwrap()
+            .project()
+            .is_some()
+    });
+    let id = open(&mut platform, &file);
+    let source = platform
+        .shell()
+        .document(id)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    source.edit("fn main() { std::process::exit(7); }\n".into());
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug");
+    settle(&mut platform, "the save prompt", |platform| {
+        platform
+            .shell()
+            .status()
+            .starts_with("Save files before Debug build")
+    });
+    let question = platform.shell_mut().take_confirmation().unwrap();
+    fs::write(&file, "fn main() { std::process::exit(2); }\n").unwrap();
+    platform.answer_confirmation(&question, true);
+    settle(&mut platform, "save conflict", |platform| {
+        platform.shell().status().contains("changed on disk")
+    });
+    assert!(source.status().dirty);
+    assert!(!debug_trace(&platform, mark, "task.started", ""));
+    assert!(!debug_trace(&platform, mark, "debug.starting", ""));
+    assert!(
+        platform
+            .command_disabled_reason(&CommandId::literal("rust.debug.stop"), None)
+            .is_some()
+    );
+
+    // Reopen the current disk version, then retry with that known revision.
+    platform.close_document(id);
+    if let Some(question) = platform.shell_mut().take_confirmation() {
+        platform.answer_confirmation(&question, true);
+    }
+    let _ = open(&mut platform, &file);
+    debug_command(&mut platform, "rust.debug");
+    debug_status(&mut platform, "debug.ended", "exited with status 2", mark);
+}
+
+#[test]
+fn debug_breakpoint_follows_edits_and_reopens_from_local_state() {
+    let fixture = debug_fixture();
+    let state = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let file = root.join("src/main.rs");
+    let make_platform = || {
+        platform_builder()
+            .state_store(retrowork_platform::StateStore::new(
+                state.path().join("state.json"),
+            ))
+            .start_empty()
+            .build()
+    };
+    let open_project = |platform: &mut Platform| {
+        platform
+            .execute(
+                &CommandId::literal(COMMAND_OPEN),
+                Some(&json!({ "directory": root })),
+            )
+            .unwrap();
+        settle(platform, "the debug project opens", |platform| {
+            platform
+                .services()
+                .get::<ProjectWorkspace>()
+                .unwrap()
+                .project()
+                .is_some()
+        });
+    };
+    let mut first = make_platform();
+    open_project(&mut first);
+    let id = open(&mut first, &file);
+    let source = first
+        .shell()
+        .document(id)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    first.gutter_click(retrowork_platform::GutterClick {
+        document: id,
+        revision: source.revision(),
+        line: 13,
+    });
+    source.edit(format!("// Insert a line\n{}", fs::read_to_string(&file).unwrap()).into());
+    debug_command(&mut first, retrowork_editor::COMMAND_SAVE);
+    settle(&mut first, "the source reaches disk", |_| {
+        !source.status().dirty
+    });
+    assert!(
+        source
+            .gutter_marks()
+            .iter()
+            .any(|mark| mark.mark.kind == "breakpoint" && mark.mark.line == 14)
+    );
+    first
+        .begin_shutdown()
+        .unwrap()
+        .shutdown(Duration::from_secs(3))
+        .unwrap();
+    drop(first);
+
+    let mut second = make_platform();
+    open_project(&mut second);
+    let id = open(&mut second, &file);
+    let session = second
+        .shell()
+        .document(id)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    assert!(
+        session
+            .gutter_marks()
+            .iter()
+            .any(|mark| mark.mark.line == 14 && mark.mark.description == "Unverified breakpoint")
+    );
+}
+
+#[test]
+fn debug_reports_missing_adapter_and_launch_refusal() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    let script = root.join("reject-launch");
+    let settings = root.join("settings.toml");
+    fs::write(&script, r#"#!/usr/bin/env python3
+import json, sys
+def receive():
+    size = int(sys.stdin.buffer.readline().split(b':')[1])
+    assert sys.stdin.buffer.readline() == b'\r\n'
+    return json.loads(sys.stdin.buffer.read(size))
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
+    sys.stdout.buffer.flush()
+init = receive()
+send(dict(seq=1, type="response", command="initialize", request_seq=init["seq"], success=True, body={}))
+launch = receive()
+assert launch["command"] == "launch"
+send(dict(seq=2, type="response", command="launch", request_seq=launch["seq"], success=False, message="fixture rejected the launch"))
+"#).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    for (program, reason) in [
+        (root.join("missing-adapter"), "cannot start"),
+        (script, "fixture rejected the launch"),
+    ] {
+        fs::write(
+            &settings,
+            format!("[rust]\ndebug-executable = {}\n", json!(program)),
+        )
+        .unwrap();
+        let mut platform = platform_builder().user_settings(settings.clone()).build();
+        platform
+            .execute(
+                &CommandId::literal(COMMAND_OPEN),
+                Some(&json!({ "directory": root })),
+            )
+            .unwrap();
+        settle(&mut platform, "the debug project opens", |platform| {
+            platform
+                .services()
+                .get::<ProjectWorkspace>()
+                .unwrap()
+                .project()
+                .is_some()
+        });
+        debug_command(&mut platform, "rust.debug");
+        settle(&mut platform, reason, |platform| {
+            debug_trace(platform, 0, "debug.failed", reason)
+        });
+        assert!(
+            platform
+                .command_disabled_reason(&CommandId::literal("rust.debug.stop"), None)
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn debug_launches_the_selected_example() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    fs::create_dir(root.join("examples")).unwrap();
+    fs::write(
+        root.join("examples/selected.rs"),
+        "fn main() { std::process::exit(9); }\n",
+    )
+    .unwrap();
+    let mut platform = platform();
+    platform
+        .execute(
+            &CommandId::literal(COMMAND_OPEN),
+            Some(&json!({ "directory": root })),
+        )
+        .unwrap();
+    let workspace = platform.services().get::<ProjectWorkspace>().unwrap();
+    settle(&mut platform, "the debug project opens", |_| {
+        workspace.project().is_some()
+    });
+    workspace
+        .set_scope(Scope::Target {
+            unit: "debug-rust".into(),
+            target: "example:selected".into(),
+        })
+        .unwrap();
+    debug_command(&mut platform, "rust.debug");
+    debug_status(&mut platform, "debug.ended", "exited with status 9", 0);
+}
+
+fn open_debug_project(platform: &mut Platform, root: &Path) {
+    platform
+        .execute(
+            &CommandId::literal(COMMAND_OPEN),
+            Some(&json!({ "directory": root })),
+        )
+        .unwrap();
+    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
+    settle(platform, "the debug project opens", |_| {
+        projects.project().is_some()
+    });
+}
+
+#[test]
+fn gdb_debug_updates_breakpoints_while_running() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    let file = root.join("src/main.rs");
+    fs::write(
+        &file,
+        r#"fn main() {
+    let mut last = String::new();
+    loop {
+        if let Ok(phase) = std::fs::read_to_string("phase") && phase != last {
+            last = phase;
+            std::fs::write("observed", &last).unwrap();
+            std::hint::black_box(&last);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut platform = platform();
+    open_debug_project(&mut platform, root);
+    let id = open(&mut platform, &file);
+    let source = platform
+        .shell()
+        .document(id)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    let click = |platform: &mut Platform, line| {
+        platform.gutter_click(retrowork_platform::GutterClick {
+            document: id,
+            line,
+            revision: source.revision(),
+        })
+    };
+    let verified = |line| {
+        source
+            .gutter_marks()
+            .iter()
+            .any(|mark| mark.mark.line == line && mark.mark.description == "Verified breakpoint")
+    };
+
+    debug_command(&mut platform, "rust.debug");
+    debug_status(&mut platform, "debug.running", "", 0);
+    click(&mut platform, 6);
+    settle(&mut platform, "the live breakpoint is verified", |_| {
+        verified(6)
+    });
+    fs::write(root.join("phase"), "first").unwrap();
+    debug_status(&mut platform, "debug.location", "main.rs:6", 0);
+
+    debug_command(&mut platform, "rust.debug.continue");
+    settle(&mut platform, "continued past the first breakpoint", |_| {
+        fs::read_to_string(root.join("observed")).is_ok_and(|text| text == "first")
+    });
+    let mark = platform.shell().trace().last_seq();
+    click(&mut platform, 6);
+    click(&mut platform, 7);
+    settle(
+        &mut platform,
+        "the replacement breakpoint is verified",
+        |_| verified(7),
+    );
+    fs::write(root.join("phase"), "second").unwrap();
+    debug_status(&mut platform, "debug.location", "main.rs:7", mark);
+    assert!(!debug_trace(&platform, mark, "debug.location", "main.rs:6"));
+    assert_eq!(fs::read_to_string(root.join("observed")).unwrap(), "second");
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.stop");
+    debug_status(&mut platform, "debug.ended", "Debugging stopped", mark);
+}
+
+#[test]
+fn gdb_debug_reaps_a_child_after_its_group_leader_exits() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() {
+    let child = std::process::Command::new("sleep").arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn().unwrap();
+    std::fs::write("child-pid", child.id().to_string()).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let mut platform = platform();
+    open_debug_project(&mut platform, root);
+    debug_command(&mut platform, "rust.debug");
+    debug_status(&mut platform, "debug.ended", "exited with status 0", 0);
+    let child = fs::read_to_string(root.join("child-pid")).unwrap();
+    assert!(
+        !Path::new("/proc").join(&child).exists(),
+        "child {child} was not reaped"
+    );
+}
+
+#[test]
+fn debug_launch_accepts_continued_before_or_after_the_launch_response() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    let mut platform = continued_adapter_platform(root);
+    for event_first in [false, true] {
+        if event_first {
+            fs::write(root.join("event-first"), "").unwrap();
+        }
+        let mark = platform.shell().trace().last_seq();
+        debug_command(&mut platform, "rust.debug");
+        debug_status(&mut platform, "debug.running", "", mark);
+        debug_command(&mut platform, "rust.debug.pause");
+        debug_status(&mut platform, "debug.stopped", "Pause", mark);
+        debug_command(&mut platform, "rust.debug.stop");
+        debug_status(&mut platform, "debug.ended", "Debugging stopped", mark);
+    }
+}
+
+#[test]
+fn debug_reports_a_closed_adapter_input_during_pause_or_stop() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    fs::write(root.join("half-closed"), "").unwrap();
+    let mut platform = continued_adapter_platform(root);
+    for pause_first in [true, false] {
+        let mark = platform.shell().trace().last_seq();
+        debug_command(&mut platform, "rust.debug");
+        debug_status(&mut platform, "debug.running", "", mark);
+        let pid = platform
+            .shell()
+            .trace()
+            .since(mark)
+            .into_iter()
+            .find(|event| event.kind == "debug.starting")
+            .unwrap()
+            .detail;
+        let supervisor = Path::new("/proc").join(pid);
+        if pause_first {
+            debug_command(&mut platform, "rust.debug.pause");
+            // Leave the close update in the inbox as Stop runs with a closed queue.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while supervisor.exists() {
+                assert!(Instant::now() < deadline, "debugger was not reaped");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        debug_command(&mut platform, "rust.debug.stop");
+        settle(&mut platform, "debugger write error", |platform| {
+            debug_trace(
+                platform,
+                mark,
+                "debug.failed",
+                "cannot write debugger request",
+            )
+        });
+        assert!(!supervisor.exists());
+        assert!(
+            platform
+                .command_disabled_reason(&CommandId::literal("rust.debug.stop"), None)
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn debug_ends_when_the_running_adapter_closes_output() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    fs::write(root.join("close-output"), "").unwrap();
+    let mut platform = continued_adapter_platform(root);
+    debug_command(&mut platform, "rust.debug");
+    debug_status(&mut platform, "debug.running", "", 0);
+    debug_command(&mut platform, "rust.debug.pause");
+    settle(&mut platform, "adapter output closure", |platform| {
+        debug_trace(
+            platform,
+            0,
+            "debug.failed",
+            "adapter closed its output stream",
+        )
+    });
+    assert!(
+        platform
+            .command_disabled_reason(&CommandId::literal("rust.debug.stop"), None)
+            .is_some()
+    );
+}
+
+fn continued_adapter_platform(root: &Path) -> Platform {
+    let script = root.join("continued-adapter");
+    let settings = root.join("settings.toml");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+def receive():
+    size = int(sys.stdin.buffer.readline().split(b':')[1])
+    assert sys.stdin.buffer.readline() == b'\r\n'
+    return json.loads(sys.stdin.buffer.read(size))
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
+    sys.stdout.buffer.flush()
+def reply(seq, request, **fields):
+    return dict(seq=seq, type="response", command=request["command"],
+                request_seq=request["seq"], success=True, **fields)
+
+init = receive()
+assert init["command"] == "initialize"
+send(reply(1, init, body={}))
+send(dict(seq=2, type="event", event="initialized"))
+launch = receive()
+assert launch["command"] == "launch"
+half_closed = pathlib.Path("half-closed").exists()
+if half_closed:
+    os.close(0)
+continued = dict(type="event", event="continued", body=dict(threadId=42, allThreadsContinued=True))
+if pathlib.Path("event-first").exists():
+    send(dict(seq=3, **continued))
+    send(reply(4, launch))
+else:
+    send(reply(3, launch))
+    send(dict(seq=4, **continued))
+if half_closed:
+    time.sleep(30)
+    sys.exit(0)
+pause = receive()
+assert pause["command"] == "pause" and pause["arguments"]["threadId"] == 42
+if pathlib.Path("close-output").exists():
+    os.close(1)
+    time.sleep(30)
+    sys.exit(0)
+send(reply(5, pause))
+send(dict(seq=6, type="event", event="stopped", body=dict(reason="pause", threadId=42)))
+stack = receive()
+assert stack["command"] == "stackTrace" and stack["arguments"]["threadId"] == 42
+send(reply(7, stack, body=dict(stackFrames=[])))
+stop = receive()
+assert stop["command"] == "disconnect"
+send(reply(8, stop))
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        &settings,
+        format!("[rust]\ndebug-executable = {}\n", json!(script)),
+    )
+    .unwrap();
+    let mut platform = platform_builder().user_settings(settings).build();
+    open_debug_project(&mut platform, root);
+    platform
 }

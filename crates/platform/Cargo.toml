@@ -10,6 +10,7 @@ publish.workspace = true
 test-support = []
 
 [dependencies]
+dap = { workspace = true }
 # Watches the settings files for changes.
 notify = { workspace = true }
 # Fuzzy matching of command palette entries.

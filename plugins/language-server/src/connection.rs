@@ -5,7 +5,7 @@
 //! [`Event`]s, which a reader thread hands to a delivery callback.
 
 use std::{
-    io::{self, BufRead, BufReader, BufWriter, Read},
+    io::{self, BufRead, BufReader, BufWriter},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -32,12 +32,6 @@ use ropey::Rope;
 /// Messages waiting for the writer thread. A full queue refuses more, so a
 /// server that stops reading cannot make the application grow without bound.
 pub(crate) const QUEUE_CAPACITY: usize = 64;
-
-/// Largest message accepted from a server. A larger one is a protocol error.
-pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-
-/// Longest header line accepted from a server.
-const MAX_HEADER_BYTES: u64 = 1024;
 
 /// How long a stopping server may take to exit before its process group is
 /// killed.
@@ -102,7 +96,19 @@ impl Outgoing {
             )
             .into(),
         };
-        message.write(stdin)
+        #[derive(serde::Serialize)]
+        struct JsonRpcMessage {
+            jsonrpc: &'static str,
+            #[serde(flatten)]
+            message: Message,
+        }
+        retrowork_platform::framing::write(
+            stdin,
+            &JsonRpcMessage {
+                jsonrpc: "2.0",
+                message,
+            },
+        )
     }
 }
 
@@ -474,52 +480,8 @@ pub(crate) fn short_text(text: &str) -> String {
         .collect()
 }
 
-/// Reads one framed message: headers, an empty line and a JSON body of
-/// `Content-Length` bytes. Returns `None` when the stream ends between
-/// messages. Lines longer than a header can be, bodies over
-/// [`MAX_MESSAGE_BYTES`] and malformed messages are errors.
 pub(crate) fn read_message(input: &mut impl BufRead) -> io::Result<Option<Message>> {
-    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
-    let mut length = None;
-    let mut line = String::new();
-    let mut first = true;
-    loop {
-        line.clear();
-        if input.by_ref().take(MAX_HEADER_BYTES).read_line(&mut line)? == 0 {
-            return if first {
-                Ok(None)
-            } else {
-                Err(invalid("the output ended inside a message header".into()))
-            };
-        }
-        first = false;
-        let header = line
-            .strip_suffix("\r\n")
-            .ok_or_else(|| invalid(format!("malformed header {line:?}")))?;
-        if header.is_empty() {
-            break;
-        }
-        let (name, value) = header
-            .split_once(": ")
-            .ok_or_else(|| invalid(format!("malformed header {header:?}")))?;
-        if name.eq_ignore_ascii_case("Content-Length") {
-            let value = value
-                .parse::<usize>()
-                .map_err(|_| invalid(format!("malformed header {header:?}")))?;
-            length = Some(value);
-        }
-    }
-    let length = length.ok_or_else(|| invalid("a message has no Content-Length".into()))?;
-    if length > MAX_MESSAGE_BYTES {
-        return Err(invalid(format!(
-            "a message of {length} bytes exceeds the limit of {MAX_MESSAGE_BYTES} bytes"
-        )));
-    }
-    let mut body = vec![0; length];
-    input.read_exact(&mut body)?;
-    serde_json::from_slice(&body)
-        .map(Some)
-        .map_err(|error| invalid(format!("malformed message: {error}")))
+    retrowork_platform::framing::read(input)
 }
 
 /// Says how a server ended, for an error message. `stopped` is why reading
@@ -555,6 +517,38 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn outgoing_messages_include_the_jsonrpc_version_on_the_wire() {
+        let request =
+            lsp_server::Request::new(1.into(), "initialize".into(), serde_json::json!({}));
+        let reply = Response::new_ok(2.into(), serde_json::Value::Null);
+        let notification = Notification::new("exit".into(), ());
+        let mut bytes = Vec::new();
+        Outgoing::Batch(vec![
+            Outgoing::Message(request.into()),
+            Outgoing::Message(reply.into()),
+            Outgoing::Message(notification.into()),
+        ])
+        .write(&mut bytes)
+        .unwrap();
+        let mut input = io::Cursor::new(bytes);
+        for expected in [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"result":null}),
+            serde_json::json!({"jsonrpc":"2.0","method":"exit"}),
+        ] {
+            assert_eq!(
+                retrowork_platform::framing::read(&mut input).unwrap(),
+                Some(expected)
+            );
+        }
+        assert!(
+            retrowork_platform::framing::read::<serde_json::Value>(&mut input)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn read(bytes: &[u8]) -> io::Result<Option<Message>> {
         read_message(&mut io::Cursor::new(bytes))
     }
@@ -589,7 +583,10 @@ mod tests {
         assert!(error(b"Content-Type: json\r\n\r\n{}").contains("no Content-Length"));
         assert!(error(b"Content-Length: 2\r\n").contains("ended inside a message header"));
         assert!(error(&frame("{}")).contains("malformed message"));
-        let huge = format!("Content-Length: {}\r\n\r\n", MAX_MESSAGE_BYTES + 1);
+        let huge = format!(
+            "Content-Length: {}\r\n\r\n",
+            retrowork_platform::framing::MAX_MESSAGE_BYTES + 1
+        );
         assert!(error(huge.as_bytes()).contains("exceeds the limit"));
         let long = format!("X-Padding: {}\r\n", "x".repeat(2000));
         assert!(error(long.as_bytes()).contains("malformed header"));

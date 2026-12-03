@@ -14,6 +14,7 @@
 //! module leaves both off until enabled for an open Cargo project. Optional
 //! checks on save use the Cargo module's compiler diagnostics.
 
+mod debugger;
 mod policy;
 mod runnables;
 mod save_checks;
@@ -182,6 +183,7 @@ impl Module for RustModule {
         let servers: Rc<LanguageServers> = cx.require_service()?;
         let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
         policy::contribute(cx, &workspace)?;
+        debugger::contribute(cx, &workspace)?;
         runnables::contribute(cx, &servers, &workspace)?;
         let checks = Rc::new(SaveChecks::new(Rc::clone(&workspace), cx.inbox()));
         cx.provide(Rc::clone(&checks))?;

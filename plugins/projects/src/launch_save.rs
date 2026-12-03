@@ -203,7 +203,14 @@ impl ProjectWorkspace {
         requested: RequestedAction,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        if ![ActionId::BUILD, ActionId::RUN, ActionId::TEST].contains(&action) {
+        if ![
+            ActionId::BUILD,
+            ActionId::RUN,
+            ActionId::TEST,
+            ActionId::DEBUG,
+        ]
+        .contains(&action)
+        {
             return self.start_requested(&action, &launch, requested, cx);
         }
         let pending = PendingLaunch {

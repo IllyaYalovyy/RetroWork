@@ -9,14 +9,13 @@
 use std::{path::Path, time::Duration};
 
 use retrowork_platform::{DockLayout, ViewLocation};
-use retrowork_workbench::{
-    CHROME_HEIGHT,
-    semantics::{Rect, UiSnapshot},
-};
+use retrowork_workbench::semantics::{Rect, UiSnapshot};
 
 use crate::driver::{FileChange, Outcome, Ui};
 
+mod debug;
 mod everyday;
+pub use debug::{prepare_debug, toggle_debug_breakpoint};
 use everyday::everyday_rust;
 pub use everyday::{
     apply_everyday_rename, expect_everyday_rename_unapplied, prepare_everyday_rename,
@@ -74,8 +73,19 @@ pub const GUTTER_MARKS: &str = "source-gutter-marks";
 /// Drops the click on the sample gutter after opening the source.
 pub const DROPPED_GUTTER_CLICK: &str = "dropped-source-gutter-click";
 
+/// Launches, steps, pauses and stops the real Rust debug fixture.
+pub const DEBUG_RUST: &str = "debug-rust";
+/// Drops the first breakpoint gutter click on the debug fixture.
+pub const DROPPED_DEBUG_BREAKPOINT: &str = "dropped-debug-breakpoint";
+
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: DEBUG_RUST,
+        proves: "starts a freshly saved Cargo binary, verifies a breakpoint, and operates the Debug menu, toolbar and shortcuts through XTEST",
+        run: debug::debug_rust,
+        native_only: true,
+    },
     Scenario {
         name: GUTTER_MARKS,
         proves: "toggles a sample plugin mark with the pointer, follows the marked line through a keyboard edit and undo, and leaves the source unchanged when toggling",
@@ -3519,7 +3529,7 @@ pub fn toggle_gutter_mark(ui: &mut Ui<'_>, selected: bool) -> Outcome {
 /// Runs the same gutter input and keyboard workflow in both kinds of window.
 pub fn exercise_gutter_marks(ui: &mut Ui<'_>) -> Outcome {
     toggle_gutter_mark(ui, true)?;
-    ui.expect_text("doc.gutter.2", "sample.gutter · bookmark · Bookmark")?;
+    ui.expect_text_contains("doc.gutter.2", "sample.gutter · bookmark · Bookmark")?;
     ui.expect_focused("doc.source")?;
     expect_line(ui, 1, "alpha")?;
     ui.checkpoint("marked")?;
@@ -5986,8 +5996,8 @@ pub fn dock_layout_controls(ui: &mut Ui<'_>) -> Outcome {
     let (width, height) = ui.window_size()?;
     let default = DockLayout::default();
     let (least_left, most_left) = DockLayout::limits(ViewLocation::Left, width);
-    let (least_bottom, most_bottom) =
-        DockLayout::limits(ViewLocation::Bottom, height - CHROME_HEIGHT);
+    let dock_height = ui.visible("dock.area")?.bounds.height;
+    let (least_bottom, most_bottom) = DockLayout::limits(ViewLocation::Bottom, dock_height);
 
     let left = ui.expect_extent("dock.left", false, default.left.size)?;
     let bottom = ui.expect_extent("dock.bottom", true, default.bottom.size)?;

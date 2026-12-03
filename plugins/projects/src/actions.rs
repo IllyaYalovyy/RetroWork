@@ -307,6 +307,58 @@ impl ProjectWorkspace {
         self.launch(&action, launch, cx)
     }
 
+    fn debug_request(&self) -> Result<Launch, String> {
+        let (action, mut launch) = self.run_request()?;
+        if action != ActionId::RUN {
+            return Err("select a binary or example to debug".into());
+        }
+        let project = self.project().ok_or("no project is open")?;
+        if !matches!(launch.scope, Scope::Target { .. }) {
+            let mut choices = project
+                .units
+                .iter()
+                .filter(|unit| match &launch.scope {
+                    Scope::Unit(id) => unit.id == *id,
+                    _ => true,
+                })
+                .flat_map(|unit| unit.targets.iter().map(move |target| (unit, target)))
+                .filter(|(_, target)| target.kind == TargetKind::Binary);
+            let (unit, target) = choices
+                .next()
+                .ok_or("select a binary or example to debug")?;
+            if choices.next().is_some() {
+                return Err("select a binary or example to debug".into());
+            }
+            launch.scope = Scope::Target {
+                unit: unit.id.clone(),
+                target: target.id.clone(),
+            };
+        }
+        Ok(launch)
+    }
+
+    /// Explains why a debug build cannot start now.
+    pub fn debug_available(&self) -> Result<(), String> {
+        let launch = self.debug_request()?;
+        self.available_on(&ActionId::DEBUG, &launch.scope)
+    }
+
+    /// Builds the Run selection after the shared workspace save checks.
+    /// Delivers the executable and its runtime settings only on build success.
+    pub fn debug(
+        &self,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        self.reload(cx);
+        let launch = self.debug_request().map_err(CommandError::failed)?;
+        self.available_on(&ActionId::DEBUG, &launch.scope)
+            .map_err(CommandError::failed)?;
+        let mut requested = self.requested_action(&ActionId::DEBUG, &launch)?;
+        requested.debug = Some(Rc::new(ready));
+        self.save_before_launch(ActionId::DEBUG, launch, requested, cx)
+    }
+
     /// What reruns the last test run of the active project: its failed
     /// tests, the tests selected in Test Results, or all of it when nothing
     /// is selected there. Chosen tests run in the narrowest scope that holds
@@ -417,6 +469,7 @@ impl ProjectWorkspace {
                 run.map(|run| run.name.as_str()),
             ),
             frozen: false,
+            debug: None,
             directory: run.and_then(|run| configured.working_directory(run, &current.project.root)),
             environment: run
                 .map(|run| configured.run_environment(run))
@@ -482,7 +535,11 @@ impl ProjectWorkspace {
         let request = Request {
             action,
             scope: &launch.scope,
-            arguments: &launch.arguments,
+            arguments: if *action == ActionId::DEBUG {
+                &[]
+            } else {
+                &launch.arguments
+            },
             build: build.as_ref(),
             working_directory: directory.as_deref(),
             facts: &configured.facts,
@@ -490,6 +547,14 @@ impl ProjectWorkspace {
         let mut spec = provider
             .plan(project, &request)
             .map_err(CommandError::Failed)?;
+        let debug_environment = (*action == ActionId::DEBUG).then(|| {
+            let mut environment = build
+                .as_ref()
+                .map(|build| build.environment.clone())
+                .unwrap_or_default();
+            environment.extend(requested.environment.clone());
+            environment
+        });
         let provider_environment = std::mem::take(&mut spec.env);
         if let Some(build) = build {
             spec.env.clone_from(&build.environment);
@@ -499,6 +564,7 @@ impl ProjectWorkspace {
         Ok(PreparedAction {
             spec,
             warning: configured.error.clone(),
+            debug_environment,
         })
     }
 
@@ -511,7 +577,11 @@ impl ProjectWorkspace {
         prepared: PreparedAction,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let PreparedAction { spec, warning } = prepared;
+        let PreparedAction {
+            spec,
+            warning,
+            debug_environment,
+        } = prepared;
         let RequestedAction {
             project,
             definition,
@@ -564,10 +634,16 @@ impl ProjectWorkspace {
         let is_listing = listing.is_some();
         let command_line = process.command_line();
         let shown = shown_command(&process, &project.root, local);
-        let handle = runner.spawn(&process, listing).map_err(|reason| {
-            self.record_build_failure(action, launch, reason.clone());
-            CommandError::Failed(reason)
-        })?;
+        let handle = runner
+            .spawn_with_artifact(
+                &process,
+                listing,
+                debug_environment.as_ref().map(|_| launch.scope.clone()),
+            )
+            .map_err(|reason| {
+                self.record_build_failure(action, launch, reason.clone());
+                CommandError::Failed(reason)
+            })?;
 
         // The session changes only once the process runs, so a tool that
         // cannot start leaves the last results in place. Its events arrive
@@ -645,6 +721,24 @@ impl ProjectWorkspace {
             target,
             build: build_launch,
             batches,
+            debug: debug_environment
+                .zip(requested.debug.clone())
+                .map(|(environment, ready)| {
+                    (
+                        DebugProgram {
+                            root: project.root.clone(),
+                            executable: PathBuf::new(),
+                            arguments: launch.arguments.clone(),
+                            directory: requested
+                                .directory
+                                .clone()
+                                .unwrap_or_else(|| project.root.clone()),
+                            environment,
+                        },
+                        ready,
+                    )
+                }),
+            stopped: false,
         });
         if *action == ActionId::RUN || testing {
             state.last_launch = Some(Rc::new(LastLaunch {
@@ -701,6 +795,7 @@ impl ProjectWorkspace {
                 mut outcome,
                 mut duration,
                 listed,
+                artifact,
             } => {
                 let Some(mut running) = session.task.take() else {
                     return;
@@ -773,7 +868,27 @@ impl ProjectWorkspace {
                 if is_active {
                     cx.shell.set_status(summary);
                 }
+                let debug = running
+                    .debug
+                    .take()
+                    .filter(|_| result.outcome.succeeded() && !running.stopped);
                 session.last = Some(result);
+                drop(state);
+                if let Some((mut program, ready)) = debug {
+                    match artifact {
+                        Ok(Some(executable)) => {
+                            program.executable = executable;
+                            ready(program, cx);
+                        }
+                        other => {
+                            let reason = other.err().unwrap_or_else(|| {
+                                "Cargo reported no executable for the selected target".into()
+                            });
+                            cx.shell.trace_mut().record("debug.failed", &reason);
+                            cx.shell.set_status(reason);
+                        }
+                    }
+                }
             }
         }
     }
@@ -809,6 +924,7 @@ impl ProjectWorkspace {
         if let Some(batches) = &mut running.batches {
             batches.stopped = true;
         }
+        running.stopped = true;
         running.handle.cancel();
         cx.shell
             .trace_mut()
@@ -864,6 +980,7 @@ pub(super) struct RequestedAction {
     environment: BTreeMap<String, String>,
     local: BTreeSet<String>,
     pub(super) frozen: bool,
+    debug: Option<DebugReady>,
 }
 
 impl RequestedAction {
@@ -880,6 +997,7 @@ impl RequestedAction {
 struct PreparedAction {
     spec: task::ProcessSpec,
     warning: Option<String>,
+    debug_environment: Option<BTreeMap<String, String>>,
 }
 
 /// The last action that started a program or test process.

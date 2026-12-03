@@ -1,0 +1,11 @@
+version = 1
+name = "debug-rust"
+provider = "cargo"
+
+[[run]]
+name = "Debug fixture"
+unit = "debug-rust"
+target = "bin:debug-rust"
+arguments = ["two words"]
+working-directory = "run-here"
+environment = { RETROWORK_DEBUG_FIXTURE = "from configuration" }

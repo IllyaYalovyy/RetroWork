@@ -46,6 +46,10 @@ impl ProjectRegistry {
                         "custom action ID must belong to its provider",
                     ));
                 }
+                // The debugger owns the command that consumes this build's executable.
+                if action == ActionId::DEBUG {
+                    continue;
+                }
                 let workspace = cx.require_service::<ProjectWorkspace>()?;
                 let available = action.clone();
                 let command = CommandId::new(&format!("projects.action.{}", definition.id))

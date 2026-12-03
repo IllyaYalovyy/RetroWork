@@ -3649,3 +3649,39 @@ fn context_menus_act_on_the_item_under_the_pointer(cx: &mut TestAppContext) {
         "`context.tree.test.items` to be absent",
     );
 }
+
+#[gpui::test]
+fn debug_breakpoint_controls_follow_editor_input(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("debug-rust");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/debug-rust");
+    retrowork_testkit::e2e::copy_dir(&fixture, &project).unwrap();
+    let state = directory.path().join("state");
+    StateStore::new(state.join("state.json"))
+        .save(&serde_json::json!({
+            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
+            "active_views": { "left": "projects.tree" },
+            "modules": { "retrowork.projects": {
+                "open": [{ "root": project }],
+                "active": project,
+            }},
+        }))
+        .unwrap();
+    let packages = sample_packages();
+    let mut driver = Headless::launch(cx, demo_platform(packages.path(), Some(&state)));
+    let mut ui = Ui::new(&mut driver);
+    scenarios::prepare_debug(&mut ui).unwrap();
+    scenarios::toggle_debug_breakpoint(&mut ui).unwrap();
+    ui.wait_for("idle debug controls are disabled", |snapshot| {
+        snapshot
+            .find("toolbar.rust.debug.continue")
+            .is_some_and(|node| node.disabled_reason.is_some())
+    })
+    .unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text_contains("doc.gutter.14", "Unverified breakpoint")
+        .unwrap();
+}

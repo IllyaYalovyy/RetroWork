@@ -1,5 +1,37 @@
 # Decisions
 
+## Rust debugging
+
+Use [dap 0.4.1-alpha1](https://docs.rs/dap/0.4.1-alpha1/dap/)
+(MIT or Apache-2.0) with its `client` feature. It serializes client
+requests and deserializes adapter responses and events, including the
+initialize capabilities. Its request type omits the shared message
+discriminator, so the transport supplies it at the wire boundary.
+`emmy_dap_types` would duplicate the types used here. Reuse the platform
+process runner and the language client's Content-Length framing rather
+than introduce an additional transport dependency.
+
+GDB 18.1 with its built-in DAP interpreter is the Linux default and backs
+the real-session tests. The Rust toolchain's `rust-gdb` wrapper exposes its
+Python pretty-printers for types such as vectors, strings and enums. GDB's
+DAP display depends on the installed toolchain formatters and debug
+information. [CodeLLDB 1.12.1](https://github.com/vadimcn/codelldb/tree/v1.12.1)
+supports stdio and ships Rust-aware visualizers for standard library types,
+including collections and strings. Prefer it when richer Rust value
+formatting matters. Its launch configuration is supported and remains
+untested on the development host. The IDE exposes source stepping only.
+The bundled GDB interpreter covers the required workflow without
+`lldb-dap` or an additional installed adapter.
+
+Use Python 3 for scripted fake adapters and for a small Linux supervisor
+packaged with the platform runner. Python's standard library starts the
+adapter in a private session and exposes Linux child adoption through
+`ctypes`. The supervisor adopts only its own descendants and can wait for
+them after the adapter exits, including when an inferior starts another
+session. The previous util-linux `setsid` launcher isolated the session
+without providing scoped adoption. Reusing Python avoids shipping another
+binary or enabling child adoption for the whole IDE.
+
 ## Search libraries
 
 Status: disposable prototype implemented, 2026-11-18; performance acceptance pending.

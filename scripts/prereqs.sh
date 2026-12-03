@@ -24,6 +24,10 @@ build)
     need "clippy" "rustup component add clippy" cargo clippy --version
     need "rust-analyzer for the Rust language server tests" "rustup component add rust-analyzer" rust-analyzer --version
     need "pkg-config" "Fedora: dnf install pkgconf-pkg-config | Debian: apt install pkg-config" command -v pkg-config
+    need "GDB for Rust debugger integration tests" "Provide GDB with its DAP interpreter" gdb -nx -q -i dap </dev/null
+    need "rust-gdb for Rust debugger integration tests" "Provide the Rust toolchain's rust-gdb wrapper" rust-gdb --version
+    need "setsid for process runner tests" "Provide util-linux" /usr/bin/setsid --version
+    need "Python for the Linux debugger supervisor and scripted adapter" "Provide Python 3 with ctypes" python3 -I -c 'import ctypes'
     need "Ninja for project integration tests" "Fedora: dnf install ninja-build | Debian: apt install ninja-build" command -v ninja
     need "C compiler and linker (cc)" "Fedora: dnf install gcc | Debian: apt install build-essential" command -v cc
     # Libraries GPUI links against on Linux (X11 and Wayland back ends, text).

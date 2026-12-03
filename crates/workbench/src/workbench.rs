@@ -234,6 +234,8 @@ pub struct Workbench {
     applied_theme: Option<ThemeChoice>,
     /// The dock layout the panels were last built for.
     seen_layout: DockLayout,
+    /// Last laid-out height of the area shared by the documents and docks.
+    dock_height: Option<Pixels>,
     /// Counts layout changes made by commands or a restart. It is part of
     /// the panel groups' identity, so each such change starts them afresh.
     dock_epoch: u64,
@@ -431,6 +433,7 @@ impl Workbench {
             edit_preview: None,
             theme_setting: workbench_theme_setting,
             applied_theme: None,
+            dock_height: None,
             dock_epoch: 0,
         };
         workbench.apply_theme(Some(window), cx);

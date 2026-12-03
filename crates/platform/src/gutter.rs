@@ -11,7 +11,7 @@ use std::{
 use ropey::{LineType, Rope, RopeSlice};
 use similar::{Algorithm, DiffOp};
 
-use crate::{CommandContext, CommandError, DocumentId, ModuleId};
+use crate::{CommandContext, CommandError, DocumentId, ModuleId, Tone};
 
 /// The maximum number of marks, including hidden marks, in one editing session.
 pub const MAX_GUTTER_MARKS: usize = 256;
@@ -39,6 +39,8 @@ pub struct GutterMark {
 pub struct PlacedGutterMark {
     pub owner: ModuleId,
     pub mark: GutterMark,
+    /// The visual emphasis selected by the owning plugin.
+    pub tone: Tone,
 }
 
 /// A primary click in the mark strip, including on an unmarked line.
@@ -70,6 +72,7 @@ struct Anchor {
     id: u64,
     mark: GutterMark,
     position: Position,
+    tone: Tone,
 }
 
 /// The affected marks before an editor change, keyed by their stable identities.
@@ -156,11 +159,12 @@ impl GutterMarks {
         line: usize,
         byte: usize,
         kind: &str,
-        description: Option<&str>,
+        annotation: Option<(&str, Tone)>,
     ) -> Result<(), CommandError> {
         if kind.is_empty()
             || kind.len() > MAX_KIND_BYTES
-            || description.is_some_and(|text| text.is_empty() || text.len() > MAX_DESCRIPTION_BYTES)
+            || annotation
+                .is_some_and(|(text, _)| text.is_empty() || text.len() > MAX_DESCRIPTION_BYTES)
         {
             return Err(CommandError::failed(
                 "Invalid gutter mark kind or description",
@@ -171,13 +175,14 @@ impl GutterMarks {
                 && anchor.mark.line == line
                 && anchor.mark.kind == kind
         };
-        if let Some(text) = description {
+        if let Some((text, tone)) = annotation {
             if let Some(mark) = self
                 .owners
                 .get_mut(owner)
                 .and_then(|marks| marks.iter_mut().find(|anchor| matches(anchor)))
             {
                 mark.mark.description = text.into();
+                mark.tone = tone;
             } else {
                 if self.owners.values().map(Vec::len).sum::<usize>() >= MAX_GUTTER_MARKS {
                     return Err(CommandError::failed("Document gutter mark limit reached"));
@@ -191,6 +196,7 @@ impl GutterMarks {
                         description: text.into(),
                     },
                     position: Position::Live(byte),
+                    tone,
                 });
             }
         } else if let Some(marks) = self.owners.get_mut(owner) {
@@ -229,6 +235,7 @@ impl GutterMarks {
                     .map(|anchor| PlacedGutterMark {
                         owner: owner.clone(),
                         mark: anchor.mark.clone(),
+                        tone: anchor.tone,
                     })
             })
             .collect();
@@ -1482,7 +1489,13 @@ mod tests {
         let owner = ModuleId::literal("test.gutter");
         for index in 0..MAX_GUTTER_MARKS {
             marks
-                .set(&owner, 1, 0, &index.to_string(), Some("Mark"))
+                .set(
+                    &owner,
+                    1,
+                    0,
+                    &index.to_string(),
+                    Some(("Mark", Tone::Normal)),
+                )
                 .unwrap();
         }
         let key = EditKey {
@@ -1519,7 +1532,13 @@ mod tests {
         let owner = ModuleId::literal("test.gutter");
         for index in 0..MAX_GUTTER_MARKS {
             marks
-                .set(&owner, 1, 0, &index.to_string(), Some("Mark"))
+                .set(
+                    &owner,
+                    1,
+                    0,
+                    &index.to_string(),
+                    Some(("Mark", Tone::Normal)),
+                )
                 .unwrap();
         }
 

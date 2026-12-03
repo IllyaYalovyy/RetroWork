@@ -50,7 +50,9 @@ gpui = { package = "gpui-kit", version = "=0.10.0" }
 # Reads `.editorconfig` files for the indentation of a source file.
 ec4rs = "1.2"
 futures = "0.3.34"
-# Language Server Protocol message framing and types.
+# Debug Adapter Protocol message types for the client direction.
+dap = { version = "=0.4.1-alpha1", features = ["client"] }
+# Language Server Protocol message types.
 lsp-server = "0.10.0"
 lsp-types = "0.97.0"
 # Fuzzy matching of file paths and command names.

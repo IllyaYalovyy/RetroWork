@@ -20,8 +20,7 @@ pub(crate) const MENU_BAR_HEIGHT: f32 = 24.;
 pub(crate) const TOOLBAR_HEIGHT: f32 = 32.;
 pub(crate) const TAB_STRIP_HEIGHT: f32 = 24.;
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 22.;
-/// Height of the menu bar, toolbar and status bar together: what the docks
-/// and the documents do not share.
+/// Minimum height of the menu bar, toolbar and status bar together.
 pub const CHROME_HEIGHT: f32 = MENU_BAR_HEIGHT + TOOLBAR_HEIGHT + STATUS_BAR_HEIGHT;
 pub(crate) const ROW_HEIGHT: f32 = 20.;
 /// The least a dock may leave of the window for the documents, in logical pixels.

@@ -504,6 +504,11 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
+        scenarios::DEBUG_RUST => {
+            let workspace = directory.join("fixtures/debug-rust");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::RUST_POLICY => {
             let workspace = directory.join("fixtures/rust-policy");
             let open = serde_json::json!([{ "root": workspace }]);
@@ -1991,6 +1996,11 @@ fn run_negative_controls(
 ) -> Vec<ControlReport> {
     let controls = [
         (
+            scenarios::DROPPED_DEBUG_BREAKPOINT,
+            Fault::DropPointer,
+            scenarios::DEBUG_RUST,
+        ),
+        (
             scenarios::DROPPED_GUTTER_CLICK,
             Fault::DropPointer,
             scenarios::GUTTER_MARKS,
@@ -2218,6 +2228,9 @@ fn run_negative_controls(
                 if scenario == scenarios::SOURCE_FILES {
                     scenarios::prepare_file_rename_control(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::DEBUG_RUST {
+                    scenarios::prepare_debug(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::GUTTER_MARKS {
                     let mut ui = Ui::new(&mut app);
                     scenarios::select_workspace_main(&mut ui)?;
@@ -2268,6 +2281,7 @@ fn run_negative_controls(
                         (scenarios::SOURCE_FILES, _) => {
                             scenarios::confirm_file_rename(&mut ui, scenarios::MOVED_MODULE)
                         }
+                        (scenarios::DEBUG_RUST, _) => scenarios::toggle_debug_breakpoint(&mut ui),
                         (scenarios::GUTTER_MARKS, _) => {
                             scenarios::toggle_gutter_mark(&mut ui, true)
                         }
@@ -2328,7 +2342,9 @@ fn run_negative_controls(
                             "timed out waiting for `dialog.save-manifests-before-launch.confirm`"
                         }
                         scenarios::DROPPED_FILE_RENAME => "trace has no `file.renamed",
-                        scenarios::DROPPED_GUTTER_CLICK => "trace has no `ui.mouse_down",
+                        scenarios::DROPPED_DEBUG_BREAKPOINT | scenarios::DROPPED_GUTTER_CLICK => {
+                            "trace has no `ui.mouse_down"
+                        }
                         _ => "",
                     };
                     (failure.starts_with(expected), Some(failure))

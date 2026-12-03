@@ -616,7 +616,7 @@ impl DocumentSession {
         revision: u64,
         line: usize,
         kind: &str,
-        description: Option<&str>,
+        annotation: Option<(&str, crate::Tone)>,
     ) -> Result<(), CommandError> {
         if !self.accepts_gutter_line(revision, line) {
             return Err(CommandError::failed(
@@ -627,7 +627,7 @@ impl DocumentSession {
         let byte = state
             .current
             .line_to_byte_idx(line - 1, ropey::LineType::LF);
-        state.gutter.set(owner, line, byte, kind, description)
+        state.gutter.set(owner, line, byte, kind, annotation)
     }
 
     pub(crate) fn clear_gutter_owner(&self, owner: &ModuleId) {

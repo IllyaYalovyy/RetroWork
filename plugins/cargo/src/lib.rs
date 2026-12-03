@@ -391,7 +391,16 @@ fn check_arguments(arguments: &[String]) -> Result<(), String> {
 
 impl ProjectProvider for CargoProvider {
     fn actions(&self) -> &'static [retrowork_projects::ActionDefinition] {
-        retrowork_projects::STANDARD_ACTIONS
+        const ACTIONS: &[retrowork_projects::ActionDefinition] = &[
+            retrowork_projects::STANDARD_ACTIONS[0],
+            retrowork_projects::STANDARD_ACTIONS[1],
+            retrowork_projects::STANDARD_ACTIONS[2],
+            retrowork_projects::ActionDefinition {
+                id: "cargo.debug",
+                title: "Debug build",
+            },
+        ];
+        ACTIONS
     }
 
     fn id(&self) -> &'static str {
@@ -550,6 +559,9 @@ impl ProjectProvider for CargoProvider {
         {
             return Err(format!("unsupported Cargo action `{}`", action.as_str()));
         }
+        if *action == ActionId::DEBUG && !matches!(scope, Scope::Target { .. }) {
+            return Err("select a binary or example to debug".into());
+        }
         match scope {
             Scope::Project => {}
             Scope::Unit(unit) => {
@@ -576,7 +588,7 @@ impl ProjectProvider for CargoProvider {
                         kind.label()
                     ));
                 }
-                if *action == ActionId::RUN
+                if (*action == ActionId::RUN || *action == ActionId::DEBUG)
                     && !matches!(kind, TargetKind::Binary | TargetKind::Example)
                 {
                     return Err(format!(
@@ -607,7 +619,8 @@ impl ProjectProvider for CargoProvider {
             Some(build) => CargoSettings::of(build)?,
             None => CargoSettings::default(),
         };
-        let mut args = vec![action.as_str().to_owned()];
+        let debug = *action == ActionId::DEBUG;
+        let mut args = vec![if debug { "rustc" } else { action.as_str() }.to_owned()];
         match scope {
             Scope::Project => {}
             Scope::Unit(unit) => {
@@ -630,7 +643,7 @@ impl ProjectProvider for CargoProvider {
             "--color".to_owned(),
             "never".to_owned(),
         ]);
-        let cwd = match working_directory {
+        let cwd = match working_directory.filter(|_| !debug) {
             // Cargo starts test executables in their package's folder, so a
             // runner changes directory before starting each of them. It is
             // set for the exact target triple, which takes precedence over
@@ -669,7 +682,9 @@ impl ProjectProvider for CargoProvider {
             }
             None => project.root.clone(),
         };
-        if !arguments.is_empty() {
+        if debug {
+            args.extend(["--", "-Cdebuginfo=2", "-Cstrip=none"].map(str::to_owned));
+        } else if !arguments.is_empty() {
             args.push("--".into());
             args.extend(arguments.iter().cloned());
         }
@@ -714,6 +729,33 @@ impl ProjectProvider for CargoProvider {
         }];
         items.extend(test_output::event(project, line).map(Interpretation::Test));
         items
+    }
+
+    fn debug_artifact(
+        &self,
+        project: &Project,
+        scope: &Scope,
+        line: &OutputLine,
+    ) -> Option<PathBuf> {
+        if line.stream != Stream::Stdout || line.truncated || !line.text.starts_with('{') {
+            return None;
+        }
+        let Scope::Target { unit, target } = scope else {
+            return None;
+        };
+        let target = find_target(project, unit, target).ok()?;
+        let message: Value = serde_json::from_str(&line.text).ok()?;
+        let built = &message["target"];
+        if message["reason"] != "compiler-artifact"
+            || built["name"] != target.name
+            || Path::new(built["src_path"].as_str()?) != target.source.as_deref()?
+            || Path::new(message["manifest_path"].as_str()?) != project.unit(unit)?.manifest
+            || target_kind(built["kind"].as_array()?) != target.kind
+        {
+            return None;
+        }
+        let path = PathBuf::from(message["executable"].as_str()?);
+        path.is_absolute().then_some(path)
     }
 
     fn plan_test_module(

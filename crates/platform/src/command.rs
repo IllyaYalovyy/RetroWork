@@ -36,13 +36,24 @@ impl CommandContext<'_> {
         revision: u64,
         mark: crate::GutterMark,
     ) -> Result<(), CommandError> {
+        self.set_gutter_mark_with_tone(document, revision, mark, crate::Tone::Normal)
+    }
+
+    /// Adds or updates a gutter mark with semantic visual emphasis.
+    pub fn set_gutter_mark_with_tone(
+        &mut self,
+        document: crate::DocumentId,
+        revision: u64,
+        mark: crate::GutterMark,
+        tone: crate::Tone,
+    ) -> Result<(), CommandError> {
         let (owner, session) = self.gutter_session(document)?;
         session.set_gutter_mark(
             owner,
             revision,
             mark.line,
             &mark.kind,
-            Some(&mark.description),
+            Some((&mark.description, tone)),
         )
     }
 

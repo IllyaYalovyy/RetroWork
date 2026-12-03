@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+retrowork-editor = { workspace = true }
 lsp-types = { workspace = true }
 retrowork-cargo = { workspace = true }
 retrowork-language-server = { workspace = true }
@@ -19,7 +20,6 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 retrowork-platform = { workspace = true, features = ["test-support"] }
-retrowork-editor = { workspace = true }
 
 [lints]
 workspace = true

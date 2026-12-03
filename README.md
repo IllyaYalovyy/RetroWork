@@ -30,6 +30,7 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 - Rust stable (1.95 or newer; developed with 1.99.1), with `rustfmt`, `clippy` and
   `rust-analyzer` (`rustup component add rust-analyzer`; the Rust module runs it and
   its tests need it).
+- GDB 18.1 with DAP support and the toolchain's `rust-gdb` wrapper for Rust debugging. Python 3 runs the Linux debugger supervisor and the scripted adapter tests.
 - ACL tools (`setfacl`) for metadata-preservation tests, Ninja (used by the second provider and its tests), a C toolchain, `pkg-config`, and development files for libxcb, libxkbcommon,
   libxkbcommon-x11, wayland, freetype and fontconfig.
 - A Vulkan driver. A GPU is not required: Mesa lavapipe renders in software.
@@ -106,6 +107,31 @@ then Build (`F11`), Run (`F6`), Test (`Alt+F6`) or Stop (`Ctrl+F2`) from the
 Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
 line.
+
+### Debug Rust
+
+Open a Cargo project and choose a binary or example, or choose a named run
+configuration. **Run > Debug** uses the same workspace save confirmation as
+Build, Run and Test. Cargo builds the target with debug information and the
+adapter launches the resulting executable with the selected arguments,
+environment and working directory.
+
+Click the gutter or press **F9** on a source line to toggle a breakpoint.
+The editor distinguishes unverified and verified breakpoints, and highlights
+the execution line when the program stops. Breakpoints move with edits and
+are stored per project in the machine's state directory. The Debug menu and
+toolbar offer **Continue** (F8), **Pause** (Shift+F8), **Step Over** (F10),
+**Step Into** (Alt+F11), **Step Out** (Shift+F11) and **Stop Debugging**
+(Shift+F2). During the save or build phase, use **Run > Stop** (Ctrl+F2).
+
+Linux defaults to GDB through the Rust toolchain's pretty-printer wrapper.
+To use CodeLLDB's Rust formatters, set `debug-adapter = "codelldb"` in
+`[rust]` in the user settings. Set `debug-executable` there when the
+adapter is outside PATH. CodeLLDB 1.12.1's stdio entry point is supported by
+configuration. The real-session tests use GDB 18.1. This workflow supports
+one local launch at a time. It has no attach, variables pane, expression
+evaluation, interactive console or remote launch.
+
 
 After a jump, Go > Back (`Alt+Left`) returns to where you were and
 Go > Forward (`Alt+Right`) goes there again. A jump is a definition,

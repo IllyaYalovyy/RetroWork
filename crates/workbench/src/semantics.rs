@@ -21,6 +21,7 @@
 //! | `dialog.<view>.close` | Close button of a view's dialog |
 //! | `dialog.<question>.cancel`, `.confirm`, `.message` | buttons and wording of a yes-or-no question: `discard` or `overwrite` |
 //! | `dock.<left\|bottom>` | a shown dock; its bounds are its size, and it is absent while hidden |
+//! | `dock.area` | the area shared by the docks and documents |
 //! | `dock.<left\|bottom>.tab.<view>` | tab of a docked view |
 //! | `view.<view>.node.<node>` | tree node |
 //! | `view.<view>.line.<n>` | text line |

@@ -259,7 +259,12 @@ pub trait DocumentObserver {
     /// background completions and document activation or close, while the
     /// platform runs. It must return quickly: compare cheap revisions and hand
     /// any real work to a worker.
-    fn documents_changed(&self, shell: &Shell);
+    fn documents_changed(&self, _shell: &Shell) {}
+
+    /// Receives the same document notification with access to owned annotations.
+    fn update_documents(&self, cx: &mut CommandContext<'_>) {
+        self.documents_changed(cx.shell);
+    }
 
     /// Receives a successful save after the saved path and baseline are installed.
     fn document_saved(&self, _path: &std::path::Path, _cx: &mut CommandContext<'_>) {}

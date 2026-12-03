@@ -6,7 +6,7 @@ use gpui::{
     component::input::{GutterDecoration, GutterDecorationCollection},
     point, size,
 };
-use retrowork_platform::{GutterClick, PlacedGutterMark};
+use retrowork_platform::{GutterClick, PlacedGutterMark, Tone};
 
 const WIDTH: Pixels = px(10.);
 
@@ -15,7 +15,7 @@ pub(super) struct SourceGutter {
     decorations: GutterDecorationCollection,
     marks: Rc<[PlacedGutterMark]>,
     revision: u64,
-    color: Option<Hsla>,
+    colors: Option<[Hsla; 5]>,
 }
 
 impl SourceGutter {
@@ -27,7 +27,7 @@ impl SourceGutter {
             }),
             marks: Rc::from([]),
             revision: 0,
-            color: None,
+            colors: None,
         }
     }
 
@@ -38,20 +38,37 @@ impl SourceGutter {
         input: &Entity<EditorState>,
         cx: &mut App,
     ) {
-        let color = cx.theme().primary;
-        if Rc::ptr_eq(&self.marks, &marks) && self.revision == revision && self.color == Some(color)
+        let colors = [
+            cx.theme().primary,
+            crate::theme::tone(Tone::Muted).into(),
+            crate::theme::tone(Tone::Warning).into(),
+            crate::theme::tone(Tone::Error).into(),
+            crate::theme::tone(Tone::Info).into(),
+        ];
+        if Rc::ptr_eq(&self.marks, &marks)
+            && self.revision == revision
+            && self.colors == Some(colors)
         {
             return;
         }
         let text = input.read(cx).text();
-        let mut previous = 0;
         let mut decorations = Vec::new();
-        for placed in marks.iter() {
-            let line = placed.mark.line;
-            if line == previous || line > text.lines_len() {
+        for row in marks.chunk_by(|a, b| a.mark.line == b.mark.line) {
+            let line = row[0].mark.line;
+            if line > text.lines_len() {
                 continue;
             }
-            previous = line;
+            let emphasis = row
+                .iter()
+                .map(|placed| match placed.tone {
+                    Tone::Normal => 0,
+                    Tone::Muted => 1,
+                    Tone::Warning => 2,
+                    Tone::Error => 3,
+                    Tone::Info => 4,
+                })
+                .max()
+                .unwrap_or(0);
             let start = text.line_start_offset(line - 1);
             let end = if line < text.lines_len() {
                 text.line_start_offset(line)
@@ -60,14 +77,14 @@ impl SourceGutter {
             };
             decorations.push(
                 GutterDecoration::new(start..end)
-                    .with_color(color)
+                    .with_color(colors[emphasis])
                     .with_folded_color(gpui::transparent_black()),
             );
         }
         self.decorations.set(decorations, cx);
         self.marks = marks;
         self.revision = revision;
-        self.color = Some(color);
+        self.colors = Some(colors);
     }
 
     pub(super) fn remove(self, cx: &mut App) {

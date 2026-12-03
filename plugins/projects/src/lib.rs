@@ -170,12 +170,30 @@ impl BoundedLog {
     }
 }
 
+/// A Cargo-built program and its approved runtime settings.
+pub struct DebugProgram {
+    /// Workspace that owns this launch.
+    pub root: PathBuf,
+    /// Executable reported by the build tool.
+    pub executable: PathBuf,
+    /// Arguments passed to the program.
+    pub arguments: Vec<String>,
+    /// Program working directory.
+    pub directory: PathBuf,
+    /// Overrides to the inherited environment.
+    pub environment: BTreeMap<String, String>,
+}
+
+type DebugReady = Rc<dyn Fn(DebugProgram, &mut CommandContext<'_>)>;
+
 struct RunningTask {
     handle: TaskHandle,
     action: &'static ActionDefinition,
     target: String,
     build: Option<actions::Launch>,
     batches: Option<module_tests::BatchRun>,
+    debug: Option<(DebugProgram, DebugReady)>,
+    stopped: bool,
 }
 
 /// How the last task ended.
@@ -777,6 +795,7 @@ enum Update {
         outcome: TaskOutcome,
         duration: Duration,
         listed: Option<Result<Vec<String>, String>>,
+        artifact: Result<Option<PathBuf>, String>,
     },
 }
 

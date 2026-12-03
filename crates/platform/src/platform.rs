@@ -1000,8 +1000,12 @@ impl Platform {
     fn save_if_changed(&mut self) {
         self.close_failed_restores();
         if !self.shutting_down.get() {
-            for (_, observer) in &self.contributions.document_observers {
-                observer.documents_changed(&self.shell);
+            for (owner, observer) in &self.contributions.document_observers {
+                observer.update_documents(&mut CommandContext {
+                    shell: &mut self.shell,
+                    services: self.services.access(Some(owner)),
+                    args: None,
+                });
             }
         }
         self.finish_exports();

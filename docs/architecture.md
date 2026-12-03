@@ -1322,3 +1322,39 @@ but not every portal does and the application cannot tell, so replacing a file
 is always confirmed by the workbench too.
 The source editor uses GPUI's editor component rather than implementing
 text layout, selection, navigation or clipboard handling in the workbench.
+
+## Debugging Rust
+
+The platform DAP client uses the task runner's owned stdio process and the
+same bounded Content-Length framing as the language-server connection.
+Its writer queues typed requests and its reader publishes typed responses
+and events through the inbox. The Rust module owns adapter selection,
+initialization, breakpoint synchronization and execution commands. GDB and
+CodeLLDB use the same transport and have separate launch arguments.
+
+Projects resolves Debug through the normal Run selection and workspace save
+admission. Cargo compiles one binary or example with debug information.
+The task runner collects its executable from the matching compiler artifact
+and hands it to Rust only after the build completes successfully. The
+launch retains the approved run configuration through saving, discovery
+and building. Cancelled saves and stopped builds cannot start an adapter.
+
+Editor sessions own live breakpoint anchors and remap them with edits. The
+Rust module keeps the requested lines in local session state, keyed by
+workspace and source file, and treats verification and the current execution
+line as temporary adapter state. A stopped event triggers a stack request
+for its thread. The top frame opens in the existing editor. The generation
+attached to every adapter update keeps an older connection from updating a
+new session.
+
+Stop requests a terminating disconnect so the adapter can reap its inferior.
+A failed protocol write closes the session with the write error. Stop has a
+deadline even when disconnect cannot be queued. On Linux a per-launch
+supervisor runs the adapter in a private session and adopts orphaned
+descendants of that launch. It reaps those that exit during the session and
+kills and reaps survivors after disconnect, adapter exit or forced teardown,
+including descendants that started their own process groups or sessions. A
+worker waits for cleanup to finish. The supervisor reports the adapter's exit
+status separately so the client can detect a closed protocol output stream
+while the adapter is still running. The workflow covers one local launch
+without source mapping or terminal allocation.

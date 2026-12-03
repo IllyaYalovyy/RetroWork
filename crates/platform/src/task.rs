@@ -45,9 +45,13 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io::PipeWriter,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, process::CommandExt as _},
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::OpenOptionsExt as _,
+        process::{CommandExt as _, ExitStatusExt as _},
+    },
     path::{Path, PathBuf},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -138,8 +142,22 @@ impl ProcessSpec {
             .join(" ")
     }
 
-    fn command(&self, tools: Option<&Path>) -> Result<Command, String> {
-        let mut command = Command::new(&self.program);
+    fn command(
+        &self,
+        tools: Option<&Path>,
+        adapter_status: Option<&Path>,
+    ) -> Result<Command, String> {
+        let mut command = if let Some(status) = adapter_status {
+            let mut command = Command::new("python3");
+            command
+                .args(["-I", "-c", include_str!("task/debug_supervisor.py")])
+                .arg(std::process::id().to_string())
+                .arg(status)
+                .arg(&self.program);
+            command
+        } else {
+            Command::new(&self.program)
+        };
         command.current_dir(&self.cwd);
         for name in &self.env_remove {
             command.env_remove(name);
@@ -344,6 +362,8 @@ struct Group {
     /// `None` once the leader has been reaped.
     leader: Mutex<Option<Child>>,
     _tool_path: Option<tempfile::TempDir>,
+    adapter_status: Option<tempfile::NamedTempFile>,
+    cleanup: Mutex<()>,
 }
 
 /// The pipe a started group's standard output, and merged error, is read from.
@@ -364,13 +384,13 @@ impl Group {
     /// output pipe and has none of its own.
     fn start(spec: &ProcessSpec) -> Result<(Arc<Self>, Output, Option<ChildStderr>), String> {
         if !spec.merge_output {
-            let (group, _, stdout, stderr) = Self::launch(spec, false, None)?;
+            let (group, _, stdout, stderr) = Self::launch(spec, false, None, false)?;
             let stdout = stdout.expect("stdout was piped");
             return Ok((group, Box::new(stdout), stderr));
         }
         let (output, writer) =
             std::io::pipe().map_err(|error| format!("cannot create an output pipe: {error}"))?;
-        let (group, ..) = Self::launch(spec, false, Some(writer))?;
+        let (group, ..) = Self::launch(spec, false, Some(writer), false)?;
         Ok((group, Box::new(output), None))
     }
 
@@ -381,12 +401,19 @@ impl Group {
         spec: &ProcessSpec,
         input: bool,
         output: Option<PipeWriter>,
+        supervised: bool,
     ) -> Result<Launched, String> {
         let tool_path = spec.tool_path()?;
-        let mut command = spec.command(tool_path.as_ref().map(tempfile::TempDir::path))?;
-        command
-            .stdin(if input { Stdio::piped() } else { Stdio::null() })
-            .process_group(0);
+        let adapter_status = supervised
+            .then(tempfile::NamedTempFile::new)
+            .transpose()
+            .map_err(|error| format!("cannot create debugger status file: {error}"))?;
+        let mut command = spec.command(
+            tool_path.as_ref().map(tempfile::TempDir::path),
+            adapter_status.as_ref().map(tempfile::NamedTempFile::path),
+        )?;
+        command.stdin(if input { Stdio::piped() } else { Stdio::null() });
+        command.process_group(0);
         match output {
             Some(writer) => {
                 let copy = writer
@@ -402,8 +429,16 @@ impl Group {
         // Closes this process's ends of a shared pipe, so reading it ends
         // when the tool and its children have closed theirs.
         drop(command);
-        let mut child =
-            spawned.map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
+        let mut child = spawned.map_err(|error| {
+            if supervised {
+                format!(
+                    "cannot start the Python debugger supervisor for `{}`: {error}",
+                    spec.program
+                )
+            } else {
+                format!("cannot start `{}`: {error}", spec.program)
+            }
+        })?;
         let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -417,6 +452,8 @@ impl Group {
                 pid,
                 leader: Mutex::new(Some(child)),
                 _tool_path: tool_path,
+                adapter_status,
+                cleanup: Mutex::new(()),
             }),
             stdin,
             stdout,
@@ -461,14 +498,30 @@ impl Group {
         }
     }
 
-    /// Kills everything left in the group and reaps the leader. Idempotent.
-    fn finish(&self) {
+    fn stop_supervisor(&self) -> bool {
+        let leader = self.leader();
+        if leader.is_some() {
+            let _ = rustix::process::kill_process(self.pid, Signal::TERM);
+        }
+        leader.is_some()
+    }
+
+    /// Stops the owned processes and reaps the leader. Idempotent.
+    fn finish(&self) -> Option<ExitStatus> {
+        let _cleanup = self.cleanup.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.adapter_status.is_some() && self.stop_supervisor() {
+            // Keep the supervisor alive until it has reaped its descendants.
+            // Wait without the mutex so a stop request can return immediately.
+            let _ = self.exit(true);
+        }
         let mut leader = self.leader();
         if let Some(mut child) = leader.take() {
-            let _ = kill_process_group(self.pid, Signal::KILL);
-            // Returns at once: the leader has exited or was just killed.
-            let _ = child.wait();
+            if self.adapter_status.is_none() {
+                let _ = kill_process_group(self.pid, Signal::KILL);
+            }
+            return child.wait().ok();
         }
+        None
     }
 }
 
@@ -628,7 +681,29 @@ impl Process {
     /// output. Fails if the program cannot be started; nothing is left
     /// running then.
     pub fn start(spec: &ProcessSpec) -> Result<(Self, ChildStdin, ChildStdout), String> {
-        let (group, stdin, stdout, stderr) = Group::launch(spec, true, None)?;
+        Self::start_with_pipes(spec, false)
+    }
+
+    /// Starts an adapter with a Linux supervisor that adopts only this launch's descendants.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_debug_adapter(
+        spec: &ProcessSpec,
+    ) -> Result<(Self, ChildStdin, ChildStdout), String> {
+        // Preserve immediate spawn errors for explicit paths. PATH lookup and
+        // execution errors are reported on the supervisor's stderr.
+        if spec.program.contains('/') {
+            let path = spec.cwd.join(&spec.program);
+            accessat(CWD, &path, Access::EXEC_OK, AtFlags::EACCESS)
+                .map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
+        }
+        Self::start_with_pipes(spec, true)
+    }
+
+    fn start_with_pipes(
+        spec: &ProcessSpec,
+        supervised: bool,
+    ) -> Result<(Self, ChildStdin, ChildStdout), String> {
+        let (group, stdin, stdout, stderr) = Group::launch(spec, true, None, supervised)?;
         let (stdout, stderr) = (
             stdout.expect("stdout was piped"),
             stderr.expect("stderr was piped"),
@@ -663,12 +738,14 @@ impl Process {
     pub fn wait(&self, limit: Duration) -> Option<TaskOutcome> {
         let deadline = Instant::now() + limit;
         loop {
-            if self.group.leader().is_none() {
+            let leader = self.group.leader();
+            if leader.is_none() {
                 return None;
             }
             if let Some(exit) = self.group.exit(false) {
                 return Some(outcome(exit, false));
             }
+            drop(leader);
             let remaining = deadline.checked_duration_since(Instant::now())?;
             thread::sleep(remaining.min(Duration::from_millis(10)));
         }
@@ -678,6 +755,45 @@ impl Process {
     /// it. Does nothing the second time.
     pub fn kill(&self) {
         self.group.finish();
+    }
+
+    /// Requests teardown without waiting for the Linux supervisor.
+    pub(crate) fn stop_debugger(&self) {
+        if self.group.adapter_status.is_some() {
+            self.group.stop_supervisor();
+        } else {
+            self.kill();
+        }
+    }
+
+    /// Waits for debugger cleanup and returns the adapter's own exit status, if known.
+    pub(crate) fn finish_debugger(&self) -> Option<TaskOutcome> {
+        // Give an adapter that closes stdout as it exits time to report its status.
+        let outcome = self.wait(Duration::from_millis(150));
+        let status = self.group.finish();
+        let Some(file) = &self.group.adapter_status else {
+            return outcome;
+        };
+        if let Ok(text) = std::fs::read_to_string(file.path())
+            && let Ok(code) = text.parse::<i16>()
+        {
+            return Some(if code < 0 {
+                TaskOutcome::Signalled(-i32::from(code))
+            } else {
+                TaskOutcome::Exited(i32::from(code))
+            });
+        }
+        // An empty file means the adapter was still running when stopped.
+        // A failing supervisor can also report its own startup error on stderr.
+        let status = status?;
+        if status.success() {
+            None
+        } else {
+            Some(match status.code() {
+                Some(code) => TaskOutcome::Exited(code),
+                None => TaskOutcome::Signalled(status.signal().unwrap_or_default()),
+            })
+        }
     }
 
     /// Copies the error lines read so far without waiting for the stream to close.

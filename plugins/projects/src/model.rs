@@ -128,6 +128,8 @@ impl ActionId {
     pub const BUILD: Self = Self(Cow::Borrowed("build"));
     /// The shared run action.
     pub const RUN: Self = Self(Cow::Borrowed("run"));
+    /// Builds one executable for a debugger.
+    pub const DEBUG: Self = Self(Cow::Borrowed("cargo.debug"));
     /// The shared test action.
     pub const TEST: Self = Self(Cow::Borrowed("test"));
     /// Validates an action name supplied by a provider or command.
@@ -378,6 +380,16 @@ pub trait ProjectProvider: Send + Sync {
     /// What one line of output from a planned invocation means. May return
     /// several items, e.g. a diagnostic and the lines that render it.
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation>;
+
+    /// Reads the executable for a debug build from a tool output line.
+    fn debug_artifact(
+        &self,
+        _project: &Project,
+        _scope: &Scope,
+        _line: &OutputLine,
+    ) -> Option<PathBuf> {
+        None
+    }
 
     /// Plans listing for a test module. The launch spec
     /// already names the target, configuration and harness options.

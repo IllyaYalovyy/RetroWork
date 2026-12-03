@@ -20,10 +20,25 @@ impl Runner {
     pub(super) fn spawn(
         &self,
         spec: &ProcessSpec,
-        mut listing: Option<Listing>,
+        listing: Option<Listing>,
     ) -> Result<TaskHandle, String> {
+        self.spawn_with_artifact(spec, listing, None)
+    }
+
+    pub(super) fn spawn_with_artifact(
+        &self,
+        spec: &ProcessSpec,
+        mut listing: Option<Listing>,
+        scope: Option<Scope>,
+    ) -> Result<TaskHandle, String> {
+        let limit = if scope.is_some() {
+            task::MAX_STDOUT_RECORD_BYTES
+        } else {
+            task::MAX_LINE_BYTES
+        };
+        let mut artifact = Ok(None);
         let runner = self.clone();
-        task::spawn(spec, move |event| {
+        task::spawn_with_stdout_limit(spec, limit, move |event| {
             let update = match event {
                 TaskEvent::Output(batch) => {
                     let is_listing = listing.is_some();
@@ -32,6 +47,16 @@ impl Runner {
                         .iter()
                         .filter(|line| listing.as_mut().is_none_or(|list| list.keep_line(line)))
                         .map(|line| {
+                            if let Some(scope) = &scope
+                                && let Some(path) = runner.provider.debug_artifact(&runner.project, scope, line)
+                                && let Ok(previous) = &artifact
+                            {
+                                artifact = if previous.as_ref().is_none_or(|old| old == &path) {
+                                    Ok(Some(path))
+                                } else {
+                                    Err("Cargo reported multiple executables for the selected target".into())
+                                };
+                            }
                             let mut items = runner.provider.interpret(&runner.project, line);
                             if is_listing {
                                 items.retain(|item| !matches!(item, Interpretation::Test(_)));
@@ -43,6 +68,7 @@ impl Runner {
                 }
                 TaskEvent::Finished { outcome, duration } => Update::Finished {
                     listed: listing.take().map(Listing::names),
+                    artifact: std::mem::replace(&mut artifact, Ok(None)),
                     outcome,
                     duration,
                 },

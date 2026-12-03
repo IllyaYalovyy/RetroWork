@@ -2,7 +2,7 @@
 
 use super::*;
 use gpui::component::{
-    ActiveTheme as _, Disableable as _, ResizableState,
+    ActiveTheme as _, Disableable as _, ElementExt as _, ResizableState,
     button::Button,
     h_resizable,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -291,12 +291,14 @@ impl Workbench {
                     .into_any_element()
             });
         div()
-            .h(px(TOOLBAR_HEIGHT))
+            .min_h(px(TOOLBAR_HEIGHT))
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .px_2()
+            .py(px(4.))
             .border_b_1()
             .border_color(border())
             .children(items)
@@ -673,7 +675,10 @@ impl Workbench {
         let show_bottom = layout.bottom.visible && has_views(self, ViewLocation::Bottom);
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
-        let height = f32::from(viewport.height) - CHROME_HEIGHT;
+        let height = f32::from(
+            self.dock_height
+                .unwrap_or_else(|| viewport.height - px(CHROME_HEIGHT)),
+        );
         let epoch = self.dock_epoch;
 
         let center = self.render_center(window, cx).into_any_element();
@@ -801,6 +806,33 @@ impl Render for Workbench {
             self.dock_epoch += 1;
         }
         let docks = self.render_docks(layout, window, cx);
+        let dock_height = self.dock_height;
+        let workbench = cx.weak_entity();
+        let dock_area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(docks)
+            .child(
+                Probe::new("dock.area", Role::Dock, "Dock and document area").element(&self.frame),
+            )
+            .on_prepaint(move |bounds, window, cx| {
+                let height = bounds.size.height;
+                if dock_height != Some(height) {
+                    // The toolbar can wrap. Rebuild the panel ranges after layout
+                    // without treating the reflow as a user resize.
+                    let workbench = workbench.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = workbench.update(cx, |this, cx| {
+                            if this.dock_height != Some(height) {
+                                this.dock_height = Some(height);
+                                this.dock_epoch += 1;
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            });
 
         div()
             .id("workbench")
@@ -850,7 +882,7 @@ impl Render for Workbench {
             .text_size(px(FONT_SIZE))
             .child(self.render_menu_bar(cx))
             .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().child(docks))
+            .child(dock_area)
             .child(self.render_status_bar(cx))
             .children(self.render_open_menu(menu_left, cx))
             .children(self.render_context_menu())

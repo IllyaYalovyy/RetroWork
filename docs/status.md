@@ -7,6 +7,20 @@ access.
 
 ## Current behavior
 
+- Run > Debug builds the selected Cargo binary or example with debug
+  information after the same workspace save checks as Build, Run and Test.
+  The executable comes from Cargo's artifact message and runs with the
+  selected arguments, environment and working directory.
+- The Rust debugger provides persisted source breakpoints, verification and
+  a current execution line. Continue, Pause, Step Over, Step Into, Step Out
+  and Stop are available through the Debug menu, toolbar and shortcuts
+  according to the session state. The native `debug-rust` scenario covers
+  the input paths and a dropped gutter click. GDB 18.1 is exercised by the
+  fixture tests. CodeLLDB 1.12.1 is a configured stdio alternative. The
+  first workflow covers one local launch and source-level execution. On
+  Linux a per-launch supervisor reaps remaining descendants when debugging
+  ends. A broken adapter input pipe ends the session with its write error.
+
 - `cargo run` starts the project workbench. Cargo and Ninja are bundled;
   demonstrations require `--samples` and packages require an explicit directory.
   There is no Makefile or task-framework dependency.
@@ -1548,7 +1562,7 @@ prove semantic clarity.
 - Refresh and launch configuration UI remain future features. Document IDs identify one live
   platform lifetime; provider IDs do not yet define refresh reconciliation.
 - A dock cannot be dragged closed, tabs cannot be moved between docks, and
-  the window size is not saved. Debugger, language-server progress and
+  the window size is not saved. Language-server progress and
   coverage UI are not implemented.
 - Native UI tests exercise selected X11 workflows on Xwayland and Xvfb. They do not establish
   native Wayland, IME, accessibility, scaling or other-platform support. Declared
