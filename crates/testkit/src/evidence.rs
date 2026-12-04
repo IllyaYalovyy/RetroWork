@@ -91,6 +91,8 @@ pub const SUBJECTS: &[Subject] = &[
         scenario: crate::scenarios::EVERYDAY_RUST,
         control: crate::scenarios::DROPPED_EVERYDAY_RENAME,
         checkpoints: &[
+            "main-found",
+            "dependency-definition",
             "module-opened",
             "import-completed",
             "assertion-extracted",
@@ -101,7 +103,22 @@ pub const SUBJECTS: &[Subject] = &[
             "test-save-question",
             "edited-test-failed",
             "failure-from-edited-source",
+            "diagnostic-repair",
             "repaired-test-passed",
+            "workspace-analyzer-killed",
+            "workspace-analyzer-restarted",
+            "workspace-tool-missing",
+            "invalid-workspace-manifest",
+            "workspace-built",
+            "generated-integration-test-passed",
+            "workspace-breakpoint",
+            "workspace-text-search",
+            "workspace-diff-reviewed",
+            "workspace-committed",
+            "workspace-session-restored",
+            "workspace-unsaved-before-interruption",
+            "recovery-offered",
+            "recovery-restored",
         ],
         prefix: "everyday-rust",
     },
@@ -564,7 +581,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::GIT_REVIEW];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::EVERYDAY_RUST];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -790,7 +807,9 @@ fn collect_scenario(
     for file in &evidence {
         if let Some((stem, _)) = checkpoint(file) {
             require_parts(&folder, stem, &format!("{prefix}-"), files, problems);
-        } else if (file.ends_with(".png") || file.ends_with(".json"))
+        } else if (file.ends_with(".png")
+            || file.ends_with(".json")
+            || file.ends_with(".killed.txt"))
             && !is_checkpoint_part(file)
             && folder.join(file).is_file()
         {

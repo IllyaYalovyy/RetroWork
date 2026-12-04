@@ -186,6 +186,8 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains(DIFF, "1 hunk")?;
     ui.press("ctrl-alt-k")?;
     ui.expect_text_contains(BASE, "index · src/note.txt")?;
+    // The cursor was already on line 7; the hunk count shows the refresh.
+    ui.expect_text_contains(DIFF, "2 hunks")?;
     ui.expect_text_contains("doc.position", "Ln 7,")?;
     ui.press("ctrl-alt-k")?;
     ui.expect_text_contains("doc.position", "Ln 1,")?;
@@ -512,32 +514,66 @@ fn io<T>(result: std::io::Result<T>, what: &str) -> Outcome<T> {
     result.map_err(|error| format!("{what}: {error}"))
 }
 
+/// Reviews and stages the saved Rust change before committing it through Changes.
+pub fn commit_everyday(ui: &mut Ui<'_>, message: &str) -> Outcome {
+    open_git_changes(ui)?;
+    let path = ":file:greeter/src/expectation.rs";
+    let row = group_row(ui, "Unstaged", path)?;
+    ui.double_click(&row)?;
+    ui.expect_text_contains(BASE, "index · greeter/src/expectation.rs")?;
+    ui.expect_present(BASE_SOURCE)?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.press("down")?;
+    ui.expect_text_contains("doc.source", "pub struct ExpectedGreeting")?;
+    ui.expect_text_contains(DIFF, "hunk")?;
+    ui.checkpoint("workspace-diff-reviewed")?;
+    for path in [path, ":file:app/src/main.rs", ":file:app/src/workflow.rs"] {
+        let row = group_row(ui, "Unstaged", path)?;
+        file_action(ui, &row, "stage-file")?;
+        group_row(ui, "Staged", path)?;
+        ui.expect_absent(&row)?;
+    }
+    write_message(ui, message)?;
+    click_git_commit(ui)?;
+    ui.expect_text_contains("status.message", "Created commit")?;
+    ui.checkpoint("workspace-committed")
+}
+
+/// Runs Git against a private fixture with host Git configuration disabled.
+pub fn git_fixture(root: &Path, args: &[&str]) -> Outcome<String> {
+    let output = io(
+        std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .output(),
+        "run Git for a private fixture",
+    )?;
+    if output.status.success() {
+        String::from_utf8(output.stdout).map_err(|error| error.to_string())
+    } else {
+        Err(format!(
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
 /// Builds a Git fixture in the scenario's private directory.
 pub fn seed_git(root: &Path) -> Outcome {
     let git = |args: &[&str]| -> Outcome {
-        let output = io(
-            std::process::Command::new("git")
-                .current_dir(root)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .args([
-                    "-c",
-                    "user.name=RetroWork",
-                    "-c",
-                    "user.email=test@example.invalid",
-                ])
-                .args(args)
-                .output(),
-            "run git for the Changes fixture",
-        )?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        }
+        let identity = [
+            "-c",
+            "user.name=RetroWork",
+            "-c",
+            "user.email=test@example.invalid",
+        ];
+        git_fixture(root, &[&identity, args].concat()).map(drop)
     };
     io(
         fs::create_dir_all(root.join(".retrowork")),

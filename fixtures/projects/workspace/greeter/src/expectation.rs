@@ -3,6 +3,6 @@ pub struct GreetingExpectation(pub &'static str);
 
 impl Default for GreetingExpectation {
     fn default() -> Self {
-        Self("Hello, IDE!")
+        Self("Hello, IDE?")
     }
 }

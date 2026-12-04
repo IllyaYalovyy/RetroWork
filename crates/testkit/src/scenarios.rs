@@ -19,12 +19,14 @@ mod git;
 pub use debug::{click_debug_caller, prepare_debug, prepare_debug_frame, toggle_debug_breakpoint};
 use everyday::everyday_rust;
 pub use everyday::{
-    apply_everyday_rename, expect_everyday_rename_unapplied, prepare_everyday_rename,
+    EVERYDAY_MODULE, apply_everyday_rename, build_and_debug_everyday, everyday_analyzer_issue,
+    expect_everyday_analyzer_ready, expect_everyday_rename_unapplied, open_everyday_main,
+    prepare_everyday_rename, recover_everyday_analyzer, recover_everyday_manifest, search_everyday,
 };
 pub use git::{
     DROPPED_GIT_CHANGES, DROPPED_GIT_COMMIT, DROPPED_GIT_REVIEW, GIT_REVIEW, click_git_commit,
-    expect_git_commit_undelivered, next_git_change, open_git_changes, prepare_git_commit,
-    prepare_git_review, review_git_changes, seed_git,
+    commit_everyday, expect_git_commit_undelivered, git_fixture, next_git_change, open_git_changes,
+    prepare_git_commit, prepare_git_review, review_git_changes, seed_git,
 };
 
 /// One user workflow.
@@ -108,7 +110,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: EVERYDAY_RUST,
-        proves: "imports a Cargo workspace, creates a module, completes a type with its import, extracts and renames across crates, undoes and reapplies the rename, and formats, tests and repairs the new source",
+        proves: "imports and edits a Cargo workspace, repairs a failing test, builds, debugs, searches, reviews and commits the changes, and recovers the workspace and its unsaved text after failures",
         run: everyday_rust,
         native_only: true,
     },
@@ -4605,8 +4607,15 @@ fn cursor_run_and_rerun(ui: &mut Ui<'_>) -> Outcome {
         "rust.test-at-cursor",
         "tests::answer_is_forty_two tests::answer_is_positive --exact",
     )?;
+    let failed = test_item(
+        ui,
+        "FAILED  tests::answer_is_forty_two  checks/src/lib.rs:14:9",
+    )?;
+    ui.click(&failed)?;
+    ui.expect_text(&failed, "collapsed")?;
     let selected = test_item(ui, "passed  tests::answer_is_positive")?;
     ui.click(&selected)?;
+    ui.expect_selected(&selected, true)?;
     let mark = ui.trace_mark()?;
     ui.click("menu.run")?;
     ui.click("menu.run.rerun-tests")?;
@@ -5156,10 +5165,21 @@ pub fn edit_workspace_configurations(ui: &mut Ui<'_>) -> Outcome {
     activate_configuration(ui, "r-new", ("r/app", "app"))?;
     ui.click(&configuration_item("r/app"))?;
     ui.click(&configuration_item("r/app/target"))?;
-    activate_configuration(
+    let choices = configuration_item("r/app/target/");
+    let slow = |row: &retrowork_workbench::semantics::UiNode| row.label == "( ) slow: bin slow";
+    let snapshot = ui.wait_for("the slow binary target choice", |snapshot| {
+        snapshot.with_prefix(&choices).into_iter().any(slow)
+    })?;
+    let slow = snapshot
+        .with_prefix(&choices)
+        .into_iter()
+        .find(|row| slow(row))
+        .expect("the condition found the slow binary");
+    ui.double_click(&slow.id)?;
+    expect_label(
         ui,
-        "r/app/target/2",
-        ("r/app/target", "Target: slow: bin slow  [shared]"),
+        &configuration_item("r/app/target"),
+        "Target: slow: bin slow  [shared]",
     )?;
     ui.click(&configuration_item("r/app/target"))?;
     type_configuration(

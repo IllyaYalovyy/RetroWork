@@ -51,6 +51,46 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
     mesa-vulkan-drivers xorg-x11-server-Xwayland
 ```
 
+## Rust MVP workflow
+
+1. Start RetroWork with `cargo run`. Choose **File > Import Project** and
+   select the directory with the workspace's root `Cargo.toml`. Use
+   **File > Open Project** for a project that already has RetroWork
+   configuration. Cargo resolves the members and targets.
+2. Use **Ctrl+P** to find a source file by name or path. Press **F12** on a
+   symbol to open its definition, including in another workspace crate.
+   Use **Ctrl+Space** for completion and double-click the desired suggestion.
+   To extract a function, select its source before requesting a code action.
+   Use **F2** to preview and apply a symbol rename across files. **Code >
+   Undo Language Edit** restores the preceding multi-file edit while the
+   affected revisions still match.
+3. Format the source with **Alt+Shift+F**. Select a project, package or
+   target in Projects and use **Run > Build**, **Run > Run** or **Run > Test**.
+   Use **Run > Edit Configurations** to manage named build and run settings.
+   **Run > Test at Cursor** targets a recognized test. Accept the save prompt
+   to test the current editor revisions. Build Output shows compiler and
+   test output. Open compiler diagnostics through Problems and use **Run >
+   Rerun Tests** after repairing a failure.
+4. Select a Cargo binary or example, click a source line's gutter and
+   choose **Run > Debug**. Check for the verified breakpoint and execution
+   line when the program stops. Use **Shift+F2** to end the debug session.
+5. Use **Ctrl+Shift+F** to search project text. Open the file from a matching
+   line. In a Git worktree, use **Ctrl+Alt+G** and double-click a changed
+   file to review its diff. Save the intended revisions, stage them in
+   Git Changes, enter a message and click **Commit**.
+6. Exit normally and reopen RetroWork to recover the saved project and
+   source tabs. After an interruption, choose **Restore** when offered
+   and save the recovered draft. Open **Project > Project Health** to
+   diagnose invalid manifests, missing tools or failed servers. Repair the
+   manifest or restore the tool in the project's toolchain, then use the
+   reported Reload or Restart action.
+
+Local builds and tests use Cargo, including its dependency resolution, build
+scripts and procedural macros. rust-analyzer can also run project code during
+analysis when enabled through the Rust project policy and confirmed for that
+workspace. The debugger launches one local program at a time. Git Changes
+covers local review, staging, commit and amend. See [MVP support and limits](docs/status.md#rust-mvp-support).
+
 ## Git status and change review
 
 Projects labels changed and ignored files and shows the active project's
@@ -303,9 +343,10 @@ arguments and run configuration.
 the innermost test function, test module or `main` containing the caret.
 Open the file's Cargo project first. The cursor commands use that project's
 active build configuration and the target identified by rust-analyzer. Tests
-and the program's exit status appear in *Test Results*. Program output stays
-in *Build Output*. Disabled menu items explain when analysis is unavailable
-or the caret has no supported runnable. Module launches use the module path
+and the program's exit status appear in *Test Results*. The test harness
+captures test prints and panic diagnostics to keep parallel result lines
+intact. Program output stays in *Build Output*. Disabled menu items explain
+when analysis is unavailable or the caret has no supported runnable. Module launches use the module path
 reported by rust-analyzer. RetroWork lists tests in the resolved Cargo package
 and target, then runs the module's fully qualified test names in bounded
 batches of exact matches. A module listing is bounded to 20,000 test names

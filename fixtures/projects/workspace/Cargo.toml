@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["app", "checks", "greeter", "slow"]
+exclude = ["greeting-macros"]
 
 # A custom profile that build configurations can choose.
 [profile.profiling]

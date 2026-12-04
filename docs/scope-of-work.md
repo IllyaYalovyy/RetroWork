@@ -5,6 +5,18 @@ implementation and evidence are tracked in [status](status.md). Rust is the
 first complete language experience. Keep the platform reusable for other
 languages, but defer new Go, Java, Maven and Gradle implementations.
 
+## After the Rust MVP
+
+The MVP covers the local Cargo, Rust editing, debugger, search, Git and
+recovery workflows in [status](status.md#rust-mvp-support). The sections
+below describe the wider product. Work beyond this release includes dependency
+management and provenance, viewing coverage in the editor, project-wide
+replace with preview, remote Git operations and merge-conflict resolution,
+remote or attach debugging, an integrated terminal, accessibility hardening,
+distribution packaging and a supported-platform matrix. Performance
+acceptance awaits exclusive-host testing. Settings synchronization and
+multiple windows are outside the MVP.
+
 ## Product principles
 
 - A modern, performant Rust application using GPUI, with a rich desktop

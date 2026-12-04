@@ -7,6 +7,7 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "greeter",
+ "greeting-macros",
 ]
 
 [[package]]
@@ -15,6 +16,10 @@ version = "0.1.0"
 
 [[package]]
 name = "greeter"
+version = "0.1.0"
+
+[[package]]
+name = "greeting-macros"
 version = "0.1.0"
 
 [[package]]

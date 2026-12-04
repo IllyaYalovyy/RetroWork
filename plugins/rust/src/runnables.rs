@@ -299,6 +299,10 @@ impl Runnable {
         if module {
             arguments.remove(0);
         }
+        if action == ActionId::TEST {
+            // Keep parallel test output from splitting the harness result lines.
+            arguments.retain(|argument| argument != "--nocapture");
+        }
         Some(Self {
             location,
             root: args.workspace_root,

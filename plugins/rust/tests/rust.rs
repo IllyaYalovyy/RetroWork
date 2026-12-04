@@ -414,6 +414,8 @@ fn workspace() -> tempfile::TempDir {
         "checks/src/lib.rs",
         "greeter/Cargo.toml",
         "greeter/src/lib.rs",
+        "greeting-macros/Cargo.toml",
+        "greeting-macros/src/lib.rs",
         "slow/Cargo.toml",
         "slow/src/main.rs",
     ] {
@@ -705,10 +707,8 @@ fn closing_a_workspace_reaps_its_server_and_reopening_restores_only_one() {
     let contents = fs::read_to_string(&manifest).unwrap();
     fs::write(
         &manifest,
-        contents.replace(
-            "resolver = \"2\"",
-            "resolver = \"2\"\nexclude = [\"excluded\"]",
-        ),
+        // The fixture already excludes its macro crate.
+        contents.replace("exclude = [", "exclude = [\"excluded\", "),
     )
     .unwrap();
     let standalone = root.join("excluded");
@@ -808,10 +808,9 @@ fn open_member_moves_to_its_standalone_server_and_keeps_syncing() {
     let original = fs::read_to_string(&manifest).unwrap();
     fs::write(
         &manifest,
-        original.replace(", \"checks\"", "").replace(
-            "resolver = \"2\"",
-            "resolver = \"2\"\nexclude = [\"checks\"]",
-        ),
+        original
+            .replace(", \"checks\"", "")
+            .replace("exclude = [", "exclude = [\"checks\", "),
     )
     .unwrap();
     let split = [(&root as &Path, 1), (&member as &Path, 1)];
@@ -2483,7 +2482,10 @@ fn cursor_module_runs_exact_descendants_after_stopping_the_listing() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn passes() {}
+    fn passes() { println!("passing output"); }
+
+    #[test]
+    fn fails() { panic!("inside the selected module"); }
 }
 
 #[cfg(test)]
@@ -2552,6 +2554,16 @@ mod other {
     );
     platform.answer_confirmation(&confirmation, true);
     wait_for_module_result(&mut platform, after_stop);
+    let events = platform.shell().trace().since(after_stop);
+    let launch = events
+        .iter()
+        .find(|event| event.kind == "task.started")
+        .unwrap();
+    let (_, harness_args) = launch.detail.split_once(" -- ").unwrap();
+    assert_eq!(
+        harness_args.split_whitespace().collect::<Vec<_>>(),
+        ["tests::fails", "tests::passes", "--exact"]
+    );
     let Some(ViewContent::Tree(results)) =
         platform.view_content(&ViewId::literal(retrowork_projects::VIEW_TESTS))
     else {
@@ -2565,10 +2577,16 @@ mod other {
     assert!(
         labels
             .iter()
-            .any(|label| label.contains("1 passed, 0 failed")),
+            .any(|label| label.contains("1 passed, 1 failed")),
         "{labels:?}"
     );
     assert!(labels.contains(&"passed  tests::passes"), "{labels:?}");
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.starts_with("FAILED  tests::fails")),
+        "{labels:?}"
+    );
     assert!(
         labels
             .iter()

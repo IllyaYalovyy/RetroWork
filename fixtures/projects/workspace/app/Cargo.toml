@@ -5,3 +5,6 @@ edition = "2021"
 
 [dependencies]
 greeter = { path = "../greeter" }
+
+[dev-dependencies]
+greeting-macros = { path = "../greeting-macros" }

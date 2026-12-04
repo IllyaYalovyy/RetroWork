@@ -1,5 +1,18 @@
 # Decisions
 
+## Rust release fixture
+
+Use Cargo's existing path dependencies, build script and `proc_macro` API
+to exercise real compilation offline. The sample macro produces a literal
+through the standard library, so it needs no parsing dependency or external
+packages. Reuse the native runner's private state directory, system picker,
+Git and XTEST for the complete workflow. For the Linux-only analyzer failure,
+identify the one rust-analyzer child of the fixture application through
+`/proc` and signal that PID with the system `kill` command. Scoping the
+signal to the application child preserves other workspace sessions and
+exercises the real server's exit path without a scripted server or a new
+dependency in the test harness.
+
 ## Git status
 
 Use [gix 0.90](https://docs.rs/gix/0.90.0/gix/) (MIT or Apache-2.0) for

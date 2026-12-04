@@ -1,5 +1,24 @@
 # Architecture
 
+## Rust workspace release scenario
+
+The native runner extends the editing scenario through Cargo, debugging,
+project search, Git and recovery in one private copy of the fixture. Projects
+discovers the workspace and drives build, test and launch selection. The Rust
+plugin supplies rust-analyzer and debugger integration. Search and Git open
+or compare the same source documents used by editing and persistence.
+
+The runner restarts the application with the same state directory. It checks
+that the saved source and Git commit survive a normal restart. After an
+interruption, it checks that Restore recreates the dirty editor revision,
+leaving the committed disk revision intact until Save. Manifest and analysis
+faults use Project Health during the original session. Fault injection changes
+only the private fixture or its subprocesses. The positive workflow and the
+dropped Rename Apply click use real XTEST input for the workbench controls.
+The coverage gate measures the production packages listed by
+`scripts/coverage.sh`. The fixture crates and visual workflow are outside
+that line-coverage measurement.
+
 ## Layers
 
 ```
@@ -396,8 +415,10 @@ the language client synchronizes it. The cache belongs to the document
 revision and server analysis cycle. The adapter checks the caret against
 the reply's source ranges in the negotiated position encoding and chooses
 the innermost range. It translates Cargo package and target selectors into
-a Projects scope and retains supported harness arguments. Shell commands,
-package-wide runnables and doctests are outside this path. For a module, Projects saves the approved files, then lists tests in
+a Projects scope and retains supported harness arguments. It drops
+`--nocapture` to keep test prints and panic diagnostics out of parallel
+result lines. Shell commands, package-wide runnables and doctests are outside
+this path. For a module, Projects saves the approved files, then lists tests in
 the resolved Cargo package and target with the selected configuration.
 It selects only names under the fully qualified module path and runs exact
 matches in bounded batches. A single task owns the listing and all batches,

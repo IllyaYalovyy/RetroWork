@@ -26,9 +26,11 @@ impl Portal {
         ))?;
         let mut bus_command = Command::new("dbus-daemon");
         Self::environment(&mut bus_command, server, &config);
+        let sockets = std::env::temp_dir();
         let mut bus = text(
             bus_command
                 .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!("--address=unix:tmpdir={}", sockets.display()))
                 .stdout(Stdio::piped())
                 .stderr(text(File::create(artifacts.join("dbus.log")))?)
                 .spawn(),
@@ -38,6 +40,13 @@ impl Portal {
             BufReader::new(bus.stdout.take().ok_or("missing D-Bus address pipe")?)
                 .read_line(&mut address),
         )?;
+        if address.trim().is_empty() {
+            let status = text(bus.wait())?;
+            return Err(format!(
+                "D-Bus did not report an address ({status}); see {}",
+                artifacts.join("dbus.log").display()
+            ));
+        }
         let mut portal = Self {
             address: address.trim().into(),
             children: vec![bus],

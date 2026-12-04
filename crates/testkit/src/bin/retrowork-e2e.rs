@@ -25,6 +25,9 @@ use retrowork_testkit::{
 };
 use serde::Serialize;
 
+#[path = "retrowork-e2e/everyday.rs"]
+mod everyday;
+
 const USAGE: &str = "\
 Drives the RetroWork demo executable through its real window.
 
@@ -253,6 +256,8 @@ fn run(args: Args) -> Outcome<bool> {
         let mut seen = Coverage::default();
         let report = if scenario.name == scenarios::SOURCE_FILES {
             run_source_files(&server, &setup, &artifacts, scenario, &mut seen)
+        } else if scenario.name == scenarios::EVERYDAY_RUST {
+            everyday::run(&server, &setup, &artifacts, scenario, &mut seen)
         } else {
             run_shared(&server, &setup, &artifacts, scenario, &mut seen)
         };
@@ -492,16 +497,7 @@ fn launch_shared_app<'a>(
             });
         }
         scenarios::EVERYDAY_RUST => {
-            let fixtures = directory.join("fixtures");
-            copy_dir(&setup.fixtures, &fixtures)?;
-            io(
-                fs::remove_file(
-                    fixtures
-                        .join("workspace")
-                        .join(retrowork_projects::config::CONFIG_PATH),
-                ),
-                "prepare an unconfigured Cargo workspace for import",
-            )?;
+            everyday::prepare_import(setup, directory)?;
             return App::launch(server, setup, &state, directory, "app");
         }
         scenarios::PROJECT_REFRESH
@@ -1778,6 +1774,9 @@ fn run_session(
                     .map_err(|tabs| format!("expected two source tabs, found {tabs:?}"))?;
                 ui.click(&main)?;
                 move_cursor(ui, 2, 9)?;
+                let project_files = scenarios::project_node("group:Project Files");
+                ui.click(&project_files)?;
+                ui.expect_text(&project_files, "collapsed")?;
                 scenarios::open_project(ui, "finder-alpha", "alpha")?;
                 ui.click("view.projects.tree.node.p2/file:src")?;
                 ui.double_click("view.projects.tree.node.p2/file:src/reader.rs")?;

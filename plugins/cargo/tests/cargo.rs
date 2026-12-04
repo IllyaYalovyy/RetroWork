@@ -359,7 +359,7 @@ fn the_workspace_fixture_is_discovered_with_all_packages_and_targets() {
     assert_eq!(
         units,
         [
-            "app: bin app",
+            "app: bin app, test generated_greeting, build script build-script-build",
             "checks: lib checks",
             "greeter: lib greeter, test greeting",
             "slow: bin slow, test waits",

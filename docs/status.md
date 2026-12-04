@@ -5,6 +5,30 @@ community-plugin SDK. The reviewed foundation refactorings are implemented.
 Performance runs are suspended until explicitly authorized with exclusive host
 access.
 
+## Rust MVP support
+
+| Workflow | Supported behavior and limits |
+|---|---|
+| Import and edit | Import existing Cargo workspaces. Find project files by name or path, navigate across workspace crates, use completion with auto-import, extract from a selection, preview and undo rename across files, and format via rustfmt. Analysis depends on the selected toolchain, configuration and rust-analyzer capabilities. |
+| Build, run and test | Cargo builds and runs selected targets with named build and run configurations. The IDE can save dirty source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
+| Debug | Launch a local Cargo binary or example, set source breakpoints, step, examine threads, frames and variables, and evaluate watches. One session is supported at a time. Remote debugging and attach are outside the MVP. |
+| Search and Git | Find text in open projects, including open editor revisions. Review text diffs against the index or HEAD, stage and discard changes, and commit or amend using local Git. Remote operations and merge-conflict resolution are outside the MVP. |
+| Restore and recover | Restore projects, source tabs and saved breakpoint state after normal exit. Restore drafts durably recorded before interruption. Conflicting disk revisions require explicit resolution. Project Health reports bad manifests and missing tools and offers actions to retry discovery or restart analysis. |
+
+The release scenario is `everyday-rust-edit-and-test`. It uses a local,
+offline fixture with a path dependency, procedural macro, build script and
+unit and integration tests. Its positive and dropped-rename runs use X11 XTEST
+with a real workbench window. The gate requires paired screenshots, semantic
+snapshots and event traces. This fixture tests Cargo's execution of build
+scripts and macros. The Rust policy scenario covers analysis consent separately.
+
+Local tool versions recorded for this update are Rust 1.100.0, Cargo 1.100.0,
+rust-analyzer 1.100.0, rustfmt 1.11.0-stable, GDB 18.1 and Git 2.56.1.
+The native debugger exercises GDB's DAP adapter on Linux. CodeLLDB 1.12.1
+is a configured stdio alternative. Other platforms and versions require
+their own evidence. The [scope](scope-of-work.md#after-the-rust-mvp) lists
+work beyond the MVP.
+
 ## Current behavior
 
 - Projects labels modified, added, deleted, untracked, conflicted and ignored
