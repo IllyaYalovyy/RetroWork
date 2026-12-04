@@ -5,6 +5,7 @@
 //! GPUI's hit testing and key dispatch, is turned into a platform command or a
 //! [`ViewEvent`], and the next frame draws whatever the platform then reports.
 
+mod comparison;
 mod confirm;
 mod context_menu;
 mod dialog_view;
@@ -176,6 +177,7 @@ pub struct Workbench {
     shutdown: Option<Task<()>>,
     pub(crate) automation_enabled: bool,
     source_editors: HashMap<retrowork_platform::DocumentId, sources::SourceEditor>,
+    comparison: Option<comparison::BasePane>,
     native_focus: HashMap<String, FocusHandle>,
     edit_preview: Option<edit_preview::EditPreview>,
     /// The theme setting, once the workbench module has registered it.
@@ -381,6 +383,7 @@ impl Workbench {
             shutdown: None,
             automation_enabled: false,
             source_editors: HashMap::new(),
+            comparison: None,
             native_focus: HashMap::new(),
             edit_preview: None,
             theme_setting: workbench_theme_setting,

@@ -87,9 +87,10 @@ pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};
 pub use line_edit::{LineCommand, LineEdit, TextChange};
 pub use model::{
-    CloseError, FilterModel, Indentation, IndentationOrigin, InputModel, PropertyModel, Reveal,
-    Severity, SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextLine, TextModel,
-    TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
+    CloseError, ComparisonModel, FilterModel, Indentation, IndentationOrigin, InputModel,
+    PropertyModel, Reveal, Severity, SourceModel, SourceStyle, TableColumn, TableModel, TableRow,
+    TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent,
+    ViewProvider,
 };
 pub use module::{
     ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind, ModuleManifest,

@@ -5,13 +5,42 @@ use std::{fs, path::Path};
 use crate::driver::{Outcome, Ui};
 
 /// Opens grouped Git status and changes a tracked source.
-pub const GIT_CHANGES: &str = "git-project-and-editor-status";
-/// Drops the shortcut assigned to Changes.
+pub const GIT_REVIEW: &str = "editable-git-change-review";
+/// Drops navigation after a working comparison is open.
+pub const DROPPED_GIT_REVIEW: &str = "dropped-git-next-change";
+/// Drops the shortcut that opens the Changes view.
 pub const DROPPED_GIT_CHANGES: &str = "dropped-git-changes-shortcut";
 
 const CHANGES: &str = "view.git.changes.node.";
 const PROJECT: &str = "view.projects.tree.node.p1/";
 const TAB: &str = "dock.bottom.tab.git.changes";
+const BASE: &str = "doc.comparison.base";
+const DIFF: &str = "doc.comparison";
+const BASE_SOURCE: &str = "doc.comparison.base.source";
+const WORKING: &str = "changed\nkeep\nalpha\nbeta\ngamma\nomega\nnew end\n";
+
+/// Opens a review with successive hunks for the dropped-input control.
+pub fn prepare_git_review(ui: &mut Ui<'_>) -> Outcome {
+    open_git_changes(ui)?;
+    let note = git_row(ui, ":file:src/note.txt")?;
+    ui.double_click(&note)?;
+    ui.expect_text_contains(DIFF, "2 hunks")?;
+    ui.expect_text_contains("doc.position", "Ln 1,")
+}
+
+/// Advances to the second hunk and checks that the shortcut reached it.
+pub fn next_git_change(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-alt-j")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.ctrl-alt-j"),
+            ("command.executed", "git.next-change"),
+        ],
+    )?;
+    ui.expect_text_contains("doc.position", "Ln 7,")
+}
 
 /// Opens Changes through the shortcut and checks the routed input.
 pub fn open_git_changes(ui: &mut Ui<'_>) -> Outcome {
@@ -97,16 +126,55 @@ pub(super) fn git_changes(ui: &mut Ui<'_>) -> Outcome {
     expect_label(ui, &deleted, "src/removed.txt [Deleted]")?;
     ui.click(&deleted)?;
     ui.expect_selected(&deleted, true)?;
-    activate_deleted(ui, &deleted)?;
+    ui.double_click(&deleted)?;
+    ui.expect_text_contains(BASE, "index · src/removed.txt")?;
+    ui.expect_text_contains(DIFF, "1 hunk")?;
+    ui.expect_text_contains("doc.empty", "No working file on disk")?;
     ui.expect_absent("doc.source")?;
     ui.checkpoint("changes-deleted")?;
 
     ui.double_click(&staged_file)?;
     ui.expect_text_contains("doc.source", "staged")?;
+    ui.expect_text_contains(BASE, "HEAD · src/staged.txt")?;
+    ui.expect_text_contains(DIFF, "No file in base")?;
+    ui.checkpoint("head-addition")?;
     ui.double_click(&unstaged)?;
     ui.expect_text_contains("doc.source", "changed")?;
+    ui.expect_text_contains(BASE, "index · src/note.txt")?;
+    ui.expect_text_contains(DIFF, "2 hunks")?;
     gutter(ui, 1, "Git: Modified")?;
     gutter(ui, 2, "Git: Deleted")?;
+    next_git_change(ui)?;
+    git_menu(ui, "revert-hunk")?;
+    ui.expect_text_contains("doc.source", "old end")?;
+    ui.expect_text_contains(DIFF, "1 hunk")?;
+    ui.checkpoint("reverted-hunk")?;
+    ui.press("ctrl-z")?;
+    ui.expect_text_contains("doc.source", "new end")?;
+    ui.expect_text_contains(DIFF, "2 hunks")?;
+    ui.press("ctrl-alt-r")?;
+    ui.expect_text_contains("doc.source", "old end")?;
+    ui.press("ctrl-z")?;
+    ui.expect_text_contains(DIFF, "2 hunks")?;
+    git_menu(ui, "previous-change")?;
+    ui.expect_text_contains("doc.position", "Ln 1,")?;
+    git_menu(ui, "next-change")?;
+    ui.expect_text_contains("doc.position", "Ln 7,")?;
+    ui.press("ctrl-alt-j")?;
+    ui.expect_text_contains(BASE, "index · src/removed.txt")?;
+    ui.expect_text_contains(DIFF, "1 hunk")?;
+    ui.press("ctrl-alt-j")?;
+    ui.expect_text_contains(BASE, "index · src/view-scroll.txt")?;
+    ui.expect_text_contains("doc.position", "Ln 81,")?;
+    exercise_base_pane(ui)?;
+    ui.press("ctrl-alt-k")?;
+    ui.expect_text_contains(BASE, "index · src/removed.txt")?;
+    ui.expect_text_contains(DIFF, "1 hunk")?;
+    ui.press("ctrl-alt-k")?;
+    ui.expect_text_contains(BASE, "index · src/note.txt")?;
+    ui.expect_text_contains("doc.position", "Ln 7,")?;
+    ui.press("ctrl-alt-k")?;
+    ui.expect_text_contains("doc.position", "Ln 1,")?;
     ui.click(&format!("{PROJECT}file:src"))?;
     expect_label(
         ui,
@@ -133,11 +201,34 @@ pub(super) fn git_changes(ui: &mut Ui<'_>) -> Outcome {
     ui.click("doc.source")?;
     ui.press("ctrl-end")?;
     ui.type_text("extra")?;
+    ui.press("shift-home")?;
+    gutter(ui, 8, "Git: Added")?;
+    ui.expect_text_contains("doc.selection", "extra")?;
+    ui.press("end")?;
     ui.press("enter")?;
-    gutter(ui, 3, "Git: Added")?;
+    gutter(ui, 8, "Git: Added")?;
     ui.press("ctrl-s")?;
-    ui.expect_file("git-project/src/note.txt", "changed\nkeep\nextra\n")?;
-    gutter(ui, 3, "Git: Added")?;
+    ui.expect_file("git-project/src/note.txt", &format!("{WORKING}extra\n"))?;
+    gutter(ui, 8, "Git: Added")?;
+    ui.checkpoint("saved-edit")?;
+    git_menu(ui, "close-comparison")?;
+    ui.expect_absent(DIFF)?;
+    ui.expect_focused("doc.source")?;
+    ui.press("up")?;
+    ui.expect_text_contains("doc.source", "extra")?;
+    gutter(ui, 1, "Git: Modified relative to index")?;
+    gutter(ui, 8, "Git: Added relative to index")?;
+    ui.press("ctrl-end")?;
+    ui.type_text("ordinary")?;
+    ui.press("enter")?;
+    gutter(ui, 9, "Git: Added relative to index")?;
+    ui.press("ctrl-s")?;
+    ui.expect_file(
+        "git-project/src/note.txt",
+        &format!("{WORKING}extra\nordinary\n"),
+    )?;
+    gutter(ui, 9, "Git: Added relative to index")?;
+    ui.checkpoint("ordinary-gutter")?;
 
     ui.click("dock.bottom.tab.output")?;
     ui.click("menu.view")?;
@@ -148,7 +239,58 @@ pub(super) fn git_changes(ui: &mut Ui<'_>) -> Outcome {
     ui.click("dock.bottom.tab.output")?;
     ui.click(TAB)?;
     ui.expect_selected(TAB, true)?;
-    ui.checkpoint("saved-edit")
+    Ok(())
+}
+
+fn exercise_base_pane(ui: &mut Ui<'_>) -> Outcome {
+    let bounds = ui.visible(BASE_SOURCE)?.visible.expect("visible base pane");
+    let gutter_x = bounds.x + 22.;
+    let mark = ui.trace_mark()?;
+    ui.click_at(gutter_x, bounds.y + bounds.height - 10.)?;
+    ui.expect_focused(BASE_SOURCE)?;
+    ui.expect_text(BASE_SOURCE, "80..=80")?;
+    ui.expect_trace(mark, &[("ui.mouse_down", "")])?;
+    ui.checkpoint("append-revealed")?;
+
+    ui.click_at(gutter_x, bounds.y + 26.)?;
+    let before_scroll = ui.wait_for("a selected line at the top of the base pane", |frame| {
+        base_selection_start(frame.text(BASE_SOURCE)).is_some_and(|line| line < 80)
+    })?;
+    let before_scroll =
+        base_selection_start(before_scroll.text(BASE_SOURCE)).expect("selected base line");
+    let mark = ui.trace_mark()?;
+    ui.press("pageup")?;
+    ui.click_at(gutter_x, bounds.y + 26.)?;
+    ui.wait_for("base selection moved above the append", |frame| {
+        base_selection_start(frame.text(BASE_SOURCE)).is_some_and(|line| line < before_scroll)
+    })?;
+    ui.expect_trace(mark, &[("ui.key_down", "pageup"), ("ui.mouse_down", "")])?;
+    let mark = ui.trace_mark()?;
+    ui.press("home")?;
+    ui.click_at(gutter_x, bounds.y + 16.)?;
+    ui.expect_text(BASE_SOURCE, "1..=1")?;
+    ui.expect_trace(mark, &[("ui.key_down", "home"), ("ui.mouse_down", "")])?;
+    let mark = ui.trace_mark()?;
+    ui.press("shift-down")?;
+    ui.expect_text(BASE_SOURCE, "1..=2")?;
+    ui.expect_trace(mark, &[("ui.key_down", "shift-down")])?;
+    ui.checkpoint("base-selection")
+}
+
+fn base_selection_start(value: Option<&str>) -> Option<usize> {
+    value?.split_once("..=")?.0.parse().ok()
+}
+
+fn git_menu(ui: &mut Ui<'_>, item: &str) -> Outcome {
+    ui.click("menu.view")?;
+    let mark = ui.trace_mark()?;
+    let control = format!("menu.view.{item}");
+    let command = format!("git.{item}");
+    ui.click(&control)?;
+    ui.expect_trace(
+        mark,
+        &[("ui.activate", &control), ("command.executed", &command)],
+    )
 }
 
 fn activate_deleted(ui: &mut Ui<'_>, row: &str) -> Outcome {
@@ -217,22 +359,43 @@ pub fn seed_git(root: &Path) -> Outcome {
         "write ignore rules",
     )?;
     io(
-        fs::write(root.join("src/note.txt"), "old\nremove\nkeep\n"),
+        fs::write(
+            root.join("src/note.txt"),
+            "old\nremove\nkeep\nalpha\nbeta\ngamma\nomega\nold end\n",
+        ),
         "write tracked source",
     )?;
     io(
         fs::write(root.join("src/removed.txt"), "deleted source\n"),
         "write source to be deleted",
     )?;
+    let scroll = (1..=80)
+        .map(|line| format!("base line {line:03}\n"))
+        .collect::<String>();
+    io(
+        fs::write(root.join("src/view-scroll.txt"), &scroll),
+        "write scrollable base",
+    )?;
     git(&["init", "-b", "git-fixture"])?;
     git(&["add", "."])?;
     git(&["commit", "-m", "Create Git fixture"])?;
+    io(
+        fs::write(
+            root.join("src/view-scroll.txt"),
+            format!("{scroll}append\n"),
+        ),
+        "append to working file",
+    )?;
+    io(
+        std::os::unix::fs::symlink("note.txt", root.join("src/skip-link.txt")),
+        "create unavailable change",
+    )?;
     io(
         fs::remove_file(root.join("src/removed.txt")),
         "delete tracked source",
     )?;
     io(
-        fs::write(root.join("src/note.txt"), "changed\nkeep\n"),
+        fs::write(root.join("src/note.txt"), WORKING),
         "modify tracked source",
     )?;
     io(

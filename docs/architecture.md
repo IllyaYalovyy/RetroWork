@@ -65,15 +65,47 @@ directories report unavailable gutter comparisons.
 
 Each Projects tree uses its project's worktree snapshot, including when a
 parent and nested repository both track a path. Changes identifies rows by
-worktree and opens regular UTF-8 working files. At dispatch the editor must
-still resolve the file to the path checked when the request was queued.
-Deleted paths and symbolic links show a reason when activated. Ignored files
-are omitted from Changes. Submodule commit changes appear in the parent
-repository without scanning the submodule's dirty files. Rename detection
-is disabled. External filter and diff programs are excluded from automatic
+worktree. At dispatch the editor must still resolve a regular working file
+to the path checked when the request was queued. Symbolic links show a reason
+when activated. Ignored files are omitted from Changes. Submodule commit
+changes appear in the parent repository without scanning the submodule's dirty
+files. Gix pairs staged renames by object identity or by at least 50% content
+similarity. Similarity checks are limited to 256 candidate pairs and blobs of
+at most 1 MiB. Unmatched renames and unstaged moves appear as separate added
+and deleted paths.
+External filter and diff programs are excluded from automatic
 refresh. When a path requires an external clean filter, status and the
 gutter report that its content comparison is unavailable. The IDE only
 reads Git state.
+
+### Change review
+
+A staged row selects the HEAD blob, using the original name for a detected
+rename. An unstaged row selects stage zero from that row's worktree index.
+The worker holds one immutable base snapshot. Reopen a row to pick up external
+staging or a new HEAD. The right pane is the ordinary source document in the
+existing workbench editor, with its undo history, language services, and
+normal save behavior. The left pane uses GPUI's virtualized read-only patch
+display. The panes scroll independently. Next and Previous Change reveal the
+matching places in both panes and continue through the Changes row order at
+file boundaries, skipping rows that cannot be opened safely. Closing the
+comparison keeps the working document open.
+
+Typing sends a Rope snapshot to the Git worker. The UI drops results whose
+comparison, document identity or revision has changed. Updating marks and base
+decorations leaves the working editor's cursor, selection and scroll alone.
+Revert Hunk checks the revision and the hunk's exact working bytes before
+requesting an undoable document edit. Saving is a separate operation.
+
+Review compares raw UTF-8 bytes and preserves LF, CRLF and final-newline
+differences. It does not run Git clean filters or text conversion. Each side
+is limited to 1 MiB and 20,000 lines, and the result to 2,000 hunks. Binary,
+non-UTF-8 and over-limit comparisons show a reason. Added files can have an
+absent base. A missing working file can display its base beside an absent
+working side or an existing open draft.
+Working gutter marks share the editor's 256-mark budget.
+Revert edits text in an existing working buffer, so it cannot recreate a
+deleted file or rename a path.
 
 ## Modules and contributions
 

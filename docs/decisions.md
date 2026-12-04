@@ -23,6 +23,28 @@ Git is a test prerequisite. Fixture setup uses the installed CLI to create
 commits, linked worktrees and conflicts independently of the reader being
 tested. The standard prerequisite script reports a missing executable.
 
+## Editable change review
+
+Reuse gix 0.90 to resolve HEAD and index blobs and detect staged renames.
+Gix matches identical objects first and compares small edited blobs within
+a fixed candidate budget. The comparison uses an in-memory configuration
+with a blob size cap and no custom diff drivers. Review shares the
+Histogram implementation in gix-imara-diff 0.3 already pinned by gix.
+The fork supplies the same line-hunk interface and newline-aware tokens this
+feature needs from imara-diff 0.2. Adding upstream 0.2 would duplicate the
+algorithm and the existing gutter's dependency.
+
+The pinned gpui-component 0.10.0 `Diff` virtualizes unified and split patches,
+but both columns in split mode belong to its read-only row list. It cannot
+host the ordinary `EditorState` in one column, and its display offsets
+include rows for patch metadata and omissions. The editor component draws
+one editable state per pane. A unified editable view would require mapping
+edits, selections, highlighting and language positions through synthetic
+rows. Use the existing `Diff` component for the immutable base and the
+existing document editor beside it. Hunk navigation can reveal both panes
+through their public APIs without coupling their independent scroll offsets.
+This keeps a single editable buffer and requires no new UI dependency.
+
 ## Rust debugging
 
 Use [dap 0.4.1-alpha1](https://docs.rs/dap/0.4.1-alpha1/dap/)

@@ -477,7 +477,7 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
-        scenarios::GIT_CHANGES => {
+        scenarios::GIT_REVIEW => {
             let workspace = directory.join("git-project");
             scenarios::seed_git(&workspace)?;
             let open = serde_json::json!([{ "root": workspace }]);
@@ -2119,7 +2119,12 @@ fn run_negative_controls(
         (
             scenarios::DROPPED_GIT_CHANGES,
             Fault::DropKeyboard,
-            scenarios::GIT_CHANGES,
+            scenarios::GIT_REVIEW,
+        ),
+        (
+            scenarios::DROPPED_GIT_REVIEW,
+            Fault::DropKeyboard,
+            scenarios::GIT_REVIEW,
         ),
         (
             scenarios::DROPPED_PROJECT_SEARCH,
@@ -2276,11 +2281,17 @@ fn run_negative_controls(
                 if scenario == scenarios::PROJECT_TEXT_SEARCH {
                     scenarios::prepare_project_text_search(&mut Ui::new(&mut app))?;
                 }
+                if name == scenarios::DROPPED_GIT_REVIEW {
+                    scenarios::prepare_git_review(&mut Ui::new(&mut app))?;
+                }
                 let outcome = {
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
                     match (scenario, main) {
-                        (scenarios::GIT_CHANGES, _) => scenarios::open_git_changes(&mut ui),
+                        (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_CHANGES => {
+                            scenarios::open_git_changes(&mut ui)
+                        }
+                        (scenarios::GIT_REVIEW, _) => scenarios::next_git_change(&mut ui),
                         (scenarios::PROJECT_TEXT_SEARCH, _) => {
                             scenarios::open_project_text_search(&mut ui)
                         }
@@ -2347,6 +2358,9 @@ fn run_negative_controls(
                     let expected = match name {
                         scenarios::DROPPED_GIT_CHANGES => {
                             "trace has no `ui.activate key.ctrl-alt-g`"
+                        }
+                        scenarios::DROPPED_GIT_REVIEW => {
+                            "trace has no `ui.activate key.ctrl-alt-j`"
                         }
                         scenarios::DROPPED_PROJECT_SEARCH => {
                             "trace has no `ui.activate key.ctrl-shift-f`"

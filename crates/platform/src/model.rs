@@ -214,6 +214,19 @@ pub struct TextModel {
     pub selected: Option<usize>,
 }
 
+/// Read-only comparison shown beside the existing document content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComparisonModel {
+    pub title: String,
+    pub message: String,
+    /// A unified patch carrying the immutable base on its original side.
+    pub base_patch: Option<Arc<str>>,
+    /// Inclusive one-based line ranges changed on the base side.
+    pub base_changes: Arc<[(usize, usize)]>,
+    /// When navigation requests a reveal, its sequence and one-based base line.
+    pub reveal: Option<(u64, usize)>,
+}
+
 /// Initial text, optional editing session and navigation for a source document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceModel {

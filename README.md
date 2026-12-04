@@ -51,16 +51,21 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
     mesa-vulkan-drivers xorg-x11-server-Xwayland
 ```
 
-## Git status
+## Git status and change review
 
 Projects labels changed and ignored files and shows the active project's
 branch or detached commit in the status bar. Open View > Git Changes
 (Ctrl+Alt+G) to see staged and unstaged changes by worktree. Double-click a
-file to open its regular working copy. The editor gutter compares the active
-buffer, including unsaved edits, with the index. Binary, conflicted and large files
-omit line marks. Files that require external clean filters report unavailable
-content comparisons. Repository actions such as staging or committing are done
-outside the IDE. [Git status limits](docs/architecture.md#git-status)
+file to compare the ordinary working editor with a read-only snapshot of HEAD
+for a staged row or the index for an unstaged row. The comparison includes
+unsaved edits. Use View > Next Change or Previous Change (Ctrl+Alt+J/K) to
+move through hunks and files. Put the caret in a hunk and choose Revert Hunk
+(Ctrl+Alt+R) to restore its base text as an undoable edit, then save normally.
+Close Comparison returns to the ordinary editor.
+
+Review reports missing sides, staged renames, binary files and size
+limits. Staging and committing are done outside the IDE.
+[Git status and comparison limits](docs/architecture.md#git-status)
 
 ## Run the demo
 

@@ -553,13 +553,21 @@ impl Workbench {
             }));
         let content =
             match active.and_then(|index| Some((index, self.platform.document_content(index)?))) {
-                Some((index, content)) => self.render_content(
-                    "doc".to_owned(),
-                    ViewTarget::Document(index),
-                    content,
-                    window,
-                    cx,
-                ),
+                Some((index, content)) => {
+                    let comparison = self.platform.shell().comparison(index).cloned();
+                    let content = self.render_content(
+                        "doc".to_owned(),
+                        ViewTarget::Document(index),
+                        content,
+                        window,
+                        cx,
+                    );
+                    if let Some(model) = comparison {
+                        self.render_comparison(model, content, window, cx)
+                    } else {
+                        content
+                    }
+                }
                 None => self.hint("doc", &self.no_document_hint()),
             };
         div()

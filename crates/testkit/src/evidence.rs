@@ -257,16 +257,21 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "rust-policy",
     },
     Subject {
-        scenario: crate::scenarios::GIT_CHANGES,
-        control: crate::scenarios::DROPPED_GIT_CHANGES,
+        scenario: crate::scenarios::GIT_REVIEW,
+        control: crate::scenarios::DROPPED_GIT_REVIEW,
         checkpoints: &[
             "grouped-changes",
             "changes-deleted",
+            "head-addition",
+            "reverted-hunk",
+            "append-revealed",
+            "base-selection",
             "index-gutter",
             "project-deleted",
             "saved-edit",
+            "ordinary-gutter",
         ],
-        prefix: "git-changes",
+        prefix: "git-review",
     },
     Subject {
         scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
@@ -554,7 +559,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::GIT_CHANGES];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::GIT_REVIEW];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -696,6 +701,17 @@ fn collect_subject(
         files,
         problems,
     );
+    if subject.scenario == crate::scenarios::GIT_REVIEW {
+        let control = crate::scenarios::DROPPED_GIT_CHANGES;
+        collect_control(
+            e2e,
+            control,
+            named(&report["negative_controls"], control),
+            "git-open-changes",
+            files,
+            problems,
+        );
+    }
     if subject.scenario == crate::scenarios::RUST_FORMATTING {
         let scenario = crate::scenarios::RUSTFMT_PROJECT_STYLE;
         collect_scenario(
@@ -1121,6 +1137,9 @@ mod tests {
             }));
             controls.push(serde_json::json!({ "name": subject.control, "detected": true }));
         }
+        let git_control = crate::scenarios::DROPPED_GIT_CHANGES;
+        write_checkpoint(&e2e.join("negative-controls").join(git_control), "01-after");
+        controls.push(serde_json::json!({ "name": git_control, "detected": true }));
         let style = crate::scenarios::RUSTFMT_PROJECT_STYLE;
         let checkpoint = format!("01-{style}");
         write_checkpoint(&e2e.join(style), &checkpoint);
@@ -1263,9 +1282,10 @@ mod tests {
     fn exported_by(subject: &Subject) -> usize {
         let disclosure = usize::from(subject.scenario == LANGUAGE_EDIT_PREVIEW);
         let style = usize::from(subject.scenario == crate::scenarios::RUST_FORMATTING);
+        let git_open = usize::from(subject.scenario == crate::scenarios::GIT_REVIEW);
         subject.checkpoints.len() * 3
             + 1
-            + (1 + disclosure) * 3
+            + (1 + disclosure + git_open) * 3
             + disclosure * RESOURCE_CHECKPOINTS.len() * 3
             + style * 3
     }
@@ -1785,9 +1805,13 @@ mod tests {
             write(&file);
             check(&directory).unwrap();
         }
-        for subject in SUBJECTS {
+        for name in SUBJECTS
+            .iter()
+            .map(|subject| subject.control)
+            .chain([crate::scenarios::DROPPED_GIT_CHANGES])
+        {
             let directory = bundle();
-            let control = (directory.path().join("e2e/negative-controls")).join(subject.control);
+            let control = directory.path().join("e2e/negative-controls").join(name);
             fs::remove_file(control.join("01-after.trace.json")).unwrap();
             assert!(check(&directory).unwrap_err()[0].ends_with("01-after.trace.json"));
             fs::remove_file(control.join("01-after.png")).unwrap();

@@ -10,17 +10,25 @@ access.
 - Projects labels modified, added, deleted, untracked, conflicted and ignored
   paths. Deleted paths appear under the project root. The active project's
   branch or detached commit appears in the status bar. View > Git Changes
-  (Ctrl+Alt+G) groups each open worktree's staged and unstaged paths. Double-click
-  a regular working file to open it. Deleted files and symbolic links show
-  why they cannot be opened from Changes. Submodule commit changes appear in
-  the parent project.
+  (Ctrl+Alt+G) groups each open worktree's staged and unstaged paths. Open a row
+  to compare the working document with a read-only snapshot of HEAD (staged)
+  or the index (unstaged). The working pane keeps the document's editor,
+  highlighting, language features, undo history and save behavior. View >
+  Next Change and Previous Change (Ctrl+Alt+J/K) move within and across files.
+  Revert Hunk (Ctrl+Alt+R) is an undoable edit at the caret. Close Comparison
+  returns to the full-width editor.
+- Review identifies absent sides, staged renames, binary and non-UTF-8
+  content, LF/CRLF and final-newline-only edits, and comparisons beyond its
+  limits. Review retains one base snapshot until another row is opened. The
+  panes scroll independently and hunk navigation reveals both positions.
+  Submodule commit changes appear in the parent project.
 - The editable source gutter marks added, modified and deleted lines relative to
   the Git index, including unsaved edits. Background refresh also picks up
   external staging, commits and checkouts. Binary and conflicted files and
   text over 1 MiB omit gutter marks. Status and the gutter report when a path
   requires an external clean filter. Files beneath collapsed sparse index
-  directories omit gutter marks and show the reason. Git status is read-only. See the limits
-  and configuration behavior in [Architecture](architecture.md#git-status).
+  directories omit gutter marks and show the reason. Git access is read-only.
+  See the limits in [Architecture](architecture.md#git-status).
 
 - Run > Debug builds the selected Cargo binary or example with debug
   information after the same workspace save checks as Build, Run and Test.

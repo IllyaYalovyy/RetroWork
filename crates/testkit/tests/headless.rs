@@ -351,7 +351,7 @@ fn pass(name: &str, cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn git_status_through_project_view_and_editor(cx: &mut TestAppContext) {
+fn editable_git_review_through_project_view_and_editor(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("git-project");
@@ -383,7 +383,7 @@ fn git_status_through_project_view_and_editor(cx: &mut TestAppContext) {
     }
     let mut driver = Headless::launch(cx, platform);
     driver.files = Some(fixture.path().to_owned());
-    run(scenarios::GIT_CHANGES, &mut driver).unwrap();
+    run(scenarios::GIT_REVIEW, &mut driver).unwrap();
 
     let output = std::process::Command::new("git")
         .current_dir(&root)

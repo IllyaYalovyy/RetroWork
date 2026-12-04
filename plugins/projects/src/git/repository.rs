@@ -40,6 +40,7 @@ const MAX_COMPARE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_HEAD_DEPTH: usize = 128;
 const MAX_HEAD_PATH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
+const RENAME_LIMIT: usize = 16;
 pub(super) const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 /// Status on either side of the index.
@@ -49,6 +50,7 @@ pub(super) enum Kind {
     Modified,
     Deleted,
     Untracked,
+    Renamed,
     Conflicted,
     Ignored,
 }
@@ -60,6 +62,7 @@ impl Kind {
             Self::Modified => "Modified",
             Self::Deleted => "Deleted",
             Self::Untracked => "Untracked",
+            Self::Renamed => "Renamed",
             Self::Conflicted => "Conflicted",
             Self::Ignored => "Ignored",
         }
@@ -71,6 +74,7 @@ impl Kind {
 pub(super) struct FileStatus {
     pub(super) staged: Option<Kind>,
     pub(super) unstaged: Option<Kind>,
+    pub(super) renamed_from: Option<PathBuf>,
 }
 
 /// Read-only snapshot of one worktree, keyed by repository-relative paths.
@@ -115,10 +119,10 @@ pub(super) fn discover(directory: &Path) -> gix::Result<Option<gix::Repository>>
     Ok(Some(repo))
 }
 
-fn remove_filter_drivers(repo: &mut gix::Repository) -> gix::Result<()> {
+fn remove_drivers(repo: &mut gix::Repository, section: &str) -> gix::Result<()> {
     let mut config = repo.config_snapshot_mut();
     let filters = config
-        .sections_and_ids_by_name("filter")
+        .sections_and_ids_by_name(section)
         .into_iter()
         .flatten()
         .map(|(_, id)| id)
@@ -192,11 +196,24 @@ fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -
         return Ok(());
     }
     let files = &mut result.files;
-    repo.tree_index_status(
+    let mut staged_repo = repo.clone();
+    // A named diff driver can force text and bypass gix's large-blob cutoff.
+    remove_drivers(&mut staged_repo, "diff")?;
+    let mut config = staged_repo.config_snapshot_mut();
+    config.set_value(
+        &gix::config::tree::Core::BIG_FILE_THRESHOLD,
+        MAX_TEXT_BYTES.to_string().as_str(),
+    )?;
+    config.commit()?;
+    staged_repo.tree_index_status(
         &head,
         &index,
         None,
-        TrackRenames::Disabled,
+        TrackRenames::Given(gix::diff::Rewrites {
+            percentage: Some(0.5),
+            limit: RENAME_LIMIT,
+            ..Default::default()
+        }),
         |change, _, _| {
             if stop.load(Ordering::Relaxed) || files.len() == MAX_ENTRIES {
                 stop.store(true, Ordering::Relaxed);
@@ -213,12 +230,17 @@ fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -
                 }
                 ChangeRef::Addition { .. } => Kind::Added,
                 ChangeRef::Deletion { .. } => Kind::Deleted,
+                ChangeRef::Rewrite { .. } => Kind::Renamed,
                 _ => Kind::Modified,
             };
-            files
-                .entry(path_from_git(change.location()))
-                .or_default()
-                .staged = Some(kind);
+            let file = files.entry(path_from_git(change.location())).or_default();
+            file.staged = Some(kind);
+            if let ChangeRef::Rewrite {
+                source_location, ..
+            } = change
+            {
+                file.renamed_from = Some(path_from_git(&source_location));
+            }
             Ok(ControlFlow::Continue(()))
         },
     )?;
@@ -230,7 +252,7 @@ fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -
             return Ok(());
         }
         let mut repo = repo.clone();
-        remove_filter_drivers(&mut repo)?;
+        remove_drivers(&mut repo, "filter")?;
         let options = Options {
             dirwalk_options: Some(
                 repo.dirwalk_options()?
@@ -465,6 +487,44 @@ fn path_from_git(path: &BStr) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(path.as_ref()))
 }
 
+/// Reports whether Git attributes classify the path as binary.
+pub(super) fn binary_attribute(
+    repo: &gix::Repository,
+    matches: &gix::attrs::search::Outcome,
+) -> bool {
+    matches
+        .iter_selected()
+        .filter(|item| item.assignment.name.as_str() == "diff")
+        .any(|item| {
+            let state = item.assignment.state;
+            state.is_unset()
+                || state.as_bstr().is_some_and(|name| {
+                    repo.config_snapshot()
+                        .boolean(format!("diff.{name}.binary").as_str())
+                        == Some(true)
+                })
+        })
+}
+
+/// An omitted index entry cannot be distinguished from an untracked path below
+/// a sparse directory without expanding that directory.
+pub(super) fn sparse_parent(index: &gix::index::State, relative: &Path) -> bool {
+    index.is_sparse()
+        && relative.ancestors().skip(1).any(|directory| {
+            let mut key = directory.as_os_str().as_bytes().to_vec();
+            let is_sparse = |key: &[u8]| {
+                index
+                    .entry_by_path(BStr::new(key))
+                    .is_some_and(|entry| entry.mode.is_sparse())
+            };
+            if is_sparse(&key) {
+                return true;
+            }
+            key.push(b'/');
+            is_sparse(&key)
+        })
+}
+
 /// Compares UTF-8 buffer text to stage zero, applying built-in Git attributes.
 /// Conflict stages, binary blobs and oversized inputs have no line marks.
 pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(usize, Kind)>> {
@@ -488,19 +548,7 @@ pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(
     let mut matches = attrs.selected_attribute_matches(["diff", "filter"]);
     let matched = attrs.at_path(relative, None)?;
     matched.matching_attributes(&mut matches);
-    if matches
-        .iter_selected()
-        .filter(|item| item.assignment.name.as_str() == "diff")
-        .any(|item| {
-            let state = item.assignment.state;
-            state.is_unset()
-                || state.as_bstr().is_some_and(|name| {
-                    repo.config_snapshot()
-                        .boolean(format!("diff.{name}.binary").as_str())
-                        == Some(true)
-                })
-        })
-    {
+    if binary_attribute(&repo, &matches) {
         return Ok(empty);
     }
     let key = BStr::new(relative.as_os_str().as_bytes());
@@ -516,21 +564,7 @@ pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(
         }
         repo.find_blob(entry.id)?.take_data()
     } else {
-        if index.is_sparse()
-            && relative.ancestors().skip(1).any(|directory| {
-                let mut key = directory.as_os_str().as_bytes().to_vec();
-                let is_sparse = |key: &[u8]| {
-                    index
-                        .entry_by_path(BStr::new(key))
-                        .is_some_and(|entry| entry.mode.is_sparse())
-                };
-                if is_sparse(&key) {
-                    return true;
-                }
-                key.push(b'/');
-                is_sparse(&key)
-            })
-        {
+        if sparse_parent(&index, relative) {
             return Err(invalid_index(
                 "Content comparison is unavailable beneath a sparse index directory",
             ));
@@ -546,7 +580,7 @@ pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(
         ))));
     }
     let cache = attrs.detach();
-    remove_filter_drivers(&mut repo)?;
+    remove_drivers(&mut repo, "filter")?;
     let mut pipeline = gix::filter::Pipeline::new(&repo, cache)?;
     let mut normalized = Vec::new();
     pipeline

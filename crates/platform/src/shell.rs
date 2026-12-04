@@ -342,6 +342,7 @@ pub struct Shell {
     resource_sequence: u64,
     documents: Vec<Document>,
     active_document: Option<usize>,
+    comparison: Option<(DocumentId, crate::ComparisonModel)>,
     active_views: BTreeMap<ViewLocation, ViewId>,
     dock_display_revisions: BTreeMap<ViewLocation, u64>,
     layout: DockLayout,
@@ -377,6 +378,7 @@ impl Default for Shell {
             resource_sequence: 0,
             documents: Vec::new(),
             active_document: None,
+            comparison: None,
             active_views: BTreeMap::new(),
             dock_display_revisions: BTreeMap::new(),
             layout: DockLayout::default(),
@@ -719,6 +721,26 @@ impl Shell {
         self.active_document.map(|index| &self.documents[index])
     }
 
+    /// Shows an immutable comparison beside the named document.
+    pub fn set_comparison(&mut self, comparison: Option<(DocumentId, crate::ComparisonModel)>) {
+        self.comparison = comparison;
+    }
+
+    /// The comparison for this document, when one is open.
+    pub fn comparison(&self, id: DocumentId) -> Option<&crate::ComparisonModel> {
+        self.comparison
+            .as_ref()
+            .filter(|(document, _)| *document == id)
+            .map(|(_, model)| model)
+    }
+
+    /// Activates an open document without resolving its backing path again.
+    pub fn activate_open_document(&mut self, id: DocumentId) {
+        if let Some(index) = self.document_index(id) {
+            self.activate_document(index);
+        }
+    }
+
     /// Makes the document at `index` the active one. Out-of-range is ignored.
     pub(crate) fn activate_document(&mut self, index: usize) {
         if index < self.documents.len() && self.active_document != Some(index) {
@@ -751,6 +773,13 @@ impl Shell {
     /// Removes an approved document and selects its neighbour.
     fn remove_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
+        if self
+            .comparison
+            .as_ref()
+            .is_some_and(|(id, _)| *id == document.id)
+        {
+            self.comparison = None;
+        }
         if let Some(session) = document.provider.session() {
             session.clear_gutter();
         }

@@ -21,7 +21,10 @@ use everyday::everyday_rust;
 pub use everyday::{
     apply_everyday_rename, expect_everyday_rename_unapplied, prepare_everyday_rename,
 };
-pub use git::{DROPPED_GIT_CHANGES, GIT_CHANGES, open_git_changes, seed_git};
+pub use git::{
+    DROPPED_GIT_CHANGES, DROPPED_GIT_REVIEW, GIT_REVIEW, next_git_change, open_git_changes,
+    prepare_git_review, seed_git,
+};
 
 /// One user workflow.
 pub struct Scenario {
@@ -85,8 +88,8 @@ pub const DROPPED_DEBUG_FRAME: &str = "dropped-debug-frame";
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
-        name: GIT_CHANGES,
-        proves: "opens Changes by shortcut, menu and dock tab, toggles the worktree and change groups, opens a changed file, and observes project, branch and gutter status while editing and saving",
+        name: GIT_REVIEW,
+        proves: "opens HEAD and index comparisons, navigates and reverts hunks, undoes the revert, and edits and saves through the ordinary source",
         run: git::git_changes,
         native_only: true,
     },
