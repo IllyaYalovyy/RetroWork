@@ -1,8 +1,8 @@
 //! Native interactions with the Git Changes view and the editor.
 
-use std::{fs, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
-use crate::driver::{Outcome, Ui};
+use crate::driver::{FileChange, Outcome, Ui};
 
 /// Opens grouped Git status and changes a tracked source.
 pub const GIT_REVIEW: &str = "editable-git-change-review";
@@ -10,6 +10,8 @@ pub const GIT_REVIEW: &str = "editable-git-change-review";
 pub const DROPPED_GIT_REVIEW: &str = "dropped-git-next-change";
 /// Drops the shortcut that opens the Changes view.
 pub const DROPPED_GIT_CHANGES: &str = "dropped-git-changes-shortcut";
+/// Drops the commit button after a valid draft has been entered.
+pub const DROPPED_GIT_COMMIT: &str = "dropped-git-commit-button";
 
 const CHANGES: &str = "view.git.changes.node.";
 const PROJECT: &str = "view.projects.tree.node.p1/";
@@ -17,6 +19,12 @@ const TAB: &str = "dock.bottom.tab.git.changes";
 const BASE: &str = "doc.comparison.base";
 const DIFF: &str = "doc.comparison";
 const BASE_SOURCE: &str = "doc.comparison.base.source";
+const MESSAGE: &str = "view.git.changes.input";
+const COMMIT: &str = "view.git.changes.input.commit";
+const HISTORY: &str = "git-project/.git/logs/HEAD";
+const NOTE: &str = "git-project/src/note.txt";
+const SCROLL: &str = "git-project/src/view-scroll.txt";
+const REJECT: &str = "git-project/.git/reject-commit";
 const WORKING: &str = "changed\nkeep\nalpha\nbeta\ngamma\nomega\nnew end\n";
 
 /// Opens a review with successive hunks for the dropped-input control.
@@ -78,6 +86,12 @@ fn gutter(ui: &mut Ui<'_>, line: usize, label: &str) -> Outcome {
 }
 
 pub(super) fn git_changes(ui: &mut Ui<'_>) -> Outcome {
+    review_git_changes(ui)?;
+    exercise_git_writes(ui)
+}
+
+/// Exercises the editable comparison and project status controls.
+pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     open_git_changes(ui)?;
     ui.wait_for("Git branch in the status bar", |frame| {
         frame
@@ -238,8 +252,194 @@ pub(super) fn git_changes(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(TAB, true)?;
     ui.click("dock.bottom.tab.output")?;
     ui.click(TAB)?;
-    ui.expect_selected(TAB, true)?;
-    Ok(())
+    ui.expect_selected(TAB, true)
+}
+
+/// Enters a valid commit draft before testing delivery of the button click.
+pub fn prepare_git_commit(ui: &mut Ui<'_>) -> Outcome {
+    open_git_changes(ui)?;
+    git_row(ui, ":file:src/staged.txt")?;
+    write_message(ui, "Commit staged fixture")
+}
+
+/// Clicks Commit and proves that the pointer reached the submission control.
+pub fn click_git_commit(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(COMMIT)?;
+    ui.expect_trace(mark, &[("ui.activate", COMMIT)])
+}
+
+/// Checks that withholding the pointer event left the fixture without a new commit.
+pub fn expect_git_commit_undelivered(ui: &mut Ui<'_>) -> Outcome {
+    let history = ui.read_file(HISTORY)?;
+    if history.lines().count() != 1 || !history.contains("commit (initial): Create Git fixture") {
+        return Err(format!("HEAD changed without the Commit click: {history}"));
+    }
+    ui.expect_text(MESSAGE, "Commit staged fixture")
+}
+
+fn write_message(ui: &mut Ui<'_>, text: &str) -> Outcome {
+    ui.click(MESSAGE)?;
+    ui.expect_focused(MESSAGE)?;
+    ui.press("ctrl-a")?;
+    ui.type_text(text)?;
+    ui.expect_text(MESSAGE, text)
+}
+
+fn group_row(ui: &mut Ui<'_>, group: &str, path: &str) -> Outcome<String> {
+    let snapshot = ui.wait_for(path, |frame| {
+        frame
+            .with_prefix(&format!("{CHANGES}{group}:"))
+            .iter()
+            .any(|node| node.id.ends_with(path) && node.visible.is_some())
+    })?;
+    Ok(snapshot
+        .with_prefix(&format!("{CHANGES}{group}:"))
+        .into_iter()
+        .find(|node| node.id.ends_with(path) && node.visible.is_some())
+        .expect("visible change")
+        .id
+        .clone())
+}
+
+fn file_action(ui: &mut Ui<'_>, row: &str, item: &str) -> Outcome {
+    ui.right_click(row)?;
+    let id = format!("context.tree.git.changes.{item}");
+    let mark = ui.trace_mark()?;
+    ui.click(&id)?;
+    ui.expect_trace(mark, &[("ui.activate", &id)])
+}
+
+fn exercise_git_writes(ui: &mut Ui<'_>) -> Outcome {
+    let bounds = ui.visible("dock.bottom")?.visible.expect("bottom dock");
+    let (x, y) = super::bottom_divider(&bounds);
+    ui.drag((x, y), (x, y - 100.))?;
+    ui.expect_extent("dock.bottom", true, bounds.height + 100.)?;
+    let staged = group_row(ui, "Staged", ":file:src/staged.txt")?;
+    file_action(ui, &staged, "unstage-file")?;
+    let unstaged = group_row(ui, "Unstaged", ":file:src/staged.txt")?;
+    ui.expect_absent(&staged)?;
+    file_action(ui, &unstaged, "stage-file")?;
+    group_row(ui, "Staged", ":file:src/staged.txt")?;
+    ui.expect_absent(&unstaged)?;
+
+    let note = group_row(ui, "Unstaged", ":file:src/note.txt")?;
+    ui.double_click(&note)?;
+    ui.expect_text_contains(DIFF, "2 hunks")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    git_menu(ui, "stage-hunk")?;
+    ui.expect_text_contains("status.message", "Staged hunk")?;
+    let staged_note = group_row(ui, "Staged", ":file:src/note.txt")?;
+    ui.visible(&note)?;
+    ui.double_click(&staged_note)?;
+    ui.expect_text_contains(BASE, "HEAD · src/note.txt")?;
+    git_menu(ui, "staged-patch")?;
+    ui.expect_text_contains(DIFF, "Staged hunk 1 of 1")?;
+    ui.checkpoint("staged-hunk")?;
+    git_menu(ui, "unstage-hunk")?;
+    ui.expect_text_contains("status.message", "Unstaged hunk")?;
+    ui.expect_absent(&staged_note)?;
+    ui.double_click(&note)?;
+    ui.expect_text_contains(BASE, "index · src/note.txt")?;
+    ui.expect_text_contains(DIFF, "2 hunks")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    git_menu(ui, "discard-hunk")?;
+    ui.expect_text_contains("dialog.git-discard.message", "working hunk")?;
+    ui.expect_text_contains("dialog.git-discard.message", "src/note.txt")?;
+    ui.checkpoint("confirm-discard-hunk")?;
+    ui.click("dialog.git-discard.cancel")?;
+    ui.expect_absent("dialog.git-discard.message")?;
+    ui.expect_file(NOTE, &format!("{WORKING}extra\nordinary\n"))?;
+    git_menu(ui, "discard-hunk")?;
+    ui.click("dialog.git-discard.confirm")?;
+    ui.expect_text_contains("status.message", "Discarded hunk")?;
+    ui.expect_absent("dialog.git-discard.message")?;
+    let after = format!(
+        "old\nremove\n{}extra\nordinary\n",
+        WORKING.strip_prefix("changed\n").unwrap()
+    );
+    ui.expect_file(NOTE, &after)?;
+
+    // Discard writes to disk before the editor's file watcher adopts the new text.
+    ui.expect_text_contains("doc.source", "old")?;
+    ui.expect_text_contains(DIFF, "1 hunk")?;
+    ui.click("doc.source")?;
+    ui.expect_focused("doc.source")?;
+    ui.press("ctrl-end")?;
+    ui.type_text("unsaved draft")?;
+    ui.expect_text_contains("doc.source", "unsaved draft")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    file_action(ui, &note, "discard-file")?;
+    ui.expect_text_contains("status.message", "has unsaved edits")?;
+    ui.expect_absent("dialog.git-discard.message")?;
+    file_action(ui, &note, "stage-file")?;
+    ui.expect_text_contains(
+        "status.message",
+        "Staged content may differ from unsaved editor text",
+    )?;
+    ui.expect_text_contains("doc.source", "unsaved draft")?;
+    ui.expect_file(NOTE, &after)?;
+
+    let scroll = group_row(ui, "Unstaged", ":file:src/view-scroll.txt")?;
+    let before = ui.read_file(SCROLL)?;
+    file_action(ui, &scroll, "discard-file")?;
+    ui.expect_text_contains("dialog.git-discard.message", "all unstaged changes")?;
+    ui.expect_text_contains("dialog.git-discard.message", "src/view-scroll.txt")?;
+    let external = format!("{before}new external change\n");
+    ui.change_file(SCROLL, FileChange::Write(&external))?;
+    ui.click("dialog.git-discard.confirm")?;
+    ui.expect_text_contains("status.message", "no longer matches")?;
+    ui.expect_absent("dialog.git-discard.message")?;
+    ui.expect_file(SCROLL, &external)?;
+    file_action(ui, &scroll, "discard-file")?;
+    ui.click("dialog.git-discard.confirm")?;
+    ui.expect_text_contains("status.message", "Discarded file changes")?;
+    ui.expect_absent("dialog.git-discard.message")?;
+    ui.expect_file(
+        SCROLL,
+        before.strip_suffix("append\n").expect("fixture append"),
+    )?;
+
+    let history = ui.read_file(HISTORY)?;
+    ui.change_file(REJECT, FileChange::Write("reject\n"))?;
+    write_message(ui, "Compose selected changes")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("status.message", "Git commit failed")?;
+    ui.expect_output_contains("fixture hook refused the commit")?;
+    ui.expect_file(HISTORY, &history)?;
+    ui.checkpoint("commit-hook-failed")?;
+    ui.change_file(REJECT, FileChange::Remove)?;
+    ui.click(TAB)?;
+    ui.expect_text(MESSAGE, "Compose selected changes")?;
+    click_git_commit(ui)?;
+    ui.expect_text_contains("status.message", "Created commit")?;
+    let created = ui.read_file(HISTORY)?;
+    if !created.contains("RetroWork Native <native@example.invalid>")
+        || !created.contains("commit: Compose selected changes")
+    {
+        return Err(format!(
+            "Expected the commit and fixture identity in HEAD history: {created}"
+        ));
+    }
+    ui.expect_text_contains("doc.source", "unsaved draft")?;
+    ui.expect_file(NOTE, &after)?;
+    ui.checkpoint("commit-created")?;
+    write_message(ui, "Amended selected changes")?;
+    let mark = ui.trace_mark()?;
+    ui.click("view.git.changes.input.amend")?;
+    ui.expect_trace(mark, &[("ui.activate", "view.git.changes.input.amend")])?;
+    ui.expect_text_contains("status.message", "Amended commit")?;
+    if !ui
+        .read_file(HISTORY)?
+        .contains("commit (amend): Amended selected changes")
+    {
+        return Err("Expected an amended commit in HEAD history".into());
+    }
+    ui.expect_text_contains("doc.source", "unsaved draft")?;
+    ui.expect_file(NOTE, &after)?;
+    ui.checkpoint("commit-amended")
 }
 
 fn exercise_base_pane(ui: &mut Ui<'_>) -> Outcome {
@@ -406,5 +606,21 @@ pub fn seed_git(root: &Path) -> Outcome {
         fs::write(root.join("src/ignored.txt"), "ignored\n"),
         "write ignored source",
     )?;
-    git(&["add", "src/staged.txt"])
+    git(&["add", "src/staged.txt"])?;
+    git(&["config", "user.name", "RetroWork Native"])?;
+    git(&["config", "user.email", "native@example.invalid"])?;
+    git(&["config", "commit.gpgsign", "false"])?;
+    git(&["config", "core.hooksPath", ".git/hooks"])?;
+    let hook = root.join(".git/hooks/pre-commit");
+    io(
+        fs::write(
+            &hook,
+            "#!/bin/sh\nif test -f .git/reject-commit; then\n  echo 'fixture hook refused the commit' >&2\n  exit 1\nfi\n",
+        ),
+        "write commit hook",
+    )?;
+    io(
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o700)),
+        "enable commit hook",
+    )
 }

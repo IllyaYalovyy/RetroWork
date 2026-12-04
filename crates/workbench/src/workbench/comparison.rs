@@ -56,6 +56,14 @@ impl Workbench {
                 .element(&self.frame),
             )
         });
+        let working_title = if model.snapshot.is_some() {
+            "Staged patch"
+        } else {
+            "Working file"
+        };
+        let working = model.snapshot.map_or(working, |snapshot| {
+            self.render_text("doc.comparison.snapshot".into(), snapshot, window, cx)
+        });
         div()
             .size_full()
             .flex()
@@ -105,7 +113,7 @@ impl Workbench {
                             .child(
                                 self.comparison_title(
                                     "doc.comparison.working",
-                                    "Working file".into(),
+                                    working_title.into(),
                                 ),
                             )
                             .child(div().flex_1().min_h_0().child(working)),

@@ -270,6 +270,11 @@ pub const SUBJECTS: &[Subject] = &[
             "project-deleted",
             "saved-edit",
             "ordinary-gutter",
+            "staged-hunk",
+            "confirm-discard-hunk",
+            "commit-hook-failed",
+            "commit-created",
+            "commit-amended",
         ],
         prefix: "git-review",
     },
@@ -702,15 +707,19 @@ fn collect_subject(
         problems,
     );
     if subject.scenario == crate::scenarios::GIT_REVIEW {
-        let control = crate::scenarios::DROPPED_GIT_CHANGES;
-        collect_control(
-            e2e,
-            control,
-            named(&report["negative_controls"], control),
-            "git-open-changes",
-            files,
-            problems,
-        );
+        for (control, prefix) in [
+            (crate::scenarios::DROPPED_GIT_CHANGES, "git-open-changes"),
+            (crate::scenarios::DROPPED_GIT_COMMIT, "git-commit-button"),
+        ] {
+            collect_control(
+                e2e,
+                control,
+                named(&report["negative_controls"], control),
+                prefix,
+                files,
+                problems,
+            );
+        }
     }
     if subject.scenario == crate::scenarios::RUST_FORMATTING {
         let scenario = crate::scenarios::RUSTFMT_PROJECT_STYLE;
@@ -1137,9 +1146,13 @@ mod tests {
             }));
             controls.push(serde_json::json!({ "name": subject.control, "detected": true }));
         }
-        let git_control = crate::scenarios::DROPPED_GIT_CHANGES;
-        write_checkpoint(&e2e.join("negative-controls").join(git_control), "01-after");
-        controls.push(serde_json::json!({ "name": git_control, "detected": true }));
+        for git_control in [
+            crate::scenarios::DROPPED_GIT_CHANGES,
+            crate::scenarios::DROPPED_GIT_COMMIT,
+        ] {
+            write_checkpoint(&e2e.join("negative-controls").join(git_control), "01-after");
+            controls.push(serde_json::json!({ "name": git_control, "detected": true }));
+        }
         let style = crate::scenarios::RUSTFMT_PROJECT_STYLE;
         let checkpoint = format!("01-{style}");
         write_checkpoint(&e2e.join(style), &checkpoint);
@@ -1285,7 +1298,7 @@ mod tests {
         let git_open = usize::from(subject.scenario == crate::scenarios::GIT_REVIEW);
         subject.checkpoints.len() * 3
             + 1
-            + (1 + disclosure + git_open) * 3
+            + (1 + disclosure + git_open * 2) * 3
             + disclosure * RESOURCE_CHECKPOINTS.len() * 3
             + style * 3
     }

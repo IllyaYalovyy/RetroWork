@@ -2122,6 +2122,11 @@ fn run_negative_controls(
             scenarios::GIT_REVIEW,
         ),
         (
+            scenarios::DROPPED_GIT_COMMIT,
+            Fault::DropPointer,
+            scenarios::GIT_REVIEW,
+        ),
+        (
             scenarios::DROPPED_GIT_REVIEW,
             Fault::DropKeyboard,
             scenarios::GIT_REVIEW,
@@ -2284,12 +2289,18 @@ fn run_negative_controls(
                 if name == scenarios::DROPPED_GIT_REVIEW {
                     scenarios::prepare_git_review(&mut Ui::new(&mut app))?;
                 }
+                if name == scenarios::DROPPED_GIT_COMMIT {
+                    scenarios::prepare_git_commit(&mut Ui::new(&mut app))?;
+                }
                 let outcome = {
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
                     match (scenario, main) {
                         (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_CHANGES => {
                             scenarios::open_git_changes(&mut ui)
+                        }
+                        (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_COMMIT => {
+                            scenarios::click_git_commit(&mut ui)
                         }
                         (scenarios::GIT_REVIEW, _) => scenarios::next_git_change(&mut ui),
                         (scenarios::PROJECT_TEXT_SEARCH, _) => {
@@ -2349,6 +2360,9 @@ fn run_negative_controls(
                 if scenario == scenarios::EVERYDAY_RUST && outcome.is_err() {
                     scenarios::expect_everyday_rename_unapplied(&mut Ui::new(&mut app))?;
                 }
+                if name == scenarios::DROPPED_GIT_COMMIT && outcome.is_err() {
+                    scenarios::expect_git_commit_undelivered(&mut Ui::new(&mut app))?;
+                }
                 app.screenshot("after")?;
                 Ok::<_, String>(outcome)
             })();
@@ -2358,6 +2372,9 @@ fn run_negative_controls(
                     let expected = match name {
                         scenarios::DROPPED_GIT_CHANGES => {
                             "trace has no `ui.activate key.ctrl-alt-g`"
+                        }
+                        scenarios::DROPPED_GIT_COMMIT => {
+                            "trace has no `ui.activate view.git.changes.input.commit`"
                         }
                         scenarios::DROPPED_GIT_REVIEW => {
                             "trace has no `ui.activate key.ctrl-alt-j`"

@@ -33,7 +33,7 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 - GDB 18.1 with DAP support and the toolchain's `rust-gdb` wrapper for Rust debugging. Python 3 runs the Linux debugger supervisor and the scripted adapter tests.
 - ACL tools (`setfacl`) for metadata-preservation tests, Ninja (used by the second provider and its tests), a C toolchain, `pkg-config`, and development files for libxcb, libxkbcommon,
   libxkbcommon-x11, wayland, freetype and fontconfig.
-- Git for the repository tests. The workbench reads Git repositories through a Rust library.
+- Git for staging, discarding and committing from the workbench, and for repository tests.
 - A Vulkan driver. A GPU is not required: Mesa lavapipe renders in software.
 - For UI and performance tests: a Wayland session with `Xwayland` installed
   (each run starts a private nested X server), or `RETROWORK_E2E_DISPLAY`
@@ -63,8 +63,17 @@ move through hunks and files. Put the caret in a hunk and choose Revert Hunk
 (Ctrl+Alt+R) to restore its base text as an undoable edit, then save normally.
 Close Comparison returns to the ordinary editor.
 
-Review reports missing sides, staged renames, binary files and size
-limits. Staging and committing are done outside the IDE.
+Right-click a file in Changes to Stage File, Unstage File or Discard Changes.
+For an unstaged hunk, place the caret in the hunk and choose View > Stage
+Hunk or Discard Hunk. From a staged row, choose View > Review Staged Hunks,
+navigate with Next or Previous Change, and choose Unstage Hunk. Disk discard
+requires confirmation and refuses files with unsaved edits. Hunk actions
+require a matching text patch. Binary changes use whole-file actions.
+
+Enter a message in Changes and choose Commit or Amend for the named
+worktree. Git uses the staged snapshot with your configured identity, hooks
+and signing. Failures appear in Output and keep the draft available for
+retry. The message field accepts one line. Editor drafts remain in the editor.
 [Git status and comparison limits](docs/architecture.md#git-status)
 
 ## Run the demo

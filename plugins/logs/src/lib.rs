@@ -424,7 +424,9 @@ impl ViewProvider for SourcesView {
             | ViewEvent::Reveal(_)
             | ViewEvent::Jump(_)
             | ViewEvent::Native(_)
-            | ViewEvent::InputSubmitted(_) => {}
+            | ViewEvent::InputSubmitted(_)
+            | ViewEvent::InputEdited(_)
+            | ViewEvent::InputAction { .. } => {}
         }
         Ok(())
     }
@@ -492,7 +494,9 @@ impl ViewProvider for LogDocumentView {
             | ViewEvent::Reveal(_)
             | ViewEvent::Jump(_)
             | ViewEvent::Native(_)
-            | ViewEvent::InputSubmitted(_) => {}
+            | ViewEvent::InputSubmitted(_)
+            | ViewEvent::InputEdited(_)
+            | ViewEvent::InputAction { .. } => {}
         }
         Ok(())
     }

@@ -75,8 +75,7 @@ at most 1 MiB. Unmatched renames and unstaged moves appear as separate added
 and deleted paths.
 External filter and diff programs are excluded from automatic
 refresh. When a path requires an external clean filter, status and the
-gutter report that its content comparison is unavailable. The IDE only
-reads Git state.
+gutter report that its content comparison is unavailable.
 
 ### Change review
 
@@ -106,6 +105,57 @@ working side or an existing open draft.
 Working gutter marks share the editor's 256-mark budget.
 Revert edits text in an existing working buffer, so it cannot recreate a
 deleted file or rename a path.
+
+### Git writes
+
+The Projects plugin sends explicit Git actions through the platform task
+runner. Whole-file stage and unstage use native add and reset with literal
+paths. The selected worktree controls which index these actions and the
+commit field address. File staging reads disk. Commit and Amend run native
+Git with a message file and no paths, so Git selects the index snapshot and
+uses the user's identity, hooks and signing configuration. Hook and signing
+diagnostics stream to Output. A failed attempt keeps the message for retry.
+Git may refresh index metadata on failure while preserving staged entries.
+Post-commit hook behavior follows Git, which runs it after updating HEAD.
+The message field is single-line. Interactive signers need their own prompt
+or agent because Git runs without terminal input.
+
+Working hunk actions compare the displayed ranges and bytes with a fresh
+zero-context Git patch. The separate staged-hunk mode shows the actual
+HEAD-to-index patch even if the working editor has diverged. Unstage checks
+that patch again. Git checks and applies the selected hunk through
+`git apply --cached`, using reverse application for unstage. A selected hunk's
+output coordinates are relative to its input side, so earlier unselected
+hunks cannot move it. File and hunk index writes hold Git's index lock from
+validation through publication. The runner uses a private index copy and
+publishes it only if the operation succeeds and other entries stay unchanged.
+Status, comparisons and actions use the native worktree index. A gitoxide-only
+index override does not redirect the workbench. File and hunk index writes
+refuse symlinked indexes and file or directory collisions that would affect
+other paths. A post-index-change hook runs against the published worktree
+index. Clean filters and these hook notifications can run to completion
+while the IDE streams their diagnostics to Output. Ordinary IDE shutdown
+waits for active Git work to release its lock.
+File mode changes are handled by whole-file actions. When Git's normalized patch
+differs from the working review, stage or discard the whole file if
+appropriate. Patches are limited to 4 MiB and patch commands require UTF-8
+paths. Files without text hunks use whole-file actions.
+
+Discard snapshots the unstaged patch before offering consent and compares
+it again before reversing it on disk. The dialog names the affected file
+or hunk. Untracked file discard removes the file after confirmation.
+A whole-file discard can restore a regular file that was replaced by a
+symlink. Conflicted paths and directory or submodule discards are outside
+this flow.
+The platform checks open editing sessions and pending saves before discarding
+and keeps matching editor buffers read-only until the action finishes.
+A file reservation also blocks IDE saves while Git checks the patch preimage. External processes can still write working files.
+An editor draft remains in its session and never participates in a Git write.
+The Changes field and action result flag unsaved text in the target worktree,
+including open hard links to tracked files elsewhere on disk, even when
+those files have no Changes row. If a status scan is incomplete, the warning
+also includes external drafts whose relationship to the worktree is unknown.
+After a write attempt the worker refreshes both status and the open comparison.
 
 ## Modules and contributions
 

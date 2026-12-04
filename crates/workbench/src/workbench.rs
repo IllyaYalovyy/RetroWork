@@ -756,6 +756,20 @@ impl Workbench {
                     &state,
                     window,
                     move |this, input, event: &InputEvent, window, cx| {
+                        let target = ViewTarget::View(id.clone());
+                        if matches!(event, InputEvent::Change)
+                            && this
+                                .submitted_inputs
+                                .get(&id)
+                                .is_some_and(|field| !field.model.actions.is_empty())
+                        {
+                            this.view_event(
+                                &target,
+                                ViewEvent::InputEdited(input.read(cx).value().to_string()),
+                                window,
+                                cx,
+                            );
+                        }
                         if matches!(
                             event,
                             InputEvent::PressEnter {

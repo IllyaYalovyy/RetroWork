@@ -1053,6 +1053,28 @@ pub fn capture_with_cancel(
     timeout: Duration,
     cancellation: &Cancellation,
 ) -> Result<Captured, String> {
+    let captured = capture_bytes(spec, max_bytes, timeout, cancellation)?;
+    Ok(Captured {
+        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+        outcome: captured.outcome,
+    })
+}
+
+/// Process output retained byte for byte, including invalid UTF-8 and trailing newlines.
+pub struct CapturedBytes {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub outcome: TaskOutcome,
+}
+
+/// Captures bytes using the same limits and cleanup as [`capture_with_cancel`].
+pub fn capture_bytes(
+    spec: &ProcessSpec,
+    max_bytes: usize,
+    timeout: Duration,
+    cancellation: &Cancellation,
+) -> Result<CapturedBytes, String> {
     if cancellation.is_cancelled() {
         return Err("capture cancelled".into());
     }
@@ -1135,9 +1157,8 @@ pub fn capture_with_cancel(
         }
     }
     group.finish();
-    let [stdout, stderr] =
-        collected.map(|bytes| String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned());
-    Ok(Captured {
+    let [stdout, stderr] = collected.map(Option::unwrap_or_default);
+    Ok(CapturedBytes {
         stdout,
         stderr,
         outcome: outcome(exit.expect("the loop waits for the exit"), false),

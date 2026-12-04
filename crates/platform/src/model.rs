@@ -142,6 +142,18 @@ pub struct InputModel {
     /// values such as secrets do not stay visible. A refused submission
     /// keeps the text for correcting it.
     pub clear_on_submit: bool,
+    /// Buttons that submit the current draft with a distinct action.
+    pub actions: Vec<InputAction>,
+    /// Optional target shown even when the field contains a draft.
+    pub caption: Option<String>,
+}
+
+/// A named submission button beside a view input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputAction {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub enabled: bool,
 }
 
 impl TreeModel {
@@ -203,8 +215,8 @@ pub struct TextLine {
 
 /// Content of a read-only text view, such as the Output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TextModel {
-    pub lines: Rc<Vec<TextLine>>,
+pub struct TextModel<Lines = Rc<Vec<TextLine>>> {
+    pub lines: Lines,
     pub empty_hint: String,
     /// A line shown above the text that does not scroll, such as the state
     /// of a running task.
@@ -225,6 +237,8 @@ pub struct ComparisonModel {
     pub base_changes: Arc<[(usize, usize)]>,
     /// When navigation requests a reveal, its sequence and one-based base line.
     pub reveal: Option<(u64, usize)>,
+    /// A read-only snapshot displayed in place of the working editor during review.
+    pub snapshot: Option<TextModel<Arc<Vec<TextLine>>>>,
 }
 
 /// Initial text, optional editing session and navigation for a source document.
@@ -370,6 +384,10 @@ pub enum ViewEvent {
     FilterChanged(String),
     /// Enter was pressed in the view's input field, with this text.
     InputSubmitted(String),
+    /// The draft changed in an input that offers submission buttons.
+    InputEdited(String),
+    /// A button beside the view input was pressed with the current draft.
+    InputAction { action: String, text: String },
 }
 
 /// Why a document cannot close. Only unsaved edits permit explicit discard.

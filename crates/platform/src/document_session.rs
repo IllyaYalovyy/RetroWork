@@ -147,13 +147,14 @@ struct State {
     external: Option<ExternalChange>,
     dirty: bool,
     removed_by_edit: bool,
+    edit_protection: Weak<()>,
     /// The digest of the saved text recovered edits started from, while the
     /// file has other text. Kept until reload or a successful save resolves it.
     stale_baseline: Option<String>,
     /// The recovered text this session installed or found already saved.
     accepted: Option<RecoveredText>,
     revision: u64,
-    /// Counts [`DocumentSession::replace`] calls that changed the text.
+    /// Identifies replacements the editor has yet to apply.
     replacements: u64,
     /// The text of the latest replacement until the next edit or reload: the
     /// editor reports it back as an edit, which is not one.
@@ -286,6 +287,7 @@ impl DocumentSession {
             external: None,
             dirty: false,
             removed_by_edit: false,
+            edit_protection: Weak::new(),
             stale_baseline: None,
             accepted: None,
             revision: 0,
@@ -340,6 +342,9 @@ impl DocumentSession {
     /// differs from the recovered edits' baseline, the document reports a disk
     /// conflict and refuses Save until it is reloaded or saved under a new name.
     pub fn recover(&self, recovered: &RecoveredText) -> Result<RecoveryOutcome, String> {
+        if self.edits_protected() {
+            return Err("A file update is in progress".into());
+        }
         let status = self.status();
         if status.saving {
             return Err("A save is still running".into());
@@ -559,6 +564,22 @@ impl DocumentSession {
         self.0.borrow().path.clone()
     }
 
+    /// Holds this clean document read-only while a worker updates the backing file.
+    /// The caller keeps the lease alive until it has finished the update.
+    pub fn protect_edits(&self, lease: &Arc<()>) -> Result<(), String> {
+        let status = self.status();
+        if status.dirty || status.saving || self.edits_protected() {
+            return Err("The document has unsaved edits or another update in progress".into());
+        }
+        self.0.borrow_mut().edit_protection = Arc::downgrade(lease);
+        Ok(())
+    }
+
+    /// Whether an in-flight file update has temporarily made this buffer read-only.
+    pub fn edits_protected(&self) -> bool {
+        self.0.borrow().edit_protection.strong_count() != 0
+    }
+
     /// Accepts the editor's exact post-edit snapshot, including undo and redo.
     /// The editor's report of the text that a [`Self::replace`] just put in
     /// is not another edit and changes nothing.
@@ -576,6 +597,15 @@ impl DocumentSession {
     fn edit_text(&self, text: Rope, edits: &[SourceEdit]) {
         let mut state = self.0.borrow_mut();
         if state.echo.take().is_some_and(|echo| echo == text) {
+            return;
+        }
+        if state.edit_protection.strong_count() != 0 {
+            if state.current != text {
+                // A widget can report an edit just before it paints read-only.
+                state.replacements += 1;
+                state.echo = Some(state.current.clone());
+                state.replacement_cursor = Some(state.cursor);
+            }
             return;
         }
         state.revision = state
@@ -649,6 +679,9 @@ impl DocumentSession {
         text: Rope,
         cursor: Option<TextPoint>,
     ) -> Result<(), String> {
+        if self.edits_protected() {
+            return Err("A file update is in progress".into());
+        }
         if self.revision() != revision {
             return Err("The document changed".into());
         }
@@ -667,8 +700,7 @@ impl DocumentSession {
         self.0.borrow().replacement_cursor
     }
 
-    /// How many times [`Self::replace`] changed the text. Editors compare it
-    /// with the count they last applied.
+    /// The serial of the latest editor synchronization. Editors apply it once.
     pub fn replacements(&self) -> u64 {
         self.0.borrow().replacements
     }

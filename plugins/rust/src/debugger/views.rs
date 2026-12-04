@@ -308,6 +308,8 @@ fn input(revision: u64, placeholder: &str) -> InputModel {
         initial_text: String::new(),
         placeholder: placeholder.into(),
         clear_on_submit: true,
+        actions: Vec::new(),
+        caption: None,
     }
 }
 

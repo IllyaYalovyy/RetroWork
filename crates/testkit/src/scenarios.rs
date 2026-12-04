@@ -22,8 +22,9 @@ pub use everyday::{
     apply_everyday_rename, expect_everyday_rename_unapplied, prepare_everyday_rename,
 };
 pub use git::{
-    DROPPED_GIT_CHANGES, DROPPED_GIT_REVIEW, GIT_REVIEW, next_git_change, open_git_changes,
-    prepare_git_review, seed_git,
+    DROPPED_GIT_CHANGES, DROPPED_GIT_COMMIT, DROPPED_GIT_REVIEW, GIT_REVIEW, click_git_commit,
+    expect_git_commit_undelivered, next_git_change, open_git_changes, prepare_git_commit,
+    prepare_git_review, review_git_changes, seed_git,
 };
 
 /// One user workflow.

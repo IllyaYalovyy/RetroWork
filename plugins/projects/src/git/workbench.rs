@@ -1,5 +1,6 @@
 //! Publishes Git snapshots through existing project, view and document contributions.
 
+mod actions;
 mod comparison;
 
 use std::{
@@ -70,6 +71,19 @@ impl Repositories {
             }
         }
         result
+    }
+
+    /// Returns no identities when the scan could not rule out more aliases.
+    fn linked_files(
+        &self,
+        root: &Path,
+    ) -> Option<Arc<[retrowork_platform::document_file::FileIdentity]>> {
+        self.worktrees
+            .get(root)?
+            .as_ref()
+            .ok()
+            .filter(|status| !status.limited)
+            .map(|status| status.linked_files.clone())
     }
 
     fn status_for_project(&self, project: &Path) -> Option<Result<&Status, &str>> {
@@ -163,6 +177,7 @@ pub(crate) struct Git {
     source: RefCell<Option<Source>>,
     source_error: RefCell<Option<String>>,
     review: RefCell<ReviewState>,
+    actions: actions::Actions,
 }
 
 impl Git {
@@ -180,8 +195,10 @@ impl Git {
             source: RefCell::default(),
             source_error: RefCell::default(),
             review: RefCell::default(),
+            actions: actions::Actions::new(cx.inbox().clone()),
         });
         cx.provide(git.clone())?;
+        cx.manage(git.clone());
         cx.observe_documents(git.clone());
         let status = git.clone();
         cx.status_item(move |_| status.status_text());
@@ -206,6 +223,7 @@ impl Git {
         )?;
         cx.key_binding("ctrl-alt-g", CommandId::literal(COMMAND), None)?;
         git.contribute_review(cx)?;
+        git.contribute_actions(cx)?;
         Ok(git)
     }
 
@@ -479,11 +497,14 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
                 )
             };
             let result = cached.compare(target, working);
+            let patch = key
+                .staged_patch
+                .then(|| crate::git::mutation::diff(target, true));
             let key = key.clone();
             if inbox
                 .post_blocking(Box::new(move |cx| {
                     if let Some(git) = cx.services.get::<Git>() {
-                        git.publish_review(key, result, cx);
+                        git.publish_review(key, result, patch, cx);
                     }
                 }))
                 .is_err()
@@ -543,6 +564,7 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
                         if let Some(git) = cx.services.get::<Git>()
                             && git.request.lock().expect("Git request").projects == projects
                         {
+                            git.retain_commit_drafts(&fresh);
                             *git.repositories.borrow_mut() = fresh;
                         }
                     }))
@@ -557,7 +579,7 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
 }
 
 impl ViewProvider for Git {
-    fn content(&self, _: &Shell) -> ViewContent {
+    fn content(&self, shell: &Shell) -> ViewContent {
         let repos = self.repositories.borrow();
         let selection = self.selection.borrow();
         let folder = |id: String, label: String, children| TreeNode {
@@ -630,7 +652,7 @@ impl ViewProvider for Git {
         ViewContent::Tree(TreeModel {
             roots,
             selected: selection.selected.clone(),
-            input: None,
+            input: self.commit_input(shell),
             empty_hint: "Open a project inside a Git worktree.".into(),
         })
     }
@@ -641,6 +663,17 @@ impl ViewProvider for Git {
                 self.open_review(id, None, cx)?;
             }
             return Ok(());
+        }
+        match event {
+            ViewEvent::InputEdited(text) => {
+                self.edit_commit_message(text);
+                return Ok(());
+            }
+            ViewEvent::InputSubmitted(text) => return self.commit(false, &text, cx),
+            ViewEvent::InputAction { action, text } if action == "commit" || action == "amend" => {
+                return self.commit(action == "amend", &text, cx);
+            }
+            _ => {}
         }
         let mut selection = self.selection.borrow_mut();
         match event {
@@ -787,6 +820,622 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn await_git(platform: &mut Platform, mut ready: impl FnMut(&Platform) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready(platform) {
+            platform.pump();
+            assert!(
+                Instant::now() < deadline,
+                "Git status: {}",
+                platform.shell().status()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open_session(
+        platform: &mut Platform,
+        path: &Path,
+    ) -> (
+        DocumentId,
+        retrowork_platform::document_session::DocumentSession,
+    ) {
+        retrowork_editor::open_source_file(platform.shell_mut(), path);
+        platform
+            .execute(
+                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
+                None,
+            )
+            .unwrap();
+        await_git(platform, |platform| {
+            platform
+                .shell()
+                .active_document()
+                .and_then(|document| document.provider.session())
+                .is_some()
+        });
+        let document = platform.shell().active_document().unwrap();
+        (document.id, document.provider.session().unwrap())
+    }
+
+    fn select_file(platform: &mut Platform, root: &Path, group: &str, path: &Path) {
+        let service = platform.services().get::<Git>().unwrap();
+        *service.repositories.borrow_mut() = Arc::new(Repositories::read(&[root.to_owned()]));
+        platform
+            .view_event(
+                &ViewTarget::View(ViewId::literal(VIEW)),
+                ViewEvent::TreeSelect(change_row_id(group, &navigation::file_id(root), path)),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn confirmed_discard_keeps_the_editor_read_only_until_completion_and_allows_retry() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let relative = Path::new("note.txt");
+        let path = root.join(relative);
+        init(&root);
+        fs::write(&path, "saved\n").unwrap();
+        git(&root, &["add", "."]);
+        fs::write(&path, "changed\n").unwrap();
+        let mut platform = platform();
+        let (document, session) = open_session(&mut platform, &path);
+
+        let ask = |platform: &mut Platform| {
+            select_file(platform, &root, "Unstaged", relative);
+            platform
+                .execute(&CommandId::literal("git.discard-file"), None)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                platform.pump();
+                if let Some(question) = platform.shell_mut().take_confirmation() {
+                    assert!(question.question().detail.contains("note.txt"));
+                    return question;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "discard confirmation never opened"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let attempt_edit = |platform: &mut Platform| {
+            let original = session.text();
+            let draft = ropey::Rope::from("typed during discard\n");
+            assert!(session.edits_protected());
+            platform
+                .source_edits(
+                    document,
+                    &[retrowork_platform::document_session::SourceEdit {
+                        old_range: 0..original.len(),
+                        new_end: draft.len(),
+                        text: draft,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(session.text(), original);
+            assert!(!session.status().dirty);
+            assert!(
+                session
+                    .replace(session.revision(), "tool edit".into(), None)
+                    .is_err()
+            );
+        };
+
+        let first = ask(&mut platform);
+        fs::write(&path, "external\n").unwrap();
+        platform.answer_confirmation(&first, true);
+        attempt_edit(&mut platform);
+        await_git(&mut platform, |platform| {
+            platform
+                .shell()
+                .output()
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("no longer matches"))
+        });
+        assert!(!session.edits_protected());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external\n");
+        await_git(&mut platform, |platform| {
+            platform.document_content(document);
+            session.text() == "external\n"
+        });
+
+        let retry = ask(&mut platform);
+        platform.answer_confirmation(&retry, true);
+        attempt_edit(&mut platform);
+        await_git(&mut platform, |platform| {
+            platform.document_content(document);
+            !session.edits_protected() && session.text() == "saved\n"
+        });
+        assert_eq!(fs::read_to_string(&path).unwrap(), "saved\n");
+        session.edit("new draft\n".into());
+        assert!(session.status().dirty);
+    }
+
+    #[test]
+    fn discard_refuses_a_changed_submodule_before_confirmation() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let remote = dir.path().join("remote");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&remote).unwrap();
+        init(&remote);
+        fs::write(remote.join("file"), "base\n").unwrap();
+        git(&remote, &["add", "."]);
+        git(&remote, &["commit", "-m", "Base"]);
+        init(&root);
+        git(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                remote.to_str().unwrap(),
+                "module",
+            ],
+        );
+        let module = root.join("module");
+        fs::write(module.join("file"), "next\n").unwrap();
+        git(&module, &["commit", "-am", "Next"]);
+        let mut platform = platform();
+        select_file(&mut platform, &root, "Unstaged", Path::new("module"));
+        let error = platform
+            .execute(&CommandId::literal("git.discard-file"), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("directory or submodule"));
+        assert!(platform.shell_mut().take_confirmation().is_none());
+    }
+
+    #[test]
+    fn staging_and_commit_warn_about_an_unsaved_hard_link_outside_the_worktree() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let root = parent.join("repo");
+        fs::create_dir(&root).unwrap();
+        let relative = Path::new("note.txt");
+        let path = root.join(relative);
+        let alias = parent.join("alias.txt");
+        init(&root);
+        git(&root, &["config", "user.name", "Fixture"]);
+        git(&root, &["config", "user.email", "fixture@example.invalid"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        git(&root, &["config", "core.hooksPath", ".git/hooks"]);
+        fs::write(&path, "base\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "Base"]);
+        fs::write(&path, "saved change\n").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+
+        let mut platform = platform();
+        let (_, session) = open_session(&mut platform, &alias);
+        session.edit("unsaved draft\n".into());
+        select_file(&mut platform, &root, "Unstaged", relative);
+        let view = ViewId::literal(VIEW);
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+            panic!("expected Changes tree")
+        };
+        assert!(
+            tree.input
+                .unwrap()
+                .caption
+                .unwrap()
+                .contains("Unsaved text excluded")
+        );
+
+        platform
+            .execute(&CommandId::literal("git.stage-file"), None)
+            .unwrap();
+        await_git(&mut platform, |platform| {
+            platform.shell().status().starts_with("Staged file.")
+        });
+        assert!(platform.shell().status().contains("alias.txt"));
+        select_file(&mut platform, &root, "Staged", relative);
+        platform.view_content(&view).unwrap();
+        platform
+            .view_event(
+                &ViewTarget::View(view),
+                ViewEvent::InputSubmitted("Saved snapshot".into()),
+            )
+            .unwrap();
+        await_git(&mut platform, |platform| {
+            platform.shell().status().starts_with("Created commit.")
+        });
+        assert!(platform.shell().status().contains("alias.txt"));
+        let saved = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["show", "HEAD:note.txt"])
+            .output()
+            .unwrap();
+        assert!(saved.status.success());
+        assert_eq!(saved.stdout, b"saved change\n");
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "saved change\n");
+        assert_eq!(session.text(), "unsaved draft\n");
+
+        // The repository path has no status row after commit, but the external
+        // alias still contains unsaved text that a message-only amend excludes.
+        let status = repository::tests::snapshot(&root);
+        assert!(!status.files.contains_key(relative));
+        select_file(&mut platform, &root, "Staged", relative);
+        let view = ViewId::literal(VIEW);
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+            panic!("expected Changes tree");
+        };
+        assert!(
+            tree.input
+                .unwrap()
+                .caption
+                .unwrap()
+                .contains("Unsaved text excluded")
+        );
+        platform
+            .view_event(
+                &ViewTarget::View(view),
+                ViewEvent::InputAction {
+                    action: "amend".into(),
+                    text: "Amended message".into(),
+                },
+            )
+            .unwrap();
+        await_git(&mut platform, |platform| {
+            platform.shell().status().starts_with("Amended commit.")
+        });
+        assert!(platform.shell().status().contains("alias.txt"));
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "saved change\n");
+        assert_eq!(session.text(), "unsaved draft\n");
+    }
+
+    #[test]
+    fn configured_index_hook_runs_once_after_publication_and_streams_diagnostics() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init(&root);
+        let relative = Path::new("note.txt");
+        fs::write(root.join(relative), "base\n").unwrap();
+        git(&root, &["add", "."]);
+        fs::write(root.join(relative), "published\n").unwrap();
+        git(&root, &["config", "core.hooksPath", ".git/hooks"]);
+        fs::write(root.join(".git/observer.sh"),
+            "unset GIT_INDEX_FILE\ngit show :note.txt >> .git/observed\nprintf 'hook started\\n' >&2\nsleep 11\nprintf 'hook finished\\n' >&2\n").unwrap();
+        git(
+            &root,
+            &["config", "hook.observer.event", "post-index-change"],
+        );
+        git(
+            &root,
+            &["config", "hook.observer.command", "sh .git/observer.sh"],
+        );
+
+        let mut platform = platform();
+        select_file(&mut platform, &root, "Unstaged", relative);
+        platform
+            .execute(&CommandId::literal("git.stage-file"), None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !platform.shell().status().starts_with("Staged file") {
+            platform.pump();
+            assert!(
+                Instant::now() < deadline,
+                "Git status: {}",
+                platform.shell().status()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            fs::read(root.join(".git/observed")).unwrap(),
+            b"published\n"
+        );
+        let output = platform.shell().output().lines();
+        assert!(output.iter().any(|line| line.text == "hook started"));
+        assert!(output.iter().any(|line| line.text == "hook finished"));
+    }
+
+    #[test]
+    fn limited_status_amend_warns_about_an_unsaved_external_alias() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let root = parent.join("repo");
+        fs::create_dir(&root).unwrap();
+        init(&root);
+        git(&root, &["config", "user.name", "Fixture"]);
+        git(&root, &["config", "user.email", "fixture@example.invalid"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        git(&root, &["config", "core.hooksPath", ".git/hooks"]);
+        let relative = Path::new("note.txt");
+        let path = root.join(relative);
+        let alias = parent.join("alias.txt");
+        fs::write(&path, "saved\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "Base"]);
+        git(&root, &["update-index", "--split-index"]);
+        assert!(repository::tests::snapshot(&root).limited);
+        fs::hard_link(&path, &alias).unwrap();
+
+        let mut platform = platform();
+        let (_, session) = open_session(&mut platform, &alias);
+        session.edit("unsaved alias draft\n".into());
+        select_file(&mut platform, &root, "Staged", relative);
+        let view = ViewId::literal(VIEW);
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+            panic!("expected Changes tree");
+        };
+        assert!(
+            tree.input
+                .unwrap()
+                .caption
+                .unwrap()
+                .contains("Unsaved text excluded")
+        );
+        platform
+            .view_event(
+                &ViewTarget::View(view),
+                ViewEvent::InputAction {
+                    action: "amend".into(),
+                    text: "Amended message".into(),
+                },
+            )
+            .unwrap();
+        await_git(&mut platform, |platform| {
+            platform.shell().status().starts_with("Amended commit.")
+        });
+        assert!(platform.shell().status().contains("alias.txt"));
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "saved\n");
+        assert_eq!(session.text(), "unsaved alias draft\n");
+    }
+
+    #[test]
+    fn gitoxide_index_override_does_not_change_the_displayed_or_committed_index() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init(&root);
+        git(&root, &["config", "user.name", "Fixture"]);
+        git(&root, &["config", "user.email", "fixture@example.invalid"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        git(&root, &["config", "core.hooksPath", ".git/hooks"]);
+        let path = root.join("note.txt");
+        fs::write(&path, "base\n").unwrap();
+        fs::write(root.join("other.txt"), "base\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "Base"]);
+        let alternate = root.join(".git/alternate-index");
+        fs::copy(root.join(".git/index"), &alternate).unwrap();
+        fs::write(root.join("other.txt"), "alternate only\n").unwrap();
+        let command = |args: &[&str], index: Option<&Path>| {
+            let mut git = std::process::Command::new("git");
+            git.current_dir(&root)
+                .env_remove("GIT_INDEX_FILE")
+                .args(args);
+            if let Some(index) = index {
+                git.env("GIT_INDEX_FILE", index);
+            }
+            let output = git.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        command(&["add", "other.txt"], Some(&alternate));
+        git(
+            &root,
+            &[
+                "config",
+                "gitoxide.core.indexFile",
+                alternate.to_str().unwrap(),
+            ],
+        );
+        let repo = gix::open(&root).unwrap();
+        assert_eq!(repo.index_path(), alternate);
+        fs::write(&path, "selected\n").unwrap();
+
+        let mut platform = platform();
+        let relative = Path::new("note.txt");
+        select_file(&mut platform, &root, "Unstaged", relative);
+        platform
+            .execute(&CommandId::literal("git.stage-file"), None)
+            .unwrap();
+        await_git(&mut platform, |platform| {
+            platform.shell().status().starts_with("Staged file")
+        });
+        assert_eq!(command(&["show", ":note.txt"], None), b"selected\n");
+        assert_eq!(command(&["show", ":note.txt"], Some(&alternate)), b"base\n");
+
+        fs::write(&path, "unstaged\n").unwrap();
+        select_file(&mut platform, &root, "Unstaged", relative);
+        platform
+            .execute(&CommandId::literal("git.discard-file"), None)
+            .unwrap();
+        let mut question = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while question.is_none() && Instant::now() < deadline {
+            platform.pump();
+            question = platform.shell_mut().take_confirmation();
+            thread::sleep(Duration::from_millis(5));
+        }
+        platform.answer_confirmation(&question.expect("discard confirmation"), true);
+        await_git(&mut platform, |platform| {
+            platform.shell().status().starts_with("Discarded file")
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"selected\n");
+
+        select_file(&mut platform, &root, "Staged", relative);
+        let view = ViewId::literal(VIEW);
+        platform.view_content(&view).unwrap();
+        platform
+            .view_event(
+                &ViewTarget::View(view),
+                ViewEvent::InputSubmitted("Selected only".into()),
+            )
+            .unwrap();
+        await_git(&mut platform, |platform| {
+            platform.shell().status().starts_with("Created commit")
+        });
+        assert_eq!(command(&["show", "HEAD:note.txt"], None), b"selected\n");
+        assert_eq!(command(&["show", "HEAD:other.txt"], None), b"base\n");
+        assert_eq!(
+            command(&["show", ":other.txt"], Some(&alternate)),
+            b"alternate only\n"
+        );
+    }
+
+    #[test]
+    fn ordinary_shutdown_waits_for_a_staging_filter_and_releases_the_real_index() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init(&root);
+        fs::write(root.join("note.txt"), "staged on exit\n").unwrap();
+        let mut platform = platform();
+        select_file(&mut platform, &root, "Unstaged", Path::new("note.txt"));
+        fs::write(root.join(".gitattributes"), "note.txt filter=pause\n").unwrap();
+        fs::write(root.join(".git/filter.sh"),
+            "touch .git/filter-running\nn=0\nwhile test \"$n\" -lt 200; do\n  if test -e .git/release-filter; then cat; exit; fi\n  n=$((n + 1))\n  sleep .02\ndone\nexit 1\n").unwrap();
+        git(
+            &root,
+            &["config", "filter.pause.clean", "sh .git/filter.sh"],
+        );
+        git(&root, &["config", "filter.pause.required", "true"]);
+        platform
+            .execute(&CommandId::literal("git.stage-file"), None)
+            .unwrap();
+        await_git(&mut platform, |_| {
+            root.join(".git/filter-running").is_file()
+        });
+        let lock = root.join(".git/index.lock");
+        assert!(lock.is_file());
+        let shutdown = platform
+            .begin_shutdown()
+            .expect("in-flight worker is registered");
+        let waiter = thread::spawn(move || shutdown.shutdown(Duration::from_secs(1)));
+        assert!(!waiter.is_finished());
+        fs::write(root.join(".git/release-filter"), "").unwrap();
+        waiter.join().unwrap().unwrap();
+        assert!(!lock.exists());
+        fs::write(root.join("after.txt"), "next write\n").unwrap();
+        git(&root, &["add", "after.txt"]);
+        let names = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["ls-files"])
+            .output()
+            .unwrap();
+        assert_eq!(names.stdout, b"after.txt\nnote.txt\n");
+    }
+
+    #[test]
+    fn signing_failure_preserves_head_index_and_draft_for_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        init(&root);
+        git(&root, &["config", "core.hooksPath", ".git/hooks"]);
+        git(&root, &["config", "user.name", "Fixture"]);
+        git(&root, &["config", "user.email", "fixture@example.invalid"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        let path = root.join("source.txt");
+        std::fs::write(&path, "base\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "Base"]);
+        let history = root.join(".git/logs/HEAD");
+        let before = std::fs::read_to_string(&history).unwrap();
+        std::fs::write(&path, "staged\n").unwrap();
+        git(&root, &["add", "source.txt"]);
+        let git_read = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let staged = git_read(&["ls-files", "--stage"]);
+        std::fs::write(&path, "working\n").unwrap();
+        let signer = root.join(".git/sign");
+        std::fs::write(
+            &signer,
+            "#!/bin/sh\necho 'fixture signer rejected the key' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        git(&root, &["config", "gpg.program", signer.to_str().unwrap()]);
+        git(&root, &["config", "gpg.format", "openpgp"]);
+        git(&root, &["config", "commit.gpgsign", "true"]);
+
+        let mut platform = platform();
+        let service = platform.services().get::<Git>().unwrap();
+        *service.repositories.borrow_mut() =
+            Arc::new(Repositories::read(std::slice::from_ref(&root)));
+        let view = ViewId::literal(VIEW);
+        let row = staged_row(&platform, &root, Path::new("source.txt"));
+        platform
+            .view_event(&ViewTarget::View(view.clone()), ViewEvent::TreeSelect(row))
+            .unwrap();
+        platform.view_content(&view).unwrap();
+        let submit = |platform: &mut Platform| {
+            platform
+                .view_event(
+                    &ViewTarget::View(view.clone()),
+                    ViewEvent::InputAction {
+                        action: "commit".into(),
+                        text: "Keep staged snapshot".into(),
+                    },
+                )
+                .unwrap();
+        };
+        let wait = |platform: &mut Platform, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !platform.shell().status().contains(expected) {
+                platform.pump();
+                assert!(
+                    Instant::now() < deadline,
+                    "Git status: {}",
+                    platform.shell().status()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        submit(&mut platform);
+        wait(&mut platform, "Git commit failed");
+        assert!(
+            platform
+                .shell()
+                .output()
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("fixture signer rejected the key"))
+        );
+        assert_eq!(std::fs::read_to_string(&history).unwrap(), before);
+        assert_eq!(git_read(&["ls-files", "--stage"]), staged);
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+            panic!("expected Changes tree")
+        };
+        assert_eq!(tree.input.unwrap().initial_text, "Keep staged snapshot");
+
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        submit(&mut platform);
+        wait(&mut platform, "Created commit");
+        assert!(
+            std::fs::read_to_string(history)
+                .unwrap()
+                .contains("commit: Keep staged snapshot")
+        );
+        assert_eq!(git_read(&["show", "HEAD:source.txt"]), b"staged\n");
+        assert_eq!(std::fs::read(path).unwrap(), b"working\n");
     }
 
     #[test]

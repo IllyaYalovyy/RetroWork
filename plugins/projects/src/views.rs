@@ -178,7 +178,9 @@ impl TreeView {
             | ViewEvent::Jump(_)
             | ViewEvent::Native(_)
             | ViewEvent::RowSelect(_)
-            | ViewEvent::FilterChanged(_) => Ok(()),
+            | ViewEvent::FilterChanged(_)
+            | ViewEvent::InputEdited(_)
+            | ViewEvent::InputAction { .. } => Ok(()),
         }
     }
 }

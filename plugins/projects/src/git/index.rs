@@ -21,11 +21,16 @@ pub(super) fn invalid_index(reason: &'static str) -> gix::Error {
     gix::Error::from_error(io::Error::new(io::ErrorKind::InvalidData, reason))
 }
 
+/// The native worktree index, independent of gitoxide's private override.
+pub(super) fn native_path(repo: &gix::Repository) -> std::path::PathBuf {
+    repo.git_dir().join("index")
+}
+
 /// Reads one bounded snapshot from a single descriptor. The bytes inspected
 /// here are the same ones gix decodes, even if Git replaces the index meanwhile.
 pub(super) fn read(repo: &gix::Repository, stop: &AtomicBool) -> gix::Result<State> {
     let kind = repo.object_hash();
-    let file = match File::open(repo.index_path()) {
+    let file = match File::open(native_path(repo)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(State::new(kind)),
         Err(error) => return Err(gix::Error::from_error(error)),

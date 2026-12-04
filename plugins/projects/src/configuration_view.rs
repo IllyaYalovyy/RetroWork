@@ -920,6 +920,8 @@ impl ViewProvider for ConfigurationsView {
                 placeholder: "Select a name, value or New item, type, press Enter".into(),
                 // Values of this machine may be secrets.
                 clear_on_submit: true,
+                actions: Vec::new(),
+                caption: None,
             }),
         })
     }

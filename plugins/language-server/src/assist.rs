@@ -1300,6 +1300,8 @@ impl ViewProvider for AssistView {
                 initial_text: String::new(),
                 placeholder: "New name for Rename Symbol, then press Enter".into(),
                 clear_on_submit: false,
+                actions: Vec::new(),
+            caption: None,
             }),
         })
     }

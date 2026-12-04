@@ -19,9 +19,31 @@ existing tree, status item, gutter and inbox contributions. The worker receives
 a Ropey snapshot from the editing session and converts it to text off the UI
 thread.
 
-Git is a test prerequisite. Fixture setup uses the installed CLI to create
+Git is a runtime and test prerequisite. Fixture setup uses the installed CLI to create
 commits, linked worktrees and conflicts independently of the reader being
 tested. The standard prerequisite script reports a missing executable.
+
+## Git writes
+
+Use the native Git executable (2.56 on the development host) through the
+platform task runner. Git owns repository writes, index locking, attributes,
+identity, hooks and signing. Gix remains the read-side library. Reusing the
+CLI keeps the user's command-line configuration and avoids maintaining a
+second Git implementation or invoking write-side hooks ourselves. Use
+`git apply --cached` for selected index hunks and Git's reverse patch
+application for confirmed working-tree discards. To keep patch validation
+and single-path changes atomic, hold Git's real index lock and let native
+Git write a bounded private copy before publishing it. Use the platform's
+shutdown cleanup to wait for the worker. Use Git 2.56's configured hooks to
+record post-index-change arguments through the system shell without running
+an executable from the temporary directory. During the private write,
+suppress the user's hooks for that event. After publication, Git runs the
+original hook set with the recorded arguments. Filter execution and hook
+notifications stream diagnostics through the task runner and run without
+the deadline used for bounded read queries.
+Reuse the workspace's existing tempfile library for private patches,
+path lists, indexes and commit messages. The runner's byte
+capture preserves binary patches and exact line endings.
 
 ## Editable change review
 

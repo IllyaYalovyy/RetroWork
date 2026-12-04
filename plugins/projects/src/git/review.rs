@@ -77,6 +77,7 @@ impl Base {
             message: target.summary(),
             base_patch: self.patch.clone(),
             base_changes: Arc::from([]),
+            snapshot: None,
             reveal: None,
         };
         let result = match (self.text.as_ref(), working) {
@@ -145,6 +146,7 @@ pub(super) struct Hunk {
     base_line: usize,
     after: Range<usize>,
     expected: String,
+    working: Range<usize>,
     replacement: String,
     pub line: usize,
     deletion_line: usize,
@@ -158,14 +160,14 @@ impl Hunk {
 
     /// Checks a one-based working line, including the anchor of a deletion.
     pub fn contains(&self, line: usize) -> bool {
-        (self.line..self.line + lines(&self.expected).count().max(1)).contains(&line)
+        (self.line..self.line + self.working.len().max(1)).contains(&line)
     }
 
     /// Pairs working lines with replaced base lines and marks excess deletions
     /// at the nearest surviving line.
     pub fn marks(&self) -> impl Iterator<Item = (usize, Kind)> {
         let old = self.before.len();
-        let new = lines(&self.expected).count();
+        let new = self.working.len();
         (0..new)
             .map(move |offset| {
                 (
@@ -178,6 +180,31 @@ impl Hunk {
                 )
             })
             .chain((old > new).then_some((self.deletion_line, Kind::Deleted)))
+    }
+
+    /// Encodes the exact zero-context range and bytes displayed by the editor.
+    pub fn patch(&self) -> String {
+        fn range(start: usize, count: usize) -> String {
+            match count {
+                0 => format!("{start},0"),
+                1 => (start + 1).to_string(),
+                _ => format!("{},{count}", start + 1),
+            }
+        }
+        let old = range(self.before.start as usize, self.before.len());
+        let new = range(self.working.start, self.working.len());
+        let mut patch = format!("@@ -{old} +{new} @@");
+        patch.push('\n');
+        for (marker, text) in [('-', &self.replacement), ('+', &self.expected)] {
+            for line in lines(text) {
+                patch.push(marker);
+                patch.push_str(line);
+                if !line.ends_with('\n') {
+                    patch.push_str("\n\\ No newline at end of file\n");
+                }
+            }
+        }
+        patch
     }
 
     /// A newer revision or a mismatching byte range requires a fresh result.
@@ -343,6 +370,7 @@ fn calculate(base: &str, working: &str) -> Result<(Vec<Hunk>, bool), &'static st
             base_line: (hunk.before.start as usize + 1).min((before.len() - 1).max(1)),
             before: hunk.before,
             expected: working[range.clone()].to_owned(),
+            working: hunk.after.start as usize..hunk.after.end as usize,
             after: range,
             replacement: replacement.to_owned(),
             line,

@@ -383,7 +383,7 @@ fn editable_git_review_through_project_view_and_editor(cx: &mut TestAppContext) 
     }
     let mut driver = Headless::launch(cx, platform);
     driver.files = Some(fixture.path().to_owned());
-    run(scenarios::GIT_REVIEW, &mut driver).unwrap();
+    scenarios::review_git_changes(&mut Ui::new(&mut driver)).unwrap();
 
     let output = std::process::Command::new("git")
         .current_dir(&root)

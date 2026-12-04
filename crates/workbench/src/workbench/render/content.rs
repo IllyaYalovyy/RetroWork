@@ -1,6 +1,7 @@
 //! Native and built-in view content.
 
 use super::*;
+use gpui::component::{Sizable as _, button::Button};
 use retrowork_platform::MenuContext;
 
 impl Workbench {
@@ -76,26 +77,81 @@ impl Workbench {
         let state = input.read(cx);
         let focused = state.focus_handle(cx).is_focused(window);
         let value = state.value().to_string();
+        let buttons = model.actions.iter().map(|action| {
+            let id = format!("{prefix}.input.{}", action.id);
+            let input = input.clone();
+            let target = target.clone();
+            let action = action.clone();
+            let button = Button::new(eid(id.clone()))
+                .label(action.label)
+                .small()
+                .disabled(!action.enabled)
+                .on_click(cx.listener({
+                    let id = id.clone();
+                    let action = action.id.to_owned();
+                    move |this, _: &ClickEvent, window, cx| {
+                        let text = input.read(cx).value().to_string();
+                        this.activated(&id);
+                        this.view_event(
+                            &target,
+                            ViewEvent::InputAction {
+                                action: action.clone(),
+                                text,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }));
+            div().relative().flex_none().child(button).child(
+                Probe::new(&id, Role::Button, action.label)
+                    .disabled_reason((!action.enabled).then(|| "Action unavailable".into()))
+                    .element(&self.frame),
+            )
+        });
         Some(
             div()
-                .relative()
                 .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
                 .px_2()
                 .py_1()
                 .bg(chrome())
                 .border_b_1()
                 .border_color(border_light())
-                .child(Input::new(&input).small())
-                .child(
-                    Probe::new(
-                        format!("{prefix}.input"),
-                        Role::TextField,
-                        model.placeholder.clone(),
+                .when_some(model.caption.clone(), |row, caption| {
+                    row.child(
+                        div()
+                            .relative()
+                            .max_w(gpui::relative(0.3))
+                            .truncate()
+                            .text_sm()
+                            .child(caption.clone())
+                            .child(
+                                Probe::new(format!("{prefix}.input.caption"), Role::Text, caption)
+                                    .element(&self.frame),
+                            ),
                     )
-                    .value(value)
-                    .focused(focused)
-                    .element(&self.frame),
-                ),
+                })
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&input).small())
+                        .child(
+                            Probe::new(
+                                format!("{prefix}.input"),
+                                Role::TextField,
+                                model.placeholder.clone(),
+                            )
+                            .value(value)
+                            .focused(focused)
+                            .element(&self.frame),
+                        ),
+                )
+                .children(buttons),
         )
     }
 
@@ -400,10 +456,12 @@ impl Workbench {
         self.lists.entry(prefix.to_owned()).or_default()
     }
 
-    fn render_text(
+    pub(in crate::workbench) fn render_text<
+        Lines: std::ops::Deref<Target = Vec<TextLine>> + Clone + 'static,
+    >(
         &mut self,
         prefix: String,
-        model: TextModel,
+        model: TextModel<Lines>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -464,10 +522,10 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn text_lines(
+    fn text_lines<Lines: std::ops::Deref<Target = Vec<TextLine>> + Clone + 'static>(
         &self,
         prefix: &str,
-        lines: Rc<Vec<TextLine>>,
+        lines: Lines,
         selected: Option<usize>,
         scroll: &UniformListScrollHandle,
         cx: &mut Context<Self>,
@@ -497,7 +555,7 @@ impl Workbench {
                                 }
                             })
                             .tooltip({
-                                let lines = Rc::clone(&lines);
+                                let lines = lines.clone();
                                 let frame = this.frame.clone();
                                 let id = format!("{prefix}.line.{index}.tooltip");
                                 move |window, cx| {

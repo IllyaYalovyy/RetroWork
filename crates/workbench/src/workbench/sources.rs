@@ -224,7 +224,12 @@ impl Workbench {
             }
             editor.reveal = model.reveal;
         }
-        editor.bar.set_editable(model.editing.is_some());
+        let protected = model
+            .editing
+            .as_ref()
+            .is_some_and(|session| session.edits_protected());
+        let editable = model.editing.is_some() && !protected;
+        editor.bar.set_editable(editable);
         if let Some(session) = &model.editing {
             editor.show_replacement(session, window, cx);
             editor.show_diagnostics(session, cx);
@@ -291,7 +296,9 @@ impl Workbench {
         .join("\n");
         let save = model.editing.as_ref().map(|session| session.status());
         let save_label = save.as_ref().map_or("Read-only".to_owned(), |status| {
-            if status.saving {
+            if protected {
+                "File update in progress".to_owned()
+            } else if status.saving {
                 "Saving…".to_owned()
             } else if let Some(change) = &status.external {
                 change.to_string()
@@ -353,7 +360,7 @@ impl Workbench {
                                 }
                             })
                             .text_size(px(model.style.font_size as f32))
-                            .readonly(model.editing.is_none())
+                            .readonly(!editable)
                             .appearance(false)
                             .bordered(false)
                             .h(gpui::relative(1.)),

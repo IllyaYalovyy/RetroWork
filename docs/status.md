@@ -27,8 +27,18 @@ access.
   external staging, commits and checkouts. Binary and conflicted files and
   text over 1 MiB omit gutter marks. Status and the gutter report when a path
   requires an external clean filter. Files beneath collapsed sparse index
-  directories omit gutter marks and show the reason. Git access is read-only.
+  directories omit gutter marks and show the reason.
   See the limits in [Architecture](architecture.md#git-status).
+
+- The Changes context menu stages and unstages whole files. The comparison
+  can stage or discard a saved text hunk at the caret and unstage a selected
+  hunk in the read-only index patch. Status refreshes after each operation.
+  Discard confirms the named file or hunk and refuses dirty or saving buffers.
+- The Changes message field creates or amends a commit from the selected
+  worktree's index with native Git identity, hooks and signing. Commit and
+  staging leave editor drafts intact and warn when staged content may differ.
+  Failures are visible in Output. Commit messages use a single-line field.
+  The [Git architecture notes](architecture.md#git-writes) describe patch limits.
 
 - Run > Debug builds the selected Cargo binary or example with debug
   information after the same workspace save checks as Build, Run and Test.

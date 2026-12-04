@@ -84,6 +84,7 @@ pub(super) struct Status {
     pub(super) files: BTreeMap<PathBuf, FileStatus>,
     pub(super) limited: bool,
     pub(super) skipped_filters: usize,
+    pub(super) linked_files: std::sync::Arc<[retrowork_platform::document_file::FileIdentity]>,
 }
 
 /// Finds the nearest worktree, including a linked worktree's per-worktree index.
@@ -154,6 +155,7 @@ pub(super) fn status(repo: &gix::Repository) -> gix::Result<Status> {
         files: BTreeMap::new(),
         limited: false,
         skipped_filters: 0,
+        linked_files: Default::default(),
     };
     let stop = AtomicBool::new(false);
     let (done, wait) = mpsc::channel::<()>();
@@ -175,6 +177,7 @@ pub(super) fn status(repo: &gix::Repository) -> gix::Result<Status> {
         result.limited = true;
         result.files.clear();
         result.skipped_filters = 0;
+        result.linked_files = Default::default();
     } else {
         scan?;
     }
@@ -281,7 +284,31 @@ fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -
             options,
         )?;
     }
+    let root = repo.workdir().expect("discovered worktree");
+    let tracked = index
+        .entries()
+        .iter()
+        .map(|entry| path_from_git(entry.path(&index)));
+    let untracked = files
+        .iter()
+        .filter(|(_, status)| status.unstaged == Some(Kind::Untracked))
+        .map(|(path, _)| path.clone());
+    result.linked_files = tracked
+        .chain(untracked)
+        .take_while(|_| !stop.load(Ordering::Relaxed))
+        .filter_map(|path| hard_link_identity(&root.join(path)))
+        .collect();
     Ok(())
+}
+
+fn hard_link_identity(path: &Path) -> Option<retrowork_platform::document_file::FileIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = path.symlink_metadata().ok()?;
+    if metadata.is_file() && metadata.nlink() > 1 {
+        retrowork_platform::document_file::FileIdentity::at(path)
+    } else {
+        None
+    }
 }
 
 /// Checks the cost of expanding HEAD before gix builds its in-memory index.
