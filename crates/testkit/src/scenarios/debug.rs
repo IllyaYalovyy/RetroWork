@@ -4,6 +4,11 @@ use super::*;
 
 const FIXTURE: &str = "fixtures/debug-rust";
 const DEBUG_PATIENCE: Duration = Duration::from_secs(45);
+const STACK_ROWS: &str = "view.rust.debug.stack.row.";
+const VALUES: &str = "view.rust.debug.variables.node.";
+const WATCHES: &str = "view.rust.debug.watches";
+const CONSOLE: &str = "view.rust.debug.console";
+const BREAKPOINT: &str = "view.rust.debug.breakpoint-options";
 
 pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
     prepare_debug(ui)?;
@@ -75,6 +80,7 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
                 "saved in workbench:two words:from configuration",
             )?;
             ui.checkpoint("verified-breakpoint")?;
+            inspect_debug_stop(ui)?;
         }
 
         for (item, key, event, result, detail) in [
@@ -135,10 +141,14 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
             } else {
                 ui.expect_trace(mark, &[(result, detail)])?;
             }
+            if surface == "menu" && item == "into" {
+                switch_debug_frame(ui)?;
+            }
             if surface == "menu" && item == "over" {
                 ui.expect_text_contains("doc.gutter.4", "Current execution line")?;
                 ui.expect_text_contains("doc.position", "Ln 4, Col 1")?;
                 ui.checkpoint("stepped-over")?;
+                inspect_arguments_and_watch(ui)?;
             }
         }
     }
@@ -148,7 +158,235 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
             .find("toolbar.rust.debug.stop")
             .is_some_and(|node| node.disabled_reason.is_some())
     })?;
+    for panel in ["stack", "variables", "watches", "console"] {
+        select_panel_tab(ui, panel)?;
+        ui.expect_text_contains(
+            &format!("view.rust.debug.{panel}.empty"),
+            "No active debug session",
+        )?;
+    }
+    ui.click("menu.debug")?;
+    ui.expect_absent("menu.debug.breakpoint-options")?;
+    ui.press("escape")?;
     ui.checkpoint("debug-session-ended")
+}
+
+fn open_debug_panel(ui: &mut Ui<'_>, item: &str) -> Outcome {
+    ui.click("menu.debug")?;
+    ui.click(&format!("menu.debug.{item}"))
+}
+
+fn select_panel_tab(ui: &mut Ui<'_>, panel: &str) -> Outcome {
+    reach_dock_tab(ui, "bottom", &format!("dock.bottom.tab.rust.debug.{panel}")).map(drop)
+}
+
+fn debug_row(ui: &mut Ui<'_>, prefix: &str, text: &str) -> Outcome<String> {
+    let find = |snapshot: &UiSnapshot| {
+        snapshot
+            .nodes
+            .iter()
+            .find(|node| {
+                node.id.starts_with(prefix)
+                    && node.visible.is_some()
+                    && (node.label.contains(text)
+                        || node
+                            .value
+                            .as_deref()
+                            .is_some_and(|value| value.contains(text)))
+            })
+            .map(|node| node.id.clone())
+    };
+    let snapshot = ui.wait_for_up_to(
+        Duration::from_secs(15),
+        &format!("debug row containing {text:?}"),
+        |snapshot| find(snapshot).is_some(),
+    )?;
+    find(&snapshot).ok_or_else(|| format!("debug row disappeared: {text}"))
+}
+
+fn inspect_debug_stop(ui: &mut Ui<'_>) -> Outcome {
+    open_debug_panel(ui, "stack")?;
+    select_panel_tab(ui, "stack")?;
+    let worker = debug_row(ui, STACK_ROWS, "fixture-worker")?;
+    let main = debug_row(ui, STACK_ROWS, "Thread\tdebug-rust")?;
+    let deep = debug_row(ui, STACK_ROWS, "fixture-deep")?;
+    focus_stack_table(ui, &main)?;
+    select_thread_with_key(ui, "up", &deep)?;
+    ui.expect_text("view.rust.debug.stack.summary", "More frames omitted")?;
+    let mark = ui.trace_mark()?;
+    ui.press("end")?;
+    ui.expect_trace(
+        mark,
+        &[("ui.key_down", "end"), ("debug.location", "main.rs:")],
+    )?;
+    let last = format!("{STACK_ROWS}{}", 3 + 256 - 1);
+    ui.expect_selected(&last, true)?;
+    ui.expect_text_contains(&last, "park_worker")?;
+    ui.checkpoint("debug-stack-end")?;
+
+    select_thread_with_key(ui, "home", &main)?;
+    select_thread_with_key(ui, "down", &worker)?;
+    debug_row(ui, STACK_ROWS, "No source")?;
+    ui.checkpoint("debug-threads")?;
+    select_thread_with_key(ui, "down", &deep)?;
+    select_thread_with_key(ui, "up", &worker)?;
+    ui.click(&main)?;
+    debug_row(ui, STACK_ROWS, "main.rs:13")?;
+
+    open_debug_panel(ui, "variables")?;
+    select_panel_tab(ui, "variables")?;
+    let sample = debug_row(ui, VALUES, "sample =")?;
+    ui.expect_text(&sample, "collapsed")?;
+    let mark = ui.trace_mark()?;
+    ui.click(&sample)?;
+    ui.expect_trace(
+        mark,
+        &[("ui.mouse_down", ""), ("debug.variables.toggle", "")],
+    )?;
+    debug_row(ui, VALUES, "text = \"two words\"")?;
+    let state = debug_row(ui, VALUES, "state = debug_rust::State")?;
+    ui.click(&state)?;
+    debug_row(ui, VALUES, "Ready")?;
+    ui.checkpoint("debug-enum")?;
+    ui.click(&state)?;
+    let counts = debug_row(ui, VALUES, "counts = HashMap(size=1)")?;
+    ui.click(&counts)?;
+    debug_row(ui, VALUES, "key0 = \"from configuration\"")?;
+    ui.checkpoint("debug-map")?;
+    ui.click(&counts)?;
+    let items = debug_row(ui, VALUES, "items = Vec(size=3)")?;
+    ui.click(&items)?;
+    debug_row(ui, VALUES, "[0] = 11")?;
+    ui.checkpoint("debug-variables")?;
+    ui.click(&items)?;
+    ui.expect_text(&items, "collapsed")?;
+    ui.click(&sample)?;
+    ui.expect_text(&sample, "collapsed")?;
+
+    open_debug_panel(ui, "watches")?;
+    select_panel_tab(ui, "watches")?;
+    ui.click(&format!("{WATCHES}.node.new"))?;
+    submit(ui, WATCHES, "1 + 2")?;
+    debug_row(ui, WATCHES, "1 + 2 = 3")?;
+    ui.click(&format!("{WATCHES}.node.1"))?;
+    submit(ui, WATCHES, "result")?;
+    debug_row(ui, WATCHES, "result = Error:")?;
+    ui.checkpoint("debug-watch-error")?;
+
+    open_debug_panel(ui, "console")?;
+    select_panel_tab(ui, "console")?;
+    debug_row(ui, CONSOLE, "debug fixture output")?;
+    submit(ui, CONSOLE, "1 + 2")?;
+    debug_row(ui, &format!("{CONSOLE}.line."), "> 1 + 2")?;
+    ui.wait_for("the console shows the expression result", |snapshot| {
+        snapshot
+            .nodes
+            .iter()
+            .any(|line| line.id.starts_with(&format!("{CONSOLE}.line.")) && line.label == "3")
+    })?;
+    ui.checkpoint("debug-console")?;
+
+    open_debug_panel(ui, "breakpoint-options")?;
+    ui.click(&format!("{BREAKPOINT}.node.condition"))?;
+    submit(ui, BREAKPOINT, "1 == 1")?;
+    debug_row(ui, BREAKPOINT, "Condition: 1 == 1")?;
+    ui.click(&format!("{BREAKPOINT}.node.hit"))?;
+    submit(ui, BREAKPOINT, "0")?;
+    debug_row(ui, BREAKPOINT, "Hit count: 0")?;
+    ui.checkpoint("debug-breakpoint-options")?;
+    let close = "dialog.rust.debug.breakpoint-options.close";
+    ui.click(close)?;
+    // The closing dialog still occludes the menu until its exit finishes.
+    ui.expect_absent(close)
+}
+
+fn submit(ui: &mut Ui<'_>, view: &str, text: &str) -> Outcome {
+    ui.click(&format!("{view}.input"))?;
+    ui.type_text(text)?;
+    ui.press("enter")
+}
+
+fn switch_debug_frame(ui: &mut Ui<'_>) -> Outcome {
+    select_panel_tab(ui, "stack")?;
+    let caller = debug_row(ui, STACK_ROWS, "main.rs:13")?;
+    let callee = debug_row(ui, STACK_ROWS, "main.rs:3")?;
+    ui.expect_selected(&callee, true)?;
+    let thread = debug_row(ui, STACK_ROWS, "Thread\tdebug-rust")?;
+    focus_stack_table(ui, &thread)?;
+    let mark = ui.trace_mark()?;
+    ui.press("down")?;
+    ui.expect_trace(
+        mark,
+        &[("ui.key_down", "down"), ("debug.location", "main.rs:13")],
+    )?;
+    ui.expect_selected(&caller, true)?;
+    select_caller(ui, &caller)?;
+    ui.expect_text_contains("doc.position", "Ln 13, Col 1")?;
+    ui.checkpoint("debug-stack")?;
+    ui.click(&callee)?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 1")
+}
+
+fn focus_stack_table(ui: &mut Ui<'_>, first_row: &str) -> Outcome {
+    let row = ui.visible(first_row)?.bounds;
+    // Focus the header without changing the current selection.
+    ui.click_at(row.x + 20., row.y - row.height / 2.)
+}
+
+fn select_thread_with_key(ui: &mut Ui<'_>, key: &str, row: &str) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.press(key)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", key),
+            ("debug.thread", ""),
+            ("debug.frame", ""),
+        ],
+    )?;
+    ui.expect_selected(row, true)
+}
+
+fn select_caller(ui: &mut Ui<'_>, row: &str) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(row)?;
+    ui.expect_trace(
+        mark,
+        &[("ui.mouse_down", ""), ("debug.location", "main.rs:13")],
+    )
+}
+
+fn inspect_arguments_and_watch(ui: &mut Ui<'_>) -> Outcome {
+    select_panel_tab(ui, "variables")?;
+    debug_row(ui, VALUES, "input = 10")?;
+    debug_row(ui, VALUES, "result = 10")?;
+    select_panel_tab(ui, "watches")?;
+    debug_row(ui, WATCHES, "result = 10")?;
+    ui.checkpoint("debug-watch-refreshed")?;
+    ui.click(&format!("{WATCHES}.node.1"))?;
+    ui.click(&format!("{WATCHES}.node.remove"))?;
+    ui.expect_absent(&format!("{WATCHES}.node.1"))
+}
+
+/// Stops inside the fixture's work function so a fault can target its caller row.
+pub fn prepare_debug_frame(ui: &mut Ui<'_>) -> Outcome {
+    prepare_debug(ui)?;
+    toggle_debug_breakpoint(ui)?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.debug")?;
+    ui.allowing(DEBUG_PATIENCE, |ui| {
+        ui.expect_trace(0, &[("debug.location", "main.rs:13")])
+    })?;
+    let mark = ui.trace_mark()?;
+    ui.press("alt-f11")?;
+    ui.expect_trace(mark, &[("debug.location", "main.rs:3")])?;
+    open_debug_panel(ui, "stack")
+}
+
+/// Exercises the same source navigation used in the normal debug scenario.
+pub fn click_debug_caller(ui: &mut Ui<'_>) -> Outcome {
+    let caller = debug_row(ui, STACK_ROWS, "main.rs:13")?;
+    select_caller(ui, &caller)
 }
 
 /// Loads the Rust fixture before testing pointer delivery.

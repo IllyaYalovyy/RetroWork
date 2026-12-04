@@ -133,9 +133,10 @@ pub struct TreeModel {
 /// A text field whose content is submitted with Enter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputModel {
-    /// Text the field starts with when it is first shown. Later changes to
-    /// it do not overwrite what the user has typed.
+    /// Text the field starts with when first shown or its revision changes.
     pub initial_text: String,
+    /// Changing the revision replaces the draft with the initial text.
+    pub revision: u64,
     pub placeholder: String,
     /// Empties the field after a submission the view accepted, so typed
     /// values such as secrets do not stay visible. A refused submission
@@ -321,6 +322,12 @@ pub enum ViewContent {
     EditPreview(Vec<crate::workspace_edit::PreviewFile>),
     Tree(TreeModel),
     Table(TableModel),
+    /// An expandable tree with component-provided pointer and keyboard navigation.
+    ComponentTree(TreeModel),
+    /// A row-selectable table with component-provided pointer and keyboard navigation.
+    ComponentTable(TableModel),
+    /// A scrolling text view with an optional expression or command field.
+    InputText(TextModel, Option<InputModel>),
     Text(TextModel),
     Source(SourceModel),
     Properties(PropertyModel),

@@ -528,15 +528,21 @@ fn launch_shared_app<'a>(
         }
         _ => return App::launch(server, setup, &state, directory, "app"),
     };
+    let mut saved = serde_json::json!({
+        "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
+        "active_views": { "left": "projects.tree" },
+        "modules": { "retrowork.projects": {
+            "open": open,
+            "active": workspace,
+        }},
+    });
+    if scenario == scenarios::DEBUG_RUST {
+        let mut layout = retrowork_platform::DockLayout::default();
+        layout.bottom.size = 320.;
+        saved["layout"] = serde_json::to_value(layout).map_err(|error| error.to_string())?;
+    }
     io(
-        retrowork_platform::StateStore::new(state.join("state.json")).save(&serde_json::json!({
-            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
-            "active_views": { "left": "projects.tree" },
-            "modules": { "retrowork.projects": {
-                "open": open,
-                "active": workspace,
-            }},
-        })),
+        retrowork_platform::StateStore::new(state.join("state.json")).save(&saved),
         "seed the saved project session",
     )?;
     if scenario == scenarios::PROJECT_TOOLCHAIN {
@@ -2001,6 +2007,11 @@ fn run_negative_controls(
             scenarios::DEBUG_RUST,
         ),
         (
+            scenarios::DROPPED_DEBUG_FRAME,
+            Fault::DropPointer,
+            scenarios::DEBUG_RUST,
+        ),
+        (
             scenarios::DROPPED_GUTTER_CLICK,
             Fault::DropPointer,
             scenarios::GUTTER_MARKS,
@@ -2228,7 +2239,9 @@ fn run_negative_controls(
                 if scenario == scenarios::SOURCE_FILES {
                     scenarios::prepare_file_rename_control(&mut Ui::new(&mut app))?;
                 }
-                if scenario == scenarios::DEBUG_RUST {
+                if name == scenarios::DROPPED_DEBUG_FRAME {
+                    scenarios::prepare_debug_frame(&mut Ui::new(&mut app))?;
+                } else if name == scenarios::DROPPED_DEBUG_BREAKPOINT {
                     scenarios::prepare_debug(&mut Ui::new(&mut app))?;
                 }
                 if scenario == scenarios::GUTTER_MARKS {
@@ -2280,6 +2293,9 @@ fn run_negative_controls(
                         }
                         (scenarios::SOURCE_FILES, _) => {
                             scenarios::confirm_file_rename(&mut ui, scenarios::MOVED_MODULE)
+                        }
+                        (scenarios::DEBUG_RUST, _) if name == scenarios::DROPPED_DEBUG_FRAME => {
+                            scenarios::click_debug_caller(&mut ui)
                         }
                         (scenarios::DEBUG_RUST, _) => scenarios::toggle_debug_breakpoint(&mut ui),
                         (scenarios::GUTTER_MARKS, _) => {
@@ -2342,9 +2358,9 @@ fn run_negative_controls(
                             "timed out waiting for `dialog.save-manifests-before-launch.confirm`"
                         }
                         scenarios::DROPPED_FILE_RENAME => "trace has no `file.renamed",
-                        scenarios::DROPPED_DEBUG_BREAKPOINT | scenarios::DROPPED_GUTTER_CLICK => {
-                            "trace has no `ui.mouse_down"
-                        }
+                        scenarios::DROPPED_DEBUG_BREAKPOINT
+                        | scenarios::DROPPED_DEBUG_FRAME
+                        | scenarios::DROPPED_GUTTER_CLICK => "trace has no `ui.mouse_down",
                         _ => "",
                     };
                     (failure.starts_with(expected), Some(failure))

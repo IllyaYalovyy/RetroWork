@@ -52,7 +52,6 @@ impl Breakpoints {
         workspace: &ProjectWorkspace,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        self.update_documents(workspace, cx);
         let source = cx
             .shell
             .document(click.document)
@@ -97,11 +96,13 @@ impl Breakpoints {
         Ok(())
     }
 
+    /// Updates anchors and returns the files whose open source was edited.
     pub(super) fn update_documents(
         &mut self,
         workspace: &ProjectWorkspace,
         cx: &mut CommandContext<'_>,
-    ) {
+    ) -> Vec<PathBuf> {
+        let mut edited = Vec::new();
         let documents: Vec<_> = cx
             .shell
             .documents()
@@ -122,6 +123,7 @@ impl Breakpoints {
                 {
                     if revision != *previous_revision {
                         self.record(root.clone(), file.clone(), &source);
+                        edited.push(file.clone());
                     }
                 }
                 _ => {
@@ -134,6 +136,7 @@ impl Breakpoints {
             }
             self.open.insert(id, (root, file, revision));
         }
+        edited
     }
 
     fn record(&mut self, root: PathBuf, file: PathBuf, source: &DocumentSession) {

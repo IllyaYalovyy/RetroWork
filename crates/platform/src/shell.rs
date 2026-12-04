@@ -291,12 +291,17 @@ impl OutputLog {
 
     /// Adds a line, dropping the oldest beyond [`Self::MAX_LINES`].
     pub fn append(&self, text: impl Into<String>, tone: Tone) {
-        let mut lines = self.lines.borrow_mut();
-        let lines = Rc::make_mut(&mut lines);
-        lines.push(TextLine {
+        self.extend([TextLine {
             text: text.into(),
             tone,
-        });
+        }]);
+    }
+
+    /// Adds a batch of complete lines and trims the retained history once.
+    pub fn extend(&self, batch: impl IntoIterator<Item = TextLine>) {
+        let mut lines = self.lines.borrow_mut();
+        let lines = Rc::make_mut(&mut lines);
+        lines.extend(batch);
         if lines.len() > Self::MAX_LINES {
             let excess = lines.len() - Self::MAX_LINES;
             lines.drain(..excess);

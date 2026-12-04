@@ -9,7 +9,9 @@ use gpui::component::{
     resizable_panel, v_resizable,
 };
 use retrowork_platform::{Choice, DockLayout};
+mod components;
 mod content;
+pub(super) use components::{ComponentTable, ComponentTree};
 
 /// What one clickable row of an open menu shows and runs.
 struct MenuRow {

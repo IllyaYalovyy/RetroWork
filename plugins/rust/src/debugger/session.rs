@@ -16,7 +16,14 @@ use retrowork_platform::{
     },
 };
 
-use super::{Control, breakpoints::Lines};
+use super::{
+    Control,
+    breakpoints::Lines,
+    console::Console,
+    inspection::{Inspection, MAX_CHILDREN, bounded, value_summary},
+};
+
+const MAX_FRAMES: usize = 256;
 
 /// What operations may be sent to the adapter right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +42,10 @@ enum Pending {
     Breakpoints(PathBuf, BTreeSet<usize>),
     Threads,
     Stack,
+    Scopes,
+    Variables(usize),
+    Watch(u64),
+    Console,
     Control(Phase),
     Disconnect,
 }
@@ -50,12 +61,39 @@ pub(super) struct Session {
     initialized: bool,
     ready: bool,
     configuration_done: bool,
-    sent: Lines,
+    sent: BTreeMap<PathBuf, BTreeMap<usize, Rules>>,
+    rules: BTreeMap<(PathBuf, usize), Rules>,
+    pub(super) conditional: bool,
+    pub(super) hit_conditional: bool,
     verified: BTreeMap<(PathBuf, usize), Breakpoint>,
-    thread: Option<i64>,
+    running_thread: Option<i64>,
+    pub(super) thread: Option<i64>,
+    pub(super) inspection: Inspection,
+    pub(super) watches: BTreeMap<u64, Watch>,
+    pub(super) console: Console,
+    next_watch: u64,
+    pub(super) selected_watch: Option<u64>,
     started: bool,
     acknowledged: bool,
     pub(super) last_output: Option<String>,
+}
+
+/// Session-local conditions attached to existing source breakpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Rules {
+    condition: Option<String>,
+    hit: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rule {
+    Condition,
+    Hit,
+}
+
+pub(super) struct Watch {
+    pub expression: String,
+    pub result: String,
 }
 
 pub(super) enum Effect {
@@ -82,9 +120,18 @@ impl Session {
             initialized: false,
             ready: false,
             configuration_done: false,
-            sent: Lines::new(),
+            sent: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            conditional: false,
+            hit_conditional: false,
             verified: BTreeMap::new(),
+            running_thread: None,
             thread: None,
+            inspection: Inspection::default(),
+            watches: BTreeMap::new(),
+            console: Console::default(),
+            next_watch: 0,
+            selected_watch: None,
             started: false,
             acknowledged: false,
             last_output: None,
@@ -96,6 +143,8 @@ impl Session {
                 lines_start_at1: Some(true),
                 columns_start_at1: Some(true),
                 supports_run_in_terminal_request: Some(false),
+                supports_variable_paging: Some(true),
+                supports_variable_type: Some(true),
                 ..Default::default()
             }),
             Pending::Initialize,
@@ -150,6 +199,9 @@ impl Session {
                 Pending::Control(phase) => {
                     if matches!(self.phase, Phase::Pausing | Phase::Running) {
                         self.phase = phase;
+                        if phase == Phase::Stopped {
+                            self.inspect_stop(self.running_thread)?;
+                        }
                     }
                     cx.shell
                         .set_status(format!("Debug command failed: {message}"));
@@ -162,9 +214,36 @@ impl Session {
                     );
                     Ok(Effect::None)
                 }
-                Pending::Threads | Pending::Stack => {
+                Pending::Threads => {
                     cx.shell
-                        .set_status(format!("Cannot locate stopped thread: {message}"));
+                        .set_status(format!("Cannot list threads: {}", bounded(&message)));
+                    if self.thread.is_none() {
+                        self.inspection.stack_message = "Threads unavailable".into();
+                    }
+                    Ok(Effect::None)
+                }
+                Pending::Stack => {
+                    self.inspection.stack_message =
+                        format!("Cannot inspect stack: {}", bounded(&message));
+                    Ok(Effect::None)
+                }
+                Pending::Scopes => {
+                    self.inspection.values.message = format!("Unavailable: {}", bounded(&message));
+                    Ok(Effect::None)
+                }
+                Pending::Variables(key) => {
+                    self.inspection.values.failed(key, message);
+                    Ok(Effect::None)
+                }
+                Pending::Watch(id) => {
+                    if let Some(watch) = self.watches.get_mut(&id) {
+                        watch.result = format!("Error: {}", bounded(&message));
+                    }
+                    Ok(Effect::None)
+                }
+                Pending::Console => {
+                    self.console
+                        .evaluation(&format!("Error: {message}"), Tone::Error);
                     Ok(Effect::None)
                 }
                 Pending::Disconnect => {
@@ -177,6 +256,7 @@ impl Session {
             (Pending::Initialize, Some(ResponseBody::Initialize(capabilities))) => {
                 self.configuration_done =
                     capabilities.supports_configuration_done_request == Some(true);
+                self.capabilities(capabilities);
                 self.initialized = true;
                 let launch = self
                     .launch
@@ -192,42 +272,71 @@ impl Session {
                 return Ok(self.started_running());
             }
             (Pending::Breakpoints(file, lines), Some(ResponseBody::SetBreakpoints(result))) => {
-                if self.sent.get(&file) == Some(&lines)
-                    || (lines.is_empty() && !self.sent.contains_key(&file))
-                {
-                    for (line, breakpoint) in lines.into_iter().zip(result.breakpoints) {
-                        self.verified.insert((file.clone(), line), breakpoint);
+                for (line, breakpoint) in lines.into_iter().zip(result.breakpoints) {
+                    self.verified.insert((file.clone(), line), breakpoint);
+                }
+            }
+            (Pending::Threads, Some(ResponseBody::Threads(result))) => {
+                self.inspection.threads = result.threads.into_iter().take(256).collect();
+                if self.thread.is_none() {
+                    if let Some(thread) = self.inspection.threads.first() {
+                        self.select_thread(thread.id)?;
+                    } else {
+                        self.inspection.stack_message = "No stopped threads reported".into();
                     }
                 }
             }
-            (Pending::Threads, Some(ResponseBody::Threads(result)))
-                if self.phase == Phase::Stopped =>
-            {
-                if let Some(thread) = result.threads.first() {
-                    self.stack(thread.id)?;
+            (Pending::Stack, Some(ResponseBody::StackTrace(result))) => {
+                self.inspection.stack_limited = result.stack_frames.len() > MAX_FRAMES
+                    || result
+                        .total_frames
+                        .is_some_and(|total| total > MAX_FRAMES as i64);
+                self.inspection.frames = result
+                    .stack_frames
+                    .into_iter()
+                    .take(MAX_FRAMES)
+                    .map(|mut frame| {
+                        if let Some(source) = &mut frame.source {
+                            source.path = source
+                                .path
+                                .take()
+                                .filter(|path| !path.is_empty() && self.root.join(path).is_file());
+                        }
+                        frame
+                    })
+                    .collect();
+                self.inspection.stack_message = "No stack frames reported".into();
+                if let Some(frame) = self.inspection.frames.first() {
+                    self.inspection.stack_message.clear();
+                    self.select_frame(frame.id, cx)?;
                 }
             }
-            (Pending::Stack, Some(ResponseBody::StackTrace(result)))
-                if self.phase == Phase::Stopped =>
-            {
-                self.location = result.stack_frames.into_iter().next().and_then(|frame| {
-                    let file = PathBuf::from(frame.source?.path?);
-                    let line = usize::try_from(frame.line).ok().filter(|line| *line != 0)?;
-                    Some((
-                        if file.is_absolute() {
-                            file
-                        } else {
-                            self.root.join(file)
-                        },
-                        line,
-                    ))
-                });
-                if let Some((file, line)) = &self.location {
-                    retrowork_editor::open_source(cx.shell, file, TextPoint::new(*line, 1));
-                    cx.shell
-                        .trace_mut()
-                        .record("debug.location", format!("{}:{line}", file.display()));
+            (Pending::Scopes, Some(ResponseBody::Scopes(result))) => {
+                for key in self.inspection.values.scopes(result.scopes) {
+                    self.toggle_value(key);
                 }
+            }
+            (Pending::Variables(key), Some(ResponseBody::Variables(result))) => {
+                self.inspection.values.loaded(key, result.variables);
+            }
+            (Pending::Watch(id), Some(ResponseBody::Evaluate(result))) => {
+                if let Some(watch) = self.watches.get_mut(&id) {
+                    watch.result = value_summary(
+                        &result.result,
+                        result.variables_reference,
+                        result.type_field.as_deref(),
+                    );
+                }
+            }
+            (Pending::Console, Some(ResponseBody::Evaluate(result))) => {
+                self.console.evaluation(
+                    &value_summary(
+                        &result.result,
+                        result.variables_reference,
+                        result.type_field.as_deref(),
+                    ),
+                    Tone::Normal,
+                );
             }
             _ => {}
         }
@@ -266,13 +375,17 @@ impl Session {
                 return Ok(self.started_running());
             }
             Event::Thread(event) if matches!(event.reason, ThreadEventReason::Started) => {
-                self.thread.get_or_insert(event.thread_id);
+                self.running_thread.get_or_insert(event.thread_id);
                 self.started = true;
                 return Ok(self.started_running());
             }
+            Event::Capabilities(event) => {
+                self.capabilities(event.capabilities);
+                self.sync_breakpoints(desired)?;
+            }
             Event::Continued(event) => {
                 if event.thread_id > 0 {
-                    self.thread = Some(event.thread_id);
+                    self.running_thread = Some(event.thread_id);
                 }
                 match self.phase {
                     Phase::Starting => {
@@ -281,27 +394,17 @@ impl Session {
                     }
                     Phase::Stopped => {
                         self.phase = Phase::Running;
-                        self.location = None;
+                        self.clear_stop();
                         return Ok(Effect::Running);
                     }
                     _ => {}
                 }
             }
             Event::Stopped(event) => {
-                self.pending.retain(|_, pending| {
-                    !matches!(
-                        pending,
-                        Pending::Stack | Pending::Threads | Pending::Control(_)
-                    )
-                });
+                self.pending
+                    .retain(|_, pending| !matches!(pending, Pending::Control(_)));
                 self.phase = Phase::Stopped;
-                self.location = None;
-                if let Some(thread) = event.thread_id {
-                    self.stack(thread)?;
-                } else {
-                    self.thread = None;
-                    self.request(Command::Threads, Pending::Threads)?;
-                }
+                self.inspect_stop(event.thread_id.filter(|&id| id > 0))?;
                 let reason = event
                     .description
                     .unwrap_or_else(|| format!("{:?}", event.reason));
@@ -323,12 +426,18 @@ impl Session {
                     }
                 }
             }
-            Event::Output(event) if !event.output.trim().is_empty() => {
-                let output = event.output.chars().take(2048).collect::<String>();
+            Event::Output(event) => {
+                if matches!(event.category, Some(OutputEventCategory::Telemetry)) {
+                    return Ok(Effect::None);
+                }
+                self.console.output(event.category, &event.output);
+                let output = bounded(&event.output);
                 if self.phase == Phase::Starting {
                     self.last_output = Some(output.trim().into());
                 }
-                cx.shell.output().append(output, Tone::Normal);
+                if !output.trim().is_empty() {
+                    cx.shell.output().append(output, Tone::Normal);
+                }
             }
             _ => {}
         }
@@ -344,40 +453,292 @@ impl Session {
         }
     }
 
-    fn stack(&mut self, thread: i64) -> Result<(), String> {
+    fn capabilities(&mut self, capabilities: Capabilities) {
+        if let Some(supported) = capabilities.supports_conditional_breakpoints {
+            self.conditional = supported;
+        }
+        if let Some(supported) = capabilities.supports_hit_conditional_breakpoints {
+            self.hit_conditional = supported;
+        }
+    }
+
+    // Keep request IDs for the active stop only. A delayed response can carry
+    // the same frame or variable reference as a newer stop.
+    fn clear_stop(&mut self) {
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Threads | Pending::Stack));
+        self.clear_frame();
+        self.inspection = Inspection::default();
+        self.location = None;
+        self.thread = None;
+    }
+
+    fn clear_frame(&mut self) {
+        self.pending.retain(|_, pending| {
+            !matches!(
+                pending,
+                Pending::Scopes | Pending::Variables(_) | Pending::Watch(_) | Pending::Console
+            )
+        });
+        self.inspection.frame = None;
+        self.inspection.values = Default::default();
+        self.inspection.values.message = "Select a stopped frame to inspect its variables".into();
+        for watch in self.watches.values_mut() {
+            watch.result.clear();
+        }
+    }
+
+    fn inspect_stop(&mut self, thread: Option<i64>) -> Result<(), String> {
+        self.clear_stop();
+        self.inspection.stack_message = "Loading threads…".into();
+        self.request(Command::Threads, Pending::Threads)?;
+        if let Some(thread) = thread {
+            self.select_thread(thread)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn select_thread(&mut self, thread: i64) -> Result<(), String> {
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Stack));
+        self.clear_frame();
         self.thread = Some(thread);
+        self.location = None;
+        self.inspection.frames.clear();
+        self.inspection.stack_limited = false;
+        self.inspection.stack_message = "Loading stack…".into();
         self.request(
             Command::StackTrace(StackTraceArguments {
                 thread_id: thread,
                 start_frame: Some(0),
-                levels: Some(1),
+                // Some adapters omit the total. One extra frame detects truncation.
+                levels: Some((MAX_FRAMES + 1) as i64),
                 ..Default::default()
             }),
             Pending::Stack,
         )
     }
 
+    pub(super) fn select_frame(
+        &mut self,
+        id: i64,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), String> {
+        self.clear_frame();
+        let Some(frame) = self.inspection.frames.iter().find(|frame| frame.id == id) else {
+            return Err("frame is no longer available".into());
+        };
+        self.inspection.frame = Some(id);
+        let location = frame
+            .source
+            .as_ref()
+            .and_then(|source| source.path.as_deref())
+            .filter(|path| !path.is_empty())
+            .zip(usize::try_from(frame.line).ok().filter(|&line| line > 0))
+            .map(|(file, line)| (self.root.join(file), line));
+        if let Some((file, line)) = &location {
+            retrowork_editor::open_source(cx.shell, file, TextPoint::new(*line, 1));
+            cx.shell
+                .trace_mut()
+                .record("debug.location", format!("{}:{line}", file.display()));
+        }
+        if self
+            .inspection
+            .frames
+            .first()
+            .is_some_and(|top| top.id == id)
+        {
+            self.location = location;
+        }
+        cx.shell.trace_mut().record("debug.frame", id.to_string());
+        self.inspection.values.message = "Loading variables…".into();
+        self.request(
+            Command::Scopes(ScopesArguments { frame_id: id }),
+            Pending::Scopes,
+        )?;
+        for id in self.watches.keys().copied().collect::<Vec<_>>() {
+            self.evaluate_watch(id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn toggle_value(&mut self, key: usize) {
+        let Some(reference) = self.inspection.values.toggle(key) else {
+            return;
+        };
+        if self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Variables(id) if *id == key))
+        {
+            return;
+        }
+        if let Err(error) = self.request(
+            Command::Variables(VariablesArguments {
+                variables_reference: reference,
+                count: Some(MAX_CHILDREN as i64 + 1),
+                ..Default::default()
+            }),
+            Pending::Variables(key),
+        ) {
+            self.inspection.values.failed(key, error);
+        }
+    }
+
+    pub(super) fn save_watch(&mut self, id: Option<u64>, expression: String) -> Result<(), String> {
+        let id = if let Some(id) = id {
+            if !self.watches.contains_key(&id) {
+                return Err("watch is no longer available".into());
+            }
+            self.remove_watch(id);
+            id
+        } else {
+            if self.watches.len() >= 32 {
+                return Err("the watch limit has been reached".into());
+            }
+            self.next_watch += 1;
+            self.next_watch
+        };
+        self.watches.insert(
+            id,
+            Watch {
+                expression,
+                result: String::new(),
+            },
+        );
+        self.evaluate_watch(id);
+        Ok(())
+    }
+
+    pub(super) fn remove_watch(&mut self, id: u64) {
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Watch(key) if *key == id));
+        self.watches.remove(&id);
+    }
+
+    fn evaluate_watch(&mut self, id: u64) {
+        let Some(frame) = self.inspection.frame else {
+            return;
+        };
+        let watch = self.watches.get_mut(&id).expect("existing watch");
+        watch.result = "Evaluating…".into();
+        let expression = watch.expression.clone();
+        if let Err(error) = self.evaluate(
+            frame,
+            expression,
+            EvaluateArgumentsContext::Watch,
+            Pending::Watch(id),
+        ) {
+            self.watches.get_mut(&id).expect("existing watch").result = format!("Error: {error}");
+        }
+    }
+
+    pub(super) fn evaluate_console(&mut self, expression: String) -> Result<(), String> {
+        let frame = self
+            .inspection
+            .frame
+            .ok_or("select a stopped stack frame first")?;
+        self.evaluate(
+            frame,
+            expression.clone(),
+            EvaluateArgumentsContext::Variables,
+            Pending::Console,
+        )?;
+        self.console
+            .evaluation(&format!("> {expression}"), Tone::Info);
+        Ok(())
+    }
+
+    fn evaluate(
+        &mut self,
+        frame: i64,
+        expression: String,
+        context: EvaluateArgumentsContext,
+        pending: Pending,
+    ) -> Result<(), String> {
+        self.request(
+            Command::Evaluate(EvaluateArguments {
+                expression,
+                frame_id: Some(frame),
+                context: Some(context),
+                format: None,
+            }),
+            pending,
+        )
+    }
+
+    pub(super) fn rule(&self, file: &Path, line: usize, rule: Rule) -> Option<&str> {
+        let rules = self.rules.get(&(file.to_owned(), line))?;
+        match rule {
+            Rule::Condition => rules.condition.as_deref(),
+            Rule::Hit => rules.hit.as_deref(),
+        }
+    }
+
+    pub(super) fn set_rule(
+        &mut self,
+        file: PathBuf,
+        line: usize,
+        rule: Rule,
+        value: Option<String>,
+    ) {
+        let rules = self.rules.entry((file, line)).or_default();
+        match rule {
+            Rule::Condition => rules.condition = value,
+            Rule::Hit => rules.hit = value,
+        }
+    }
+
+    /// A rule belongs to the source line it was configured against.
+    pub(super) fn forget_edited_rules(&mut self, files: &[PathBuf]) {
+        if !files.is_empty() {
+            self.rules.retain(|(file, _), _| !files.contains(file));
+        }
+    }
+
     pub(super) fn sync_breakpoints(&mut self, desired: &Lines) -> Result<(), String> {
         if !self.ready || self.phase == Phase::Stopping {
             return Ok(());
         }
+        self.rules
+            .retain(|(file, line), _| desired.get(file).is_some_and(|lines| lines.contains(line)));
         let files: BTreeSet<_> = self.sent.keys().chain(desired.keys()).cloned().collect();
         for file in files {
-            let lines = desired.get(&file);
-            if lines == self.sent.get(&file) {
+            let Some(path) = file.to_str() else { continue };
+            let rules: BTreeMap<_, _> = desired
+                .get(&file)
+                .into_iter()
+                .flatten()
+                .map(|&line| {
+                    let mut rules = self
+                        .rules
+                        .get(&(file.clone(), line))
+                        .cloned()
+                        .unwrap_or_default();
+                    if !self.conditional {
+                        rules.condition = None;
+                    }
+                    if !self.hit_conditional {
+                        rules.hit = None;
+                    }
+                    (line, rules)
+                })
+                .collect();
+            if self.sent.get(&file) == Some(&rules) {
                 continue;
             }
-            let Some(path) = file.to_str() else { continue };
-            let lines = lines.cloned().unwrap_or_default();
-            let breakpoints = lines
+            let breakpoints = rules
                 .iter()
-                .filter_map(|&line| {
+                .filter_map(|(&line, rules)| {
                     Some(SourceBreakpoint {
                         line: i64::try_from(line).ok()?,
+                        condition: rules.condition.clone(),
+                        hit_condition: rules.hit.clone(),
                         ..Default::default()
                     })
                 })
                 .collect();
+            let lines = rules.keys().copied().collect();
             self.pending.retain(
                 |_, request| !matches!(request, Pending::Breakpoints(path, _) if path == &file),
             );
@@ -390,13 +751,13 @@ impl Session {
                     breakpoints: Some(breakpoints),
                     ..Default::default()
                 }),
-                Pending::Breakpoints(file.clone(), lines.clone()),
+                Pending::Breakpoints(file.clone(), lines),
             )?;
             self.verified.retain(|(path, _), _| path != &file);
-            if lines.is_empty() {
+            if rules.is_empty() {
                 self.sent.remove(&file);
             } else {
-                self.sent.insert(file, lines);
+                self.sent.insert(file, rules);
             }
         }
         Ok(())
@@ -417,7 +778,7 @@ impl Session {
     pub(super) fn permits(&self, control: Control) -> bool {
         match control {
             Control::Stop => self.phase != Phase::Stopping,
-            Control::Pause => self.phase == Phase::Running && self.thread.is_some(),
+            Control::Pause => self.phase == Phase::Running && self.running_thread.is_some(),
             _ => self.phase == Phase::Stopped && self.thread.is_some(),
         }
     }
@@ -436,10 +797,15 @@ impl Session {
                 Pending::Disconnect,
             );
             self.phase = Phase::Stopping;
-            self.location = None;
+            self.clear_stop();
             return Ok(());
         }
-        let thread_id = self.thread.expect("execution controls need a thread");
+        let thread_id = if matches!(control, Control::Pause) {
+            self.running_thread
+        } else {
+            self.thread
+        }
+        .expect("execution controls need a thread");
         let command = match control {
             Control::Continue => Command::Continue(ContinueArguments {
                 thread_id,
@@ -464,8 +830,8 @@ impl Session {
         if matches!(control, Control::Pause) {
             self.phase = Phase::Pausing;
         } else {
-            self.pending
-                .retain(|_, pending| !matches!(pending, Pending::Stack | Pending::Threads));
+            self.running_thread = Some(thread_id);
+            self.clear_stop();
             self.phase = Phase::Running;
         }
         Ok(())

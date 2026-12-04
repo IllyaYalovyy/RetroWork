@@ -14,12 +14,19 @@ access.
 - The Rust debugger provides persisted source breakpoints, verification and
   a current execution line. Continue, Pause, Step Over, Step Into, Step Out
   and Stop are available through the Debug menu, toolbar and shortcuts
-  according to the session state. The native `debug-rust` scenario covers
-  the input paths and a dropped gutter click. GDB 18.1 is exercised by the
-  fixture tests. CodeLLDB 1.12.1 is a configured stdio alternative. The
-  first workflow covers one local launch and source-level execution. On
-  Linux a per-launch supervisor reaps remaining descendants when debugging
-  ends. A broken adapter input pipe ends the session with its write error.
+  according to the session state. While stopped, the Debug view lists
+  threads and call frames, opens available local source, and labels frames
+  without source. Variables shows arguments and locals with lazy expansion
+  and the adapter's Rust formatting. Watches are editable and reevaluate
+  per frame at each stop. The bounded Debug Console shows program and
+  adapter output and evaluates expressions in the selected frame.
+- Conditional and hit-count breakpoint options are available in a session
+  when the adapter advertises support. Session end clears inspection data,
+  watches, console output and breakpoint options. GDB 18.1 drives the native
+  `debug-rust` scenario, including a dropped caller-frame click. CodeLLDB
+  1.12.1 is a configured stdio alternative. The workflow covers one local
+  launch. On Linux a per-launch supervisor reaps remaining descendants at
+  teardown, including after a broken adapter input pipe.
 
 - `cargo run` starts the project workbench. Cargo and Ninja are bundled;
   demonstrations require `--samples` and packages require an explicit directory.

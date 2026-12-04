@@ -1342,10 +1342,34 @@ and building. Cancelled saves and stopped builds cannot start an adapter.
 Editor sessions own live breakpoint anchors and remap them with edits. The
 Rust module keeps the requested lines in local session state, keyed by
 workspace and source file, and treats verification and the current execution
-line as temporary adapter state. A stopped event triggers a stack request
-for its thread. The top frame opens in the existing editor. The generation
-attached to every adapter update keeps an older connection from updating a
-new session.
+line as temporary adapter state. Conditions and hit counts apply to existing
+breakpoints in the live session and are sent only when the corresponding
+adapter capability is present. Editing a source file clears its options
+so they cannot move to another breakpoint when editor anchors remap. The
+adapter determines their syntax and hit-count semantics.
+
+On a stop the Rust plugin requests threads and the stopped thread's stack.
+The top frame opens in the existing editor when it has an existing local
+path and a line. Frame selection requests scopes, loads arguments and
+locals, and reevaluates watches. Expanding a value uses its adapter
+reference to request children. The adapter supplies value text, including
+optimized-out markers. An aggregate with children can show its type
+before expansion. The view labels empty scalar values and failed lookups as
+unavailable. The plugin limits threads and frames to 256 each, a variable
+branch to 128 children, and a frame to 2,048 variable rows and 12 levels of
+expansion. The console retains up to 10,000 lines and joins fragments until
+newline separately for each output stream. Lines display up to 2,048 bytes
+of adapter text before truncation. Console expressions use
+the adapter's expression context for the selected frame.
+
+The connection generation rejects updates from an older session. Pending
+inspection requests are removed on resume, stop or teardown. Changing the
+selected thread drops the old stack requests, and changing the frame drops
+scope, variable and evaluation requests. Reply matching uses request
+sequence numbers because adapters may reuse frame and variable IDs.
+Editing or removing a watch invalidates its outstanding evaluation.
+The workbench renders the platform models through the pinned GPUI
+component tree and table.
 
 Stop requests a terminating disconnect so the adapter can reap its inferior.
 A failed protocol write closes the session with the write error. Stop has a

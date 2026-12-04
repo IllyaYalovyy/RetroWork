@@ -32,6 +32,27 @@ impl Workbench {
                 }),
             ViewContent::EditPreview(files) => self.render_edit_preview(&prefix, target, files, cx),
             ViewContent::Tree(model) => self.render_tree(prefix, target, model, window, cx),
+            ViewContent::ComponentTree(model) => {
+                self.render_component_tree(prefix, target, model, window, cx)
+            }
+            ViewContent::ComponentTable(model) => {
+                self.render_component_table(prefix, target, model, window, cx)
+            }
+            ViewContent::InputText(model, input) => {
+                let field = self.render_view_input(&prefix, &target, input.as_ref(), window, cx);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_text(prefix, model, window, cx)),
+                    )
+                    .children(field)
+                    .into_any_element()
+            }
             ViewContent::Table(model) => self.render_table(prefix, target, model, window, cx),
             ViewContent::Source(model) => self.render_source(target, model, window, cx),
             ViewContent::Text(model) => self.render_text(prefix, model, window, cx),
@@ -41,17 +62,17 @@ impl Workbench {
 
     /// The input field above a docked view's content, if it has one.
     fn render_view_input(
-        &self,
+        &mut self,
         prefix: &str,
         target: &ViewTarget,
         model: Option<&InputModel>,
-        window: &Window,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (ViewTarget::View(view), Some(model)) = (target, model) else {
             return None;
         };
-        let input = self.view_inputs.get(view)?;
+        let input = self.prepare_submitted_input(view, model, window, cx);
         let state = input.read(cx);
         let focused = state.focus_handle(cx).is_focused(window);
         let value = state.value().to_string();
@@ -64,7 +85,7 @@ impl Workbench {
                 .bg(chrome())
                 .border_b_1()
                 .border_color(border_light())
-                .child(Input::new(input).small())
+                .child(Input::new(&input).small())
                 .child(
                     Probe::new(
                         format!("{prefix}.input"),
@@ -79,11 +100,11 @@ impl Workbench {
     }
 
     fn render_tree(
-        &self,
+        &mut self,
         prefix: String,
         target: ViewTarget,
         model: TreeModel,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let input = self.render_view_input(&prefix, &target, model.input.as_ref(), window, cx);

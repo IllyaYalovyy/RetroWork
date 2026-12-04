@@ -1,0 +1,295 @@
+//! Adapts platform inspection models to the component library's collection widgets.
+
+use super::*;
+use gpui::component::{
+    list::ListItem,
+    table::{Column, DataTable, TableDelegate, TableEvent, TableState},
+    tree::{TreeEvent, TreeItem, TreeState, tree},
+};
+use std::cell::Cell;
+
+pub(in crate::workbench) struct ComponentTree {
+    model: TreeModel,
+    state: Entity<TreeState>,
+    _events: Subscription,
+}
+
+pub(in crate::workbench) struct ComponentTable {
+    state: Entity<TableState<Rows>>,
+    synced_selections: Rc<Cell<usize>>,
+    _events: Subscription,
+}
+
+impl Workbench {
+    /// Returns the component table's focus handle when it owns keyboard input.
+    pub(in crate::workbench) fn focused_component_table(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        self.component_tables.values().find_map(|table| {
+            let focus = table.state.read(cx).focus_handle(cx);
+            focus.is_focused(window).then_some(focus)
+        })
+    }
+
+    pub(super) fn render_component_tree(
+        &mut self,
+        prefix: String,
+        target: ViewTarget,
+        model: TreeModel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if model.roots.is_empty() {
+            self.component_trees.remove(&prefix);
+            return self.hint(&prefix, &model.empty_hint);
+        }
+        let entry = self
+            .component_trees
+            .entry(prefix.clone())
+            .or_insert_with(|| {
+                let state = cx.new(|cx| TreeState::new(cx));
+                let events = cx.subscribe_in(
+                    &state,
+                    window,
+                    move |this, _, event: &TreeEvent, window, cx| {
+                        let (TreeEvent::Expanded(id) | TreeEvent::Collapsed(id)) = event;
+                        this.view_event(&target, ViewEvent::TreeToggle(id.to_string()), window, cx);
+                    },
+                );
+                ComponentTree {
+                    state,
+                    model: TreeModel::default(),
+                    _events: events,
+                }
+            });
+        if entry.model != model {
+            entry.state.update(cx, |state, cx| {
+                let selected = state.selected_item().map(|item| item.id.clone());
+                state.set_items(model.roots.iter().map(tree_item).collect::<Vec<_>>(), cx);
+                state.set_selected_index(selected.and_then(|id| state.index_of(&id)), cx);
+            });
+            entry.model = model;
+        }
+        let frame = self.frame.clone();
+        tree(&entry.state, move |_, entry, selected, _, _| {
+            let item = entry.item();
+            let marker = if entry.is_folder() {
+                if entry.is_expanded() { "▾" } else { "▸" }
+            } else {
+                ""
+            };
+            let id = format!("{prefix}.node.{}", item.id);
+            ListItem::new(eid(id.clone()))
+                .accessibility_label(item.label.clone())
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex()
+                        .gap_1()
+                        .pl(px(16. * entry.depth() as f32))
+                        .child(div().w(px(12.)).flex_none().child(marker))
+                        .child(
+                            div()
+                                .id("value")
+                                .truncate()
+                                .child(item.label.clone())
+                                .tooltip({
+                                    let label = item.label.clone();
+                                    move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                                }),
+                        )
+                        .child(
+                            Probe::new(id, Role::TreeItem, item.label.to_string())
+                                .selected(selected)
+                                .value(if marker.is_empty() {
+                                    "leaf"
+                                } else if entry.is_expanded() {
+                                    "expanded"
+                                } else {
+                                    "collapsed"
+                                })
+                                .element(&frame),
+                        ),
+                )
+        })
+        .into_any_element()
+    }
+
+    pub(super) fn render_component_table(
+        &mut self,
+        prefix: String,
+        target: ViewTarget,
+        model: TableModel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if model.rows.is_empty() {
+            self.component_tables.remove(&prefix);
+            return self.hint(&prefix, &model.summary);
+        }
+        let table = self
+            .component_tables
+            .entry(prefix.clone())
+            .or_insert_with(|| {
+                let delegate = Rows {
+                    prefix: prefix.clone(),
+                    frame: self.frame.clone(),
+                    model: model.clone(),
+                };
+                let state = cx.new(|cx| TableState::new(delegate, window, cx).sortable(false));
+                let synced_selections = Rc::new(Cell::new(0_usize));
+                let pending = synced_selections.clone();
+                let events = cx.subscribe_in(
+                    &state,
+                    window,
+                    move |this, _, event: &TableEvent, window, cx| {
+                        if let TableEvent::SelectRow(row) = event {
+                            if pending.get() > 0 {
+                                pending.set(pending.get() - 1);
+                            } else {
+                                this.view_event(&target, ViewEvent::RowSelect(*row), window, cx);
+                            }
+                        }
+                    },
+                );
+                ComponentTable {
+                    state,
+                    synced_selections,
+                    _events: events,
+                }
+            });
+        let selected = model.selected.filter(|&row| row < model.rows.len());
+        let state = table.state.read(cx);
+        if state.delegate().model != model || state.selected_row() != selected {
+            table.state.update(cx, |state, cx| {
+                let columns_changed = state.delegate().model.columns != model.columns;
+                state.delegate_mut().model = model;
+                if columns_changed {
+                    state.refresh(cx);
+                }
+                if state.selected_row() != selected {
+                    if let Some(row) = selected {
+                        // The component emits the same deferred event for setters and input.
+                        table
+                            .synced_selections
+                            .set(table.synced_selections.get() + 1);
+                        state.set_selected_row(row, cx);
+                    } else {
+                        state.clear_selection(cx);
+                    }
+                }
+                cx.notify();
+            });
+        }
+        let table_view = DataTable::new(&table.state).stripe(true);
+        let summary = &table.state.read(cx).delegate().model.summary;
+        if summary.is_empty() {
+            return table_view.into_any_element();
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(table_view))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .text_color(text_muted())
+                    .child(summary.clone())
+                    .child(
+                        Probe::new(format!("{prefix}.summary"), Role::Text, summary.clone())
+                            .element(&self.frame),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn tree_item(node: &retrowork_platform::TreeNode) -> TreeItem {
+    let mut item = TreeItem::new(node.id.clone(), node.label.clone())
+        .children(node.children.iter().map(tree_item))
+        .expanded(node.expanded);
+    if node.is_folder && node.children.is_empty() {
+        item = item
+            .child(TreeItem::new(format!("placeholder-{}", node.id), "Loading…").disabled(true));
+    }
+    item
+}
+
+struct Rows {
+    prefix: String,
+    frame: SharedFrame,
+    model: TableModel,
+}
+
+impl TableDelegate for Rows {
+    fn columns_count(&self, _: &App) -> usize {
+        self.model.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.model.rows.len()
+    }
+
+    fn column(&self, index: usize, _: &App) -> Column {
+        let column = &self.model.columns[index];
+        Column::new(index.to_string(), column.title.clone())
+            .width(px(column.width.unwrap_or(240.)))
+            .resizable(false)
+            .movable(false)
+    }
+
+    fn render_tr(
+        &mut self,
+        row: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let id = format!("{}.row.{row}", self.prefix);
+        div().id(eid(id.clone())).relative().when_some(
+            self.model.rows.get(row),
+            |element, row_data| {
+                let cells = &row_data.cells;
+                element.child(
+                    Probe::new(id, Role::Row, cells.last().cloned().unwrap_or_default())
+                        .value(cells.join("\t"))
+                        .selected(self.model.selected == Some(row))
+                        .element(&self.frame),
+                )
+            },
+        )
+    }
+
+    fn render_td(
+        &mut self,
+        row: usize,
+        col: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let text = self.cell_label(row, col, cx).unwrap_or_default();
+        div()
+            .truncate()
+            .text_color(theme::tone(self.model.rows[row].tone))
+            .when(self.model.selected == Some(row), |cell| {
+                cell.font_weight(gpui::FontWeight::BOLD)
+            })
+            .child(text)
+    }
+
+    fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
+        self.model
+            .rows
+            .get(row)?
+            .cells
+            .get(col)
+            .cloned()
+            .map(Into::into)
+    }
+}

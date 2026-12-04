@@ -19,9 +19,18 @@ information. [CodeLLDB 1.12.1](https://github.com/vadimcn/codelldb/tree/v1.12.1)
 supports stdio and ships Rust-aware visualizers for standard library types,
 including collections and strings. Prefer it when richer Rust value
 formatting matters. Its launch configuration is supported and remains
-untested on the development host. The IDE exposes source stepping only.
+untested on the development host. Stepping operates at the source level.
 The bundled GDB interpreter covers the required workflow without
 `lldb-dap` or an additional installed adapter.
+
+Use the tree and table from the existing `gpui-component` 0.10.0,
+re-exported by `gpui-kit`, for variable expansion and thread and frame
+selection. Their scrolling and keyboard navigation are reused through the
+workbench's platform-model bridge. The plugin sends adapter-provided value
+text to these views. No IDE-side Rust formatter or additional UI dependency
+is needed. GDB interprets DAP REPL input as CLI commands, so the console
+requests expression evaluation in the selected frame using DAP's
+`variables` context.
 
 Use Python 3 for scripted fake adapters and for a small Linux supervisor
 packaged with the platform runner. Python's standard library starts the

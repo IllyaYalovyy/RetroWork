@@ -129,8 +129,26 @@ To use CodeLLDB's Rust formatters, set `debug-adapter = "codelldb"` in
 `[rust]` in the user settings. Set `debug-executable` there when the
 adapter is outside PATH. CodeLLDB 1.12.1's stdio entry point is supported by
 configuration. The real-session tests use GDB 18.1. This workflow supports
-one local launch at a time. It has no attach, variables pane, expression
-evaluation, interactive console or remote launch.
+one local launch at a time. Attach, remote launch and an interactive
+program terminal are outside this workflow.
+
+While stopped, open **Debug > Threads and Call Stack** to select a thread or stack frame.
+Selecting a frame opens its local source when available. **Variables**
+shows the selected frame's arguments and locals. Expand a value to request
+its children from the debugger. The adapter and its Rust formatters determine
+which values and children are available, including in optimized builds.
+
+In **Watches**, enter an expression and press Enter. Select a watch to
+replace its expression or remove it. Watches evaluate in the selected
+frame at each stop. **Debug Console** keeps recent program and adapter
+output and evaluates expressions in that frame. Watches and console output
+clear when the session ends.
+
+Place the cursor on a breakpoint and choose **Debug > Breakpoint Options**
+to edit its condition or hit count during the session. The menu offers
+each option according to the adapter's capabilities. The adapter interprets
+the expressions. Editing a source file clears its session-local breakpoint
+options. The underlying source breakpoints are saved per project.
 
 
 After a jump, Go > Back (`Alt+Left`) returns to where you were and

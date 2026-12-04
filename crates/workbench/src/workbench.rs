@@ -108,64 +108,11 @@ struct TabStrip {
     shown: Option<String>,
 }
 
-/// Creates the input fields of docked and dialog views whose content declares one, and
-/// reports Enter in each to its view.
-fn create_view_inputs(
-    platform: &Platform,
-    subscriptions: &mut Vec<Subscription>,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) -> BTreeMap<ViewId, Entity<InputState>> {
-    let mut inputs = BTreeMap::new();
-    for location in [
-        ViewLocation::Left,
-        ViewLocation::Bottom,
-        ViewLocation::Dialog,
-    ] {
-        for spec in platform.contributions().views(location) {
-            let Some(ViewContent::Tree(TreeModel {
-                input: Some(model), ..
-            })) = platform.view_content(&spec.id)
-            else {
-                continue;
-            };
-            let input = cx.new(|cx| {
-                let mut state = InputState::new(window, cx);
-                state.set_value(model.initial_text.clone(), window, cx);
-                state
-            });
-            let view = spec.id.clone();
-            let clear = model.clear_on_submit;
-            subscriptions.push(cx.subscribe_in(
-                &input,
-                window,
-                move |this, input, event: &InputEvent, window, cx| {
-                    // A secondary Enter (Ctrl+Enter) belongs to key bindings; it
-                    // must not also submit.
-                    if matches!(
-                        event,
-                        InputEvent::PressEnter {
-                            secondary: false,
-                            ..
-                        }
-                    ) {
-                        let text = input.read(cx).value().to_string();
-                        let accepted = this.view_event(
-                            &ViewTarget::View(view.clone()),
-                            ViewEvent::InputSubmitted(text),
-                            window,
-                            cx,
-                        );
-                        if accepted && clear {
-                            input.update(cx, |input, cx| input.set_value("", window, cx));
-                        }
-                    }
-                },
-            ));
-            inputs.insert(spec.id.clone(), input);
-        }
-    }
-    inputs
+/// An input field keeps its draft until the provider changes the revision.
+struct ViewInput {
+    state: Entity<InputState>,
+    model: InputModel,
+    _subscription: Subscription,
 }
 
 fn eid(id: impl Into<String>) -> ElementId {
@@ -221,6 +168,9 @@ pub struct Workbench {
     tab_strips: HashMap<String, TabStrip>,
     /// Inputs of docked views, including filters created on first focus.
     view_inputs: BTreeMap<ViewId, Entity<InputState>>,
+    submitted_inputs: BTreeMap<ViewId, ViewInput>,
+    component_tables: HashMap<String, render::ComponentTable>,
+    component_trees: HashMap<String, render::ComponentTree>,
     _subscriptions: Vec<Subscription>,
     _pump: Task<()>,
     shutdown: Option<Task<()>>,
@@ -397,8 +347,7 @@ impl Workbench {
                 }
             });
         });
-        let mut subscriptions = vec![filter_edits, keystrokes, shutdown, appearance];
-        let view_inputs = create_view_inputs(&platform, &mut subscriptions, window, cx);
+        let subscriptions = vec![filter_edits, keystrokes, shutdown, appearance];
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -423,7 +372,10 @@ impl Workbench {
             frame: SharedFrame::default(),
             lists: HashMap::new(),
             tab_strips: HashMap::new(),
-            view_inputs,
+            view_inputs: BTreeMap::new(),
+            submitted_inputs: BTreeMap::new(),
+            component_tables: HashMap::new(),
+            component_trees: HashMap::new(),
             _subscriptions: subscriptions,
             _pump: pump,
             shutdown: None,
@@ -704,7 +656,7 @@ impl Workbench {
             .map(|document| document.id);
         if self.active_document != active {
             self.active_document = active;
-            if self.path_prompt.is_none() {
+            if self.path_prompt.is_none() && self.focused_component_table(window, cx).is_none() {
                 // The previous document's focused control may disappear in the next layout.
                 self.focus.focus(window, cx);
             }
@@ -742,7 +694,17 @@ impl Workbench {
             }
             Some(FocusTarget::ViewInput(view)) => {
                 self.prepare_view_filter(&view, window, cx);
-                if let Some(input) = self.view_inputs.get(&view) {
+                let content = self.platform.view_content(&view);
+                let model = match content.as_ref() {
+                    Some(ViewContent::Tree(tree) | ViewContent::ComponentTree(tree)) => {
+                        tree.input.as_ref()
+                    }
+                    Some(ViewContent::InputText(_, model)) => model.as_ref(),
+                    _ => None,
+                };
+                let submitted =
+                    model.map(|model| self.prepare_submitted_input(&view, model, window, cx));
+                if let Some(input) = submitted.as_ref().or_else(|| self.view_inputs.get(&view)) {
                     input.update(cx, |input, cx| input.focus(window, cx));
                 }
             }
@@ -767,6 +729,72 @@ impl Workbench {
             self.show_dialog_view(view.clone(), window, cx);
         }
         cx.notify();
+    }
+
+    fn prepare_submitted_input(
+        &mut self,
+        view: &ViewId,
+        model: &InputModel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let field = self
+            .submitted_inputs
+            .entry(view.clone())
+            .or_insert_with(|| {
+                let state = cx.new(|cx| {
+                    let mut input =
+                        InputState::new(window, cx).placeholder(model.placeholder.clone());
+                    input.set_value(model.initial_text.clone(), window, cx);
+                    input
+                });
+                let id = view.clone();
+                let subscription = cx.subscribe_in(
+                    &state,
+                    window,
+                    move |this, input, event: &InputEvent, window, cx| {
+                        if matches!(
+                            event,
+                            InputEvent::PressEnter {
+                                secondary: false,
+                                ..
+                            }
+                        ) {
+                            let clear = this
+                                .submitted_inputs
+                                .get(&id)
+                                .is_some_and(|field| field.model.clear_on_submit);
+                            let text = input.read(cx).value().to_string();
+                            let accepted = this.view_event(
+                                &ViewTarget::View(id.clone()),
+                                ViewEvent::InputSubmitted(text),
+                                window,
+                                cx,
+                            );
+                            if accepted && clear {
+                                input.update(cx, |input, cx| input.set_value("", window, cx));
+                            }
+                        }
+                    },
+                );
+                ViewInput {
+                    state,
+                    model: model.clone(),
+                    _subscription: subscription,
+                }
+            });
+        if field.model != *model {
+            field.state.update(cx, |input, cx| {
+                if field.model.revision != model.revision {
+                    input.set_value(model.initial_text.clone(), window, cx);
+                }
+                if field.model.placeholder != model.placeholder {
+                    input.set_placeholder(model.placeholder.clone(), window, cx);
+                }
+            });
+            field.model = model.clone();
+        }
+        field.state.clone()
     }
 
     /// Creates the view's table filter on first focus and synchronizes it

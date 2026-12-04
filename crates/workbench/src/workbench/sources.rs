@@ -105,6 +105,7 @@ impl Workbench {
         let ViewTarget::Document(id) = target else {
             return self.hint("source", "Source content requires a document");
         };
+        let table_focus = self.focused_component_table(window, cx);
         self.source_editors
             .retain(|id, _| self.platform.shell().document(*id).is_some());
         let editor = self.source_editors.entry(id).or_insert_with(|| {
@@ -215,6 +216,11 @@ impl Workbench {
                 editor.input.update(cx, |input, cx| {
                     input.set_cursor_position(editor_position(point), window, cx)
                 });
+                // Revealing the source moves the caret and focuses the editor.
+                // A focused table must keep receiving navigation keys.
+                if let Some(focus) = table_focus {
+                    focus.focus(window, cx);
+                }
             }
             editor.reveal = model.reveal;
         }

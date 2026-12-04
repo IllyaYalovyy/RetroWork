@@ -48,11 +48,18 @@ pub struct Subject {
 pub const SUBJECTS: &[Subject] = &[
     Subject {
         scenario: crate::scenarios::DEBUG_RUST,
-        control: crate::scenarios::DROPPED_DEBUG_BREAKPOINT,
+        control: crate::scenarios::DROPPED_DEBUG_FRAME,
         checkpoints: &[
-            "verified-breakpoint",
-            "stepped-over",
-            "continued",
+            "debug-threads",
+            "debug-stack-end",
+            "debug-enum",
+            "debug-map",
+            "debug-variables",
+            "debug-watch-error",
+            "debug-console",
+            "debug-breakpoint-options",
+            "debug-stack",
+            "debug-watch-refreshed",
             "debug-session-ended",
         ],
         prefix: "debug-rust",

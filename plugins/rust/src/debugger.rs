@@ -2,7 +2,10 @@
 
 mod adapter;
 mod breakpoints;
+mod console;
+mod inspection;
 mod session;
+mod views;
 
 use std::{
     cell::{Cell, RefCell},
@@ -283,9 +286,12 @@ impl Debugger {
     }
 
     fn toggle(&self, click: GutterClick, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        self.breakpoints
-            .borrow_mut()
-            .toggle(click, &self.workspace, cx)
+        let mut breakpoints = self.breakpoints.borrow_mut();
+        let edited = breakpoints.update_documents(&self.workspace, cx);
+        if let Some(session) = self.session.borrow_mut().as_mut() {
+            session.forget_edited_rules(&edited);
+        }
+        breakpoints.toggle(click, &self.workspace, cx)
     }
 
     fn show_marks(&self, cx: &mut CommandContext<'_>) -> Result<(), String> {
@@ -344,12 +350,13 @@ impl Debugger {
 impl DocumentObserver for Debugger {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         let mut breakpoints = self.breakpoints.borrow_mut();
-        breakpoints.update_documents(&self.workspace, cx);
+        let edited = breakpoints.update_documents(&self.workspace, cx);
         let result = self
             .session
             .borrow_mut()
             .as_mut()
             .map_or(Ok(()), |session| {
+                session.forget_edited_rules(&edited);
                 if self
                     .workspace
                     .project_for_package("cargo", &session.root)
@@ -538,5 +545,6 @@ pub(super) fn contribute(
         cx.toolbar_item(id, title, command.clone(), None, 200 + order)?;
         cx.key_binding(shortcut, command, None)?;
     }
+    views::contribute(cx, &debugger)?;
     Ok(())
 }

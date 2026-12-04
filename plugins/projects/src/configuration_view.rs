@@ -914,9 +914,8 @@ impl ViewProvider for ConfigurationsView {
                 .unwrap_or_default(),
             selected: self.selected.borrow().clone(),
             empty_hint: "Open a project with build configurations.".into(),
-            // The workbench creates fields only for views that declare one at
-            // start, before any project is open.
             input: Some(retrowork_platform::InputModel {
+                revision: 0,
                 initial_text: String::new(),
                 placeholder: "Select a name, value or New item, type, press Enter".into(),
                 // Values of this machine may be secrets.

@@ -3347,10 +3347,8 @@ fn debug_ends_when_the_running_adapter_closes_output() {
 }
 
 fn continued_adapter_platform(root: &Path) -> Platform {
-    let script = root.join("continued-adapter");
-    let settings = root.join("settings.toml");
-    fs::write(
-        &script,
+    scripted_debug_platform(
+        root,
         r#"#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 def receive():
@@ -3392,15 +3390,23 @@ if pathlib.Path("close-output").exists():
     sys.exit(0)
 send(reply(5, pause))
 send(dict(seq=6, type="event", event="stopped", body=dict(reason="pause", threadId=42)))
+threads = receive()
+assert threads["command"] == "threads"
+send(reply(7, threads, body=dict(threads=[dict(id=42, name="main")])))
 stack = receive()
 assert stack["command"] == "stackTrace" and stack["arguments"]["threadId"] == 42
-send(reply(7, stack, body=dict(stackFrames=[])))
+send(reply(8, stack, body=dict(stackFrames=[])))
 stop = receive()
 assert stop["command"] == "disconnect"
-send(reply(8, stop))
+send(reply(9, stop))
 "#,
     )
-    .unwrap();
+}
+
+fn scripted_debug_platform(root: &Path, source: &str) -> Platform {
+    let script = root.join("scripted-adapter");
+    let settings = root.join("settings.toml");
+    fs::write(&script, source).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(
         &settings,
@@ -3410,4 +3416,268 @@ send(reply(8, stop))
     let mut platform = platform_builder().user_settings(settings).build();
     open_debug_project(&mut platform, root);
     platform
+}
+
+#[test]
+fn debug_inspection_discards_delayed_replies_after_resuming() {
+    let fixture = debug_fixture();
+    let mut platform = scripted_debug_platform(
+        fixture.path(),
+        r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+def receive():
+    size = int(sys.stdin.buffer.readline().split(b':')[1])
+    assert sys.stdin.buffer.readline() == b'\r\n'
+    return json.loads(sys.stdin.buffer.read(size))
+
+seq = 0
+def send(**message):
+    global seq
+    seq += 1
+    body = json.dumps(dict(seq=seq, **message)).encode()
+    sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
+    sys.stdout.buffer.flush()
+
+def event(name, **body):
+    fields = dict(body=body) if body else {}
+    send(type="event", event=name, **fields)
+
+def reply(request, body=None, success=True, **fields):
+    if body is not None:
+        fields["body"] = body
+    send(type="response", command=request["command"], request_seq=request["seq"],
+         success=success, **fields)
+
+def stop():
+    event("stopped", reason="breakpoint", threadId=1)
+
+first = True
+held = []
+while True:
+    request = receive()
+    command = request["command"]
+    args = request.get("arguments", {})
+    if command == "initialize":
+        reply(request, dict(supportsConditionalBreakpoints=True))
+        event("initialized")
+    elif command == "launch":
+        reply(request)
+        event("output", category="stdout", output="value = ")
+        event("output", category="stderr", output="warning: ")
+        event("output", category="console", output="adapter ready\n")
+        event("stopped", reason="breakpoint")
+    elif command == "threads":
+        if first:
+            event("thread", reason="started", threadId=1)
+        reply(request, dict(threads=[dict(id=1, name="main")]))
+    elif command == "stackTrace":
+        assert args["threadId"] == 1
+        reply(request, dict(totalFrames=257, stackFrames=[
+            dict(id=7, name="main", line=13, column=1, source=dict(path=str(Path("src/main.rs").resolve()))),
+            dict(id=8, name="external", line=0, column=0),
+        ]))
+    elif command == "scopes":
+        assert args["frameId"] in [7, 8]
+        reply(request, dict(scopes=[
+            dict(name="Locals", variablesReference=1, expensive=False),
+            dict(name="Arguments", variablesReference=2, expensive=False),
+        ]))
+    elif command == "variables":
+        ref = args["variablesReference"]
+        if ref == 1:
+            reply(request, dict(variables=[
+                dict(name="sample", value="Sample", variablesReference=3),
+                dict(name="optimized", value="<optimized out>", variablesReference=0),
+                dict(name="missing", value="", variablesReference=0),
+            ]))
+        elif ref == 2:
+            reply(request, dict(variables=[dict(name="arg", value="8", variablesReference=0)]))
+        elif first:
+            held.append((request, dict(variables=[dict(name="stale child", value="old", variablesReference=0)])))
+        else:
+            reply(request, dict(variables=[dict(name="current child", value="new", variablesReference=0)]))
+            for old, response in held:
+                reply(old, response)
+            event("output", category="console", output="delayed replies delivered\n")
+    elif command == "evaluate":
+        assert args["frameId"] == 7
+        if args["expression"] == "inspect-output":
+            assert args["context"] == "variables"
+            reply(request, dict(result="evaluation result", variablesReference=0))
+            event("output", category="stdout", output="42\ncomplete line\n")
+            event("output", category="stderr", output="details\r\n")
+            event("output", category="stdout", output="x" * 2048)
+            event("output", category="stdout", output="overflow\n")
+        elif first:
+            held.append((request, dict(result="stale result", variablesReference=0)))
+            if len(held) == 3:
+                event("output", category="stdout", output="requests held\n")
+        else:
+            assert args["context"] == "watch" and args["expression"] == "sample"
+            reply(request, dict(result="fresh watch", variablesReference=0))
+    elif command == "continue":
+        assert len(held) == 3
+        first = False
+        reply(request, dict(allThreadsContinued=True))
+        event("continued", threadId=1, allThreadsContinued=True)
+        stop()
+    elif command == "setBreakpoints":
+        for breakpoint in args["breakpoints"]:
+            assert "hitCondition" not in breakpoint
+            if "condition" in breakpoint:
+                assert breakpoint["condition"] == "sample"
+                event("output", category="console", output="condition delivered\n")
+        reply(request, dict(breakpoints=[dict(verified=True) for _ in args["breakpoints"]]))
+    elif command == "disconnect":
+        reply(request)
+        break
+    else:
+        raise RuntimeError(command)
+"#,
+    );
+
+    let stack = ViewId::literal("rust.debug.stack");
+    let variables = ViewId::literal("rust.debug.variables");
+    let watches = ViewId::literal("rust.debug.watches");
+    let console = ViewId::literal("rust.debug.console");
+    let rules = ViewId::literal("rust.debug.breakpoint-options");
+    let send = |platform: &mut Platform, view: &ViewId, event| {
+        platform
+            .view_event(&ViewTarget::View(view.clone()), event)
+            .unwrap();
+    };
+    let has_variable = |platform: &Platform, expected: &str| {
+        matches!(platform.view_content(&variables), Some(ViewContent::ComponentTree(model))
+            if model.visible().iter().any(|(_, node)| node.label.contains(expected)))
+    };
+    let has_console = |platform: &Platform, expected: &str| {
+        matches!(platform.view_content(&console), Some(ViewContent::InputText(model, _))
+            if model.lines.iter().any(|line| line.text == expected))
+    };
+    let has_watch = |platform: &Platform, expected: &str| {
+        matches!(platform.view_content(&watches), Some(ViewContent::Tree(model))
+            if model.roots.iter().any(|node| node.label.contains(expected)))
+    };
+
+    debug_command(&mut platform, "rust.debug");
+    settle(&mut platform, "arguments and locals", |p| {
+        has_variable(p, "arg = 8") && has_variable(p, "sample = Sample")
+    });
+    assert!(has_variable(&platform, "optimized = <optimized out>"));
+    assert!(has_variable(&platform, "missing = <unavailable>"));
+    assert!(has_console(&platform, "value = "));
+    assert!(has_console(&platform, "warning: "));
+    assert!(has_console(&platform, "adapter ready"));
+    send(
+        &mut platform,
+        &console,
+        ViewEvent::InputSubmitted("inspect-output".into()),
+    );
+    let truncated = format!("{}…", "x".repeat(2048));
+    settle(
+        &mut platform,
+        "output streams are joined and bounded",
+        |p| {
+            has_console(p, "evaluation result")
+                && has_console(p, "value = 42")
+                && has_console(p, "warning: details")
+                && has_console(p, "complete line")
+                && has_console(p, &truncated)
+        },
+    );
+    assert!(!has_console(&platform, "value = "));
+    assert!(!has_console(&platform, "42"));
+    assert!(!has_console(&platform, "warning: "));
+    let Some(ViewContent::ComponentTable(table)) = platform.view_content(&stack) else {
+        panic!("missing stack");
+    };
+    assert_eq!(table.rows[2].cells, ["Frame", "external", "No source"]);
+    assert_eq!(table.rows.len(), 3);
+    assert_eq!(table.summary, "More frames omitted");
+    send(&mut platform, &stack, ViewEvent::RowSelect(2));
+    send(&mut platform, &stack, ViewEvent::RowSelect(1));
+
+    debug_command(&mut platform, "rust.breakpoint");
+    debug_command(&mut platform, "rust.debug.breakpoint-options");
+    assert!(
+        matches!(platform.view_content(&rules), Some(ViewContent::Tree(model))
+        if model.roots.len() == 1 && model.roots[0].id == "condition")
+    );
+    send(
+        &mut platform,
+        &rules,
+        ViewEvent::TreeSelect("condition".into()),
+    );
+    send(
+        &mut platform,
+        &rules,
+        ViewEvent::InputSubmitted("sample".into()),
+    );
+    settle(
+        &mut platform,
+        "the capability-gated rule reaches the adapter",
+        |p| has_console(p, "condition delivered"),
+    );
+
+    let expand = |platform: &mut Platform| {
+        let Some(ViewContent::ComponentTree(model)) = platform.view_content(&variables) else {
+            panic!("missing variables tree");
+        };
+        let id = model
+            .visible()
+            .iter()
+            .find(|(_, node)| node.label == "sample = Sample")
+            .map(|(_, node)| node.id.clone())
+            .unwrap();
+        send(platform, &variables, ViewEvent::TreeToggle(id));
+    };
+    settle(&mut platform, "reselected main frame variables", |p| {
+        has_variable(p, "sample = Sample")
+    });
+    expand(&mut platform);
+    send(
+        &mut platform,
+        &watches,
+        ViewEvent::InputSubmitted("sample".into()),
+    );
+    send(
+        &mut platform,
+        &console,
+        ViewEvent::InputSubmitted("held-console".into()),
+    );
+    settle(
+        &mut platform,
+        "adapter holds the first stop's inspection replies",
+        |p| has_console(p, "requests held"),
+    );
+
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.continue");
+    debug_status(&mut platform, "debug.stopped", "", mark);
+    settle(
+        &mut platform,
+        "the next stop evaluates the same watch",
+        |p| has_watch(p, "sample = fresh watch") && has_variable(p, "sample = Sample"),
+    );
+    expand(&mut platform);
+    settle(&mut platform, "new and delayed responses arrive", |p| {
+        has_console(p, "delayed replies delivered")
+    });
+    assert!(has_variable(&platform, "current child = new"));
+    assert!(!has_variable(&platform, "stale child"));
+    assert!(has_watch(&platform, "sample = fresh watch"));
+    assert!(!has_console(&platform, "stale result"));
+
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.stop");
+    debug_status(&mut platform, "debug.ended", "", mark);
+    assert!(!has_watch(&platform, "sample"));
+    assert!(!has_console(&platform, "requests held"));
+    assert!(!has_variable(&platform, "current child"));
+    assert!(matches!(
+        platform.view_content(&stack),
+        Some(ViewContent::ComponentTable(table)) if table.rows.is_empty()
+    ));
 }

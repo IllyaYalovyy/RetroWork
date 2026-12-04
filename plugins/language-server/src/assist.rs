@@ -1296,6 +1296,7 @@ impl ViewProvider for AssistView {
             selected: shown.selected.clone(),
             empty_hint: "Use the Code menu on a source file. Double-click or press Enter on a completion or code action to apply it.".into(),
             input: Some(InputModel {
+                revision: 0,
                 initial_text: String::new(),
                 placeholder: "New name for Rename Symbol, then press Enter".into(),
                 clear_on_submit: false,

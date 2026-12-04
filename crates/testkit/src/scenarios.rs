@@ -15,7 +15,7 @@ use crate::driver::{FileChange, Outcome, Ui};
 
 mod debug;
 mod everyday;
-pub use debug::{prepare_debug, toggle_debug_breakpoint};
+pub use debug::{click_debug_caller, prepare_debug, prepare_debug_frame, toggle_debug_breakpoint};
 use everyday::everyday_rust;
 pub use everyday::{
     apply_everyday_rename, expect_everyday_rename_unapplied, prepare_everyday_rename,
@@ -77,12 +77,14 @@ pub const DROPPED_GUTTER_CLICK: &str = "dropped-source-gutter-click";
 pub const DEBUG_RUST: &str = "debug-rust";
 /// Drops the first breakpoint gutter click on the debug fixture.
 pub const DROPPED_DEBUG_BREAKPOINT: &str = "dropped-debug-breakpoint";
+/// Drops the click on an available caller frame after stopping in its callee.
+pub const DROPPED_DEBUG_FRAME: &str = "dropped-debug-frame";
 
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: DEBUG_RUST,
-        proves: "starts a freshly saved Cargo binary, verifies a breakpoint, and operates the Debug menu, toolbar and shortcuts through XTEST",
+        proves: "starts a saved Cargo binary, inspects threads, stack and variables, edits watches and breakpoint rules, evaluates expressions, and controls execution through XTEST",
         run: debug::debug_rust,
         native_only: true,
     },
