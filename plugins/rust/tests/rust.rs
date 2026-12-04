@@ -3154,6 +3154,15 @@ fn open_debug_project(platform: &mut Platform, root: &Path) {
     });
 }
 
+/// Replaces the `phase` file in one step, so that a program polling it reads
+/// either the previous text or `text`, never the empty file between a
+/// truncation and the write that follows it.
+fn set_phase(root: &Path, text: &str) {
+    let next = root.join("phase.next");
+    fs::write(&next, text).unwrap();
+    fs::rename(next, root.join("phase")).unwrap();
+}
+
 #[test]
 fn gdb_debug_updates_breakpoints_while_running() {
     let fixture = debug_fixture();
@@ -3205,7 +3214,7 @@ fn gdb_debug_updates_breakpoints_while_running() {
     settle(&mut platform, "the live breakpoint is verified", |_| {
         verified(6)
     });
-    fs::write(root.join("phase"), "first").unwrap();
+    set_phase(root, "first");
     debug_status(&mut platform, "debug.location", "main.rs:6", 0);
 
     debug_command(&mut platform, "rust.debug.continue");
@@ -3220,7 +3229,7 @@ fn gdb_debug_updates_breakpoints_while_running() {
         "the replacement breakpoint is verified",
         |_| verified(7),
     );
-    fs::write(root.join("phase"), "second").unwrap();
+    set_phase(root, "second");
     debug_status(&mut platform, "debug.location", "main.rs:7", mark);
     assert!(!debug_trace(&platform, mark, "debug.location", "main.rs:6"));
     assert_eq!(fs::read_to_string(root.join("observed")).unwrap(), "second");

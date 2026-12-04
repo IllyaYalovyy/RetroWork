@@ -32,6 +32,49 @@ crates/testkit                   tests and gate runners; depends on all of the a
 - **The demo** composes these: bundled modules, packages from a directory,
   a state file, one window.
 
+## Git status
+
+The Projects plugin maps each configured project root to the nearest Git
+worktree and shares one snapshot among projects in the same worktree. Nested
+projects use their nearest repository, and linked worktrees use their own
+index and HEAD. The repository reader is independent of the workbench and
+uses gix for both sides of the index and for ignore and attribute processing.
+
+One worker coalesces edits and saves for 120 ms and polls every two seconds
+while projects or an editor file are open. A fresh read picks up externally
+replaced indexes and refs, including those outside the visible project tree.
+The platform inbox hands results back to the UI, which checks the project set
+or the document identity and revision before applying them. Gutter comparison
+uses the in-memory text and applies built-in Git normalization before comparing
+it with stage zero. Deletions are anchored on the next surviving line or the
+last line of the buffer. Repository errors retain their reason in Changes or
+in the status bar.
+
+Status limits both the encoded index and the expanded version 4 paths to
+32 MiB. Split indexes report limited status because the merge would open an
+additional index outside the checked snapshot. Before building an in-memory
+index from HEAD, the worker checks byte and depth budgets and a separate cap
+of 10,000 committed entries, including directories. A scan stops at 10,000
+changed or ignored paths, a 32 MiB dirty-file comparison, or a cooperative
+three-second deadline. When a limit is reached, the status bar
+reports it and the repository keeps its branch label. Changes shows up to 500
+rows per group. The Projects root shows up to 500 deleted paths. Gutter
+comparison accepts UTF-8 text and index blobs up to 1 MiB and shares the
+editor's 256-mark budget. Materialized files under collapsed sparse index
+directories report unavailable gutter comparisons.
+
+Each Projects tree uses its project's worktree snapshot, including when a
+parent and nested repository both track a path. Changes identifies rows by
+worktree and opens regular UTF-8 working files. At dispatch the editor must
+still resolve the file to the path checked when the request was queued.
+Deleted paths and symbolic links show a reason when activated. Ignored files
+are omitted from Changes. Submodule commit changes appear in the parent
+repository without scanning the submodule's dirty files. Rename detection
+is disabled. External filter and diff programs are excluded from automatic
+refresh. When a path requires an external clean filter, status and the
+gutter report that its content comparison is unavailable. The IDE only
+reads Git state.
+
 ## Modules and contributions
 
 A module has a manifest (id, version, kind, required platform API version,

@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) struct TreeView(pub(super) Rc<ProjectWorkspace>);
+pub(super) struct TreeView(pub(super) Rc<ProjectWorkspace>, pub(super) Rc<git::Git>);
 
 impl ViewProvider for TreeView {
     fn content(&self, _shell: &Shell) -> ViewContent {
@@ -49,6 +49,7 @@ impl ViewProvider for TreeView {
                     })
                     .collect();
                 let mut children = session.navigation.roots.clone();
+                self.1.decorate(&project.root, &mut children);
                 if !project.units.is_empty() {
                     children.push(TreeNode {
                         id: "targets".into(),
@@ -152,8 +153,20 @@ impl TreeView {
                 cx.shell.show_view(ViewId::literal(VIEW_HEALTH));
                 Ok(())
             }
-            ViewEvent::TreeSelect(node) => self.0.select(&node),
+            ViewEvent::TreeSelect(node) => {
+                if let Some(project) = git::deleted_project(&node) {
+                    self.0.select(&format!("{project}/{PROJECT_NODE}"))
+                } else {
+                    self.0.select(&node)
+                }
+            }
             ViewEvent::TreeActivate(node) => {
+                if let Some(project) = git::deleted_project(&node) {
+                    self.0.select(&format!("{project}/{PROJECT_NODE}"))?;
+                    return Err(CommandError::failed(
+                        "This deleted file has no working copy to open",
+                    ));
+                }
                 self.0.select(&node)?;
                 // Folders and units open nothing.
                 if self.0.selected_source().is_ok() {

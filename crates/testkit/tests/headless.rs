@@ -350,6 +350,65 @@ fn pass(name: &str, cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn git_status_through_project_view_and_editor(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("git-project");
+    scenarios::seed_git(&root).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .build();
+    let args = serde_json::json!({ "directory": root });
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+            Some(&args),
+        )
+        .unwrap();
+    let projects = platform
+        .services()
+        .get::<retrowork_projects::ProjectWorkspace>()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while projects.project().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Git fixture project did not open"
+        );
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    let mut driver = Headless::launch(cx, platform);
+    driver.files = Some(fixture.path().to_owned());
+    run(scenarios::GIT_CHANGES, &mut driver).unwrap();
+
+    let output = std::process::Command::new("git")
+        .current_dir(&root)
+        .args(["add", "src/note.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ui::new(&mut driver)
+        .wait_for("staged text to clear the Git gutter", |frame| {
+            frame.with_prefix("doc.gutter.").iter().all(|node| {
+                node.value
+                    .as_deref()
+                    .is_none_or(|value| !value.contains("Git:"))
+            }) && frame
+                .with_prefix("view.git.changes.node.Staged:")
+                .iter()
+                .any(|node| node.label == "src/note.txt [Modified]")
+        })
+        .unwrap();
+}
+
 macro_rules! scenario_tests {
     ($($test:ident => $name:literal),* $(,)?) => {
         $(

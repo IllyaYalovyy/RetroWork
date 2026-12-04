@@ -598,8 +598,10 @@ impl Platform {
                     kind,
                     resource,
                     event,
+                    expected_path,
                 } => {
-                    let index = self.open_document(&kind, &resource, false)?;
+                    let index =
+                        self.open_document(&kind, &resource, false, expected_path.as_deref())?;
                     if let Some(event) = event {
                         let provider = Rc::clone(&self.shell.documents()[index].provider);
                         let owner = self.shell.documents()[index].owner.clone();
@@ -636,6 +638,7 @@ impl Platform {
         kind: &DocumentKind,
         resource: &str,
         restoring: bool,
+        expected_path: Option<&Path>,
     ) -> Result<usize, CommandError> {
         let (owner, factory) = self
             .contributions
@@ -649,6 +652,18 @@ impl Platform {
             .open_path(resource)
             .and_then(|path| std::path::absolute(path).ok());
         let resource = factory.identify(resource)?;
+        if let Some(expected) = expected_path
+            && (Path::new(&resource) != expected
+                || !expected.canonicalize().is_ok_and(|path| path == expected)
+                || !expected
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file()))
+        {
+            return Err(CommandError::failed(format!(
+                "Cannot open {}: the working path changed before opening",
+                expected.display()
+            )));
+        }
         let resource = resource.as_str();
         if let Some(index) = self.shell.find_document(kind, resource) {
             self.shell.remember_open_path(index, opened_path, resource);
@@ -1330,9 +1345,9 @@ impl Platform {
             .and_then(|kind| {
                 let opened = if stored.keyed {
                     check_saved_resource(&stored.resource)
-                        .and_then(|()| self.open_document(&kind, &stored.resource, false))
+                        .and_then(|()| self.open_document(&kind, &stored.resource, false, None))
                 } else {
-                    self.open_document(&kind, &stored.resource, false)
+                    self.open_document(&kind, &stored.resource, false, None)
                 };
                 opened.inspect_err(|error| {
                     refused = stored.keyed.then(|| error.to_string());
@@ -1518,7 +1533,7 @@ impl Platform {
                 .map_err(|error| CommandError::Failed(error.to_string()))
                 .and_then(|kind| {
                     self.check_restore(&kind, &document.resource)?;
-                    self.open_document(&kind, &document.resource, true)
+                    self.open_document(&kind, &document.resource, true, None)
                 });
             match opened {
                 Ok(index) => {

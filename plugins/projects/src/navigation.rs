@@ -25,7 +25,7 @@ pub(super) fn is_file_id(id: &str) -> bool {
 }
 
 /// Recovers a relative path from a saved row key.
-fn file_id_path(id: &str) -> Option<Cow<'_, Path>> {
+pub(super) fn file_id_path(id: &str) -> Option<Cow<'_, Path>> {
     if let Some(path) = id.strip_prefix(FILE_ID) {
         return Some(Cow::Borrowed(Path::new(path)));
     }

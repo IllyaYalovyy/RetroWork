@@ -33,6 +33,7 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 - GDB 18.1 with DAP support and the toolchain's `rust-gdb` wrapper for Rust debugging. Python 3 runs the Linux debugger supervisor and the scripted adapter tests.
 - ACL tools (`setfacl`) for metadata-preservation tests, Ninja (used by the second provider and its tests), a C toolchain, `pkg-config`, and development files for libxcb, libxkbcommon,
   libxkbcommon-x11, wayland, freetype and fontconfig.
+- Git for the repository tests. The workbench reads Git repositories through a Rust library.
 - A Vulkan driver. A GPU is not required: Mesa lavapipe renders in software.
 - For UI and performance tests: a Wayland session with `Xwayland` installed
   (each run starts a private nested X server), or `RETROWORK_E2E_DISPLAY`
@@ -49,6 +50,17 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
     libxkbcommon-x11-devel wayland-devel freetype-devel fontconfig-devel \
     mesa-vulkan-drivers xorg-x11-server-Xwayland
 ```
+
+## Git status
+
+Projects labels changed and ignored files and shows the active project's
+branch or detached commit in the status bar. Open View > Git Changes
+(Ctrl+Alt+G) to see staged and unstaged changes by worktree. Double-click a
+file to open its regular working copy. The editor gutter compares the active
+buffer, including unsaved edits, with the index. Binary, conflicted and large files
+omit line marks. Files that require external clean filters report unavailable
+content comparisons. Repository actions such as staging or committing are done
+outside the IDE. [Git status limits](docs/architecture.md#git-status)
 
 ## Run the demo
 

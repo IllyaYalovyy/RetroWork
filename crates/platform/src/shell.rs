@@ -132,6 +132,7 @@ pub(crate) enum ShellRequest {
         kind: DocumentKind,
         resource: String,
         event: Option<ViewEvent>,
+        expected_path: Option<PathBuf>,
     },
     ShowView(ViewId),
     RunCommand {
@@ -983,6 +984,7 @@ impl Shell {
             kind,
             resource: resource.into(),
             event: None,
+            expected_path: None,
         });
     }
 
@@ -997,7 +999,29 @@ impl Shell {
             kind,
             resource: resource.into(),
             event: Some(event),
+            expected_path: None,
         });
+    }
+
+    /// Opens a file only if the document factory still resolves it to the
+    /// path checked by the caller before queuing the request.
+    pub fn open_document_at_checked_path(
+        &mut self,
+        kind: DocumentKind,
+        expected_path: PathBuf,
+        event: ViewEvent,
+    ) -> Result<(), CommandError> {
+        let resource = expected_path
+            .to_str()
+            .ok_or_else(|| CommandError::failed("This file path is not UTF-8"))?
+            .to_owned();
+        self.requests.push_back(ShellRequest::OpenDocument {
+            kind,
+            resource,
+            event: Some(event),
+            expected_path: Some(expected_path),
+        });
+        Ok(())
     }
 
     /// Brings a docked view to the front, or opens a dialog view, once the

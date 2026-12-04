@@ -257,6 +257,18 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "rust-policy",
     },
     Subject {
+        scenario: crate::scenarios::GIT_CHANGES,
+        control: crate::scenarios::DROPPED_GIT_CHANGES,
+        checkpoints: &[
+            "grouped-changes",
+            "changes-deleted",
+            "index-gutter",
+            "project-deleted",
+            "saved-edit",
+        ],
+        prefix: "git-changes",
+    },
+    Subject {
         scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
         control: crate::scenarios::DROPPED_PROJECT_SEARCH,
         checkpoints: &[
@@ -542,7 +554,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::PROJECT_TEXT_SEARCH];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::GIT_CHANGES];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

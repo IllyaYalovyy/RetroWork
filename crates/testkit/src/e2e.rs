@@ -701,6 +701,8 @@ impl<'a> App<'a> {
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("WAYLAND_SOCKET")
             .env("CARGO_NET_OFFLINE", "true")
+            // Fixtures in the target directory have an unrelated enclosing checkout.
+            .env("GIT_CEILING_DIRECTORIES", text(evidence.canonicalize())?)
             .current_dir(evidence)
             .stdin(Stdio::null())
             .stdout(text(File::create(

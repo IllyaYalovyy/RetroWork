@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+gix = { version = "0.90", default-features = false, features = ["sha1", "sha256", "status"] }
 notify = { workspace = true }
+ropey = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
 semver = { workspace = true }

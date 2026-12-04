@@ -38,6 +38,7 @@ mod configuration_view;
 pub mod configurations;
 mod configured;
 mod discovery;
+mod git;
 mod health;
 mod launch_save;
 pub mod model;
@@ -853,13 +854,14 @@ impl Module for ProjectsModule {
         cx.manage(workspace.clone());
         cx.session_state(workspace.clone())?;
         cx.observe_documents(workspace.clone());
+        let git = git::Git::contribute(cx, workspace.clone())?;
 
         cx.view(
             ViewId::literal(VIEW_TREE),
             "Projects",
             ViewLocation::Left,
             10,
-            Rc::new(TreeView(Rc::clone(&workspace))),
+            Rc::new(TreeView(Rc::clone(&workspace), git)),
         )?;
         cx.view(
             ViewId::literal(VIEW_HEALTH),

@@ -477,6 +477,12 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::GIT_CHANGES => {
+            let workspace = directory.join("git-project");
+            scenarios::seed_git(&workspace)?;
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::PROJECT_TEXT_SEARCH => {
             return App::launch_configured(server, setup, &state, directory, "app", |command| {
                 command.env(
@@ -2111,6 +2117,11 @@ fn run_negative_controls(
             "rust-analyzer-assistance",
         ),
         (
+            scenarios::DROPPED_GIT_CHANGES,
+            Fault::DropKeyboard,
+            scenarios::GIT_CHANGES,
+        ),
+        (
             scenarios::DROPPED_PROJECT_SEARCH,
             Fault::DropKeyboard,
             scenarios::PROJECT_TEXT_SEARCH,
@@ -2269,6 +2280,7 @@ fn run_negative_controls(
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
                     match (scenario, main) {
+                        (scenarios::GIT_CHANGES, _) => scenarios::open_git_changes(&mut ui),
                         (scenarios::PROJECT_TEXT_SEARCH, _) => {
                             scenarios::open_project_text_search(&mut ui)
                         }
@@ -2333,6 +2345,9 @@ fn run_negative_controls(
                 // The scenario failed because of the fault: detected.
                 Ok(Err(failure)) => {
                     let expected = match name {
+                        scenarios::DROPPED_GIT_CHANGES => {
+                            "trace has no `ui.activate key.ctrl-alt-g`"
+                        }
                         scenarios::DROPPED_PROJECT_SEARCH => {
                             "trace has no `ui.activate key.ctrl-shift-f`"
                         }
@@ -2810,8 +2825,7 @@ fn stale_frame_control(server: &XServer, setup: &Setup, artifacts: &Path) -> Con
     let result = (|| {
         let mut app = App::launch(server, setup, &directory.join("state"), &directory, "app")?;
         let mut ui = Ui::new(&mut app);
-        ui.click("dock.bottom.tab.sample.counter")?;
-        ui.expect_text("view.sample.counter.value", "Count: 0")?;
+        scenarios::open_native_sample(&mut ui)?;
         app.screenshot("before")?;
         let before = app.snapshot()?;
         let (width, height, pixels) = app.capture_pixels()?;

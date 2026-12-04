@@ -15,11 +15,13 @@ use crate::driver::{FileChange, Outcome, Ui};
 
 mod debug;
 mod everyday;
+mod git;
 pub use debug::{click_debug_caller, prepare_debug, prepare_debug_frame, toggle_debug_breakpoint};
 use everyday::everyday_rust;
 pub use everyday::{
     apply_everyday_rename, expect_everyday_rename_unapplied, prepare_everyday_rename,
 };
+pub use git::{DROPPED_GIT_CHANGES, GIT_CHANGES, open_git_changes, seed_git};
 
 /// One user workflow.
 pub struct Scenario {
@@ -82,6 +84,12 @@ pub const DROPPED_DEBUG_FRAME: &str = "dropped-debug-frame";
 
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: GIT_CHANGES,
+        proves: "opens Changes by shortcut, menu and dock tab, toggles the worktree and change groups, opens a changed file, and observes project, branch and gutter status while editing and saving",
+        run: git::git_changes,
+        native_only: true,
+    },
     Scenario {
         name: DEBUG_RUST,
         proves: "starts a saved Cargo binary, inspects threads, stack and variables, edits watches and breakpoint rules, evaluates expressions, and controls execution through XTEST",
@@ -6209,10 +6217,15 @@ fn project_workspace_dependencies(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("example-ran")
 }
 
-/// Tests an independently rendered plugin control through real pointer input.
+/// Opens the sample counter by bringing its bottom dock tab into view.
+pub fn open_native_sample(ui: &mut Ui<'_>) -> Outcome {
+    reach_dock_tab(ui, "bottom", "dock.bottom.tab.sample.counter")?;
+    ui.expect_text("view.sample.counter.value", "Count: 0")
+}
+
+/// Tests an independently rendered plugin control with pointer and keyboard input.
 fn native_plugin_view(ui: &mut Ui<'_>) -> Outcome {
-    ui.click("dock.bottom.tab.sample.counter")?;
-    ui.expect_text("view.sample.counter.value", "Count: 0")?;
+    open_native_sample(ui)?;
     ui.click("view.sample.counter.increment")?;
     ui.expect_text("view.sample.counter.value", "Count: 1")?;
     ui.expect_focused("view.sample.counter.increment")?;

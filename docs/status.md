@@ -7,6 +7,21 @@ access.
 
 ## Current behavior
 
+- Projects labels modified, added, deleted, untracked, conflicted and ignored
+  paths. Deleted paths appear under the project root. The active project's
+  branch or detached commit appears in the status bar. View > Git Changes
+  (Ctrl+Alt+G) groups each open worktree's staged and unstaged paths. Double-click
+  a regular working file to open it. Deleted files and symbolic links show
+  why they cannot be opened from Changes. Submodule commit changes appear in
+  the parent project.
+- The editable source gutter marks added, modified and deleted lines relative to
+  the Git index, including unsaved edits. Background refresh also picks up
+  external staging, commits and checkouts. Binary and conflicted files and
+  text over 1 MiB omit gutter marks. Status and the gutter report when a path
+  requires an external clean filter. Files beneath collapsed sparse index
+  directories omit gutter marks and show the reason. Git status is read-only. See the limits
+  and configuration behavior in [Architecture](architecture.md#git-status).
+
 - Run > Debug builds the selected Cargo binary or example with debug
   information after the same workspace save checks as Build, Run and Test.
   The executable comes from Cargo's artifact message and runs with the

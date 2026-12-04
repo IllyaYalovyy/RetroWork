@@ -1,5 +1,28 @@
 # Decisions
 
+## Git status
+
+Use [gix 0.90](https://docs.rs/gix/0.90.0/gix/) (MIT or Apache-2.0) for
+discovery, linked-worktree handling, both sides of status, branch state and
+index blobs. Enable SHA-1, SHA-256 and status. Its filtered hash
+comparison handles raw byte-size changes due to line-ending conversion. The
+library provides structured errors, ignore handling and built-in attribute
+normalization. Running Git for each refresh would require
+a subprocess and output parsing. The git2 crate would add libgit2 and its
+credential handling.
+
+Use the Histogram line diff re-exported by gix's blob support. Gix 0.90 pins
+[gix-imara-diff 0.3](https://docs.rs/gix-imara-diff/0.3.4/gix_imara_diff/),
+the Apache-2.0 fork of imara-diff. Its line hunk API covers the gutter and
+avoids adding upstream imara-diff 0.2 alongside the fork. Reuse the platform's
+existing tree, status item, gutter and inbox contributions. The worker receives
+a Ropey snapshot from the editing session and converts it to text off the UI
+thread.
+
+Git is a test prerequisite. Fixture setup uses the installed CLI to create
+commits, linked worktrees and conflicts independently of the reader being
+tested. The standard prerequisite script reports a missing executable.
+
 ## Rust debugging
 
 Use [dap 0.4.1-alpha1](https://docs.rs/dap/0.4.1-alpha1/dap/)
