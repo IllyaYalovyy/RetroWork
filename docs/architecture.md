@@ -551,6 +551,32 @@ commands. Replacement always goes through the editor's edit methods, whose edit
 event reaches the document session like typing, so there is no second route
 to the text and undo is the editor's.
 
+### Project content search
+
+The File Finder plugin contributes the Find in Projects command and the
+Search Results document. The demo registers a typed native renderer for its
+form and virtual result list. The provider captures the project scope and
+shares immutable editor-buffer snapshots with a dedicated worker. One
+pending request replaces any earlier pending request. The worker drives the
+shared ignore configuration with four walk threads, scans regular files
+through the editor's checked UTF-8 reader, and uses the captured buffers in
+place of reads for open paths. An overlapping path belongs to the deepest
+selected project root.
+
+The worker posts bounded batches to the platform inbox. Only updates for
+the running request can change the results. Stopping or starting again
+invalidates queued deliveries. A project configuration notification cancels
+the closed root's part of the scan and drops its existing and queued results.
+The native renderer sends match locations through the editor's jump path,
+which records the previous cursor in navigation history.
+
+The scan uses case-insensitive literal matching by default, optional
+line-based regexes and whole words, and project-relative include and exclude
+globs. Generated and dependency paths are opt-in. The worker counts binary,
+over-4-MiB and unreadable inputs. It stops when the 1,000-match or 2-MiB result
+payload limit is exceeded, and the provider refuses snapshots over 32 MiB.
+The feature stores no index and scans again for each request.
+
 ### Line commands and bracket matching
 
 The editor contributes seven line commands to the Edit menu. A command checks

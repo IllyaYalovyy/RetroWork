@@ -167,6 +167,20 @@ pub fn open_source(shell: &mut Shell, path: &Path, point: TextPoint) {
     send(shell, path, ViewEvent::Jump(Some(point)));
 }
 
+/// Jumps to a search result and records the previous source location, even on the same line.
+pub fn open_search_match(shell: &mut Shell, path: &Path, point: TextPoint) {
+    shell.set_status(format!("Source: {}:{point}", path.display()));
+    send(
+        shell,
+        path,
+        ViewEvent::Native(retrowork_platform::NativeValue::new(SearchJump(point))),
+    );
+}
+
+/// Carries the location of a project search match to the editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchJump(TextPoint);
+
 /// Navigates to `path` like [`open_source`] when the place in it is not known
 /// yet: the cursor stays, and [`reveal_source`] moves it later.
 pub fn open_source_file(shell: &mut Shell, path: &Path) {

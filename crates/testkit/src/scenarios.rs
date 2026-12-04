@@ -383,6 +383,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: PROJECT_TEXT_SEARCH,
+        proves: "Find in Projects searches current and all projects, filters text and paths, searches unsaved edits, opens a match with history, and removes results on close",
+        run: project_text_search,
+        native_only: true,
+    },
+    Scenario {
         name: "file-finder-live-changes",
         proves: "Find File follows files created, renamed, deleted and newly ignored by other programs, and drops a project's files when it closes",
         run: file_finder_live_changes,
@@ -3333,7 +3339,7 @@ fn refuse_log_command(ui: &mut Ui<'_>) -> Outcome {
         ui,
         "logs.filter.clear",
         "Filters › Clear Filter",
-        "Ctrl+Shift+F",
+        "Ctrl+Alt+F",
     )?;
     let reason = ui.visible(&clear)?.disabled_reason;
     if reason.as_deref() != Some(NO_LOG) {
@@ -5779,7 +5785,7 @@ fn filter_by_keyboard(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.summary", "3 of 12 records")?;
 
     // A shortcut clears the filter while the field has focus.
-    ui.press("ctrl-shift-f")?;
+    ui.press("ctrl-alt-f")?;
     ui.expect_text("doc.filter", "")?;
     ui.expect_text("doc.summary", "12 records")?;
     ui.expect_count("doc.row.", 12)?;
@@ -6399,6 +6405,183 @@ fn tools_item(ui: &mut Ui<'_>, item: &str) -> Outcome {
 fn file_finder_search_and_open(ui: &mut Ui<'_>) -> Outcome {
     open_finder_projects(ui)?;
     search_and_open_files(ui)
+}
+
+/// Search Results coverage with native keyboard and pointer input.
+pub const PROJECT_TEXT_SEARCH: &str = "project-text-search";
+/// Drops the shortcut after the search fixture projects are open.
+pub const DROPPED_PROJECT_SEARCH: &str = "dropped-project-search-shortcut";
+/// Private marker used to pause a result batch before delivery.
+pub const SEARCH_PAUSE: &str = "pause-search";
+
+const SEARCH_QUERY: &str = "doc.project-search.query";
+const SEARCH_INCLUDE: &str = "doc.project-search.include";
+const SEARCH_EXCLUDE: &str = "doc.project-search.exclude";
+const SEARCH_START: &str = "doc.project-search.start";
+const SEARCH_SUMMARY: &str = "doc.project-search.summary";
+
+fn project_text_search(ui: &mut Ui<'_>) -> Outcome {
+    open_finder_projects(ui)?;
+    search_projects_with_input(ui)
+}
+
+/// Opens the native search document using the global shortcut after projects are open.
+pub fn open_project_text_search(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-shift-f")?;
+    ui.expect_trace(mark, &[("ui.activate", "key.ctrl-shift-f")])?;
+    ui.expect_focused(SEARCH_QUERY)
+}
+
+/// Opens the same pair of projects for the dropped-input control.
+pub fn prepare_project_text_search(ui: &mut Ui<'_>) -> Outcome {
+    open_finder_projects(ui)
+}
+
+fn search_projects_with_input(ui: &mut Ui<'_>) -> Outcome {
+    open_project_text_search(ui)?;
+    ui.type_text("source")?;
+    ui.expect_text(SEARCH_QUERY, "source")?;
+    ui.press("enter")?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Search complete · 1 match in 1 file")?;
+    ui.expect_text_contains("doc.project-search.file.0", "beta / src/reader.rs")?;
+    ui.click("doc.project-search.match.1")?;
+    ui.expect_text_contains("doc.source", "beta source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("beta source")?;
+    ui.press("end")?;
+    ui.press("enter")?;
+    ui.type_text("x TOKEN token TOKENS")?;
+    place_cursor(ui, 1, 1)?;
+
+    ui.click("menu.edit")?;
+    ui.click("menu.edit.find-in-projects")?;
+    ui.expect_focused(SEARCH_QUERY)?;
+    set_search_field(ui, SEARCH_QUERY, "T.KEN")?;
+    for id in ["regex", "case", "word", "all"] {
+        let control = format!("doc.project-search.{id}");
+        ui.click(&control)?;
+        ui.expect_selected(&control, true)?;
+    }
+    set_search_field(ui, SEARCH_INCLUDE, "src/*.rs")?;
+    set_search_field(ui, SEARCH_EXCLUDE, "**/reader.rs")?;
+    ui.click(SEARCH_START)?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Search complete · 0 matches in 0 files")?;
+
+    set_search_field(ui, SEARCH_EXCLUDE, "**/unused.rs")?;
+    ui.click(SEARCH_START)?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Search complete · 1 match in 1 file")?;
+    ui.expect_text_contains("doc.project-search.match.1", "2:3  x TOKEN token TOKENS")?;
+    ui.checkpoint("unsaved-match")?;
+    ui.click("doc.project-search.match.1")?;
+    ui.expect_text_contains("doc.position", "Ln 2, Col 3")?;
+    ui.checkpoint("jumped-to-match")?;
+    ui.press("alt-left")?;
+    ui.expect_text_contains("doc.position", "Ln 1, Col 1")?;
+
+    open_project_text_search(ui)?;
+    for id in ["regex", "case", "word"] {
+        let control = format!("doc.project-search.{id}");
+        ui.click(&control)?;
+        ui.expect_selected(&control, false)?;
+    }
+    set_search_field(ui, SEARCH_QUERY, "source")?;
+    set_search_field(ui, SEARCH_INCLUDE, "")?;
+    set_search_field(ui, SEARCH_EXCLUDE, "")?;
+    ui.click(SEARCH_START)?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Search complete · 2 matches in 2 files")?;
+    ui.click("doc.project-search.generated")?;
+    ui.expect_selected("doc.project-search.generated", true)?;
+    ui.click(SEARCH_START)?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Search complete · 3 matches in 3 files")?;
+    ui.checkpoint("all-projects")?;
+
+    oversize_search_paste(ui)?;
+    stop_active_search(ui)?;
+
+    ui.click(SEARCH_START)?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Search complete · 3 matches in 3 files")?;
+    ui.click("menu.file")?;
+    ui.click("menu.file.close-project")?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "2 matches in 2 files")?;
+    ui.expect_count("doc.project-search.file.", 2)?;
+    ui.checkpoint("project-closed")
+}
+
+fn oversize_search_paste(ui: &mut Ui<'_>) -> Outcome {
+    const WARNING: &str = "doc.project-search.field-warning";
+    const LIMIT: &str = "Search text and each glob field are limited to 4,096 bytes";
+    let text = format!("oversized-paste{}", "x".repeat(32 * 1024));
+    ui.change_file("search-paste.txt", FileChange::Write(&text))?;
+    ui.press("ctrl-alt-o")?;
+    ui.choose_file(Some("search-paste.txt"))?;
+    ui.expect_text_contains("doc.source", "oversized-paste")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.press("ctrl-c")?;
+    open_project_text_search(ui)?;
+    for (field, original) in [
+        (SEARCH_QUERY, "source"),
+        (SEARCH_INCLUDE, ""),
+        (SEARCH_EXCLUDE, ""),
+    ] {
+        ui.click(field)?;
+        ui.press("ctrl-a")?;
+        ui.press("ctrl-v")?;
+        ui.expect_text(WARNING, LIMIT)?;
+        ui.expect_text(field, original)?;
+        if field == SEARCH_QUERY {
+            ui.checkpoint("oversized-paste")?;
+            ui.change_file(SEARCH_PAUSE, FileChange::Write("armed"))?;
+            ui.press("enter")?;
+            ui.expect_file(SEARCH_PAUSE, "paused")?;
+            ui.expect_text_contains(SEARCH_SUMMARY, "Searching… · 1 match in 1 file")?;
+            ui.expect_text(WARNING, LIMIT)?;
+            ui.change_file(SEARCH_PAUSE, FileChange::Remove)?;
+            ui.expect_text_contains(SEARCH_SUMMARY, "Search complete · 3 matches in 3 files")?;
+            ui.expect_text(WARNING, LIMIT)?;
+            ui.checkpoint("retained-query")?;
+        }
+        set_search_field(ui, field, "ok")?;
+        ui.expect_absent(WARNING)?;
+        set_search_field(ui, field, original)?;
+    }
+    Ok(())
+}
+
+fn stop_active_search(ui: &mut Ui<'_>) -> Outcome {
+    const FIRST_MATCH: &str = "doc.project-search.match.1";
+    ui.change_file(SEARCH_PAUSE, FileChange::Write("armed"))?;
+    ui.click(SEARCH_START)?;
+    ui.expect_file(SEARCH_PAUSE, "paused")?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Searching… · 1 match in 1 file")?;
+    let retained = ui.visible(FIRST_MATCH)?.label;
+    let mark = ui.trace_mark()?;
+    ui.click("doc.project-search.stop")?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Stopped · 1 match in 1 file")?;
+    ui.change_file(SEARCH_PAUSE, FileChange::Remove)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "doc.project-search.stop"),
+            ("project-search.delivery", "released"),
+        ],
+    )?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Stopped · 1 match in 1 file")?;
+    ui.expect_text(FIRST_MATCH, &retained)?;
+    ui.expect_count("doc.project-search.match.", 1)?;
+    ui.checkpoint("stopped-search")
+}
+
+fn set_search_field(ui: &mut Ui<'_>, id: &str, text: &str) -> Outcome {
+    ui.click(id)?;
+    ui.press("ctrl-a")?;
+    if text.is_empty() {
+        ui.press("backspace")?;
+    } else {
+        ui.type_text(text)?;
+    }
+    ui.expect_text(id, text)
 }
 
 /// The Find File workflow for the projects `alpha` and `beta`, which are

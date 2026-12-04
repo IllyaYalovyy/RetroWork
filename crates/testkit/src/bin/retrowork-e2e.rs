@@ -477,6 +477,14 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::PROJECT_TEXT_SEARCH => {
+            return App::launch_configured(server, setup, &state, directory, "app", |command| {
+                command.env(
+                    "RETROWORK_TEST_PAUSE_SEARCH",
+                    directory.join(scenarios::SEARCH_PAUSE),
+                );
+            });
+        }
         scenarios::EVERYDAY_RUST => {
             let fixtures = directory.join("fixtures");
             copy_dir(&setup.fixtures, &fixtures)?;
@@ -2103,6 +2111,11 @@ fn run_negative_controls(
             "rust-analyzer-assistance",
         ),
         (
+            scenarios::DROPPED_PROJECT_SEARCH,
+            Fault::DropKeyboard,
+            scenarios::PROJECT_TEXT_SEARCH,
+        ),
+        (
             "dropped-keyboard-finding-files",
             Fault::DropKeyboard,
             "file-finder-search-and-open",
@@ -2249,10 +2262,16 @@ fn run_negative_controls(
                     scenarios::select_workspace_main(&mut ui)?;
                     scenarios::prepare_gutter_marks(&mut ui)?;
                 }
+                if scenario == scenarios::PROJECT_TEXT_SEARCH {
+                    scenarios::prepare_project_text_search(&mut Ui::new(&mut app))?;
+                }
                 let outcome = {
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
                     match (scenario, main) {
+                        (scenarios::PROJECT_TEXT_SEARCH, _) => {
+                            scenarios::open_project_text_search(&mut ui)
+                        }
                         ("rust-analyzer-diagnostics-and-navigation", Some(main)) => {
                             scenarios::diagnose_and_navigate_rust(&mut ui, &main)
                         }
@@ -2314,6 +2333,9 @@ fn run_negative_controls(
                 // The scenario failed because of the fault: detected.
                 Ok(Err(failure)) => {
                     let expected = match name {
+                        scenarios::DROPPED_PROJECT_SEARCH => {
+                            "trace has no `ui.activate key.ctrl-shift-f`"
+                        }
                         "dropped-keyboard-opening-a-project" => {
                             "timed out waiting for `view.projects.tree.node.p1/unit:app`"
                         }

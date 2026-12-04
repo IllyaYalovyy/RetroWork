@@ -799,11 +799,7 @@ impl Module for LogsModule {
             None,
             20,
         )?;
-        cx.key_binding(
-            "ctrl-shift-f",
-            CommandId::literal(COMMAND_FILTER_CLEAR),
-            None,
-        )?;
+        cx.key_binding("ctrl-alt-f", CommandId::literal(COMMAND_FILTER_CLEAR), None)?;
 
         let reloaded = Rc::clone(&workspace);
         cx.register_command(

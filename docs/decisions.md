@@ -152,6 +152,19 @@ existing performance suspension until exclusive host access is available. With
 it, measure initial indexing, single-file changes, event bursts from builds,
 deletion and rename on large source trees.
 
+## Project text search
+
+Use ripgrep's `grep-searcher` 0.1.18, `grep-regex` 0.1.15 and
+`grep-matcher` 0.1.10 (Unlicense or MIT). The editor's existing find
+matcher operates on a single loaded document. The ripgrep libraries
+provide buffered binary detection, line numbering and match offsets
+for scanning project files while also accepting editor snapshots.
+Reuse the File Finder's `ignore` 0.4.34 configuration and its parallel
+walker for project traversal and use its override matcher for the user
+globs. The native form uses the existing GPUI components and renderer
+registry. Scan on demand and defer an index until measurements justify
+its storage and update costs. No new external tool is required.
+
 ## UI stack: GPUI through GPUI Kit 0.10.0
 
 Status: accepted for the foundation, 2026-11-17.
@@ -850,7 +863,6 @@ organization uses the existing checked workspace edit support. The Editor
 also uses the workspace's existing `ropey` dependency for formatter replies
 so save snapshots share storage with the editor. This adds no new tool or
 library to the workspace.
-
 
 ### Project refresh
 

@@ -6,6 +6,7 @@
 
 mod custom_view;
 mod gutter_sample;
+mod project_search;
 
 use std::{
     ffi::OsString,
@@ -181,6 +182,7 @@ pub fn build_platform(options: &Options) -> Platform {
             (options.state_dir.as_ref()).map(|directory| directory.join("projects")),
         ))
         .module(FileFinderModule)
+        .module(project_search::SearchResultsModule)
         .module(CargoModule)
         .module(retrowork_ninja::NinjaModule)
         .module(LanguageServerModule)

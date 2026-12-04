@@ -7,12 +7,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
 ignore = "0.4.34"
 notify.workspace = true
 nucleo = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
+ropey.workspace = true
 semver = { workspace = true }
 
 [dev-dependencies]

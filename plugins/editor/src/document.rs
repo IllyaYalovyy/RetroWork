@@ -1175,11 +1175,16 @@ impl ViewProvider for SourceDocument {
         if let ViewEvent::Reveal(point) = event {
             self.reveal_at(point);
         } else if let ViewEvent::Jump(point) = event {
-            self.history.jumped(cx.shell, point);
+            self.history.jumped(cx.shell, point, false);
             if let Some(point) = point {
                 self.reveal_at(point);
             }
         } else if let ViewEvent::Native(event) = event {
+            if let Some(crate::SearchJump(point)) = event.get::<crate::SearchJump>() {
+                self.history.jumped(cx.shell, Some(*point), true);
+                self.reveal_at(*point);
+                return Ok(());
+            }
             if let Some(Reload(document)) = event.get::<Reload>() {
                 return self.reload(*document, cx);
             }

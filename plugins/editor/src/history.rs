@@ -112,8 +112,8 @@ impl History {
     /// Records the place a jump leaves, before the target document moves its
     /// cursor to `target`. The target is the active document; the place left
     /// is the last source document seen at the end of an earlier turn. A jump
-    /// within the same file counts only when it goes far.
-    pub(crate) fn jumped(&self, shell: &Shell, target: Option<TextPoint>) {
+    /// within the same file counts when it goes far or an explicit result requests it.
+    pub(crate) fn jumped(&self, shell: &Shell, target: Option<TextPoint>, exact: bool) {
         let Some(left) = (self.last_source.get())
             .and_then(|id| shell.document(id))
             .filter(|document| document.provider.loaded() == Some(Ok(())))
@@ -126,6 +126,7 @@ impl History {
         let same_file = shell.active_document().is_some_and(|to| to.id == left.id);
         let far = match target {
             _ if !same_file => true,
+            Some(target) if exact => target != point,
             Some(target) => target.line.abs_diff(point.line) > NEARBY_LINES,
             None => false,
         };

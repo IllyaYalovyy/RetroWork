@@ -26,6 +26,8 @@
 
 mod catalog;
 mod finder;
+pub mod project_search;
+mod scan;
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -120,8 +122,10 @@ impl Module for FileFinderModule {
                 }
             }),
         )?;
+        let workspace = cx.require_service::<ProjectWorkspace>()?;
+        project_search::contribute(cx, workspace.clone())?;
         let search = Search(Rc::new(Inner {
-            workspace: cx.require_service::<ProjectWorkspace>()?,
+            workspace,
             limit,
             state: RefCell::new(State::default()),
         }));

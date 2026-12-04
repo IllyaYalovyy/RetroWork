@@ -481,3 +481,165 @@ fn the_result_limit_setting_lists_fewer_files_as_soon_as_it_changes() {
             .contains("must be between 1 and 200")
     );
 }
+
+fn search_model(
+    platform: &Platform,
+    id: DocumentId,
+) -> retrowork_file_finder::project_search::SearchResults {
+    let Some(ViewContent::Native(model)) = platform.document_content(id) else {
+        panic!("Search Results is a native view");
+    };
+    model.get().cloned().unwrap()
+}
+
+fn search_event(
+    platform: &mut Platform,
+    id: DocumentId,
+    event: retrowork_file_finder::project_search::SearchEvent,
+) {
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            ViewEvent::Native(retrowork_platform::NativeValue::new(event)),
+        )
+        .unwrap();
+}
+
+#[test]
+fn text_search_uses_open_buffers_and_discards_closed_projects() {
+    use retrowork_file_finder::project_search::{COMMAND_SEARCH, SearchEvent, SearchOptions};
+    use retrowork_platform::{TextPoint, ViewContent};
+
+    let parent = project("text");
+    let nested = parent.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    ProjectConfig::new("nested".into(), "projects.files".into(), Vec::new())
+        .create(&nested)
+        .unwrap();
+    let path = nested.join("source.rs");
+    fs::write(&path, "stale disk text\n").unwrap();
+    fs::write(parent.path().join("another.rs"), "stale disk text\n").unwrap();
+
+    let mut platform = platform();
+    open_project(&mut platform, parent.path());
+    open_project(&mut platform, &nested);
+    retrowork_editor::open_source(platform.shell_mut(), &path, TextPoint::default());
+    platform.pump();
+    settle(&mut platform, "the source has loaded", |platform| {
+        platform
+            .shell()
+            .active_document()
+            .is_some_and(|doc| doc.provider.session().is_some())
+    });
+    let source = platform.shell().active_document().unwrap().id;
+    let session = platform
+        .shell()
+        .document(source)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    session.edit("é new text new text\n".into());
+
+    command(&mut platform, COMMAND_SEARCH).unwrap();
+    let search = platform.shell().active_document().unwrap().id;
+    let run = |platform: &mut Platform, query: &str, all_projects| {
+        search_event(
+            platform,
+            search,
+            SearchEvent::Start(SearchOptions {
+                query: query.into(),
+                all_projects,
+                ..SearchOptions::default()
+            }),
+        );
+        settle(platform, "text search completes", |platform| {
+            search_model(platform, search)
+                .summary
+                .starts_with("Search complete")
+        });
+        search_model(platform, search)
+    };
+    assert!(run(&mut platform, "stale", false).files.is_empty());
+    assert_eq!(
+        run(&mut platform, "stale", true).files[0].path,
+        parent.path().join("another.rs")
+    );
+    let results = run(&mut platform, "new", true);
+    assert_eq!(results.files.len(), 1);
+    let file = &results.files[0];
+    assert_eq!(file.path, path);
+    assert_eq!(file.root, nested);
+    assert_eq!(
+        file.hits.iter().map(|hit| hit.point).collect::<Vec<_>>(),
+        [TextPoint::new(1, 3), TextPoint::new(1, 12)]
+    );
+    fs::remove_file(&path).unwrap();
+    assert_eq!(run(&mut platform, "new", true).files.len(), 1);
+
+    let results = search_model(&platform, search);
+    search_event(
+        &mut platform,
+        search,
+        SearchEvent::Open {
+            generation: results.generation,
+            path: path.clone(),
+            point: TextPoint::new(1, 3),
+        },
+    );
+    assert_eq!(platform.shell().active_document().unwrap().id, source);
+    assert!(
+        matches!(platform.document_content(source), Some(ViewContent::Source(model))
+        if model.reveal.is_some_and(|reveal| reveal.point == TextPoint::new(1, 3)))
+    );
+
+    command(&mut platform, retrowork_projects::COMMAND_CLOSE).unwrap();
+    assert!(search_model(&platform, search).files.is_empty());
+    open_project(&mut platform, &nested);
+    assert!(
+        search_model(&platform, search).files.is_empty(),
+        "reopening must not revive the result"
+    );
+}
+
+#[test]
+fn text_search_can_retry_after_stop() {
+    use retrowork_file_finder::project_search::{COMMAND_SEARCH, SearchEvent, SearchOptions};
+
+    let project = project("cancel");
+    fs::write(project.path().join("one"), "first second third").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, project.path());
+    command(&mut platform, COMMAND_SEARCH).unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    let start = |platform: &mut Platform, query: &str| {
+        search_event(
+            platform,
+            id,
+            SearchEvent::Start(SearchOptions {
+                query: query.into(),
+                ..SearchOptions::default()
+            }),
+        );
+    };
+    start(&mut platform, "first");
+    search_event(&mut platform, id, SearchEvent::Stop);
+    platform.pump();
+
+    let stopped = search_model(&platform, id);
+    assert!(stopped.summary.starts_with("Stopped"));
+    assert!(
+        stopped.files.is_empty(),
+        "queued updates must not appear after Stop"
+    );
+    start(&mut platform, "third");
+    settle(&mut platform, "the retry finishes", |platform| {
+        search_model(platform, id)
+            .summary
+            .starts_with("Search complete")
+    });
+    let retry = search_model(&platform, id);
+    assert_eq!(retry.files.len(), 1);
+    assert_eq!(retry.files[0].hits.len(), 1);
+    assert_eq!(retry.files[0].hits[0].point.column, 14);
+}

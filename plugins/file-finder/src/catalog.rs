@@ -119,21 +119,28 @@ pub(crate) fn concerns_a_project(roots: &[PathBuf], path: &Path) -> bool {
 }
 
 /// Names that are never indexed or watched, at any depth.
-fn excluded(name: &OsStr) -> bool {
+pub(crate) fn excluded(name: &OsStr) -> bool {
     matches!(name.to_str(), Some(".git" | ".retrowork" | "target"))
 }
 
 /// A walk over `root` that never leaves it or follows links. Global git
 /// configuration is not read, so the same files are hidden on every machine.
 fn walker(root: &Path, max_depth: usize) -> ignore::Walk {
-    WalkBuilder::new(root)
-        .hidden(false)
-        .require_git(false)
-        .git_global(false)
-        .follow_links(false)
+    walk_builder(root)
         .max_depth(Some(max_depth))
         .filter_entry(|entry| !excluded(entry.file_name()))
         .build()
+}
+
+/// The shared ignore and symlink policy for project walks.
+pub(crate) fn walk_builder(root: &Path) -> WalkBuilder {
+    let mut walker = WalkBuilder::new(root);
+    walker
+        .hidden(false)
+        .require_git(false)
+        .git_global(false)
+        .follow_links(false);
+    walker
 }
 
 /// Reads every file below `root` that ignore rules allow. `on_directory` is
@@ -309,7 +316,7 @@ impl DirRules {
 /// matching rule decides, and a directory hidden by a rule hides all it holds.
 /// Like the walker, which is told not to require a repository, it applies the
 /// rules of every directory above, even across a repository's root.
-fn hidden(root: &Path, target: &Path, is_dir: bool) -> bool {
+pub(crate) fn hidden(root: &Path, target: &Path, is_dir: bool) -> bool {
     let rules: Vec<DirRules> = target.ancestors().skip(1).map(DirRules::load).collect();
     target
         .ancestors()

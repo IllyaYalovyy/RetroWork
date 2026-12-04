@@ -677,6 +677,33 @@ validated: Nucleo for matching, `ignore` for traversal and ignore rules, and
   Find File menu item and shortcut is operated by those scenarios. The module is
   inside the line-coverage scope. No performance run was made.
 
+### Project text search
+
+**Edit > Find in Projects** (`Ctrl+Shift+F`) opens Search Results. Enter or
+**Search** runs a literal or line-based regular-expression search. Case and
+whole-word switches apply to both modes. Include and exclude accept
+comma-separated project-relative globs. The default scope is the active
+project. **All open projects** searches every open project. The query and
+each glob field are limited to 4,096 bytes. Oversized edits are rejected
+with a message alongside the live search status. The field keeps its
+previous value.
+
+File Finder's ignore rules apply. **Generated and dependencies** admits
+declared generated and library roots and conventional `vendor` and
+`node_modules` directories subject to those rules. It does not search external
+dependency caches. Build output under `target`, `.git` and `.retrowork` are
+always excluded. Open documents are read from their snapshots when Search
+starts. The summary counts skipped binary (NUL or invalid UTF-8), oversized
+(over 4 MiB) and unreadable files.
+
+The native view streams file groups with line and column previews. A click
+opens the match and adds the location left to Go Back history. **Stop**
+keeps the results already received. Starting again replaces them, and a
+closed project loses its results even if the same folder is reopened.
+The status shows when the search reaches 1,000 matches or 2 MiB in result
+data, or refuses to start because open buffer snapshots would exceed
+32 MiB. Results are in memory for the current session.
+
 ### Rust formatting
 
 - **Code > Format Document** (`Alt+Shift+F`) and **Format Selection** format the

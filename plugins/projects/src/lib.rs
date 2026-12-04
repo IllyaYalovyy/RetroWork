@@ -563,6 +563,24 @@ impl ProjectWorkspace {
             .collect()
     }
 
+    /// Project-relative paths classified as libraries by the open project's provider or settings.
+    pub fn library_roots(&self, root: &Path) -> Vec<PathBuf> {
+        let state = self.state.borrow();
+        std::iter::once(&state.active)
+            .chain(state.others.values())
+            .find(|session| {
+                session
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.project.root == root)
+            })
+            .into_iter()
+            .flat_map(|session| session.navigation.logical_roots.iter())
+            .filter(|root| root.group == config::Group::Libraries)
+            .map(|root| root.path.clone())
+            .collect()
+    }
+
     /// Project folders and display names, with the active project first.
     pub fn project_names(&self) -> Vec<(PathBuf, String)> {
         let state = self.state.borrow();

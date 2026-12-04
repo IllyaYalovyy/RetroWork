@@ -474,7 +474,7 @@ fn measure_window(
         )?;
         let widened = timed(
             &mut app,
-            |app| app.key("ctrl-shift-f"),
+            |app| app.key("ctrl-alt-f"),
             summary_is(all.clone()),
         )?;
         if run > 0 {

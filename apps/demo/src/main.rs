@@ -27,6 +27,11 @@ fn main() -> ExitCode {
         {
             pause_workspace_edit(platform.shell_mut(), marker.into());
         }
+        if options.automation_socket.is_some()
+            && let Some(marker) = std::env::var_os("RETROWORK_TEST_PAUSE_SEARCH")
+        {
+            pause_search_delivery(&platform, marker.into());
+        }
         let (width, height) = options.window_size;
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -86,5 +91,27 @@ fn pause_workspace_edit(shell: &mut retrowork_platform::Shell, marker: std::path
         Err(io::Error::other(
             "native test interrupted before the second workspace write",
         ))
+    });
+}
+
+/// Holds the second update of an armed search until the native runner releases it.
+fn pause_search_delivery(platform: &retrowork_platform::Platform, marker: std::path::PathBuf) {
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+
+    retrowork_file_finder::project_search::observe_delivery(platform.services(), move |index| {
+        if index != 1
+            || fs::read_to_string(&marker).as_deref().ok() != Some("armed")
+            || fs::write(&marker, "paused").is_err()
+        {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        !marker.exists()
     });
 }

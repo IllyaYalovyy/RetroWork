@@ -151,11 +151,33 @@ the expressions. Editing a source file clears its session-local breakpoint
 options. The underlying source breakpoints are saved per project.
 
 
+**Edit > Find in Projects** (`Ctrl+Shift+F`) opens Search Results. Type text
+and press Enter or click **Search**. Search starts in the active project.
+Turn on **All open projects** to search every open project. **Regex** uses
+line-based regular expressions. **Match case** and **Whole word** also work
+with literal text. Include and exclude globs are relative to each project
+root and accept comma-separated patterns. Each of the three fields accepts
+up to 4,096 bytes. If an edit exceeds the limit, the form shows a message
+and keeps the previous value.
+
+Search uses the same ignore files as Find File. Enable **Generated and
+dependencies** to include declared generated and library roots and the
+`vendor` and `node_modules` directories allowed by the ignore rules.
+`.git`, `.retrowork` and `target` stay excluded. Open editor buffers supply
+their current text when you start the search. Click a match to jump to its
+line and column. **Stop** keeps the results received so far, a new search
+replaces them, and closing a project removes its results. The summary counts
+skipped binary, over-4-MiB and unreadable files and reports the 1,000-match,
+2-MiB result or 32-MiB open-buffer limit if reached. Search scans local
+project files on demand. In the log sample, **Clear Filter** uses
+`Ctrl+Alt+F`.
+
 After a jump, Go > Back (`Alt+Left`) returns to where you were and
 Go > Forward (`Alt+Right`) goes there again. A jump is a definition,
 reference, symbol, problem, test result, Find File or Projects selection that
 opens another file, or one of these or Go to Line moving more than ten lines
-within a file. A closed file is opened again; a file that no longer exists is
+within a file. A Search Results jump records even a nearby location. A
+closed file is opened again; a file that no longer exists is
 skipped with a message; a place past the end of a shortened line or file lands
 at that end. Each direction remembers 50 places until you quit. Places are
 line and column numbers, so they do not move with later edits, and moving the
