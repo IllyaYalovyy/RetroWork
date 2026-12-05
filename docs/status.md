@@ -5,6 +5,19 @@ community-plugin SDK. The reviewed foundation refactorings are implemented.
 Performance runs are suspended until explicitly authorized with exclusive host
 access.
 
+## Local installation
+
+The source installer builds and installs RetroWork on Linux under a chosen
+prefix with a desktop launcher, icon, sample packages and license inventories
+for the shipped executables. The workbench and its samples can run outside the
+checkout. Help > About RetroWork and `--version` report version and build
+information. Uninstall preserves settings and recovery data by default.
+See [Install on Linux](../README.md#install-on-linux).
+
+The installer uses the host's graphics libraries and development tools.
+Users can install declarative and process packages. Language adapters and
+native workbench views still need to be compiled into the application.
+
 ## Rust MVP support
 
 | Workflow | Supported behavior and limits |

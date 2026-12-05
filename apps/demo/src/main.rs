@@ -3,11 +3,11 @@
 use std::process::ExitCode;
 
 use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use retrowork_demo::{Environment, Options, USAGE, build_platform};
+use retrowork_demo::{BUILD_INFO, Environment, Options, USAGE, build_platform};
 use retrowork_workbench::{automation, open_workbench};
 
 fn main() -> ExitCode {
-    let options = match Options::parse(std::env::args().skip(1), &Environment::from_process()) {
+    let mut options = match Options::parse(std::env::args().skip(1), &Environment::from_process()) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("retrowork-demo: {message}\n\n{USAGE}");
@@ -17,6 +17,13 @@ fn main() -> ExitCode {
     if options.help {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if options.version {
+        println!("{BUILD_INFO}");
+        return ExitCode::SUCCESS;
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        options.find_installed_samples(&executable);
     }
 
     gpui::application().run(move |cx| {
@@ -40,9 +47,10 @@ fn main() -> ExitCode {
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("RetroWork Demo".into()),
+                title: Some("RetroWork".into()),
                 ..Default::default()
             }),
+            app_id: Some("io.github.yalovyy.RetroWork".into()),
             ..Default::default()
         };
         let (window, workbench) = match open_workbench(platform, window_options, cx) {

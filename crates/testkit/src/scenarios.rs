@@ -71,6 +71,11 @@ pub const SOURCE_FILES: &str = "create-open-and-rename-source-files";
 /// Pointer fault applied to the Rename button.
 pub const DROPPED_FILE_RENAME: &str = "dropped-pointer-confirming-file-rename";
 
+/// Workbench controls and sample package discovery in a Linux installation.
+pub const INSTALLED_APP: &str = "installed-application";
+/// Drops the click on About after opening the Help menu.
+pub const DROPPED_ABOUT: &str = "dropped-pointer-opening-about";
+
 /// Native Rust editing and testing in one workspace session.
 pub const EVERYDAY_RUST: &str = "everyday-rust-edit-and-test";
 /// Drops the Apply click in the everyday workflow's rename preview.
@@ -90,6 +95,12 @@ pub const DROPPED_DEBUG_FRAME: &str = "dropped-debug-frame";
 
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: INSTALLED_APP,
+        proves: "launches outside the checkout, opens and closes About, and runs the bundled and separately installed process example commands",
+        run: installed_application,
+        native_only: true,
+    },
     Scenario {
         name: GIT_REVIEW,
         proves: "opens HEAD and index comparisons, navigates and reverts hunks, undoes the revert, and edits and saves through the ordinary source",
@@ -6200,6 +6211,12 @@ pub fn expect_arranged_docks(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn process_plugin_action(ui: &mut Ui<'_>) -> Outcome {
+    run_process_sample(ui)?;
+    ui.checkpoint("plugin-output")
+}
+
+/// Opens a sample log and verifies the process package's visible result.
+pub fn run_process_sample(ui: &mut Ui<'_>) -> Outcome {
     open_auth(ui)?;
     ui.press("ctrl-1")?;
     ui.expect_text("doc.summary", "3 of 12 records")?;
@@ -6218,8 +6235,36 @@ fn process_plugin_action(ui: &mut Ui<'_>) -> Outcome {
             ("plugin.invoked", "sample.top-components"),
             ("plugin.completed", "sample.top-components"),
         ],
-    )?;
-    ui.checkpoint("plugin-output")
+    )
+}
+
+/// Opens About from the Help menu and waits for the build details to render.
+pub fn open_about_dialog(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click("menu.help.about")?;
+    ui.expect_present("dialog.retrowork.about.close")?;
+    ui.expect_trace(mark, &[("dialog.opened", "retrowork.about")])
+}
+
+/// Exercises the installed workbench and the separately located sample packages.
+fn installed_application(ui: &mut Ui<'_>) -> Outcome {
+    const CLOSE: &str = "dialog.retrowork.about.close";
+    ui.click("menu.help")?;
+    open_about_dialog(ui)?;
+    let version: String = serde_json::from_str(&ui.read_file("installed-version.json")?)
+        .map_err(|error| format!("read installed CLI version: {error}"))?;
+    for (index, line) in version.lines().enumerate() {
+        let id = format!("view.retrowork.about.line.{index}");
+        ui.expect_text(&id, line)?;
+    }
+    ui.checkpoint("about-build")?;
+    ui.click(CLOSE)?;
+    ui.expect_absent(CLOSE)?;
+    ui.click("menu.help")?;
+    open_about_dialog(ui)?;
+    ui.press("escape")?;
+    ui.expect_absent(CLOSE)?;
+    process_plugin_action(ui)
 }
 
 /// Exercises target selection with local dependencies and a build script.

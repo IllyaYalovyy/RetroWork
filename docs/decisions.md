@@ -1,5 +1,25 @@
 # Decisions
 
+## Local Linux installation
+
+Use cargo-about 0.9 (MIT or Apache-2.0) to resolve the locked Cargo graph,
+enforce the license allowlist and render notices for both shipped executables.
+It resolves SPDX expressions for the active target and includes license texts.
+Parsing Cargo metadata by hand would duplicate that work and could miss the
+conditions of a dependency. The installer invokes the installed cargo-about
+without a version check and requires strict generation. Private path
+dependencies are validated alongside published crates.
+
+Use Bash and GNU coreutils for the prefix layout and util-linux's `flock` to
+serialize file changes between installer instances. Holding the prefix
+directory open keeps a stable lock without adding a removable lock file.
+Use standard XDG desktop entries and icon locations for desktop integration,
+with sed for the two layers of launcher escaping. No desktop database tool is
+needed for this application launcher. Reuse the package loader and workbench
+dialog for installed samples and About. Include links to exact crates.io
+source archives in the notices for access to the shipped dependencies'
+sources, including the crates under MPL-2.0.
+
 ## Rust release fixture
 
 Use Cargo's existing path dependencies, build script and `proc_macro` API

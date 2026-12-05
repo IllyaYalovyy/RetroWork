@@ -27,6 +27,8 @@ use serde::Serialize;
 
 #[path = "retrowork-e2e/everyday.rs"]
 mod everyday;
+#[path = "retrowork-e2e/packaging.rs"]
+mod packaging;
 
 const USAGE: &str = "\
 Drives the RetroWork demo executable through its real window.
@@ -254,7 +256,9 @@ fn run(args: Args) -> Outcome<bool> {
     for scenario in SCENARIOS.iter().filter(|scenario| wanted(scenario.name)) {
         // Only what a passing scenario operated counts as exercised.
         let mut seen = Coverage::default();
-        let report = if scenario.name == scenarios::SOURCE_FILES {
+        let report = if scenario.name == scenarios::INSTALLED_APP {
+            packaging::run(&server, &setup, &artifacts, scenario, &mut seen)
+        } else if scenario.name == scenarios::SOURCE_FILES {
             run_source_files(&server, &setup, &artifacts, scenario, &mut seen)
         } else if scenario.name == scenarios::EVERYDAY_RUST {
             everyday::run(&server, &setup, &artifacts, scenario, &mut seen)
@@ -295,6 +299,20 @@ fn run(args: Args) -> Outcome<bool> {
     } else {
         Vec::new()
     };
+    if let Some(installation) = reports
+        .iter_mut()
+        .find(|report| report.name == scenarios::INSTALLED_APP && report.status == "passed")
+    {
+        match packaging::remove(&setup, &artifacts.join(scenarios::INSTALLED_APP)) {
+            Ok(()) => installation
+                .evidence
+                .push("uninstall-retry.json".to_owned()),
+            Err(error) => {
+                installation.status = "failed";
+                installation.error = Some(error);
+            }
+        }
+    }
     let _ = fs::remove_dir_all(&sockets);
 
     let passed = !reports.is_empty()
@@ -2450,6 +2468,9 @@ fn run_negative_controls(
         })
         .collect();
     let wanted = |scenario| only.is_none_or(|only| only == scenario);
+    if wanted(scenarios::INSTALLED_APP) {
+        reports.push(packaging::negative_control(server, setup, artifacts));
+    }
     if wanted("native-plugin-view") {
         reports.push(stale_frame_control(server, setup, artifacts));
     }

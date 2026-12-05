@@ -1,6 +1,17 @@
 # Writing plugins
 
-There are three ways to add a feature. Pick the least powerful that works.
+Users can install declarative and process packages by placing each package
+directory under the selected package root. A language adapter, project
+provider or native UI renderer is a compiled-in Rust module and requires an
+application rebuild. The package API version in `requires-api` follows semver
+and is checked at activation. Process packages also negotiate wire protocol
+version 0 before the first invocation.
+
+| Extension type | Supported contributions |
+|---|---|
+| Declarative package | Extension data, menu items, toolbar items and shortcuts targeting existing commands |
+| Process package | The same manifest contributions, plus commands implemented out of process with output and status effects |
+| Compiled-in module | Commands, menus and context menus, toolbar items, shortcuts, views, document factories, services and extension points. Native renderers use workbench APIs. |
 
 ## Declarative package
 
@@ -87,6 +98,46 @@ Limits today: plugins run with the user's privileges, cannot add views, and
 cannot cancel requests. Child processes a plugin starts are not stopped with
 it. `plugins/external-sample` is a complete plugin that shares no code with
 RetroWork.
+
+## Build and test the examples
+
+Install RetroWork as described in the [README](../README.md#install-on-linux).
+From the checkout, copy both examples to a separate directory. The
+declarative package needs only its manifest and log files. Build the process
+example and place the executable beside its manifest:
+
+```sh
+prefix="$HOME/.local"
+examples="$HOME/retrowork-examples"
+mkdir -p "$examples"
+cp -R packages/sample-workspace packages/sample-top-components "$examples/"
+cargo build --release --locked -p retrowork-plugin-sample
+install -m 755 target/release/retrowork-plugin-sample "$examples/sample-top-components/"
+cd "$HOME"
+"$prefix/bin/retrowork" --samples --packages "$examples"
+```
+
+In the **Sources** tab, open `auth.log` under **services**. This uses the
+declarative package's relative resource path. Choose **Filters > Errors Only**
+or press **Ctrl+1** and check
+that **3 of 12 records** remain. Choose **Tools > Top Components (process
+plugin)**. Output lists two records from `auth.db` and one from
+`auth.session`, and the status bar reads **Top components: 2 found**.
+Run with `--samples` alone to try the copies shipped in the installation.
+From the checkout, run the native installation scenario with mouse and
+keyboard input:
+
+```sh
+cargo build --locked -p retrowork-demo -p retrowork-plugin-sample
+cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --only installed-application
+```
+
+For a compiled-in UI example, run `cargo run -- --samples` from the checkout.
+Open **Native Sample** in the bottom dock and click **Increment**. Press
+**Enter** and **Space** while the button has focus. The count should reach
+three. The `native-plugin-view` scenario automates those inputs. The
+[Rust workflow](../README.md#rust-mvp-workflow) exercises the compiled-in
+Rust language adapter and Cargo provider.
 
 ## Modules that use the open projects
 

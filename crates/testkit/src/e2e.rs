@@ -674,8 +674,7 @@ impl<'a> App<'a> {
         let mut command = Command::new(&setup.demo);
         command
             .arg("--samples")
-            .arg("--packages")
-            .arg(&setup.packages)
+            .env("RETROWORK_PACKAGES", &setup.packages)
             .arg("--state-dir")
             .arg(state_dir)
             // Never the settings of the person running the tests.

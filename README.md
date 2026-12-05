@@ -27,13 +27,16 @@ Licensed under Apache-2.0 ([LICENSE](LICENSE)).
 Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 [Platform support](#platform-support)).
 
-- Rust stable (1.95 or newer; developed with 1.99.1), with `rustfmt`, `clippy` and
+- Rust stable (1.95 or newer; tested with Rust and Cargo 1.100.0), with `rustfmt`, `clippy` and
   `rust-analyzer` (`rustup component add rust-analyzer`; the Rust module runs it and
-  its tests need it).
-- GDB 18.1 with DAP support and the toolchain's `rust-gdb` wrapper for Rust debugging. Python 3 runs the Linux debugger supervisor and the scripted adapter tests.
+  its tests need it). The tested rust-analyzer version is 1.100.0.
+- GDB 18.1, including its Debug Adapter Protocol (DAP) interpreter, is the
+  tested debug adapter. Use the toolchain's `rust-gdb` wrapper for Rust debugging.
+  Python 3 runs the Linux debugger supervisor and the scripted adapter tests.
 - ACL tools (`setfacl`) for metadata-preservation tests, Ninja (used by the second provider and its tests), a C toolchain, `pkg-config`, and development files for libxcb, libxkbcommon,
   libxkbcommon-x11, wayland, freetype and fontconfig.
-- Git for staging, discarding and committing from the workbench, and for repository tests.
+- Git (tested with 2.56.1) for staging, discarding and committing from the workbench
+  and for repository tests.
 - A Vulkan driver. A GPU is not required: Mesa lavapipe renders in software.
 - For UI and performance tests: a Wayland session with `Xwayland` installed
   (each run starts a private nested X server), or `RETROWORK_E2E_DISPLAY`
@@ -53,7 +56,8 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
 
 ## Rust MVP workflow
 
-1. Start RetroWork with `cargo run`. Choose **File > Import Project** and
+1. Start RetroWork from the application menu, run `retrowork` if it's on your
+   PATH, or use `cargo run` from a checkout. Choose **File > Import Project** and
    select the directory with the workspace's root `Cargo.toml`. Use
    **File > Open Project** for a project that already has RetroWork
    configuration. Cargo resolves the members and targets.
@@ -115,6 +119,45 @@ worktree. Git uses the staged snapshot with your configured identity, hooks
 and signing. Failures appear in Output and keep the draft available for
 retry. The message field accepts one line. Editor drafts remain in the editor.
 [Git status and comparison limits](docs/architecture.md#git-status)
+
+## Install on Linux
+
+From the source checkout, with the build requirements above, make
+`cargo-about` available to Cargo (tested with 0.9.3). The installer uses GNU
+coreutils, `sed` and `flock` from util-linux.
+
+```sh
+bash scripts/install.sh install --prefix "$HOME/opt/RetroWork"
+"$HOME/opt/RetroWork/bin/retrowork" --version
+"$HOME/opt/RetroWork/bin/retrowork-uninstall"
+```
+
+Omit `--prefix` to use `$HOME/.local`. The script builds for the host in
+Cargo's release profile and installs the binary, desktop launcher, icon,
+sample packages and third-party crate license inventories. Find
+`third-party-licenses.html` and `sample-plugin-licenses.html` in
+`PREFIX/share/retrowork`. Linux desktops
+discover the launcher when `PREFIX/share` is on the XDG data search path.
+At a custom prefix you can launch the binary directly from any directory.
+RetroWork uses the system graphics stack and external development tools.
+The script provides a source-based local installation without an updater
+or distribution package.
+
+**Help > About RetroWork** shows the same version, build profile, target and
+compiler as `--version`. Run `retrowork --samples` to load the bundled samples
+and their data. Supply `--packages DIR` or `RETROWORK_PACKAGES` to choose a
+different package root. See the [plugin examples](docs/plugins.md#build-and-test-the-examples).
+
+The installed uninstaller runs without the checkout. You can also run
+`bash scripts/install.sh uninstall --prefix PREFIX` from the checkout.
+Installation refuses existing files at its destinations unless it can prove
+they belong to RetroWork. Keep the ownership records in the prefix. The
+installed files and records must share a filesystem that supports hard links.
+Uninstall preserves settings, state and recovery data. Run
+`retrowork-uninstall --purge` to also delete this user's `retrowork-demo` directories
+under `XDG_CONFIG_HOME` and `XDG_STATE_HOME` (defaults `~/.config` and
+`~/.local/state`). Close RetroWork before updating or removing it. If the
+operation is interrupted, run the same command again.
 
 ## Run the demo
 
@@ -642,7 +685,7 @@ Output says so and that file is not monitored.
 | `bash scripts/check.sh` | The full gate: all checks below except suspended performance tests. Fails if any step fails or cannot run. |
 | `bash scripts/check.sh --fast` | Formatting, Clippy, rustdoc, all `cargo test` suites. No window needed. |
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
-| `cargo run -p retrowork-testkit --bin retrowork-e2e` | The demo executable in a real window, driven by X11 input. |
+| `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST, including the installed release application. The installation scenario needs `cargo-about`. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |
 | `bash scripts/coverage.sh` | At least 90% aggregate line coverage of platform, editor, Projects, File Finder, Cargo, Ninja, Language Servers, Rust, Logs and Log Stats. |
 
@@ -653,8 +696,8 @@ performance run, build those same packages with `--release` first.
 Evidence is written to `target/check.log` (the whole gate run), `target/e2e/`
 (screenshots, element snapshots, event traces, `report.json`),
 `target/perf/report.json` and `target/coverage/`. When `KTASK_ARTIFACT_DIR`
-is set, the gate also copies the native report, the Rust navigation
-scenario's evidence and the coverage summary there as flat files.
+is set, the gate also copies the native report, evidence for the scenarios
+under review and the coverage summary there as flat files.
 [docs/testing.md](docs/testing.md) explains the test tiers and how to add a
 UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 

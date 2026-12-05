@@ -4,6 +4,7 @@
 //! packages and state live, and how the command line is read. `main.rs` adds
 //! the window.
 
+mod about;
 mod custom_view;
 mod gutter_sample;
 mod project_search;
@@ -23,16 +24,18 @@ use retrowork_platform::{Platform, StateStore, Tone, load_packages};
 use retrowork_projects::ProjectsModule;
 use retrowork_rust::RustModule;
 
+pub use about::BUILD_INFO;
+
 /// Help text printed for `--help` and after a command-line error.
 pub const USAGE: &str = "\
 RetroWork: a native project workbench built on the RetroWork platform.
 
-Usage: retrowork-demo [OPTIONS]
+Usage: retrowork [OPTIONS]
 
 Options:
   --samples                  Enable the optional log, native-view and gutter demonstrations
   --packages <DIR>            Directory of packages to load
-                              [default: $RETROWORK_PACKAGES, otherwise none]
+                              [default: $RETROWORK_PACKAGES, then installed samples with --samples]
   --state-dir <DIR>           Directory for persisted state, crash recovery and
                               the local configuration choices of projects
                               [default: $XDG_STATE_HOME/retrowork-demo]
@@ -49,6 +52,7 @@ Options:
   --exit-report <PATH>        On normal exit, write the event trace and the list of
                               contributed controls to this JSON file. For tests.
   -h, --help                  Print this help
+  -V, --version               Print the version and build information
 ";
 
 /// How the demo was asked to start, from the command line and environment.
@@ -65,6 +69,8 @@ pub struct Options {
     pub automation_socket: Option<PathBuf>,
     pub exit_report: Option<PathBuf>,
     pub help: bool,
+    /// Whether to print build information without opening a window.
+    pub version: bool,
 }
 
 impl Default for Options {
@@ -79,6 +85,7 @@ impl Default for Options {
             automation_socket: None,
             exit_report: None,
             help: false,
+            version: false,
         }
     }
 }
@@ -141,6 +148,7 @@ impl Options {
                 |name: &str| args.next().ok_or_else(|| format!("`{name}` needs a value"));
             match arg.as_str() {
                 "-h" | "--help" => options.help = true,
+                "-V" | "--version" => options.version = true,
                 "--samples" => options.samples = true,
                 "--packages" => options.packages = Some(value("--packages")?.into()),
                 "--state-dir" => options.state_dir = Some(value("--state-dir")?.into()),
@@ -170,6 +178,22 @@ impl Options {
         }
         Ok(options)
     }
+
+    /// Looks for the installer-owned samples beside the executable's prefix.
+    /// An explicit package directory always takes precedence.
+    pub fn find_installed_samples(&mut self, executable: &Path) {
+        if self.samples
+            && self.packages.is_none()
+            && let Some(bin) = executable.parent()
+            && bin.ends_with("bin")
+            && let Some(prefix) = bin.parent()
+        {
+            let packages = prefix.join("share/retrowork/packages");
+            if packages.is_dir() {
+                self.packages = Some(packages);
+            }
+        }
+    }
 }
 
 /// Builds the platform of the demo: bundled modules, then packages from
@@ -177,6 +201,7 @@ impl Options {
 pub fn build_platform(options: &Options) -> Platform {
     let mut builder = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
+        .module(about::AboutModule)
         .module(EditorModule)
         .module(ProjectsModule::with_local_state(
             (options.state_dir.as_ref()).map(|directory| directory.join("projects")),
@@ -229,6 +254,36 @@ mod tests {
 
     fn parse(args: &[&str], environment: &Environment) -> Result<Options, String> {
         Options::parse(args.iter().map(|arg| (*arg).to_owned()), environment)
+    }
+
+    #[test]
+    fn installed_samples_use_the_executable_prefix_unless_overridden() {
+        let prefix = tempfile::tempdir().unwrap();
+        let executable = prefix.path().join("bin/retrowork");
+        let packages = prefix.path().join("share/retrowork/packages");
+        std::fs::create_dir_all(&packages).unwrap();
+
+        let mut normal = Options::default();
+        normal.find_installed_samples(&executable);
+        assert_eq!(normal.packages, None);
+
+        let mut samples = parse(&["--samples"], &Environment::default()).unwrap();
+        samples.find_installed_samples(&prefix.path().join("target/debug/retrowork-demo"));
+        assert_eq!(samples.packages, None);
+        samples.find_installed_samples(&executable);
+        assert_eq!(samples.packages, Some(packages));
+
+        let env = Environment {
+            packages: Some("/external".into()),
+            ..Environment::default()
+        };
+        let mut samples = parse(&["--samples"], &env).unwrap();
+        samples.find_installed_samples(&executable);
+        assert_eq!(samples.packages, Some("/external".into()));
+
+        let mut samples = parse(&["--samples", "--packages", "/explicit"], &env).unwrap();
+        samples.find_installed_samples(&executable);
+        assert_eq!(samples.packages, Some("/explicit".into()));
     }
 
     #[test]
@@ -338,6 +393,7 @@ mod tests {
                 automation_socket: Some("/tmp/a.sock".into()),
                 exit_report: Some("/tmp/exit.json".into()),
                 help: false,
+                version: false,
             }
         );
         assert_eq!(
@@ -345,6 +401,7 @@ mod tests {
             None
         );
         assert!(parse(&["-h"], &environment).unwrap().help);
+        assert!(parse(&["--version"], &environment).unwrap().version);
         assert!(!parse(&["--no-restore"], &environment).unwrap().restore);
     }
 

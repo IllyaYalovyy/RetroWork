@@ -101,6 +101,9 @@ if [ "$mode" = fast ]; then
     exit 0
 fi
 
+step "License policy for private path dependencies"
+bash scripts/test-install-licenses.sh
+
 step "UI test prerequisites"
 bash scripts/prereqs.sh ui
 

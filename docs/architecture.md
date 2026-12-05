@@ -1,5 +1,34 @@
 # Architecture
 
+## Local Linux installation
+
+`scripts/install.sh` builds the application and process sample in Cargo's
+release profile. Cargo-about resolves the locked crate graph for each shipped
+executable on the host target, applies the license allowlist and produces HTML
+notices before the script writes installed files. System libraries and
+development tools remain provided by the host.
+
+The installed entry points are `bin/retrowork`, `bin/retrowork-uninstall` and
+the XDG desktop launcher with its icon. The uninstaller uses its own prefix
+so it runs after the checkout has been removed. Compiled modules and toolkit
+assets are part of the application.
+With `--samples`, startup resolves `share/retrowork/packages` relative to the
+actual executable's prefix. The loader resolves resources and the sample
+process executable inside their packages. An explicit package root replaces
+the default. The working directory is irrelevant to default package
+discovery. The executable embeds its version, build profile, target and
+compiler for the CLI and a standard workbench dialog.
+
+Install and uninstall serialize file changes within a prefix. The script
+checks every destination before writing and publishes the launchers after
+their inputs. The prefix stores hard links to installed files so a retry can
+recognize them by file identity. Updates keep both the current and pending
+file identities until publication completes. This requires one filesystem
+for the records and destinations. Uninstall removes the launchers first and
+leaves replacements in place even if an old ownership record still exists.
+It removes that record and continues uninstalling. Explicit purge also
+deletes the user's default settings, state and recovery directories.
+
 ## Rust workspace release scenario
 
 The native runner extends the editing scenario through Cargo, debugging,
