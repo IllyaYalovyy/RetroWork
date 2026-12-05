@@ -6,6 +6,7 @@
 use std::{
     cell::RefCell,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -168,12 +169,16 @@ impl Project {
         }
     }
 
-    /// Every message the fake servers received, in order. A line the fake is
-    /// still writing has no newline yet; it is left for a later read.
+    /// Returns complete messages in order. A write may stop inside a UTF-8
+    /// character, so only decode bytes through the last newline.
     fn received(&self) -> Vec<Value> {
-        let text = fs::read_to_string(self.log()).unwrap_or_default();
-        let complete = text.rfind('\n').map_or("", |end| &text[..end]);
-        complete
+        let bytes = fs::read(self.log()).unwrap_or_default();
+        let end = bytes
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |index| index + 1);
+        std::str::from_utf8(&bytes[..end])
+            .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -189,6 +194,32 @@ impl Project {
     fn uri(&self, name: &str) -> String {
         format!("file://{}", self.file(name).display())
     }
+}
+
+#[test]
+fn received_waits_for_the_newline_of_a_partly_written_message() {
+    let project = Project::new();
+    let path = project.log();
+    let mut log = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    let first = json!({ "text": "one" });
+    let second = json!({ "text": "é" });
+    let line = second.to_string();
+    let split = line.find('é').unwrap() + 1;
+    let (prefix, suffix) = line.as_bytes().split_at(split);
+
+    writeln!(log, "{first}").unwrap();
+    log.write_all(prefix).unwrap();
+    assert_eq!(project.received(), std::slice::from_ref(&first));
+
+    log.write_all(suffix).unwrap();
+    assert_eq!(project.received(), std::slice::from_ref(&first));
+
+    writeln!(log).unwrap();
+    assert_eq!(project.received(), [first, second]);
 }
 
 /// What each line of the log records: a message's method, or the fake's note
