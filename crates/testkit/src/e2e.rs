@@ -275,14 +275,14 @@ impl XServer {
     }
 
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Outcome {
-        self.fake_together(&[(kind, detail, x, y)])
+        self.fake_together([(kind, detail, x, y)])
     }
 
     /// Sends `events`, each `(kind, detail, x, y)`, and waits once for the
     /// server to have generated all of them, so the application receives them
     /// back to back.
-    fn fake_together(&self, events: &[(u8, u8, i16, i16)]) -> Outcome {
-        for &(kind, detail, x, y) in events {
+    fn fake_together(&self, events: impl IntoIterator<Item = (u8, u8, i16, i16)>) -> Outcome {
+        for (kind, detail, x, y) in events {
             text(self.connection.xtest_fake_input(
                 kind,
                 detail,
@@ -296,22 +296,30 @@ impl XServer {
         self.sync()
     }
 
-    fn press_key(&self, keysym: u32, extra_shift: bool) -> Outcome {
+    /// Sends complete chords before waiting for the server. Waiting between
+    /// events can leave a key or modifier held while the driver is descheduled.
+    fn press_key(
+        &self,
+        keysym: u32,
+        mut modifiers: Vec<u8>,
+        extra_shift: bool,
+        count: usize,
+    ) -> Outcome {
         let (keycode, needs_shift) = self.keymap.lookup(keysym)?;
-        let shift = if extra_shift || needs_shift {
-            Some(self.keymap.lookup(KEYSYM_SHIFT)?.0)
-        } else {
-            None
-        };
-        if let Some(shift) = shift {
-            self.fake(KEY_PRESS_EVENT, shift, 0, 0)?;
+        if extra_shift || needs_shift {
+            modifiers.push(self.keymap.lookup(KEYSYM_SHIFT)?.0);
         }
-        self.fake(KEY_PRESS_EVENT, keycode, 0, 0)?;
-        self.fake(KEY_RELEASE_EVENT, keycode, 0, 0)?;
-        if let Some(shift) = shift {
-            self.fake(KEY_RELEASE_EVENT, shift, 0, 0)?;
-        }
-        Ok(())
+        let mut events = Vec::with_capacity((modifiers.len() + 1) * 2);
+        events.extend(modifiers.iter().map(|&code| (KEY_PRESS_EVENT, code, 0, 0)));
+        events.push((KEY_PRESS_EVENT, keycode, 0, 0));
+        events.push((KEY_RELEASE_EVENT, keycode, 0, 0));
+        events.extend(
+            modifiers
+                .iter()
+                .rev()
+                .map(|&code| (KEY_RELEASE_EVENT, code, 0, 0)),
+        );
+        self.fake_together((0..count).flat_map(|_| events.iter().copied()))
     }
 }
 
@@ -1356,7 +1364,7 @@ impl UiDriver for App<'_> {
                     events.push((BUTTON_PRESS_EVENT, 1, x, y));
                     events.push((BUTTON_RELEASE_EVENT, 1, x, y));
                 }
-                self.server.fake_together(&events)
+                self.server.fake_together(events)
             }
         }
     }
@@ -1371,7 +1379,7 @@ impl UiDriver for App<'_> {
                 .map(drop),
             InputBackend::XTest => {
                 let (x, y) = self.device(x, y);
-                self.server.fake_together(&[
+                self.server.fake_together([
                     (MOTION_NOTIFY_EVENT, 0, x, y),
                     (BUTTON_PRESS_EVENT, 3, x, y),
                     (BUTTON_RELEASE_EVENT, 3, x, y),
@@ -1466,15 +1474,24 @@ impl UiDriver for App<'_> {
     }
 
     fn key(&mut self, chord: &str) -> Outcome {
+        self.repeat_key(chord, 1)
+    }
+
+    fn repeat_key(&mut self, chord: &str, count: usize) -> Outcome {
+        if count == 0 {
+            return Ok(());
+        }
         match self.input {
-            InputBackend::Injected => self
-                .automation
-                .request(&Request::Inject {
-                    event: InjectedInput::Key {
-                        keystroke: chord.to_owned(),
-                    },
-                })
-                .map(drop),
+            InputBackend::Injected => {
+                for _ in 0..count {
+                    self.automation.request(&Request::Inject {
+                        event: InjectedInput::Key {
+                            keystroke: chord.to_owned(),
+                        },
+                    })?;
+                }
+                Ok(())
+            }
             InputBackend::XTest => {
                 let mut parts: Vec<&str> = chord.split('-').collect();
                 let key = keysym(parts.pop().unwrap_or_default())?;
@@ -1488,14 +1505,7 @@ impl UiDriver for App<'_> {
                         other => return Err(format!("unknown modifier `{other}` in `{chord}`")),
                     }
                 }
-                for keycode in &held {
-                    self.server.fake(KEY_PRESS_EVENT, *keycode, 0, 0)?;
-                }
-                let pressed = self.server.press_key(key, shift);
-                for keycode in held.iter().rev() {
-                    self.server.fake(KEY_RELEASE_EVENT, *keycode, 0, 0)?;
-                }
-                pressed
+                self.server.press_key(key, held, shift, count)
             }
         }
     }
@@ -1515,7 +1525,8 @@ impl UiDriver for App<'_> {
                     if !(' '..='~').contains(&character) {
                         return Err(format!("cannot type {character:?}: only printable ASCII"));
                     }
-                    self.server.press_key(character as u32, false)?;
+                    self.server
+                        .press_key(character as u32, Vec::new(), false, 1)?;
                 }
                 Ok(())
             }

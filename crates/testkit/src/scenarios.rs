@@ -2167,7 +2167,10 @@ pub fn prepare_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(ASSISTANCE_TAB, true)?;
 
     // `greeting` in `greeter::greeting("RetroWork")` on line 2.
-    place_cursor(ui, 2, 30)
+    let column = 30;
+    let mark = ui.trace_mark()?;
+    place_cursor(ui, 2, column)?;
+    ui.expect_trace_count(mark, "ui.key_down", "right", column - 1)
 }
 
 /// Requests documentation from the keyboard, then exercises the remaining assistance controls.
@@ -2337,15 +2340,25 @@ fn expect_line_without(ui: &mut Ui<'_>, part: &str) -> Outcome {
 /// Moves the cursor of the active source to `line` and `column` with the
 /// keyboard.
 fn place_cursor(ui: &mut Ui<'_>, line: usize, column: usize) -> Outcome {
+    const RIGHT_PRESSES_PER_BATCH: usize = 8;
+
     ui.click("doc.source")?;
     ui.press("ctrl-home")?;
     for _ in 1..line {
         ui.press("down")?;
     }
-    for _ in 1..column {
-        ui.press("right")?;
+    // GPUI can lay out the workbench between consecutive key events.
+    // Observing the caret between batches limits the layout work that can
+    // queue ahead of one automation reply.
+    let mut remaining = column.saturating_sub(1);
+    while remaining > RIGHT_PRESSES_PER_BATCH {
+        ui.press_repeatedly("right", RIGHT_PRESSES_PER_BATCH)?;
+        remaining -= RIGHT_PRESSES_PER_BATCH;
+        let reached = column - remaining;
+        ui.expect_text_contains("doc.position", &format!("Ln {line}, Col {reached} ·"))?;
     }
-    ui.expect_text_contains("doc.position", &format!("Ln {line}, Col {column}"))
+    ui.press_repeatedly("right", remaining)?;
+    ui.expect_text_contains("doc.position", &format!("Ln {line}, Col {column} ·"))
 }
 
 /// Runs the command of `control` with its shortcut or its menu item until

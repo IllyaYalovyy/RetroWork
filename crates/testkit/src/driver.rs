@@ -48,6 +48,14 @@ pub trait UiDriver {
     /// Presses a chord such as `ctrl-shift-s`, `f5` or `escape`.
     fn key(&mut self, chord: &str) -> Outcome;
 
+    /// Sends separate presses and releases of the same chord.
+    fn repeat_key(&mut self, chord: &str, count: usize) -> Outcome {
+        for _ in 0..count {
+            self.key(chord)?;
+        }
+        Ok(())
+    }
+
     /// Types printable ASCII text into whatever has keyboard focus.
     fn text(&mut self, text: &str) -> Outcome;
 
@@ -287,6 +295,11 @@ impl<'a> Ui<'a> {
     /// Presses a key chord such as `ctrl-f`.
     pub fn press(&mut self, chord: &str) -> Outcome {
         self.driver.key(chord)
+    }
+
+    /// Presses and releases a chord `count` times.
+    pub fn press_repeatedly(&mut self, chord: &str, count: usize) -> Outcome {
+        self.driver.repeat_key(chord, count)
     }
 
     /// Types text into the element with keyboard focus.

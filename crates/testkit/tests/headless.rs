@@ -2567,9 +2567,10 @@ fn rust_analyzer_assistance_works_through_the_controls(cx: &mut TestAppContext) 
 
     let (mut driver, _) = rust_window(cx, &folder.join("broken"));
     let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
+    // Dropped keys prevent reaching the first caret checkpoint after eight Right presses.
     expect_failure(
         scenarios::assist_rust(&mut Ui::new(&mut broken)),
-        "`doc.position` to contain \"Ln 2, Col 30\"",
+        "`doc.position` to contain \"Ln 2, Col 9 ·\"",
     );
 }
 
