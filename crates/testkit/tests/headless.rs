@@ -2330,6 +2330,9 @@ fn broken_input_fails_the_recovery_steps(cx: &mut TestAppContext) {
     ] {
         let interrupted = Interrupted::new("recovered text");
         let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+        Ui::new(&mut driver)
+            .expect_present(scenarios::RECOVERY_RESTORE)
+            .unwrap();
         let mut broken = Sabotage::new(&mut driver, fault, patience);
         expect_failure(
             scenarios::restore_recovered_source(
@@ -2345,6 +2348,9 @@ fn broken_input_fails_the_recovery_steps(cx: &mut TestAppContext) {
     }
     let interrupted = Interrupted::new("recovered text");
     let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+    Ui::new(&mut driver)
+        .expect_present(scenarios::RECOVERY_RESTORE)
+        .unwrap();
     let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, patience);
     expect_failure(
         scenarios::discard_recovered_source(&mut Ui::new(&mut broken), interrupted.resource()),
