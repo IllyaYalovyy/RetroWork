@@ -973,7 +973,10 @@ fn read_line(
     let mut truncated = false;
     let mut any = false;
     loop {
-        let buffer = reader.fill_buf()?;
+        let buffer = match reader.fill_buf() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if buffer.is_empty() {
             break;
         }
@@ -1231,6 +1234,32 @@ mod tests {
         assert_eq!(tail.len(), STDERR_TAIL_LINES);
         assert_eq!(tail[0], "line11");
         assert_eq!(tail[STDERR_TAIL_LINES - 1], "line30");
+    }
+
+    #[test]
+    fn the_error_output_reader_retries_an_interrupted_read_mid_line() {
+        struct InterruptedPipe {
+            chunks: std::array::IntoIter<std::io::Result<&'static [u8]>, 3>,
+        }
+
+        impl Read for InterruptedPipe {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.chunks.next().unwrap_or(Ok(&[]))?.read(buffer)
+            }
+        }
+
+        let tail = ErrorTail::default();
+        tail.fill(InterruptedPipe {
+            chunks: [
+                Ok(&b"earlier message\nfinal "[..]),
+                Err(std::io::ErrorKind::Interrupted.into()),
+                Ok(&b"diagnostic"[..]),
+            ]
+            .into_iter(),
+        });
+        let read = tail.read();
+        assert!(read.1);
+        assert_eq!(read.0, ["earlier message", "final diagnostic"]);
     }
 
     #[test]

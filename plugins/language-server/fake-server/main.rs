@@ -25,8 +25,8 @@
 //! - `--capabilities JSON`: override the advertised navigation and assistance providers;
 //! - `--no-sync`: ask for no document text;
 //! - `--open-close-only`: ask for `didOpen` and `didClose` but no changes;
-//! - `--crash-on-change`: exit with status 3 at the first change, after an
-//!   error line;
+//! - `--crash-on-change`: exit with status 3 at the first change, after
+//!   writing an error without a final newline;
 //! - `--pause-reading FILE`: stop reading after `initialized` until FILE exists;
 //! - `--garbage`: write a malformed message after `initialized`;
 //! - `--talk`: after `initialized`, show an error message and ask the client
@@ -504,7 +504,7 @@ fn main() {
                     }
                 }
                 "textDocument/didChange" if options.crash_on_change => {
-                    eprintln!("fake server failure: crashed on change");
+                    eprint!("fake server: handling change\nfake server failure: crashed on change");
                     std::process::exit(3);
                 }
                 "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
