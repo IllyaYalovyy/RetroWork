@@ -1117,14 +1117,16 @@ fn files_that_only_resemble_recovery_files_are_left_alone() {
 fn restored_text_keeps_its_original_copy_until_a_written_snapshot_holds_it() {
     let fixture = Fixture::new("original");
     interrupted_session(&fixture, "recovered text");
+    let adopted = fixture.files().pop().unwrap();
     let mut platform = fixture.platform();
     let own = block_own_file(&fixture);
     platform.answer_recovery(true);
     assert_eq!(session(&platform, 0).text(), "recovered text");
     let persistence = platform.persistence().unwrap();
+    let timeout = Duration::from_secs(60);
     assert!(
         persistence
-            .flush(Duration::from_secs(5))
+            .flush(timeout)
             .unwrap_err()
             .contains("the previous file is unchanged")
     );
@@ -1132,16 +1134,21 @@ fn restored_text_keeps_its_original_copy_until_a_written_snapshot_holds_it() {
     let document = platform.shell().documents()[0].id;
     let huge = "x".repeat(retrowork_platform::recovery::MAX_RECOVERY_BYTES);
     edit(&mut platform, document, &huge);
-    // Keep storage blocked until the writer has attempted the oversized revision.
-    // A retry of the earlier revision can still be in flight when the edit returns.
+    // A retry that already picked up the restored text could still publish it.
+    // Keep the obstacle in place until flush observes the oversized revision fail.
     assert!(
         persistence
-            .flush(Duration::from_secs(5))
+            .flush(timeout)
             .unwrap_err()
             .contains("the previous file is unchanged")
     );
+    assert_eq!(
+        stored_in(&adopted),
+        [(fixture.source(), "recovered text".to_owned())]
+    );
     fs::remove_dir_all(&own).unwrap();
-    flush(&platform);
+    persistence.flush(timeout).unwrap();
+    assert!(stored_in(&own).is_empty());
     assert!(
         output(&platform)
             .iter()
@@ -1164,6 +1171,12 @@ fn restored_text_keeps_its_original_copy_until_a_written_snapshot_holds_it() {
     assert_eq!(restored.text(), "recovered text");
     assert_eq!(restored.path().to_str().unwrap(), fixture.source());
     assert_eq!(fs::read_to_string(fixture.source()).unwrap(), "original");
+    platform.persistence().unwrap().flush(timeout).unwrap();
+    assert!(!adopted.exists());
+    assert_eq!(
+        fixture.stored(),
+        [(fixture.source(), "recovered text".to_owned())]
+    );
 }
 
 #[test]
