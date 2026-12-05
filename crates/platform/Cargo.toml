@@ -10,6 +10,7 @@ publish.workspace = true
 test-support = []
 
 [dependencies]
+crossbeam-channel = { workspace = true }
 dap = { workspace = true }
 # Watches the settings files for changes.
 notify = { workspace = true }

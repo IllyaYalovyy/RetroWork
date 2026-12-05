@@ -105,7 +105,8 @@ fn wait_until(what: &str, limit: Duration, condition: impl Fn() -> bool) {
 fn pids(file: &Path) -> Vec<u32> {
     fs::read_to_string(file)
         .unwrap_or_default()
-        .lines()
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
         .filter_map(|line| line.trim().parse().ok())
         .collect()
 }
@@ -346,6 +347,284 @@ fn crash_is_reported_and_the_next_request_gets_a_fresh_process() {
     assert_eq!(outcome(&submit(&host, json!({}))), reply(2));
 }
 
+#[cfg(target_os = "linux")]
+mod helpers {
+    use super::*;
+    use retrowork_platform::{
+        external::READ_BUFFER_MESSAGES,
+        task::{Process, ProcessSpec},
+    };
+    use rustix::{
+        fd::OwnedFd,
+        fs::{Mode, OFlags, open},
+        io::ioctl_fionread,
+        process::{Pid, PidfdFlags, Signal, getpgid, pidfd_open, pidfd_send_signal},
+    };
+
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    /// The first launch leaves both protocol pipes open in a helper. Later
+    /// launches answer normally so a retry can demonstrate a fresh session.
+    fn fixture(after_reply: &str) -> String {
+        format!(
+            r#"
+cd "${{0%/*}}" || exit 1
+echo $$ >> launches
+if [ ! -e helper ]; then
+    read hello
+    {READY}
+    read request
+    exec 3<&0
+    sleep 60 <&3 3<&- &
+    echo $! > helper
+    echo '{{"type":"result","request":1,"effects":[{{"type":"output","lines":["reply 1"]}}]}}'
+    {after_reply}
+    wait
+    exit
+fi
+{}"#,
+            answering("", "")
+        )
+    }
+
+    /// A pidfd makes fallback cleanup safe even if the helper PID is reused.
+    struct Helper {
+        leader: Pid,
+        pid: Pid,
+        cleanup: OwnedFd,
+        pipes: [PathBuf; 2],
+    }
+
+    impl Helper {
+        fn observe(directory: &Path) -> Self {
+            let helper_file = directory.join("helper");
+            wait_until("the plugin recorded the helper", LIMIT, || {
+                !pids(&helper_file).is_empty()
+            });
+            let as_pid = |pid| Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+            let pid = as_pid(pids(&helper_file)[0]);
+            let cleanup = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+            let leader = as_pid(pids(&directory.join("launches"))[0]);
+            let mut helper = Self {
+                leader,
+                pid,
+                cleanup,
+                pipes: Default::default(),
+            };
+            assert_eq!(getpgid(Some(pid)), Ok(leader));
+            assert_eq!(getpgid(Some(leader)), Ok(leader));
+            helper.pipes = [0, 1].map(|fd| {
+                let pipe =
+                    fs::read_link(format!("/proc/{}/fd/{fd}", leader.as_raw_nonzero())).unwrap();
+                assert!(pipe.to_string_lossy().starts_with("pipe:["));
+                wait_until("the helper inherited the protocol pipe", LIMIT, || {
+                    fs::read_link(helper.fd_path(fd)).is_ok_and(|target| target == pipe)
+                });
+                pipe
+            });
+            helper
+        }
+
+        fn fd_path(&self, fd: u8) -> String {
+            format!("/proc/{}/fd/{fd}", self.pid.as_raw_nonzero())
+        }
+
+        fn pipe_bytes(&self, fd: u8) -> rustix::io::Result<u64> {
+            open(
+                self.fd_path(fd),
+                OFlags::RDONLY | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .and_then(ioctl_fionread)
+        }
+
+        /// The fixture has stopped reading, so data in stdin establishes that
+        /// the writer reached the pipe. Large requests cannot fit in it.
+        fn wait_for_input(&self) {
+            wait_until("the writer reached the inherited pipe", LIMIT, || {
+                self.pipe_bytes(0).is_ok_and(|bytes| bytes > 0)
+            });
+        }
+
+        fn crash_leader(&self) {
+            let leader = pidfd_open(self.leader, PidfdFlags::empty()).unwrap();
+            pidfd_send_signal(&leader, Signal::KILL).unwrap();
+        }
+
+        fn assert_stopped(&self) {
+            wait_until("the helper stopped", LIMIT, || {
+                // A zombie holds no pipes. The system reaps orphaned helpers.
+                match fs::read_to_string(format!("/proc/{}/stat", self.pid.as_raw_nonzero())) {
+                    Ok(stat) => stat
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, fields)| fields.starts_with(['Z', 'X'])),
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                }
+            });
+            wait_until("the host reaped the leader", LIMIT, || {
+                !is_running(self.leader.as_raw_nonzero().get().unsigned_abs())
+            });
+            wait_until("both host pipe ends closed", LIMIT, || {
+                !fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .flatten()
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|pipe| self.pipes.contains(&pipe)))
+            });
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = pidfd_send_signal(&self.cleanup, Signal::KILL);
+        }
+    }
+
+    /// A separate running group must survive plugin cleanup.
+    fn unrelated(directory: &Path) -> Process {
+        let (process, _, _) =
+            Process::start(&ProcessSpec::new("sleep", directory).args(["60"])).unwrap();
+        process
+    }
+
+    fn failure_then_retry(timeout_ms: u64, crash: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let program = script(directory.path(), "plugin", &fixture(""));
+        let unrelated = unrelated(directory.path());
+        let host = host(program, timeout_ms);
+        let launches = directory.path().join("launches");
+        assert!(pids(&launches).is_empty());
+
+        let warmup = submit(&host, json!({}));
+        let helper = Helper::observe(directory.path());
+        assert_eq!(outcome(&warmup), reply(1));
+        let pending = submit(&host, json!({ "padding": "x".repeat(4 * 1024 * 1024) }));
+        helper.wait_for_input();
+        if crash {
+            helper.crash_leader();
+            assert_eq!(
+                pending.recv_timeout(LIMIT).unwrap(),
+                Err(PluginError::Exited)
+            );
+        } else {
+            assert_eq!(
+                outcome(&pending),
+                Err(PluginError::Timeout(Duration::from_millis(timeout_ms)))
+            );
+        }
+        helper.assert_stopped();
+        assert_eq!(pids(&launches).len(), 1);
+        assert_eq!(outcome(&submit(&host, json!({}))), reply(3));
+        assert_eq!(pids(&launches).len(), 2);
+        assert_eq!(unrelated.wait(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn timeout_stops_the_helper_and_the_next_invocation_restarts() {
+        failure_then_retry(2000, false);
+    }
+
+    #[test]
+    fn leader_exit_stops_the_helper_without_waiting_for_the_deadline() {
+        failure_then_retry(30_000, true);
+    }
+
+    #[test]
+    fn idle_leader_exit_closes_both_pipes_before_the_next_invocation() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = script(directory.path(), "plugin", &fixture(""));
+        let unrelated = unrelated(directory.path());
+        let host = host(program, 30_000);
+        let warmup = submit(&host, json!({}));
+        let helper = Helper::observe(directory.path());
+        assert_eq!(outcome(&warmup), reply(1));
+
+        helper.crash_leader();
+        helper.assert_stopped();
+        let launches = directory.path().join("launches");
+        assert_eq!(pids(&launches).len(), 1);
+        assert_eq!(outcome(&submit(&host, json!({}))), reply(2));
+        assert_eq!(pids(&launches).len(), 2);
+        assert_eq!(unrelated.wait(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn leader_exit_closes_pipes_with_a_full_reader_queue_and_blocked_delivery() {
+        let directory = tempfile::tempdir().unwrap();
+        // Each extra line exceeds the reader's buffer. If the extra line
+        // beyond channel capacity has been read, the earlier lines filled it.
+        let flood = format!(
+            r#"line='{}'
+i=0
+while [ "$i" -le {READ_BUFFER_MESSAGES} ]; do
+    printf '%s\n' "$line"
+    i=$((i+1))
+done
+touch flooded"#,
+            "x".repeat(32 * 1024)
+        );
+        let program = script(directory.path(), "plugin", &fixture(&flood));
+        let unrelated = unrelated(directory.path());
+        let host = host(program, 30_000);
+        let (reported, reply_waiting) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        host.submit(CommandId::literal("test.run"), json!({}), move |result| {
+            reported.send(result).unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(30));
+        });
+        let helper = Helper::observe(directory.path());
+        assert_eq!(outcome(&reply_waiting), reply(1));
+        wait_until("the reader queue is full", LIMIT, || {
+            directory.path().join("flooded").is_file() && helper.pipe_bytes(1) == Ok(0)
+        });
+
+        helper.crash_leader();
+        helper.assert_stopped();
+        assert_eq!(pids(&directory.path().join("launches")).len(), 1);
+        release.send(()).unwrap();
+        assert_eq!(outcome(&submit(&host, json!({}))), reply(2));
+        assert_eq!(unrelated.wait(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn platform_shutdown_stops_a_package_even_while_its_commands_are_registered() {
+        let directory = tempfile::tempdir().unwrap();
+        let unrelated = unrelated(directory.path());
+        let mut platform = Platform::builder()
+            .module(package(directory.path(), &fixture(""), 30_000))
+            .build();
+        let command = CommandId::literal("test.run");
+        platform.execute(&command, None).unwrap();
+        let helper = Helper::observe(directory.path());
+        assert!(platform.wait(LIMIT));
+        assert_eq!(platform.pump(), 1);
+        assert_eq!(output(&platform), ["reply 1"]);
+        platform.execute(&command, None).unwrap();
+        helper.wait_for_input();
+
+        let shutdown = platform
+            .begin_shutdown()
+            .expect("the package provides a cleanup worker");
+        let (finished, joined) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _ = finished.send(shutdown.shutdown(LIMIT));
+        });
+        joined.recv_timeout(LIMIT).unwrap().unwrap();
+        waiter.join().unwrap();
+        helper.assert_stopped();
+        assert_eq!(pids(&directory.path().join("launches")).len(), 1);
+        assert_eq!(unrelated.wait(Duration::ZERO), None);
+
+        let mut restarted = Platform::builder()
+            .module(Package::load(directory.path()).unwrap())
+            .build();
+        restarted.execute(&command, None).unwrap();
+        assert!(restarted.wait(LIMIT));
+        assert_eq!(restarted.pump(), 1);
+        assert_eq!(output(&restarted), ["reply 1"]);
+        assert_eq!(pids(&directory.path().join("launches")).len(), 2);
+    }
+}
+
 #[test]
 fn error_reported_by_the_plugin_keeps_the_process() {
     let directory = tempfile::tempdir().unwrap();
@@ -390,11 +669,12 @@ fn wrong_identity_and_missing_executable_are_rejected() {
     );
 }
 
-fn package(directory: &Path, plugin_body: &str) -> Package {
+fn package(directory: &Path, plugin_body: &str, timeout_ms: u64) -> Package {
     script(directory, "plugin.sh", plugin_body);
     fs::write(
         directory.join("package.toml"),
-        r#"
+        format!(
+            r#"
             id = "test.plugin"
             name = "Test Plugin"
             version = "0.1.0"
@@ -403,7 +683,7 @@ fn package(directory: &Path, plugin_body: &str) -> Package {
 
             [process]
             command = "plugin.sh"
-            timeout-ms = 400
+            timeout-ms = {timeout_ms}
 
             [[command]]
             id = "test.run"
@@ -414,7 +694,8 @@ fn package(directory: &Path, plugin_body: &str) -> Package {
             id = "run-test"
             title = "Run Test"
             command = "test.run"
-        "#,
+        "#
+        ),
     )
     .unwrap();
     Package::load(directory).unwrap()
@@ -434,7 +715,7 @@ fn output(platform: &Platform) -> Vec<String> {
 fn package_command_runs_off_the_ui_thread_and_its_effects_arrive_through_the_inbox() {
     let directory = tempfile::tempdir().unwrap();
     let mut platform = Platform::builder()
-        .module(package(directory.path(), &answering("", "")))
+        .module(package(directory.path(), &answering("", ""), 400))
         .build();
     assert_eq!(platform.modules()[1].state, ModuleState::Active);
 
@@ -463,6 +744,7 @@ fn package_command_failure_is_shown_to_the_user() {
         .module(package(
             directory.path(),
             &format!("read hello\n{READY}\nexec sleep 60\n"),
+            400,
         ))
         .build();
     platform
@@ -490,7 +772,7 @@ fn package_command_failure_is_shown_to_the_user() {
 #[test]
 fn package_with_a_missing_executable_is_rejected_with_the_reason() {
     let directory = tempfile::tempdir().unwrap();
-    let package = package(directory.path(), "exit 0\n");
+    let package = package(directory.path(), "exit 0\n", 400);
     fs::remove_file(directory.path().join("plugin.sh")).unwrap();
     let platform = Platform::builder().module(package).build();
     let ModuleState::Rejected(reason) = &platform.modules()[1].state else {

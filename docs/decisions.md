@@ -141,6 +141,20 @@ session. The previous util-linux `setsid` launcher isolated the session
 without providing scoped adoption. Reusing Python avoids shipping another
 binary or enabling child adoption for the whole IDE.
 
+## Process package cleanup
+
+Use the platform's existing Unix process groups and `rustix` wait operations
+for process packages. A waiter observes leader exit even when helpers still
+hold the protocol pipes. The platform signals the group before reaping its
+leader, which keeps the group ID reserved until signalling is done. This
+covers helpers that stay in the group and retains the package's direct
+executable launch and two-pipe protocol.
+
+Use the already locked `crossbeam-channel` library for bounded process-package
+queues. Its receive selection lets the worker wait for jobs and leader exit
+together. An idle worker can release its pipes as soon as the leader is
+reaped, without polling or reserving job queue capacity for exit notices.
+
 ## Search libraries
 
 Status: disposable prototype implemented, 2026-11-18; performance acceptance pending.

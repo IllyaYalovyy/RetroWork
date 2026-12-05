@@ -49,6 +49,7 @@ gpui = { package = "gpui-kit", version = "=0.10.0" }
 
 # Reads `.editorconfig` files for the indentation of a source file.
 ec4rs = "1.2"
+crossbeam-channel = "0.5"
 futures = "0.3.34"
 # Debug Adapter Protocol message types for the client direction.
 dap = { version = "=0.4.1-alpha1", features = ["client"] }

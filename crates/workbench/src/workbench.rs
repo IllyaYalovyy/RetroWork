@@ -57,6 +57,8 @@ use crate::{
 /// The longest a quit waits for a save of the session that is still running,
 /// unless the user asks to quit again.
 const QUIT_FLUSH_LIMIT: Duration = Duration::from_secs(600);
+const QUIT_WAIT_STATUS: &str = "Finishing shutdown; quit again to exit without waiting";
+const QUIT_LAUNCH_STATUS: &str = "Stopping a launching plugin before exit";
 
 /// Key context of the workbench root. Module key bindings are bound in it.
 pub const KEY_CONTEXT: &str = "Workbench";
@@ -175,6 +177,7 @@ pub struct Workbench {
     _subscriptions: Vec<Subscription>,
     _pump: Task<()>,
     shutdown: Option<Task<()>>,
+    launch_wait: Option<Task<()>>,
     pub(crate) automation_enabled: bool,
     source_editors: HashMap<retrowork_platform::DocumentId, sources::SourceEditor>,
     comparison: Option<comparison::BasePane>,
@@ -384,6 +387,7 @@ impl Workbench {
             _subscriptions: subscriptions,
             _pump: pump,
             shutdown: None,
+            launch_wait: None,
             automation_enabled: false,
             source_editors: HashMap::new(),
             comparison: None,
@@ -578,9 +582,12 @@ impl Workbench {
 
     /// Stops input and waits off the UI thread for session persistence and
     /// module cleanup. Persistence has its own deadline. A second quit
-    /// request exits without waiting. Each way out is traced as `workbench.quit`.
+    /// skips the remaining wait once any plugin launch is safe to exit.
     fn begin_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shutdown.is_some() {
+            if self.defer_exit_for_plugin_launch(window, cx) {
+                return;
+            }
             self.record_quit("without waiting");
             cx.quit();
             return;
@@ -591,8 +598,7 @@ impl Workbench {
             return;
         }
         let shutdown = self.platform.begin_shutdown();
-        (self.platform.shell_mut())
-            .set_status("Finishing shutdown; quit again to exit without waiting");
+        self.platform.shell_mut().set_status(QUIT_WAIT_STATUS);
         cx.notify();
         // The wait blocks for as long as the disk does, so it has a thread of
         // its own. A failed start also needs to be shown to the user.
@@ -604,6 +610,52 @@ impl Workbench {
                     shutdown.map_or(Ok(()), |shutdown| shutdown.shutdown(QUIT_FLUSH_LIMIT));
                 let _ = finished.send(result);
             });
+        self.watch_shutdown(wait, window, cx);
+    }
+
+    /// Keeps the exit controls guarded while a launch is pending and refreshes
+    /// the status even if saving or another cleanup worker is still stalled.
+    fn defer_exit_for_plugin_launch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.platform.process_launch_pending() {
+            return false;
+        }
+        self.platform.shell_mut().set_status(QUIT_LAUNCH_STATUS);
+        cx.notify();
+        if self.launch_wait.is_none() {
+            let executor = cx.background_executor().clone();
+            self.launch_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    executor.timer(Duration::from_millis(50)).await;
+                    let pending = this.update_in(cx, |this, window, cx| {
+                        if this.platform.process_launch_pending() {
+                            return true;
+                        }
+                        this.platform.shell_mut().set_status(QUIT_WAIT_STATUS);
+                        window.refresh();
+                        cx.notify();
+                        false
+                    });
+                    if !pending.unwrap_or(false) {
+                        break;
+                    }
+                }
+            }));
+        }
+        true
+    }
+
+    /// Shows a shutdown error if cleanup reports one or the wait thread
+    /// drops its sender before reporting a result.
+    fn watch_shutdown(
+        &mut self,
+        wait: futures::channel::oneshot::Receiver<Result<(), String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.shutdown = Some(cx.spawn_in(window, async move |this, cx| {
             let result = wait.await.unwrap_or_else(|_| {
                 Err("The shutdown worker stopped before reporting its result.".into())

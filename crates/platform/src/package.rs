@@ -240,6 +240,7 @@ impl Module for Package {
             for command in &self.commands {
                 external::register_command(cx, &host, &command.id, &command.title)?;
             }
+            cx.manage(host);
         }
         for item in self.menu_items.iter().cloned() {
             cx.menu_item(

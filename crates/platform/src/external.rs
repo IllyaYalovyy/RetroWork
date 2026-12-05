@@ -33,19 +33,18 @@
 //!   message accepted is the reply to the request in flight: output sent
 //!   while no request is running, a reply with another request number, or an
 //!   unreadable or oversized line is a protocol violation.
-//! - **A misbehaving process does not survive.** After a timeout, an exit or
-//!   a protocol violation the process is killed and reaped, the failure is
-//!   reported, and the next request starts a fresh process.
-//! - **Shutdown is bounded.** Dropping the [`ProcessHost`] kills and reaps the
-//!   process immediately, also while a request is in flight, and no new
-//!   process is started afterwards.
+//! - **The process group is stopped on failure.** After a timeout, an exit
+//!   or a protocol violation, the host kills the group and reaps the leader.
+//!   After the failure is reported, the next request starts a fresh process.
+//! - **Shutdown stops the group immediately.** The platform waits for cleanup
+//!   off the UI thread, even when a request or launch is in flight. A launch
+//!   that completes during shutdown is stopped before its handshake.
 //! - A plugin can only produce the effects listed in [`Effect`], and those are
 //!   size-limited, so it cannot flood the Output view.
 //!
 //! # What it does not do yet
 //!
-//! - Only the process the host started is killed. If a plugin starts further
-//!   processes they are not tracked and can outlive it.
+//! - Processes that leave the plugin's process group can outlive it.
 //! - No cancellation of a running request other than its deadline, no
 //!   concurrent requests, no plugin-defined views, no sandbox: a process
 //!   plugin runs with the user's privileges.
@@ -55,27 +54,33 @@ use std::{
     cell::RefCell,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{ChildStdin, ChildStdout},
     rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, never, select_biased,
+};
+use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    ShutdownWorker,
     activation::ActivationContext,
     command::CommandContext,
     core::VIEW_OUTPUT,
     id::{CommandId, ModuleId, ViewId},
     model::Tone,
     module::ActivationError,
+    services::ModuleResource,
+    task::Group,
 };
 
 /// Version of the wire protocol described in the module documentation.
@@ -160,27 +165,68 @@ struct Job {
     done: Done,
 }
 
-/// The child process, shared between the worker and the host so that either
-/// can stop it. The lock is only ever held to start or stop the process,
-/// never across a wait on the plugin.
+/// The group and a channel that disconnects once its waiter reaps the leader.
+#[derive(Clone)]
+struct RunningPlugin {
+    group: Arc<Group>,
+    exited: Receiver<()>,
+}
+
+impl RunningPlugin {
+    /// Signals the owned group without waiting for reaping.
+    fn stop(&self) {
+        self.group.signal(Signal::KILL);
+    }
+}
+
+/// Shares the current process with the host. The slot stays visible while
+/// cleanup is pending. Its lock is released before signalling or waiting.
 #[derive(Clone, Default)]
 struct ChildSlot {
-    child: Arc<Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<RunningPlugin>>>,
     closed: Arc<AtomicBool>,
+    launching: Arc<AtomicBool>,
+}
+
+/// Covers the time when shutdown cannot yet signal the group through the slot.
+struct LaunchGuard<'a>(&'a AtomicBool);
+
+impl Drop for LaunchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl ChildSlot {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<RunningPlugin>> {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Kills and reaps the process, if one is running.
-    fn stop(&self) {
-        if let Some(mut child) = self.lock().take() {
-            // The process may already be gone; either way it must not linger
-            // as a zombie. `wait` returns promptly after `kill`.
-            let _ = child.kill();
-            let _ = child.wait();
+    /// Publishes a launch to shutdown, or cleans it up if shutdown won the race.
+    fn install(&self, process: RunningPlugin) -> Result<(), PluginError> {
+        let mut slot = self.lock();
+        if self.closed.load(Ordering::SeqCst) {
+            drop(slot);
+            process.stop();
+            let _ = process.exited.recv();
+            return Err(PluginError::ShutDown);
+        }
+        *slot = Some(process);
+        Ok(())
+    }
+
+    /// Stops the group and returns its completion signal.
+    fn stop(&self) -> Option<Receiver<()>> {
+        let process = self.lock().clone()?;
+        process.stop();
+        Some(process.exited)
+    }
+
+    /// Waits for group cleanup before allowing the worker to replace it.
+    fn stop_and_wait(&self) {
+        if let Some(exited) = self.stop() {
+            let _ = exited.recv();
+            self.lock().take();
         }
     }
 }
@@ -194,61 +240,75 @@ struct Settings {
 /// One running plugin process with its reader and writer threads.
 struct Session {
     slot: ChildSlot,
-    outgoing: SyncSender<Vec<u8>>,
+    exited: Receiver<()>,
+    outgoing: Sender<Vec<u8>>,
     written: Receiver<io::Result<()>>,
     incoming: Receiver<io::Result<String>>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Killing the process closes its pipes, which ends both threads: the
-        // writer gets a broken pipe, the reader end-of-file or a closed channel.
-        self.slot.stop();
+        self.slot.stop_and_wait();
     }
 }
 
 impl Session {
-    fn start(settings: &Settings, slot: &ChildSlot) -> Result<Self, PluginError> {
+    fn start(
+        settings: &Settings,
+        slot: &ChildSlot,
+        launch: impl FnOnce() -> io::Result<(Arc<Group>, ChildStdin, ChildStdout)>,
+    ) -> Result<Self, PluginError> {
         let spawn_error = |error: io::Error| PluginError::Spawn {
             program: settings.program.display().to_string(),
             message: error.to_string(),
         };
-        let (mut stdin, stdout) = {
-            let mut guard = slot.lock();
-            // Checked under the lock so that a host being dropped either sees
-            // this process and kills it, or prevents it from starting.
-            if slot.closed.load(Ordering::SeqCst) {
-                return Err(PluginError::ShutDown);
-            }
-            let mut child = Command::new(&settings.program)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(spawn_error)?;
-            let pipes = (
-                child.stdin.take().expect("stdin was piped"),
-                child.stdout.take().expect("stdout was piped"),
-            );
-            *guard = Some(child);
-            pipes
-        };
+        // Advertise before checking closed so that shutdown either sees the
+        // launch or prevents it from entering the executable launcher.
+        slot.launching.store(true, Ordering::SeqCst);
+        let launching = LaunchGuard(&slot.launching);
+        if slot.closed.load(Ordering::SeqCst) {
+            return Err(PluginError::ShutDown);
+        }
+        let (group, mut stdin, stdout) = launch().map_err(spawn_error)?;
+        let waiting = Arc::clone(&group);
+        let (finished, exited) = bounded(0);
+        thread::Builder::new()
+            .name(format!("plugin-wait:{}", settings.plugin))
+            .spawn(move || {
+                waiting.finish_on_exit();
+                drop(finished);
+            })
+            .map_err(spawn_error)?;
+        slot.install(RunningPlugin {
+            group,
+            exited: exited.clone(),
+        })?;
+        drop(launching);
 
         // From here on, dropping `session` stops the process.
-        let (outgoing, to_write) = mpsc::sync_channel::<Vec<u8>>(1);
-        let (wrote, written) = mpsc::sync_channel::<io::Result<()>>(1);
-        let (received, incoming) = mpsc::sync_channel::<io::Result<String>>(READ_BUFFER_MESSAGES);
+        let (outgoing, to_write) = bounded::<Vec<u8>>(1);
+        let (wrote, written) = bounded(1);
+        let (received, incoming) = bounded(READ_BUFFER_MESSAGES);
         let session = Session {
             slot: slot.clone(),
+            exited: exited.clone(),
             outgoing,
             written,
             incoming,
         };
 
+        let writer_exited = exited.clone();
         let writer = thread::Builder::new()
             .name(format!("plugin-writer:{}", settings.plugin))
             .spawn(move || {
-                for bytes in to_write {
+                loop {
+                    let bytes = select_biased! {
+                        recv(writer_exited) -> _ => break,
+                        recv(to_write) -> bytes => match bytes {
+                            Ok(bytes) => bytes,
+                            Err(_) => break,
+                        },
+                    };
                     let result = write_message(&mut stdin, &bytes);
                     let failed = result.is_err();
                     if wrote.send(result).is_err() || failed {
@@ -267,9 +327,13 @@ impl Session {
                         Err(error) => Err(error),
                     };
                     let failed = message.is_err();
-                    // Blocks while the buffer is full: a flooding plugin is
-                    // held back by its own pipe instead of using host memory.
-                    if received.send(message).is_err() || failed {
+                    // Preserve buffered replies if there is room. Exit can
+                    // interrupt backpressure even if the job worker is busy.
+                    let delivered = select_biased! {
+                        send(received, message) -> result => result.is_ok(),
+                        recv(exited) -> _ => false,
+                    };
+                    if !delivered || failed {
                         break;
                     }
                 }
@@ -398,11 +462,27 @@ fn write_message(stdin: &mut ChildStdin, bytes: &[u8]) -> io::Result<()> {
 
 fn run_worker(settings: Settings, jobs: Receiver<Job>, slot: ChildSlot) {
     let mut session: Option<Session> = None;
-    // Ends when the host is dropped and the queue is empty.
-    for job in jobs {
-        let result = run_job(&settings, &slot, &mut session, &job);
+    let no_session = never();
+    loop {
+        let exited = session
+            .as_ref()
+            .map_or(&no_session, |session| &session.exited);
+        // Release both pipe channels on idle exit before accepting another job.
+        let job = select_biased! {
+            recv(exited) -> _ => {
+                session = None;
+                continue;
+            }
+            recv(jobs) -> job => match job {
+                Ok(job) => job,
+                Err(_) => break,
+            },
+        };
+        let mut result = run_job(&settings, &slot, &mut session, &job);
+        if result.is_err() && slot.closed.load(Ordering::SeqCst) {
+            result = Err(PluginError::ShutDown);
+        }
         if result.as_ref().is_err_and(PluginError::is_fatal) {
-            // Dropping the session kills and reaps the process.
             session = None;
         }
         (job.done)(result);
@@ -426,19 +506,21 @@ fn run_job(
         // Stored before the handshake so that a failed handshake still stops
         // the process when the caller drops the session.
         session
-            .insert(Session::start(settings, slot)?)
+            .insert(Session::start(settings, slot, || {
+                Group::start_plugin(&settings.program)
+            })?)
             .handshake(settings, job.deadline)?;
     }
-    let result = session
+    session
         .as_ref()
         .expect("a session was started above")
-        .invoke(job, settings);
-    // The host may have killed the process to shut down; say so instead of
-    // reporting a crash.
-    if result.is_err() && slot.closed.load(Ordering::SeqCst) {
-        return Err(PluginError::ShutDown);
-    }
-    result
+        .invoke(job, settings)
+}
+
+/// The bounded job queue and the worker that drains it and releases its session.
+struct Worker {
+    jobs: Sender<Job>,
+    handle: JoinHandle<()>,
 }
 
 /// Owns one plugin process and the bounded queue of requests to it.
@@ -448,7 +530,7 @@ pub struct ProcessHost {
     timeout: Duration,
     slot: ChildSlot,
     /// Queue to the worker thread, started on first use.
-    jobs: RefCell<Option<SyncSender<Job>>>,
+    worker: RefCell<Option<Worker>>,
     next_request: AtomicU64,
 }
 
@@ -462,30 +544,36 @@ impl ProcessHost {
             program,
             timeout,
             slot: ChildSlot::default(),
-            jobs: RefCell::new(None),
+            worker: RefCell::new(None),
             next_request: AtomicU64::new(1),
         }
     }
 
-    fn queue(&self) -> Result<SyncSender<Job>, PluginError> {
-        if let Some(jobs) = self.jobs.borrow().as_ref() {
-            return Ok(jobs.clone());
+    fn queue(&self) -> Result<Sender<Job>, PluginError> {
+        if self.slot.closed.load(Ordering::SeqCst) {
+            return Err(PluginError::ShutDown);
         }
-        let (sender, receiver) = mpsc::sync_channel(MAX_QUEUED_REQUESTS);
+        if let Some(worker) = self.worker.borrow().as_ref() {
+            return Ok(worker.jobs.clone());
+        }
+        let (sender, receiver) = bounded(MAX_QUEUED_REQUESTS);
         let settings = Settings {
             plugin: self.plugin.clone(),
             program: self.program.clone(),
             timeout: self.timeout,
         };
         let slot = self.slot.clone();
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name(format!("plugin:{}", self.plugin))
             .spawn(move || run_worker(settings, receiver, slot))
             .map_err(|error| PluginError::Spawn {
                 program: self.program.display().to_string(),
                 message: format!("could not start a worker thread: {error}"),
             })?;
-        *self.jobs.borrow_mut() = Some(sender.clone());
+        *self.worker.borrow_mut() = Some(Worker {
+            jobs: sender.clone(),
+            handle,
+        });
         Ok(sender)
     }
 
@@ -518,16 +606,35 @@ impl ProcessHost {
         let (job, error) = refused;
         (job.done)(Err(error));
     }
+
+    /// Prevents new launches before closing the queue and stopping the group.
+    fn close(&self) -> Option<JoinHandle<()>> {
+        self.slot.closed.store(true, Ordering::SeqCst);
+        self.worker.borrow_mut().take().map(|worker| worker.handle)
+    }
+}
+
+impl ModuleResource for ProcessHost {
+    fn shutdown(&self) {
+        drop(self.begin_shutdown());
+    }
+
+    fn begin_shutdown(&self) -> Option<ShutdownWorker> {
+        let worker = self.close();
+        self.slot.stop();
+        worker.map(|worker| ShutdownWorker::Process {
+            worker,
+            launching: Arc::clone(&self.slot.launching),
+        })
+    }
 }
 
 impl Drop for ProcessHost {
     fn drop(&mut self) {
-        // Order matters: mark closed so the worker starts no new process,
-        // then kill whatever is running. A request in flight fails at once
-        // because its pipes close; queued requests are answered `ShutDown`.
-        self.slot.closed.store(true, Ordering::SeqCst);
-        self.jobs.borrow_mut().take();
-        self.slot.stop();
+        if !self.slot.closed.load(Ordering::SeqCst) {
+            self.close();
+            self.slot.stop_and_wait();
+        }
     }
 }
 
@@ -676,6 +783,124 @@ pub(crate) fn register_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_blocks_exit_for_a_group_not_yet_published() {
+        use std::{fs::File, os::fd::AsFd};
+
+        const LIMIT: Duration = Duration::from_secs(3);
+        let (launching, launch_pending) = bounded(1);
+        let (release, hold) = bounded(1);
+        let (started, shutdown) = bounded(1);
+        let (opened, pipes) = bounded(1);
+        let (finished, result) = bounded(1);
+        let ui = thread::spawn(move || {
+            let settings = Settings {
+                program: PathBuf::from("/bin/cat"),
+                plugin: ModuleId::literal("test.plugin"),
+                timeout: LIMIT,
+            };
+            let host = ProcessHost::new(settings.plugin.clone(), settings.program.clone(), LIMIT);
+            let slot = host.slot.clone();
+            let (jobs, _queued) = bounded(1);
+            *host.worker.borrow_mut() = Some(Worker {
+                jobs,
+                handle: thread::spawn(move || {
+                    let session = Session::start(&settings, &slot, || {
+                        let (group, stdin, stdout) = Group::start_plugin(&settings.program)?;
+                        // Keep the group and the input pipe alive to rule out
+                        // either one's destructor stopping the late process.
+                        opened
+                            .send((
+                                Arc::clone(&group),
+                                stdin.as_fd().try_clone_to_owned()?,
+                                stdout.as_fd().try_clone_to_owned()?,
+                            ))
+                            .unwrap();
+                        launching.send(()).unwrap();
+                        hold.recv_timeout(2 * LIMIT).unwrap();
+                        Ok((group, stdin, stdout))
+                    });
+                    finished.send(session.map(drop)).unwrap();
+                }),
+            });
+            launch_pending.recv_timeout(LIMIT).unwrap();
+            started.send(host.begin_shutdown().unwrap()).unwrap();
+        });
+
+        let cleanup = shutdown
+            .recv_timeout(LIMIT)
+            .expect("shutdown should return while launch is pending");
+        let ShutdownWorker::Process { worker, launching } = cleanup else {
+            panic!("expected the plugin worker");
+        };
+        assert!(launching.load(Ordering::SeqCst));
+        assert!(!worker.is_finished());
+        let (_group, _stdin, stdout) = pipes.recv_timeout(LIMIT).unwrap();
+        rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK).unwrap();
+        let mut stdout = File::from(stdout);
+        assert_eq!(
+            stdout.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(LIMIT).unwrap(),
+            Err(PluginError::ShutDown)
+        );
+        assert_eq!(stdout.read(&mut [0]).unwrap(), 0);
+        assert!(!launching.load(Ordering::SeqCst));
+        worker.join().unwrap();
+        ui.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_hands_off_cleanup_already_in_progress() {
+        const LIMIT: Duration = Duration::from_secs(3);
+        let (release, hold) = bounded(1);
+        let (started, shutdown) = bounded(1);
+        let ui = thread::spawn(move || {
+            let program = PathBuf::from("/bin/cat");
+            let host = ProcessHost::new(ModuleId::literal("test.plugin"), program, LIMIT);
+            let (group, _stdin, _stdout) = Group::start_plugin(&host.program).unwrap();
+            let (finished, exited) = bounded(0);
+            let (reaping, cleanup_started) = bounded(1);
+            *host.slot.lock() = Some(RunningPlugin {
+                group: Arc::clone(&group),
+                exited,
+            });
+            let reaper = thread::spawn(move || {
+                // Hold the completion notification until shutdown has returned.
+                group.finish_on_exit();
+                reaping.send(()).unwrap();
+                let _ = hold.recv_timeout(2 * LIMIT);
+                drop(finished);
+            });
+            let slot = host.slot.clone();
+            let (jobs, _queued) = bounded(1);
+            *host.worker.borrow_mut() = Some(Worker {
+                jobs,
+                handle: thread::spawn(move || {
+                    slot.stop_and_wait();
+                    reaper.join().unwrap();
+                }),
+            });
+            cleanup_started.recv_timeout(LIMIT).unwrap();
+            started.send(host.begin_shutdown().unwrap()).unwrap();
+        });
+
+        let cleanup = shutdown
+            .recv_timeout(LIMIT)
+            .expect("shutdown should return before the reaper reports completion");
+        let ShutdownWorker::Process { worker, launching } = cleanup else {
+            panic!("expected the plugin worker");
+        };
+        assert!(!launching.load(Ordering::SeqCst));
+        assert!(!worker.is_finished());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        ui.join().unwrap();
+    }
 
     #[test]
     fn messages_are_read_line_by_line_and_bounded() {

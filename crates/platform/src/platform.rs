@@ -1,11 +1,14 @@
 //! The running platform: resolved modules, their contributions and the shell.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -234,6 +237,7 @@ impl PlatformBuilder {
             last_save_error: None,
             recovery: Recovery::default(),
             shutting_down: Cell::new(false),
+            process_launches: RefCell::new(Vec::new()),
             restore_documents,
             retained_sessions: BTreeMap::new(),
             restoring: RestoredDocuments::default(),
@@ -371,6 +375,7 @@ pub struct Platform {
     last_save_error: Option<String>,
     recovery: Recovery,
     shutting_down: Cell<bool>,
+    process_launches: RefCell<Vec<Arc<AtomicBool>>>,
     /// The core setting that decides whether `restore_state` reopens documents.
     restore_documents: Option<Setting<bool>>,
     /// Saved sessions of modules that are not loaded, kept for a later start.
@@ -999,7 +1004,12 @@ impl Platform {
                     session.clear_gutter();
                 }
             }
-            self.services.shutdown()
+            let workers = self.services.shutdown();
+            *self.process_launches.borrow_mut() = workers
+                .iter()
+                .filter_map(crate::ShutdownWorker::process_launch)
+                .collect();
+            workers
         } else {
             Vec::new()
         };
@@ -1008,6 +1018,15 @@ impl Platform {
             persistence,
             workers,
         })
+    }
+
+    /// After shutdown begins, reports whether a process package launch still
+    /// needs time to hand off its group or stop it. Reading this never waits.
+    pub fn process_launch_pending(&self) -> bool {
+        self.process_launches
+            .borrow()
+            .iter()
+            .any(|launching| launching.load(Ordering::SeqCst))
     }
 
     /// Ends a turn: closes restored documents that failed to load, tells

@@ -14,10 +14,14 @@ impl Workbench {
     ) {
         self.dialog_open = true;
         self.open_menu = None;
+        self.defer_exit_for_plugin_launch(window, cx);
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
         let automation = self.automation_enabled;
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let pending = owner
+                .upgrade()
+                .is_some_and(|owner| owner.read(cx).platform.process_launch_pending());
             let owner = owner.clone();
             let footer = DialogFooter::new().child(
                 div()
@@ -27,6 +31,9 @@ impl Workbench {
                             .label("Exit")
                             .on_click(move |_, window, cx| {
                                 let _ = owner.update(cx, |this, cx| {
+                                    if this.defer_exit_for_plugin_launch(window, cx) {
+                                        return;
+                                    }
                                     this.record_quit("incomplete");
                                     window.close_dialog(cx);
                                     cx.quit();
@@ -51,6 +58,7 @@ impl Workbench {
                                 .element(&frame),
                         ),
                 )
+                .when(pending, |dialog| dialog.child(QUIT_LAUNCH_STATUS))
                 .close_button(false)
                 .overlay_closable(false)
                 .footer(footer)
@@ -176,5 +184,110 @@ impl Workbench {
             });
         });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, test::TestWindowExt as _};
+    use retrowork_platform::{
+        ActivationContext, ActivationError, Module, ModuleManifest, ModuleResource, ShutdownWorker,
+    };
+    use std::{
+        cell::RefCell,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+    };
+
+    /// Holds a launch in the interval when shutdown cannot signal its group.
+    #[derive(Clone)]
+    struct HeldLaunch(Rc<RefCell<Option<ShutdownWorker>>>);
+
+    impl ModuleResource for HeldLaunch {
+        fn shutdown(&self) {
+            drop(self.begin_shutdown());
+        }
+
+        fn begin_shutdown(&self) -> Option<ShutdownWorker> {
+            self.0.take()
+        }
+    }
+
+    impl Module for HeldLaunch {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.launch", "Held launch", semver::Version::new(0, 1, 0))
+        }
+
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.manage(Rc::new(self.clone()));
+            Ok(())
+        }
+    }
+
+    #[gpui::test]
+    fn shutdown_wait_start_failure_cannot_exit_during_a_held_launch(cx: &mut TestAppContext) {
+        const LIMIT: Duration = Duration::from_secs(3);
+        let launching = Arc::new(AtomicBool::new(true));
+        let (release, held) = mpsc::channel();
+        let (finished, cleaned) = mpsc::channel();
+        let pending = Arc::clone(&launching);
+        let worker = std::thread::spawn(move || {
+            let _ = held.recv_timeout(3 * LIMIT);
+            pending.store(false, Ordering::SeqCst);
+            let _ = finished.send(());
+        });
+        let launch = HeldLaunch(Rc::new(RefCell::new(Some(ShutdownWorker::Process {
+            worker,
+            launching,
+        }))));
+        let platform = Platform::builder().module(launch).build();
+        let (window, workbench) = cx.update(|cx| {
+            crate::init(cx);
+            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                // A failed thread spawn drops the shutdown handle and sender
+                // captured by its closure, leaving this receiver cancelled.
+                drop(workbench.platform.begin_shutdown());
+                let (finished, wait) = futures::channel::oneshot::channel();
+                drop(finished);
+                workbench.watch_shutdown(wait, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let click_exit = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("dialog.quit-error.exit", cx);
+            })
+            .unwrap();
+        };
+        let quit = |cx: &mut TestAppContext| {
+            workbench.read_with(cx, |this, _| {
+                this.platform
+                    .shell()
+                    .trace()
+                    .since(0)
+                    .into_iter()
+                    .find(|event| event.kind == "workbench.quit")
+                    .map(|event| event.detail)
+            })
+        };
+        click_exit(cx);
+        assert_eq!(quit(cx), None);
+        assert!(workbench.read_with(cx, |this, _| this.dialog_open));
+        release.send(()).unwrap();
+        cleaned.recv_timeout(LIMIT).unwrap();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        click_exit(cx);
+        assert_eq!(quit(cx).as_deref(), Some("incomplete"));
     }
 }

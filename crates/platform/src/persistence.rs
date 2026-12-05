@@ -3,7 +3,7 @@
 use crate::{Inbox, PersistedState, StateStore};
 use std::{
     io,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -52,6 +52,14 @@ pub enum ShutdownWorker {
     Cleanup(std::thread::JoinHandle<()>),
     /// Cleanup that can report an operation failure.
     Fallible(std::thread::JoinHandle<Result<(), String>>),
+    /// Process package cleanup. The flag stays set while a launch may produce
+    /// a process group that shutdown has not yet been able to signal.
+    Process {
+        /// Worker that stops and reaps the group.
+        worker: std::thread::JoinHandle<()>,
+        /// Records whether shutdown must keep the application alive for launch.
+        launching: Arc<AtomicBool>,
+    },
 }
 
 impl From<std::thread::JoinHandle<()>> for ShutdownWorker {
@@ -61,9 +69,16 @@ impl From<std::thread::JoinHandle<()>> for ShutdownWorker {
 }
 
 impl ShutdownWorker {
+    pub(crate) fn process_launch(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            Self::Process { launching, .. } => Some(Arc::clone(launching)),
+            _ => None,
+        }
+    }
+
     fn join(self) -> Result<(), String> {
         match self {
-            Self::Cleanup(worker) => worker.join().map(|()| Ok(())),
+            Self::Cleanup(worker) | Self::Process { worker, .. } => worker.join().map(|()| Ok(())),
             Self::Fallible(worker) => worker.join(),
         }
         .map_err(|_| "a module cleanup worker panicked".to_owned())?

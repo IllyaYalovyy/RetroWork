@@ -357,9 +357,9 @@ struct Exit {
 /// id, which is the group id, stays allocated, so a signal to the group can
 /// only reach the tool and its descendants. Dropping a group finishes it.
 #[derive(Debug)]
-struct Group {
+pub(crate) struct Group {
     pid: Pid,
-    /// `None` once the leader has been reaped.
+    /// Taken by cleanup before releasing the lock and reaping the leader.
     leader: Mutex<Option<Child>>,
     _tool_path: Option<tempfile::TempDir>,
     adapter_status: Option<tempfile::NamedTempFile>,
@@ -413,7 +413,6 @@ impl Group {
             adapter_status.as_ref().map(tempfile::NamedTempFile::path),
         )?;
         command.stdin(if input { Stdio::piped() } else { Stdio::null() });
-        command.process_group(0);
         match output {
             Some(writer) => {
                 let copy = writer
@@ -425,11 +424,7 @@ impl Group {
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
             }
         }
-        let spawned = command.spawn();
-        // Closes this process's ends of a shared pipe, so reading it ends
-        // when the tool and its children have closed theirs.
-        drop(command);
-        let mut child = spawned.map_err(|error| {
+        Self::spawn(command, tool_path, adapter_status).map_err(|error| {
             if supervised {
                 format!(
                     "cannot start the Python debugger supervisor for `{}`: {error}",
@@ -438,11 +433,40 @@ impl Group {
             } else {
                 format!("cannot start `{}`: {error}", spec.program)
             }
-        })?;
+        })
+    }
+
+    /// Starts a protocol process with two pipes and discards standard error.
+    pub(crate) fn start_plugin(
+        program: &Path,
+    ) -> std::io::Result<(Arc<Self>, ChildStdin, ChildStdout)> {
+        let mut command = Command::new(program);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (group, stdin, stdout, _) = Self::spawn(command, None, None)?;
+        Ok((
+            group,
+            stdin.expect("stdin was piped"),
+            stdout.expect("stdout was piped"),
+        ))
+    }
+
+    /// Starts the configured command in a new group and takes its pipes.
+    fn spawn(
+        mut command: Command,
+        tool_path: Option<tempfile::TempDir>,
+        adapter_status: Option<tempfile::NamedTempFile>,
+    ) -> std::io::Result<Launched> {
+        command.process_group(0);
+        let mut child = command.spawn()?;
+        // Close this process's copies of any redirected pipe ends.
+        drop(command);
         let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("`{}` got an unusable process id", spec.program));
+            return Err(std::io::Error::other("unusable process id"));
         };
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -467,12 +491,19 @@ impl Group {
 
     /// Sends `signal` to every process in the group, unless the group has
     /// been finished.
-    fn signal(&self, signal: Signal) {
+    pub(crate) fn signal(&self, signal: Signal) {
         let leader = self.leader();
         if leader.is_some() {
             // Fails only when no process is left in the group.
             let _ = kill_process_group(self.pid, signal);
         }
+    }
+
+    /// Waits for the leader to exit, then kills the group and reaps the leader.
+    /// The caller must give this waiter sole responsibility for reaping.
+    pub(crate) fn finish_on_exit(&self) {
+        self.exit(true);
+        self.finish();
     }
 
     /// How the leader ended, without reaping it. With `block`, waits for it.
@@ -514,14 +545,15 @@ impl Group {
             // Wait without the mutex so a stop request can return immediately.
             let _ = self.exit(true);
         }
-        let mut leader = self.leader();
-        if let Some(mut child) = leader.take() {
+        let mut child = {
+            let mut leader = self.leader();
+            let child = leader.take()?;
             if self.adapter_status.is_none() {
                 let _ = kill_process_group(self.pid, Signal::KILL);
             }
-            return child.wait().ok();
-        }
-        None
+            child
+        };
+        child.wait().ok()
     }
 }
 

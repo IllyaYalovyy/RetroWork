@@ -931,6 +931,44 @@ fn quitting_again_ends_the_wait_for_a_stalled_save(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn quitting_again_keeps_the_window_open_during_a_plugin_launch(cx: &mut TestAppContext) {
+    use retrowork_platform::ShutdownWorker;
+    use std::{cell::RefCell, sync::mpsc, thread};
+
+    cx.background_executor.allow_parking();
+    let launching = Arc::new(AtomicBool::new(true));
+    let (release, wait) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(10));
+    });
+    let cleanup = HeldCleanup(Rc::new(RefCell::new(Some(ShutdownWorker::Process {
+        worker,
+        launching: Arc::clone(&launching),
+    }))));
+    let mut window = Headless::launch(cx, Platform::builder().module(cleanup).build());
+    let mut ui = Ui::new(&mut window);
+    let mark = ui.trace_mark().unwrap();
+    ui.press("ctrl-q").unwrap();
+    ui.expect_text("status.message", SHUTTING_DOWN).unwrap();
+    ui.press("ctrl-q").unwrap();
+    ui.expect_text("status.message", "Stopping a launching plugin before exit")
+        .unwrap();
+    ui.expect_no_trace(mark, "workbench.quit").unwrap();
+
+    launching.store(false, Ordering::SeqCst);
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    let mut ui = Ui::new(&mut window);
+    ui.expect_text("status.message", SHUTTING_DOWN).unwrap();
+    ui.expect_no_trace(mark, "workbench.quit").unwrap();
+    release.send(()).unwrap();
+    ui.expect_trace(mark, &[("workbench.quit", "finished")])
+        .unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Negative controls: the scenarios must fail when something is broken.
 // ---------------------------------------------------------------------------
