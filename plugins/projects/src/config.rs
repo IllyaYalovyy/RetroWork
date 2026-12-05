@@ -122,6 +122,7 @@ impl ProjectConfig {
 
     /// Reads and checks metadata from the text of a configuration file.
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::check_text_size(text)?;
         let config: Self =
             toml::from_str(text).map_err(|e| format!("invalid project configuration: {e}"))?;
         config.validate()?;
@@ -142,10 +143,16 @@ impl ProjectConfig {
         file.take(MAX_BYTES + 1)
             .read_to_string(&mut text)
             .map_err(|e| e.to_string())?;
-        if text.len() as u64 > MAX_BYTES {
-            return Err("project configuration is too large".into());
-        }
+        Self::check_text_size(&text)?;
         Ok(text)
+    }
+
+    fn check_text_size(text: &str) -> Result<(), String> {
+        if text.len() as u64 > MAX_BYTES {
+            Err("project configuration is too large".into())
+        } else {
+            Ok(())
+        }
     }
 
     /// Atomically publishes an import without replacing existing configuration.

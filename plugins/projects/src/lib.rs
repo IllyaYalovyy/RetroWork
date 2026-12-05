@@ -33,6 +33,7 @@
 //! module, which this module depends on.
 
 mod actions;
+mod argument_save;
 pub mod config;
 mod configuration_view;
 pub mod configurations;
@@ -278,6 +279,7 @@ struct Session {
     selected_problem: Option<usize>,
     /// The build and run configurations and the active choices.
     configured: configured::Configured,
+    argument_saves: argument_save::ArgumentSaves,
     /// The last test run.
     tests: Option<testing::TestRun>,
     /// A cursor program result shown in front of the last test run.
@@ -350,6 +352,7 @@ impl Default for Session {
             background_problems: None,
             selected_problem: None,
             configured: configured::Configured::default(),
+            argument_saves: argument_save::ArgumentSaves::default(),
             tests: None,
             program_result: None,
         }
@@ -376,6 +379,7 @@ pub struct ProjectWorkspace {
     /// A worker holds the second reference until its filesystem scan returns.
     alias_scan: Arc<()>,
     preparing: RefCell<Option<launch_save::PendingLaunch>>,
+    argument_writer: RefCell<Option<argument_save::Writer>>,
     /// Where local state of projects is stored; `None` keeps it in memory.
     local_state: Option<PathBuf>,
     observers: retrowork_platform::Registry<ConfigurationObserver>,
@@ -426,6 +430,7 @@ impl ProjectWorkspace {
             }),
             alias_scan: Arc::default(),
             preparing: RefCell::default(),
+            argument_writer: RefCell::default(),
         }
     }
 
@@ -957,6 +962,11 @@ impl Module for ProjectsModule {
             let workspace = workspace.clone();
             move |cx| {
                 let mut state = workspace.state.borrow_mut();
+                state
+                    .active
+                    .argument_saves
+                    .idle()
+                    .map_err(CommandError::Failed)?;
                 if state.active.task.is_some() {
                     return Err(CommandError::failed(
                         "stop this project's task before closing it",
@@ -1310,11 +1320,19 @@ impl ProjectsModule {
 
 impl retrowork_platform::ModuleResource for ProjectWorkspace {
     fn shutdown(&self) {
+        drop(self.begin_shutdown());
+    }
+
+    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
         self.preparing.borrow_mut().take();
         let mut state = self.state.borrow_mut();
         state.pending = None;
         state.active = Session::default();
         state.others.clear();
+        self.argument_writer
+            .borrow_mut()
+            .take()
+            .map(argument_save::Writer::finish)
     }
 }
 

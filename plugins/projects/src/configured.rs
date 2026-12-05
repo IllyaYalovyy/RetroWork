@@ -82,11 +82,6 @@ impl Configured {
             .or_else(|| self.set.builds.first())
     }
 
-    /// The active run configuration; `None` runs the selected target.
-    pub(crate) fn active_run(&self) -> Option<&RunConfiguration> {
-        (self.local.active_run.as_deref()).and_then(|name| self.set.run(name))
-    }
-
     /// `build` with the environment values of this machine added.
     pub(crate) fn effective_build(&self, build: &BuildConfiguration) -> BuildConfiguration {
         let mut effective = build.clone();
@@ -188,6 +183,9 @@ impl ProjectWorkspace {
         let changed = {
             let mut state = self.state.borrow_mut();
             let session = &mut state.active;
+            if session.argument_saves.idle().is_err() {
+                return;
+            }
             let Some(ProjectSession { project, provider }) = &session.current else {
                 return;
             };
@@ -215,6 +213,9 @@ impl ProjectWorkspace {
                     let changed = set != configured.set;
                     configured.set = set;
                     configured.error = None;
+                    session
+                        .argument_saves
+                        .configurations_changed(&configured.set, None);
                     changed
                 }
                 Err(reason) => {
@@ -248,6 +249,12 @@ impl ProjectWorkspace {
         renamed: Option<(Kind, &str, &str)>,
         change: Box<Change<'_>>,
     ) -> Result<(), CommandError> {
+        self.state
+            .borrow()
+            .active
+            .argument_saves
+            .idle()
+            .map_err(CommandError::Failed)?;
         self.reload(cx);
         let description = {
             let mut state = self.state.borrow_mut();
@@ -293,6 +300,9 @@ impl ProjectWorkspace {
                     config::ProjectConfig::read_text(&project.root).unwrap_or_default();
             }
             configured.set = set;
+            session
+                .argument_saves
+                .configurations_changed(&configured.set, renamed);
             description
         };
         cx.shell
@@ -311,6 +321,12 @@ impl ProjectWorkspace {
         name: Option<String>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
+        self.state
+            .borrow()
+            .active
+            .argument_saves
+            .idle()
+            .map_err(CommandError::Failed)?;
         self.reload(cx);
         let description = {
             let mut state = self.state.borrow_mut();
@@ -371,7 +387,7 @@ impl ProjectWorkspace {
                     .collect()
             }
             Kind::Run => {
-                let active = configured.active_run().map(|run| run.name.as_str());
+                let active = configured.local.active_run.as_deref();
                 let default = Choice {
                     id: "selected-target".into(),
                     label: "Selected target".into(),

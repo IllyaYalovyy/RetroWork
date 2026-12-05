@@ -2425,6 +2425,9 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
         .unwrap();
     activate(&mut platform, "r-new").unwrap();
     type_into(&mut platform, "r/tool/arguments", "--x 'y z'").unwrap();
+    settle(&mut platform, "the arguments are saved", |platform| {
+        platform.shell().status() == "tool: arguments changed"
+    });
     type_into(&mut platform, "r/tool/directory", "work").unwrap();
     type_into(&mut platform, "r/tool/env", "A=1").unwrap();
     type_into(&mut platform, "r/tool/local-env", "SECRET=s3").unwrap();
@@ -2570,6 +2573,301 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
         choices(&platform, COMMAND_SELECT_RUN)[0],
         ("Selected target".to_owned(), true)
     );
+}
+
+#[test]
+fn run_arguments_are_committed_in_order_and_a_failed_save_requires_retry() {
+    let directory = project("echo ok\n");
+    fs::write(directory.path().join("run.sh"), "echo \"$*\"\n").unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    workspace(&platform)
+        .set_scope(Scope::Target {
+            unit: "core".into(),
+            target: "bin:tool".into(),
+        })
+        .unwrap();
+    activate(&mut platform, "r-new").unwrap();
+    activate(&mut platform, "r/tool/use").unwrap();
+    let item = "r/tool/arguments";
+    let change = "tool: arguments changed";
+    let mark = platform.shell().trace().last_seq();
+    type_into(&mut platform, item, "first").unwrap();
+    type_into(&mut platform, item, "second").unwrap();
+    assert!(
+        execute(&mut platform, COMMAND_RUN)
+            .unwrap_err()
+            .to_string()
+            .contains("Saving run arguments")
+    );
+    assert!(
+        execute(&mut platform, COMMAND_CLOSE)
+            .unwrap_err()
+            .to_string()
+            .contains("Saving run arguments")
+    );
+    settle(&mut platform, "both edits to commit", |platform| {
+        platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .filter(|event| event.kind == "configuration.changed" && event.detail == change)
+            .count()
+            == 2
+    });
+    let saved = shared_file(directory.path());
+    assert!(
+        saved.contains("second") && !saved.contains("first"),
+        "{saved}"
+    );
+
+    let folder = directory.path().join(".retrowork");
+    set_writable(&folder, false);
+    type_into(&mut platform, item, "retry").unwrap();
+    settle(
+        &mut platform,
+        "the failed save to be reported",
+        |platform| {
+            platform
+                .shell()
+                .status()
+                .contains("Could not save arguments")
+        },
+    );
+    set_writable(&folder, true);
+    assert_eq!(shared_file(directory.path()), saved);
+    assert!(
+        dialog_labels(&platform)
+            .iter()
+            .any(|label| label.contains("Could not save arguments"))
+    );
+    assert!(
+        execute(&mut platform, COMMAND_RUN)
+            .unwrap_err()
+            .to_string()
+            .contains("Could not save arguments")
+    );
+    type_into(&mut platform, item, "retry").unwrap();
+    settle(&mut platform, "the retry to commit", |platform| {
+        platform.shell().status() == change
+    });
+    execute(&mut platform, COMMAND_RUN).unwrap();
+    finish(&mut platform);
+    assert!(
+        lines(&platform)
+            .iter()
+            .any(|line| line.ends_with(" retry") && !line.starts_with('>'))
+    );
+    type_into(&mut platform, item, "before-exit").unwrap();
+    type_into(&mut platform, item, "last-edit").unwrap();
+    platform
+        .begin_shutdown()
+        .unwrap()
+        .shutdown(Duration::from_secs(5))
+        .unwrap();
+    drop(platform);
+
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    assert!(
+        dialog_labels(&platform)
+            .iter()
+            .any(|label| label.starts_with("Arguments: last-edit"))
+    );
+}
+
+#[test]
+fn argument_saves_exclude_git_discard_and_projects_rename_until_published() {
+    use retrowork_projects::{COMMAND_RENAME_FILE, config::CONFIG_PATH};
+
+    let directory = project("echo ok\n");
+    let root = directory.path().canonicalize().unwrap();
+    let path = root.join(CONFIG_PATH);
+    map_sources(&root, &[".retrowork"]);
+    let mut platform = platform();
+    open(&mut platform, &root);
+    type_into(&mut platform, "r-new", "Named").unwrap();
+    let indexed = shared_file(&root);
+    for args in [&["init", "-q"][..], &["add", "--", CONFIG_PATH]] {
+        let result = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    fs::write(&path, format!("# Local edit\n{indexed}")).unwrap();
+
+    let changes = view("git.changes");
+    let unstaged = |platform: &Platform| {
+        let ViewContent::Tree(tree) = platform
+            .view_content(&ViewId::literal("git.changes"))
+            .unwrap()
+        else {
+            panic!("Changes must be a tree");
+        };
+        tree.roots
+            .into_iter()
+            .flat_map(|repo| repo.children)
+            .filter(|group| group.label == "Unstaged")
+            .flat_map(|group| group.children)
+            .find(|file| file.label.starts_with(CONFIG_PATH))
+            .map(|file| file.id)
+    };
+    settle(&mut platform, "the config appears in Git Changes", |p| {
+        unstaged(p).is_some()
+    });
+    let row = unstaged(&platform).unwrap();
+    platform
+        .view_event(&changes, ViewEvent::TreeSelect(row))
+        .unwrap();
+
+    let projects = view(VIEW_TREE);
+    let config_row = "p1/file:.retrowork/project.toml";
+    if !tree(&platform)
+        .visible()
+        .iter()
+        .any(|(_, node)| node.id == config_row)
+    {
+        platform
+            .view_event(
+                &projects,
+                ViewEvent::TreeToggle("p1/file:.retrowork".into()),
+            )
+            .unwrap();
+        settle(&mut platform, "the config appears in Projects", |p| {
+            tree(p)
+                .visible()
+                .iter()
+                .any(|(_, node)| node.id == config_row)
+        });
+    }
+    platform
+        .view_event(&projects, ViewEvent::TreeSelect(config_row.into()))
+        .unwrap();
+    let renamed = path.with_file_name("renamed.toml");
+    let rename = |platform: &mut Platform| {
+        platform.execute(
+            &command(COMMAND_RENAME_FILE),
+            Some(&serde_json::json!({
+                "source": path,
+                "name": "renamed.toml",
+            })),
+        )
+    };
+
+    let ask_discard = |platform: &mut Platform| {
+        execute(platform, "git.discard-file").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(question) = platform.shell_mut().take_confirmation() {
+                break question;
+            }
+            assert!(Instant::now() < deadline, "{}", platform.shell().status());
+            platform.wait(Duration::from_millis(50));
+            platform.pump();
+        }
+    };
+    let question = ask_discard(&mut platform);
+    type_into(&mut platform, "r/Named/arguments", "new").unwrap();
+    platform.answer_confirmation(&question, true);
+    let status = platform.shell().status();
+    assert!(
+        status.contains("A workspace edit is in progress"),
+        "{status}"
+    );
+    let error = rename(&mut platform).unwrap_err().to_string();
+    assert!(
+        error.contains("The source is busy; retry Rename File"),
+        "{error}"
+    );
+    assert!(!renamed.exists());
+    settle(&mut platform, "the argument save is delivered", |p| {
+        p.shell().status() == "Named: arguments changed"
+    });
+    assert!(shared_file(&root).contains("arguments = [\"new\"]"));
+
+    let question = ask_discard(&mut platform);
+    platform.answer_confirmation(&question, true);
+    let error = type_into(&mut platform, "r/Named/arguments", "during-discard").unwrap_err();
+    assert!(error.contains("A workspace edit is in progress"), "{error}");
+    settle(&mut platform, "Git discard finishes", |p| {
+        p.shell().status() == "Discarded file changes"
+    });
+    assert_eq!(shared_file(&root), indexed);
+
+    rename(&mut platform).unwrap();
+    let error = type_into(&mut platform, "r/Named/arguments", "later").unwrap_err();
+    assert!(error.contains("A workspace edit is in progress"), "{error}");
+    settle(&mut platform, "the rename completes", |p| {
+        tree(p).selected.as_deref() == Some("p1/file:.retrowork/renamed.toml")
+    });
+    assert!(!path.exists());
+    assert_eq!(fs::read_to_string(renamed).unwrap(), indexed);
+}
+
+#[test]
+fn quit_reports_a_failed_argument_save_queued_for_the_ui() {
+    let directory = project("echo ok\n");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    type_into(&mut platform, "r-new", "Named").unwrap();
+    let saved = shared_file(directory.path());
+    let folder = directory.path().join(".retrowork");
+    set_writable(&folder, false);
+    platform.pump();
+    type_into(&mut platform, "r/Named/arguments", "unsaved").unwrap();
+    assert!(platform.wait(Duration::from_secs(20)));
+    assert!(platform.shell().status().contains("Saving run arguments"));
+    let error = platform
+        .begin_shutdown()
+        .unwrap()
+        .shutdown(Duration::from_secs(5))
+        .unwrap_err();
+    set_writable(&folder, true);
+    assert!(
+        error.contains("Could not save arguments for Named"),
+        "{error}"
+    );
+    assert!(error.contains("cannot write"), "{error}");
+    assert_eq!(shared_file(directory.path()), saved);
+}
+
+#[test]
+fn run_refuses_a_missing_named_selection_until_the_user_chooses() {
+    let directory = project("echo ok\n");
+    fs::write(directory.path().join("run.sh"), "echo launched\n").unwrap();
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    workspace(&platform)
+        .set_scope(Scope::Target {
+            unit: "core".into(),
+            target: "bin:tool".into(),
+        })
+        .unwrap();
+    type_into(&mut platform, "r-new", "Named").unwrap();
+    activate(&mut platform, "r/Named/use").unwrap();
+    let renamed = shared_file(directory.path()).replace("name = \"Named\"", "name = \"Renamed\"");
+    fs::write(directory.path().join(".retrowork/project.toml"), renamed).unwrap();
+
+    let mark = platform.shell().trace().last_seq();
+    let error = execute(&mut platform, COMMAND_RUN).unwrap_err().to_string();
+    assert!(
+        error.contains("Run configuration `Named` is missing"),
+        "{error}"
+    );
+    assert!(!task_started_since(&platform, mark));
+    assert_eq!(
+        choices(&platform, COMMAND_SELECT_RUN)[0],
+        ("Selected target".into(), false)
+    );
+
+    activate(&mut platform, "r-default").unwrap();
+    execute(&mut platform, COMMAND_RUN).unwrap();
+    finish(&mut platform);
+    assert!(task_started_since(&platform, mark));
 }
 
 #[test]
@@ -3526,12 +3824,26 @@ fn launch_saves_its_manifest_and_source_but_leaves_other_project_edits_alone() {
 
 #[test]
 fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
-    for interruption in ["stop", "edit", "conflict", "configuration", "none"] {
+    for interruption in [
+        "stop",
+        "edit",
+        "conflict",
+        "configuration",
+        "arguments",
+        "none",
+    ] {
         let directory = project("cat tool.src > launched\n");
         let source = directory.path().join("tool.src");
         let marker = directory.path().join("launched");
         let mut platform = platform();
         open(&mut platform, directory.path());
+        let action = if interruption == "arguments" {
+            activate(&mut platform, "r-new").unwrap();
+            activate(&mut platform, "r/tool/use").unwrap();
+            COMMAND_RUN
+        } else {
+            COMMAND_BUILD
+        };
         let session = editor_session(&mut platform, &source);
 
         session.edit("earlier revision\n".into());
@@ -3551,7 +3863,7 @@ fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
         });
         session.edit("chosen revision\n".into());
         let mark = platform.shell().trace().last_seq();
-        execute(&mut platform, COMMAND_BUILD).unwrap();
+        execute(&mut platform, action).unwrap();
         answer_launch(&mut platform, true);
         assert!(platform.shell().status().contains("Waiting for files"));
         assert!(!task_started_since(&platform, mark), "{interruption}");
@@ -3563,6 +3875,12 @@ fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
             "conflict" => fs::write(&source, "changed outside\n").unwrap(),
             "configuration" => {
                 select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+            }
+            "arguments" => {
+                type_into(&mut platform, "r/tool/arguments", "new").unwrap();
+                settle(&mut platform, "the new arguments are saved", |platform| {
+                    platform.shell().status() == "tool: arguments changed"
+                });
             }
             _ => {}
         }
@@ -3587,7 +3905,7 @@ fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
                 assert!(session.status().dirty);
                 assert_eq!(fs::read_to_string(&source).unwrap(), "changed outside\n");
             }
-            "configuration" => {
+            "configuration" | "arguments" => {
                 settle(
                     &mut platform,
                     "the old configuration is refused",

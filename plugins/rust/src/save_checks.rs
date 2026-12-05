@@ -472,9 +472,9 @@ impl ModuleResource for SaveChecks {
         drop(self.begin_shutdown());
     }
 
-    fn begin_shutdown(&self) -> Option<thread::JoinHandle<()>> {
+    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
         let state = std::mem::take(&mut *self.state.borrow_mut());
-        state.cleanup.map(|cleanup| cleanup.worker)
+        state.cleanup.map(|cleanup| cleanup.worker.into())
     }
 }
 

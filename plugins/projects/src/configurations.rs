@@ -445,6 +445,32 @@ pub(crate) fn write_shared(
 ) -> Result<(), String> {
     let path = directory.join(CONFIG_PATH);
     let text = ProjectConfig::read_text(directory)?;
+    let updated = update_shared(&path, &text, set, renamed)?;
+    replace_file(&path, updated.as_bytes(), || Ok(()))
+}
+
+/// Replaces the shared file using the same text the edit was based on and
+/// returns the text committed to disk. Refuses replacement if the file
+/// changed while the new contents were prepared and synced.
+pub(crate) fn write_shared_from(directory: &Path, text: &str, set: &Set) -> Result<String, String> {
+    let path = directory.join(CONFIG_PATH);
+    let updated = update_shared(&path, text, set, None)?;
+    replace_file(&path, updated.as_bytes(), || {
+        if ProjectConfig::read_text(directory)? == text {
+            Ok(())
+        } else {
+            Err(format!("{} changed during the save", path.display()))
+        }
+    })?;
+    Ok(updated)
+}
+
+fn update_shared(
+    path: &Path,
+    text: &str,
+    set: &Set,
+    renamed: Option<(Kind, &str, &str)>,
+) -> Result<String, String> {
     let mut document: toml_edit::DocumentMut = text
         .parse()
         .map_err(|error| format!("cannot update {}: {error}", path.display()))?;
@@ -467,7 +493,7 @@ pub(crate) fn write_shared(
     let updated = document.to_string();
     // Checks the result reads back before it replaces the file.
     ProjectConfig::parse(&updated)?;
-    replace_file(&path, updated.as_bytes())
+    Ok(updated)
 }
 
 /// Makes the array of tables `key` hold `tables`, reusing the existing
@@ -544,15 +570,23 @@ fn item_value(item: &toml_edit::Item) -> Option<toml::Value> {
 
 /// Replaces `path` with `bytes` through a synced temporary file in the same
 /// directory, so readers never see a partial file.
-fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    before_replace: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let parent = path.parent().ok_or("the file has no folder")?;
     let fail = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
     fs::create_dir_all(parent).map_err(fail)?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(fail)?;
     file.write_all(bytes).map_err(fail)?;
     file.as_file().sync_all().map_err(fail)?;
-    file.persist(path).map_err(|error| fail(error.error))?;
-    Ok(())
+    retrowork_platform::document_file::try_file_publication(path, || {
+        before_replace()?;
+        file.persist(path).map_err(|error| fail(error.error))?;
+        Ok(())
+    })
+    .ok_or_else(|| format!("{} is being saved by another writer", path.display()))?
 }
 
 /// What is stored only on this machine for one project: the active choices
@@ -630,7 +664,7 @@ impl Local {
     /// Writes the state to `path`, replacing the file atomically.
     pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
         let text = toml::to_string_pretty(self).map_err(|error| error.to_string())?;
-        replace_file(path, text.as_bytes())
+        replace_file(path, text.as_bytes(), || Ok(()))
     }
 
     /// Moves the values of a renamed configuration to its new name.
@@ -728,6 +762,13 @@ mod tests {
         assert_eq!(config.build.len(), 2);
         assert!(config.run.is_empty());
 
+        let reason = write_shared_from(directory.path(), text, &set).unwrap_err();
+        assert!(reason.contains("changed during the save"), "{reason}");
+        assert_eq!(
+            fs::read_to_string(directory.path().join(CONFIG_PATH)).unwrap(),
+            written
+        );
+
         // A file that does not parse is never written.
         fs::write(directory.path().join(CONFIG_PATH), "version = ").unwrap();
         assert!(write_shared(directory.path(), &set, None).is_err());
@@ -735,6 +776,51 @@ mod tests {
             fs::read_to_string(directory.path().join(CONFIG_PATH)).unwrap(),
             "version = "
         );
+    }
+
+    #[test]
+    fn editor_save_conflicts_if_arguments_publish_after_the_final_check() {
+        use retrowork_platform::document_file::{DocumentFile, FileError};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(CONFIG_PATH);
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let text = "version = 1\nname = \"demo\"\nprovider = \"cargo\"\n";
+        let arguments = format!(
+            "{text}[[run]]\nname = \"test\"\nunit = \"app\"\ntarget = \"bin:app\"\narguments = [\"new\"]\n"
+        );
+        let editor_text = format!("# Editor save\n{text}");
+        fs::write(&path, text).unwrap();
+        let mut editor = DocumentFile::open(&path, 64 * 1024).unwrap();
+        let timeout = Duration::from_secs(5);
+        let (checked, wait_for_check) = mpsc::channel();
+        let (release, wait_for_release) = mpsc::channel();
+        thread::scope(|scope| {
+            let destination = &path;
+            let updated = &arguments;
+            let writer = scope.spawn(move || {
+                replace_file(destination, updated.as_bytes(), || {
+                    assert_eq!(fs::read_to_string(destination).unwrap(), text);
+                    checked.send(()).unwrap();
+                    wait_for_release.recv_timeout(timeout).unwrap();
+                    Ok(())
+                })
+            });
+            wait_for_check.recv_timeout(timeout).unwrap();
+            let competing = editor.save(editor_text.into());
+            release.send(()).unwrap();
+            writer.join().unwrap().unwrap();
+            assert!(
+                matches!(competing, Err(FileError::Conflict)),
+                "{competing:?}"
+            );
+        });
+        assert_eq!(fs::read_to_string(&path).unwrap(), arguments);
+        let mut editor = DocumentFile::open(&path, 64 * 1024).unwrap();
+        let merged = format!("# Editor save\n{arguments}");
+        editor.save(merged.clone().into()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), merged);
     }
 
     #[test]

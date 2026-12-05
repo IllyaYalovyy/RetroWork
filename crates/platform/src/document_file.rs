@@ -4,10 +4,11 @@
 //! Snapshots preserve BOMs and line endings without interpreting them.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File, Metadata},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, TryLockError, Weak},
 };
 
 use ropey::Rope;
@@ -62,6 +63,30 @@ pub fn identity(path: &Path) -> PathBuf {
         Some(parent.join(name))
     });
     resolved.unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Runs the final version check and replacement exclusively for this path.
+/// Returns `None` if another workbench writer is publishing it. Stage and
+/// flush the replacement first. Other processes can still change the file.
+pub fn try_file_publication<T>(path: &Path, publish: impl FnOnce() -> T) -> Option<T> {
+    static FILES: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let path = identity(path);
+    let writer = {
+        let mut files = FILES.lock().unwrap();
+        files.retain(|_, writer| writer.strong_count() > 0);
+        let entry = files.entry(path).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let writer = Arc::new(Mutex::new(()));
+            *entry = Arc::downgrade(&writer);
+            writer
+        })
+    };
+    let _guard = match writer.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    Some(publish())
 }
 
 /// Identifies one existing file independently of how its name is spelled.
@@ -612,16 +637,19 @@ impl DocumentFile {
         current: Option<&Self>,
         temporary: tempfile::NamedTempFile,
     ) -> Result<(Self, Arc<File>), FileError> {
-        let published = if let Some(current) = current {
-            let _checked = current.workspace_current()?;
-            temporary.persist(path)
-        } else {
-            if Self::new_path(path)? != path {
-                return Err(FileError::Conflict);
-            }
-            temporary.persist_noclobber(path)
-        }
-        .map_err(|error| error.error)?;
+        let published = try_file_publication(path, || {
+            let result = if let Some(current) = current {
+                let _checked = current.workspace_current()?;
+                temporary.persist(path)
+            } else {
+                if Self::new_path(path)? != path {
+                    return Err(FileError::Conflict);
+                }
+                temporary.persist_noclobber(path)
+            };
+            result.map_err(|error| FileError::Io(error.error))
+        })
+        .ok_or(FileError::Conflict)??;
         let file = Self {
             path: path.to_owned(),
             text,
@@ -778,10 +806,13 @@ impl DocumentFile {
         let directory = target.path.parent().expect("a resolved file has a parent");
         let temporary = stage(directory, &text, &source, &metadata)?;
         before_recheck();
-        target.unchanged()?;
-        let published = temporary
-            .persist(&target.path)
-            .map_err(|error| error.error)?;
+        let published = try_file_publication(&target.path, || {
+            target.unchanged()?;
+            temporary
+                .persist(&target.path)
+                .map_err(|error| FileError::Io(error.error))
+        })
+        .ok_or(FileError::DestinationChanged)??;
         self.path = target.path.clone();
         self.text = text;
         self.read_only = false;
@@ -902,27 +933,32 @@ impl DocumentFile {
         }
         let directory = self.path.parent().expect("a resolved file has a parent");
         let temporary = stage(directory, &text, &source, &metadata)?;
-        let (_, current) = check(self)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (
-                metadata.dev(),
-                metadata.ino(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-            ) != (
-                current.dev(),
-                current.ino(),
-                current.ctime(),
-                current.ctime_nsec(),
-            ) {
-                return Err(FileError::Conflict);
+        let published = try_file_publication(&self.path, || {
+            let (_, current) = check(self)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                ) != (
+                    current.dev(),
+                    current.ino(),
+                    current.ctime(),
+                    current.ctime_nsec(),
+                ) {
+                    return Err(FileError::Conflict);
+                }
             }
-        }
-        #[cfg(not(unix))]
-        let _ = current;
-        let published = temporary.persist(&self.path).map_err(|error| error.error)?;
+            #[cfg(not(unix))]
+            let _ = current;
+            temporary
+                .persist(&self.path)
+                .map_err(|error| FileError::Io(error.error))
+        })
+        .ok_or(FileError::Conflict)??;
         self.identity = descriptor_identity(&published);
         self.text = text;
         self.write_only_version = None;

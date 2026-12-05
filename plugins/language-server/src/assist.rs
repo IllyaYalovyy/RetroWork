@@ -1199,9 +1199,9 @@ impl ModuleResource for Assist {
         }
     }
 
-    fn begin_shutdown(&self) -> Option<thread::JoinHandle<()>> {
+    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
         self.shutdown();
-        self.worker.take()
+        self.worker.take().map(Into::into)
     }
 }
 

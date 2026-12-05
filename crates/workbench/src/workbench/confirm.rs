@@ -5,6 +5,63 @@ use gpui::component::{WindowExt as _, button::Button, dialog::DialogFooter};
 use retrowork_platform::Confirmation;
 
 impl Workbench {
+    /// Holds the window open until the user acknowledges a shutdown failure.
+    pub(super) fn show_quit_error(
+        &mut self,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dialog_open = true;
+        self.open_menu = None;
+        let owner = cx.weak_entity();
+        let frame = self.frame.clone();
+        let automation = self.automation_enabled;
+        window.open_dialog(cx, move |dialog, _, _| {
+            let owner = owner.clone();
+            let footer = DialogFooter::new().child(
+                div()
+                    .relative()
+                    .child(
+                        Button::new("dialog.quit-error.exit")
+                            .label("Exit")
+                            .on_click(move |_, window, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.record_quit("incomplete");
+                                    window.close_dialog(cx);
+                                    cx.quit();
+                                });
+                            }),
+                    )
+                    .child(
+                        Probe::new("dialog.quit-error.exit", Role::Button, "Exit").element(&frame),
+                    ),
+            );
+            dialog
+                .title("Could not finish saving")
+                .child(
+                    div()
+                        .id("quit-error-detail")
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .relative()
+                        .child(error.clone())
+                        .child(
+                            Probe::new("dialog.quit-error.message", Role::Text, error.clone())
+                                .element(&frame),
+                        ),
+                )
+                .close_button(false)
+                .overlay_closable(false)
+                .footer(footer)
+                .when(automation, |dialog| {
+                    dialog.child(crate::semantics::frame_marker(&frame))
+                })
+                .on_ok(|_, _, _| false)
+                .on_cancel(|_, _, _| false)
+        });
+    }
+
     /// Puts a question to the user. Cancel, Escape and Enter
     /// all refuse it; only its button agrees.
     pub(super) fn ask(

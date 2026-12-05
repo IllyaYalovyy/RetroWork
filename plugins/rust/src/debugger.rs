@@ -391,7 +391,7 @@ impl ModuleResource for Debugger {
         drop(self.begin_shutdown());
     }
 
-    fn begin_shutdown(&self) -> Option<thread::JoinHandle<()>> {
+    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
         self.timer.take();
         let mut session = self.session.take()?;
         if session.phase != Phase::Stopping {
@@ -401,6 +401,7 @@ impl ModuleResource for Debugger {
             .name("debug-shutdown".into())
             .spawn(move || session.client.wait_for_exit(Duration::from_secs(2)))
             .ok()
+            .map(Into::into)
     }
 }
 

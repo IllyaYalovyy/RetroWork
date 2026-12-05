@@ -101,6 +101,7 @@ struct Snapshot {
     active_build: Option<String>,
     active_run: Option<String>,
     error: Option<String>,
+    save_status: Option<String>,
 }
 
 /// Shows and changes the configurations of the active project.
@@ -133,8 +134,9 @@ impl ConfigurationsView {
             set: configured.set.clone(),
             local: configured.local.clone(),
             active_build: configured.active_build().map(|build| build.name.clone()),
-            active_run: configured.active_run().map(|run| run.name.clone()),
+            active_run: configured.local.active_run.clone(),
             error: configured.error.clone(),
+            save_status: session.argument_saves.error(),
         })
     }
 
@@ -332,6 +334,9 @@ impl ConfigurationsView {
         let mut items = Vec::new();
         if let Some(error) = &snapshot.error {
             items.push(leaf("error".into(), error.clone()));
+        }
+        if let Some(status) = &snapshot.save_status {
+            items.push(leaf("save-status".into(), status.clone()));
         }
         items.push(leaf(
             "storage".into(),
@@ -538,11 +543,7 @@ impl ConfigurationsView {
             }
             ["r", name, "arguments"] => {
                 let name = configuration_name(&snapshot, Kind::Run, name)?;
-                let arguments = words()?;
-                edit_run(workspace, name, cx, move |run, _| {
-                    run.arguments = arguments;
-                    Ok("arguments".into())
-                })
+                workspace.save_run_arguments(name, words()?, cx)
             }
             ["r", name, "directory"] => {
                 let name = configuration_name(&snapshot, Kind::Run, name)?;

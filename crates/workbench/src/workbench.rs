@@ -330,9 +330,12 @@ impl Workbench {
         window.on_window_should_close(cx, move |window, cx| {
             owner
                 .update(cx, |this, cx| {
+                    if this.dialog_open {
+                        return;
+                    }
                     if this.shutdown.is_some() {
-                        this.begin_quit(cx);
-                    } else if !this.dialog_open && this.path_prompt.is_none() {
+                        this.begin_quit(window, cx);
+                    } else if this.path_prompt.is_none() {
                         this.platform.shell_mut().request_quit();
                         this.after_change(window, cx);
                     }
@@ -434,8 +437,8 @@ impl Workbench {
     ) {
         if self.shutdown.is_some() {
             // Only a repeated request to quit is still heard.
-            if command.as_str() == COMMAND_EXIT {
-                self.begin_quit(cx);
+            if command.as_str() == COMMAND_EXIT && !self.dialog_open {
+                self.begin_quit(window, cx);
             }
             return;
         }
@@ -576,7 +579,7 @@ impl Workbench {
     /// Stops input and waits off the UI thread for session persistence and
     /// module cleanup. Persistence has its own deadline. A second quit
     /// request exits without waiting. Each way out is traced as `workbench.quit`.
-    fn begin_quit(&mut self, cx: &mut Context<Self>) {
+    fn begin_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shutdown.is_some() {
             self.record_quit("without waiting");
             cx.quit();
@@ -592,23 +595,26 @@ impl Workbench {
             .set_status("Finishing shutdown; quit again to exit without waiting");
         cx.notify();
         // The wait blocks for as long as the disk does, so it has a thread of
-        // its own. Were the thread not started, the wait would end at once.
+        // its own. A failed start also needs to be shown to the user.
         let (finished, wait) = futures::channel::oneshot::channel();
         let _ = std::thread::Builder::new()
             .name("quit-wait".into())
             .spawn(move || {
                 let result =
                     shutdown.map_or(Ok(()), |shutdown| shutdown.shutdown(QUIT_FLUSH_LIMIT));
-                if let Err(error) = &result {
-                    eprintln!("Shutdown failed: {error}");
-                }
-                let _ = finished.send(result.is_ok());
+                let _ = finished.send(result);
             });
-        self.shutdown = Some(cx.spawn(async move |this, cx| {
-            let finished = wait.await.unwrap_or(false);
-            let outcome = if finished { "finished" } else { "incomplete" };
-            let _ = this.update(cx, |this, _| this.record_quit(outcome));
-            cx.update(|cx| cx.quit());
+        self.shutdown = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = wait.await.unwrap_or_else(|_| {
+                Err("The shutdown worker stopped before reporting its result.".into())
+            });
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.record_quit("finished");
+                    cx.quit();
+                }
+                Err(error) => this.show_quit_error(error, window, cx),
+            });
         }));
     }
 
@@ -642,7 +648,7 @@ impl Workbench {
         if self.platform.shell().quit_requested() {
             // Only the user's own repeated request ends a wait under way.
             if self.shutdown.is_none() {
-                self.begin_quit(cx);
+                self.begin_quit(window, cx);
             }
             return;
         }

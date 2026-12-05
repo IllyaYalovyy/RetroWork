@@ -595,21 +595,24 @@ impl ModuleResource for Git {
         drop(self.begin_shutdown());
     }
 
-    fn begin_shutdown(&self) -> Option<thread::JoinHandle<()>> {
+    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
         // The platform closes the inbox before joining this worker, so an
         // undelivered completion cannot keep the worker or index lock alive.
         let worker = self.actions.worker.borrow_mut().take();
         let Some(commit) = self.actions.commit.borrow_mut().take() else {
-            return worker;
+            return worker.map(Into::into);
         };
-        Some(thread::spawn(move || {
-            if let Some(worker) = worker {
-                let _ = worker.join();
-            }
-            while !commit.is_finished() {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }))
+        Some(
+            thread::spawn(move || {
+                if let Some(worker) = worker {
+                    let _ = worker.join();
+                }
+                while !commit.is_finished() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .into(),
+        )
     }
 }
 

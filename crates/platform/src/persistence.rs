@@ -43,7 +43,31 @@ impl Persistence {
 /// Work to finish off the UI thread before a normal application exit.
 pub struct Shutdown {
     pub(crate) persistence: Option<Persistence>,
-    pub(crate) workers: Vec<std::thread::JoinHandle<()>>,
+    pub(crate) workers: Vec<ShutdownWorker>,
+}
+
+/// A module worker that normal shutdown waits for.
+pub enum ShutdownWorker {
+    /// Cleanup without a separate operation result.
+    Cleanup(std::thread::JoinHandle<()>),
+    /// Cleanup that can report an operation failure.
+    Fallible(std::thread::JoinHandle<Result<(), String>>),
+}
+
+impl From<std::thread::JoinHandle<()>> for ShutdownWorker {
+    fn from(worker: std::thread::JoinHandle<()>) -> Self {
+        Self::Cleanup(worker)
+    }
+}
+
+impl ShutdownWorker {
+    fn join(self) -> Result<(), String> {
+        match self {
+            Self::Cleanup(worker) => worker.join().map(|()| Ok(())),
+            Self::Fallible(worker) => worker.join(),
+        }
+        .map_err(|_| "a module cleanup worker panicked".to_owned())?
+    }
 }
 
 impl Shutdown {
@@ -53,13 +77,15 @@ impl Shutdown {
         let saved = self
             .persistence
             .map_or(Ok(()), |writer| writer.shutdown(persistence_timeout));
-        let mut cleanup = Ok(());
+        let mut errors: Vec<_> = saved.err().into_iter().collect();
         for worker in self.workers {
-            if worker.join().is_err() {
-                cleanup = Err("a module cleanup worker panicked".to_owned());
-            }
+            errors.extend(worker.join().err());
         }
-        saved.and(cleanup)
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
     }
 }
 

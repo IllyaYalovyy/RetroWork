@@ -82,7 +82,7 @@ impl Services {
     }
 
     /// Stops owned resources in reverse activation order, exactly once.
-    pub(crate) fn shutdown(&self) -> Vec<std::thread::JoinHandle<()>> {
+    pub(crate) fn shutdown(&self) -> Vec<crate::ShutdownWorker> {
         let resources = std::mem::take(&mut *self.resources.borrow_mut());
         resources
             .into_iter()
@@ -146,7 +146,7 @@ pub trait ModuleResource {
 
     /// Stops the resource and hands any remaining cleanup to the exit flow.
     /// Like `shutdown`, this must return without waiting for workers.
-    fn begin_shutdown(&self) -> Option<std::thread::JoinHandle<()>> {
+    fn begin_shutdown(&self) -> Option<crate::ShutdownWorker> {
         self.shutdown();
         None
     }

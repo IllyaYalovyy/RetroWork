@@ -572,6 +572,24 @@ fn type_into(platform: &mut Platform, item: &str, text: &str) -> Result<(), Stri
     configure(platform, ViewEvent::InputSubmitted(text.into()))
 }
 
+/// Pumps the worker's completion before operating on the saved configuration.
+fn save_run_arguments(platform: &mut Platform, name: &str, text: &str) {
+    let mark = platform.shell().trace().last_seq();
+    type_into(platform, &format!("r/{name}/arguments"), text).unwrap();
+    let saved = format!("{name}: arguments changed");
+    settle(
+        platform,
+        "the run arguments to be saved",
+        Duration::from_secs(20),
+        |platform| {
+            platform.shell().trace().since(mark).iter().any(|event| {
+                assert_ne!(event.kind, "configuration.save-failed", "{}", event.detail);
+                event.kind == "configuration.changed" && event.detail == saved
+            })
+        },
+    );
+}
+
 fn select_configuration(platform: &mut Platform, command: &str, name: serde_json::Value) {
     platform
         .execute(
@@ -674,12 +692,11 @@ fn build_configurations_shape_every_cargo_action() {
     // and working directory, using the build configuration it pins.
     select(&mut platform, "target:slow:bin:slow");
     type_into(&mut platform, "r-new", "slow with arguments").unwrap();
-    type_into(
+    save_run_arguments(
         &mut platform,
-        "r/slow with arguments/arguments",
+        "slow with arguments",
         r#"--greeting "two words""#,
-    )
-    .unwrap();
+    );
     type_into(&mut platform, "r/slow with arguments/directory", "slow").unwrap();
     type_into(
         &mut platform,
@@ -1124,7 +1141,7 @@ fn a_test_run_configuration_starts_the_tests_in_its_working_directory() {
     // workspace's runner for this run instead of conflicting with it.
     type_into(&mut platform, "r-new", "files in data").unwrap();
     type_into(&mut platform, "r/files in data/directory", "data").unwrap();
-    type_into(&mut platform, "r/files in data/arguments", "--nocapture").unwrap();
+    save_run_arguments(&mut platform, "files in data", "--nocapture");
     select_configuration(&mut platform, COMMAND_SELECT_RUN, "files in data".into());
     // A target chosen only in Cargo's configuration does not move the tests
     // away from the runner: the command names the host's triple.

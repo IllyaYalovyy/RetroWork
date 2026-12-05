@@ -4385,14 +4385,19 @@ fn type_configuration(
     text: &str,
     (shown, label): (&str, &str),
 ) -> Outcome {
+    submit_configuration(ui, item, text)?;
+    expect_label(ui, &configuration_item(shown), label)
+}
+
+/// Submits an edit through the dialog without waiting for it to be saved.
+fn submit_configuration(ui: &mut Ui<'_>, item: &str, text: &str) -> Outcome {
     ui.click(&configuration_item(item))?;
     ui.expect_selected(&configuration_item(item), true)?;
     ui.click(CONFIGURATION_INPUT)?;
     ui.expect_focused(CONFIGURATION_INPUT)?;
     ui.press("ctrl-a")?;
     ui.type_text(text)?;
-    ui.press("enter")?;
-    expect_label(ui, &configuration_item(shown), label)
+    ui.press("enter")
 }
 
 /// Selects dialog item `other` and waits until the field above the items is
@@ -4898,14 +4903,19 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.double_click(&configuration_item("r-new"))?;
     expect_label(ui, &configuration_item("r/slow"), "slow")?;
     ui.click(&configuration_item("r/slow"))?;
-    type_configuration(
+    let mark = ui.trace_mark()?;
+    submit_configuration(ui, "r/slow/arguments", "--greeting \"two words\"")?;
+    let environment = configuration_item("r/slow/local-env");
+    ui.click(&environment)?;
+    ui.expect_selected(&environment, true)?;
+    ui.click(CONFIGURATION_INPUT)?;
+    ui.press("end")?;
+    ui.expect_trace(mark, &[("ui.key_down", "enter"), ("ui.key_down", "end")])?;
+    ui.checkpoint("argument-input")?;
+    expect_label(
         ui,
-        "r/slow/arguments",
-        "--greeting \"two words\"",
-        (
-            "r/slow/arguments",
-            "Arguments: --greeting 'two words'  [shared]",
-        ),
+        &configuration_item("r/slow/arguments"),
+        "Arguments: --greeting 'two words'  [shared]",
     )?;
     type_configuration(
         ui,

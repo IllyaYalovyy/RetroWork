@@ -869,15 +869,6 @@ impl Session {
         self.configured.set.drop_missing_runs(project, |message| {
             cx.shell.output().append(message, Tone::Warning);
         });
-        if self
-            .configured
-            .local
-            .active_run
-            .as_deref()
-            .is_some_and(|name| self.configured.set.run(name).is_none())
-        {
-            self.configured.local.active_run = None;
-        }
         if let Some(watch) = &self.refresh.watch {
             watch.follow(WatchPaths::new(
                 project,

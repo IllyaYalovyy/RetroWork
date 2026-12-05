@@ -779,38 +779,37 @@ fn a_quit_waits_for_a_slow_save_and_keeps_the_latest_session(cx: &mut TestAppCon
     assert_eq!(state.layout.unwrap()["left"]["visible"], false);
 }
 
+#[derive(Clone)]
+struct HeldCleanup(Rc<std::cell::RefCell<Option<retrowork_platform::ShutdownWorker>>>);
+
+impl retrowork_platform::ModuleResource for HeldCleanup {
+    fn shutdown(&self) {
+        drop(self.begin_shutdown());
+    }
+
+    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
+        self.0.take()
+    }
+}
+
+impl Module for HeldCleanup {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(
+            "test.cleanup",
+            "Cleanup fixture",
+            semver::Version::new(0, 1, 0),
+        )
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.manage(Rc::new(self.clone()));
+        Ok(())
+    }
+}
+
 #[gpui::test]
 fn normal_exit_waits_for_module_cleanup_with_or_without_persistence(cx: &mut TestAppContext) {
-    use retrowork_platform::ModuleResource;
     use std::{cell::RefCell, sync::mpsc, thread};
-
-    #[derive(Clone)]
-    struct HeldCleanup(Rc<RefCell<Option<thread::JoinHandle<()>>>>);
-
-    impl ModuleResource for HeldCleanup {
-        fn shutdown(&self) {
-            drop(self.begin_shutdown());
-        }
-
-        fn begin_shutdown(&self) -> Option<thread::JoinHandle<()>> {
-            self.0.take()
-        }
-    }
-
-    impl Module for HeldCleanup {
-        fn manifest(&self) -> ModuleManifest {
-            ModuleManifest::bundled(
-                "test.cleanup",
-                "Cleanup fixture",
-                semver::Version::new(0, 1, 0),
-            )
-        }
-
-        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-            cx.manage(Rc::new(self.clone()));
-            Ok(())
-        }
-    }
 
     cx.background_executor.allow_parking();
     for persist in [true, false] {
@@ -824,7 +823,7 @@ fn normal_exit_waits_for_module_cleanup_with_or_without_persistence(cx: &mut Tes
             let _ = wait.recv();
             directory.close().unwrap();
         });
-        let cleanup = HeldCleanup(Rc::new(RefCell::new(Some(worker))));
+        let cleanup = HeldCleanup(Rc::new(RefCell::new(Some(worker.into()))));
         let mut builder = Platform::builder().module(cleanup.clone());
         if persist {
             builder = builder.state_store(StateStore::new(&state));
@@ -857,6 +856,45 @@ fn normal_exit_waits_for_module_cleanup_with_or_without_persistence(cx: &mut Tes
             .unwrap();
         assert!(!artifact.exists());
     }
+}
+
+#[gpui::test]
+fn quit_shows_the_pending_save_failure_before_the_window_exits(cx: &mut TestAppContext) {
+    use retrowork_platform::ShutdownWorker;
+    use std::{cell::RefCell, sync::mpsc, thread};
+
+    const ERROR: &str = "Could not save arguments for slow: project.toml is read-only.";
+    cx.background_executor.allow_parking();
+    let (release, wait) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let _ = wait.recv();
+        Err(ERROR.to_owned())
+    });
+    let cleanup = HeldCleanup(Rc::new(RefCell::new(Some(ShutdownWorker::Fallible(
+        worker,
+    )))));
+    let mut window = Headless::launch(cx, Platform::builder().module(cleanup).build());
+    let mark = {
+        let mut ui = Ui::new(&mut window);
+        let mark = ui.trace_mark().unwrap();
+        ui.click("menu.file").unwrap();
+        ui.click("menu.file.exit").unwrap();
+        ui.expect_text("status.message", SHUTTING_DOWN).unwrap();
+        mark
+    };
+    release.send(()).unwrap();
+    Ui::new(&mut window)
+        .expect_text("dialog.quit-error.message", ERROR)
+        .unwrap();
+    assert!(
+        !window.events().simulate_close(),
+        "the error must stay visible"
+    );
+    let mut ui = Ui::new(&mut window);
+    ui.expect_no_trace(mark, "workbench.quit").unwrap();
+    ui.click("dialog.quit-error.exit").unwrap();
+    ui.expect_trace(mark, &[("workbench.quit", "incomplete")])
+        .unwrap();
 }
 
 /// A way the user asks the window to quit.

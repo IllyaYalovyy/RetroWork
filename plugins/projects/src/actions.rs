@@ -45,6 +45,7 @@ impl ProjectWorkspace {
     }
 
     fn available_in(session: &Session, action: &ActionId, scope: &Scope) -> Result<(), String> {
+        session.argument_saves.idle()?;
         let current = session
             .current
             .as_ref()
@@ -253,7 +254,8 @@ impl ProjectWorkspace {
     fn run_request(&self) -> Result<(ActionId, Launch), String> {
         let state = self.state.borrow();
         let session = &state.active;
-        let Some(run) = session.configured.active_run() else {
+        session.argument_saves.idle()?;
+        let Some(name) = session.configured.local.active_run.as_deref() else {
             let launch = Launch {
                 scope: session.scope.clone(),
                 arguments: Vec::new(),
@@ -264,6 +266,10 @@ impl ProjectWorkspace {
             };
             return Ok((ActionId::RUN, launch));
         };
+        let run = session.configured.set.run(name).ok_or_else(|| {
+            format!("Run configuration `{name}` is missing. Choose a run configuration.")
+        })?;
+        session.argument_saves.check_run(&run.name)?;
         let project = &(session.current.as_ref())
             .ok_or("no project is open")?
             .project;
@@ -303,8 +309,9 @@ impl ProjectWorkspace {
 
     /// Runs the active run configuration, or the selected target without one.
     pub(super) fn run(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.reload(cx);
         let (action, launch) = self.run_request().map_err(CommandError::Failed)?;
-        self.launch(&action, launch, cx)
+        self.launch_current(&action, launch, cx)
     }
 
     fn debug_request(&self) -> Result<Launch, String> {
@@ -415,6 +422,15 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         self.reload(cx);
+        self.launch_current(action, launch, cx)
+    }
+
+    fn launch_current(
+        &self,
+        action: &ActionId,
+        launch: Launch,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         self.available_on(action, &launch.scope)
             .map_err(CommandError::Failed)?;
         let requested = self.requested_action(action, &launch)?;
@@ -451,6 +467,12 @@ impl ProjectWorkspace {
             .ok_or_else(|| CommandError::failed("provider does not declare this action"))?;
         let configured = &session.configured;
         let run = launch.run.as_ref();
+        if let Some(run) = run {
+            session
+                .argument_saves
+                .check_run(&run.name)
+                .map_err(CommandError::Failed)?;
+        }
         let build = match run.and_then(|run| run.build.as_deref()) {
             Some(name) => Some(configured.set.build(name).ok_or_else(|| {
                 CommandError::failed(format!(
@@ -463,6 +485,7 @@ impl ProjectWorkspace {
             project: Arc::clone(&current.project),
             provider: Arc::clone(provider),
             definition,
+            stored_run: run.and_then(|run| configured.set.run(&run.name).cloned()),
             build: build.map(|build| configured.effective_build(build)),
             local: configured.local_names(
                 build.map(|build| build.name.as_str()),
@@ -975,6 +998,8 @@ pub(super) struct RequestedAction {
     pub(super) project: Arc<Project>,
     pub(super) provider: Arc<dyn ProjectProvider>,
     pub(super) definition: &'static ActionDefinition,
+    /// The saved definition when preparing the launch, including arguments.
+    stored_run: Option<RunConfiguration>,
     build: Option<BuildConfiguration>,
     directory: Option<PathBuf>,
     environment: BTreeMap<String, String>,
@@ -986,7 +1011,8 @@ pub(super) struct RequestedAction {
 impl RequestedAction {
     /// Reports whether the effective build or run settings changed while waiting.
     pub(super) fn same_configuration(&self, other: &Self) -> bool {
-        self.build == other.build
+        self.stored_run == other.stored_run
+            && self.build == other.build
             && self.directory == other.directory
             && self.environment == other.environment
             && self.local == other.local
