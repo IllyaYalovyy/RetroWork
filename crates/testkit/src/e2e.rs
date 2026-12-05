@@ -47,6 +47,7 @@ use retrowork_workbench::{
 use x11rb::{
     connection::Connection as _,
     protocol::{
+        Event,
         xproto::{
             self, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, ImageFormat,
             InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState,
@@ -65,6 +66,9 @@ const PICKER_ENTRY_PATIENCE: Duration = Duration::from_secs(60);
 
 /// How many times the path is typed before the chooser is reported as stuck.
 const PICKER_ATTEMPTS: u32 = 3;
+
+/// Timeout for each acknowledgement from the GTK folder chooser.
+const FOLDER_INPUT_PATIENCE: Duration = Duration::from_secs(10);
 const WINDOW_SIZE: (u16, u16) = (1200, 780);
 /// The application's user settings file, relative to its working directory,
 /// where scenarios can change it as another program would.
@@ -80,15 +84,23 @@ fn text<T, E: std::fmt::Display>(result: Result<T, E>) -> Outcome<T> {
 fn poll<T>(
     what: &str,
     patience: Duration,
-    mut probe: impl FnMut() -> Outcome<Option<T>>,
+    probe: impl FnMut() -> Outcome<Option<T>>,
 ) -> Outcome<T> {
-    let deadline = Instant::now() + patience;
+    poll_until(Instant::now() + patience, probe)?
+        .ok_or_else(|| format!("timed out after {patience:?} waiting for {what}"))
+}
+
+/// Polls for an observation until its deadline, preserving probe errors.
+fn poll_until<T>(
+    deadline: Instant,
+    mut probe: impl FnMut() -> Outcome<Option<T>>,
+) -> Outcome<Option<T>> {
     loop {
         if let Some(value) = probe()? {
-            return Ok(value);
+            return Ok(Some(value));
         }
         if Instant::now() >= deadline {
-            return Err(format!("timed out after {patience:?} waiting for {what}"));
+            return Ok(None);
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -520,6 +532,22 @@ fn location_entry_has_focus(rgba: &[u8], width: u16) -> bool {
     })
 }
 
+/// Whether the GTK chooser draws the Open label in its enabled foreground.
+/// Recent can leave Open disabled even with text in the location field.
+fn folder_open_enabled(rgba: &[u8], width: u16, height: u16) -> bool {
+    let (width, height) = (usize::from(width), usize::from(height));
+    rgba.chunks_exact(width * 4)
+        .skip(height - 30)
+        .take(14)
+        .any(|row| {
+            row[(width - 68) * 4..(width - 28) * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[..3].iter().all(|&channel| channel < 90))
+        })
+}
+
 /// Whether a chooser capture shows text in its location entry.
 ///
 /// The test portal draws the entry's text dark on a light field, across the
@@ -886,9 +914,13 @@ impl<'a> App<'a> {
                 pixels.as_chunks::<4>().0.iter().step_by(16).collect();
             Ok((colours.len() > 8).then_some(()))
         })?;
-        self.wait_for_steady_chooser(dialog)?;
-        if let Some(path) = path {
-            self.enter_path(dialog, mark, path)?;
+        if let Some(path) = path.filter(|_| kind == "folder") {
+            self.enter_folder(dialog, mark, path)?;
+        } else {
+            self.wait_for_steady_chooser(dialog)?;
+            if let Some(path) = path {
+                self.enter_path(dialog, mark, path)?;
+            }
         }
         let file = format!("system-picker-{mark}.png");
         self.save_dialog_view(dialog, &file)?;
@@ -916,6 +948,134 @@ impl<'a> App<'a> {
             previous = current;
         }
         Ok(())
+    }
+
+    /// Waits for the GTK location field to take focus, then types the full path.
+    /// Retries replace the field's contents, including any partially delivered text.
+    fn enter_folder(&mut self, dialog: xproto::Window, trace: u64, path: &str) -> Outcome {
+        let expected = self.evidence.join(path);
+        let expected = expected.to_str().ok_or("folder path is not UTF-8")?;
+        for attempt in 1..=PICKER_ATTEMPTS {
+            if self.focus_folder_location(dialog)? {
+                let primary = xproto::AtomEnum::PRIMARY.into();
+                // Each attempt must get a fresh selection, even when reopening the same path.
+                text(self.server.connection.set_selection_owner(
+                    x11rb::NONE,
+                    primary,
+                    x11rb::CURRENT_TIME,
+                ))?;
+                self.key("ctrl-a")?;
+                self.text(expected)?;
+                self.key("ctrl-a")?;
+                if let Some(location) = self.read_folder_selection(primary, Path::new(expected))? {
+                    let file = format!("system-picker-{trace}-location.json");
+                    text(fs::write(
+                        self.evidence.join(&file),
+                        text(serde_json::to_vec(&location))?,
+                    ))?;
+                    self.screenshots.push(file);
+                    return Ok(());
+                }
+            }
+            let file = format!("system-picker-{trace}-entry-{attempt}.png");
+            self.save_dialog_view(dialog, &file)?;
+            self.screenshots.push(file);
+        }
+        Err(format!(
+            "the system chooser did not show the exact folder `{expected}` after {PICKER_ATTEMPTS} attempts; see system-picker-{trace}-entry-{PICKER_ATTEMPTS}.png"
+        ))
+    }
+
+    /// Ctrl+L toggles the location field. Send it only when focus is absent,
+    /// then wait for GTK to paint the focused field before sending text.
+    fn focus_folder_location(&mut self, dialog: xproto::Window) -> Outcome<bool> {
+        let enabled = |app: &Self| -> Outcome<Option<()>> {
+            let (width, height, pixels) = app.drawable_pixels(dialog)?;
+            Ok(folder_open_enabled(&pixels, width, height).then_some(()))
+        };
+        if enabled(self)?.is_none() {
+            self.key("alt-home")?;
+            if poll_until(Instant::now() + FOLDER_INPUT_PATIENCE, || enabled(self))?.is_none() {
+                return Ok(false);
+            }
+        }
+        let focused = |app: &Self| -> Outcome<Option<()>> {
+            let (width, _, pixels) = app.drawable_pixels(dialog)?;
+            Ok(location_entry_has_focus(&pixels, width).then_some(()))
+        };
+        if focused(self)?.is_some() {
+            return Ok(true);
+        }
+        self.key("ctrl-l")?;
+        Ok(poll_until(Instant::now() + FOLDER_INPUT_PATIENCE, || focused(self))?.is_some())
+    }
+
+    /// Reads the location field's X11 PRIMARY selection after Ctrl+A. GTK
+    /// serves it from a hidden window and leaves the clipboard untouched.
+    fn read_folder_selection(
+        &self,
+        primary: xproto::Atom,
+        expected: &Path,
+    ) -> Outcome<Option<String>> {
+        let connection = &self.server.connection;
+        let utf8 = text(text(connection.intern_atom(false, b"UTF8_STRING"))?.reply())?.atom;
+        let request = text(xproto::WindowWrapper::create_window(
+            connection,
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            self.server.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            xproto::WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &xproto::CreateWindowAux::new(),
+        ))?;
+        let window = request.window();
+        let property = xproto::AtomEnum::STRING;
+        let mut pending = false;
+        poll_until(Instant::now() + FOLDER_INPUT_PATIENCE, || {
+            while let Some(event) = text(connection.poll_for_event())? {
+                if let Event::SelectionNotify(event) = event
+                    && event.requestor == window
+                {
+                    pending = false;
+                    if event.property != x11rb::NONE {
+                        let reply = text(
+                            text(connection.get_property(
+                                true,
+                                window,
+                                event.property,
+                                utf8,
+                                0,
+                                1024,
+                            ))?
+                            .reply(),
+                        )?;
+                        if reply.type_ == utf8
+                            && reply.bytes_after == 0
+                            && let Ok(location) = String::from_utf8(reply.value)
+                            && Path::new(&location) == expected
+                        {
+                            return Ok(Some(location));
+                        }
+                    }
+                }
+            }
+            if !pending {
+                text(connection.convert_selection(
+                    window,
+                    primary,
+                    utf8,
+                    property,
+                    x11rb::CURRENT_TIME,
+                ))?;
+                text(connection.flush())?;
+                pending = true;
+            }
+            Ok(None)
+        })
     }
 
     /// Types `path` into the chooser's location entry and waits until the
@@ -981,6 +1141,60 @@ impl<'a> App<'a> {
         self.click_in(window, |width, height| (width - 48., height - 23.))
     }
 
+    /// Whether GTK's location completion popup is mapped on the test display.
+    fn folder_completion_visible(&self) -> Outcome<bool> {
+        let connection = &self.server.connection;
+        let windows = text(text(connection.query_tree(self.server.root))?.reply())?;
+        Ok(windows.children.into_iter().any(|window| {
+            connection
+                .get_window_attributes(window)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|attributes| {
+                    attributes.override_redirect && attributes.map_state == MapState::VIEWABLE
+                })
+        }))
+    }
+
+    /// Dismisses a visible completion popup or clicks Open. GTK may map the
+    /// popup between observations, so a click that leaves the picker open is retried.
+    fn confirm_folder(&mut self, dialog: xproto::Window) -> Outcome<bool> {
+        let deadline = Instant::now() + FOLDER_INPUT_PATIENCE * PICKER_ATTEMPTS;
+        let mut next_click = Instant::now();
+        let mut last_popup = false;
+        Ok(poll_until(deadline, || {
+            if self.picker_closed(dialog) {
+                return Ok(Some(()));
+            }
+            let popup = self.folder_completion_visible()?;
+            let now = Instant::now();
+            if now < deadline && (popup != last_popup || now >= next_click) {
+                self.click_folder_control(dialog, popup)?;
+                last_popup = popup;
+                next_click = Instant::now() + FOLDER_INPUT_PATIENCE;
+            }
+            Ok(None)
+        })?
+        .is_some())
+    }
+
+    /// Keeps the picker mapped between the final visibility check and XTEST
+    /// delivery, so a retry cannot land in the workbench when the picker closes.
+    fn click_folder_control(&mut self, dialog: xproto::Window, popup: bool) -> Outcome {
+        let connection = &self.server.connection;
+        text(text(connection.grab_server())?.check())?;
+        let click = if self.picker_closed(dialog) {
+            Ok(())
+        } else if popup {
+            self.click_in(dialog, |_, height| (100., height - 23.))
+        } else {
+            self.click_accept(dialog)
+        };
+        text(connection.ungrab_server())?;
+        text(connection.flush())?;
+        click
+    }
+
     /// Clicks a system window at the place `at` computes from its width and
     /// height, in its device pixels.
     fn click_in(&mut self, window: xproto::Window, at: impl Fn(f32, f32) -> (f32, f32)) -> Outcome {
@@ -1001,8 +1215,7 @@ impl<'a> App<'a> {
 
     /// Confirms or cancels the chooser and waits for it to close.
     ///
-    /// No keys are sent after the confirmation click. If the chooser stays
-    /// open, the error names the screenshot of its state.
+    /// If the chooser stays open, the error names the screenshot of its state.
     fn close_picker(&mut self, prompt: &PathSelection) -> Outcome {
         let closed = |this: &Self| {
             poll("the system picker to close", STARTUP_PATIENCE, || {
@@ -1013,12 +1226,17 @@ impl<'a> App<'a> {
             self.key("escape")?;
             return closed(self);
         };
-        if prompt.kind == "save-file" && self.evidence.join(path).is_file() {
-            self.accept_existing(prompt)?;
+        let confirmed = if prompt.kind == "folder" {
+            self.confirm_folder(prompt.window)?
         } else {
-            self.click_accept(prompt.window)?;
-        }
-        if closed(self).is_ok() {
+            if prompt.kind == "save-file" && self.evidence.join(path).is_file() {
+                self.accept_existing(prompt)?;
+            } else {
+                self.click_accept(prompt.window)?;
+            }
+            closed(self).is_ok()
+        };
+        if confirmed {
             return Ok(());
         }
         let file = format!("system-picker-stuck-{}.png", prompt.trace);
