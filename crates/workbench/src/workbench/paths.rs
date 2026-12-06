@@ -19,7 +19,18 @@ impl Workbench {
     ) {
         let (kind, command, response) = match request {
             PathRequest::Folder(request) => {
-                ("folder", request.command, open_path(true, request.confirm))
+                self.prompt_path(
+                    "folder",
+                    open_path(true, request.confirm),
+                    window,
+                    cx,
+                    move |this, answer, window, cx| {
+                        let mut args = request.args;
+                        args.insert("directory".into(), answer["directory"].clone());
+                        this.execute(&request.command, Some(&args.into()), window, cx);
+                    },
+                );
+                return;
             }
             PathRequest::File(command) => ("open-file", command, open_path(false, "Open".into())),
             PathRequest::New(request) => (

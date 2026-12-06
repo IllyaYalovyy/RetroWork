@@ -276,7 +276,25 @@ impl Module for FakeModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.require_service::<ProjectRegistry>()?
             .register(cx, Arc::new(FakeProvider))?;
-        Ok(())
+        let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
+        cx.command(command("test.import-created"), "Import generated files", {
+            let workspace = workspace.clone();
+            move |cx| {
+                let directory = PathBuf::from(cx.string_arg("directory")?);
+                workspace.import_created(directory, cx);
+                Ok(())
+            }
+        })?;
+        cx.command(
+            command("test.reload-created"),
+            "Reload generated files",
+            move |cx| {
+                let directory = PathBuf::from(cx.string_arg("directory")?);
+                let root = directory.parent().unwrap();
+                workspace.refresh_after_creation(root, directory.clone(), cx);
+                Ok(())
+            },
+        )
     }
 }
 
@@ -489,6 +507,121 @@ fn directories_that_cannot_be_opened_say_why() {
             "no project is open; use File > Open Project".into()
         ))
     );
+}
+
+#[test]
+fn created_files_remain_when_import_fails_and_regular_import_can_retry() {
+    let mut platform = platform();
+    let directory = tempfile::tempdir().unwrap();
+    let manifest = directory.path().join("fake.project");
+    fs::write(&manifest, "broken").unwrap();
+    let args = serde_json::json!({"directory": directory.path()});
+    platform
+        .execute(&command("test.import-created"), Some(&args))
+        .unwrap();
+    settle(
+        &mut platform,
+        "creation is distinguished from import failure",
+        |p| {
+            p.shell().status().starts_with("Created ")
+                && p.shell().status().contains("File > Import Project")
+        },
+    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), "broken");
+    fs::write(&manifest, "bin tool\n").unwrap();
+    platform
+        .execute(&command(retrowork_projects::COMMAND_IMPORT), Some(&args))
+        .unwrap();
+    settle(&mut platform, "standard import opens the project", |p| {
+        workspace(p).project().is_some()
+    });
+}
+
+#[test]
+fn created_files_remain_when_workspace_reload_fails_and_regular_reload_can_retry() {
+    let mut platform = platform();
+    let directory = project("echo built");
+    open(&mut platform, directory.path());
+    let child = directory.path().join("generated");
+    fs::create_dir(&child).unwrap();
+    let manifest = directory.path().join("fake.project");
+    fs::write(&manifest, "broken").unwrap();
+    let args = serde_json::json!({"directory": child});
+    platform
+        .execute(&command("test.reload-created"), Some(&args))
+        .unwrap();
+    settle(
+        &mut platform,
+        "creation is distinguished from reload failure",
+        |p| {
+            p.shell().status().starts_with("Created ")
+                && p.shell().status().contains("Project > Reload Project")
+        },
+    );
+    assert!(child.is_dir());
+    assert!(workspace(&platform).project().is_some());
+    fs::write(&manifest, "bin tool\nlib core\n").unwrap();
+    execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
+    settle(&mut platform, "standard reload succeeds", |p| {
+        p.shell().status() == "Reloaded demo"
+    });
+}
+
+#[test]
+fn closing_workspace_during_reload_reports_each_created_package() {
+    let mut platform = platform();
+    let directory = project("echo built");
+    let root = directory.path();
+    open(&mut platform, root);
+    let script = root.join("discovery.sh");
+    let started = root.join("discovery.ready");
+    fs::write(
+        &script,
+        "echo ready > discovery.ready; sleep 60; cat fake.project",
+    )
+    .unwrap();
+    let children = [root.join("generated-one"), root.join("generated-two")];
+    for child in &children {
+        fs::create_dir(child).unwrap();
+        let args = serde_json::json!({"directory": child});
+        platform
+            .execute(&command("test.reload-created"), Some(&args))
+            .unwrap();
+    }
+    settle(&mut platform, "reload has started", |_| started.is_file());
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    assert!(workspace(&platform).project().is_none());
+
+    let check_output = |platform: &Platform| {
+        let lines = platform.shell().output().lines();
+        for child in &children {
+            assert!(child.is_dir());
+            let prefix = format!("Created {}, but reload did not finish:", child.display());
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| {
+                        line.text.starts_with(&prefix)
+                            && line.text.contains("the workspace was closed")
+                            && line.text.contains(
+                                "Open the workspace if needed and use Project > Reload Project.",
+                            )
+                    })
+                    .count(),
+                1,
+                "one recovery message was expected for {}",
+                child.display()
+            );
+        }
+    };
+    check_output(&platform);
+    fs::remove_file(script).unwrap();
+    open(&mut platform, root);
+    execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
+    settle(&mut platform, "standard reload succeeds", |p| {
+        p.shell().status() == "Reloaded demo"
+    });
+    check_output(&platform);
 }
 
 #[test]

@@ -34,7 +34,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, WindowOptions, canvas,
     component::{
-        Sizable as _, Theme, ThemeMode,
+        Sizable as _, Theme, ThemeMode, WindowExt as _,
         input::{Input, InputEvent, InputState},
         tooltip::Tooltip,
     },
@@ -465,8 +465,25 @@ impl Workbench {
         if self.shutdown.is_some() {
             return false;
         }
+        let dialog = self
+            .platform
+            .shell()
+            .active_view(ViewLocation::Dialog)
+            .is_some();
         let accepted = self.platform.view_event(target, event).is_ok();
-        self.after_change(window, cx);
+        if dialog
+            && self.dialog_open
+            && self
+                .platform
+                .shell()
+                .active_view(ViewLocation::Dialog)
+                .is_none()
+        {
+            window.close_dialog(cx);
+            self.close_dialog_view(window, cx);
+        } else {
+            self.after_change(window, cx);
+        }
         accepted
     }
 
@@ -761,6 +778,7 @@ impl Workbench {
                         tree.input.as_ref()
                     }
                     Some(ViewContent::InputText(_, model)) => model.as_ref(),
+                    Some(ViewContent::InputForm(_, model)) => Some(model),
                     _ => None,
                 };
                 let submitted =

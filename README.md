@@ -185,6 +185,15 @@ The process sample is found beside the application executable, including
 when Cargo uses a custom target directory. Installed packages can be selected
 with `--packages /absolute/path` or `RETROWORK_PACKAGES`.
 
+Use **File > New Project** to name a Rust package and choose **Binary** or
+**Library**. Select its parent folder in the system picker to create, import
+and open the project. **Project > New Package** uses the same form to create
+a direct child of the active Cargo workspace and reload its tree. Cargo
+generates the files and decides whether to include the new package in the
+workspace. Existing destinations are refused. You can cancel before
+submitting. If Cargo leaves files after an error, they stay at the path
+shown in the error.
+
 Use File > Import Project to turn a folder into a RetroWork project. Select a folder in the system picker and confirm Import. This creates
 `.retrowork/project.toml` without changing build manifests. Cargo and Ninja are
 detected automatically; folders without a build tool can also be imported.

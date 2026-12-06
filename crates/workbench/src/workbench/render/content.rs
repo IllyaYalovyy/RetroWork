@@ -54,6 +54,20 @@ impl Workbench {
                     .children(field)
                     .into_any_element()
             }
+            ViewContent::InputForm(lines, input) => {
+                let field = self.render_view_input(&prefix, &target, Some(&input), window, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(
+                        lines
+                            .into_iter()
+                            .map(|line| div().text_color(theme::tone(line.tone)).child(line.text)),
+                    )
+                    .children(field)
+                    .into_any_element()
+            }
             ViewContent::Table(model) => self.render_table(prefix, target, model, window, cx),
             ViewContent::Source(model) => self.render_source(target, model, window, cx),
             ViewContent::Text(model) => self.render_text(prefix, model, window, cx),

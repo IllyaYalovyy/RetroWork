@@ -394,7 +394,7 @@ Test and Stop, one running task at a time, Build Output with the task's
 state, and Problems, which also lists the diagnostics on open documents'
 editing sessions. Selecting a diagnostic or a target opens its file through
 the Editor module's `open_source`, the only part of the editor that Projects
-uses. A build tool contributes only a `ProjectProvider`, registered with the
+uses. A build tool connects to these workflows through a `ProjectProvider`, registered with the
 `ProjectRegistry` service:
 
 | Provider method | Cargo |
@@ -411,6 +411,18 @@ uses. A build tool contributes only a `ProjectProvider`, registered with the
 | `build_settings(project, facts)` → dialog fields | profile, features, all features, no default features, target triple, Cargo arguments |
 | `check_build_configuration(project, facts, configuration)` | names checked against metadata and facts |
 | `interpret(line)` → output lines and diagnostics | `compiler-message` JSON to located diagnostics |
+
+The Cargo module also contributes **File > New Project** and
+**Project > New Package**. Both share the workbench's submitted-name field
+and binary and library actions. New Project hands the selected kind and name
+through GPUI's system folder picker. New Package uses the active Cargo
+workspace root. The worker checks for an existing direct child and runs
+`cargo new` once in the parent. Cargo owns generation and membership updates.
+The worker returns the outcome through the platform inbox. Projects then uses
+its existing import or reload path. A fresh workspace model determines whether
+the new manifest became a member. Failures report the destination and retain
+any output Cargo wrote. Discovery failures after creation identify the
+existing workflows for opening or reloading the result.
 
 Providers are pure: they describe invocations and read output, and never
 start processes or touch the UI. A Maven, Go or Gradle provider implements

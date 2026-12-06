@@ -16,6 +16,7 @@
 //!   that every action uses; they are checked against the project's
 //!   metadata before anything runs.
 
+mod creation;
 mod settings;
 mod test_output;
 mod toolchain;
@@ -171,7 +172,11 @@ fn tool_failure(command: &str, output: &Captured) -> String {
     let details = if last == 0 {
         lines.join(" ")
     } else {
-        format!("{} {}", lines[0], lines[last..].join(" "))
+        let lead = lines[..last]
+            .iter()
+            .find(|line| line.trim_start().starts_with("error:"))
+            .unwrap_or(&lines[0]);
+        format!("{lead} {}", lines[last..].join(" "))
     };
     let status = match &output.outcome {
         TaskOutcome::Exited(code) => format!("exit code {code}"),
@@ -955,7 +960,8 @@ impl Module for CargoModule {
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let registry: Rc<ProjectRegistry> = cx.require_service()?;
-        registry.register(cx, Arc::new(CargoProvider))
+        registry.register(cx, Arc::new(CargoProvider))?;
+        creation::contribute(cx)
     }
 }
 

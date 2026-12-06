@@ -218,6 +218,8 @@ struct Discovery {
     generation: u64,
     /// The failure this operation replaces on completion, even if its path changes.
     retry: Option<u64>,
+    /// The directory was just generated, so discovery failure must report that separately.
+    created: bool,
     cancellation: task::Cancellation,
     /// 0 prepares, 1 cancels, and 2 publishes configuration without further cancellation.
     publication: Arc<AtomicU8>,
@@ -913,6 +915,7 @@ impl Module for ProjectsModule {
                     cx.shell.choose_folder(retrowork_platform::FolderRequest {
                         confirm: if import { "Import" } else { "Open" }.into(),
                         command: CommandId::literal(id),
+                        args: Default::default(),
                     });
                     Ok(())
                 }
@@ -972,6 +975,10 @@ impl Module for ProjectsModule {
                         "stop this project's task before closing it",
                     ));
                 }
+                state
+                    .active
+                    .refresh
+                    .report_unfinished_creations("the workspace was closed", cx);
                 state.active = state
                     .others
                     .pop_first()

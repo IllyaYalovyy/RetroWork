@@ -1,5 +1,13 @@
 # Decisions
 
+## Cargo package creation
+
+Reuse the installed Cargo executable through the platform process runner.
+`cargo new` applies Cargo's own name rules, templates, VCS settings and
+workspace membership behavior. Use the existing GPUI system folder picker and
+workbench dialog to collect input, and Projects discovery to read the resulting
+workspace. This requires no new library or tool.
+
 ## Local Linux installation
 
 Use cargo-about 0.9 (MIT or Apache-2.0) to resolve the locked Cargo graph,

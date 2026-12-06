@@ -500,6 +500,25 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::CARGO_CREATION => {
+            // The evidence directory can be inside the checkout. Cargo must
+            // create the standalone package outside that workspace.
+            let parent = setup.sockets.join(
+                directory
+                    .file_name()
+                    .ok_or("creation scenario has no directory name")?,
+            );
+            io(fs::create_dir(&parent), "create standalone package parent")?;
+            io(
+                fs::create_dir_all(directory),
+                "create scenario evidence directory",
+            )?;
+            io(
+                std::os::unix::fs::symlink(parent, directory.join("standalone")),
+                "link standalone package parent into the scenario",
+            )?;
+            return App::launch(server, setup, &state, directory, "app");
+        }
         scenarios::GIT_REVIEW => {
             let workspace = directory.join("git-project");
             scenarios::seed_git(&workspace)?;
@@ -2033,6 +2052,11 @@ fn run_negative_controls(
 ) -> Vec<ControlReport> {
     let controls = [
         (
+            scenarios::DROPPED_CARGO_CREATION,
+            Fault::DropPointer,
+            scenarios::CARGO_CREATION,
+        ),
+        (
             scenarios::DROPPED_DEBUG_BREAKPOINT,
             Fault::DropPointer,
             scenarios::DEBUG_RUST,
@@ -2290,6 +2314,9 @@ fn run_negative_controls(
                 if scenario == scenarios::SOURCE_FILES {
                     scenarios::prepare_file_rename_control(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::CARGO_CREATION {
+                    scenarios::prepare_cargo_creation(&mut Ui::new(&mut app))?;
+                }
                 if name == scenarios::DROPPED_DEBUG_FRAME {
                     scenarios::prepare_debug_frame(&mut Ui::new(&mut app))?;
                 } else if name == scenarios::DROPPED_DEBUG_BREAKPOINT {
@@ -2313,6 +2340,7 @@ fn run_negative_controls(
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
                     match (scenario, main) {
+                        (scenarios::CARGO_CREATION, _) => scenarios::choose_cargo_binary(&mut ui),
                         (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_CHANGES => {
                             scenarios::open_git_changes(&mut ui)
                         }
@@ -2387,6 +2415,9 @@ fn run_negative_controls(
                 // The scenario failed because of the fault: detected.
                 Ok(Err(failure)) => {
                     let expected = match name {
+                        scenarios::DROPPED_CARGO_CREATION => {
+                            "trace has no `ui.activate view.cargo.new-project.input.binary`"
+                        }
                         scenarios::DROPPED_GIT_CHANGES => {
                             "trace has no `ui.activate key.ctrl-alt-g`"
                         }

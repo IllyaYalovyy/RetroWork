@@ -28,14 +28,18 @@ impl Workbench {
             let prefix = format!("view.{view}");
             let content = owner.update(cx, |this, cx| {
                 let content = this.platform.view_content(&view)?;
-                Some(this.render_content(
+                let compact = matches!(content, ViewContent::InputForm(..));
+                let element = this.render_content(
                     prefix.clone(),
                     ViewTarget::View(view.clone()),
                     content,
                     window,
                     cx,
-                ))
+                );
+                Some((element, compact))
             });
+            let (content, compact) = content.ok().flatten().unzip();
+            let compact = compact.unwrap_or_default();
             let automation = owner
                 .upgrade()
                 .is_some_and(|this| this.read(cx).automation_enabled);
@@ -55,14 +59,14 @@ impl Workbench {
             );
             dialog
                 .title(title.clone())
-                .w(px(760.))
+                .w(px(if compact { 620. } else { 760. }))
                 .margin_top(px(16.))
                 .child(
                     div()
-                        .h(px(600.))
+                        .when(!compact, |body| body.h(px(600.)))
                         .flex()
                         .flex_col()
-                        .children(content.ok().flatten()),
+                        .children(content),
                 )
                 .close_button(false)
                 .overlay_closable(false)

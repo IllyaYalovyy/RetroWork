@@ -256,7 +256,7 @@ impl ViewProvider for HealthView {
                 import,
             } => self
                 .0
-                .open_directory(directory, import, Some(generation), cx),
+                .open_directory(directory, import, Some(generation), false, cx),
             Recovery::Reload(project) => self.0.reload_project(Some(project), cx),
             Recovery::Build(project) => {
                 let launch = {

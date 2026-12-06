@@ -146,6 +146,9 @@ pub(crate) enum ShellRequest {
 pub struct FolderRequest {
     pub confirm: String,
     pub command: CommandId,
+    /// Arguments carried to the command only after the picker confirms a folder.
+    /// The selected path supplies the `directory` argument.
+    pub args: serde_json::Map<String, Value>,
 }
 
 /// A system save dialog whose response belongs to a specific document.
@@ -1129,7 +1132,7 @@ impl Shell {
     }
 
     /// Closes the dialog that shows a view, if one is open.
-    pub(crate) fn close_dialog(&mut self) {
+    pub fn close_dialog(&mut self) {
         if let Some(view) = self.active_views.remove(&ViewLocation::Dialog) {
             self.trace.record("view.closed", view.as_str());
         }

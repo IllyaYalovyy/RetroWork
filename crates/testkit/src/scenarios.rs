@@ -71,6 +71,14 @@ pub const SOURCE_FILES: &str = "create-open-and-rename-source-files";
 /// Pointer fault applied to the Rename button.
 pub const DROPPED_FILE_RENAME: &str = "dropped-pointer-confirming-file-rename";
 
+/// Creates Cargo packages through the workbench and system chooser.
+pub const CARGO_CREATION: &str = "create-cargo-projects";
+/// Drops the click on Binary after the new project form is filled.
+pub const DROPPED_CARGO_CREATION: &str = "dropped-pointer-choosing-binary";
+const CARGO_CREATION_NAME: &str = "view.cargo.new-project.input";
+const CARGO_CREATION_BINARY: &str = "view.cargo.new-project.input.binary";
+const CARGO_CREATION_LIBRARY: &str = "view.cargo.new-project.input.library";
+
 /// Workbench controls and sample package discovery in a Linux installation.
 pub const INSTALLED_APP: &str = "installed-application";
 /// Drops the click on About after opening the Help menu.
@@ -95,6 +103,12 @@ pub const DROPPED_DEBUG_FRAME: &str = "dropped-debug-frame";
 
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: CARGO_CREATION,
+        proves: "creates and opens a binary through the system folder chooser, refreshes a workspace with a new library, and reports collisions, Cargo errors and exclusions",
+        run: create_cargo_projects,
+        native_only: true,
+    },
     Scenario {
         name: INSTALLED_APP,
         proves: "launches outside the checkout, opens and closes About, and runs the bundled and separately installed process example commands",
@@ -6443,6 +6457,107 @@ fn project_import_and_multiple_roots(ui: &mut Ui<'_>) -> Outcome {
 /// Browses to a directory and confirms the dialog's current operation.
 fn choose_directory(ui: &mut Ui<'_>, directory: &str) -> Outcome {
     ui.choose_folder(Some(directory))
+}
+
+fn enter_cargo_name(ui: &mut Ui<'_>, menu: &str, item: &str, name: &str) -> Outcome {
+    ui.click(&format!("menu.{menu}"))?;
+    ui.click(&format!("menu.{menu}.{item}"))?;
+    ui.click(CARGO_CREATION_NAME)?;
+    ui.type_text(name)?;
+    ui.expect_text(CARGO_CREATION_NAME, name)
+}
+
+/// Fills the project form before the dropped click is injected.
+pub fn prepare_cargo_creation(ui: &mut Ui<'_>) -> Outcome {
+    enter_cargo_name(ui, "file", "new-project", "new-binary")
+}
+
+/// Opens the system chooser using the Binary button and checks delivery.
+pub fn choose_cargo_binary(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(CARGO_CREATION_BINARY)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", CARGO_CREATION_BINARY),
+            ("dialog.opened", "folder"),
+        ],
+    )
+}
+
+fn create_cargo_projects(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    prepare_cargo_creation(ui)?;
+    ui.checkpoint("project-form")?;
+    ui.click("dialog.cargo.new-project.close")?;
+    ui.expect_absent(CARGO_CREATION_NAME)?;
+    prepare_cargo_creation(ui)?;
+    choose_cargo_binary(ui)?;
+    ui.choose_folder(None)?;
+    ui.expect_no_trace(mark, "cargo.creation_started")?;
+
+    enter_cargo_name(ui, "file", "new-project", "../outside")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("status.message", "no path components")?;
+    ui.expect_no_trace(mark, "cargo.creation_started")?;
+    ui.click(CARGO_CREATION_NAME)?;
+    ui.press("ctrl-a")?;
+    ui.type_text("new-binary")?;
+    ui.press("enter")?;
+    choose_directory(ui, "standalone")?;
+    ui.expect_text_contains("status.message", "Opened new-binary")?;
+    ui.expect_present(&project_node("target:new-binary:bin:new-binary"))?;
+    let main = "standalone/new-binary/src/main.rs";
+    let original = ui.read_file(main)?;
+    if !original.contains("fn main()") {
+        return Err("Cargo did not generate a binary source".into());
+    }
+    ui.expect_trace_count(mark, "cargo.creation_started", "new-binary", 1)?;
+    ui.checkpoint("binary-opened")?;
+
+    prepare_cargo_creation(ui)?;
+    choose_cargo_binary(ui)?;
+    choose_directory(ui, "standalone")?;
+    ui.expect_text_contains("status.message", "the destination already exists")?;
+    ui.expect_file(main, &original)?;
+
+    enter_cargo_name(ui, "file", "new-project", "1invalid")?;
+    choose_cargo_binary(ui)?;
+    choose_directory(ui, "standalone")?;
+    ui.expect_text_contains("status.message", "Cannot create 1invalid: cargo new failed")?;
+    ui.click(BOTTOM_OUTPUT)?;
+    ui.expect_output_contains("invalid character")?;
+    ui.expect_output_contains("/1invalid")?;
+    ui.checkpoint("cargo-error")?;
+
+    let manifest = "fixtures/workspace/Cargo.toml";
+    let original = ui.read_file(manifest)?;
+    let excludes = original.replace(
+        "exclude = [\"greeting-macros\"]",
+        "exclude = [\"greeting-macros\", \"off-tree\"]",
+    );
+    ui.change_file(manifest, FileChange::Write(&excludes))?;
+    ui.press("ctrl-o")?;
+    choose_directory(ui, "fixtures/workspace")?;
+    ui.expect_text_contains("status.message", "Opened workspace")?;
+    enter_cargo_name(ui, "project", "new-package", "new-library")?;
+    ui.click(CARGO_CREATION_LIBRARY)?;
+    ui.expect_text_contains("status.message", "Created workspace member")?;
+    let member = "view.projects.tree.node.p2/unit:new-library";
+    ui.expect_present(member)?;
+    ui.checkpoint("workspace-member")?;
+
+    let after_member = ui.read_file(manifest)?;
+    enter_cargo_name(ui, "project", "new-package", "off-tree")?;
+    ui.click(CARGO_CREATION_LIBRARY)?;
+    ui.expect_text_contains(
+        "status.message",
+        "Cargo did not include the new package in this workspace",
+    )?;
+    ui.expect_absent("view.projects.tree.node.p2/unit:off-tree")?;
+    ui.read_file("fixtures/workspace/off-tree/src/lib.rs")?;
+    ui.expect_file(manifest, &after_member)?;
+    ui.checkpoint("workspace-exclusion")
 }
 
 /// Opens the two finder fixture projects. The ignored file that `alpha`'s

@@ -739,7 +739,22 @@ pub(super) struct Refresh {
     watch: Option<Watch>,
     running: Option<task::Cancellation>,
     published: u64,
+    /// Generated packages awaiting a fresh provider model.
+    created: Vec<PathBuf>,
     pub(super) error: Option<String>,
+}
+
+impl Refresh {
+    /// Reports generated packages whose reload cannot finish.
+    pub(super) fn report_unfinished_creations(
+        &mut self,
+        reason: &str,
+        cx: &mut CommandContext<'_>,
+    ) {
+        for directory in self.created.drain(..) {
+            report_creation_reload_failure(&directory, reason, cx);
+        }
+    }
 }
 
 impl Drop for Refresh {
@@ -940,6 +955,35 @@ impl Session {
 }
 
 impl ProjectWorkspace {
+    /// Reloads the original workspace and reports whether Cargo included the new package.
+    pub fn refresh_after_creation(
+        &self,
+        root: &Path,
+        directory: PathBuf,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let mut state = self.state.borrow_mut();
+        let id = std::iter::once(&state.active)
+            .chain(state.others.values())
+            .find(|session| {
+                session
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.project.root == root)
+            })
+            .map(|session| session.id);
+        let Some(session) = id.and_then(|id| state.session_mut(id)) else {
+            report_creation_reload_failure(&directory, "the workspace is no longer open", cx);
+            return;
+        };
+        session.refresh.created.push(directory);
+        // A read already in flight may predate Cargo's manifest and files.
+        session.manifest_revision += 1;
+        let id = session.id;
+        drop(state);
+        let _ = self.reload_project(Some(id), cx);
+    }
+
     /// Carries a completed move into the next tree read of the same project.
     pub(super) fn finish_file_rename(
         &self,
@@ -1139,7 +1183,9 @@ impl ProjectWorkspace {
             let mut state = self.state.borrow_mut();
             if let Some(session) = state.session_mut(id) {
                 session.refresh.running = None;
-                report_failure(session, format!("Cannot start project reload: {error}"), cx);
+                let reason = format!("Cannot start project reload: {error}");
+                session.refresh.report_unfinished_creations(&reason, cx);
+                report_failure(session, reason, cx);
             }
         }
     }
@@ -1164,6 +1210,9 @@ impl ProjectWorkspace {
             {
                 if let Some(watch) = &session.refresh.watch {
                     watch.request(flags);
+                } else if !session.refresh.created.is_empty() {
+                    drop(state);
+                    self.run_refresh(id, FULL | MANUAL, cx);
                 }
                 return;
             }
@@ -1176,9 +1225,10 @@ impl ProjectWorkspace {
             let was_unhealthy = session.refresh.error.is_some();
             let mut analysis = false;
             let fresh_tree = session.navigation.revision == result.nav_revision;
+            let navigation_warning = result.navigation_warning;
             if fresh_tree {
                 session.navigation.replace(result.navigation);
-                if let Some(error) = result.navigation_warning {
+                if let Some(error) = &navigation_warning {
                     cx.shell.output().append(error, Tone::Warning);
                 }
             } else if let Some(watch) = &session.refresh.watch {
@@ -1227,6 +1277,38 @@ impl ProjectWorkspace {
                     project.name
                 ));
             }
+            if flags & DISCOVER != 0 {
+                for directory in std::mem::take(&mut session.refresh.created) {
+                    if let Some(reason) = session
+                        .refresh
+                        .error
+                        .as_ref()
+                        .or(navigation_warning.as_ref())
+                    {
+                        report_creation_reload_failure(&directory, reason, cx);
+                    } else {
+                        let member = project
+                            .units
+                            .iter()
+                            .any(|unit| unit.manifest.parent() == Some(&directory));
+                        let message = if member {
+                            format!("Created workspace member {}", directory.display())
+                        } else {
+                            format!(
+                                "Cargo did not include the new package in this workspace. Created {}.",
+                                directory.display()
+                            )
+                        };
+                        cx.shell
+                            .trace_mut()
+                            .record("project.creation_reloaded", &message);
+                        cx.shell
+                            .output()
+                            .append(&message, if member { Tone::Normal } else { Tone::Warning });
+                        cx.shell.set_status(message);
+                    }
+                }
+            }
             let retry_tree = !fresh_tree && session.refresh.watch.is_none();
             (previous, project.clone(), analysis, retry_tree)
         };
@@ -1264,6 +1346,18 @@ impl ProjectWorkspace {
             observer(&project.root, &members, cx);
         }
     }
+}
+
+fn report_creation_reload_failure(directory: &Path, reason: &str, cx: &mut CommandContext<'_>) {
+    let message = format!(
+        "Created {}, but reload did not finish: {reason}. Open the workspace if needed and use Project > Reload Project.",
+        directory.display()
+    );
+    cx.shell
+        .trace_mut()
+        .record("project.creation_refresh_failed", &message);
+    cx.shell.output().append(&message, Tone::Error);
+    cx.shell.set_status(message);
 }
 
 pub(super) fn report_failure(session: &mut Session, reason: String, cx: &mut CommandContext<'_>) {

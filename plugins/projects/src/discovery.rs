@@ -146,7 +146,16 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let directory = absolute_directory(text).map_err(CommandError::failed)?;
-        self.open_directory(directory, import, None, cx)
+        self.open_directory(directory, import, None, false, cx)
+    }
+
+    /// Imports and opens a newly generated project through regular discovery.
+    /// Its files remain available to Import Project or Open Project on failure.
+    pub fn import_created(&self, directory: PathBuf, cx: &mut CommandContext<'_>) {
+        cx.shell.show_view(ViewId::literal(VIEW_TREE));
+        if let Err(error) = self.open_directory(directory.clone(), true, None, true, cx) {
+            self.report_creation_import_failure(&directory, &error.to_string(), cx);
+        }
     }
 
     /// Starts discovery for an absolute path, optionally retrying a health entry.
@@ -155,6 +164,7 @@ impl ProjectWorkspace {
         mut directory: PathBuf,
         import: bool,
         retry: Option<u64>,
+        created: bool,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         if self.is_discovering() {
@@ -173,6 +183,7 @@ impl ProjectWorkspace {
             state.pending = Some(Discovery {
                 generation,
                 retry,
+                created,
                 cancellation: cancellation.clone(),
                 publication: publication.clone(),
             });
@@ -361,12 +372,17 @@ impl ProjectWorkspace {
             return;
         };
         let retry = pending.retry;
+        let created = pending.created;
         let cancelled = pending.cancellation.is_cancelled();
         state.pending = None;
         drop(state);
         let restoring = self.restoring_selection();
         if cancelled {
-            cx.shell.set_status("Project discovery cancelled");
+            if created {
+                self.report_creation_import_failure(&directory, "import cancelled", cx);
+            } else {
+                cx.shell.set_status("Project discovery cancelled");
+            }
             cx.shell
                 .trace_mut()
                 .record("project.cancelled", directory.display().to_string());
@@ -385,14 +401,39 @@ impl ProjectWorkspace {
             }
             (Err(reason), Some(_)) => self.skip_restored(&directory, &reason, cx),
             (Err(reason), None) => {
-                let message = format!("Cannot open {}: {reason}", directory.display());
-                cx.shell.trace_mut().record("project.failed", &message);
-                cx.shell.output().append(&message, Tone::Error);
-                cx.shell.set_status(message.clone());
-                self.state.borrow_mut().open_error = Some(message);
+                if created {
+                    self.report_creation_import_failure(&directory, &reason, cx);
+                } else {
+                    self.report_open_error(
+                        format!("Cannot open {}: {reason}", directory.display()),
+                        cx,
+                    );
+                }
             }
         }
         self.restore_next(cx);
+    }
+
+    fn report_creation_import_failure(
+        &self,
+        directory: &Path,
+        reason: &str,
+        cx: &mut CommandContext<'_>,
+    ) {
+        self.report_open_error(
+            format!(
+                "Created {}, but import did not finish: {reason}. Use File > Import Project or Open Project.",
+                directory.display()
+            ),
+            cx,
+        );
+    }
+
+    fn report_open_error(&self, message: String, cx: &mut CommandContext<'_>) {
+        cx.shell.trace_mut().record("project.failed", &message);
+        cx.shell.output().append(&message, Tone::Error);
+        cx.shell.set_status(message.clone());
+        self.state.borrow_mut().open_error = Some(message);
     }
 
     /// Makes a discovered project the active session, or activates the

@@ -355,6 +355,8 @@ pub enum ViewContent {
     ComponentTable(TableModel),
     /// A scrolling text view with an optional expression or command field.
     InputText(TextModel, Option<InputModel>),
+    /// Instructions and status lines above a single-line submission field.
+    InputForm(Vec<TextLine>, InputModel),
     Text(TextModel),
     Source(SourceModel),
     Properties(PropertyModel),
