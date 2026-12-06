@@ -1,6 +1,6 @@
 //! Native runs of an actual Linux installation and independent example packages.
 
-use std::process::Command;
+use std::{ffi::OsStr, process::Command};
 
 use super::*;
 use retrowork_testkit::scenarios::{DROPPED_ABOUT, INSTALLED_APP, open_about_dialog};
@@ -14,7 +14,55 @@ const INVENTORY: &str = "share/retrowork/third-party-licenses.html";
 const SAMPLE_INVENTORY: &str = "share/retrowork/sample-plugin-licenses.html";
 
 fn prefix(setup: &Setup) -> PathBuf {
-    setup.sockets.join("install prefix")
+    install_home(setup).join(".local")
+}
+
+fn install_home(setup: &Setup) -> PathBuf {
+    setup.sockets.join("install home")
+}
+
+fn path_bin(setup: &Setup) -> PathBuf {
+    install_home(setup).join("commands")
+}
+
+/// Keeps build tools in search order while hiding any host installation of RetroWork.
+fn installer_path(setup: &Setup, inherited_path: &OsStr) -> Outcome<std::ffi::OsString> {
+    let home = install_home(setup);
+    io(
+        fs::create_dir_all(home.join("unreachable-bin")),
+        "create the directory behind an unreachable PATH entry",
+    )?;
+    io(
+        fs::create_dir(path_bin(setup)),
+        "create a user PATH directory",
+    )?;
+    let mut directories = vec![home.join("missing/../unreachable-bin"), path_bin(setup)];
+    for (index, source) in std::env::split_paths(inherited_path).enumerate() {
+        let Ok(source) = source.canonicalize() else {
+            continue;
+        };
+        if !source.is_dir() || source == prefix(setup).join("bin") {
+            continue;
+        }
+        if source.join("retrowork").symlink_metadata().is_err() {
+            directories.push(source);
+            continue;
+        }
+        let tools = setup.sockets.join(format!("install tools {index}"));
+        io(fs::create_dir(&tools), "isolate tools from host RetroWork")?;
+        for entry in io(fs::read_dir(source), "list the host tool directory")? {
+            let entry = io(entry, "read the host tool entry")?;
+            if entry.file_name() != "retrowork" && entry.path().is_file() {
+                io(
+                    std::os::unix::fs::symlink(entry.path(), tools.join(entry.file_name())),
+                    "expose a host build tool to the installer",
+                )?;
+            }
+        }
+        directories.push(tools);
+    }
+    std::env::join_paths(directories)
+        .map_err(|error| format!("cannot set the install test PATH: {error}"))
 }
 
 fn installer(action: &str, setup: &Setup) -> Command {
@@ -22,8 +70,14 @@ fn installer(action: &str, setup: &Setup) -> Command {
     command
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh"))
         .arg(action)
-        .arg("--prefix")
-        .arg(prefix(setup));
+        .env("HOME", install_home(setup));
+    if let Some(home) = std::env::var_os("HOME") {
+        for (variable, directory) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+            if std::env::var_os(variable).is_none() {
+                command.env(variable, Path::new(&home).join(directory));
+            }
+        }
+    }
     command
 }
 
@@ -32,7 +86,7 @@ fn examples(setup: &Setup) -> PathBuf {
 }
 
 /// Confirms neither entry point takes ownership of a pre-existing wrapper.
-fn preserve_wrapper(setup: &Setup, evidence: &Path) -> Outcome {
+fn preserve_wrapper(setup: &Setup, evidence: &Path, path: &OsStr) -> Outcome {
     let prefix = prefix(setup);
     let wrapper = prefix.join(EXECUTABLE);
     io(
@@ -41,11 +95,11 @@ fn preserve_wrapper(setup: &Setup, evidence: &Path) -> Outcome {
     )?;
     io(fs::write(&wrapper, WRAPPER), "seed user wrapper")?;
     let install = io(
-        installer("install", setup).output(),
+        installer("install", setup).env("PATH", path).output(),
         "install over a wrapper",
     )?;
     let uninstall = io(
-        installer("uninstall", setup).output(),
+        installer("uninstall", setup).env("PATH", path).output(),
         "uninstall without an install record",
     )?;
     let reason = String::from_utf8_lossy(&install.stderr);
@@ -62,8 +116,30 @@ fn preserve_wrapper(setup: &Setup, evidence: &Path) -> Outcome {
         ));
     }
     io(fs::remove_file(wrapper), "remove the wrapper fixture")?;
+    let wrapper = path_bin(setup).join("retrowork");
+    io(fs::write(&wrapper, WRAPPER), "seed a PATH command")?;
+    io(
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)),
+        "make the PATH command executable",
+    )?;
+    let conflict = io(
+        installer("install", setup).env("PATH", path).output(),
+        "install with a PATH conflict",
+    )?;
+    let path_reason = String::from_utf8_lossy(&conflict.stderr);
+    if conflict.status.success()
+        || !path_reason.contains("retrowork already on PATH:")
+        || io(fs::read_to_string(&wrapper), "read the PATH command")? != WRAPPER
+        || prefix.join(EXECUTABLE).exists()
+    {
+        return Err(format!(
+            "installer did not preserve the PATH command: {conflict:?}"
+        ));
+    }
+    io(fs::remove_file(wrapper), "remove the PATH command fixture")?;
     let details = serde_json::json!({
         "install_refusal": reason.trim(),
+        "path_conflict": path_reason.trim(),
         "uninstall": "Left the pre-existing wrapper intact"
     });
     io(
@@ -72,14 +148,160 @@ fn preserve_wrapper(setup: &Setup, evidence: &Path) -> Outcome {
     )
 }
 
+/// Rejects an update before replacing any prefix files when PATH resolves to a hard link.
+fn preserve_hard_link(setup: &Setup, outside: &Path, path: &OsStr) -> Outcome<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let executable = prefix(setup).join(EXECUTABLE);
+    let launcher = path_bin(setup).join("retrowork");
+    let saved_launcher = setup.sockets.join("saved PATH launcher");
+    io(
+        fs::rename(&launcher, &saved_launcher),
+        "save the managed launcher",
+    )?;
+    io(
+        fs::hard_link(&executable, &launcher),
+        "seed the hard-linked command",
+    )?;
+    let update = io(
+        installer("install", setup)
+            .current_dir(outside)
+            .env("PATH", path)
+            .output(),
+        "update with a hard-linked PATH command",
+    )?;
+    let reason = String::from_utf8_lossy(&update.stderr);
+    if update.status.success()
+        || !reason.contains("retrowork already on PATH:")
+        || io(
+            fs::metadata(&executable),
+            "read the executable inode after refusal",
+        )?
+        .ino()
+            != io(
+                fs::metadata(&launcher),
+                "read the hard-link inode after refusal",
+            )?
+            .ino()
+    {
+        return Err(format!(
+            "update changed an installation with a hard-linked command: {update:?}"
+        ));
+    }
+    io(
+        fs::rename(saved_launcher, launcher),
+        "restore the managed launcher",
+    )?;
+    Ok(reason.trim().to_owned())
+}
+
+fn installed_version(outside: &Path, path: &OsStr) -> Outcome<String> {
+    let version = io(
+        Command::new("retrowork")
+            .arg("--version")
+            .current_dir(outside)
+            .env("PATH", path)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output(),
+        "query the installed version via PATH outside the checkout",
+    )?;
+    let version_text = String::from_utf8_lossy(&version.stdout);
+    if !version.status.success()
+        || !version_text.starts_with(concat!("RetroWork ", env!("CARGO_PKG_VERSION"), "\n"))
+        || !version_text.contains("\nBuild profile: release\n")
+        || !version_text.contains("\nTarget: ")
+        || !version_text.contains("\nCompiler: rustc ")
+    {
+        return Err(format!("unexpected installed version output: {version:?}"));
+    }
+    Ok(version_text.into_owned())
+}
+
+/// Installs into a fresh home whose PATH reaches the default bin through a symlink.
+fn install_through_bin_alias(setup: &Setup, outside: &Path, tools: &OsStr) -> Outcome<String> {
+    let home = setup.sockets.join("alias home");
+    let prefix = home.join(".local");
+    let alias = home.join("on-path");
+    io(
+        fs::create_dir(&home),
+        "create a fresh home for the PATH alias",
+    )?;
+    io(
+        std::os::unix::fs::symlink(".local/bin", &alias),
+        "put a dangling symlink on PATH",
+    )?;
+    let path = std::env::join_paths(std::iter::once(alias).chain(std::env::split_paths(tools)))
+        .map_err(|error| format!("cannot set the alias test PATH: {error}"))?;
+    let status = io(
+        installer("install", setup)
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .current_dir(outside)
+            .status(),
+        "install with a symlink to the missing default bin directory",
+    )?;
+    if !status.success()
+        || prefix
+            .join(".retrowork-install-v1/path-launcher")
+            .symlink_metadata()
+            .is_ok()
+    {
+        return Err(format!(
+            "the PATH alias install did not use the default bin directory: {status}"
+        ));
+    }
+    let version = installed_version(outside, &path)?;
+    let status = io(
+        Command::new(prefix.join(UNINSTALLER))
+            .env("PATH", path)
+            .current_dir(outside)
+            .status(),
+        "uninstall the PATH alias fixture",
+    )?;
+    if !status.success()
+        || !home.join("on-path").is_symlink()
+        || home.join("on-path/retrowork").exists()
+    {
+        return Err(format!(
+            "uninstall did not preserve the PATH alias and remove the command: {status}"
+        ));
+    }
+    Ok(version)
+}
+
 /// Builds and installs the application, then copies the examples to their own package directory.
 fn prepare(setup: &Setup, evidence: &Path) -> Outcome {
-    preserve_wrapper(setup, evidence)?;
-    let status = io(installer("install", setup).status(), "run the installer")?;
+    let bin = path_bin(setup);
+    let prefix = prefix(setup);
+    let path = installer_path(setup, &std::env::var_os("PATH").unwrap_or_default())?;
+    preserve_wrapper(setup, evidence, &path)?;
+    let outside = setup.sockets.join("outside");
+    io(fs::create_dir(&outside), "create working directory")?;
+    let alias_version = install_through_bin_alias(setup, &outside, &path)?;
+    let status = io(
+        installer("install", setup)
+            .current_dir(&outside)
+            .env("PATH", &path)
+            .status(),
+        "run the default installer outside the checkout",
+    )?;
     if !status.success() {
         return Err(format!("installer exited with {status}"));
     }
-    let prefix = prefix(setup);
+    if install_home(setup)
+        .join("unreachable-bin/retrowork")
+        .symlink_metadata()
+        .is_ok()
+        || io(
+            fs::read_link(bin.join("retrowork")),
+            "read the PATH launcher",
+        )? != prefix.join(EXECUTABLE)
+    {
+        return Err(
+            "the installer did not publish the launcher in the reachable PATH directory".to_owned(),
+        );
+    }
     for (file, expected) in [
         (DESKTOP, "Exec=\""),
         (ICON, "<svg"),
@@ -91,32 +313,26 @@ fn prepare(setup: &Setup, evidence: &Path) -> Outcome {
             return Err(format!("installed file {file} lacks {expected:?}"));
         }
     }
-    let outside = setup.sockets.join("outside");
-    io(fs::create_dir(&outside), "create working directory")?;
-    let version = io(
-        Command::new(prefix.join(EXECUTABLE))
-            .arg("--version")
-            .current_dir(outside)
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .output(),
-        "query the installed version outside the checkout",
-    )?;
-    let version_text = String::from_utf8_lossy(&version.stdout);
-    if !version.status.success()
-        || !version_text.starts_with(concat!("RetroWork ", env!("CARGO_PKG_VERSION"), "\n"))
-        || !version_text.contains("\nBuild profile: release\n")
-        || !version_text.contains("\nTarget: ")
-        || !version_text.contains("\nCompiler: rustc ")
-    {
-        return Err(format!("unexpected installed version output: {version:?}"));
-    }
+    let hard_link_refusal = preserve_hard_link(setup, &outside, &path)?;
+    let version_text = installed_version(&outside, &path)?;
     io(
         fs::write(
             evidence.join("installed-version.json"),
-            serde_json::to_string(version_text.as_ref()).map_err(|error| error.to_string())?,
+            serde_json::to_string(&version_text).map_err(|error| error.to_string())?,
         ),
         "record installed version",
+    )?;
+    io(
+        fs::write(
+            evidence.join("path-updates.json"),
+            serde_json::json!({
+                "hard_link_refusal": hard_link_refusal,
+                "unreachable_entry": "Skipped the missing parent and used the next PATH directory",
+                "default_bin_alias_version": alias_version
+            })
+            .to_string(),
+        ),
+        "record PATH selection and update protection",
     )?;
     for name in ["sample-workspace", "sample-top-components"] {
         copy_dir(&setup.packages.join(name), &examples(setup).join(name))?;
@@ -182,6 +398,7 @@ pub(super) fn run(
         prepare(setup, &directory)?;
         evidence.push("unowned-wrapper.json".to_owned());
         evidence.push("installed-version.json".to_owned());
+        evidence.push("path-updates.json".to_owned());
         let mut bundled = launch(server, setup, &directory, false)?;
         scenarios::run_process_sample(&mut Ui::new(&mut bundled))?;
         bundled.screenshot("bundled-plugin-output")?;
@@ -269,6 +486,7 @@ pub(super) fn remove(setup: &Setup, evidence: &Path) -> Outcome {
             "read the replacement desktop entry",
         )? != custom_desktop
         || prefix.join(EXECUTABLE).exists()
+        || path_bin(setup).join("retrowork").symlink_metadata().is_ok()
         || !prefix.join(UNINSTALLER).is_file()
         || !prefix.join(ICON).is_file()
         || !prefix.join("share/retrowork/packages").exists()
@@ -373,5 +591,43 @@ pub(super) fn negative_control(server: &XServer, setup: &Setup, artifacts: &Path
         scenario: INSTALLED_APP,
         detected,
         failure,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installer_path_hides_host_retrowork_but_keeps_neighboring_tools() {
+        let scratch = tempfile::tempdir().unwrap();
+        let host = scratch.path().join("host-bin");
+        fs::create_dir(&host).unwrap();
+        for name in ["retrowork", "cargo-about"] {
+            let tool = host.join(name);
+            fs::write(&tool, WRAPPER).unwrap();
+            fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let setup = Setup {
+            demo: PathBuf::new(),
+            packages: PathBuf::new(),
+            input: InputBackend::XTest,
+            sockets: scratch.path().join("fixture"),
+            fixtures: PathBuf::new(),
+        };
+        let path = installer_path(&setup, host.as_os_str()).unwrap();
+        let output = Command::new("cargo-about")
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"user wrapper\n");
+        assert!(
+            Command::new("retrowork")
+                .env("PATH", &path)
+                .output()
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(host.join("retrowork")).unwrap(), WRAPPER);
     }
 }

@@ -127,18 +127,24 @@ From the source checkout, with the build requirements above, make
 coreutils, `sed` and `flock` from util-linux.
 
 ```sh
-bash scripts/install.sh install --prefix "$HOME/opt/RetroWork"
-"$HOME/opt/RetroWork/bin/retrowork" --version
-"$HOME/opt/RetroWork/bin/retrowork-uninstall"
+bash scripts/install.sh install
+retrowork --version
+"$HOME/.local/bin/retrowork-uninstall"
 ```
 
-Omit `--prefix` to use `$HOME/.local`. The script builds for the host in
-Cargo's release profile and installs the binary, desktop launcher, icon,
-sample packages and third-party crate license inventories. Find
+The default prefix is `$HOME/.local`. If that prefix's `bin` directory is
+absent from PATH, the installer adds a `retrowork` symlink in a writable,
+user-owned directory already on PATH. It reports an error if there is no
+suitable directory or if another `retrowork` command is already on PATH.
+Pass `--prefix /absolute/path` to choose another prefix and run
+`PREFIX/bin/retrowork` directly or add its `bin` directory to PATH.
+
+The script builds for the host in Cargo's release profile and installs the
+`retrowork` binary, desktop launcher, icon, sample packages and third-party
+crate license inventories. Find
 `third-party-licenses.html` and `sample-plugin-licenses.html` in
-`PREFIX/share/retrowork`. Linux desktops
-discover the launcher when `PREFIX/share` is on the XDG data search path.
-At a custom prefix you can launch the binary directly from any directory.
+`PREFIX/share/retrowork`. Linux desktops discover the launcher when
+`PREFIX/share` is on the XDG data search path.
 RetroWork uses the system graphics stack and external development tools.
 The script provides a source-based local installation without an updater
 or distribution package.
@@ -148,7 +154,8 @@ compiler as `--version`. Run `retrowork --samples` to load the bundled samples
 and their data. Supply `--packages DIR` or `RETROWORK_PACKAGES` to choose a
 different package root. See the [plugin examples](docs/plugins.md#build-and-test-the-examples).
 
-The installed uninstaller runs without the checkout. You can also run
+The installed uninstaller runs without the checkout and removes the PATH
+symlink when it still points to the installed executable. You can also run
 `bash scripts/install.sh uninstall --prefix PREFIX` from the checkout.
 Installation refuses existing files at its destinations unless it can prove
 they belong to RetroWork. Keep the ownership records in the prefix. The

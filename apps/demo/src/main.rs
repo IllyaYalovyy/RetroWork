@@ -10,7 +10,7 @@ fn main() -> ExitCode {
     let mut options = match Options::parse(std::env::args().skip(1), &Environment::from_process()) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("retrowork-demo: {message}\n\n{USAGE}");
+            eprintln!("retrowork: {message}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -56,7 +56,7 @@ fn main() -> ExitCode {
         let (window, workbench) = match open_workbench(platform, window_options, cx) {
             Ok(opened) => opened,
             Err(error) => {
-                eprintln!("retrowork-demo: cannot open a window: {error:#}");
+                eprintln!("retrowork: cannot open a window: {error:#}");
                 std::process::exit(1);
             }
         };
@@ -68,7 +68,7 @@ fn main() -> ExitCode {
         {
             // A test run that asked for automation must not continue without it.
             eprintln!(
-                "retrowork-demo: cannot serve automation on {}: {error}",
+                "retrowork: cannot serve automation on {}: {error}",
                 socket.display()
             );
             std::process::exit(1);

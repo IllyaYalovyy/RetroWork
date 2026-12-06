@@ -177,7 +177,7 @@ fn run(budgets_path: &Path, artifacts: &Path, samples: &Path) -> Outcome<bool> {
         .parent()
         .map(Path::to_owned)
         .ok_or("this executable has no parent directory")?;
-    let demo = binaries.join("retrowork-demo");
+    let demo = binaries.join("retrowork");
     let plugin = binaries.join("retrowork-plugin-sample");
     for needed in [&demo, &plugin] {
         if !needed.is_file() {

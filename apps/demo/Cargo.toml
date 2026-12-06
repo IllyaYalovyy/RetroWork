@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "retrowork"
+path = "src/main.rs"
+
 [dependencies]
 serde_json = { workspace = true }
 semver = { workspace = true }

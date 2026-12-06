@@ -23,8 +23,11 @@ Install and uninstall serialize file changes within a prefix. The script
 checks every destination before writing and publishes the launchers after
 their inputs. The prefix stores hard links to installed files so a retry can
 recognize them by file identity. Updates keep both the current and pending
-file identities until publication completes. This requires one filesystem
-for the records and destinations. Uninstall removes the launchers first and
+file identities until publication completes. The hard links require one
+filesystem for the records and their destinations. A default install may
+also publish a symlink in a user-owned PATH directory. The installer records
+its destination before creating it so a retry can finish publication.
+Uninstall removes the launchers first and
 leaves replacements in place even if an old ownership record still exists.
 It removes that record and continues uninstalling. Explicit purge also
 deletes the user's default settings, state and recovery directories.

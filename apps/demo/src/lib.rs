@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(normal.packages, None);
 
         let mut samples = parse(&["--samples"], &Environment::default()).unwrap();
-        samples.find_installed_samples(&prefix.path().join("target/debug/retrowork-demo"));
+        samples.find_installed_samples(&prefix.path().join("target/debug/retrowork"));
         assert_eq!(samples.packages, None);
         samples.find_installed_samples(&executable);
         assert_eq!(samples.packages, Some(packages));

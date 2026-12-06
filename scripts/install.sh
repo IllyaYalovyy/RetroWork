@@ -6,7 +6,9 @@ usage() {
 Usage: bash scripts/install.sh install|uninstall [--prefix /absolute/path] [--purge]
        PREFIX/bin/retrowork-uninstall [--purge]
 
-The default prefix is $HOME/.local. Uninstall removes only installed files.
+The default prefix is $HOME/.local. A default install uses a user-owned PATH
+directory for a launcher when the prefix's bin directory is absent from PATH.
+Uninstall removes only installed files.
 Use uninstall --purge to also delete this user's default settings and state.
 EOF
 }
@@ -17,6 +19,7 @@ fail() {
 }
 
 script=${BASH_SOURCE[0]}
+explicit_prefix=false
 if [[ ${script##*/} == retrowork-uninstall ]]; then
     action=uninstall
     prefix=$(cd -- "$(dirname -- "$script")/.." && pwd -P)
@@ -36,6 +39,7 @@ while (( $# )); do
         --prefix)
             (( $# >= 2 )) || fail "--prefix requires a path"
             prefix=$2
+            explicit_prefix=true
             shift
             ;;
         --purge) purge=true ;;
@@ -61,7 +65,9 @@ app_id=io.github.yalovyy.RetroWork
 icon=share/icons/hicolor/scalable/apps/$app_id.svg
 desktop=share/applications/$app_id.desktop
 records=$prefix/.retrowork-install-v1
-build=$root/target/release
+executable=$prefix/bin/retrowork
+launcher_record=$records/path-launcher
+build=
 stage=
 
 if [[ $action == install ]]; then
@@ -85,12 +91,77 @@ exists() {
 [[ ! -L $records && ( ! -e $records || -d $records ) ]] ||
     fail "ownership path is not a directory: $records"
 
+# Keep the destination recorded before creating the link so either step can be retried.
+recorded_launcher=
+if exists "$launcher_record"; then
+    IFS= read -r -d '' recorded_launcher < <(readlink -z -- "$launcher_record") ||
+        fail "invalid PATH launcher record"
+    [[ $recorded_launcher == /*/retrowork && $recorded_launcher != *[[:cntrl:]]* ]] ||
+        fail "invalid PATH launcher destination"
+fi
+
+owned_launcher() {
+    local target
+    [[ -O ${1%/*} && $(realpath -e -- "${1%/*}" 2>/dev/null) == "${1%/*}" ]] &&
+        IFS= read -r -d '' target < <(readlink -z -- "$1") &&
+        [[ $target == "$executable" ]]
+}
+
+remove_launcher() {
+    if [[ -n $recorded_launcher ]]; then
+        if owned_launcher "$recorded_launcher"; then
+            rm -- "$recorded_launcher"
+        fi
+        rm -- "$launcher_record"
+    fi
+}
+
+resolves_to_executable() {
+    [[ -n $1 && $(realpath -e -- "$1" 2>/dev/null) == "$executable" ]]
+}
+
+choose_launcher() {
+    local command directory candidate
+    local -a directories
+    command=$(type -P retrowork) || command=
+    if [[ -n $command ]]; then
+        resolves_to_executable "$command" || fail "retrowork already on PATH: $command"
+        return
+    fi
+    IFS=: read -r -a directories <<< "${PATH-}"
+    for directory in "${directories[@]}"; do
+        [[ $directory == /* && $directory != *[[:cntrl:]]* ]] || continue
+        [[ -d $directory && -x $directory ]] || continue
+        directory=$(realpath -e -- "$directory") || continue
+        [[ $directory != *[[:cntrl:]]* ]] || continue
+        if [[ $directory == "$prefix/bin" ]]; then
+            launcher=
+            return
+        fi
+        [[ -d $directory && -O $directory && -w $directory && -x $directory ]] || continue
+        candidate=${directory%/}/retrowork
+        [[ -z $launcher ]] || continue
+        if exists "$candidate"; then
+            [[ $candidate == "$recorded_launcher" ]] && owned_launcher "$candidate" || continue
+        fi
+        launcher=$candidate
+    done
+    [[ -n $launcher ]] || fail "no writable user-owned directory on PATH for retrowork"
+}
+
 paths=() sources=() modes=()
 add_file() {
     modes+=("$1")
     sources+=("$2")
     paths+=("$3")
 }
+
+if [[ $action == install ]]; then
+    host=$(cd -- "$root" && rustc -vV | sed -n 's/^host: //p')
+    [[ $host == *-linux-* ]] || fail "the Rust compiler must target a native Linux host"
+    # An explicit Cargo target puts the artifacts under its target triple.
+    build=$root/target/$host/release
+fi
 
 # Publish the uninstaller first and the launchers last. Remove in reverse order.
 add_file 755 "$root/scripts/install.sh" bin/retrowork-uninstall
@@ -107,7 +178,7 @@ for name in sample-workspace sample-top-components; do
     add_file 644 "$root/packages/$path" "$packages/$path"
 done
 add_file 755 "$build/retrowork-plugin-sample" "$packages/sample-top-components/retrowork-plugin-sample"
-add_file 755 "$build/retrowork-demo" bin/retrowork
+add_file 755 "$build/retrowork" bin/retrowork
 add_file 644 "$stage/retrowork.desktop" "$desktop"
 
 check_parent() {
@@ -179,22 +250,27 @@ if [[ $action == install ]]; then
             fail "destination is not owned by RetroWork: $destination"
         fi
     done
+    launcher=
+    if ! "$explicit_prefix"; then
+        # A caller's PATH can reach this directory through a dangling symlink.
+        mkdir -p -- "$prefix/bin"
+        choose_launcher
+    fi
 
-    cd -- "$root"
-    host=$(rustc -vV | sed -n 's/^host: //p')
-    [[ $host == *-linux-* ]] || fail "the Rust compiler must target a native Linux host"
-    for manifest in apps/demo plugins/external-sample; do
-        output=$stage/${manifest##*/}-licenses.html
-        cargo about generate --locked --fail --target "$host" --manifest-path "$manifest/Cargo.toml" \
-            --config scripts/about.toml --output-file "$output" scripts/licenses.hbs
-        [[ -s $output ]] || fail "cargo-about produced no inventory for $manifest"
-    done
-    # Build the native default target regardless of CARGO_BUILD_TARGET.
-    unset CARGO_BUILD_TARGET
-    cargo build --locked --release --config 'build.target=[]' --target-dir "$root/target" \
-        -p retrowork-demo -p retrowork-plugin-sample
-    [[ $("$build/retrowork-demo" --version) == *$'\n'"Target: $host"$'\n'* ]] ||
-        fail "the release executable does not report the expected target $host"
+    (
+        cd -- "$root"
+        for manifest in apps/demo plugins/external-sample; do
+            output=$stage/${manifest##*/}-licenses.html
+            cargo about generate --locked --fail --target "$host" --manifest-path "$manifest/Cargo.toml" \
+                --config scripts/about.toml --output-file "$output" scripts/licenses.hbs
+            [[ -s $output ]] || fail "cargo-about produced no inventory for $manifest"
+        done
+        cargo build --locked --release --target "$host" --target-dir "$root/target" \
+            -p retrowork-demo -p retrowork-plugin-sample
+    )
+    version=$("$build/retrowork" --version)
+    [[ $version == *$'\nBuild profile: release\n'"Target: $host"$'\n'* ]] ||
+        fail "the executable does not report a release build for $host"
 
     # Escape the quoted Exec argument, then apply desktop string escaping.
     exec_path=$(printf '%s' "$prefix/bin/retrowork" | sed 's/["`$\\]/\\&/g; s/%/%%/g; s/\\/\\\\/g')
@@ -216,8 +292,26 @@ EOF
     for index in "${!paths[@]}"; do
         install_file "$index"
     done
+    if [[ -n $launcher ]]; then
+        directory=${launcher%/*}
+        [[ -O $directory && $(realpath -e -- "$directory") == "$directory" ]] ||
+            fail "PATH launcher directory changed: $directory"
+        if [[ $launcher != "$recorded_launcher" ]]; then
+            remove_launcher
+            ln -sT -- "$launcher" "$launcher_record"
+        fi
+        if ! owned_launcher "$launcher"; then
+            ln -sT -- "$executable" "$launcher"
+        fi
+    fi
+    if ! "$explicit_prefix"; then
+        resolves_to_executable "$(type -P retrowork)" || fail "retrowork is unavailable on PATH"
+    elif ! resolves_to_executable "$(type -P retrowork)"; then
+        printf 'Add %s to the front of PATH to run retrowork by name.\n' "$prefix/bin" >&2
+    fi
 else
     if [[ -d $records ]]; then
+        remove_launcher
         for ((index=${#paths[@]}-1; index>0; index--)); do
             remove_file "${paths[index]}"
         done
