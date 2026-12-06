@@ -14,9 +14,13 @@ use retrowork_workbench::semantics::{Rect, UiSnapshot};
 use crate::driver::{FileChange, Outcome, Ui};
 
 mod debug;
+mod dependencies;
 mod everyday;
 mod git;
 pub use debug::{click_debug_caller, prepare_debug, prepare_debug_frame, toggle_debug_breakpoint};
+pub use dependencies::{
+    CARGO_DEPENDENCIES, DROPPED_DEPENDENCIES, expand_dependencies, open_dependencies,
+};
 use everyday::everyday_rust;
 pub use everyday::{
     EVERYDAY_MODULE, apply_everyday_rename, build_and_debug_everyday, everyday_analyzer_issue,
@@ -275,6 +279,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "project-build-and-run",
         proves: "Build and Run stream Cargo's output and report success",
         run: project_build_and_run,
+        native_only: true,
+    },
+    Scenario {
+        name: CARGO_DEPENDENCIES,
+        proves: "workspace target groups and lazy dependencies work with native input; a writable Git checkout uses the workspace's rust-analyzer for definitions, documentation and references and rejects writes",
+        run: dependencies::browse_dependencies,
         native_only: true,
     },
     Scenario {
@@ -608,6 +618,7 @@ fn language_health(ui: &mut Ui<'_>) -> Outcome {
         .clone();
     ui.click(LOG_TAB)?;
     ui.expect_selected(HEALTH_TAB, false)?;
+    reveal_project_item(ui, &failed_root)?;
     let mark = ui.trace_mark()?;
     ui.double_click(&failed_root)?;
     ui.expect_selected(HEALTH_TAB, true)?;
@@ -935,8 +946,12 @@ pub(crate) const WORKSPACE_RETRY_TRACE: [(&str, &str); 2] = [
 fn retry_workspace_lookup(ui: &mut Ui<'_>) -> Outcome {
     const MANIFEST: &str = "fixtures/repairable/Cargo.toml";
     ui.change_file(MANIFEST, FileChange::Write("[invalid"))?;
-    ui.click(&project_node("project"))?;
-    ui.double_click("view.projects.tree.node.p2/target:broken:bin:broken")?;
+    let workspace = project_node("project");
+    reveal_project_item(ui, &workspace)?;
+    ui.click(&workspace)?;
+    let target = "view.projects.tree.node.p2/target:broken:bin:broken";
+    reveal_project_item(ui, target)?;
+    ui.double_click(target)?;
     ui.expect_text(
         ANALYSIS_STATUS,
         "broken: Analysis unavailable · Project Health",
@@ -2530,6 +2545,21 @@ const CARGO_PATIENCE: Duration = Duration::from_secs(600);
 /// Element id of `node` in the first project of the Projects tree.
 pub fn project_node(node: &str) -> String {
     format!("view.projects.tree.node.p1/{node}")
+}
+
+/// Scrolls the Projects tree until the named row can receive pointer input.
+pub fn reveal_project_item(ui: &mut Ui<'_>, id: &str) -> Outcome {
+    let area = ui.visible("dock.left")?.bounds.center();
+    for _ in 0..12 {
+        let snapshot = ui.wait_for(id, |snapshot| snapshot.find(id).is_some())?;
+        let row = snapshot.find(id).expect("the row was found");
+        if row.visible.is_some() {
+            return Ok(());
+        }
+        let direction = if row.bounds.y > area.1 { 1 } else { -1 };
+        ui.scroll_at(area, direction)?;
+    }
+    Err(format!("Could not scroll {id} into view"))
 }
 
 /// Chooses `fixtures/<name>` in the system picker and waits for the project tree.

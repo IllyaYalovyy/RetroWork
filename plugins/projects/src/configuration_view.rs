@@ -739,7 +739,7 @@ fn store(
 fn launchable_targets(project: &Project) -> Vec<(&Unit, &Target)> {
     (project.units.iter())
         .flat_map(|unit| (unit.targets.iter()).map(move |target| (unit, target)))
-        .filter(|(_, target)| configured::launchable(target))
+        .filter(|(unit, target)| configured::launchable(project, &unit.id, target))
         .collect()
 }
 

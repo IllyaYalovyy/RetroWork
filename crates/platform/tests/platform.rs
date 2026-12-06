@@ -51,6 +51,64 @@ fn command(id: &'static str) -> CommandId {
     CommandId::literal(id)
 }
 
+#[test]
+fn source_protection_is_ready_before_pumping_and_failed_activation_leaves_none() {
+    use std::path::Path;
+
+    let mut platform = Platform::builder()
+        .module(module("accept-cache", &[], |cx| {
+            cx.protect_source_roots(["/accepted-cache".into()]);
+            Ok(())
+        }))
+        .module(module("reject-cache", &[], |cx| {
+            cx.protect_source_roots(["/rejected-cache".into()]);
+            Err(ActivationError::new("activation stopped"))
+        }))
+        .build();
+    assert!(
+        platform
+            .shell()
+            .is_read_only_source(Path::new("/accepted-cache/lib.rs"))
+    );
+    assert!(
+        !platform
+            .shell()
+            .is_read_only_source(Path::new("/rejected-cache/lib.rs"))
+    );
+    assert_eq!(platform.pump(), 0);
+}
+
+#[test]
+fn cached_sources_use_only_current_graph_owners() {
+    use std::path::{Path, PathBuf};
+    let mut platform = Platform::builder()
+        .module(module("source-cache", &[], |cx| {
+            cx.protect_source_roots(["/cache".into()]);
+            Ok(())
+        }))
+        .build();
+    let shell = platform.shell_mut();
+    let cache = PathBuf::from("/cache/repository/commit");
+    let source = cache.join("shared/module.rs");
+    let package = cache.join("package/src/lib.rs");
+    let other_checkout = Path::new("/cache/repository/other-commit/shared/module.rs");
+    let (a, b) = (Path::new("/workspace-a"), Path::new("/workspace-b"));
+    shell.set_dependency_workspaces([(cache.clone(), vec![b.into()])].into());
+    assert_eq!(shell.dependency_workspace(&package), Some(b));
+    assert_eq!(shell.dependency_workspace(other_checkout), None);
+    assert!(shell.is_read_only_source(other_checkout));
+    shell.use_dependency_workspace(&source, a);
+    assert_eq!(shell.dependency_workspace(&source), Some(b));
+    shell.set_dependency_workspaces([(cache.clone(), vec![a.into(), b.into()])].into());
+    shell.use_dependency_workspace(&source, b);
+    assert_eq!(shell.dependency_workspace(&source), Some(b));
+    shell.set_dependency_workspaces([(cache, vec![a.into()])].into());
+    assert_eq!(shell.dependency_workspace(&source), Some(a));
+    shell.set_dependency_workspaces(Default::default());
+    assert_eq!(shell.dependency_workspace(&source), None);
+    assert!(shell.is_read_only_source(&source));
+}
+
 fn tools() -> MenuId {
     MenuId::literal(MENU_TOOLS)
 }

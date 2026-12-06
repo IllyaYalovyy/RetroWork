@@ -188,6 +188,7 @@ mod tests {
 
     fn project() -> Project {
         Project {
+            workspace: None,
             provider: "cargo".into(),
             name: "work".into(),
             root: PathBuf::from("/work"),

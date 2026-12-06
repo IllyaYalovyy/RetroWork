@@ -66,6 +66,7 @@ impl ProjectProvider for NinjaProvider {
             });
         }
         Ok(Project {
+            workspace: None,
             provider: "ninja".into(),
             name: directory
                 .file_name()

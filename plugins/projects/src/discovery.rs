@@ -87,6 +87,7 @@ pub(super) fn discover_project(
             project.root.display()
         ));
     }
+    provider.enrich_discovery(&mut project, spec, &mut query);
     let mut paths = ProjectPaths::default();
     let workspace_manifest = provider.workspace_manifest(root);
     for target in project.units.iter_mut().flat_map(|unit| &mut unit.targets) {
@@ -232,6 +233,7 @@ impl ProjectWorkspace {
                     let (mut project, paths, provider) = if plain {
                         (
                             Project {
+                                workspace: None,
                                 provider: "projects.files".into(),
                                 name: directory
                                     .file_name()

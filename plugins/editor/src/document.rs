@@ -208,6 +208,9 @@ fn publish_new_file(destination: PathBuf, cx: &mut CommandContext<'_>) -> Result
             "Resolved destination path is not UTF-8",
         ));
     }
+    if cx.shell.is_read_only_source(&destination) {
+        return Err(CommandError::failed("Dependency source is read-only"));
+    }
     if cx.shell.file_path_in_use(&destination) {
         return Err(CommandError::failed("Destination is already in use"));
     }
@@ -241,6 +244,15 @@ pub(crate) fn rename_source(
         ));
     }
     let destination = source.with_file_name(name);
+    if cx
+        .shell
+        .is_read_only_source(&document_file::identity(source))
+        || cx
+            .shell
+            .is_read_only_source(&document_file::identity(&destination))
+    {
+        return Err(CommandError::failed("Dependency source is read-only"));
+    }
     if destination == source {
         finished(Some(source), cx);
         return Ok(());
@@ -398,6 +410,9 @@ fn check_not_open(
     destination: &Destination,
 ) -> Result<(), CommandError> {
     let path = destination.path();
+    if shell.is_read_only_source(path) {
+        return Err(CommandError::failed("Dependency source is read-only"));
+    }
     if shell.file_in_use(document, path, destination.file_identity()) {
         return Err(open_destination(path));
     }
@@ -1076,11 +1091,13 @@ impl SourceDocument {
                     Ok(file) => {
                         self.file_identity.set(file.file_identity());
                         *self.text.borrow_mut() = file.text();
-                        if file.is_read_only() {
+                        let dependency = shell.is_read_only_source(file.path());
+                        if file.is_read_only() && !dependency {
                             *self.path.borrow_mut() = Some(file.path().to_owned());
                             *self.hint.borrow_mut() = READ_ONLY.into();
                         } else {
                             let session = DocumentSession::new(file);
+                            session.set_dependency_read_only(dependency);
                             if let Some(cursor) = self.restored_cursor.take() {
                                 session.set_cursor(cursor);
                             }
@@ -1104,8 +1121,8 @@ impl ViewProvider for SourceDocument {
         self.apply_recovery(shell);
         self.watch_file(shell);
         let lines = Arc::clone(&self.text.borrow());
-        let editing = self.editing.borrow().clone();
-        let path = editing
+        let analysis = self.analysis_session();
+        let path = analysis
             .as_ref()
             .map(DocumentSession::path)
             .or_else(|| self.path.borrow().clone());
@@ -1113,12 +1130,20 @@ impl ViewProvider for SourceDocument {
             text: lines,
             language: path.as_deref().and_then(language),
             style: self.style(path.as_deref(), shell),
-            editing,
+            editing: self.session(),
             reveal: self.reveal.get(),
-            message: self.hint.borrow().clone(),
+            message: if analysis.is_some_and(|session| session.is_read_only()) {
+                READ_ONLY.into()
+            } else {
+                self.hint.borrow().clone()
+            },
         })
     }
     fn session(&self) -> Option<DocumentSession> {
+        self.analysis_session()
+            .filter(|session| !session.is_read_only())
+    }
+    fn analysis_session(&self) -> Option<DocumentSession> {
         self.editing.borrow().clone()
     }
     fn file_identity(&self) -> Option<FileIdentity> {
@@ -1236,8 +1261,8 @@ impl ViewProvider for SourceDocument {
 
 impl SourceDocument {
     fn edit_source(&self, edit: impl FnOnce(&DocumentSession)) {
-        if let Some(session) = self.editing.borrow().as_ref() {
-            edit(session);
+        if let Some(session) = self.session() {
+            edit(&session);
             let status = session.status();
             if status.external.is_some() && !status.dirty {
                 // Undo can make it possible to adopt the pending disk change.
@@ -1254,10 +1279,8 @@ impl SourceDocument {
         }
         self.hint.borrow_mut().clear();
         let session = self
-            .editing
-            .borrow()
-            .clone()
-            .ok_or_else(|| CommandError::failed("Source is not loaded"))?;
+            .session()
+            .ok_or_else(|| CommandError::failed("Source is read-only or still loading"))?;
         check_workspace_reservation(&session, cx.shell)?;
         let sender = self
             .sender

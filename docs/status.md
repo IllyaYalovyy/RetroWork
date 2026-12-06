@@ -298,6 +298,28 @@ work beyond the MVP.
   external members and falls back to periodic reconciliation when watches are incomplete.
   An open Rust file follows its new workspace after a membership change.
   Reopened projects retain valid saved launch choices when a target disappears.
+- **Workspace Packages** shows Cargo members and marks the default members.
+  It lists library, binary, test, example, benchmark and build script targets
+  by kind. Build scripts belong to their package action. Run requires an
+  executable target. Each package's **Dependencies** row shows normal, dev
+  and build dependencies and expands the locked graph as requested.
+  **More dependencies** continues lists that reach the tree’s rendering limits.
+- Dependency discovery runs offline with an existing lockfile. A missing
+  lockfile or uncached dependency leaves workspace targets and declaration
+  details available, with a retry in Project Health. Resolved versions and
+  features reflect Cargo's default selection across platforms, independent of
+  the active build configuration.
+- Registry, Git and non-member path sources in the discovered graph are
+  read-only. Projects and Go to Definition open them, and Go to Definition,
+  Show Documentation and Find References use the owning workspace's analyzer.
+  Git checkout ownership includes shared modules outside the package
+  directory. When reload makes a local dependency a workspace member, its
+  existing tab keeps its draft and becomes editable if the file is writable.
+  Find File excludes dependency sources until you choose **Tools > Include
+  Dependency Sources**. Opening a result still uses a read-only tab.
+  Cache protection also covers workspace-relative Cargo homes before dependency
+  resolution. Clean dependency tabs follow disk changes.
+
 - **File > New Project** takes a package name and binary or library choice,
   then asks for its parent in the system folder picker. Enter in the name
   field chooses Binary. **Project > New Package** uses the same form with the

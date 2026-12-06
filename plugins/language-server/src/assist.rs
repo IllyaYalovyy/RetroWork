@@ -72,6 +72,13 @@ impl Action {
         }
     }
 
+    fn needs_editable_source(self) -> bool {
+        matches!(
+            self,
+            Self::Complete | Self::Rename | Self::CodeActions | Self::OrganizeImports
+        )
+    }
+
     fn method(self) -> &'static str {
         match self {
             Self::Complete => Completion::METHOD,
@@ -228,7 +235,7 @@ impl Spot {
         shell
             .document(self.document)?
             .provider
-            .session()
+            .analysis_session()
             .filter(|session| session.revision() == self.revision && session.path() == self.path)
     }
 }
@@ -328,6 +335,11 @@ impl Assist {
     /// Why assistance cannot be asked for now, for command availability.
     pub(crate) fn available(&self, shell: &Shell, action: Action) -> Result<(), String> {
         self.idle()?;
+        if action.needs_editable_source()
+            && active_session(shell).is_ok_and(|(_, session)| session.is_read_only())
+        {
+            return Err("Dependency source is read-only".into());
+        }
         available(&self.servers, shell, action.method())?;
         if action == Action::OrganizeImports {
             let (id, session) = active_session(shell).map_err(|error| error.to_string())?;
@@ -370,6 +382,9 @@ impl Assist {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let (spot, session) = Spot::active(cx.shell)?;
+        if action.needs_editable_source() && session.is_read_only() {
+            return Err(CommandError::failed("Dependency source is read-only"));
+        }
         if action != Action::Rename {
             return self.ask(action, spot, "", cx);
         }
@@ -1295,7 +1310,7 @@ impl ViewProvider for AssistView {
             roots,
             selected: shown.selected.clone(),
             empty_hint: "Use the Code menu on a source file. Double-click or press Enter on a completion or code action to apply it.".into(),
-            input: Some(InputModel {
+            input: shown.rename.is_some().then(|| InputModel {
                 revision: 0,
                 initial_text: String::new(),
                 placeholder: "New name for Rename Symbol, then press Enter".into(),

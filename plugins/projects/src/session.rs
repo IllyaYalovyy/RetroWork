@@ -71,7 +71,16 @@ impl SessionState for ProjectWorkspace {
                 root: current.project.root.clone(),
                 selected: (session.selected.as_deref())
                     .and_then(|node| node.split_once('/'))
-                    .map(|(_, local)| local.to_owned()),
+                    .map(|(_, local)| {
+                        // Dependency row indexes belong to the current graph.
+                        if packages::starts_collapsed(local)
+                            && let Some(unit) = packages::unit_for_node(local)
+                        {
+                            unit_node(unit)
+                        } else {
+                            local.to_owned()
+                        }
+                    }),
             })
             .collect();
         let mut active =

@@ -183,10 +183,12 @@ impl PlatformBuilder {
                         staged_services,
                         staged_registrations,
                         staged_resources,
+                        read_only_source_roots,
                         ..
                     } = cx;
                     services.register_module(manifest);
                     contributions.merge(staged);
+                    shell.protect_source_roots(read_only_source_roots);
                     for (type_id, service) in staged_services {
                         services.insert_erased(manifest.id.clone(), type_id, service);
                     }
@@ -1070,7 +1072,8 @@ impl Platform {
         let mut live = Vec::new();
         let mut omitted = std::collections::HashSet::new();
         for document in self.shell.documents() {
-            let Some(unsaved) = (document.provider.session()).and_then(|session| session.unsaved())
+            let Some(unsaved) =
+                (document.provider.analysis_session()).and_then(|session| session.unsaved())
             else {
                 continue;
             };
@@ -1424,6 +1427,13 @@ impl Platform {
     /// never replacing an existing entry. The draft is retired only once the
     /// write succeeds; any failure keeps it available for another try.
     pub fn save_draft_copy(&mut self, id: usize, path: PathBuf) {
+        if self
+            .shell
+            .is_read_only_source(&crate::document_file::identity(&path))
+        {
+            self.shell.set_status("Dependency source is read-only");
+            return;
+        }
         let Some(stored) = self.recovery.stored.get_mut(id) else {
             return;
         };
@@ -1743,9 +1753,15 @@ fn check_saved_resource(resource: &str) -> Result<(), CommandError> {
 fn advance(stored: &mut Stored, shell: &Shell, live: &[recovery::Live]) -> recovery::Fate {
     use recovery::Fate;
     if let Progress::Sent(sent, Some(id)) = &stored.progress {
-        let session = shell.document(*id).and_then(|doc| doc.provider.session());
-        if session.is_some_and(|session| session.accepted(sent)) {
-            stored.progress = Progress::Accepted(*id);
+        let session = shell
+            .document(*id)
+            .and_then(|doc| doc.provider.analysis_session());
+        if let Some(session) = session {
+            if session.accepted(sent) {
+                stored.progress = Progress::Accepted(*id);
+            } else if session.is_read_only() {
+                stored.progress = Progress::Refused("Dependency source is read-only".into());
+            }
         }
     }
     let Progress::Accepted(id) = stored.progress else {
@@ -1758,7 +1774,7 @@ fn advance(stored: &mut Stored, shell: &Shell, live: &[recovery::Live]) -> recov
         stored.progress = Progress::Resolved;
         return Fate::Resolved;
     };
-    match document.provider.session() {
+    match document.provider.analysis_session() {
         Some(session) if session.unsaved().is_none() => {
             stored.progress = Progress::Resolved;
             Fate::Resolved

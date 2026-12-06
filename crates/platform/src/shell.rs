@@ -336,6 +336,12 @@ pub struct Shell {
     resource_changes: BTreeMap<DocumentId, ResourceChange>,
     edit_files: Vec<(PathBuf, Option<FileIdentity>)>,
     edit_lease: Weak<()>,
+    /// Dependency checkouts and the open workspaces that analyze them.
+    dependency_workspaces: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// Managed source caches, including checkouts outside open projects.
+    read_only_source_roots: BTreeSet<PathBuf>,
+    /// When workspaces share a dependency, use the workspace of the last jump.
+    dependency_contexts: BTreeMap<PathBuf, PathBuf>,
     pub(crate) unresolved_edits: Vec<crate::workspace_recovery::Journal>,
     pub(crate) recovered_edits: Vec<crate::workspace_recovery::Pending>,
     pub(crate) edit_recovery: Option<crate::workspace_recovery::Location>,
@@ -372,6 +378,9 @@ impl Default for Shell {
             resource_changes: BTreeMap::new(),
             edit_files: Vec::new(),
             edit_lease: Weak::new(),
+            dependency_workspaces: BTreeMap::new(),
+            read_only_source_roots: BTreeSet::new(),
+            dependency_contexts: BTreeMap::new(),
             unresolved_edits: Vec::new(),
             recovered_edits: Vec::new(),
             edit_recovery: None,
@@ -396,6 +405,15 @@ impl Default for Shell {
             requests: VecDeque::new(),
         }
     }
+}
+
+/// Checks ownership against the current graph, including nested source roots.
+fn owns_dependency(sources: &BTreeMap<PathBuf, Vec<PathBuf>>, file: &Path, root: &Path) -> bool {
+    file.ancestors().any(|dir| {
+        sources
+            .get(dir)
+            .is_some_and(|owners| owners.iter().any(|owner| owner == root))
+    })
 }
 
 impl Shell {
@@ -489,6 +507,72 @@ impl Shell {
                             .get(&other.id)
                             .is_some_and(|change| change.matches_file(path, identity)))
             })
+    }
+
+    /// Replaces the source map when the set of open projects or packages changes.
+    pub fn set_dependency_workspaces(&mut self, sources: BTreeMap<PathBuf, Vec<PathBuf>>) {
+        self.dependency_workspaces = sources;
+        let workspaces = &self.dependency_workspaces;
+        self.dependency_contexts
+            .retain(|file, root| owns_dependency(workspaces, file, root));
+        self.reconcile_open_sources();
+    }
+
+    /// Registers read-only source roots independently of workspace analysis ownership.
+    pub fn protect_source_roots(&mut self, roots: impl IntoIterator<Item = PathBuf>) {
+        self.read_only_source_roots.extend(roots);
+        self.reconcile_open_sources();
+    }
+
+    /// Tests editability by canonical source path, including for unopened files.
+    pub fn is_read_only_source(&self, file: &Path) -> bool {
+        self.dependency_workspace(file).is_some() || self.is_cached_source(file)
+    }
+
+    /// Canonical cache roots registered at activation or during discovery.
+    pub fn read_only_source_roots(&self) -> impl Iterator<Item = &Path> {
+        self.read_only_source_roots.iter().map(PathBuf::as_path)
+    }
+
+    fn is_cached_source(&self, file: &Path) -> bool {
+        self.read_only_source_roots
+            .iter()
+            .any(|root| file.starts_with(root))
+    }
+
+    fn reconcile_open_sources(&self) {
+        for document in &self.documents {
+            if let Some(file) = document.backing_file()
+                && let Some(session) = document.provider.analysis_session()
+            {
+                session.set_dependency_read_only(self.is_read_only_source(file));
+            }
+        }
+    }
+
+    /// Selects the owning analysis workspace for a dependency reached from a result.
+    pub fn use_dependency_workspace(&mut self, file: &Path, root: &Path) {
+        if owns_dependency(&self.dependency_workspaces, file, root) {
+            // Only retain explicit choices for open tabs and the next requested tab.
+            let open = &self.documents;
+            self.dependency_contexts
+                .retain(|file, _| open.iter().any(|doc| doc.backing_file() == Some(file)));
+            self.dependency_contexts
+                .insert(file.to_owned(), root.to_owned());
+        }
+    }
+
+    /// Gets a workspace that owns a canonical dependency source path.
+    pub fn dependency_workspace(&self, file: &Path) -> Option<&Path> {
+        if let Some(root) = self.dependency_contexts.get(file) {
+            return Some(root);
+        }
+        file.ancestors().find_map(|dir| {
+            self.dependency_workspaces
+                .get(dir)?
+                .first()
+                .map(PathBuf::as_path)
+        })
     }
 
     /// Whether a pending Save As or workspace edit holds the file.

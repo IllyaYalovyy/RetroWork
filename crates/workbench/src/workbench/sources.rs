@@ -35,6 +35,7 @@ pub(super) struct SourceEditor {
     pub(super) input: Entity<EditorState>,
     /// Find, Replace and Go to Line.
     pub(super) bar: SearchBar,
+    read_only: bool,
     text: Arc<str>,
     language: Option<&'static str>,
     reveal: Option<Reveal>,
@@ -58,7 +59,7 @@ pub(super) fn report_session_selection(
     cursor: TextPoint,
 ) {
     if let Some(session) =
-        (platform.shell().document(id)).and_then(|document| document.provider.session())
+        (platform.shell().document(id)).and_then(|document| document.provider.analysis_session())
     {
         session.set_selection(cursor, state.selected_range());
     }
@@ -164,6 +165,7 @@ impl Workbench {
             SourceEditor {
                 input,
                 bar: SearchBar::new(id, window, cx),
+                read_only: false,
                 text: Arc::from(""),
                 language: None,
                 reveal: None,
@@ -204,7 +206,6 @@ impl Workbench {
                     |session| session.text().to_string(),
                 );
                 input.set_value(text, window, cx);
-                input.set_readonly(model.editing.is_none(), cx);
             });
             editor.text = model.text.clone();
             editor.brackets.cursor = None;
@@ -229,6 +230,13 @@ impl Workbench {
             .as_ref()
             .is_some_and(|session| session.edits_protected());
         let editable = model.editing.is_some() && !protected;
+        let read_only = !editable;
+        if editor.read_only != read_only {
+            editor.read_only = read_only;
+            editor
+                .input
+                .update(cx, |input, cx| input.set_readonly(read_only, cx));
+        }
         editor.bar.set_editable(editable);
         if let Some(session) = &model.editing {
             editor.show_replacement(session, window, cx);

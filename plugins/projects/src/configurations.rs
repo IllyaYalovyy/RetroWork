@@ -370,7 +370,7 @@ impl Set {
             check_environment(&run.environment)?;
             check_arguments(&run.arguments)?;
             match run.target(project) {
-                Some(target) if !crate::configured::launchable(target) => {
+                Some(target) if !crate::configured::launchable(project, &run.unit, target) => {
                     return Err(format!(
                         "{} {} cannot be launched; choose a binary, an example or a test",
                         target.kind.label(),

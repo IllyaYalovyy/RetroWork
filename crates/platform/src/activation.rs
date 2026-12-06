@@ -7,7 +7,7 @@
 use std::{
     any::{Any, TypeId},
     collections::BTreeSet,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -72,6 +72,7 @@ pub struct ActivationContext<'a> {
     pub(crate) staged_services: Vec<(TypeId, Rc<dyn Any>)>,
     pub(crate) staged_registrations: Vec<Box<dyn FnOnce() -> Rc<dyn ModuleResource>>>,
     pub(crate) staged_resources: Vec<Rc<dyn ModuleResource>>,
+    pub(crate) read_only_source_roots: BTreeSet<PathBuf>,
     registration_keys: BTreeSet<(ModuleId, String)>,
 }
 
@@ -89,6 +90,7 @@ impl<'a> ActivationContext<'a> {
             staged_services: Vec::new(),
             staged_registrations: Vec::new(),
             staged_resources: Vec::new(),
+            read_only_source_roots: BTreeSet::new(),
             registration_keys: BTreeSet::new(),
         }
     }
@@ -137,6 +139,12 @@ impl<'a> ActivationContext<'a> {
     /// Owns a resource and stops it if activation fails or the platform shuts down.
     pub fn manage(&mut self, resource: Rc<dyn ModuleResource>) {
         self.staged_resources.push(resource);
+    }
+
+    /// Protects canonical source directories once this module activates successfully.
+    /// The protection is in place before any documents are restored.
+    pub fn protect_source_roots(&mut self, roots: impl IntoIterator<Item = PathBuf>) {
+        self.read_only_source_roots.extend(roots);
     }
 
     fn check_owner(&self, owner: &ModuleId) -> Result<(), ActivationError> {

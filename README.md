@@ -227,7 +227,7 @@ in a project, and is local to this machine. A start interrupted by a crash
 brings back the last saved session, and unsaved text is offered separately
 for restoring into the same tabs.
 
-Select a package or target under *Build Targets*,
+Select a package or target under *Workspace Packages* for Cargo or *Build Targets* for Ninja,
 then Build (`F11`), Run (`F6`), Test (`Alt+F6`) or Stop (`Ctrl+F2`) from the
 Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
@@ -577,11 +577,31 @@ Regular UTF-8 files within the server's workspace are eligible for disk edits. I
 files, generated output, directory operations and actions that require a
 separate server command are outside this workflow.
 
-For Cargo, project discovery runs `cargo metadata --no-deps` to read the
-manifests. Build,
-Run and Test run Cargo in the project, which compiles it and executes its
-build scripts and procedural macros, and Run and Test also execute the
-program and its tests. Use those actions only on projects you trust.
+Cargo discovery runs in the background. *Workspace Packages* marks default
+members and shows libraries, binaries, tests, examples, benchmarks and build
+scripts by package and kind. Build and Test select an individual Cargo target
+where Cargo supports it. Run selects an executable binary or example. Build
+scripts run when Cargo builds their package.
+
+Expand a package's *Dependencies* row to see normal, dev and build dependencies
+with their version, source and features. Expand a dependency to follow its
+transitive dependencies, or open its source from the tree. **More dependencies**
+continues a long or deep list on a new page. Go to Definition,
+Show Documentation and Find References work in read-only dependency tabs using
+the owning workspace's rust-analyzer. Shared files elsewhere in a Git checkout
+use that same analyzer. If a local dependency becomes a workspace member,
+reload restores editing in its open tab when the file is writable.
+File Finder searches project files and excludes dependency checkouts by
+default. **Tools > Include Dependency Sources**
+adds them to the search until you turn the option off.
+Clean dependency tabs update when the file changes on disk.
+
+Cargo reads a locked graph from the local cache. Project Health reports a missing
+lockfile or unavailable dependency. The target tree and declared requirements
+remain available, with Reload Project to retry after preparing the lockfile or
+cache. Discovery uses Cargo's default feature selection across platforms.
+Build, Run and Test can compile and execute build scripts and procedural macros.
+Use those actions only on projects you trust.
 
 For Ninja, opening runs `ninja -t targets all`. Build uses Ninja's defaults
 or the selected target. Run and Test are enabled when `build.ninja` declares

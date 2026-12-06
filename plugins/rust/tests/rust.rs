@@ -3625,6 +3625,9 @@ while True:
     assert_eq!(table.summary, "More frames omitted");
     send(&mut platform, &stack, ViewEvent::RowSelect(2));
     send(&mut platform, &stack, ViewEvent::RowSelect(1));
+    settle(&mut platform, "the selected frame's source loads", |p| {
+        active(p).1.is_some()
+    });
 
     debug_command(&mut platform, "rust.breakpoint");
     debug_command(&mut platform, "rust.debug.breakpoint-options");

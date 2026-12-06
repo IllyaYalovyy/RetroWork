@@ -125,10 +125,12 @@ pub(crate) fn excluded(name: &OsStr) -> bool {
 
 /// A walk over `root` that never leaves it or follows links. Global git
 /// configuration is not read, so the same files are hidden on every machine.
-fn walker(root: &Path, max_depth: usize) -> ignore::Walk {
-    walk_builder(root)
+fn walker(start: &Path, max_depth: usize, excluded_roots: Vec<PathBuf>) -> ignore::Walk {
+    walk_builder(start)
         .max_depth(Some(max_depth))
-        .filter_entry(|entry| !excluded(entry.file_name()))
+        .filter_entry(move |entry| {
+            !excluded(entry.file_name()) && !excluded_roots.iter().any(|root| root == entry.path())
+        })
         .build()
 }
 
@@ -148,12 +150,17 @@ pub(crate) fn walk_builder(root: &Path) -> WalkBuilder {
 /// installs cannot miss a file created during the walk.
 fn walk(
     root: &Path,
+    dependencies: &[PathBuf],
     limit: usize,
     cancelled: &dyn Fn() -> bool,
     on_directory: &mut dyn FnMut(&Path),
 ) -> Found {
     collect(
-        walker(root, MAX_DEPTH),
+        walker(
+            root,
+            MAX_DEPTH,
+            dependencies.iter().map(|dir| root.join(dir)).collect(),
+        ),
         root,
         0,
         limit,
@@ -168,6 +175,7 @@ fn walk(
 fn walk_path(
     root: &Path,
     target: &Path,
+    dependencies: &[PathBuf],
     limit: usize,
     cancelled: &dyn Fn() -> bool,
     on_directory: &mut dyn FnMut(&Path),
@@ -175,9 +183,11 @@ fn walk_path(
     let Ok(metadata) = target.symlink_metadata() else {
         return Found::default();
     };
-    let depth = target
-        .strip_prefix(root)
-        .map_or(0, |relative| relative.components().count());
+    let relative = target.strip_prefix(root).unwrap_or(target);
+    if dependencies.iter().any(|dir| relative.starts_with(dir)) {
+        return Found::default();
+    }
+    let depth = relative.components().count();
     if depth > MAX_DEPTH {
         return Found {
             truncated: true,
@@ -188,7 +198,11 @@ fn walk_path(
         return Found::default();
     }
     collect(
-        walker(target, MAX_DEPTH - depth),
+        walker(
+            target,
+            MAX_DEPTH - depth,
+            dependencies.iter().map(|dir| root.join(dir)).collect(),
+        ),
         root,
         depth,
         limit,
@@ -676,7 +690,10 @@ impl Catalog {
         include_generated: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> bool {
-        let staying = |tree: &&Tree| projects.iter().any(|p| p.root == tree.project.root);
+        let same_walk = |tree: &Tree, project: &OpenProject| {
+            tree.project.root == project.root && tree.project.dependencies == project.dependencies
+        };
+        let staying = |tree: &&Tree| projects.iter().any(|project| same_walk(tree, project));
         let kept = used(self.trees.iter().filter(staying));
         let mut fresh: Vec<Tree> = Vec::new();
         for project in projects {
@@ -684,7 +701,7 @@ impl Catalog {
                 .trees
                 .iter()
                 .chain(&fresh)
-                .all(|tree| tree.project.root != project.root)
+                .all(|tree| !same_walk(tree, project))
             {
                 let (files, bytes) = used(&fresh);
                 let already = (kept.0 + files, kept.1 + bytes);
@@ -705,8 +722,7 @@ impl Catalog {
             if ordered.iter().any(|tree| tree.project.root == project.root) {
                 continue;
             }
-            let mut tree = if let Some(at) = old.iter().position(|t| t.project.root == project.root)
-            {
+            let mut tree = if let Some(at) = old.iter().position(|tree| same_walk(tree, project)) {
                 old.swap_remove(at)
             } else {
                 let at = fresh.iter().position(|t| t.project.root == project.root);
@@ -803,9 +819,13 @@ impl Catalog {
         for directory in sources.directories() {
             self.watches.watch(directory);
         }
-        let found = walk(&root, self.limits.entries, cancelled, &mut |directory| {
-            self.watches.watch(directory)
-        });
+        let found = walk(
+            &root,
+            &project.dependencies,
+            self.limits.entries,
+            cancelled,
+            &mut |directory| self.watches.watch(directory),
+        );
         if found.cancelled {
             self.watches.unregister(&root);
             for directory in found.directories.iter().chain(sources.directories()) {
@@ -835,12 +855,18 @@ impl Catalog {
         }
         let mut watched = Vec::new();
         let tree = &self.trees[position];
-        let found = walk(&root, self.limits.entries, cancelled, &mut |directory| {
-            if !tree.directories.contains(directory) {
-                self.watches.watch(directory);
-                watched.push(directory.to_owned());
-            }
-        });
+        let found = walk(
+            &root,
+            &tree.project.dependencies,
+            self.limits.entries,
+            cancelled,
+            &mut |directory| {
+                if !tree.directories.contains(directory) {
+                    self.watches.watch(directory);
+                    watched.push(directory.to_owned());
+                }
+            },
+        );
         if found.cancelled {
             let new_sources = sources.directories().filter(|_| moved);
             for directory in watched.iter().chain(new_sources) {
@@ -885,17 +911,24 @@ impl Catalog {
         let mut watched = Vec::new();
         let mut full = false;
         let tree = &self.trees[position];
-        let found = walk_path(&root, &target, limit, cancelled, &mut |directory| {
-            if tree.directories.contains(directory) {
-                return;
-            }
-            if tree.directories.len() + watched.len() >= limit {
-                full = true;
-                return;
-            }
-            self.watches.watch(directory);
-            watched.push(directory.to_owned());
-        });
+        let found = walk_path(
+            &root,
+            &target,
+            &tree.project.dependencies,
+            limit,
+            cancelled,
+            &mut |directory| {
+                if tree.directories.contains(directory) {
+                    return;
+                }
+                if tree.directories.len() + watched.len() >= limit {
+                    full = true;
+                    return;
+                }
+                self.watches.watch(directory);
+                watched.push(directory.to_owned());
+            },
+        );
         if found.cancelled {
             for directory in &watched {
                 self.watches.unwatch(directory);
@@ -967,11 +1000,11 @@ mod tests {
     }
 
     fn scan(root: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Found {
-        walk(root, limit, cancelled, &mut |_| {})
+        walk(root, &[], limit, cancelled, &mut |_| {})
     }
 
     fn scan_path(root: &Path, target: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Found {
-        walk_path(root, target, limit, cancelled, &mut |_| {})
+        walk_path(root, target, &[], limit, cancelled, &mut |_| {})
     }
 
     fn candidate(root: &Path, relative: &str) -> Candidate {
@@ -1064,6 +1097,7 @@ mod tests {
     #[test]
     fn admission_respects_the_bounds() {
         let project = OpenProject {
+            dependencies: Vec::new(),
             name: "a".into(),
             root: "/".into(),
             generated: vec![],
@@ -1127,6 +1161,7 @@ mod tests {
 
     fn open(root: &Path, name: &str) -> OpenProject {
         OpenProject {
+            dependencies: Vec::new(),
             name: name.into(),
             root: root.canonicalize().unwrap(),
             generated: Vec::new(),

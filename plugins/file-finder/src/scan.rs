@@ -532,6 +532,7 @@ mod tests {
             options,
             projects: vec![ProjectScan {
                 project: OpenProject {
+                    dependencies: Vec::new(),
                     name: "project".into(),
                     root: root.into(),
                     generated: vec!["generated".into()],
@@ -695,6 +696,7 @@ mod tests {
             last: None,
         };
         let project = OpenProject {
+            dependencies: Vec::new(),
             name: "project".into(),
             root: root.into(),
             generated: vec![],
@@ -715,6 +717,7 @@ mod tests {
     fn pending_matches_stream_during_a_run_of_nonmatching_files() {
         let root = PathBuf::from("/project");
         let project = OpenProject {
+            dependencies: Vec::new(),
             name: "project".into(),
             root: root.clone(),
             generated: vec![],

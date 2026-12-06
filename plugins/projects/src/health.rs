@@ -138,6 +138,18 @@ impl HealthView {
                 continue;
             };
             let project = &current.project;
+            if let Some(reason) = project
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.warning.as_ref())
+            {
+                entries.push(Entry {
+                    id: format!("dependencies-{}", session.id),
+                    title: format!("{} · Dependencies: {reason}", project.name),
+                    action: "Reload Project".into(),
+                    recovery: Recovery::Reload(session.id),
+                });
+            }
             if let Some(reason) = &session.refresh.error {
                 entries.push(Entry {
                     id: format!("reload-{}", session.id),

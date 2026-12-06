@@ -447,6 +447,11 @@ pub trait ViewProvider {
         None
     }
 
+    /// Supplies the source and cursor for analysis, including read-only sources.
+    fn analysis_session(&self) -> Option<crate::document_session::DocumentSession> {
+        self.session()
+    }
+
     /// The identity captured at open or from the latest disk update. This must not perform I/O.
     fn file_identity(&self) -> Option<crate::document_file::FileIdentity> {
         self.session().and_then(|session| session.file_identity())

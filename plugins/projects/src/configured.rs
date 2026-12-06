@@ -416,10 +416,11 @@ impl ProjectWorkspace {
             return Err(format!("{} has no build configurations", project.name));
         }
         if kind == Kind::Run
-            && !project
-                .units
-                .iter()
-                .any(|unit| unit.targets.iter().any(launchable))
+            && !project.units.iter().any(|unit| {
+                unit.targets
+                    .iter()
+                    .any(|target| launchable(project, &unit.id, target))
+            })
         {
             return Err(format!("{} has nothing to launch", project.name));
         }
@@ -485,6 +486,7 @@ impl ProjectWorkspace {
 
     /// Tells every observer that configurations may have changed.
     pub(crate) fn configurations_changed(&self, cx: &mut CommandContext<'_>) {
+        self.update_dependency_workspaces(cx);
         self.follow_project_settings(cx);
         for observer in self.observers.values() {
             observer(cx);
@@ -502,9 +504,13 @@ impl ProjectWorkspace {
 }
 
 /// Whether a run configuration can launch `target`.
-pub(crate) fn launchable(target: &Target) -> bool {
+pub(crate) fn launchable(project: &Project, unit: &str, target: &Target) -> bool {
     matches!(
         target.kind,
         TargetKind::Binary | TargetKind::Example | TargetKind::Test
-    )
+    ) && !project.workspace.as_ref().is_some_and(|workspace| {
+        workspace
+            .non_executable_examples
+            .contains(&(unit.into(), target.id.clone()))
+    })
 }

@@ -454,6 +454,7 @@ mod tests {
 
     fn project(path: &Path, name: &str) -> OpenProject {
         OpenProject {
+            dependencies: Vec::new(),
             name: name.into(),
             root: path.into(),
             generated: vec!["generated".into()],

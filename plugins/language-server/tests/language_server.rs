@@ -2628,6 +2628,71 @@ fn go_to_definition_opens_the_place_in_another_project() {
 }
 
 #[test]
+fn a_definition_in_a_shared_checkout_module_uses_the_owning_server() {
+    let project = Project::new();
+    let checkout = project.directory.path().join("git/checkouts/vendor/commit");
+    let package = checkout.join("package/lib.fake");
+    let shared = checkout.join("shared/detail.fake");
+    for file in [&package, &shared] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "greet\n").unwrap();
+    }
+    let flags = answering(&project, &json!({}));
+    let mut platform = platform_with_flags(&project, &flags);
+    platform
+        .shell_mut()
+        .set_dependency_workspaces([(checkout, vec![project.root()])].into());
+    open_ready(&mut platform, &project);
+    for path in [&package, &shared] {
+        answering(
+            &project,
+            &json!({ "textDocument/definition": { "uri": uri_of(path), "range": range(0, 0) } }),
+        );
+        execute(&mut platform, COMMAND_DEFINITION);
+        settle(
+            &mut platform,
+            "the read-only definition opens on the owning server",
+            |p| {
+                let document = p.shell().active_document().unwrap();
+                document.backing_file() == Some(path.as_path())
+                    && document
+                        .provider
+                        .analysis_session()
+                        .is_some_and(|session| session.is_read_only())
+                    && servers(p).servers().iter().any(|server| {
+                        server.root == project.root()
+                            && server.documents == p.shell().documents().len()
+                    })
+            },
+        );
+    }
+    answering(
+        &project,
+        &json!({
+            "textDocument/hover": { "contents": "Documentation for the shared module" },
+            "textDocument/references": [{ "uri": project.uri("main.fake"), "range": range(0, 0) }],
+        }),
+    );
+    run_until(
+        &mut platform,
+        COMMAND_DOCUMENTATION,
+        "Documentation for `greet`",
+    );
+    assert!(
+        assistance(&platform)
+            .iter()
+            .any(|row| row.contains("Documentation for the shared module"))
+    );
+    run_until(&mut platform, COMMAND_REFERENCES, "1 reference");
+    for method in ["textDocument/hover", "textDocument/references"] {
+        assert_eq!(
+            project.received_of(method)[0]["params"]["textDocument"]["uri"],
+            uri_of(&shared)
+        );
+    }
+}
+
+#[test]
 fn references_and_symbols_are_listed_and_outdated_ones_do_not_open() {
     let project = Project::new();
     let other = other_project(&project);

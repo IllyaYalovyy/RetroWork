@@ -126,6 +126,58 @@ fn has_row(table: &TableModel, part: &str) -> bool {
 }
 
 #[test]
+fn registered_caches_inside_a_project_are_hidden_without_a_dependency_graph() {
+    use retrowork_platform::{ActivationContext, ActivationError, Module, ModuleManifest};
+
+    struct Caches(std::path::PathBuf);
+    impl Module for Caches {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.caches", "Test caches", "0.1.0".parse().unwrap())
+        }
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.protect_source_roots([self.0.join("registry/src"), self.0.join("git/checkouts")]);
+            Ok(())
+        }
+    }
+
+    let root = project("alpha");
+    let directory = root.path().canonicalize().unwrap();
+    write(&directory, "src/main.rs");
+    write(&directory, "cache/registry/src/library/lib.rs");
+    write(&directory, "cache/git/checkouts/library/lib.rs");
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(FileFinderModule)
+        .module(Caches(directory.join("cache")))
+        .build();
+    open_project(&mut platform, &directory);
+    let document = finder(&mut platform);
+    let table = until(&mut platform, document, |t| has_row(t, "main.rs"));
+    assert_eq!(table.rows.len(), 1);
+}
+
+#[test]
+fn registering_a_cache_removes_it_from_an_existing_search() {
+    let root = project("alpha");
+    let directory = root.path().canonicalize().unwrap();
+    write(&directory, "src/main.rs");
+    write(&directory, "cache/git/checkouts/library/lib.rs");
+    let mut platform = platform();
+    open_project(&mut platform, &directory);
+    let document = finder(&mut platform);
+    until(&mut platform, document, |t| has_row(t, "library/lib.rs"));
+
+    platform
+        .shell_mut()
+        .protect_source_roots([directory.join("cache/git/checkouts")]);
+    let table = until(&mut platform, document, |t| {
+        has_row(t, "main.rs") && t.rows.len() == 1
+    });
+    assert!(!has_row(&table, "library/lib.rs"));
+}
+
+#[test]
 fn equal_names_keep_their_project_and_fuzzy_queries_match_paths() {
     let (alpha, beta) = (project("alpha"), project("beta"));
     write(alpha.path(), "src/ProjectWorkspace.rs");

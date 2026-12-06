@@ -859,6 +859,19 @@ impl Session {
                         .append(format!("Removed package {}", unit.name), Tone::Warning);
                 }
             }
+            if current.project.workspace != model.project.workspace {
+                self.collapsed.retain(|id| !packages::starts_collapsed(id));
+                self.dependency_page = None;
+                if self
+                    .selected
+                    .as_deref()
+                    .and_then(|id| id.split_once('/'))
+                    .is_some_and(|(_, local)| packages::starts_collapsed(local))
+                {
+                    self.selected = Some(format!("p{}/project", self.id));
+                    self.scope = Scope::Project;
+                }
+            }
             current.project = Arc::new(model.project);
         }
         self.refresh.published += 1;
@@ -935,7 +948,9 @@ impl Session {
                 .selected
                 .as_deref()
                 .and_then(|id| id.split_once('/'))
-                .is_none_or(|(_, id)| id == PROJECT_NODE || self.navigation.contains(id)),
+                .is_none_or(|(_, id)| {
+                    id == PROJECT_NODE || id == "targets" || self.navigation.contains(id)
+                }),
             scope => project.contains_scope(scope),
         };
         if !exists {
@@ -1316,6 +1331,7 @@ impl ProjectWorkspace {
             self.run_refresh(id, TREE, cx);
         }
         if analysis {
+            self.update_dependency_workspaces(cx);
             self.project_refreshed(&previous, &project, cx);
         }
     }
@@ -1431,6 +1447,7 @@ mod tests {
 
         fn parse_discovery(&self, directory: &Path, _: &task::Captured) -> Result<Project, String> {
             Ok(Project {
+                workspace: None,
                 name: "Catch-up".into(),
                 provider: self.id().into(),
                 root: directory.to_owned(),

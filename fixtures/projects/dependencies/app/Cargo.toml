@@ -5,3 +5,9 @@ edition = "2021"
 default-run = "workspace-app"
 [dependencies]
 support = { path = "../support" }
+
+[dev-dependencies]
+support = { path = "../support" }
+
+[build-dependencies]
+support = { path = "../support" }

@@ -420,6 +420,22 @@ code; builds of projects with dependencies may need the network, and Build,
 Run and Test execute project code (build scripts, procedural macros, the
 program, its tests).
 
+## Typed Cargo workspace metadata
+
+Use `cargo_metadata` 0.23.1 (MIT) for Cargo's workspace and dependency
+graph. It models target kinds, default member IDs, renamed and conditional
+edges, and resolved features. The previous workspace parser read fields
+from untyped JSON and would need a separate implementation of the graph
+schema. Keep the existing platform task runner for timeouts, cancellation,
+toolchain selection and output limits. The library adds `camino` and
+`cargo-platform` (both MIT or Apache-2.0) transitively for paths and
+platform conditions. No external tool is added.
+
+Use the existing Cargo executable to resolve offline with a lockfile. This
+keeps discovery independent of network availability and leaves the lockfile
+under the user's control. File Finder and workspace edits use the discovered
+source roots without walking the registry or Git caches.
+
 ## Settings
 
 Status: implemented, 2026-11-22.

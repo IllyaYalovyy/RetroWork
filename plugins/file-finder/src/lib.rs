@@ -62,6 +62,9 @@ pub const COMMAND_REFRESH: &str = "finder.refresh";
 /// Shows or hides files that projects declare as generated.
 pub const COMMAND_GENERATED: &str = "finder.generated";
 
+/// Shows or hides dependency source directories in Find File.
+pub const COMMAND_DEPENDENCIES: &str = "finder.dependencies";
+
 /// Each command with its Tools menu item, title and key.
 const COMMANDS: [(&str, &str, &str, &str); 6] = [
     (COMMAND_FIND, "find-file", "Find File", "ctrl-p"),
@@ -142,6 +145,23 @@ impl Module for FileFinderModule {
             cx.key_binding(key, command.clone(), None)?;
             cx.menu_item(MenuId::literal(MENU_TOOLS), item, title, command, None, 10)?;
         }
+        let dependencies = CommandId::literal(COMMAND_DEPENDENCIES);
+        cx.command(
+            dependencies.clone(),
+            "Include Dependency Sources",
+            move |cx| {
+                search.toggle_dependencies(cx);
+                Ok(())
+            },
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_TOOLS),
+            "include-dependency-sources",
+            "Include Dependency Sources",
+            dependencies,
+            None,
+            11,
+        )?;
         Ok(())
     }
 }
@@ -151,6 +171,7 @@ struct State {
     /// Started with the first Find File document.
     finder: Option<Finder>,
     include_generated: bool,
+    include_dependencies: bool,
     query: String,
     results: Arc<Results>,
     /// The listed files: the first results, as many as the limit allows.
@@ -215,26 +236,72 @@ impl Search {
         } else {
             "Generated sources are hidden from file search"
         });
-        self.sync(&state);
+        self.sync(&state, cx.shell);
         Ok(())
     }
 
-    /// Gives the worker the projects that are open now and returns how many there are.
-    fn sync(&self, state: &State) -> usize {
-        let projects = self.0.workspace.open_projects();
+    fn toggle_dependencies(&self, cx: &mut CommandContext<'_>) {
+        let mut state = self.0.state.borrow_mut();
+        state.include_dependencies = !state.include_dependencies;
+        cx.shell.set_status(if state.include_dependencies {
+            "Dependency sources are included in file search"
+        } else {
+            "Dependency sources are hidden from file search"
+        });
+        self.sync(&state, cx.shell);
+    }
+
+    /// Ordinary walks exclude caches even before Cargo resolves a graph.
+    fn project_walks(&self, shell: &Shell) -> (usize, Vec<retrowork_projects::OpenProject>) {
+        let mut projects = self.0.workspace.open_projects();
         let count = projects.len();
+        projects.retain_mut(|project| {
+            if shell
+                .read_only_source_roots()
+                .any(|cache| project.root.starts_with(cache))
+            {
+                return false;
+            }
+            project
+                .dependencies
+                .extend(shell.read_only_source_roots().filter_map(|cache| {
+                    cache
+                        .strip_prefix(&project.root)
+                        .ok()
+                        .map(std::path::Path::to_owned)
+                }));
+            true
+        });
+        (count, projects)
+    }
+
+    /// Gives the worker the projects that are open now and returns how many there are.
+    fn sync(&self, state: &State, shell: &Shell) -> usize {
+        let (count, mut projects) = self.project_walks(shell);
         if let Some(finder) = &state.finder {
+            if state.include_dependencies {
+                projects.extend(self.0.workspace.dependency_projects());
+            }
             finder.set_projects(projects, state.include_generated);
         }
         count
     }
 
-    fn is_open(&self, candidate: &Candidate) -> bool {
-        self.0
-            .workspace
-            .open_projects()
-            .iter()
-            .any(|project| *project.root == *candidate.root)
+    fn is_open(&self, candidate: &Candidate, include_dependencies: bool, shell: &Shell) -> bool {
+        let (_, projects) = self.project_walks(shell);
+        projects.iter().any(|project| {
+            *project.root == *candidate.root
+                && !project
+                    .dependencies
+                    .iter()
+                    .any(|root| candidate.relative.starts_with(root))
+        }) || (include_dependencies
+            && self
+                .0
+                .workspace
+                .dependency_projects()
+                .iter()
+                .any(|project| *project.root == *candidate.root))
     }
 
     /// Opens the selected match. The file is checked on a worker thread, and
@@ -255,7 +322,7 @@ impl Search {
                 .finder
                 .as_ref()
                 .is_some_and(|finder| finder.contains(&candidate));
-            if !current || !self.is_open(&candidate) {
+            if !current || !self.is_open(&candidate, state.include_dependencies, cx.shell) {
                 return Err(CommandError::failed("Search results changed; select again"));
             }
             state.opening = true;
@@ -289,9 +356,13 @@ impl Search {
         path: Result<std::path::PathBuf, String>,
         cx: &mut CommandContext<'_>,
     ) {
-        self.0.state.borrow_mut().opening = false;
+        let included = {
+            let mut state = self.0.state.borrow_mut();
+            state.opening = false;
+            state.include_dependencies
+        };
         match path {
-            Ok(path) if self.is_open(candidate) => {
+            Ok(path) if self.is_open(candidate, included, cx.shell) => {
                 retrowork_editor::open_source(cx.shell, &path, TextPoint::default());
             }
             Ok(_) => cx.shell.set_status(format!(
@@ -323,7 +394,7 @@ impl DocumentFactory for Search {
             .map_err(|error| CommandError::failed(format!("Cannot start file search: {error}")))?;
             state.finder = Some(finder);
         }
-        self.sync(&state);
+        self.sync(&state, cx.shell);
         Ok(OpenedDocument {
             title: "Find File".into(),
             provider: Rc::new(self.clone()),
@@ -351,7 +422,13 @@ fn row(file: &Candidate) -> TableRow {
     }
 }
 
-fn summary(results: &Results, shown: usize, projects: usize, include_generated: bool) -> String {
+fn summary(
+    results: &Results,
+    shown: usize,
+    projects: usize,
+    include_generated: bool,
+    include_dependencies: bool,
+) -> String {
     if results.busy {
         return "Updating…".into();
     }
@@ -366,6 +443,9 @@ fn summary(results: &Results, shown: usize, projects: usize, include_generated: 
             "excluded"
         },
     );
+    if include_dependencies {
+        text.push_str(" | dependencies included");
+    }
     if (shown as u32) < results.matched {
         text.push_str(&format!(" | first {shown} shown"));
     }
@@ -380,9 +460,9 @@ fn summary(results: &Results, shown: usize, projects: usize, include_generated: 
 }
 
 impl ViewProvider for Search {
-    fn content(&self, _: &Shell) -> ViewContent {
+    fn content(&self, shell: &Shell) -> ViewContent {
         let mut state = self.0.state.borrow_mut();
-        let projects = self.sync(&state);
+        let projects = self.sync(&state, shell);
         let results = state.finder.as_ref().map(Finder::poll).unwrap_or_default();
         let limit = self.0.limit.get();
         let changed = !Arc::ptr_eq(&results, &state.results);
@@ -423,6 +503,7 @@ impl ViewProvider for Search {
                 state.rows.len(),
                 projects,
                 state.include_generated,
+                state.include_dependencies,
             ),
         })
     }

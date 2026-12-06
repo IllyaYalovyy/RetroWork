@@ -8,7 +8,7 @@
 
 use std::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
 };
 
@@ -28,6 +28,48 @@ pub struct Project {
     /// Directory paths in diagnostics are relative to.
     pub root: PathBuf,
     pub units: Vec<Unit>,
+    /// Extra workspace information when the provider reports package dependencies.
+    pub workspace: Option<WorkspaceDetails>,
+}
+
+/// Package membership and dependency information from the build tool.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceDetails {
+    /// Units selected by default for workspace actions.
+    pub default_members: BTreeSet<String>,
+    /// Immediate dependencies of each workspace unit.
+    pub members: BTreeMap<String, Vec<PackageDependency>>,
+    /// Immediate dependencies of packages in the resolved graph, by opaque ID.
+    pub graph: BTreeMap<String, Vec<PackageDependency>>,
+    /// Canonical directories and package names outside workspace membership.
+    pub source_roots: BTreeMap<PathBuf, String>,
+    /// Canonical dependency caches, known even without a resolved graph.
+    pub cache_roots: BTreeSet<PathBuf>,
+    /// Canonical library files reached through links outside a dependency directory.
+    pub linked_sources: BTreeSet<PathBuf>,
+    /// Cargo may report library examples, which cannot be run as executables.
+    pub non_executable_examples: BTreeSet<(String, String)>,
+    /// Why only declared dependencies are available.
+    pub warning: Option<String>,
+}
+
+/// One edge in the package dependency graph.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PackageDependency {
+    /// Declared alias or package name.
+    pub name: String,
+    /// The resolved version, or the declared requirement when resolution failed.
+    pub version: String,
+    /// Source kind and location.
+    pub source: String,
+    /// Resolved or requested features.
+    pub features: Vec<String>,
+    /// Normal, dev or build, with a platform condition when present.
+    pub kind: String,
+    /// Resolved package identity. Unresolved declarations cannot be expanded.
+    pub package: Option<String>,
+    /// Main library source, when Cargo has a local copy.
+    pub file: Option<PathBuf>,
 }
 
 impl Project {
@@ -344,6 +386,15 @@ pub trait ProjectProvider: Send + Sync {
         Ok(self.discovery(directory))
     }
 
+    /// Adds optional details on the discovery worker using the selected tool.
+    fn enrich_discovery(
+        &self,
+        _project: &mut Project,
+        _invocation: ProcessSpec,
+        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) {
+    }
+
     /// Adds diagnostic lines when opening a project fails during discovery.
     fn describe_discovery_failure(
         &self,
@@ -502,6 +553,7 @@ mod tests {
             features: Vec::new(),
         };
         let mut project = Project {
+            workspace: None,
             provider: "custom".into(),
             name: "project".into(),
             root: "/work".into(),

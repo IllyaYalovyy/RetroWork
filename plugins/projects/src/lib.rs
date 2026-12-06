@@ -45,6 +45,7 @@ mod launch_save;
 pub mod model;
 mod module_tests;
 mod navigation;
+mod packages;
 mod refresh;
 mod registry;
 mod session;
@@ -257,6 +258,7 @@ struct Session {
     current: Option<ProjectSession>,
     /// Ids of collapsed tree folders.
     collapsed: BTreeSet<String>,
+    dependency_page: Option<packages::Page>,
     selected: Option<String>,
     rename_selection: Option<RenameSelection>,
     scope: Scope,
@@ -336,6 +338,7 @@ impl Default for Session {
             id: 0,
             current: None,
             collapsed: BTreeSet::new(),
+            dependency_page: None,
             selected: None,
             rename_selection: None,
             scope: Scope::Project,
@@ -369,6 +372,8 @@ pub struct OpenProject {
     pub root: PathBuf,
     /// Paths relative to `root` that the project declares as generated.
     pub generated: Vec<PathBuf>,
+    /// Nested directories belonging to dependencies outside the workspace.
+    pub dependencies: Vec<PathBuf>,
 }
 
 /// Observes changes of the build configuration in effect.
@@ -567,8 +572,75 @@ impl ProjectWorkspace {
                 name: current.project.name.clone(),
                 root: current.project.root.clone(),
                 generated: session.navigation.generated.clone(),
+                dependencies: current
+                    .project
+                    .workspace
+                    .iter()
+                    .flat_map(|workspace| {
+                        workspace
+                            .source_roots
+                            .keys()
+                            .chain(&workspace.linked_sources)
+                    })
+                    .filter_map(|source| {
+                        source
+                            .strip_prefix(&current.project.root)
+                            .ok()
+                            .map(Path::to_owned)
+                    })
+                    .collect(),
             })
             .collect()
+    }
+
+    /// Dependency directories that File Finder can search on explicit request.
+    pub fn dependency_projects(&self) -> Vec<OpenProject> {
+        let state = self.state.borrow();
+        let mut sources = BTreeMap::new();
+        for session in std::iter::once(&state.active).chain(state.others.values()) {
+            if let Some(workspace) = session
+                .current
+                .as_ref()
+                .and_then(|current| current.project.workspace.as_ref())
+            {
+                sources.extend(workspace.source_roots.iter());
+            }
+        }
+        sources
+            .into_iter()
+            .map(|(root, name)| OpenProject {
+                root: root.clone(),
+                name: format!("{name} (dependency)"),
+                generated: Vec::new(),
+                dependencies: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Publishes read-only source ownership with the project models.
+    fn update_dependency_workspaces(&self, cx: &mut CommandContext<'_>) {
+        let state = self.state.borrow();
+        let mut sources = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+        let mut caches = BTreeSet::new();
+        for session in std::iter::once(&state.active).chain(state.others.values()) {
+            if let Some(current) = &session.current
+                && let Some(workspace) = &current.project.workspace
+            {
+                caches.extend(workspace.cache_roots.iter().cloned());
+                for source in workspace
+                    .source_roots
+                    .keys()
+                    .chain(&workspace.linked_sources)
+                {
+                    sources
+                        .entry(source.clone())
+                        .or_default()
+                        .push(current.project.root.clone());
+                }
+            }
+        }
+        cx.shell.protect_source_roots(caches);
+        cx.shell.set_dependency_workspaces(sources);
     }
 
     /// Project-relative paths classified as libraries by the open project's provider or settings.
@@ -684,6 +756,10 @@ impl ProjectWorkspace {
             .project;
         let scope = if local == PROJECT_NODE || session.navigation.contains(local) {
             Some(Scope::Project)
+        } else if let Some(unit) = packages::unit_for_node(local) {
+            project.unit(unit).map(|unit| Scope::Unit(unit.id.clone()))
+        } else if local == "targets" {
+            Some(Scope::Project)
         } else if local.starts_with(UNIT_PREFIX) {
             project
                 .units
@@ -724,6 +800,10 @@ impl ProjectWorkspace {
             .as_ref()
             .ok_or("No project is open")?
             .project;
+        if let Some(path) = packages::dependency(project, local).and_then(|edge| edge.file.clone())
+        {
+            return Ok(path);
+        }
         session
             .navigation
             .leaf(local)
@@ -754,6 +834,9 @@ impl ProjectWorkspace {
     /// Prompts for a new name or renames the exact file captured by the prompt.
     fn rename_file(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let source = self.selected_file().map_err(CommandError::failed)?;
+        if cx.shell.is_read_only_source(&source) {
+            return Err(CommandError::failed("Dependency source is read-only"));
+        }
         if source.to_str().is_none() {
             return Err(CommandError::failed("Selected file path is not UTF-8"));
         }
@@ -804,6 +887,9 @@ impl ProjectWorkspace {
     /// Opens the item selected in Projects in the editor.
     fn open_selected(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let file = self.selected_source().map_err(CommandError::Failed)?;
+        if let Some(project) = self.project() {
+            cx.shell.use_dependency_workspace(&file, &project.root);
+        }
         retrowork_editor::open_source(cx.shell, &file, TextPoint::default());
         Ok(())
     }
@@ -1034,12 +1120,15 @@ impl Module for ProjectsModule {
             CommandDefinition::new(rename.clone(), "Rename File", move |cx| {
                 renamed.rename_file(cx)
             })
-            .available_when(|_, services, _| {
-                services
+            .available_when(|shell, services, _| {
+                let file = services
                     .get::<ProjectWorkspace>()
                     .ok_or("project service unavailable")?
-                    .selected_file()
-                    .map(drop)
+                    .selected_file()?;
+                if shell.is_read_only_source(&file) {
+                    return Err("Dependency source is read-only".into());
+                }
+                Ok(())
             }),
         )?;
         cx.context_menu_item(

@@ -881,6 +881,56 @@ fn clean_documents_follow_modification_and_atomic_replacement() {
 }
 
 #[test]
+fn dependency_tabs_refresh_clean_text_and_keep_protected_drafts() {
+    use retrowork_editor::COMMAND_SAVE;
+    use retrowork_platform::document_session::ExternalChange;
+
+    let directory = sources();
+    let root = directory.path().canonicalize().unwrap();
+    let path = root.join("tool.src");
+    let protect = |platform: &mut Platform| {
+        platform
+            .shell_mut()
+            .set_dependency_workspaces([(path.clone(), vec![root.clone()])].into());
+    };
+    let mut platform = platform();
+    protect(&mut platform);
+    let id = open_source(&mut platform, &path);
+    let document = platform.shell().document(id).unwrap();
+    let session = document.provider.analysis_session().unwrap();
+    assert!(session.is_read_only());
+    fs::write(&path, "changed externally").unwrap();
+    settle(&mut platform, "dependency refreshes from disk", |_| {
+        session.text() == "changed externally"
+    });
+    let Some(ViewContent::Source(model)) = platform.document_content(id) else {
+        panic!("source")
+    };
+    assert_eq!(&*model.text, "changed externally");
+    assert!(model.editing.is_none());
+    assert!(session.status().external.is_none());
+    assert!(execute(&mut platform, COMMAND_SAVE).is_err());
+
+    platform
+        .shell_mut()
+        .set_dependency_workspaces(Default::default());
+    replace_text(&mut platform, id, "unsaved draft");
+    protect(&mut platform);
+    fs::write(&path, "changed again externally").unwrap();
+    settle(
+        &mut platform,
+        "the protected draft conflicts with disk",
+        |_| session.status().external == Some(ExternalChange::Modified),
+    );
+    assert_eq!(session.text(), "unsaved draft");
+    assert!(execute(&mut platform, COMMAND_SAVE).is_err());
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "changed again externally"
+    );
+}
+
+#[test]
 fn edited_documents_keep_their_text_and_show_a_conflict_until_resolved() {
     use retrowork_editor::{COMMAND_RELOAD, COMMAND_SAVE};
     use retrowork_platform::document_session::{ExternalChange, SourceEvent};
@@ -1172,6 +1222,54 @@ fn interrupted_session(state: &Path, edits: &[(&Path, &str)]) {
         let id = open_source(&mut platform, path);
         replace_text(&mut platform, id, text);
     }
+    end_session(platform);
+}
+
+#[test]
+fn a_dirty_source_that_becomes_a_dependency_can_be_recovered_as_a_copy() {
+    let directory = sources();
+    let root = directory.path().canonicalize().unwrap();
+    let file = root.join("main.src");
+    let state = root.join("state");
+    let original = fs::read_to_string(&file).unwrap();
+    let protect = |platform: &mut Platform| {
+        platform
+            .shell_mut()
+            .set_dependency_workspaces([(file.clone(), vec![root.clone()])].into());
+    };
+    let mut platform = recovering_platform(&state);
+    let id = open_source(&mut platform, &file);
+    replace_text(&mut platform, id, "my unsaved draft");
+    protect(&mut platform);
+    assert!(execute(&mut platform, retrowork_editor::COMMAND_SAVE).is_err());
+    platform
+        .services()
+        .inbox()
+        .try_post(Box::new(|_| {}))
+        .unwrap();
+    platform.pump();
+    end_session(platform);
+
+    let mut platform = recovering_platform(&state);
+    protect(&mut platform);
+    assert!(platform.take_recovery_offer().is_some());
+    platform.answer_recovery(true);
+    settle(
+        &mut platform,
+        "the protected source has an exportable draft",
+        |p| !p.refused_drafts().is_empty(),
+    );
+    let [draft] = platform.refused_drafts().try_into().unwrap();
+    assert_eq!(draft.resource, file.to_str().unwrap());
+    platform.save_draft_copy(draft.id, file.clone());
+    assert_eq!(platform.refused_drafts().len(), 1);
+    let copy = root.join("draft-copy.src");
+    platform.save_draft_copy(draft.id, copy.clone());
+    settle(&mut platform, "the draft is exported", |p| {
+        output_mentions(p, "Saved the recovered changes")
+    });
+    assert_eq!(fs::read_to_string(copy).unwrap(), "my unsaved draft");
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
     end_session(platform);
 }
 

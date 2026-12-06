@@ -1,8 +1,7 @@
 //! Cargo support: a bundled module that registers a [`ProjectProvider`] for
 //! directories with a `Cargo.toml`.
 //!
-//! - Discovery runs `cargo metadata --no-deps`, which reads the workspace
-//!   without resolving or downloading dependencies.
+//! - Discovery reads workspace metadata and tries to resolve locked dependencies offline.
 //! - Build, run and test run `cargo build|run|test --message-format=json`,
 //!   narrowed to the selected package or target.
 //! - Compiler messages in that JSON become diagnostics; their rendered text
@@ -17,6 +16,7 @@
 //!   metadata before anything runs.
 
 mod creation;
+mod metadata;
 mod settings;
 mod test_output;
 mod toolchain;
@@ -40,7 +40,7 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, Diagnostic, Interpretation, Location, Project, ProjectProvider,
-    ProjectRegistry, Request, Scope, SettingField, Severity, Target, TargetKind, Unit,
+    ProjectRegistry, Request, Scope, SettingField, Severity, Target, TargetKind,
 };
 use semver::Version;
 use serde_json::Value;
@@ -89,19 +89,6 @@ pub fn locate_workspace(spec: ProcessSpec, cancellation: &Cancellation) -> Resul
 #[derive(Debug, Default)]
 pub struct CargoProvider;
 
-fn target_kind(kinds: &[Value]) -> TargetKind {
-    let first = kinds.first().and_then(Value::as_str).unwrap_or_default();
-    match first {
-        "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" => TargetKind::Library,
-        "bin" => TargetKind::Binary,
-        "test" => TargetKind::Test,
-        "example" => TargetKind::Example,
-        "bench" => TargetKind::Benchmark,
-        "custom-build" => TargetKind::BuildScript,
-        other => TargetKind::Other(other.to_owned()),
-    }
-}
-
 /// Cargo's selector flag for one target of `kind`, if it has one.
 fn target_flag(kind: &TargetKind) -> Option<&'static str> {
     match kind {
@@ -111,55 +98,6 @@ fn target_flag(kind: &TargetKind) -> Option<&'static str> {
         TargetKind::Benchmark => Some("--bench"),
         TargetKind::Library | TargetKind::BuildScript | TargetKind::Other(_) => None,
     }
-}
-
-fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("cargo metadata has no `{key}` string"))
-}
-
-fn parse_unit(package: &Value) -> Result<Unit, String> {
-    let name = string(package, "name")?.to_owned();
-    let mut targets: Vec<Target> = package
-        .get("targets")
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("package `{name}` has no targets"))?
-        .iter()
-        .map(|target| {
-            let kind = target_kind(
-                target
-                    .get("kind")
-                    .and_then(Value::as_array)
-                    .map_or(&[][..], Vec::as_slice),
-            );
-            Ok(Target {
-                id: format!("{}:{}", kind.label(), string(target, "name")?),
-                name: string(target, "name")?.to_owned(),
-                kind,
-                source: Some(PathBuf::from(string(target, "src_path")?)),
-            })
-        })
-        .collect::<Result<_, String>>()?;
-    targets.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
-    let mut features: Vec<String> = package
-        .get("features")
-        .and_then(Value::as_object)
-        .map(|features| features.keys().cloned().collect())
-        .unwrap_or_default();
-    features.sort();
-    Ok(Unit {
-        id: name.clone(),
-        version: package
-            .get("version")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        manifest: PathBuf::from(string(package, "manifest_path")?),
-        name,
-        targets,
-        features,
-    })
 }
 
 fn tool_failure(command: &str, output: &Captured) -> String {
@@ -490,55 +428,48 @@ impl ProjectProvider for CargoProvider {
     }
 
     fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
-        if !output.outcome.succeeded() {
-            return Err(tool_failure("metadata", output));
-        }
-        let metadata: Value = serde_json::from_str(&output.stdout)
-            .map_err(|error| format!("cargo metadata printed invalid JSON: {error}"))?;
-        let root = PathBuf::from(string(&metadata, "workspace_root")?);
-        let members: BTreeSet<&str> = metadata
-            .get("workspace_members")
-            .and_then(Value::as_array)
-            .ok_or("cargo metadata has no `workspace_members` list")?
-            .iter()
-            .map(|id| id.as_str().ok_or("workspace member id is not a string"))
-            .collect::<Result<_, _>>()?;
-        let mut units: Vec<Unit> = metadata
-            .get("packages")
-            .and_then(Value::as_array)
-            .ok_or("cargo metadata has no `packages` list")?
-            .iter()
-            .filter(|package| {
-                package
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| members.contains(id))
-            })
-            .map(parse_unit)
-            .collect::<Result<_, _>>()?;
-        if units.len() != members.len() {
-            return Err("cargo metadata does not describe every workspace member".to_owned());
-        }
-        units.sort_by(|a, b| a.name.cmp(&b.name));
-        if units.windows(2).any(|pair| pair[0].id == pair[1].id) {
-            return Err("cargo metadata has duplicate workspace package names".to_owned());
-        }
-        let name = match units.as_slice() {
-            [single] if single.manifest.parent() == Some(root.as_path()) => single.name.clone(),
-            _ => root
-                .file_name()
-                .or_else(|| directory.file_name())
-                .map_or_else(
-                    || "workspace".to_owned(),
-                    |name| name.to_string_lossy().into_owned(),
-                ),
-        };
-        Ok(Project {
-            provider: self.id().to_owned(),
-            name,
-            root,
-            units,
+        metadata::workspace(directory, metadata::read(output)?)
+    }
+
+    fn enrich_discovery(
+        &self,
+        project: &mut Project,
+        mut invocation: ProcessSpec,
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) {
+        let caches = cargo_home(|name| {
+            invocation
+                .env
+                .get(name)
+                .map(std::ffi::OsString::from)
+                .or_else(|| {
+                    if invocation.env_remove.iter().any(|removed| removed == name) {
+                        None
+                    } else {
+                        std::env::var_os(name)
+                    }
+                })
         })
+        .map(|home| cache_roots(&invocation.cwd.join(home)));
+        if let Some(roots) = &caches
+            && let Some(workspace) = &mut project.workspace
+        {
+            workspace.cache_roots.extend(roots.iter().cloned());
+        }
+        let result = if project.root.join("Cargo.lock").is_file() {
+            let checkouts = caches.as_ref().map(|[_, checkouts]| checkouts.as_path());
+            invocation.args.retain(|arg| arg != "--no-deps");
+            query(&invocation.args(["--offline", "--locked"]))
+                .and_then(|output| metadata::read(&output))
+                .and_then(|metadata| metadata::resolve(project, metadata, checkouts))
+        } else {
+            Err("Cargo.lock is missing. Create it with Cargo, then reload to see resolved dependencies.".into())
+        };
+        if let Err(reason) = result
+            && let Some(workspace) = &mut project.workspace
+        {
+            workspace.warning = Some(reason);
+        }
     }
 
     fn logical_roots(&self, project: &Project) -> Vec<retrowork_projects::config::LogicalRoot> {
@@ -594,7 +525,12 @@ impl ProjectProvider for CargoProvider {
                     ));
                 }
                 if (*action == ActionId::RUN || *action == ActionId::DEBUG)
-                    && !matches!(kind, TargetKind::Binary | TargetKind::Example)
+                    && (!matches!(kind, TargetKind::Binary | TargetKind::Example)
+                        || project.workspace.as_ref().is_some_and(|details| {
+                            details
+                                .non_executable_examples
+                                .contains(&(unit.clone(), target.id.clone()))
+                        }))
                 {
                     return Err(format!(
                         "{} {name} cannot be run; select a binary or an example",
@@ -755,7 +691,13 @@ impl ProjectProvider for CargoProvider {
             || built["name"] != target.name
             || Path::new(built["src_path"].as_str()?) != target.source.as_deref()?
             || Path::new(message["manifest_path"].as_str()?) != project.unit(unit)?.manifest
-            || target_kind(built["kind"].as_array()?) != target.kind
+            || metadata::target_kind(
+                built["kind"]
+                    .get(0)
+                    .and_then(Value::as_str)
+                    .map(cargo_metadata::TargetKind::from)
+                    .as_ref(),
+            ) != target.kind
         {
             return None;
         }
@@ -944,6 +886,18 @@ fn without_filters(arguments: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn cargo_home(environment: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    environment("CARGO_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| environment("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+}
+
+fn cache_roots(home: &Path) -> [PathBuf; 2] {
+    ["registry/src", "git/checkouts"]
+        .map(|name| retrowork_platform::document_file::identity(&home.join(name)))
+}
+
 /// Registers [`CargoProvider`] with the Projects module.
 #[derive(Default)]
 pub struct CargoModule;
@@ -961,7 +915,13 @@ impl Module for CargoModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let registry: Rc<ProjectRegistry> = cx.require_service()?;
         registry.register(cx, Arc::new(CargoProvider))?;
-        creation::contribute(cx)
+        creation::contribute(cx)?;
+        if let Some(home) =
+            cargo_home(|name| std::env::var_os(name)).filter(|home| home.is_absolute())
+        {
+            cx.protect_source_roots(cache_roots(&home));
+        }
+        Ok(())
     }
 }
 
@@ -1034,10 +994,11 @@ mod tests {
 
     fn project() -> Project {
         Project {
+            workspace: None,
             provider: "cargo".into(),
             name: "workspace".into(),
             root: PathBuf::from("/work"),
-            units: vec![Unit {
+            units: vec![retrowork_projects::Unit {
                 id: "app".into(),
                 name: "app".into(),
                 version: Some("0.1.0".into()),
@@ -1441,6 +1402,35 @@ mod tests {
         );
     }
 
+    // Real metadata includes target and workspace fields omitted by these compact fixtures.
+    fn complete_metadata(mut metadata: Value) -> Value {
+        metadata["version"] = json!(1);
+        metadata["target_directory"] = json!("/work/target");
+        for package in metadata["packages"].as_array_mut().unwrap() {
+            package["dependencies"] = json!([]);
+            if package["features"].is_null() {
+                package["features"] = json!({});
+            }
+            if package["name"].is_null() {
+                package["name"] = json!("unrelated");
+            }
+            if package["version"].is_null() {
+                package["version"] = json!("0.0.0");
+            }
+            if package["manifest_path"].is_null() {
+                package["manifest_path"] = json!("/work/unrelated/Cargo.toml");
+            }
+            if let Some(targets) = package["targets"].as_array_mut() {
+                for target in targets {
+                    target["crate_types"] = target["kind"].clone();
+                }
+            } else {
+                package["targets"] = json!([]);
+            }
+        }
+        metadata
+    }
+
     #[test]
     fn metadata_becomes_a_sorted_project() {
         let metadata = json!({
@@ -1472,7 +1462,11 @@ mod tests {
         let project = CargoProvider
             .parse_discovery(
                 Path::new("/work"),
-                &captured(&metadata.to_string(), TaskOutcome::Exited(0), ""),
+                &captured(
+                    &complete_metadata(metadata).to_string(),
+                    TaskOutcome::Exited(0),
+                    "",
+                ),
             )
             .unwrap();
         assert_eq!(project.name, "work");
@@ -1519,7 +1513,11 @@ mod tests {
         let project = CargoProvider
             .parse_discovery(
                 Path::new("/work/hello"),
-                &captured(&metadata.to_string(), TaskOutcome::Exited(0), ""),
+                &captured(
+                    &complete_metadata(metadata).to_string(),
+                    TaskOutcome::Exited(0),
+                    "",
+                ),
             )
             .unwrap();
         assert_eq!(project.name, "hello");
@@ -1558,13 +1556,17 @@ mod tests {
         let incomplete = CargoProvider
             .parse_discovery(Path::new("/w"), &captured("{}", TaskOutcome::Exited(0), ""))
             .unwrap_err();
-        assert!(incomplete.contains("workspace_root"));
+        assert!(incomplete.contains("packages"));
         let no_targets = json!({ "workspace_root": "/w", "workspace_members": ["x"], "packages": [{ "id": "x", "name": "x", "manifest_path": "/w/Cargo.toml" }] });
         assert!(
             CargoProvider
                 .parse_discovery(
                     Path::new("/w"),
-                    &captured(&no_targets.to_string(), TaskOutcome::Exited(0), "")
+                    &captured(
+                        &complete_metadata(no_targets).to_string(),
+                        TaskOutcome::Exited(0),
+                        ""
+                    )
                 )
                 .unwrap_err()
                 .contains("has no targets")

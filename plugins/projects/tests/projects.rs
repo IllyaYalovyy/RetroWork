@@ -77,6 +77,7 @@ impl ProjectProvider for FakeProvider {
             })
             .collect::<Result<_, String>>()?;
         Ok(Project {
+            workspace: None,
             provider: "fake".into(),
             name: "demo".into(),
             root: directory.to_owned(),

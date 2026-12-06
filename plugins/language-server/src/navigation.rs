@@ -223,6 +223,9 @@ impl Navigation {
     /// that a place left in the same file is remembered. The caller has
     /// already withdrawn the previous jump.
     fn open(&self, found: &Found, query: Query, source: Option<Arc<Answer>>, shell: &mut Shell) {
+        if let Some(answer) = &source {
+            shell.use_dependency_workspace(&found.file, &answer.root);
+        }
         let loaded = Loaded::find(shell, &found.file);
         match (&found.seen, found.point(shell), loaded) {
             (Seen::Open(..), Some(point), _) => {
@@ -334,7 +337,7 @@ impl Navigation {
         let session = cx
             .shell
             .document(document)
-            .and_then(|doc| doc.provider.session())
+            .and_then(|doc| doc.provider.analysis_session())
             .filter(|session| {
                 session.path() == path && self.servers.generation(document) == generation
             });
@@ -746,7 +749,7 @@ impl Answer {
     fn is_current(&self, servers: &LanguageServers, shell: &Shell) -> bool {
         self.generation == servers.generation(self.document)
             && (shell.document(self.document))
-                .and_then(|document| document.provider.session())
+                .and_then(|document| document.provider.analysis_session())
                 .is_some_and(|session| {
                     session.revision() == self.revision && session.path() == self.origin
                 })
@@ -874,7 +877,7 @@ impl Answer {
     fn open_documents(&self, servers: &LanguageServers, shell: &Shell) -> OpenDocuments {
         (shell.documents().iter())
             .filter_map(|document| {
-                let session = document.provider.session()?;
+                let session = document.provider.analysis_session()?;
                 let path = session.backing_path()?;
                 let revision = session.revision();
                 let seen = if servers.has_text(self.document, document.id, revision)
@@ -927,7 +930,7 @@ fn flatten(symbols: Vec<DocumentSymbol>, depth: usize, path: &Path, places: &mut
     }
 }
 
-/// The active document and its editing session.
+/// The active document and its source session.
 pub(crate) fn active_session(shell: &Shell) -> Result<(DocumentId, DocumentSession), CommandError> {
     shell
         .active_document()
@@ -935,8 +938,7 @@ pub(crate) fn active_session(shell: &Shell) -> Result<(DocumentId, DocumentSessi
         .ok_or_else(|| CommandError::failed("Open a source file first"))
 }
 
-/// Why the active document cannot be asked anything now: it has no editing
-/// session or no server that is ready for it.
+/// Explains why a source cannot answer a request at the moment.
 pub(crate) fn available(
     servers: &LanguageServers,
     shell: &Shell,

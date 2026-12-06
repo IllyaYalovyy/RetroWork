@@ -104,6 +104,7 @@ impl Target {
     /// Captures the session or disk state. The caller supplies the absolute
     /// path with a canonical parent. A closed file must be regular UTF-8.
     pub fn capture(shell: &Shell, path: PathBuf, limit: u64) -> Result<Self, EditError> {
+        check_dependency_source(shell, &path)?;
         let (baseline, image) = if let Some((document, session)) = session_at(shell, &path) {
             let revision = session.revision();
             let saved = session.baseline().load(Ordering::Acquire);
@@ -281,6 +282,7 @@ impl FileChange<Baseline> {
         forward: bool,
         moving: Option<DocumentId>,
     ) -> Result<(), EditError> {
+        check_dependency_source(shell, &self.path)?;
         match &self.baseline {
             Baseline::Open(open) => {
                 let path = open.path(&self.path, forward);
@@ -802,6 +804,7 @@ impl WorkspaceEdit {
         published: &PublishedFiles,
     ) -> Result<(), EditError> {
         for change in &self.changes {
+            check_dependency_source(shell, &change.path)?;
             if matches!(change.baseline, Baseline::Open(_)) {
                 change.check_shell(shell, forward, None)?;
             }
@@ -1279,6 +1282,13 @@ fn session_at(shell: &Shell, path: &Path) -> Option<(DocumentId, DocumentSession
     })
 }
 
+fn check_dependency_source(shell: &Shell, path: &Path) -> Result<(), EditError> {
+    if shell.is_read_only_source(path) {
+        return Err(EditError::at(path, "dependency source is read-only"));
+    }
+    Ok(())
+}
+
 fn check_closed(
     shell: &Shell,
     path: &Path,
@@ -1327,6 +1337,24 @@ mod tests {
             .unwrap()
             .change(Some(FileImage::new(Arc::from(text))), None, None)
             .unwrap()
+    }
+
+    #[test]
+    fn a_prepared_language_edit_cannot_write_a_dependency_identified_after_preview() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let file = checkout.join("lib.rs");
+        fs::write(&file, "original").unwrap();
+        let mut shell = Shell::default();
+        let mut edit = WorkspaceEdit::new(vec![replace(&shell, &file, "from the server")]).unwrap();
+        shell.set_dependency_workspaces([(checkout, vec![root])].into());
+        for _ in 0..2 {
+            let error = edit.apply(&mut shell).unwrap_err();
+            assert!(error.to_string().contains("dependency source is read-only"));
+            assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        }
     }
 
     #[test]

@@ -107,26 +107,32 @@ pub(crate) fn common_folder(start: &Path, found: &[Found]) -> PathBuf {
 pub(crate) struct Loaded {
     id: DocumentId,
     pub(crate) text: Rope,
-    /// The editing session's revision; `None` for a read-only file.
+    /// The source session's revision, if the source has a session.
     revision: Option<u64>,
 }
 
 impl Loaded {
     /// The document showing `file`, once it has loaded the text: the
-    /// editing session's text, or for a read-only file the text it shows.
+    /// session's text or the static text the provider displays.
     pub(crate) fn find(shell: &Shell, file: &Path) -> Option<Self> {
+        let from_session = |id, session: DocumentSession| Self {
+            id,
+            text: session.text(),
+            revision: Some(session.revision()),
+        };
         if let Some((id, session)) = open_session(shell, file) {
-            return Some(Self {
-                id,
-                text: session.text(),
-                revision: Some(session.revision()),
-            });
+            return Some(from_session(id, session));
         }
         let resource = file.display().to_string();
         let document = (shell.documents().iter()).find(|document| {
             document.kind.as_str() == DOCUMENT_SOURCE && document.resource == resource
         })?;
-        match document.provider.content(shell) {
+        let content = document.provider.content(shell);
+        // Rendering can install a completed read before its callback arrives.
+        if let Some(session) = document.provider.analysis_session() {
+            return Some(from_session(document.id, session));
+        }
+        match content {
             ViewContent::Source(source) if source.editing.is_none() && !source.text.is_empty() => {
                 Some(Self {
                     id: document.id,
@@ -163,7 +169,7 @@ pub(crate) fn file_name(path: &Path) -> String {
 /// The open document whose editing session shows `file`.
 pub(crate) fn open_session(shell: &Shell, file: &Path) -> Option<(DocumentId, DocumentSession)> {
     shell.documents().iter().find_map(|document| {
-        let session = document.provider.session()?;
+        let session = document.provider.analysis_session()?;
         (session.backing_path().as_deref() == Some(file)).then_some((document.id, session))
     })
 }

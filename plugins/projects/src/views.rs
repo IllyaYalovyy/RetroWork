@@ -8,11 +8,12 @@ impl ViewProvider for TreeView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         let state = self.0.state.borrow();
         fn qualify(node: &mut TreeNode, session: &Session) {
-            node.expanded = if navigation::is_file_id(&node.id) {
-                session.collapsed.contains(&node.id)
-            } else {
-                !session.collapsed.contains(&node.id) && node.expanded
-            };
+            node.expanded =
+                if navigation::is_file_id(&node.id) || packages::starts_collapsed(&node.id) {
+                    session.collapsed.contains(&node.id)
+                } else {
+                    !session.collapsed.contains(&node.id) && node.expanded
+                };
             for child in &mut node.children {
                 qualify(child, session);
             }
@@ -27,33 +28,24 @@ impl ViewProvider for TreeView {
             .into_iter()
             .map(|session| {
                 let ProjectSession { project, provider } = session.current.as_ref().unwrap();
-                let units = project
-                    .units
-                    .iter()
-                    .map(|unit| TreeNode {
-                        id: unit_node(&unit.id),
-                        label: unit.name.clone(),
-                        is_folder: true,
-                        expanded: true,
-                        children: unit
-                            .targets
-                            .iter()
-                            .map(|target| TreeNode {
-                                id: target_node(&unit.id, target),
-                                label: format!("{} {}", target.kind.label(), target.name),
-                                is_folder: false,
-                                expanded: false,
-                                children: vec![],
-                            })
-                            .collect(),
-                    })
-                    .collect();
+                let units = session
+                    .dependency_page
+                    .as_ref()
+                    .and_then(|page| page.rows(project, &session.collapsed))
+                    .unwrap_or_else(|| packages::units(project, &session.collapsed));
                 let mut children = session.navigation.roots.clone();
                 self.1.decorate(&project.root, &mut children);
                 if !project.units.is_empty() {
                     children.push(TreeNode {
                         id: "targets".into(),
-                        label: "Build Targets".into(),
+                        label: if session.dependency_page.is_some() {
+                            "Dependencies"
+                        } else if project.workspace.is_some() {
+                            "Workspace Packages"
+                        } else {
+                            "Build Targets"
+                        }
+                        .into(),
                         is_folder: true,
                         expanded: true,
                         children: units,
@@ -142,8 +134,14 @@ impl TreeView {
                 let local = node.split_once('/').unwrap().1.to_owned();
                 self.0.expand(&local, cx);
                 let mut state = self.0.state.borrow_mut();
+                let dependency = packages::starts_collapsed(&local);
                 if !state.active.collapsed.remove(&local) {
                     state.active.collapsed.insert(local);
+                }
+                if dependency {
+                    cx.shell
+                        .trace_mut()
+                        .record("project.dependency-toggled", &node);
                 }
                 state.active.selected = Some(node);
                 Ok(())
@@ -168,6 +166,20 @@ impl TreeView {
                     ));
                 }
                 self.0.select(&node)?;
+                let (_, local) = node.split_once('/').expect("selected tree item");
+                if packages::starts_collapsed(local) {
+                    let mut state = self.0.state.borrow_mut();
+                    let session = &mut state.active;
+                    let project = &session.current.as_ref().expect("selected project").project;
+                    if local.ends_with("/back") {
+                        session.dependency_page = None;
+                        return Ok(());
+                    }
+                    if let Some(page) = packages::Page::from_node(project, local) {
+                        session.dependency_page = Some(page);
+                        return Ok(());
+                    }
+                }
                 // Folders and units open nothing.
                 if self.0.selected_source().is_ok() {
                     self.0.open_selected(cx)?;

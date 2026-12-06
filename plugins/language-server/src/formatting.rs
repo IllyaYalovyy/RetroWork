@@ -132,6 +132,9 @@ impl Formatter {
         selection: bool,
     ) -> Result<(DocumentId, DocumentSession, Option<Bytes<usize>>), String> {
         let (document, session) = active_session(shell).map_err(|error| error.to_string())?;
+        if session.is_read_only() {
+            return Err("Dependency source is read-only".into());
+        }
         if session.status().saving || shell.file_reserved(&session.path(), session.file_identity())
         {
             return Err("The file is being saved or changed by a workspace edit".into());

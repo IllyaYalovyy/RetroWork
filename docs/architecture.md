@@ -405,7 +405,8 @@ uses. A build tool connects to these workflows through a `ProjectProvider`, regi
 | `actions()` | shared Build/Run/Test declarations |
 | `detect(directory)` | `Cargo.toml` exists |
 | `discovery(directory)` → tool invocation | `cargo metadata --format-version 1 --no-deps` |
-| `parse_discovery(output)` → `Project` (units, targets) | packages and their targets |
+| `parse_discovery(output)` → `Project` | typed workspace packages, default members, targets and declared dependencies |
+| `enrich_discovery(project, invocation, query)` | optional locked, offline resolve graph on the same bounded discovery worker |
 | `logical_roots(project)` → categorized paths | conventional roots plus workspace manifest and lockfile |
 | `availability(project, action, scope)` → enabled or reason | validates the selection without constructing a process |
 | `plan(project, request)` → tool invocation | `cargo build\|run\|test [-p … --bin …] [profile, features, target, Cargo arguments] --message-format=json [-- arguments]` |
@@ -1283,9 +1284,36 @@ that pipe stays alive until it exits, but the task or capture still ends on
 time. Build Output keeps the newest 10,000 lines and says how many were
 dropped.
 
-Discovery (`cargo metadata --no-deps`) reads manifests and does not build or
-execute project code. Build, Run and Test do: Cargo runs build scripts and
-procedural macros, and Run and Test execute the program and its tests.
+Cargo discovery reads manifests with `cargo metadata --no-deps`. If the
+workspace already has a lockfile, a second `cargo metadata --offline --locked`
+query reads the dependency graph. Both queries use the selected Cargo toolchain
+and the existing process bounds and cancellation. Failed resolution keeps the
+workspace model and requested dependency requirements and adds a Project Health
+entry linked to Reload Project. Discovery executes no project code. Build, Run
+and Test can execute build scripts and procedural macros.
+
+Projects renders transitive rows only where their parents are expanded.
+Cycles end at the repeated package. When a list, depth or total-row limit
+leaves more edges, **More dependencies** opens that part of the graph on a
+separate page. **Back to Workspace Packages** returns to the project tree.
+A selected dependency restores to its owning package because the graph can
+change between sessions. The graph supplies canonical source directories,
+Git checkout roots and linked library targets. A Git dependency can share
+modules across package directories within its checkout. File Finder excludes
+registered Cargo caches even when the graph is unavailable. Discovery resolves
+relative Cargo homes against the Cargo invocation's working directory and
+registers those cache roots with the workspace-only model. Finder adds discovered
+sources to its bounded index only when the user chooses Include Dependency
+Sources. Language Server takes dependency ownership from the current graph,
+preferring the originating
+workspace when it also owns the source. That choice expires when the owning
+project closes or drops the dependency. The Editor exposes read-only text and
+cursor to Language Server. If discovery protects an already-edited source, its
+unsaved text stays in crash recovery and can be exported to another file.
+Clean dependency tabs follow changes on disk while staying read-only.
+When reload makes a local dependency a workspace member, the same tab becomes
+editable again if filesystem permissions allow it.
+The platform checks protected paths while planning and applying workspace edits.
 
 ## Settings
 

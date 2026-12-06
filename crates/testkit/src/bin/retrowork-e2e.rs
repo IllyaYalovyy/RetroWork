@@ -491,6 +491,124 @@ fn finish(
     }
 }
 
+/// Prepares a Git-backed fixture with a lockfile and a private Cargo checkout.
+fn seed_dependency_checkout(setup: &Setup, directory: &Path) -> Outcome<PathBuf> {
+    let fixtures = directory.join("fixtures");
+    copy_dir(&setup.fixtures, &fixtures)?;
+    let private = setup
+        .sockets
+        .join(directory.file_name().ok_or("missing scenario name")?);
+    io(fs::create_dir(&private), "make private dependency folder")?;
+    let workspace = fixtures.join("dependencies");
+    let repo = private.join("vendor");
+    let vendor = workspace.join("vendor");
+    let package = repo.join("package");
+    copy_dir(&vendor, &package)?;
+    // The checkout also contains a source file outside the dependency's package.
+    let shared = repo.join("shared");
+    io(fs::create_dir(&shared), "create shared module directory")?;
+    io(
+        fs::write(
+            shared.join("checkout-note.rs"),
+            "// Shared checkout source\n",
+        ),
+        "create a source file outside the Git package",
+    )?;
+    io(
+        fs::remove_dir_all(vendor),
+        "remove the in-workspace copy of the dependency",
+    )?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "package", "shared"],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Seed dependency",
+        ],
+    ] {
+        scenarios::git_fixture(&repo, args)?;
+    }
+    let support = workspace.join("support/Cargo.toml");
+    let manifest = io(fs::read_to_string(&support), "read dependency manifest")?;
+    io(
+        fs::write(
+            support,
+            manifest.replace(
+                "path = \"../vendor\"",
+                &format!("git = \"file://{}\"", repo.display()),
+            ),
+        ),
+        "point workspace at its private Git dependency",
+    )?;
+    let wide = private.join("wide");
+    let mut manifest = String::from("\n[dependencies]\n");
+    for index in 0..33 {
+        let name = format!("wide-{index:02}");
+        let package = wide.join(&name);
+        io(
+            fs::create_dir_all(package.join("src")),
+            "create paging fixture",
+        )?;
+        io(
+            fs::write(
+                package.join("Cargo.toml"),
+                format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ),
+            "write paging fixture manifest",
+        )?;
+        io(
+            fs::write(package.join("src/lib.rs"), ""),
+            "write paging fixture source",
+        )?;
+        manifest.push_str(&format!(
+            "{name} = {{ path = {:?} }}\n",
+            package.display().to_string()
+        ));
+    }
+    let nondefault = workspace.join("nondefault/Cargo.toml");
+    let original = io(fs::read_to_string(&nondefault), "read nondefault manifest")?;
+    io(
+        fs::write(nondefault, original + &manifest),
+        "add paging fixture dependencies",
+    )?;
+    let cache = private.join("cargo");
+    let output = io(
+        std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--color", "never"])
+            .current_dir(workspace)
+            .env("CARGO_HOME", &cache)
+            .env("CARGO_NET_OFFLINE", "false")
+            .output(),
+        "seed the local Git checkout",
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo generate-lockfile: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    io(
+        fs::rename(cache.join("git"), cache.join("pending-git")),
+        "hide the Git cache for offline discovery",
+    )?;
+    io(
+        fs::create_dir(cache.join("git")),
+        "prepare an empty Git cache",
+    )?;
+    io(
+        std::os::unix::fs::symlink(&cache, directory.join("dependency-cache")),
+        "link the private cache for the scenario",
+    )?;
+    Ok(cache)
+}
+
 /// Seeds the project session and selects the scripted server for scenarios that need it.
 fn launch_shared_app<'a>(
     server: &'a XServer,
@@ -500,6 +618,11 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::CARGO_DEPENDENCIES => {
+            let workspace = directory.join("fixtures/dependencies");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::CARGO_CREATION => {
             // The evidence directory can be inside the checkout. Cargo must
             // create the standalone package outside that workspace.
@@ -592,6 +715,12 @@ fn launch_shared_app<'a>(
         retrowork_platform::StateStore::new(state.join("state.json")).save(&saved),
         "seed the saved project session",
     )?;
+    if scenario == scenarios::CARGO_DEPENDENCIES {
+        let cache = seed_dependency_checkout(setup, directory)?;
+        return App::launch_configured(server, setup, &state, directory, "app", |command| {
+            command.env("CARGO_HOME", cache);
+        });
+    }
     if scenario == scenarios::PROJECT_TOOLCHAIN {
         copy_dir(&setup.fixtures, &directory.join("fixtures"))?;
         let rustup = seed_project_toolchain(directory, &workspace)?;
@@ -1877,7 +2006,9 @@ fn run_session(
                 expect_cursors(ui, &cursors)?;
                 ui.checkpoint("restored")?;
 
-                ui.click("view.projects.tree.node.p2/project")?;
+                let alpha = "view.projects.tree.node.p2/project";
+                scenarios::reveal_project_item(ui, alpha)?;
+                ui.click(alpha)?;
                 ui.click("menu.file")?;
                 ui.click("menu.file.close-project")?;
                 ui.expect_absent("view.projects.tree.node.p2/project")?;
@@ -2051,6 +2182,11 @@ fn run_negative_controls(
     only: Option<&str>,
 ) -> Vec<ControlReport> {
     let controls = [
+        (
+            scenarios::DROPPED_DEPENDENCIES,
+            Fault::DropPointer,
+            scenarios::CARGO_DEPENDENCIES,
+        ),
         (
             scenarios::DROPPED_CARGO_CREATION,
             Fault::DropPointer,
@@ -2314,6 +2450,9 @@ fn run_negative_controls(
                 if scenario == scenarios::SOURCE_FILES {
                     scenarios::prepare_file_rename_control(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::CARGO_DEPENDENCIES {
+                    scenarios::open_dependencies(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::CARGO_CREATION {
                     scenarios::prepare_cargo_creation(&mut Ui::new(&mut app))?;
                 }
@@ -2377,6 +2516,9 @@ fn run_negative_controls(
                         (scenarios::RUST_FORMATTING, _) => {
                             scenarios::format_document_by_shortcut(&mut ui)
                         }
+                        (scenarios::CARGO_DEPENDENCIES, _) => {
+                            scenarios::expand_dependencies(&mut ui)
+                        }
                         (scenarios::RUST_COMPLETION_IMPORT, _) => {
                             scenarios::accept_rust_completion_import(&mut ui)
                         }
@@ -2415,6 +2557,9 @@ fn run_negative_controls(
                 // The scenario failed because of the fault: detected.
                 Ok(Err(failure)) => {
                     let expected = match name {
+                        scenarios::DROPPED_DEPENDENCIES => {
+                            "trace has no `project.dependency-toggled p1/package:workspace-app/dependencies`"
+                        }
                         scenarios::DROPPED_CARGO_CREATION => {
                             "trace has no `ui.activate view.cargo.new-project.input.binary`"
                         }

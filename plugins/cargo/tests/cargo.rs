@@ -111,10 +111,22 @@ impl ProjectProvider for Isolated {
         if let Some(count) = &self.1.discovery_calls {
             count.fetch_add(1, Ordering::Relaxed);
         }
-        isolate(self.0.discovery(directory))
+        let mut spec = isolate(self.0.discovery(directory));
+        if let Some(home) = &self.1.cargo_home {
+            spec.env.insert("CARGO_HOME".into(), home.clone());
+        }
+        spec
     }
     fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
         self.0.parse_discovery(directory, output)
+    }
+    fn enrich_discovery(
+        &self,
+        project: &mut Project,
+        invocation: ProcessSpec,
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) {
+        self.0.enrich_discovery(project, invocation, query);
     }
     fn logical_roots(&self, project: &Project) -> Vec<retrowork_projects::config::LogicalRoot> {
         self.0.logical_roots(project)
@@ -170,6 +182,7 @@ impl ProjectProvider for Isolated {
 struct IsolatedCargo {
     discovery_calls: Option<Arc<AtomicUsize>>,
     held_scan: Option<Arc<HeldScan>>,
+    cargo_home: Option<String>,
 }
 
 impl Module for IsolatedCargo {
@@ -535,6 +548,342 @@ fn workspace_dependencies_build_scripts_and_target_actions_work_together() {
     assert!(
         lines.iter().any(|line| line.contains("1 passed")),
         "{lines:?}"
+    );
+}
+
+#[test]
+fn dependency_reload_keeps_workspace_targets_and_recovers_the_offline_graph() {
+    let (_keep, root) = fixture("dependencies");
+    let library = root.join("vendor/src/lib.rs");
+    let linked = root.join("linked-library.rs");
+    fs::rename(&library, &linked).unwrap();
+    std::os::unix::fs::symlink(&linked, &library).unwrap();
+    let lockfile = root.join("Cargo.lock");
+    let lock = fs::read(&lockfile).unwrap();
+    fs::remove_file(&lockfile).unwrap();
+    let mut platform = opened(&root);
+    let project = workspace(&platform).project().unwrap();
+    let details = project.workspace.as_ref().unwrap();
+    assert!(
+        details
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("Cargo.lock is missing")
+    );
+    assert_eq!(
+        details
+            .default_members
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["workspace-app"]
+    );
+    assert!(
+        details.members["workspace-app"]
+            .iter()
+            .all(|edge| edge.package.is_none())
+    );
+    assert!(!lockfile.exists());
+    let targets = project.units.clone();
+
+    fs::write(&lockfile, &lock).unwrap();
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_RELOAD),
+            None,
+        )
+        .unwrap();
+    settle(
+        &mut platform,
+        "the locked dependency graph",
+        Duration::from_secs(60),
+        |platform| {
+            workspace(platform)
+                .project()
+                .unwrap()
+                .workspace
+                .as_ref()
+                .unwrap()
+                .warning
+                .is_none()
+        },
+    );
+    let project = workspace(&platform).project().unwrap();
+    assert_eq!(project.units, targets);
+    let details = project.workspace.as_ref().unwrap();
+    let support = &details.members["workspace-app"];
+    assert_eq!(
+        support
+            .iter()
+            .map(|edge| edge.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["build", "dev", "normal"]
+    );
+    assert!(support.iter().all(|edge| edge.version == "0.1.0"));
+    let vendor = &details.graph[support[0].package.as_deref().unwrap()][0];
+    assert_eq!(vendor.features, ["default", "messages"]);
+    assert!(vendor.source.starts_with("path "));
+    assert_eq!(fs::read(&lockfile).unwrap(), lock);
+
+    let tree = ViewTarget::View(ViewId::literal(VIEW_TREE));
+    let branch = "p1/package:workspace-app/dependencies";
+    assert!(
+        !labels(&platform, VIEW_TREE)
+            .iter()
+            .any(|label| label.starts_with("support 0.1.0"))
+    );
+    platform
+        .view_event(&tree, ViewEvent::TreeToggle(branch.into()))
+        .unwrap();
+    assert!(
+        labels(&platform, VIEW_TREE)
+            .iter()
+            .any(|label| label.starts_with("support 0.1.0"))
+    );
+    assert!(
+        !labels(&platform, VIEW_TREE)
+            .iter()
+            .any(|label| label.starts_with("vendor 0.1.0"))
+    );
+    platform
+        .view_event(&tree, ViewEvent::TreeToggle(format!("{branch}/2")))
+        .unwrap();
+    assert!(
+        labels(&platform, VIEW_TREE)
+            .iter()
+            .any(|label| label.starts_with("vendor 0.1.0"))
+    );
+    let file = vendor.file.as_ref().unwrap();
+    assert_eq!(file, &linked);
+    platform
+        .view_event(&tree, ViewEvent::TreeActivate(format!("{branch}/2/0")))
+        .unwrap();
+    settle(
+        &mut platform,
+        "the dependency tab loads",
+        Duration::from_secs(10),
+        |platform| {
+            platform
+                .shell()
+                .active_document()
+                .is_some_and(|doc| doc.provider.analysis_session().is_some())
+        },
+    );
+    let active = platform.shell().active_document().unwrap();
+    assert_eq!(active.backing_file(), Some(file.as_path()));
+    assert!(active.provider.session().is_none());
+    let analysis = active.provider.analysis_session().unwrap();
+    let before = fs::read_to_string(file).unwrap();
+    analysis.edit("forbidden".into());
+    assert_eq!(analysis.text(), before.as_str());
+    assert!(analysis.save().is_err());
+    assert!(
+        retrowork_platform::workspace_edit::Target::capture(platform.shell(), file.clone(), 4096)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("dependency source is read-only")
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), before);
+    let projects = workspace(&platform);
+    let saved = retrowork_platform::SessionState::save(projects.as_ref());
+    assert_eq!(saved["open"][0]["selected"], "unit:workspace-app");
+}
+
+#[test]
+fn relative_cargo_home_protects_workspace_caches_without_a_lockfile() {
+    let (_keep, root) = fixture("dependencies");
+    assert_ne!(std::env::current_dir().unwrap(), root);
+    fs::remove_file(root.join("Cargo.lock")).unwrap();
+    let files = [
+        "cache/git/checkouts/library/revision/lib.rs",
+        "cache/registry/src/index/library/lib.rs",
+    ]
+    .map(|file| root.join(file));
+    for file in &files {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "pub fn cached() {}\n").unwrap();
+    }
+
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(IsolatedCargo {
+            cargo_home: Some("cache".into()),
+            ..Default::default()
+        })
+        .build();
+    open_project(&mut platform, &root);
+    let project = workspace(&platform).project().unwrap();
+    assert!(
+        project
+            .workspace
+            .as_ref()
+            .unwrap()
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("Cargo.lock is missing")
+    );
+    for file in &files {
+        assert!(
+            platform
+                .shell()
+                .read_only_source_roots()
+                .any(|cache| file.starts_with(cache))
+        );
+        assert_eq!(platform.shell().dependency_workspace(file), None);
+        retrowork_editor::open_source_file(platform.shell_mut(), file);
+        platform
+            .execute(
+                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
+                None,
+            )
+            .unwrap();
+        settle(
+            &mut platform,
+            "the cached source loads read-only",
+            Duration::from_secs(10),
+            |p| {
+                p.shell()
+                    .active_document()
+                    .unwrap()
+                    .provider
+                    .analysis_session()
+                    .is_some_and(|session| session.is_read_only())
+            },
+        );
+        assert!(
+            platform
+                .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn promoting_a_dependency_restores_editing_in_its_existing_tab() {
+    let (_keep, root) = fixture("dependencies");
+    let path = root.join("vendor/src/lib.rs");
+    let read_only = root.join("vendor/src/detail.rs");
+    let mut permissions = fs::metadata(&read_only).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&read_only, permissions).unwrap();
+
+    let mut platform = cargo_platform().build();
+    let buffer = source_session(&mut platform, &path);
+    let tab = platform.shell().active_document().unwrap().id;
+    let original = fs::read_to_string(&path).unwrap();
+    let draft = format!("{original}\n// Unsaved edit\n");
+    buffer.edit(draft.clone().into());
+
+    open_project(&mut platform, &root);
+    let save = CommandId::literal(retrowork_editor::COMMAND_SAVE);
+    assert!(buffer.is_read_only());
+    platform.activate_document(tab);
+    assert!(platform.execute(&save, None).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    retrowork_editor::open_source_file(platform.shell_mut(), &read_only);
+    platform
+        .execute(
+            &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
+            None,
+        )
+        .unwrap();
+    let protected_tab = platform.shell().active_document().unwrap().id;
+    let analysis = |platform: &Platform| {
+        platform
+            .shell()
+            .document(protected_tab)
+            .unwrap()
+            .provider
+            .analysis_session()
+    };
+    settle(
+        &mut platform,
+        "the read-only dependency loads",
+        Duration::from_secs(10),
+        |p| analysis(p).is_some(),
+    );
+
+    let manifest = root.join("Cargo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        contents
+            .replace("\"nondefault\"]", "\"nondefault\", \"vendor\"]")
+            .replace("exclude = [\"vendor\"]\n", ""),
+    )
+    .unwrap();
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_RELOAD),
+            None,
+        )
+        .unwrap();
+    settle(
+        &mut platform,
+        "the vendor workspace member is visible",
+        Duration::from_secs(60),
+        |p| {
+            workspace(p)
+                .project()
+                .unwrap()
+                .units
+                .iter()
+                .any(|unit| unit.name == "vendor")
+        },
+    );
+
+    let document = platform.shell().document(tab).unwrap();
+    assert_eq!(document.provider.session(), Some(buffer.clone()));
+    assert_eq!(buffer.text(), draft.as_str());
+    assert!(buffer.status().dirty);
+    assert!(!platform.shell().is_read_only_source(&read_only));
+    assert!(analysis(&platform).unwrap().is_read_only());
+    platform.activate_document(protected_tab);
+    assert!(platform.execute(&save, None).is_err());
+    platform.activate_document(tab);
+    platform.execute(&save, None).unwrap();
+    settle(
+        &mut platform,
+        "the preserved edits are saved",
+        Duration::from_secs(10),
+        |_| !buffer.status().dirty,
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), draft);
+}
+
+#[test]
+fn an_unavailable_offline_dependency_keeps_the_workspace_model() {
+    let (_keep, root) = fixture("dependencies");
+    let manifest = root.join("app/Cargo.toml");
+    let mut source = fs::read_to_string(&manifest).unwrap();
+    source.push_str("retrowork-nonexistent-offline-fixture = \"1\"\n");
+    fs::write(manifest, source).unwrap();
+    let platform = opened(&root);
+    let project = workspace(&platform).project().unwrap();
+    let details = project.workspace.as_ref().unwrap();
+    let warning = details.warning.as_deref().unwrap();
+    assert!(
+        warning.contains("retrowork-nonexistent-offline-fixture") && warning.contains("offline"),
+        "{warning}"
+    );
+    assert!(
+        project
+            .unit("workspace-app")
+            .unwrap()
+            .targets
+            .iter()
+            .any(|target| target.kind == TargetKind::Benchmark)
+    );
+    assert!(details.graph.is_empty());
+    assert!(
+        labels(&platform, retrowork_projects::VIEW_HEALTH)
+            .iter()
+            .any(|line| line.contains(warning))
     );
 }
 

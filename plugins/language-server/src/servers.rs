@@ -527,6 +527,7 @@ impl Server {
 /// An open document and what its server has been told about it.
 struct Tracked {
     path: PathBuf,
+    dependency_root: Option<PathBuf>,
     candidate: Option<Candidate>,
     /// The server that handles it; `None` if none does.
     server: Option<usize>,
@@ -1216,7 +1217,7 @@ impl LanguageServers {
         let generation = state.servers[index].generation;
         let documents = (shell.documents().iter())
             .filter_map(|document| {
-                let session = file_session(document)?;
+                let session = document.provider.session()?;
                 let sent = (state.documents.get(&document.id)).filter(|tracked| {
                     tracked.server == Some(index) && tracked.generation == generation
                 });
@@ -1784,7 +1785,7 @@ impl DocumentObserver for LanguageServers {
                 continue;
             };
             open.insert(document.id);
-            changed |= self.track(&mut state, document.id, &session, shell.output());
+            changed |= self.track(&mut state, document.id, &session, shell);
         }
         let gone: Vec<DocumentId> = (state.documents.keys())
             .filter(|id| !open.contains(id))
@@ -1827,14 +1828,14 @@ impl LanguageServers {
         state: &mut State,
         id: DocumentId,
         session: &DocumentSession,
-        output: &OutputLog,
+        shell: &Shell,
     ) -> bool {
         let path = session.path();
-        if state
-            .documents
-            .get(&id)
-            .is_some_and(|tracked| tracked.path == path)
-            || !close(state, id, output)
+        let output = shell.output();
+        let dependency_root = shell.dependency_workspace(&path).map(Path::to_owned);
+        if state.documents.get(&id).is_some_and(|tracked| {
+            tracked.path == path && tracked.dependency_root == dependency_root
+        }) || !close(state, id, output)
         {
             return false;
         }
@@ -1844,12 +1845,19 @@ impl LanguageServers {
             .get(&id)
             .map_or(0, |tracked| tracked.version);
         clear_diagnostics(session);
-        let candidate = self.candidate(&path);
+        let candidate = match &dependency_root {
+            Some(root) => self
+                .handles_extension(&path)
+                .map(|spec| Candidate::new(spec, root.clone())),
+            None if session.is_read_only() => None,
+            None => self.candidate(&path),
+        };
         let uri = candidate.as_ref().and_then(|_| file_uri(&path));
         state.documents.insert(
             id,
             Tracked {
                 path,
+                dependency_root,
                 candidate,
                 server: None,
                 uri,
@@ -2559,7 +2567,7 @@ fn session_of(shell: &Shell, document: DocumentId) -> Option<DocumentSession> {
 pub(crate) fn file_session(document: &Document) -> Option<DocumentSession> {
     document
         .provider
-        .session()
+        .analysis_session()
         .filter(|session| !session.removed_by_edit())
 }
 

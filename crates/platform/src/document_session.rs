@@ -148,6 +148,7 @@ struct State {
     dirty: bool,
     removed_by_edit: bool,
     edit_protection: Weak<()>,
+    dependency_read_only: bool,
     /// The digest of the saved text recovered edits started from, while the
     /// file has other text. Kept until reload or a successful save resolves it.
     stale_baseline: Option<String>,
@@ -179,6 +180,10 @@ struct SavedDiagnostics {
 }
 
 impl State {
+    fn is_read_only(&self) -> bool {
+        self.dependency_read_only || self.file.as_ref().is_some_and(DocumentFile::is_read_only)
+    }
+
     fn install_text(&mut self, text: Rope, edit: Option<(Range<usize>, usize)>) {
         self.gutter.remap(&self.current, &text, edit);
         self.current = text;
@@ -288,6 +293,7 @@ impl DocumentSession {
             dirty: false,
             removed_by_edit: false,
             edit_protection: Weak::new(),
+            dependency_read_only: false,
             stale_baseline: None,
             accepted: None,
             revision: 0,
@@ -342,6 +348,9 @@ impl DocumentSession {
     /// differs from the recovered edits' baseline, the document reports a disk
     /// conflict and refuses Save until it is reloaded or saved under a new name.
     pub fn recover(&self, recovered: &RecoveredText) -> Result<RecoveryOutcome, String> {
+        if self.is_read_only() {
+            return Err("Source is read-only".into());
+        }
         if self.edits_protected() {
             return Err("A file update is in progress".into());
         }
@@ -523,7 +532,8 @@ impl DocumentSession {
     }
 
     /// Installs a worker-loaded baseline only if the path and edit revision still match.
-    /// Rejects concurrent saves and read-only replacements. Failure retains all state.
+    /// Rejects concurrent saves and read-only replacements, except that a clean
+    /// dependency can refresh its inspection text. Failure retains all state.
     /// The caller must obtain consent before replacing unsaved edits.
     pub fn reload(&self, file: DocumentFile, revision: u64) -> Result<(), String> {
         if self.status().saving {
@@ -536,7 +546,9 @@ impl DocumentSession {
         if file.path() != state.path {
             return Err("File target changed while reloading".into());
         }
-        if file.is_read_only() {
+        if (state.is_read_only() || file.is_read_only())
+            && !(state.dependency_read_only && !state.dirty)
+        {
             return Err("File became read-only; current edits were kept".into());
         }
         let text = Rope::from(file.text().as_ref());
@@ -564,11 +576,21 @@ impl DocumentSession {
         self.0.borrow().path.clone()
     }
 
+    /// Applies the current dependency classification without changing the buffer.
+    pub fn set_dependency_read_only(&self, read_only: bool) {
+        self.0.borrow_mut().dependency_read_only = read_only;
+    }
+
+    /// Whether this source is available for inspection only.
+    pub fn is_read_only(&self) -> bool {
+        self.0.borrow().is_read_only()
+    }
+
     /// Holds this clean document read-only while a worker updates the backing file.
     /// The caller keeps the lease alive until it has finished the update.
     pub fn protect_edits(&self, lease: &Arc<()>) -> Result<(), String> {
         let status = self.status();
-        if status.dirty || status.saving || self.edits_protected() {
+        if status.dirty || status.saving || self.edits_protected() || self.is_read_only() {
             return Err("The document has unsaved edits or another update in progress".into());
         }
         self.0.borrow_mut().edit_protection = Arc::downgrade(lease);
@@ -599,7 +621,7 @@ impl DocumentSession {
         if state.echo.take().is_some_and(|echo| echo == text) {
             return;
         }
-        if state.edit_protection.strong_count() != 0 {
+        if state.is_read_only() || state.edit_protection.strong_count() != 0 {
             if state.current != text {
                 // A widget can report an edit just before it paints read-only.
                 state.replacements += 1;
@@ -679,6 +701,9 @@ impl DocumentSession {
         text: Rope,
         cursor: Option<TextPoint>,
     ) -> Result<(), String> {
+        if self.is_read_only() {
+            return Err("Source is read-only".into());
+        }
         if self.edits_protected() {
             return Err("A file update is in progress".into());
         }
@@ -758,6 +783,9 @@ impl DocumentSession {
 
     /// Moves file ownership into one pending save while retaining editable snapshots.
     fn prepare_save(&self, destination: Option<Destination>) -> Result<SaveTask, String> {
+        if self.is_read_only() {
+            return Err("Source is read-only".into());
+        }
         let status = self.status();
         if status.saving {
             return Err("A save is already running".into());
