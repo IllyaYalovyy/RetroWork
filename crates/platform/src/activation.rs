@@ -471,7 +471,21 @@ impl<'a> ActivationContext<'a> {
 
     /// Adds text beside the transient status message. Return `None` to hide it.
     pub fn status_item(&mut self, text: impl Fn(&crate::Shell) -> Option<String> + 'static) {
-        self.staged.status_items.push(Rc::new(text));
+        self.staged.status_items.push((Rc::new(text), None));
+    }
+
+    /// Adds a status indicator that opens an already registered menu.
+    /// Return `None` from `text` to hide the indicator.
+    pub fn status_menu(
+        &mut self,
+        menu: MenuId,
+        text: impl Fn(&crate::Shell) -> Option<String> + 'static,
+    ) -> Result<(), ActivationError> {
+        if !self.menu_exists(&menu) {
+            return Err(ActivationError::new(format!("unknown menu `{menu}`")));
+        }
+        self.staged.status_items.push((Rc::new(text), Some(menu)));
+        Ok(())
     }
 
     /// Calls `observer` after every turn of the platform, so it can follow

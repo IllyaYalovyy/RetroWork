@@ -109,6 +109,20 @@ Reuse the workspace's existing tempfile library for private patches,
 path lists, indexes and commit messages. The runner's byte
 capture preserves binary patches and exact line endings.
 
+## Branches and remotes
+
+Reuse native Git and the platform task runner for branch changes, remote
+operations, stash and merge or rebase recovery. Native Git applies the
+user's remote configuration, credential helpers, SSH settings, locking and
+hooks. Continuing a merge or rebase uses Git's prepared message because
+the task runner has no terminal editor. Pull runs native fetch followed by
+native fast-forward merge because the `git pull` wrapper does not accept
+`--no-overwrite-ignore`. The merge command can protect ignored files directly.
+Read the per-worktree metadata
+location from native Git, and reuse gix only for listing branches in this
+workflow. Its reference iterator reads loose and packed refs without parsing
+command output. No additional Git library or external tool is required.
+
 ## Editable change review
 
 Reuse gix 0.90 to resolve HEAD and index blobs and detect staged renames.

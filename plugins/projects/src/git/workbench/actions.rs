@@ -15,8 +15,8 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(super) struct Actions {
-    busy: Cell<bool>,
-    commit: RefCell<Option<TaskHandle>>,
+    pub(super) busy: Cell<bool>,
+    pub(super) process: RefCell<Option<TaskHandle>>,
     worker: RefCell<Option<thread::JoinHandle<()>>>,
     write_task: WriteTask,
     input_root: RefCell<Option<PathBuf>>,
@@ -274,7 +274,7 @@ impl Git {
                         };
                         Box::new(move |cx| {
                             if let Some(git) = cx.services.get::<Git>() {
-                                git.actions.commit.borrow_mut().take();
+                                git.actions.process.borrow_mut().take();
                                 let result = if outcome.succeeded() {
                                     git.clear_commit_draft(&root, &message);
                                     Ok(label)
@@ -293,7 +293,7 @@ impl Git {
         })
         .map_err(CommandError::failed)?;
         self.actions.busy.set(true);
-        *self.actions.commit.borrow_mut() = Some(task);
+        *self.actions.process.borrow_mut() = Some(task);
         cx.shell.set_status(if amend {
             "Amending commit…"
         } else {
@@ -302,7 +302,7 @@ impl Git {
         Ok(())
     }
 
-    fn idle(&self) -> Result<(), CommandError> {
+    pub(super) fn idle(&self) -> Result<(), CommandError> {
         if self.actions.busy.get() {
             Err(CommandError::failed("Another Git operation is in progress"))
         } else {
@@ -533,7 +533,7 @@ impl Git {
     }
 
     /// Serializes writes and confirmation preparation, leaving the UI responsive.
-    fn work<T: Send + 'static>(
+    pub(super) fn work<T: Send + 'static>(
         &self,
         cx: &mut CommandContext<'_>,
         run: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -582,7 +582,7 @@ impl Git {
         self.refresh_after_write(cx);
     }
 
-    fn refresh_after_write(&self, cx: &mut CommandContext<'_>) {
+    pub(super) fn refresh_after_write(&self, cx: &mut CommandContext<'_>) {
         self.invalidate_review();
         self.update_documents(cx);
         self.document_saved(Path::new(""), cx);
@@ -599,16 +599,23 @@ impl ModuleResource for Git {
         // The platform closes the inbox before joining this worker, so an
         // undelivered completion cannot keep the worker or index lock alive.
         let worker = self.actions.worker.borrow_mut().take();
-        let Some(commit) = self.actions.commit.borrow_mut().take() else {
+        let Some(process) = self.actions.process.borrow_mut().take() else {
             return worker.map(Into::into);
         };
+        if self.sync.running() {
+            process.cancel();
+        }
+        let fetch_finished = self.sync.fetch_finished.borrow_mut().take();
         Some(
             thread::spawn(move || {
                 if let Some(worker) = worker {
                     let _ = worker.join();
                 }
-                while !commit.is_finished() {
+                while !process.is_finished() {
                     thread::sleep(Duration::from_millis(10));
+                }
+                if let Some(finished) = fetch_finished {
+                    let _ = finished.recv();
                 }
             })
             .into(),
@@ -623,7 +630,11 @@ fn change_root(row: &str) -> Option<PathBuf> {
     Some(navigation::file_id_path(root)?.into_owned())
 }
 
-fn dirty_paths(shell: &Shell, root: &Path, identities: Option<&[FileIdentity]>) -> Vec<String> {
+pub(super) fn dirty_paths(
+    shell: &Shell,
+    root: &Path,
+    identities: Option<&[FileIdentity]>,
+) -> Vec<String> {
     shell
         .documents()
         .iter()
@@ -635,12 +646,7 @@ fn dirty_paths(shell: &Shell, root: &Path, identities: Option<&[FileIdentity]>) 
                 return None;
             }
             // An incomplete scan cannot rule out an alias of a tracked file.
-            let relevant = path.starts_with(root)
-                || identities.is_none_or(|identities| {
-                    session
-                        .file_identity()
-                        .is_some_and(|identity| identities.contains(&identity))
-                });
+            let relevant = worktree_file(&path, session.file_identity(), root, identities);
             relevant.then(|| {
                 path.strip_prefix(root)
                     .unwrap_or(&path)
@@ -649,6 +655,18 @@ fn dirty_paths(shell: &Shell, root: &Path, identities: Option<&[FileIdentity]>) 
             })
         })
         .collect()
+}
+
+pub(super) fn worktree_file(
+    path: &Path,
+    identity: Option<FileIdentity>,
+    root: &Path,
+    identities: Option<&[FileIdentity]>,
+) -> bool {
+    path.starts_with(root)
+        || identities.is_none_or(|identities| {
+            identity.is_some_and(|identity| identities.contains(&identity))
+        })
 }
 
 fn sessions_for_file<'a>(

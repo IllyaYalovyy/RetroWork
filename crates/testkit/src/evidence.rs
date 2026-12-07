@@ -379,6 +379,26 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "git-review",
     },
     Subject {
+        scenario: crate::scenarios::GIT_SYNC,
+        control: crate::scenarios::DROPPED_BRANCH_PICKER,
+        checkpoints: &[
+            "branch-menu",
+            "unsaved-switch-refused",
+            "rejected-push",
+            "missing-upstream",
+            "ignored-pull-refused",
+            "pulled-source",
+            "filtered-remote",
+            "new-branch-dismissed",
+            "cancelled-push",
+            "diverged-pull",
+            "merge-in-progress",
+            "rebase-in-progress",
+            "rebase-continued",
+        ],
+        prefix: "git-sync",
+    },
+    Subject {
         scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
         control: crate::scenarios::DROPPED_PROJECT_SEARCH,
         checkpoints: &[
@@ -691,7 +711,10 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::PROJECT_REPLACEMENT];
+pub const UNDER_REVIEW: &[&str] = &[
+    crate::scenarios::GIT_SYNC,
+    crate::scenarios::CARGO_DEPENDENCIES,
+];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

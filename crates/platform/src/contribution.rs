@@ -396,7 +396,7 @@ impl fmt::Display for KeyChord {
     }
 }
 
-pub(crate) type StatusItem = Rc<dyn Fn(&Shell) -> Option<String>>;
+pub(crate) type StatusItem = (Rc<dyn Fn(&Shell) -> Option<String>>, Option<MenuId>);
 
 /// Everything active modules have contributed.
 #[derive(Default)]
@@ -527,7 +527,17 @@ impl Contributions {
 
     /// Text supplied by active modules for the status bar, in activation order.
     pub fn status_items<'a>(&'a self, shell: &'a Shell) -> impl Iterator<Item = String> + 'a {
-        self.status_items.iter().filter_map(move |item| item(shell))
+        self.status_entries(shell).map(|(text, _)| text)
+    }
+
+    /// Visible status text and the menu, if any, that clicking it opens.
+    pub fn status_entries<'a>(
+        &'a self,
+        shell: &'a Shell,
+    ) -> impl Iterator<Item = (String, Option<&'a MenuId>)> + 'a {
+        self.status_items
+            .iter()
+            .filter_map(move |(text, menu)| Some((text(shell)?, menu.as_ref())))
     }
 
     /// Moves everything from `staged` into `self`. The caller has already

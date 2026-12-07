@@ -19,6 +19,7 @@ mod dependencies;
 mod dependency_changes;
 mod everyday;
 mod git;
+mod git_sync;
 pub use cargo_actions::{
     CARGO_ACTIONS, DROPPED_CARGO_CHECK, choose_cargo_check, prepare_cargo_check,
 };
@@ -43,6 +44,9 @@ pub use git::{
     DROPPED_GIT_CHANGES, DROPPED_GIT_COMMIT, DROPPED_GIT_REVIEW, GIT_REVIEW, click_git_commit,
     commit_everyday, expect_git_commit_undelivered, git_fixture, next_git_change, open_git_changes,
     prepare_git_commit, prepare_git_review, review_git_changes, seed_git,
+};
+pub use git_sync::{
+    DROPPED_BRANCH_PICKER, GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync,
 };
 
 /// One user workflow.
@@ -140,6 +144,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: GIT_REVIEW,
         proves: "opens HEAD and index comparisons, navigates and reverts hunks, undoes the revert, and edits and saves through the ordinary source",
         run: git::git_changes,
+        native_only: true,
+    },
+    Scenario {
+        name: GIT_SYNC,
+        proves: "uses both Git menus and the branch shortcut to create and switch branches, fetch, pull, push, cancel, stash, pop and recover real merge and rebase conflicts",
+        run: git_sync::git_sync,
         native_only: true,
     },
     Scenario {

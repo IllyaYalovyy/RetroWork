@@ -175,9 +175,18 @@ fn browse_dependency_tree(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn follow_dependency_definitions(ui: &mut Ui<'_>) -> Outcome {
-    reveal_project_item(ui, &project_node("target:workspace-app:bin:workspace-app"))?;
-    ui.double_click(&project_node("target:workspace-app:bin:workspace-app"))?;
-    ui.click(LANGUAGE_SERVERS_TAB)?;
+    let target = project_node("target:workspace-app:bin:workspace-app");
+    reveal_project_item(ui, &target)?;
+    let row = ui
+        .visible(&target)?
+        .visible
+        .expect("visible project target");
+    ui.scroll_at(row.center(), 0)?;
+    ui.double_click(&target)?;
+    ui.wait_for("the workspace application source", |snapshot| {
+        selected_source(snapshot, "/fixtures/dependencies/", "/app/src/main.rs")
+    })?;
+    reach_dock_tab(ui, "bottom", LANGUAGE_SERVERS_TAB)?;
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
         expect_rust_analyzer_at(ui, "/fixtures/dependencies", "Ready", "1", "0")
     })?;
@@ -202,7 +211,7 @@ fn follow_dependency_definitions(ui: &mut Ui<'_>) -> Outcome {
         |snapshot| selected_source(snapshot, "/git/checkouts/", "/package/src/detail.rs"),
     )?;
     ui.expect_text_contains("doc.position", "Read-only · Ln 2, Col 8")?;
-    ui.click(LANGUAGE_SERVERS_TAB)?;
+    reach_dock_tab(ui, "bottom", LANGUAGE_SERVERS_TAB)?;
     expect_rust_analyzer_at(ui, "/fixtures/dependencies", "Ready", "4", "0")?;
     ui.checkpoint("definition-within-checkout")
 }
@@ -283,7 +292,7 @@ fn search_dependency_sources(ui: &mut Ui<'_>) -> Outcome {
         selected_source(snapshot, "/git/checkouts/", "/shared/checkout-note.rs")
     })?;
     ui.expect_text_contains("doc.position", "Read-only")?;
-    ui.click(LANGUAGE_SERVERS_TAB)?;
+    reach_dock_tab(ui, "bottom", LANGUAGE_SERVERS_TAB)?;
     expect_rust_analyzer_at(ui, "/fixtures/dependencies", "Ready", "5", "0")?;
     ui.checkpoint("shared-checkout-source")?;
     ui.press("ctrl-p")?;

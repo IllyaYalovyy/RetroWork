@@ -208,6 +208,48 @@ those files have no Changes row. If a status scan is incomplete, the warning
 also includes external drafts whose relationship to the worktree is unknown.
 After a write attempt the worker refreshes both status and the open comparison.
 
+### Branches and remotes
+
+The Git menu and branch indicator share commands that resolve the active
+project to its nearest worktree. The picker reads local and remote-tracking
+refs with gix on the Git action worker. It skips symbolic aliases and branch
+names that cannot be passed to the runner as UTF-8. It shows up to 100 matches
+at once and rejects a scan exceeding 10,000 refs of either kind. A picker
+opened for a different worktree cannot start a write.
+
+Native Git runs switch, fetch, pull, push, stash and merge or rebase recovery
+through the platform task runner. The worktree's native metadata directory,
+including the per-worktree directory for a linked checkout, gives the branch
+indicator its merge or rebase state. Continue uses Git's prepared message.
+Git Output keeps the latest command's bounded output and exit state. Git
+actions are serialized with index and commit actions. Cancellation signals
+Git's process group. Once it exits, the workbench releases the document lease
+and rereads Git and editor state. Cancellation leaves any changes Git already
+published in place.
+
+Switch protects ignored paths and does not allow Git to guess the branch.
+Selecting a remote ref asks Git to create a local tracking branch. New Branch
+creates and switches at HEAD. Pull explicitly fetches the configured
+upstream into a temporary worktree ref unique to that operation. It resolves
+the commit before deleting the ref and merges that commit in fast-forward-only
+mode. A competing fetch can update its own refs during this process. The
+temporary ref is also removed after a failed or cancelled fetch. The fetch
+fails if the branch was deleted, even when the cached
+remote-tracking ref still exists. The merge protects
+local ignored paths and skips autostash. A refused or cancelled
+pull may leave remote-tracking refs updated by the fetch.
+Push follows the user's configured push remote and refspec, including Git's
+upstream requirements. Stash saves tracked changes and Pop applies the latest
+stash. There is no remote editor,
+interactive terminal or dedicated conflict editor. Use configured credential
+helpers, SSH agents or askpass programs for authentication.
+
+Before a worktree update, Projects refuses unsaved and saving editor
+sessions and reserves clean open files until the process exits. The existing
+editor watch path adopts changes in clean buffers and reports missing files
+or conflicts. External Git commands may still update the worktree. Changes
+made outside the IDE are discovered by the periodic Git refresh.
+
 ## Modules and contributions
 
 A module has a manifest (id, version, kind, required platform API version,

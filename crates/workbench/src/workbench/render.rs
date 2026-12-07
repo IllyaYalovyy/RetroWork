@@ -73,6 +73,7 @@ impl Workbench {
                         move |this, _: &ClickEvent, _, cx| {
                             this.open_menu =
                                 (this.open_menu.as_ref() != Some(&id)).then(|| id.clone());
+                            this.menu_from_status = false;
                             cx.notify();
                         }
                     }))
@@ -80,7 +81,10 @@ impl Workbench {
                         let id = id.clone();
                         move |this, hovered: &bool, _, cx| {
                             // With a menu open, moving along the bar switches menus.
-                            if *hovered && this.open_menu.as_ref().is_some_and(|open| open != &id) {
+                            if *hovered
+                                && !this.menu_from_status
+                                && this.open_menu.as_ref().is_some_and(|open| open != &id)
+                            {
                                 this.open_menu = Some(id.clone());
                                 cx.notify();
                             }
@@ -170,7 +174,11 @@ impl Workbench {
             div()
                 .id("menu-backdrop")
                 .absolute()
-                .top(px(MENU_BAR_HEIGHT))
+                .top(px(if self.menu_from_status {
+                    0.
+                } else {
+                    MENU_BAR_HEIGHT
+                }))
                 .left_0()
                 .right_0()
                 .bottom_0()
@@ -185,8 +193,13 @@ impl Workbench {
                 .child(
                     div()
                         .absolute()
-                        .top_0()
-                        .left(px(left))
+                        .map(|popup| {
+                            if self.menu_from_status {
+                                popup.bottom(px(STATUS_BAR_HEIGHT)).right_2()
+                            } else {
+                                popup.top_0().left(px(left))
+                            }
+                        })
                         .min_w(px(230.))
                         .py_1()
                         .bg(surface())
@@ -612,12 +625,12 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_status_bar(&self, cx: &App) -> impl IntoElement {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.platform.shell().status().to_owned();
         let items = self
             .platform
             .contributions()
-            .status_items(self.platform.shell());
+            .status_entries(self.platform.shell());
         let theme = cx.theme().mode.name();
         let modules = self.platform.modules();
         let active = modules.iter().filter(|module| module.is_active()).count();
@@ -644,18 +657,33 @@ impl Workbench {
                     .child(status.clone())
                     .child(Probe::new("status.message", Role::Text, status).element(&self.frame)),
             )
-            .children(items.enumerate().map(|(index, text)| {
+            .children(items.enumerate().map(|(index, (text, menu))| {
+                let id = format!("status.item.{index}");
+                let (title, role) = if menu.is_some() {
+                    (format!("{text} ▾"), Role::Menu)
+                } else {
+                    (text.clone(), Role::Text)
+                };
                 div()
+                    .id(eid(id.clone()))
                     .relative()
                     .max_w(gpui::relative(0.48))
                     .min_w_0()
                     .pl_3()
                     .truncate()
-                    .child(text.clone())
-                    .child(
-                        Probe::new(format!("status.item.{index}"), Role::Text, text)
-                            .element(&self.frame),
-                    )
+                    .when_some(menu.cloned(), |item, menu| {
+                        item.cursor_pointer()
+                            .hover(|style| style.bg(hover()))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.activated(&format!("status.menu.{menu}"));
+                                this.focus_before_menu = window.focused(cx);
+                                this.menu_from_status = true;
+                                this.open_menu = Some(menu.clone());
+                                cx.notify();
+                            }))
+                    })
+                    .child(title)
+                    .child(Probe::new(id, role, text).element(&self.frame))
             }))
             .child(
                 div()

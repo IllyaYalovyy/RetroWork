@@ -2,6 +2,7 @@
 
 mod actions;
 mod comparison;
+mod sync;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -49,6 +50,7 @@ struct Request {
 struct Repositories {
     projects: BTreeMap<PathBuf, Result<Option<PathBuf>, String>>,
     worktrees: BTreeMap<PathBuf, Result<Status, String>>,
+    operations: BTreeMap<PathBuf, Result<Option<sync::InProgress>, String>>,
 }
 
 impl Repositories {
@@ -61,6 +63,9 @@ impl Repositories {
                     repo.map(|repo| {
                         let root = repo.workdir().expect("discovered worktree").to_owned();
                         result.worktrees.entry(root.clone()).or_insert_with(|| {
+                            result
+                                .operations
+                                .insert(root.clone(), sync::in_progress(&root));
                             repository::status(&repo).map_err(|error| format!("{error:?}"))
                         });
                         root
@@ -178,6 +183,7 @@ pub(crate) struct Git {
     source_error: RefCell<Option<String>>,
     review: RefCell<ReviewState>,
     actions: actions::Actions,
+    sync: sync::Sync,
 }
 
 impl Git {
@@ -196,12 +202,11 @@ impl Git {
             source_error: RefCell::default(),
             review: RefCell::default(),
             actions: actions::Actions::new(cx.inbox().clone()),
+            sync: sync::Sync::default(),
         });
         cx.provide(git.clone())?;
         cx.manage(git.clone());
         cx.observe_documents(git.clone());
-        let status = git.clone();
-        cx.status_item(move |_| status.status_text());
         cx.view(
             ViewId::literal(VIEW),
             "Changes",
@@ -224,6 +229,7 @@ impl Git {
         cx.key_binding("ctrl-alt-g", CommandId::literal(COMMAND), None)?;
         git.contribute_review(cx)?;
         git.contribute_actions(cx)?;
+        git.contribute_sync(cx)?;
         Ok(git)
     }
 
@@ -245,7 +251,19 @@ impl Git {
                     .as_ref()
                     .map_or_else(String::new, |error| format!(" · Gutter: {error}"));
                 let filters = filter_warning(status);
-                Some(format!("Git: {}{suffix}{filters}{detail}", status.branch))
+                let operation = project
+                    .as_ref()
+                    .and_then(|project| repos.projects.get(&project.root)?.as_ref().ok()?.as_ref())
+                    .and_then(|root| repos.operations.get(root))
+                    .map_or("", |state| match state {
+                        Ok(Some(state)) => state.description(),
+                        Ok(None) => "",
+                        Err(_) => " · Repository state unavailable",
+                    });
+                Some(format!(
+                    "Git: {}{operation}{suffix}{filters}{detail}",
+                    status.branch
+                ))
             }
             Some(Err(error)) => Some(format!("Git: {error}")),
             None => gutter.as_ref().map(|error| format!("Git gutter: {error}")),

@@ -26,7 +26,7 @@ native workbench views still need to be compiled into the application.
 | Build, run and test | Cargo builds and runs selected targets with named build and run configurations. The IDE can save dirty source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
 | Check, Clippy, Clean and Build Documentation | The Run and Projects context menus and keyboard shortcuts launch the selected Cargo scope in the shared task runner with Stop and visible commands. Check and Clippy diagnostics open their source from Problems and Clippy includes lint names. Check, Clippy and Doc use Cargo's default members at the workspace root. A target Clean applies to the owning package across profiles. Doc builds HTML for libraries, binaries and examples without dependency docs. A successful Doc offers to open the first reported index through the desktop handler until the next task starts for that project. |
 | Debug | Launch a local Cargo binary, example or single Rust test. Attach to a process under the current Linux user with GDB and detach without terminating it. One local session is supported at a time. Remote debugging is outside the MVP. |
-| Search and Git | Find text in open projects, including open editor revisions. Review text diffs against the index or HEAD, stage and discard changes, and commit or amend using local Git. Remote operations and merge-conflict resolution are outside the MVP. |
+| Search and Git | Find text in open projects, including open editor revisions. Review, stage, discard, commit or amend changes, switch branches, fetch, fast-forward pull and push. Resolve conflicts in the editor and use Git to continue or abort an in-progress merge or rebase. |
 | Restore and recover | Restore projects, source tabs and saved breakpoint state after normal exit. Restore drafts durably recorded before interruption. Conflicting disk revisions require explicit resolution. Project Health reports bad manifests and missing tools and offers actions to retry discovery or restart analysis. |
 
 The release scenario is `everyday-rust-edit-and-test`. It uses a local,
@@ -77,6 +77,16 @@ work beyond the MVP.
   staging leave editor drafts intact and warn when staged content may differ.
   Failures are visible in Output. Commit messages use a single-line field.
   The [Git architecture notes](architecture.md#git-writes) describe patch limits.
+- The Git menu and branch indicator target the active project's worktree.
+  The branch picker filters local and remote-tracking branches. New Branch
+  creates and switches at HEAD. Fetch, fast-forward Pull and Push use
+  native Git, with cancellable execution and diagnostics in Git Output.
+  Save worktree buffers before switching or pulling. Open clean buffers follow
+  disk changes. Stash and Pop handle the latest stash of tracked changes.
+  The indicator reports an in-progress merge or rebase, with Abort and
+  Continue in the menu. Use the editor and Changes to resolve and stage files.
+  Native credentials need a helper, agent or askpass program.
+  [Branch and remote limits](architecture.md#branches-and-remotes)
 
 - Run > Debug builds the selected Cargo binary or example with debug
   information after the same workspace save checks as Build, Run and Test.

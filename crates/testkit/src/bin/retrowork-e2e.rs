@@ -781,6 +781,12 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
+        scenarios::GIT_SYNC => {
+            scenarios::seed_git_sync(directory)?;
+            let workspace = directory.join("sync-project");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::PROJECT_TEXT_SEARCH => {
             return App::launch_configured(server, setup, &state, directory, "app", |command| {
                 command.env(
@@ -861,6 +867,14 @@ fn launch_shared_app<'a>(
         retrowork_platform::StateStore::new(state.join("state.json")).save(&saved),
         "seed the saved project session",
     )?;
+    if scenario == scenarios::GIT_SYNC {
+        return App::launch_configured(server, setup, &state, directory, "app", |command| {
+            command
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("LC_ALL", "C");
+        });
+    }
     if scenario == scenarios::CARGO_ACTIONS {
         use std::os::unix::fs::PermissionsExt as _;
         let bin = directory.join("desktop-bin");
@@ -1363,7 +1377,13 @@ fn run_shared(
             .then(|| AttachFixture::start(&directory))
             .transpose()?;
         println!("       started in {:.1?}", app.startup);
-        let outcome = (scenario.run)(&mut Ui::new(&mut app));
+        let mut ui = Ui::new(&mut app);
+        let outcome = (scenario.run)(&mut ui).and_then(|()| {
+            if scenario.name == scenarios::GIT_SYNC {
+                scenarios::recover_git_sync(&mut ui, &directory)?;
+            }
+            Ok(())
+        });
         // Evidence of the final state, pass or fail.
         let last = if outcome.is_ok() { "final" } else { "failure" };
         let shot = app.screenshot(last);
@@ -2554,6 +2574,11 @@ fn run_negative_controls(
             scenarios::GIT_REVIEW,
         ),
         (
+            scenarios::DROPPED_BRANCH_PICKER,
+            Fault::DropKeyboard,
+            scenarios::GIT_SYNC,
+        ),
+        (
             scenarios::DROPPED_PROJECT_SEARCH,
             Fault::DropKeyboard,
             scenarios::PROJECT_TEXT_SEARCH,
@@ -2758,6 +2783,7 @@ fn run_negative_controls(
                             scenarios::click_git_commit(&mut ui)
                         }
                         (scenarios::GIT_REVIEW, _) => scenarios::next_git_change(&mut ui),
+                        (scenarios::GIT_SYNC, _) => scenarios::open_branch_shortcut(&mut ui),
                         (scenarios::PROJECT_TEXT_SEARCH, _) => {
                             scenarios::open_project_text_search(&mut ui)
                         }
@@ -2861,6 +2887,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_GIT_REVIEW => {
                             "trace has no `ui.activate key.ctrl-alt-j`"
+                        }
+                        scenarios::DROPPED_BRANCH_PICKER => {
+                            "trace has no `ui.activate key.ctrl-alt-b`"
                         }
                         scenarios::DROPPED_PROJECT_SEARCH => {
                             "trace has no `ui.activate key.ctrl-shift-f`"

@@ -29,7 +29,7 @@ build)
     need "setsid for process runner tests" "Provide util-linux" /usr/bin/setsid --version
     need "Python for the Linux debugger supervisor and scripted adapter" "Provide Python 3 with ctypes" python3 -I -c 'import ctypes'
     need "Ninja for project integration tests" "Fedora: dnf install ninja-build | Debian: apt install ninja-build" command -v ninja
-    need "Git for repository writes and fixtures" "Provide the git executable" git --version
+    need "Git for worktree operations, remotes and fixtures" "Provide the git executable" git --version
     need "C compiler and linker (cc)" "Fedora: dnf install gcc | Debian: apt install build-essential" command -v cc
     # Libraries GPUI links against on Linux (X11 and Wayland back ends, text).
     for entry in \

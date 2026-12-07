@@ -35,8 +35,7 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
   Python 3 runs the Linux debugger supervisor and the scripted adapter tests.
 - ACL tools (`setfacl`) for metadata-preservation tests, Ninja (used by the second provider and its tests), a C toolchain, `pkg-config`, and development files for libxcb, libxkbcommon,
   libxkbcommon-x11, wayland, freetype and fontconfig.
-- Git (tested with 2.56.1) for staging, discarding and committing from the workbench
-  and for repository tests.
+- Git (tested with 2.56.1) for repository actions and tests.
 - A Vulkan driver. A GPU is not required: Mesa lavapipe renders in software.
 - For UI and performance tests: a Wayland session with `Xwayland` installed
   (each run starts a private nested X server), or `RETROWORK_E2E_DISPLAY`
@@ -92,8 +91,8 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
 Local builds and tests use Cargo, including its dependency resolution, build
 scripts and procedural macros. rust-analyzer can also run project code during
 analysis when enabled through the Rust project policy and confirmed for that
-workspace. The debugger handles one local session at a time. Git Changes
-covers local review, staging, commit and amend. See [MVP support and limits](docs/status.md#rust-mvp-support).
+workspace. The debugger handles one local session at a time. See
+[MVP support and limits](docs/status.md#rust-mvp-support).
 
 ## Git status and change review
 
@@ -119,6 +118,27 @@ worktree. Git uses the staged snapshot with your configured identity, hooks
 and signing. Failures appear in Output and keep the draft available for
 retry. The message field accepts one line. Editor drafts remain in the editor.
 [Git status and comparison limits](docs/architecture.md#git-status)
+
+## Switch branches and sync with remotes
+
+Open the Git menu or click the branch indicator for the active project.
+Choose **Switch Branch** (Ctrl+Alt+B) and type to filter local and
+remote-tracking branches. Switch to a remote branch to create its local
+tracking branch. **New Branch** creates and checks out a branch at HEAD.
+
+**Fetch**, **Pull** and **Push** use native Git with the repository's
+configured remotes, credential helpers and SSH. Pull accepts fast-forwards
+and reports divergence. Git Output shows progress, exit status and errors.
+Use **Cancel Git Task** to stop a running command. Git has no terminal in the
+workbench, so authentication needs an agent, helper or askpass program.
+
+Save editor drafts before changing the worktree. Switch and Pull refuse
+overwrites of conflicting local files, and clean editors follow changes
+on disk. **Stash** saves staged and unstaged tracked changes. **Pop** applies
+the latest stash. An in-progress merge or rebase appears beside the branch.
+Resolve and stage its files before choosing **Continue**, or choose **Abort**
+to ask Git to end it. Resolve conflicts in the ordinary editor.
+[Git synchronization limits](docs/architecture.md#branches-and-remotes)
 
 ## Install on Linux
 

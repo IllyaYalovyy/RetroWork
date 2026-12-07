@@ -153,6 +153,7 @@ pub struct Workbench {
     /// A modal dialog owns input until it has finished closing.
     dialog_open: bool,
     open_menu: Option<MenuId>,
+    menu_from_status: bool,
     /// What had the keyboard when the open menu was opened.
     focus_before_menu: Option<FocusHandle>,
     /// Where the command now running from a menu should find the keyboard
@@ -372,6 +373,7 @@ impl Workbench {
             path_prompt: None,
             dialog_open: false,
             open_menu: None,
+            menu_from_status: false,
             focus_before_menu: None,
             return_focus: None,
             context_menu: None,
