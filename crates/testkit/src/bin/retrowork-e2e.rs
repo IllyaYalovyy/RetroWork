@@ -666,6 +666,70 @@ fn seed_dependency_changes(directory: &Path, workspace: &Path) -> Outcome {
     Ok(())
 }
 
+/// Seeds a Cargo workspace with a check error, a stoppable build script and a custom artifact path.
+fn seed_cargo_actions(workspace: &Path) -> Outcome {
+    // Cargo includes every enabled feature in the stdout artifact record.
+    let features: Vec<_> = (0..100)
+        .map(|number| format!("feature_{number}_{}", "x".repeat(90)))
+        .collect();
+    let mut manifest = toml::Table::new();
+    let mut feature_table = toml::Table::new();
+    for feature in &features {
+        feature_table.insert(feature.clone(), toml::Value::Array(Vec::new()));
+    }
+    feature_table.insert(
+        "default".into(),
+        toml::Value::Array(features.into_iter().map(toml::Value::String).collect()),
+    );
+    manifest.insert("features".into(), toml::Value::Table(feature_table));
+    let tool_manifest = format!(
+        "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{}",
+        toml::to_string(&manifest).map_err(|error| error.to_string())?
+    );
+    for (file, content) in [
+        (
+            ".retrowork/project.toml",
+            "version = 1\nname = \"cargo-actions\"\nprovider = \"cargo\"\n",
+        ),
+        (
+            ".cargo/config.toml",
+            "[build]\ntarget-dir = \"cargo artifacts\"\n",
+        ),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"tool\"]\nresolver = \"3\"\n",
+        ),
+        ("tool/Cargo.toml", &tool_manifest),
+        (
+            "tool/src/main.rs",
+            "fn main() {\n    let _: u32 = \"broken\";\n    let values: Vec<_> = std::env::args().collect();\n    if values.len() == 0 { println!(\"empty\"); }\n}\n",
+        ),
+        ("tool/hold-ready", ""),
+        (
+            "tool/build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=hold");
+    let hold = std::path::Path::new("hold");
+    if hold.is_file() {
+        std::fs::write("hold-ready", "waiting").unwrap();
+        while hold.is_file() {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+}
+"#,
+        ),
+    ] {
+        let path = workspace.join(file);
+        io(
+            fs::create_dir_all(path.parent().expect("fixture file has a parent")),
+            "make Cargo fixture directory",
+        )?;
+        io(fs::write(&path, content), "write Cargo action fixture")?;
+    }
+    Ok(())
+}
+
 /// Seeds the project session and selects the scripted server for scenarios that need it.
 fn launch_shared_app<'a>(
     server: &'a XServer,
@@ -675,6 +739,12 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::CARGO_ACTIONS => {
+            let workspace = directory.join("cargo-actions");
+            seed_cargo_actions(&workspace)?;
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::CARGO_DEPENDENCIES => {
             let workspace = directory.join("fixtures/dependencies");
             let open = serde_json::json!([{ "root": workspace }]);
@@ -778,6 +848,45 @@ fn launch_shared_app<'a>(
         retrowork_platform::StateStore::new(state.join("state.json")).save(&saved),
         "seed the saved project session",
     )?;
+    if scenario == scenarios::CARGO_ACTIONS {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = directory.join("desktop-bin");
+        io(
+            fs::create_dir(&bin),
+            "make desktop launcher fixture directory",
+        )?;
+        let launcher = bin.join("xdg-open");
+        io(
+            fs::write(
+                &launcher,
+                r#"#!/bin/sh
+case "$1" in
+    file://*/cargo-actions/cargo%20artifacts/doc/tool/index.html)
+        printf 'tool index\n' > "$RETROWORK_TEST_OPENED_DOCUMENTATION" ;;
+    *) printf 'unexpected URL: %s\n' "$1" > "$RETROWORK_TEST_OPENED_DOCUMENTATION" ;;
+esac
+"#,
+            ),
+            "write desktop launcher fixture",
+        )?;
+        io(
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)),
+            "make desktop launcher fixture executable",
+        )?;
+        let opened = directory.join("opened-documentation");
+        io(
+            fs::write(&opened, ""),
+            "initialize desktop launcher receipt",
+        )?;
+        let path = env::var_os("PATH").unwrap_or_default();
+        let paths = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))
+            .map_err(|error| error.to_string())?;
+        return App::launch_configured(server, setup, &state, directory, "app", |command| {
+            command
+                .env("PATH", paths)
+                .env("RETROWORK_TEST_OPENED_DOCUMENTATION", opened);
+        });
+    }
     if scenario == scenarios::CARGO_DEPENDENCIES {
         let cache = seed_dependency_checkout(setup, directory)?;
         return App::launch_configured(server, setup, &state, directory, "app", |command| {
@@ -2251,6 +2360,11 @@ fn run_negative_controls(
 ) -> Vec<ControlReport> {
     let controls = [
         (
+            scenarios::DROPPED_CARGO_CHECK,
+            Fault::DropPointer,
+            scenarios::CARGO_ACTIONS,
+        ),
+        (
             scenarios::DROPPED_DEPENDENCY_CONFIRM,
             Fault::DropPointer,
             scenarios::CARGO_DEPENDENCY_CHANGES,
@@ -2529,6 +2643,9 @@ fn run_negative_controls(
                 if scenario == scenarios::CARGO_DEPENDENCY_CHANGES {
                     scenarios::prepare_dependency_change(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::CARGO_ACTIONS {
+                    scenarios::prepare_cargo_check(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::CARGO_CREATION {
                     scenarios::prepare_cargo_creation(&mut Ui::new(&mut app))?;
                 }
@@ -2555,6 +2672,7 @@ fn run_negative_controls(
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
                     match (scenario, main) {
+                        (scenarios::CARGO_ACTIONS, _) => scenarios::choose_cargo_check(&mut ui),
                         (scenarios::CARGO_DEPENDENCY_CHANGES, _) => {
                             scenarios::confirm_dependency_change(&mut ui)
                         }
@@ -2629,7 +2747,9 @@ fn run_negative_controls(
                 if name == scenarios::DROPPED_GIT_COMMIT && outcome.is_err() {
                     scenarios::expect_git_commit_undelivered(&mut Ui::new(&mut app))?;
                 }
-                if name == scenarios::DROPPED_DEPENDENCY_CONFIRM && outcome.is_err() {
+                if matches!(name, scenarios::DROPPED_DEPENDENCY_CONFIRM | scenarios::DROPPED_CARGO_CHECK)
+                    && outcome.is_err()
+                {
                     Ui::new(&mut app).expect_no_trace(0, "task.started")?;
                 }
                 app.screenshot("after")?;
@@ -2639,6 +2759,7 @@ fn run_negative_controls(
                 // The scenario failed because of the fault: detected.
                 Ok(Err(failure)) => {
                     let expected = match name {
+                        scenarios::DROPPED_CARGO_CHECK => "trace has no `ui.activate menu.run.cargo.check`",
                         scenarios::DROPPED_DEPENDENCY_CONFIRM => {
                             "trace has no `dialog.closed dependency-command.confirm`"
                         }

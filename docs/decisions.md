@@ -1,5 +1,18 @@
 # Decisions
 
+## Cargo project actions and generated documentation
+
+Use the existing Cargo and pinned Clippy tools, Projects task runner and
+XTEST harness. Cargo already owns scope selection, diagnostic JSON and
+artifact cleanup. Its JSON artifact record supplies the documentation
+index even when the workspace configures a different output directory.
+Reuse the workspace's `url` crate in the workbench for file URL encoding and
+GPUI's desktop URL handler for opening the index after the user chooses
+Open Generated Documentation. This avoids rebuilding Cargo's output path,
+hand-encoding URLs, or running a separate browser command from the plugin.
+The native test stands in for GPUI's existing Linux `xdg-open` launcher to
+observe the file URL the workbench delivered without starting a real browser.
+
 ## Cargo dependency management
 
 Reuse the project's Cargo executable and the existing Projects task runner,

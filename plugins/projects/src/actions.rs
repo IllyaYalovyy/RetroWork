@@ -664,6 +664,10 @@ impl ProjectWorkspace {
                 &process,
                 listing,
                 debug_environment.as_ref().map(|_| launch.scope.clone()),
+                requested
+                    .provider
+                    .produces_documentation(action)
+                    .then(|| launch.scope.clone()),
             )
             .map_err(|reason| {
                 self.record_build_failure(action, launch, reason.clone());
@@ -678,6 +682,7 @@ impl ProjectWorkspace {
             let session = &mut state.active;
             session.generation = generation;
             session.output.clear();
+            session.documentation_index = None;
             for line in session.tool_commands.values() {
                 session.output.push(line.text.clone(), line.tone);
             }
@@ -822,6 +827,7 @@ impl ProjectWorkspace {
                 mut duration,
                 listed,
                 artifact,
+                index,
             } => {
                 let Some(mut running) = session.task.take() else {
                     return;
@@ -874,6 +880,16 @@ impl ProjectWorkspace {
                     duration,
                 };
                 let summary = summary(&result, &session.problems);
+                if result.outcome.succeeded()
+                    && !running.stopped
+                    && let Some(index) = index
+                {
+                    session.output.push(
+                        "Open the index from Run > Open Generated Documentation.".into(),
+                        Tone::Info,
+                    );
+                    session.documentation_index = Some(index);
+                }
                 if let Some(launch) = running.build
                     && result.outcome != TaskOutcome::Cancelled
                 {
@@ -1000,6 +1016,30 @@ impl ProjectWorkspace {
             ));
         }
         line
+    }
+
+    /// Returns the index reported by the active project's last successful task.
+    pub(super) fn documentation_index(&self) -> Result<PathBuf, String> {
+        self.state
+            .borrow()
+            .active
+            .documentation_index
+            .clone()
+            .ok_or_else(|| "build documentation for this project first".into())
+    }
+
+    pub(super) fn open_documentation(
+        &self,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let index = self.documentation_index().map_err(CommandError::failed)?;
+        if !index.is_file() {
+            return Err(CommandError::failed(
+                "the generated index is missing; build documentation again",
+            ));
+        }
+        cx.shell.open_html(index);
+        Ok(())
     }
 }
 

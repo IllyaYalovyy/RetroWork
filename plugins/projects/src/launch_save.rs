@@ -210,6 +210,7 @@ impl ProjectWorkspace {
             ActionId::DEBUG,
         ]
         .contains(&action)
+            && !requested.provider.reads_sources(&action)
         {
             return self.start_requested(&action, &launch, requested, cx);
         }

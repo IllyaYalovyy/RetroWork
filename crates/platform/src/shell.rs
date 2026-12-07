@@ -333,6 +333,7 @@ pub struct Shell {
     consent: Option<(Confirmation, Consent)>,
     next_request_sequence: u64,
     path_request: Option<PathRequest>,
+    html_request: Option<PathBuf>,
     resource_changes: BTreeMap<DocumentId, ResourceChange>,
     edit_files: Vec<(PathBuf, Option<FileIdentity>)>,
     edit_lease: Weak<()>,
@@ -375,6 +376,7 @@ impl Default for Shell {
             consent: None,
             next_request_sequence: 0,
             path_request: None,
+            html_request: None,
             resource_changes: BTreeMap::new(),
             edit_files: Vec::new(),
             edit_lease: Weak::new(),
@@ -475,6 +477,16 @@ impl Shell {
     /// Takes the pending system picker request for the front end.
     pub fn take_path_request(&mut self) -> Option<PathRequest> {
         self.path_request.take()
+    }
+
+    /// Asks the front end to open a local HTML file with the desktop's URL handler.
+    pub fn open_html(&mut self, path: PathBuf) {
+        self.html_request = Some(path);
+    }
+
+    /// Takes the local HTML file to open after a command completes.
+    pub fn take_html_request(&mut self) -> Option<PathBuf> {
+        self.html_request.take()
     }
 
     /// Whether another document uses the path or captured identity, or is saving to it.

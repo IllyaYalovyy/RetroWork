@@ -52,6 +52,8 @@ impl ProjectRegistry {
                 }
                 let workspace = cx.require_service::<ProjectWorkspace>()?;
                 let available = action.clone();
+                let in_project_context = provider.action_in_project_context(&action);
+                let shortcut = provider.action_shortcut(&action);
                 let command = CommandId::new(&format!("projects.action.{}", definition.id))
                     .map_err(|error| ActivationError::new(error.to_string()))?;
                 cx.register_command(
@@ -69,10 +71,23 @@ impl ProjectRegistry {
                     MenuId::literal(MENU_RUN),
                     definition.id,
                     definition.title,
-                    command,
+                    command.clone(),
                     None,
                     100,
                 )?;
+                if in_project_context {
+                    cx.context_menu_item(
+                        MenuContext::TreeNode(ViewId::literal(VIEW_TREE)),
+                        definition.id,
+                        definition.title,
+                        command.clone(),
+                        None,
+                        35,
+                    )?;
+                }
+                if let Some(key) = shortcut {
+                    cx.key_binding(key, command, None)?;
+                }
             }
         }
         self.providers.register(cx, provider.id(), provider)

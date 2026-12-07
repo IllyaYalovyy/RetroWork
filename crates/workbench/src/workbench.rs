@@ -724,6 +724,15 @@ impl Workbench {
         if let Some(request) = self.platform.shell_mut().take_path_request() {
             self.choose_path(request, window, cx);
         }
+        if let Some(path) = self.platform.shell_mut().take_html_request()
+            && let Ok(url) = url::Url::from_file_path(&path)
+        {
+            cx.open_url(url.as_str());
+            self.platform
+                .shell_mut()
+                .trace_mut()
+                .record("desktop.open-url", url.as_str());
+        }
         if let Some(command) = self.platform.shell_mut().take_line_command() {
             self.run_line_command(command, window, cx);
         }

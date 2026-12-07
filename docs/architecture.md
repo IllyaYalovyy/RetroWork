@@ -402,19 +402,20 @@ uses. A build tool connects to these workflows through a `ProjectProvider`, regi
 
 | Provider method | Cargo |
 |---|---|
-| `actions()` | shared Build/Run/Test declarations |
+| `actions()` | shared Build/Run/Test plus Cargo Check, Clippy, Clean and Build Documentation |
 | `detect(directory)` | `Cargo.toml` exists |
 | `discovery(directory)` → tool invocation | `cargo metadata --format-version 1 --no-deps` |
 | `parse_discovery(output)` → `Project` | typed workspace packages, default members, targets and declared dependencies |
 | `enrich_discovery(project, invocation, query)` | optional locked, offline resolve graph on the same bounded discovery worker |
 | `logical_roots(project)` → categorized paths | conventional roots plus workspace manifest and lockfile |
 | `availability(project, action, scope)` → enabled or reason | validates the selection without constructing a process |
-| `plan(project, request)` → tool invocation | `cargo build\|run\|test [-p … --bin …] [profile, features, target, Cargo arguments] --message-format=json [-- arguments]` |
+| `plan(project, request)` → tool invocation | Cargo subcommand, supported scope selectors, build settings and output flags |
 | `default_build_configurations(project)` | Debug (dev) and Release (release) |
 | `configuration_facts(project, query)` → facts, on the discovery worker | custom profiles of the workspace manifest, `rustc --print target-list` |
 | `build_settings(project, facts)` → dialog fields | profile, features, all features, no default features, target triple, Cargo arguments |
 | `check_build_configuration(project, facts, configuration)` | names checked against metadata and facts |
-| `interpret(line)` → output lines and diagnostics | `compiler-message` JSON to located diagnostics |
+| `interpret(project, line)` → output lines and diagnostics | `compiler-message` JSON to located diagnostics, including Clippy lint names |
+| `produces_documentation(action)` and `documentation_index(project, scope, line)` | Doc opts into the runner's larger limit for stdout records and reads the local HTML index from a matching Cargo `compiler-artifact` record |
 
 The Cargo module also contributes **File > New Project** and
 **Project > New Package**. Both share the workbench's submitted-name field
@@ -452,8 +453,23 @@ start processes or touch the UI. A Maven, Go or Gradle provider implements
 the same methods; the scope (project, unit, target) and actions are
 not Cargo-specific. Ninja proves this with real `ninja -t targets all`
 discovery, Build/Run/Test and its custom `ninja.clean` action. Shared actions
-have common IDs; custom IDs belong to a provider namespace and automatically
-contribute commands/menu items.
+have common IDs. Custom IDs belong to a provider namespace. They contribute
+Run menu items and can opt into the project context menu or supply keyboard
+bindings.
+
+Check, Clippy and Build Documentation opt into the Build save pipeline.
+They use Cargo's default members for a workspace selection and name a
+package or individual supported target for narrower selections. The pinned
+toolchain checks for Clippy before starting and identifies how to install a
+missing component. Clean uses the configured artifact location and
+environment across profiles and honors Cargo's dry-run flag. Its narrowest
+selector is a package, so a target selection cleans the owning package. Doc restricts generation to
+selected crates and supports Cargo's library, binary and example selectors.
+The task worker keeps the first matching generated index. Projects publishes
+it for that session only if the current task succeeds without Stop, and
+clears it when the next task starts. The Open Generated Documentation
+command hands the local index to the GPUI workbench to open through the
+system's URL handler.
 
 Build and run configurations are part of the Projects contract. A
 `BuildConfiguration` has a name, environment variables and provider-owned

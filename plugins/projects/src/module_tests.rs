@@ -22,7 +22,7 @@ impl Runner {
         spec: &ProcessSpec,
         listing: Option<Listing>,
     ) -> Result<TaskHandle, String> {
-        self.spawn_with_artifact(spec, listing, None)
+        self.spawn_with_artifact(spec, listing, None, None)
     }
 
     pub(super) fn spawn_with_artifact(
@@ -30,13 +30,15 @@ impl Runner {
         spec: &ProcessSpec,
         mut listing: Option<Listing>,
         scope: Option<Scope>,
+        documentation: Option<Scope>,
     ) -> Result<TaskHandle, String> {
-        let limit = if scope.is_some() {
+        let limit = if scope.is_some() || documentation.is_some() {
             task::MAX_STDOUT_RECORD_BYTES
         } else {
             task::MAX_LINE_BYTES
         };
         let mut artifact = Ok(None);
+        let mut index = None;
         let runner = self.clone();
         task::spawn_with_stdout_limit(spec, limit, move |event| {
             let update = match event {
@@ -47,6 +49,9 @@ impl Runner {
                         .iter()
                         .filter(|line| listing.as_mut().is_none_or(|list| list.keep_line(line)))
                         .map(|line| {
+                            if index.is_none() && let Some(scope) = &documentation {
+                                index = runner.provider.documentation_index(&runner.project, scope, line);
+                            }
                             if let Some(scope) = &scope
                                 && let Some(path) = runner.provider.debug_artifact(&runner.project, scope, line)
                                 && let Ok(previous) = &artifact
@@ -69,6 +74,7 @@ impl Runner {
                 TaskEvent::Finished { outcome, duration } => Update::Finished {
                     listed: listing.take().map(Listing::names),
                     artifact: std::mem::replace(&mut artifact, Ok(None)),
+                    index: index.take(),
                     outcome,
                     duration,
                 },

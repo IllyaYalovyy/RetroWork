@@ -87,6 +87,47 @@ impl CargoSettings {
         options.extend(self.cargo_arguments.iter().cloned());
         options
     }
+
+    /// Keeps artifact location, resolution and preview options for a clean across all profiles.
+    pub(crate) fn clean_options(&self) -> Result<Vec<String>, String> {
+        let mut options = Vec::new();
+        let mut arguments = self.cargo_arguments.iter();
+        while let Some(argument) = arguments.next() {
+            let (name, inline) = argument
+                .split_once('=')
+                .map_or((argument.as_str(), false), |(name, _)| (name, true));
+            match name {
+                "--target-dir" | "--config" => {
+                    options.push(argument.clone());
+                    if !inline {
+                        let value = arguments
+                            .next()
+                            .filter(|value| !value.starts_with('-'))
+                            .ok_or_else(|| format!("Cargo argument {name} needs a value"))?;
+                        options.push(value.clone());
+                    }
+                }
+                "--locked" | "--offline" | "--frozen" | "--dry-run" => {
+                    options.push(argument.clone());
+                }
+                // A preview flag can appear in a group of short Cargo options.
+                _ if argument
+                    .strip_prefix('-')
+                    .filter(|flags| !flags.starts_with('-'))
+                    .is_some_and(|flags| {
+                        flags
+                            .chars()
+                            .take_while(|flag| !SHORT_WITH_VALUE.contains(flag))
+                            .any(|flag| flag == 'n')
+                    }) =>
+                {
+                    options.push("--dry-run".into());
+                }
+                _ => {}
+            }
+        }
+        Ok(options)
+    }
 }
 
 /// Debug and Release, the configurations every Cargo project starts with.

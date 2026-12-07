@@ -342,6 +342,21 @@ pub trait ProjectProvider: Send + Sync {
     /// Actions this provider supports; custom IDs must start with the provider ID and a dot.
     fn actions(&self) -> &'static [ActionDefinition];
 
+    /// Whether to offer a custom action in the Projects tree context menu.
+    fn action_in_project_context(&self, _action: &ActionId) -> bool {
+        false
+    }
+
+    /// Optional keyboard binding for a provider's own action.
+    fn action_shortcut(&self, _action: &ActionId) -> Option<&'static str> {
+        None
+    }
+
+    /// Whether a custom action should go through the ordinary save-before-build flow.
+    fn reads_sources(&self, _action: &ActionId) -> bool {
+        false
+    }
+
     /// Whether `directory` looks like a project of this kind. Must be cheap:
     /// it only looks at files.
     fn detect(&self, directory: &Path) -> bool;
@@ -431,6 +446,21 @@ pub trait ProjectProvider: Send + Sync {
     /// What one line of output from a planned invocation means. May return
     /// several items, e.g. a diagnostic and the lines that render it.
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation>;
+
+    /// Whether this action can report a documentation index in stdout records.
+    fn produces_documentation(&self, _action: &ActionId) -> bool {
+        false
+    }
+
+    /// Reads a generated documentation index for the requested selection.
+    fn documentation_index(
+        &self,
+        _project: &Project,
+        _scope: &Scope,
+        _line: &OutputLine,
+    ) -> Option<PathBuf> {
+        None
+    }
 
     /// Reads the executable for a debug build from a tool output line.
     fn debug_artifact(

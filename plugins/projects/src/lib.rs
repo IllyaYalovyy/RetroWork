@@ -267,6 +267,7 @@ struct Session {
     scope: Scope,
     task: Option<RunningTask>,
     last: Option<TaskResult>,
+    documentation_index: Option<PathBuf>,
     build_failure: Option<(actions::Launch, String)>,
     paths: discovery::ProjectPaths,
     /// Displaced manifest revisions that a retry must leave alone.
@@ -347,6 +348,7 @@ impl Default for Session {
             scope: Scope::Project,
             task: None,
             last: None,
+            documentation_index: None,
             build_failure: None,
             paths: discovery::ProjectPaths::default(),
             former_manifest_tabs: BTreeMap::new(),
@@ -911,6 +913,7 @@ enum Update {
         duration: Duration,
         listed: Option<Result<Vec<String>, String>>,
         artifact: Result<Option<PathBuf>, String>,
+        index: Option<PathBuf>,
     },
 }
 
@@ -1144,6 +1147,29 @@ impl Module for ProjectsModule {
         )?;
 
         cx.menu(MenuId::literal(MENU_RUN), "Run", 160)?;
+        let open_docs = CommandId::literal("projects.open-generated-documentation");
+        let generated = workspace.clone();
+        let title = "Open Generated Documentation";
+        cx.register_command(
+            CommandDefinition::new(open_docs.clone(), title, move |cx| {
+                generated.open_documentation(cx)
+            })
+            .available_when(|_, services, _| {
+                services
+                    .get::<ProjectWorkspace>()
+                    .ok_or("project service unavailable")?
+                    .documentation_index()
+                    .map(drop)
+            }),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_RUN),
+            "open-generated-documentation",
+            title,
+            open_docs,
+            None,
+            110,
+        )?;
         let actions = [
             (ActionId::BUILD, "Build", COMMAND_BUILD, "build", "f11", 0),
             (ActionId::RUN, "Run", COMMAND_RUN, "run", "f6", 10),

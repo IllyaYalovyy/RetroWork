@@ -90,6 +90,11 @@ pub fn locate_workspace(spec: ProcessSpec, cancellation: &Cancellation) -> Resul
 #[derive(Debug, Default)]
 pub struct CargoProvider;
 
+const CHECK: &str = "cargo.check";
+const CLIPPY: &str = "cargo.clippy";
+const CLEAN: &str = "cargo.clean";
+const DOC: &str = "cargo.doc";
+
 /// Cargo's selector flag for one target of `kind`, if it has one.
 fn target_flag(kind: &TargetKind) -> Option<&'static str> {
     match kind {
@@ -203,14 +208,17 @@ fn compiler_diagnostic(
     let end = location
         .as_ref()
         .map(|_| TextPoint::new(number("line_end"), number("column_end")));
+    let mut text = message["message"].as_str().unwrap_or_default().to_owned();
+    if let Some(code) = message["code"]["code"]
+        .as_str()
+        .filter(|code| code.starts_with("clippy::"))
+    {
+        text.push_str(&format!(" [{code}]"));
+    }
     Some((
         Diagnostic {
             severity,
-            message: message
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            message: text,
             location,
         },
         end,
@@ -321,6 +329,23 @@ fn find_target<'a>(project: &'a Project, unit: &str, id: &str) -> Result<&'a Tar
         .ok_or_else(|| format!("package `{unit}` has no target `{id}`"))
 }
 
+/// Matches an artifact to its discovered target, including targets sharing a source file.
+fn is_artifact_target(target: &Target, built: &Value) -> bool {
+    built["name"] == target.name
+        && built["src_path"]
+            .as_str()
+            .map(Path::new)
+            .zip(target.source.as_deref())
+            .is_some_and(|(reported, discovered)| reported == discovered)
+        && metadata::target_kind(
+            built["kind"]
+                .get(0)
+                .and_then(Value::as_str)
+                .map(cargo_metadata::TargetKind::from)
+                .as_ref(),
+        ) == target.kind
+}
+
 const MAX_HARNESS_ARGUMENTS: usize = 128;
 
 /// Checks program or test harness arguments: bounded and without NUL.
@@ -343,8 +368,42 @@ impl ProjectProvider for CargoProvider {
                 id: "cargo.debug",
                 title: "Debug build",
             },
+            retrowork_projects::ActionDefinition {
+                id: CHECK,
+                title: "Check",
+            },
+            retrowork_projects::ActionDefinition {
+                id: CLIPPY,
+                title: "Clippy",
+            },
+            retrowork_projects::ActionDefinition {
+                id: CLEAN,
+                title: "Clean",
+            },
+            retrowork_projects::ActionDefinition {
+                id: DOC,
+                title: "Build Documentation",
+            },
         ];
         ACTIONS
+    }
+
+    fn action_in_project_context(&self, action: &ActionId) -> bool {
+        matches!(action.as_str(), CHECK | CLIPPY | CLEAN | DOC)
+    }
+
+    fn action_shortcut(&self, action: &ActionId) -> Option<&'static str> {
+        match action.as_str() {
+            CHECK => Some("ctrl-shift-f8"),
+            CLIPPY => Some("ctrl-shift-f9"),
+            CLEAN => Some("ctrl-shift-f11"),
+            DOC => Some("ctrl-shift-f12"),
+            _ => None,
+        }
+    }
+
+    fn reads_sources(&self, action: &ActionId) -> bool {
+        matches!(action.as_str(), CHECK | CLIPPY | DOC)
     }
 
     fn id(&self) -> &'static str {
@@ -525,6 +584,14 @@ impl ProjectProvider for CargoProvider {
                         kind.label()
                     ));
                 }
+                if action.as_str() == DOC
+                    && matches!(kind, TargetKind::Test | TargetKind::Benchmark)
+                {
+                    return Err(format!(
+                        "Cargo cannot document {} {name}; select its package",
+                        kind.label()
+                    ));
+                }
                 if (*action == ActionId::RUN || *action == ActionId::DEBUG)
                     && (!matches!(kind, TargetKind::Binary | TargetKind::Example)
                         || project.workspace.as_ref().is_some_and(|details| {
@@ -553,8 +620,13 @@ impl ProjectProvider for CargoProvider {
             facts,
         } = *request;
         self.availability(project, action, scope)?;
-        if !arguments.is_empty() && *action == ActionId::BUILD {
-            return Err("Build does not accept program arguments".into());
+        if !arguments.is_empty() && *action != ActionId::RUN && *action != ActionId::TEST {
+            return Err(if *action == ActionId::BUILD {
+                "Build does not accept program arguments"
+            } else {
+                "this action does not accept program arguments"
+            }
+            .into());
         }
         check_arguments(arguments)?;
         let settings = match build {
@@ -562,29 +634,53 @@ impl ProjectProvider for CargoProvider {
             None => CargoSettings::default(),
         };
         let debug = *action == ActionId::DEBUG;
-        let mut args = vec![if debug { "rustc" } else { action.as_str() }.to_owned()];
+        let subcommand = match action.as_str() {
+            CHECK => "check",
+            CLIPPY => "clippy",
+            CLEAN => "clean",
+            DOC => "doc",
+            _ if debug => "rustc",
+            other => other,
+        };
+        let clean = action.as_str() == CLEAN;
+        let mut args = vec![subcommand.to_owned()];
         match scope {
             Scope::Project => {}
             Scope::Unit(unit) => {
                 args.extend(["-p".to_owned(), unit.clone()]);
             }
             Scope::Target { unit, target } => {
-                let target = find_target(project, unit, target)?;
-                let (kind, name) = (&target.kind, &target.name);
                 args.extend(["-p".to_owned(), unit.clone()]);
-                match (target_flag(kind), kind) {
-                    (Some(flag), _) => args.extend([flag.to_owned(), name.clone()]),
-                    (None, TargetKind::Library) => args.push("--lib".to_owned()),
-                    (None, _) => {}
+                // Cargo clean accepts only package selectors.
+                if !clean {
+                    let target = find_target(project, unit, target)?;
+                    if let Some(flag) = target_flag(&target.kind) {
+                        args.extend([flag.to_owned(), target.name.clone()]);
+                    } else if target.kind == TargetKind::Library {
+                        args.push("--lib".to_owned());
+                    }
                 }
             }
         }
-        args.extend(settings.options());
-        args.extend([
-            "--message-format=json".to_owned(),
-            "--color".to_owned(),
-            "never".to_owned(),
-        ]);
+        if clean {
+            args.extend(settings.clean_options()?);
+        } else {
+            if action.as_str() == DOC {
+                if settings.cargo_arguments.iter().any(|arg| arg == "--open") {
+                    return Err("remove --open from Cargo arguments; open the generated index from the Run menu".into());
+                }
+                if !settings
+                    .cargo_arguments
+                    .iter()
+                    .any(|arg| arg == "--no-deps")
+                {
+                    args.push("--no-deps".into());
+                }
+            }
+            args.extend(settings.options());
+            args.push("--message-format=json".into());
+        }
+        args.extend(["--color".to_owned(), "never".to_owned()]);
         let cwd = match working_directory.filter(|_| !debug) {
             // Cargo starts test executables in their package's folder, so a
             // runner changes directory before starting each of them. It is
@@ -687,23 +783,50 @@ impl ProjectProvider for CargoProvider {
         };
         let target = find_target(project, unit, target).ok()?;
         let message: Value = serde_json::from_str(&line.text).ok()?;
-        let built = &message["target"];
         if message["reason"] != "compiler-artifact"
-            || built["name"] != target.name
-            || Path::new(built["src_path"].as_str()?) != target.source.as_deref()?
+            || !is_artifact_target(target, &message["target"])
             || Path::new(message["manifest_path"].as_str()?) != project.unit(unit)?.manifest
-            || metadata::target_kind(
-                built["kind"]
-                    .get(0)
-                    .and_then(Value::as_str)
-                    .map(cargo_metadata::TargetKind::from)
-                    .as_ref(),
-            ) != target.kind
         {
             return None;
         }
         let path = PathBuf::from(message["executable"].as_str()?);
         path.is_absolute().then_some(path)
+    }
+
+    fn produces_documentation(&self, action: &ActionId) -> bool {
+        action.as_str() == DOC
+    }
+
+    fn documentation_index(
+        &self,
+        project: &Project,
+        scope: &Scope,
+        line: &OutputLine,
+    ) -> Option<PathBuf> {
+        if line.stream != Stream::Stdout || line.truncated || !line.text.starts_with('{') {
+            return None;
+        }
+        let message: Value = serde_json::from_str(&line.text).ok()?;
+        if message["reason"] != "compiler-artifact" {
+            return None;
+        }
+        let manifest = Path::new(message["manifest_path"].as_str()?);
+        let belongs = match scope {
+            Scope::Project => project.units.iter().any(|unit| unit.manifest == manifest),
+            Scope::Unit(unit) => project.unit(unit)?.manifest == manifest,
+            Scope::Target { unit, target } => {
+                let target = find_target(project, unit, target).ok()?;
+                project.unit(unit)?.manifest == manifest
+                    && is_artifact_target(target, &message["target"])
+            }
+        };
+        if !belongs {
+            return None;
+        }
+        message["filenames"].as_array()?.iter().find_map(|file| {
+            let path = Path::new(file.as_str()?);
+            (path.is_absolute() && path.ends_with("index.html")).then(|| path.to_owned())
+        })
     }
 
     fn plan_test_module(
@@ -1663,6 +1786,134 @@ mod tests {
             args(ActionId::BUILD, Scope::Unit("ghost".into())).unwrap_err(),
             "the project has no package `ghost`"
         );
+    }
+
+    #[test]
+    fn project_actions_use_cargos_supported_scope_and_options() {
+        for (id, command) in [(CHECK, "check"), (CLIPPY, "clippy")] {
+            let action = ActionId::new(id).unwrap();
+            assert_eq!(
+                &args(action.clone(), Scope::Project).unwrap()[..2],
+                [command, "--message-format=json"]
+            );
+            assert_eq!(
+                &args(action.clone(), Scope::Unit("app".into())).unwrap()[..3],
+                [command, "-p", "app"]
+            );
+            assert_eq!(
+                &args(action, target(TargetKind::Test, "it")).unwrap()[..5],
+                [command, "-p", "app", "--test", "it"]
+            );
+        }
+        let doc = ActionId::new(DOC).unwrap();
+        assert_eq!(
+            args(doc.clone(), target(TargetKind::Example, "demo")).unwrap(),
+            [
+                "doc",
+                "-p",
+                "app",
+                "--example",
+                "demo",
+                "--no-deps",
+                "--message-format=json",
+                "--color",
+                "never"
+            ]
+        );
+        for (kind, name) in [(TargetKind::Test, "it"), (TargetKind::Benchmark, "speed")] {
+            assert!(
+                args(doc.clone(), target(kind, name))
+                    .unwrap_err()
+                    .contains("select its package")
+            );
+        }
+        let automatic = configuration(json!({"cargo-arguments": ["--open"]}));
+        assert!(
+            plan(&doc, &Scope::Project, &[], Some(&automatic))
+                .unwrap_err()
+                .contains("remove --open")
+        );
+
+        let clean = ActionId::new(CLEAN).unwrap();
+        let build = configuration(json!({
+            "profile": "release", "features": ["fast"], "target": "example-target",
+            "cargo-arguments": ["--locked", "--target-dir", "artifact space", "--config=build.build-dir='build space'", "-j2"]
+        }));
+        let scope = target(TargetKind::Binary, "tool");
+        assert_eq!(
+            plan(&clean, &scope, &[], Some(&build)).unwrap().args,
+            [
+                "clean",
+                "-p",
+                "app",
+                "--locked",
+                "--target-dir",
+                "artifact space",
+                "--config=build.build-dir='build space'",
+                "--color",
+                "never"
+            ]
+        );
+        let incomplete = configuration(json!({"cargo-arguments": ["--target-dir"]}));
+        assert!(
+            plan(&clean, &scope, &[], Some(&incomplete))
+                .unwrap_err()
+                .contains("--target-dir needs a value")
+        );
+    }
+
+    #[test]
+    fn clippy_action_reports_the_install_command_for_the_selected_toolchain() {
+        let action = ActionId::new(CLIPPY).unwrap();
+        let facts = json!({
+            "toolchain": {
+                "name": "stable-fixture", "reason": "fixture", "rustup": "/tools/rustup",
+                "custom": false, "missing": ["clippy"], "path_inputs": [], "path_tools": {}
+            }
+        });
+        let error = CargoProvider
+            .plan(
+                &project(),
+                &Request {
+                    action: &action,
+                    scope: &Scope::Project,
+                    arguments: &[],
+                    build: None,
+                    working_directory: None,
+                    facts: &facts,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("rustup component add clippy --toolchain stable-fixture"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn generated_index_must_belong_to_the_requested_documentation_target() {
+        let project = project();
+        let scope = target(TargetKind::Binary, "tool");
+        let mut record = json!({
+            "reason": "compiler-artifact",
+            "manifest_path": "/work/app/Cargo.toml",
+            "target": { "name": "tool", "src_path": "/work/app/src/lib.rs", "kind": ["bin"] },
+            "filenames": ["/work/custom artifacts/doc/tool/index.html"]
+        });
+        let index = |scope: &Scope, record: &Value| {
+            CargoProvider.documentation_index(&project, scope, &stdout(&record.to_string()))
+        };
+        let expected = Some(PathBuf::from("/work/custom artifacts/doc/tool/index.html"));
+        assert_eq!(index(&scope, &record), expected);
+        assert_eq!(index(&Scope::Project, &record), expected);
+        assert_eq!(index(&Scope::Unit("app".into()), &record), expected);
+        record["target"]["kind"] = json!(["example"]);
+        assert_eq!(index(&scope, &record), None);
+        record["manifest_path"] = json!("/dependency/Cargo.toml");
+        assert_eq!(index(&Scope::Project, &record), None);
+        record["manifest_path"] = json!("/work/app/Cargo.toml");
+        record["filenames"] = json!(["doc/tool/index.html", "/work/src/index.css"]);
+        assert_eq!(index(&Scope::Project, &record), None);
     }
 
     fn stdout(text: &str) -> OutputLine {

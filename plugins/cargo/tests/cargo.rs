@@ -16,7 +16,7 @@ use retrowork_cargo::CargoProvider;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, Module, ModuleManifest, Platform,
     ViewContent, ViewEvent, ViewId, ViewTarget,
-    task::{Captured, OutputLine, ProcessSpec},
+    task::{Captured, OutputLine, ProcessSpec, capture},
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
@@ -442,6 +442,50 @@ fn build_run_and_test_report_their_outcome() {
             .any(|line| line.starts_with("test result: FAILED. 1 passed; 1 failed")),
         "{lines:#?}"
     );
+}
+
+#[test]
+fn workspace_clean_preview_leaves_an_existing_build_artifact() {
+    let (_keep, root) = fixture("workspace");
+    let mut platform = opened(&root);
+    let (header, _) = act(&mut platform, COMMAND_BUILD);
+    assert!(header.starts_with("Build workspace: succeeded"), "{header}");
+    let artifact = root.join("target/debug/app");
+    assert!(artifact.is_file());
+
+    let project = workspace(&platform).project().unwrap();
+    let action = ActionId::new("cargo.clean").unwrap();
+    let clean = |arguments: &[&str]| {
+        let configuration = BuildConfiguration {
+            name: "Clean".into(),
+            environment: Default::default(),
+            settings: [("cargo-arguments".into(), serde_json::json!(arguments))]
+                .into_iter()
+                .collect(),
+        };
+        let spec = CargoProvider
+            .plan(
+                &project,
+                &Request {
+                    action: &action,
+                    scope: &Scope::Project,
+                    arguments: &[],
+                    build: Some(&configuration),
+                    working_directory: None,
+                    facts: &serde_json::Value::Null,
+                },
+            )
+            .unwrap();
+        let result = capture(&isolate(spec), 64 * 1024, Duration::from_secs(30)).unwrap();
+        assert!(result.outcome.succeeded(), "{}", result.stderr);
+    };
+    for preview in ["--dry-run", "-n", "-qn", "--dry-run"] {
+        clean(&[preview]);
+        assert!(artifact.is_file(), "{preview} removed the built binary");
+    }
+
+    clean(&[]);
+    assert!(!artifact.exists());
 }
 
 #[test]

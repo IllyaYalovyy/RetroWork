@@ -13,11 +13,15 @@ use retrowork_workbench::semantics::{Rect, UiSnapshot};
 
 use crate::driver::{FileChange, Outcome, Ui};
 
+mod cargo_actions;
 mod debug;
 mod dependencies;
 mod dependency_changes;
 mod everyday;
 mod git;
+pub use cargo_actions::{
+    CARGO_ACTIONS, DROPPED_CARGO_CHECK, choose_cargo_check, prepare_cargo_check,
+};
 pub use debug::{click_debug_caller, prepare_debug, prepare_debug_frame, toggle_debug_breakpoint};
 pub use dependencies::{
     CARGO_DEPENDENCIES, DROPPED_DEPENDENCIES, expand_dependencies, open_dependencies,
@@ -284,6 +288,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "project-build-and-run",
         proves: "Build and Run stream Cargo's output and report success",
         run: project_build_and_run,
+        native_only: true,
+    },
+    Scenario {
+        name: CARGO_ACTIONS,
+        proves: "runs Check, Clippy, Clean and Build Documentation by Run menu, project context and shortcuts, follows compiler and lint problems, opens the generated index through the desktop, and stops and retries a running check",
+        run: cargo_actions::run,
         native_only: true,
     },
     Scenario {

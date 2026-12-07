@@ -233,6 +233,32 @@ Run menu or toolbar. *Build Output* streams the tool's output with its state;
 *Problems* lists compiler errors, and selecting one opens the file at that
 line.
 
+### Check, lint, clean and document Cargo projects
+
+Select a workspace, package or target in Projects. The Run menu and the
+selection's context menu offer **Check** (Ctrl+Shift+F8), **Clippy**
+(Ctrl+Shift+F9), **Clean** (Ctrl+Shift+F11) and **Build Documentation**
+(Ctrl+Shift+F12). Build Output shows each Cargo command. Hover over a
+command line to read it in full. Check, Clippy and
+Build Documentation use the active build configuration and offer to save
+edited sources as Build does. At a workspace root these commands use
+Cargo's default members. Open a Check or Clippy problem to jump to its
+source. Clippy problems include their lint names. If Clippy is missing,
+RetroWork shows the installation command for a rustup-managed toolchain.
+
+Cargo can clean an entire artifact directory or one package across profiles.
+Selecting a target for Clean cleans its owning package. Clean keeps the
+configured artifact location and environment, honors Cargo's dry-run flag,
+and skips compilation options
+such as features and the build profile. Cargo's package clean can leave
+generated documentation in place. Build Documentation generates HTML for
+the selected packages, libraries, binaries or examples, without dependency
+docs. Select the package to document code used by a test or benchmark.
+After a successful documentation build, **Run > Open Generated
+Documentation** opens the first matching index reported by Cargo using the
+system browser. The offer lasts until another task starts in that project.
+Only one project task runs at a time and **Stop** cancels it.
+
 ### Debug Rust
 
 Open a Cargo project and choose a binary or example, or choose a named run
