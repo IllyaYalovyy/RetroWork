@@ -36,7 +36,8 @@ use std::{
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, TextPoint, Tone,
     task::{
-        Cancellation, Captured, OutputLine, ProcessSpec, Stream, TaskOutcome, capture_with_cancel,
+        Cancellation, Captured, MAX_LINE_BYTES, OutputLine, ProcessSpec, Stream, TaskOutcome,
+        capture_with_cancel,
     },
 };
 use retrowork_projects::{
@@ -164,7 +165,7 @@ fn compiler_message(project: &Project, message: &Value) -> Vec<Interpretation> {
         .unwrap_or_default()
         .lines()
         .map(|line| Interpretation::Line {
-            text: line.to_owned(),
+            text: displayed_line(line, false),
             tone: tone(severity),
         })
         .collect();
@@ -298,6 +299,20 @@ impl CheckTool {
     }
 }
 
+/// Keeps displayed text within the task line budget, including the cut marker.
+fn displayed_line(text: &str, truncated: bool) -> String {
+    const CUT: &str = " …";
+    if truncated || text.len() > MAX_LINE_BYTES {
+        let end = text.floor_char_boundary(MAX_LINE_BYTES - CUT.len());
+        let mut shown = String::with_capacity(end + CUT.len());
+        shown.push_str(&text[..end]);
+        shown.push_str(CUT);
+        shown
+    } else {
+        text.to_owned()
+    }
+}
+
 /// The tone of a plain output line, from the conventions of Cargo and the
 /// test harness.
 fn line_tone(line: &OutputLine) -> Tone {
@@ -346,6 +361,33 @@ fn is_artifact_target(target: &Target, built: &Value) -> bool {
         ) == target.kind
 }
 
+/// Associates Cargo's test executable with its owning workspace target.
+fn test_executable(project: &Project, artifact: &Value) -> Option<retrowork_projects::TestEvent> {
+    if artifact["profile"]["test"] != true {
+        return None;
+    }
+    let path = PathBuf::from(artifact["executable"].as_str()?);
+    if !path.is_absolute() {
+        return None;
+    }
+    let manifest = Path::new(artifact["manifest_path"].as_str()?);
+    let unit = project
+        .units
+        .iter()
+        .find(|unit| unit.manifest == manifest)?;
+    let target = unit
+        .targets
+        .iter()
+        .find(|target| is_artifact_target(target, &artifact["target"]))?;
+    Some(retrowork_projects::TestEvent::Executable {
+        path,
+        scope: Scope::Target {
+            unit: unit.id.clone(),
+            target: target.id.clone(),
+        },
+    })
+}
+
 const MAX_HARNESS_ARGUMENTS: usize = 128;
 
 /// Checks program or test harness arguments: bounded and without NUL.
@@ -367,6 +409,10 @@ impl ProjectProvider for CargoProvider {
             retrowork_projects::ActionDefinition {
                 id: "cargo.debug",
                 title: "Debug build",
+            },
+            retrowork_projects::ActionDefinition {
+                id: "cargo.debug-test",
+                title: "Debug test build",
             },
             retrowork_projects::ActionDefinition {
                 id: CHECK,
@@ -555,8 +601,8 @@ impl ProjectProvider for CargoProvider {
         {
             return Err(format!("unsupported Cargo action `{}`", action.as_str()));
         }
-        if *action == ActionId::DEBUG && !matches!(scope, Scope::Target { .. }) {
-            return Err("select a binary or example to debug".into());
+        if action.is_debug() && !matches!(scope, Scope::Target { .. }) {
+            return Err("select one Cargo target to debug".into());
         }
         match scope {
             Scope::Project => {}
@@ -591,6 +637,17 @@ impl ProjectProvider for CargoProvider {
                         "Cargo cannot document {} {name}; select its package",
                         kind.label()
                     ));
+                }
+                if *action == ActionId::DEBUG_TEST
+                    && !matches!(
+                        kind,
+                        TargetKind::Library
+                            | TargetKind::Binary
+                            | TargetKind::Example
+                            | TargetKind::Test
+                    )
+                {
+                    return Err("select a unit or integration test to debug".into());
                 }
                 if (*action == ActionId::RUN || *action == ActionId::DEBUG)
                     && (!matches!(kind, TargetKind::Binary | TargetKind::Example)
@@ -633,12 +690,14 @@ impl ProjectProvider for CargoProvider {
             Some(build) => CargoSettings::of(build)?,
             None => CargoSettings::default(),
         };
-        let debug = *action == ActionId::DEBUG;
+        let debug = action.is_debug();
+        let debug_test = *action == ActionId::DEBUG_TEST;
         let subcommand = match action.as_str() {
             CHECK => "check",
             CLIPPY => "clippy",
             CLEAN => "clean",
             DOC => "doc",
+            _ if debug_test => "test",
             _ if debug => "rustc",
             other => other,
         };
@@ -681,6 +740,14 @@ impl ProjectProvider for CargoProvider {
             args.push("--message-format=json".into());
         }
         args.extend(["--color".to_owned(), "never".to_owned()]);
+        if debug_test {
+            let profile = settings.profile.as_deref().unwrap_or("test");
+            args.extend([
+                "--no-run".into(),
+                format!("--config=profile.{profile}.debug=2"),
+                format!("--config=profile.{profile}.strip=\"none\""),
+            ]);
+        }
         let cwd = match working_directory.filter(|_| !debug) {
             // Cargo starts test executables in their package's folder, so a
             // runner changes directory before starting each of them. It is
@@ -720,7 +787,7 @@ impl ProjectProvider for CargoProvider {
             }
             None => project.root.clone(),
         };
-        if debug {
+        if *action == ActionId::DEBUG {
             args.extend(["--", "-Cdebuginfo=2", "-Cstrip=none"].map(str::to_owned));
         } else if !arguments.is_empty() {
             args.push("--".into());
@@ -746,31 +813,38 @@ impl ProjectProvider for CargoProvider {
                     .get("message")
                     .map(|inner| compiler_message(project, inner))
                     .unwrap_or_default(),
-                // Artifacts, build scripts and the final summary are reported
-                // by Cargo's own status lines on stderr.
+                Some("compiler-artifact") if !line.truncated => test_executable(project, &message)
+                    .map(Interpretation::Test)
+                    .into_iter()
+                    .collect(),
+                // Build progress is reported by Cargo's status lines.
                 Some("compiler-artifact" | "build-script-executed" | "build-finished") => {
                     Vec::new()
                 }
                 _ => vec![Interpretation::Line {
-                    text: line.text.clone(),
+                    text: displayed_line(&line.text, line.truncated),
                     tone: Tone::Normal,
                 }],
             };
         }
-        let mut text = line.text.clone();
-        if line.truncated {
-            text.push_str(" …");
-        }
+        let truncated = line.truncated || line.text.len() > MAX_LINE_BYTES;
         let mut items = vec![Interpretation::Line {
             tone: line_tone(line),
-            text,
+            text: displayed_line(&line.text, truncated),
         }];
-        items.extend(test_output::event(project, line).map(Interpretation::Test));
+        if !truncated {
+            items.extend(test_output::event(project, line).map(Interpretation::Test));
+        }
         items
+    }
+
+    fn reports_test_executables(&self) -> bool {
+        true
     }
 
     fn debug_artifact(
         &self,
+        action: &ActionId,
         project: &Project,
         scope: &Scope,
         line: &OutputLine,
@@ -784,6 +858,7 @@ impl ProjectProvider for CargoProvider {
         let target = find_target(project, unit, target).ok()?;
         let message: Value = serde_json::from_str(&line.text).ok()?;
         if message["reason"] != "compiler-artifact"
+            || (*action == ActionId::DEBUG_TEST && message["profile"]["test"] != true)
             || !is_artifact_target(target, &message["target"])
             || Path::new(message["manifest_path"].as_str()?) != project.unit(unit)?.manifest
         {
@@ -2010,6 +2085,32 @@ mod tests {
                 }),
             })]
         );
+    }
+
+    #[test]
+    fn oversized_text_stays_bounded_even_when_it_looks_structured() {
+        let payload = "€".repeat(MAX_LINE_BYTES / 2);
+        let test_result = format!("test {payload} ... ok");
+        let application_json = json!({ "program": payload }).to_string();
+        let compiler_json = json!({
+            "reason": "compiler-message",
+            "message": { "level": "warning", "rendered": payload }
+        })
+        .to_string();
+        for (input, tone) in [
+            (test_result, Tone::Normal),
+            (application_json, Tone::Normal),
+            (compiler_json, Tone::Warning),
+        ] {
+            let items = interpret(stdout(&input));
+            let [Interpretation::Line { text, tone: actual }] = items.as_slice() else {
+                panic!("expected just one rendered line");
+            };
+            assert_eq!(*actual, tone);
+            assert!(text.len() <= MAX_LINE_BYTES);
+            assert!(text.ends_with(" …"));
+            assert!(!text.contains('�'));
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Results of the last test run, assembled from the provider's test events,
 //! and the Test Results view that lists them.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::*;
 use crate::model::{TestCounts, TestEvent, TestOutcome};
@@ -35,6 +35,8 @@ struct Suite {
     name: String,
     /// Runs only this suite, when the provider named one.
     scope: Option<Scope>,
+    /// The target named by build output when the suite header is ambiguous.
+    debug_scope: Option<Scope>,
     planned: Option<usize>,
     reported: Option<TestCounts>,
     tests: Vec<TestCase>,
@@ -52,6 +54,7 @@ impl Suite {
     fn new(name: String, scope: Option<Scope>) -> Self {
         Self {
             name,
+            debug_scope: scope.clone(),
             scope,
             planned: None,
             reported: None,
@@ -187,6 +190,8 @@ pub(crate) struct TestRun {
     command: String,
     error: Option<String>,
     suites: Vec<Suite>,
+    /// Executable paths reported by this run. Conflicting targets are unresolved.
+    executables: BTreeMap<PathBuf, Option<Scope>>,
     /// Tests kept in all suites, at most [`MAX_TESTS`].
     kept: usize,
     /// The test whose captured output is being read, as suite and test index.
@@ -219,6 +224,7 @@ impl TestRun {
             command,
             error: None,
             suites: Vec::new(),
+            executables: BTreeMap::new(),
             kept: 0,
             capturing: None,
             after_blank: false,
@@ -398,8 +404,30 @@ impl TestRun {
 
     fn apply(&mut self, event: TestEvent) {
         match event {
-            TestEvent::Suite { name, scope } => {
-                self.suites.push(Suite::new(name, scope));
+            TestEvent::Suite {
+                name,
+                scope,
+                executable,
+            } => {
+                let mut suite = Suite::new(name, scope);
+                if let Some(target) = executable.and_then(|path| self.executables.get(&path)) {
+                    suite.debug_scope.clone_from(target);
+                }
+                self.suites.push(suite);
+            }
+            TestEvent::Executable { path, scope } => {
+                let full = self.executables.len() >= MAX_TESTS;
+                match self.executables.entry(path) {
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        if entry.get().as_ref() != Some(&scope) {
+                            entry.insert(None);
+                        }
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) if !full => {
+                        entry.insert(Some(scope));
+                    }
+                    _ => {}
+                }
             }
             TestEvent::Planned(count) => self.suite().planned = Some(count),
             TestEvent::Started(name) => {
@@ -462,6 +490,7 @@ impl TestRun {
     pub(crate) fn finish(&mut self, outcome: TaskOutcome) {
         self.restore();
         self.capturing = None;
+        self.executables.clear();
         self.outcome = Some(outcome);
     }
 
@@ -523,6 +552,22 @@ impl TestRun {
             }
         };
         self.isolate(&chosen).map(Some)
+    }
+
+    /// Resolves one result row to its test harness and exact test name.
+    pub(super) fn debug_selection(&self) -> Result<(Scope, String), String> {
+        let message = "select an individual test in Test Results";
+        let path = self
+            .selected
+            .as_deref()
+            .and_then(parse_node)
+            .ok_or(message)?;
+        let suite = self.suites.get(path.suite).ok_or(message)?;
+        let case = suite.tests.get(path.test.ok_or(message)?).ok_or(message)?;
+        let scope = suite.debug_scope.as_ref().ok_or(
+            "this result has no Cargo test executable; open a unit or integration test in the editor",
+        )?;
+        Ok((scope.clone(), case.name.clone()))
     }
 
     /// The scope that reruns only the `chosen` tests. Tests of one suite
@@ -808,6 +853,7 @@ mod tests {
 
     fn suite(name: &str) -> TestEvent {
         TestEvent::Suite {
+            executable: None,
             name: name.into(),
             scope: None,
         }
@@ -1220,6 +1266,47 @@ mod tests {
     }
 
     #[test]
+    fn debug_selection_requires_one_test_from_a_known_harness() {
+        let mut run = run();
+        let scope = Scope::Target {
+            unit: "pkg".into(),
+            target: "lib:pkg".into(),
+        };
+        event(
+            &mut run,
+            TestEvent::Suite {
+                executable: None,
+                name: "unit".into(),
+                scope: Some(scope.clone()),
+            },
+        );
+        event(&mut run, finished("tests::sample", TestOutcome::Ignored));
+        event(
+            &mut run,
+            TestEvent::Suite {
+                executable: None,
+                name: "doc tests".into(),
+                scope: None,
+            },
+        );
+        event(
+            &mut run,
+            finished("src/lib.rs - sample (line 1)", TestOutcome::Passed),
+        );
+
+        run.selected = Some("suite:0".into());
+        assert!(run.debug_selection().is_err());
+        run.selected = Some("test:0:0".into());
+        assert_eq!(run.debug_selection(), Ok((scope, "tests::sample".into())));
+        run.selected = Some("test:1:0".into());
+        assert!(
+            run.debug_selection()
+                .unwrap_err()
+                .contains("no Cargo test executable")
+        );
+    }
+
+    #[test]
     fn selection_names_one_test_or_a_whole_suite() {
         let mut run = run();
         event(&mut run, suite("unit"));
@@ -1262,6 +1349,7 @@ mod tests {
             event(
                 &mut run,
                 TestEvent::Suite {
+                    executable: None,
                     name: name.into(),
                     scope: Some(target(name)),
                 },
@@ -1316,6 +1404,7 @@ mod tests {
         event(
             &mut narrow,
             TestEvent::Suite {
+                executable: None,
                 name: "elsewhere".into(),
                 scope: Some(target("first")),
             },
@@ -1368,6 +1457,7 @@ mod tests {
         event(
             &mut run,
             TestEvent::Suite {
+                executable: None,
                 name: "tests/first.rs (first)".into(),
                 scope: Some(scoped.clone()),
             },
@@ -1448,6 +1538,7 @@ mod tests {
         event(
             &mut run,
             TestEvent::Suite {
+                executable: None,
                 name: "unit".into(),
                 scope: Some(target.clone()),
             },

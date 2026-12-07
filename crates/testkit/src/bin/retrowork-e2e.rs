@@ -807,6 +807,11 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
+        scenarios::DEBUG_TEST_ATTACH => {
+            let workspace = directory.join("fixtures/debug-tests");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::DEBUG_RUST => {
             let workspace = directory.join("fixtures/debug-rust");
             let open = serde_json::json!([{ "root": workspace }]);
@@ -1297,6 +1302,43 @@ fn seed_resource_action(workspace: &Path) -> Outcome {
     )
 }
 
+/// Owns the external process so it is reaped after either outcome.
+struct AttachFixture(std::process::Child);
+
+impl AttachFixture {
+    fn start(directory: &Path) -> Outcome<Self> {
+        let mut fixture = Self(io(
+            std::process::Command::new("python3")
+                .args(["-c", include_str!("retrowork-e2e/attach-fixture.py")])
+                .env("RETROWORK_ATTACH_TRACER", std::process::id().to_string())
+                .current_dir(directory)
+                .stdin(std::process::Stdio::null())
+                .spawn(),
+            "start attach fixture",
+        )?);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !directory.join("attach-heartbeat").is_file() {
+            if let Some(status) = io(fixture.0.try_wait(), "poll attach fixture")? {
+                return Err(format!(
+                    "attach fixture exited before initialization: {status}"
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err("attach fixture did not write its first heartbeat".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(fixture)
+    }
+}
+
+impl Drop for AttachFixture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn run_shared(
     server: &XServer,
     setup: &Setup,
@@ -1309,6 +1351,9 @@ fn run_shared(
     let mut evidence = Vec::new();
     let outcome = (|| {
         let mut app = launch_shared_app(server, setup, &directory, scenario.name)?;
+        let _target = (scenario.name == scenarios::DEBUG_TEST_ATTACH)
+            .then(|| AttachFixture::start(&directory))
+            .transpose()?;
         println!("       started in {:.1?}", app.startup);
         let outcome = (scenario.run)(&mut Ui::new(&mut app));
         // Evidence of the final state, pass or fail.
@@ -2380,6 +2425,11 @@ fn run_negative_controls(
             scenarios::CARGO_CREATION,
         ),
         (
+            scenarios::DROPPED_ATTACH,
+            Fault::DropKeyboard,
+            scenarios::DEBUG_TEST_ATTACH,
+        ),
+        (
             scenarios::DROPPED_DEBUG_BREAKPOINT,
             Fault::DropPointer,
             scenarios::DEBUG_RUST,
@@ -2584,6 +2634,13 @@ fn run_negative_controls(
             let directory = artifacts.join("negative-controls").join(name);
             let result = (|| {
                 let mut app = launch_shared_app(server, setup, &directory, scenario)?;
+                let _target = if name == scenarios::DROPPED_ATTACH {
+                    let target = AttachFixture::start(&directory)?;
+                    scenarios::prepare_attach_process(&mut Ui::new(&mut app))?;
+                    Some(target)
+                } else {
+                    None
+                };
                 let run = scenarios::find(scenario)
                     .expect("control scenarios exist")
                     .run;
@@ -2672,6 +2729,7 @@ fn run_negative_controls(
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
                     match (scenario, main) {
+                        (scenarios::DEBUG_TEST_ATTACH, _) => scenarios::attach_selected_process(&mut ui),
                         (scenarios::CARGO_ACTIONS, _) => scenarios::choose_cargo_check(&mut ui),
                         (scenarios::CARGO_DEPENDENCY_CHANGES, _) => {
                             scenarios::confirm_dependency_change(&mut ui)
@@ -2752,6 +2810,9 @@ fn run_negative_controls(
                 {
                     Ui::new(&mut app).expect_no_trace(0, "task.started")?;
                 }
+                if name == scenarios::DROPPED_ATTACH && outcome.is_err() {
+                    Ui::new(&mut app).expect_no_trace(0, "debug.attach")?;
+                }
                 app.screenshot("after")?;
                 Ok::<_, String>(outcome)
             })();
@@ -2759,6 +2820,7 @@ fn run_negative_controls(
                 // The scenario failed because of the fault: detected.
                 Ok(Err(failure)) => {
                     let expected = match name {
+                        scenarios::DROPPED_ATTACH => "trace has no `ui.key_down enter`",
                         scenarios::DROPPED_CARGO_CHECK => "trace has no `ui.activate menu.run.cargo.check`",
                         scenarios::DROPPED_DEPENDENCY_CONFIRM => {
                             "trace has no `dialog.closed dependency-command.confirm`"

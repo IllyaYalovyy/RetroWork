@@ -22,7 +22,10 @@ mod git;
 pub use cargo_actions::{
     CARGO_ACTIONS, DROPPED_CARGO_CHECK, choose_cargo_check, prepare_cargo_check,
 };
-pub use debug::{click_debug_caller, prepare_debug, prepare_debug_frame, toggle_debug_breakpoint};
+pub use debug::{
+    attach_selected_process, click_debug_caller, prepare_attach_process, prepare_debug,
+    prepare_debug_frame, toggle_debug_breakpoint,
+};
 pub use dependencies::{
     CARGO_DEPENDENCIES, DROPPED_DEPENDENCIES, expand_dependencies, open_dependencies,
 };
@@ -114,6 +117,11 @@ pub const DROPPED_DEBUG_BREAKPOINT: &str = "dropped-debug-breakpoint";
 /// Drops the click on an available caller frame after stopping in its callee.
 pub const DROPPED_DEBUG_FRAME: &str = "dropped-debug-frame";
 
+/// Debugs one Cargo test and attaches to a running fixture process.
+pub const DEBUG_TEST_ATTACH: &str = "debug-test-and-attach";
+/// Drops Enter in the process picker and detects the missing attach request.
+pub const DROPPED_ATTACH: &str = "dropped-attach-enter";
+
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -132,6 +140,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: GIT_REVIEW,
         proves: "opens HEAD and index comparisons, navigates and reverts hunks, undoes the revert, and edits and saves through the ordinary source",
         run: git::git_changes,
+        native_only: true,
+    },
+    Scenario {
+        name: DEBUG_TEST_ATTACH,
+        proves: "debugs exactly the selected test from the Run menu, Test Results and cursor, then filters, attaches, detaches and reattaches to a live process through XTEST",
+        run: debug::debug_test_and_attach,
         native_only: true,
     },
     Scenario {

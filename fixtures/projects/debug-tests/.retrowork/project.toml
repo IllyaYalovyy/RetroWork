@@ -1,0 +1,3 @@
+version = 1
+name = "debug-tests"
+provider = "cargo"

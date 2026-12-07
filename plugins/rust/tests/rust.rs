@@ -3446,6 +3446,263 @@ fn scripted_debug_platform(root: &Path, source: &str) -> Platform {
 }
 
 #[test]
+fn debug_test_results_distinguish_same_named_harnesses() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    fs::create_dir(root.join(".retrowork")).unwrap();
+    fs::write(
+        root.join(".retrowork/project.toml"),
+        "version = 1\nname = \"duplicate-tests\"\nprovider = \"cargo\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"alpha\", \"beta\"]\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = \"custom artifacts\"\n",
+    )
+    .unwrap();
+    // Enabled feature names make Cargo's executable records exceed the
+    // ordinary output limit without injecting any synthetic records.
+    let features = (0..150)
+        .map(|index| format!("feature_{index}_{}", "x".repeat(64)))
+        .collect::<Vec<_>>();
+    let default_features = format!("\n[features]\ndefault = {features:?}\n");
+    let definitions = features
+        .iter()
+        .map(|feature| format!("{feature} = []\n"))
+        .collect::<String>();
+    for package in ["alpha", "beta"] {
+        let dir = root.join(package);
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{default_features}{definitions}"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tests/smoke.rs"),
+            format!(
+                r#"
+#[test]
+fn selected() {{
+    println!("verbose: {{}}", "€".repeat(4_000));
+    std::fs::write("selected-ran", "{package}").unwrap();
+}}
+#[test]
+fn selected_{package}() {{
+    std::fs::write("sibling-ran", "{package}").unwrap();
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let mut platform = platform();
+    open_debug_project(&mut platform, root);
+    let results = ViewId::literal(retrowork_projects::VIEW_TESTS);
+    for (package, target_scoped) in [("beta", false), ("alpha", true)] {
+        if target_scoped {
+            platform
+                .view_event(
+                    &ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_TREE)),
+                    ViewEvent::TreeSelect(format!("p1/target:{package}:test:smoke")),
+                )
+                .unwrap();
+        }
+        let mark = platform.shell().trace().since(0).last().unwrap().seq;
+        platform
+            .execute(
+                &CommandId::literal(retrowork_projects::COMMAND_TEST),
+                Some(&json!({ "arguments": ["--show-output"] })),
+            )
+            .unwrap();
+        wait_for_module_result(&mut platform, mark);
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&results) else {
+            panic!("expected Test Results");
+        };
+        let suite = tree
+            .roots
+            .iter()
+            .find(|suite| {
+                suite
+                    .children
+                    .iter()
+                    .any(|test| test.label == format!("passed  selected_{package}"))
+            })
+            .unwrap();
+        let test = suite
+            .children
+            .iter()
+            .find(|test| test.label == "passed  selected")
+            .unwrap();
+        let bounded = |line: &str| {
+            line.starts_with("verbose: ")
+                && line.ends_with(" …")
+                && line.len() <= retrowork_platform::task::MAX_LINE_BYTES
+                && !line.contains('�')
+        };
+        assert!(test.children.iter().any(|line| bounded(&line.label)));
+        let output = ViewId::literal(retrowork_projects::VIEW_OUTPUT);
+        let Some(ViewContent::Text(output)) = platform.view_content(&output) else {
+            panic!("expected Build Output");
+        };
+        let verbose: Vec<_> = output
+            .lines
+            .iter()
+            .filter(|line| line.text.starts_with("verbose: "))
+            .collect();
+        assert_eq!(verbose.len(), if target_scoped { 1 } else { 2 });
+        assert!(verbose.iter().all(|line| bounded(&line.text)));
+        platform
+            .view_event(
+                &ViewTarget::View(results.clone()),
+                ViewEvent::TreeSelect(test.id.clone()),
+            )
+            .unwrap();
+        for member in ["alpha", "beta"] {
+            for file in ["selected-ran", "sibling-ran"] {
+                let path = root.join(member).join(file);
+                if path.exists() {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+        }
+
+        let mark = platform.shell().trace().since(0).last().unwrap().seq;
+        debug_command(&mut platform, "rust.debug-test");
+        debug_status(&mut platform, "debug.ended", "exited with status 0", mark);
+        assert!(debug_trace(
+            &platform,
+            mark,
+            "task.started",
+            &format!("-p {package} --test smoke")
+        ));
+        for member in ["alpha", "beta"] {
+            let dir = root.join(member);
+            assert!(!dir.join("sibling-ran").exists());
+            if member == package {
+                assert_eq!(
+                    fs::read_to_string(dir.join("selected-ran")).unwrap(),
+                    package
+                );
+            } else {
+                assert!(!dir.join("selected-ran").exists());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn attach_explains_missing_source_and_requests_nonterminating_disconnect() {
+    let fixture = debug_fixture();
+    // The scripted adapter checks the request but does not trace this process.
+    let pid = rustix::process::getppid()
+        .unwrap()
+        .as_raw_nonzero()
+        .to_string();
+    fs::write(fixture.path().join("attach-pid"), &pid).unwrap();
+    let mut platform = scripted_debug_platform(
+        fixture.path(),
+        r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+def send(message):
+    data = json.dumps(message).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+    sys.stdout.buffer.flush()
+
+seq = 0
+while True:
+    size = int(sys.stdin.buffer.readline().split(b":")[1])
+    assert sys.stdin.buffer.readline() == b"\r\n"
+    request = json.loads(sys.stdin.buffer.read(size))
+    command = request["command"]
+    body = {
+        "initialize": {},
+        "threads": {"threads": [{"id": 1, "name": "main"}]},
+        "stackTrace": {"totalFrames": 257, "stackFrames": [
+            {"id": 1, "name": "symbolized library", "line": 3, "column": 1,
+             "source": {"path": str(Path("src/main.rs").resolve())}},
+            {"id": 2, "name": "stripped application", "line": 0, "column": 0},
+        ]},
+        "scopes": {"scopes": []},
+    }.get(command)
+    if command == "attach":
+        assert request["arguments"]["pid"] == int(Path("attach-pid").read_text())
+    if command == "disconnect":
+        assert request["arguments"]["terminateDebuggee"] is False
+    seq += 1
+    reply = dict(type="response", seq=seq, request_seq=request["seq"], command=command, success=True)
+    if body is not None:
+        reply["body"] = body
+    send(reply)
+    if command == "attach":
+        seq += 1
+        send(dict(type="event", event="stopped", seq=seq, body=dict(reason="pause", threadId=1)))
+    if command == "disconnect":
+        break
+"#,
+    );
+    let target = ViewTarget::View(ViewId::literal("rust.debug.processes"));
+    debug_command(&mut platform, "rust.debug.attach");
+    platform
+        .view_event(&target, ViewEvent::FilterChanged(pid.clone()))
+        .unwrap();
+    let ViewContent::Table(table) = platform
+        .view_content(&ViewId::literal("rust.debug.processes"))
+        .unwrap()
+    else {
+        panic!("expected a process table");
+    };
+    let row = table
+        .rows
+        .iter()
+        .position(|row| row.cells[1] == pid)
+        .unwrap();
+    platform
+        .view_event(&target, ViewEvent::RowSelect(row))
+        .unwrap();
+    platform
+        .view_event(&target, ViewEvent::InputSubmitted(pid))
+        .unwrap();
+    debug_status(&mut platform, "debug.frame", "1", 0);
+    assert!(!debug_trace(&platform, 0, "debug.source-unavailable", ""));
+    let stack = ViewId::literal("rust.debug.stack");
+    let summary = |platform: &Platform| {
+        let Some(ViewContent::ComponentTable(table)) = platform.view_content(&stack) else {
+            panic!("expected the stack table");
+        };
+        table.summary
+    };
+    assert_eq!(summary(&platform), "More frames omitted");
+    let stack_target = ViewTarget::View(stack.clone());
+    platform
+        .view_event(&stack_target, ViewEvent::RowSelect(2))
+        .unwrap();
+    debug_status(
+        &mut platform,
+        "debug.source-unavailable",
+        "rebuild with debug symbols",
+        0,
+    );
+    assert!(summary(&platform).contains("restart the process, and reattach"));
+    platform
+        .view_event(&stack_target, ViewEvent::RowSelect(1))
+        .unwrap();
+    assert_eq!(summary(&platform), "More frames omitted");
+    debug_command(&mut platform, "rust.debug.detach");
+    debug_status(&mut platform, "debug.ended", "Debugger detached", 0);
+}
+
+#[test]
 fn debug_inspection_discards_delayed_replies_after_resuming() {
     let fixture = debug_fixture();
     let mut platform = scripted_debug_platform(

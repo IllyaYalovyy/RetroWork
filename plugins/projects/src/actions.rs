@@ -359,11 +359,69 @@ impl ProjectWorkspace {
     ) -> Result<(), CommandError> {
         self.reload(cx);
         let launch = self.debug_request().map_err(CommandError::failed)?;
-        self.available_on(&ActionId::DEBUG, &launch.scope)
+        self.build_debug(ActionId::DEBUG, launch, cx, ready)
+    }
+
+    /// Checks whether a test result identifies one buildable harness.
+    pub fn debug_test_available(&self) -> Result<(), String> {
+        let launch = self.debug_test_request()?;
+        self.available_on(&ActionId::DEBUG_TEST, &launch.scope)
+    }
+
+    fn debug_test_request(&self) -> Result<Launch, String> {
+        let state = self.state.borrow();
+        let run = state
+            .active
+            .tests
+            .as_ref()
+            .ok_or("run tests and select a result first")?;
+        let (scope, name) = run.debug_selection()?;
+        let mut launch = exact_debug_test(scope, name)?;
+        launch.run.clone_from(&run.launch.run);
+        Ok(launch)
+    }
+
+    /// Builds and debugs the single result selected in Test Results.
+    pub fn debug_test(
+        &self,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        self.reload(cx);
+        let launch = self.debug_test_request().map_err(CommandError::failed)?;
+        self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
+    }
+
+    /// Builds one test identified by a language adapter at the cursor.
+    pub fn debug_source_test(
+        &self,
+        root: &Path,
+        scope: Scope,
+        name: String,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        let id = self
+            .source_session(root, &ActionId::DEBUG_TEST, &scope)
             .map_err(CommandError::failed)?;
-        let mut requested = self.requested_action(&ActionId::DEBUG, &launch)?;
+        let launch = exact_debug_test(scope, name).map_err(CommandError::failed)?;
+        self.state.borrow_mut().activate(id)?;
+        self.reload(cx);
+        self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
+    }
+
+    fn build_debug(
+        &self,
+        action: ActionId,
+        launch: Launch,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        self.available_on(&action, &launch.scope)
+            .map_err(CommandError::failed)?;
+        let mut requested = self.requested_action(&action, &launch)?;
         requested.debug = Some(Rc::new(ready));
-        self.save_before_launch(ActionId::DEBUG, launch, requested, cx)
+        self.save_before_launch(action, launch, requested, cx)
     }
 
     /// What reruns the last test run of the active project: its failed
@@ -558,7 +616,7 @@ impl ProjectWorkspace {
         let request = Request {
             action,
             scope: &launch.scope,
-            arguments: if *action == ActionId::DEBUG {
+            arguments: if action.is_debug() {
                 &[]
             } else {
                 &launch.arguments
@@ -570,7 +628,7 @@ impl ProjectWorkspace {
         let mut spec = provider
             .plan(project, &request)
             .map_err(CommandError::Failed)?;
-        let debug_environment = (*action == ActionId::DEBUG).then(|| {
+        let debug_environment = (action.is_debug()).then(|| {
             let mut environment = build
                 .as_ref()
                 .map(|build| build.environment.clone())
@@ -626,6 +684,7 @@ impl ProjectWorkspace {
         };
         let runner = module_tests::Runner {
             generation,
+            testing,
             inbox: cx.services.inbox(),
             project: project.clone(),
             provider: requested.provider.clone(),
@@ -663,7 +722,9 @@ impl ProjectWorkspace {
             .spawn_with_artifact(
                 &process,
                 listing,
-                debug_environment.as_ref().map(|_| launch.scope.clone()),
+                debug_environment
+                    .as_ref()
+                    .map(|_| (action.clone(), launch.scope.clone())),
                 requested
                     .provider
                     .produces_documentation(action)
@@ -759,10 +820,18 @@ impl ProjectWorkspace {
                             root: project.root.clone(),
                             executable: PathBuf::new(),
                             arguments: launch.arguments.clone(),
-                            directory: requested
-                                .directory
-                                .clone()
-                                .unwrap_or_else(|| project.root.clone()),
+                            directory: requested.directory.clone().unwrap_or_else(|| match &launch
+                                .scope
+                            {
+                                Scope::Target { unit, .. } if *action == ActionId::DEBUG_TEST => {
+                                    project
+                                        .unit(unit)
+                                        .and_then(|unit| unit.manifest.parent())
+                                        .unwrap_or(&project.root)
+                                        .to_owned()
+                                }
+                                _ => project.root.clone(),
+                            }),
                             environment,
                         },
                         ready,
@@ -1090,6 +1159,21 @@ impl RequestedAction {
             && self.environment == other.environment
             && self.local == other.local
     }
+}
+
+/// Supplies a single exact filter, including when the selected test is ignored.
+fn exact_debug_test(scope: Scope, name: String) -> Result<Launch, String> {
+    if name.is_empty() || name.starts_with('-') || name.len() > 8192 || name.contains('\0') {
+        return Err("the selected test has an invalid harness name".into());
+    }
+    Ok(Launch {
+        scope,
+        base: Vec::new(),
+        arguments: vec![name, "--exact".into(), "--include-ignored".into()],
+        run: None,
+        source: None,
+        selected_tests: None,
+    })
 }
 
 /// The process and warning prepared for a launch.

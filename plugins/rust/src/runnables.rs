@@ -123,6 +123,24 @@ impl Runnables {
         })
     }
 
+    fn test_at_cursor(&self, shell: &Shell) -> Result<(Launch, String), String> {
+        let launch = self.at_cursor(shell)?;
+        if launch.action != ActionId::TEST || !matches!(launch.source, SourceRunnable::Item(_)) {
+            return Err("place the cursor inside an individual Rust test".into());
+        }
+        let name = launch
+            .arguments
+            .first()
+            .ok_or("rust-analyzer did not identify a test name")?
+            .clone();
+        self.projects.source_action_available(
+            &launch.root,
+            &ActionId::DEBUG_TEST,
+            &launch.scope,
+        )?;
+        Ok((launch, name))
+    }
+
     fn execute(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let launch = self.at_cursor(cx.shell).map_err(CommandError::failed)?;
         self.projects.launch_source(
@@ -334,7 +352,7 @@ fn containing<'a>(
         })
 }
 
-/// Adds the two cursor actions to the Run menu and observes editor revisions.
+/// Adds the cursor actions to the Run menu and observes editor revisions.
 pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     servers: &Rc<LanguageServers>,
@@ -364,5 +382,43 @@ pub(super) fn contribute(
         )?;
         cx.menu_item(MenuId::literal(MENU_RUN), item, title, command, None, order)?;
     }
+    let command = CommandId::literal("rust.debug-test-at-cursor");
+    cx.register_command(
+        CommandDefinition::new(command.clone(), "Debug Test at Cursor", {
+            let runnables = runnables.clone();
+            move |cx| {
+                let debugger = cx
+                    .services
+                    .get::<super::debugger::Debugger>()
+                    .ok_or_else(|| CommandError::failed("debugger unavailable"))?;
+                debugger.idle().map_err(CommandError::failed)?;
+                let (launch, name) = runnables
+                    .test_at_cursor(cx.shell)
+                    .map_err(CommandError::failed)?;
+                runnables.projects.debug_source_test(
+                    &launch.root,
+                    launch.scope,
+                    name,
+                    cx,
+                    debugger.ready(),
+                )
+            }
+        })
+        .available_when(move |shell, services, _| {
+            services
+                .get::<super::debugger::Debugger>()
+                .ok_or("debugger unavailable")?
+                .idle()?;
+            runnables.test_at_cursor(shell).map(drop)
+        }),
+    )?;
+    cx.menu_item(
+        MenuId::literal(MENU_RUN),
+        "debug-test-at-cursor",
+        "Debug Test at Cursor",
+        command,
+        None,
+        27,
+    )?;
     Ok(())
 }

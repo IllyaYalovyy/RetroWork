@@ -154,6 +154,19 @@ untested on the development host. Stepping operates at the source level.
 The bundled GDB interpreter covers the required workflow without
 `lldb-dap` or an additional installed adapter.
 
+Use Cargo's existing JSON artifact stream with `test --no-run` for test
+debugging. Cargo owns target selection and executable naming, including
+custom artifact directories. The standard libtest `--exact` argument
+limits execution to the selected case without another test runner.
+
+Use the Linux process filesystem and the existing `rustix` process API
+for the current effective user. Procfs exposes process names and start times
+directly, avoiding a `ps` subprocess and a process enumeration dependency.
+Reuse the workbench's filterable table for selection and GDB's built-in DAP
+attach and disconnect requests for process control. Test fixtures use the
+existing Python 3 prerequisite to call Linux `prctl` for a deliberately
+denied attach and then authorize tracing by the runner and its descendants.
+
 Use the tree and table from the existing `gpui-component` 0.10.0,
 re-exported by `gpui-kit`, for variable expansion and thread and frame
 selection. Their scrolling and keyboard navigation are reused through the

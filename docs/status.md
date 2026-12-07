@@ -25,7 +25,7 @@ native workbench views still need to be compiled into the application.
 | Create, import and edit | Create Cargo binaries, libraries and workspace packages. Import existing Cargo workspaces. Find project files by name or path, navigate across workspace crates, use completion with auto-import, extract from a selection, preview and undo rename across files, and format via rustfmt. Analysis depends on the selected toolchain, configuration and rust-analyzer capabilities. |
 | Build, run and test | Cargo builds and runs selected targets with named build and run configurations. The IDE can save dirty source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
 | Check, Clippy, Clean and Build Documentation | The Run and Projects context menus and keyboard shortcuts launch the selected Cargo scope in the shared task runner with Stop and visible commands. Check and Clippy diagnostics open their source from Problems and Clippy includes lint names. Check, Clippy and Doc use Cargo's default members at the workspace root. A target Clean applies to the owning package across profiles. Doc builds HTML for libraries, binaries and examples without dependency docs. A successful Doc offers to open the first reported index through the desktop handler until the next task starts for that project. |
-| Debug | Launch a local Cargo binary or example, set source breakpoints, step, examine threads, frames and variables, and evaluate watches. One session is supported at a time. Remote debugging and attach are outside the MVP. |
+| Debug | Launch a local Cargo binary, example or single Rust test. Attach to a process under the current Linux user with GDB and detach without terminating it. One local session is supported at a time. Remote debugging is outside the MVP. |
 | Search and Git | Find text in open projects, including open editor revisions. Review text diffs against the index or HEAD, stage and discard changes, and commit or amend using local Git. Remote operations and merge-conflict resolution are outside the MVP. |
 | Restore and recover | Restore projects, source tabs and saved breakpoint state after normal exit. Restore drafts durably recorded before interruption. Conflicting disk revisions require explicit resolution. Project Health reports bad manifests and missing tools and offers actions to retry discovery or restart analysis. |
 
@@ -82,6 +82,18 @@ work beyond the MVP.
   information after the same workspace save checks as Build, Run and Test.
   The executable comes from Cargo's artifact message and runs with the
   selected arguments, environment and working directory.
+- Run > Debug Test and the Test Results context menu use the selected result.
+  Run > Debug Test at Cursor uses rust-analyzer. Cargo reports the test
+  executable, and an exact harness filter limits execution to that case.
+  The actions cover standard unit and integration tests, including ignored
+  tests. Documentation tests, custom harnesses and module-wide debugging
+  are outside this workflow.
+- Run > Attach to Process filters the current user's processes by name or
+  PID. Linux and GDB are required for attach. Debug > Detach and Shift+F2
+  resume the process. The IDE reports ptrace denials and calls out missing
+  source locations with guidance on rebuilding with debug information.
+  The native `debug-test-and-attach` scenario checks the three test entry
+  points, an attach denial, a retry and a continuing process after detach.
 - The Rust debugger provides persisted source breakpoints, verification and
   a current execution line. Continue, Pause, Step Over, Step Into, Step Out
   and Stop are available through the Debug menu, toolbar and shortcuts
@@ -95,8 +107,8 @@ work beyond the MVP.
   when the adapter advertises support. Session end clears inspection data,
   watches, console output and breakpoint options. GDB 18.1 drives the native
   `debug-rust` scenario, including a dropped caller-frame click. CodeLLDB
-  1.12.1 is a configured stdio alternative. The workflow covers one local
-  launch. On Linux a per-launch supervisor reaps remaining descendants at
+  1.12.1 is a configured stdio alternative for launches. On Linux a
+  per-session supervisor reaps the adapter’s remaining descendants at
   teardown, including after a broken adapter input pipe.
 
 - `cargo run` starts the project workbench. Cargo and Ninja are bundled;

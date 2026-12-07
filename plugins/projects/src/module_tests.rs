@@ -11,6 +11,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct Runner {
     pub(super) generation: u64,
+    pub(super) testing: bool,
     pub(super) project: Arc<Project>,
     pub(super) provider: Arc<dyn ProjectProvider>,
     pub(super) inbox: Inbox,
@@ -29,10 +30,12 @@ impl Runner {
         &self,
         spec: &ProcessSpec,
         mut listing: Option<Listing>,
-        scope: Option<Scope>,
+        debug: Option<(ActionId, Scope)>,
         documentation: Option<Scope>,
     ) -> Result<TaskHandle, String> {
-        let limit = if scope.is_some() || documentation.is_some() {
+        let test_records =
+            self.testing && listing.is_none() && self.provider.reports_test_executables();
+        let limit = if test_records || debug.is_some() || documentation.is_some() {
             task::MAX_STDOUT_RECORD_BYTES
         } else {
             task::MAX_LINE_BYTES
@@ -52,8 +55,8 @@ impl Runner {
                             if index.is_none() && let Some(scope) = &documentation {
                                 index = runner.provider.documentation_index(&runner.project, scope, line);
                             }
-                            if let Some(scope) = &scope
-                                && let Some(path) = runner.provider.debug_artifact(&runner.project, scope, line)
+                            if let Some((action, scope)) = &debug
+                                && let Some(path) = runner.provider.debug_artifact(action, &runner.project, scope, line)
                                 && let Ok(previous) = &artifact
                             {
                                 artifact = if previous.as_ref().is_none_or(|old| old == &path) {

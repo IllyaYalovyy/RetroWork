@@ -92,7 +92,7 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
 Local builds and tests use Cargo, including its dependency resolution, build
 scripts and procedural macros. rust-analyzer can also run project code during
 analysis when enabled through the Rust project policy and confirmed for that
-workspace. The debugger launches one local program at a time. Git Changes
+workspace. The debugger handles one local session at a time. Git Changes
 covers local review, staging, commit and amend. See [MVP support and limits](docs/status.md#rust-mvp-support).
 
 ## Git status and change review
@@ -267,6 +267,15 @@ Build, Run and Test. Cargo builds the target with debug information and the
 adapter launches the resulting executable with the selected arguments,
 environment and working directory.
 
+Select a case in **Test Results** and choose **Run > Debug Test** or the
+case's **Debug Test** context action. With the caret inside a test function,
+choose **Run > Debug Test at Cursor**. The cursor action needs rust-analyzer
+to identify the test and target. Cargo builds that target with debug
+information and supplies the harness path. The debugger runs only the
+selected case, including an ignored case. This uses Rust's standard unit
+and integration test harness with an executable that can run locally. Documentation tests, custom harnesses and
+whole test modules are outside this workflow.
+
 Click the gutter or press **F9** on a source line to toggle a breakpoint.
 The editor distinguishes unverified and verified breakpoints, and highlights
 the execution line when the program stops. Breakpoints move with edits and
@@ -280,8 +289,18 @@ To use CodeLLDB's Rust formatters, set `debug-adapter = "codelldb"` in
 `[rust]` in the user settings. Set `debug-executable` there when the
 adapter is outside PATH. CodeLLDB 1.12.1's stdio entry point is supported by
 configuration. The real-session tests use GDB 18.1. This workflow supports
-one local launch at a time. Attach, remote launch and an interactive
-program terminal are outside this workflow.
+one local session at a time. Remote launch and an interactive program
+terminal are outside this workflow.
+
+On Linux with GDB selected, choose **Run > Attach to Process**. Type part of
+a process name or PID to filter the list for your account. Select a row
+and press Enter in the filter to attach. The process pauses when GDB attaches.
+**Debug > Detach** or **Shift+F2** disconnects and lets it continue.
+If Linux denies tracing, the IDE reports the adapter's error and points
+to account and ptrace restrictions. Launch the program under the debugger
+or ask your administrator about authorizing the debugger. If debug
+information is missing, rebuild with debug symbols and stripping disabled,
+restart the process, and attach again.
 
 While stopped, open **Debug > Threads and Call Stack** to select a thread or stack frame.
 Selecting a frame opens its local source when available. **Variables**

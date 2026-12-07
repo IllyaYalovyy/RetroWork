@@ -13,6 +13,7 @@ retrowork-cargo = { workspace = true }
 retrowork-language-server = { workspace = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
+rustix = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

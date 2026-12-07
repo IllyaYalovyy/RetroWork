@@ -40,6 +40,7 @@ fn suite(project: &Project, text: &str) -> Option<TestEvent> {
         return Some(TestEvent::Suite {
             name: format!("doc tests ({name})"),
             scope: None,
+            executable: None,
         });
     }
     let (what, executable) = text
@@ -53,6 +54,7 @@ fn suite(project: &Project, text: &str) -> Option<TestEvent> {
     Some(TestEvent::Suite {
         name: format!("{what} ({name})"),
         scope: target_scope(project, name, source),
+        executable: Some(project.root.join(executable)),
     })
 }
 
@@ -261,24 +263,27 @@ mod tests {
                 target: target.into(),
             })
         };
-        for (line, name, scope) in [
+        for (line, name, scope, executable) in [
             (
                 "     Running unittests src/lib.rs (target/debug/deps/my_app-dc9f059eeb8b14b8)",
                 "unittests src/lib.rs (my_app)",
                 scoped("my-app", "lib:my_app"),
+                Some("target/debug/deps/my_app-dc9f059eeb8b14b8"),
             ),
             (
                 "     Running tests/smoke.rs (target/debug/deps/smoke-bacde9195f4e3d3c)",
                 "tests/smoke.rs (smoke)",
-                // Both packages have this target, so it names neither.
+                // Both packages have this target, so the header alone names neither.
                 None,
+                Some("target/debug/deps/smoke-bacde9195f4e3d3c"),
             ),
             (
                 "     Running unittests src/main.rs (target/debug/deps/gone-1234)",
                 "unittests src/main.rs (gone)",
                 None,
+                Some("target/debug/deps/gone-1234"),
             ),
-            ("   Doc-tests my_app", "doc tests (my_app)", None),
+            ("   Doc-tests my_app", "doc tests (my_app)", None, None),
         ] {
             // Test runs merge standard error into standard output.
             for stream in [Stream::Stdout, Stream::Stderr] {
@@ -291,7 +296,8 @@ mod tests {
                     event(&project, &line),
                     Some(TestEvent::Suite {
                         name: name.into(),
-                        scope: scope.clone()
+                        scope: scope.clone(),
+                        executable: executable.map(|path| project.root.join(path)),
                     })
                 );
             }

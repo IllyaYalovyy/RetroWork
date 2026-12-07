@@ -172,6 +172,8 @@ impl ActionId {
     pub const RUN: Self = Self(Cow::Borrowed("run"));
     /// Builds one executable for a debugger.
     pub const DEBUG: Self = Self(Cow::Borrowed("cargo.debug"));
+    /// Builds one test harness for a debugger.
+    pub const DEBUG_TEST: Self = Self(Cow::Borrowed("cargo.debug-test"));
     /// The shared test action.
     pub const TEST: Self = Self(Cow::Borrowed("test"));
     /// Validates an action name supplied by a provider or command.
@@ -179,6 +181,11 @@ impl ActionId {
         retrowork_platform::CommandId::new(id)?;
         Ok(Self(Cow::Owned(id.to_owned())))
     }
+    /// Whether this action builds an executable for a debugger.
+    pub fn is_debug(&self) -> bool {
+        *self == Self::DEBUG || *self == Self::DEBUG_TEST
+    }
+
     /// The stable name passed between project commands and their provider.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -289,7 +296,14 @@ pub struct TestCounts {
 pub enum TestEvent {
     /// A suite, such as one test executable, starts. `scope` runs only this
     /// suite, when the provider can name one.
-    Suite { name: String, scope: Option<Scope> },
+    Suite {
+        name: String,
+        scope: Option<Scope>,
+        /// Executable named by the suite header, when one exists.
+        executable: Option<PathBuf>,
+    },
+    /// A build record identifying the target that produced a test harness.
+    Executable { path: PathBuf, scope: Scope },
     /// The suite announced how many tests it runs.
     Planned(usize),
     /// A test started; its result follows later.
@@ -447,6 +461,12 @@ pub trait ProjectProvider: Send + Sync {
     /// several items, e.g. a diagnostic and the lines that render it.
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation>;
 
+    /// Whether tests report executable identities in stdout records that may
+    /// exceed the ordinary line limit. The provider bounds any rendered text.
+    fn reports_test_executables(&self) -> bool {
+        false
+    }
+
     /// Whether this action can report a documentation index in stdout records.
     fn produces_documentation(&self, _action: &ActionId) -> bool {
         false
@@ -465,6 +485,7 @@ pub trait ProjectProvider: Send + Sync {
     /// Reads the executable for a debug build from a tool output line.
     fn debug_artifact(
         &self,
+        _action: &ActionId,
         _project: &Project,
         _scope: &Scope,
         _line: &OutputLine,

@@ -20,7 +20,7 @@ struct SourceRevision {
 
 /// An approved request that owns no process until its files settle.
 pub(super) struct PendingLaunch {
-    action: ActionId,
+    pub(super) action: ActionId,
     launch: Launch,
     requested: RequestedAction,
     sources: BTreeMap<DocumentId, SourceRevision>,
@@ -203,13 +203,8 @@ impl ProjectWorkspace {
         requested: RequestedAction,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        if ![
-            ActionId::BUILD,
-            ActionId::RUN,
-            ActionId::TEST,
-            ActionId::DEBUG,
-        ]
-        .contains(&action)
+        if !action.is_debug()
+            && ![ActionId::BUILD, ActionId::RUN, ActionId::TEST].contains(&action)
             && !requested.provider.reads_sources(&action)
         {
             return self.start_requested(&action, &launch, requested, cx);

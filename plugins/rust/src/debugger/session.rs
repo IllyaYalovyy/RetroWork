@@ -37,7 +37,7 @@ pub(super) enum Phase {
 
 enum Pending {
     Initialize,
-    Launch,
+    Start,
     Configure,
     Breakpoints(PathBuf, BTreeSet<usize>),
     Threads,
@@ -56,7 +56,9 @@ pub(super) struct Session {
     pub(super) root: PathBuf,
     pub(super) phase: Phase,
     pub(super) location: Option<(PathBuf, usize)>,
-    launch: Option<LaunchRequestArguments>,
+    start: Option<Command>,
+    pub(super) attached: bool,
+    warned_symbols: bool,
     pending: BTreeMap<i64, Pending>,
     initialized: bool,
     ready: bool,
@@ -107,7 +109,7 @@ impl Session {
     pub(super) fn new(
         client: Client,
         root: PathBuf,
-        launch: LaunchRequestArguments,
+        start: Command,
         adapter: String,
     ) -> Result<Self, String> {
         let mut session = Self {
@@ -115,7 +117,9 @@ impl Session {
             root,
             phase: Phase::Starting,
             location: None,
-            launch: Some(launch),
+            attached: matches!(start, Command::Attach(_)),
+            start: Some(start),
+            warned_symbols: false,
             pending: BTreeMap::new(),
             initialized: false,
             ready: false,
@@ -249,6 +253,7 @@ impl Session {
                 Pending::Disconnect => {
                     Err(format!("debug adapter could not disconnect: {message}"))
                 }
+                _ if self.attached => Err(attach_failure(&message)),
                 _ => Err(format!("debug launch failed: {message}")),
             };
         }
@@ -258,16 +263,16 @@ impl Session {
                     capabilities.supports_configuration_done_request == Some(true);
                 self.capabilities(capabilities);
                 self.initialized = true;
-                let launch = self
-                    .launch
+                let start = self
+                    .start
                     .take()
                     .expect("one initialize request per session");
-                self.request(Command::Launch(launch), Pending::Launch)?;
+                self.request(start, Pending::Start)?;
             }
             (Pending::Initialize, _) => {
                 return Err("the adapter did not return its capabilities".into());
             }
-            (Pending::Launch, _) => {
+            (Pending::Start, _) => {
                 self.acknowledged = true;
                 return Ok(self.started_running());
             }
@@ -307,7 +312,6 @@ impl Session {
                     .collect();
                 self.inspection.stack_message = "No stack frames reported".into();
                 if let Some(frame) = self.inspection.frames.first() {
-                    self.inspection.stack_message.clear();
                     self.select_frame(frame.id, cx)?;
                 }
             }
@@ -405,9 +409,12 @@ impl Session {
                     .retain(|_, pending| !matches!(pending, Pending::Control(_)));
                 self.phase = Phase::Stopped;
                 self.inspect_stop(event.thread_id.filter(|&id| id > 0))?;
-                let reason = event
-                    .description
-                    .unwrap_or_else(|| format!("{:?}", event.reason));
+                let reason = event.description.unwrap_or_else(|| match event.reason {
+                    StoppedEventReason::String(reason) if self.attached && reason == "attach" => {
+                        "Attached to process".into()
+                    }
+                    reason => format!("{reason:?}"),
+                });
                 cx.shell.set_status(format!("Debugger stopped: {reason}"));
                 cx.shell.trace_mut().record("debug.stopped", reason);
                 return Ok(Effect::Stopped);
@@ -529,6 +536,17 @@ impl Session {
             return Err("frame is no longer available".into());
         };
         self.inspection.frame = Some(id);
+        self.inspection.stack_message.clear();
+        if self.attached && frame.line <= 0 {
+            self.inspection.stack_message = SOURCE_UNAVAILABLE.into();
+            if !self.warned_symbols {
+                self.warned_symbols = true;
+                cx.shell.output().append(SOURCE_UNAVAILABLE, Tone::Warning);
+                cx.shell
+                    .trace_mut()
+                    .record("debug.source-unavailable", SOURCE_UNAVAILABLE);
+            }
+        }
         let location = frame
             .source
             .as_ref()
@@ -791,7 +809,7 @@ impl Session {
             // Teardown still has a deadline if the queue cannot accept disconnect.
             let _ = self.request(
                 Command::Disconnect(DisconnectArguments {
-                    terminate_debuggee: Some(true),
+                    terminate_debuggee: Some(!self.attached),
                     ..Default::default()
                 }),
                 Pending::Disconnect,
@@ -835,5 +853,41 @@ impl Session {
             self.phase = Phase::Running;
         }
         Ok(())
+    }
+}
+
+const SOURCE_UNAVAILABLE: &str = "No source line for this frame. If debug symbols are missing, rebuild with debug symbols and stripping disabled, restart the process, and reattach.";
+
+fn attach_failure(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("no such process") {
+        format!(
+            "The process exited. Reopen Attach to Process and select a live process.\n{message}"
+        )
+    } else if lower.contains("not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("ptrace")
+    {
+        format!(
+            "Linux denied debugger access (ptrace). Launch under the debugger or ask your administrator.\n{message}"
+        )
+    } else {
+        format!("Debug attach failed: {message}")
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    #[test]
+    fn attach_errors_keep_the_cause_and_offer_a_recovery() {
+        let denied = attach_failure("ptrace: Operation not permitted");
+        assert!(denied.contains("Operation not permitted") && denied.contains("administrator"));
+        assert!(attach_failure("No such process").contains("select a live process"));
+        assert_eq!(
+            attach_failure("adapter error"),
+            "Debug attach failed: adapter error"
+        );
     }
 }

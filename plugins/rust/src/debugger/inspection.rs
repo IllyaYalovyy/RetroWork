@@ -86,7 +86,7 @@ impl Inspection {
                 frame_row.or(thread_row)
             },
             filter: None,
-            summary: if self.stack_limited {
+            summary: if self.stack_limited && self.stack_message.is_empty() {
                 "More frames omitted".into()
             } else {
                 self.stack_message.clone()

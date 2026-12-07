@@ -694,6 +694,27 @@ impl ProjectWorkspace {
                 .any(|session| session.task.is_some())
     }
 
+    /// Whether a pending save or Cargo build owns the next debug launch.
+    pub fn debug_build_pending(&self) -> bool {
+        if self
+            .preparing
+            .borrow()
+            .as_ref()
+            .is_some_and(|pending| pending.action.is_debug())
+        {
+            return true;
+        }
+        let state = self.state.borrow();
+        std::iter::once(&state.active)
+            .chain(state.others.values())
+            .any(|session| {
+                session
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| task.debug.is_some())
+            })
+    }
+
     /// Diagnostics of the last task, in the order the tool reported them.
     pub fn problems(&self) -> Vec<Diagnostic> {
         self.state.borrow().active.problems.clone()

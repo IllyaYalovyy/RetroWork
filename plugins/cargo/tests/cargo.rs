@@ -145,6 +145,9 @@ impl ProjectProvider for Isolated {
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
         self.0.interpret(project, line)
     }
+    fn reports_test_executables(&self) -> bool {
+        self.0.reports_test_executables()
+    }
     fn select_tests(
         &self,
         arguments: &[String],
@@ -442,6 +445,84 @@ fn build_run_and_test_report_their_outcome() {
             .any(|line| line.starts_with("test result: FAILED. 1 passed; 1 failed")),
         "{lines:#?}"
     );
+}
+
+#[test]
+fn debug_build_reports_only_the_requested_test_harness_with_symbols() {
+    let (_keep, root) = fixture("debug-tests");
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = \"custom artifacts\"\n",
+    )
+    .unwrap();
+    let platform = opened(&root);
+    let project = workspace(&platform).project().unwrap();
+    let unit = &project.units[0];
+    let target = unit
+        .targets
+        .iter()
+        .find(|target| target.kind == TargetKind::Library)
+        .unwrap();
+    let scope = Scope::Target {
+        unit: unit.id.clone(),
+        target: target.id.clone(),
+    };
+    let build = BuildConfiguration {
+        name: "Release".into(),
+        environment: Default::default(),
+        settings: [("profile".into(), serde_json::json!("release"))]
+            .into_iter()
+            .collect(),
+    };
+    let spec = CargoProvider
+        .plan(
+            &project,
+            &Request {
+                action: &ActionId::DEBUG_TEST,
+                scope: &scope,
+                arguments: &[],
+                build: Some(&build),
+                working_directory: None,
+                facts: &serde_json::Value::Null,
+            },
+        )
+        .unwrap();
+    let result = capture(&isolate(spec), 64 * 1024, Duration::from_secs(45)).unwrap();
+    assert!(result.outcome.succeeded(), "{}", result.stderr);
+    assert!(!root.join("selected-ran").exists(), "build ran the test");
+    let artifacts: Vec<_> = result
+        .stdout
+        .lines()
+        .filter_map(|text| {
+            let line = OutputLine {
+                stream: retrowork_platform::task::Stream::Stdout,
+                text: text.into(),
+                truncated: false,
+            };
+            let artifact =
+                CargoProvider.debug_artifact(&ActionId::DEBUG_TEST, &project, &scope, &line)?;
+            let json: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(json["profile"]["debuginfo"], 2);
+            Some(artifact)
+        })
+        .collect();
+    let [artifact] = artifacts.as_slice() else {
+        panic!("expected one harness, got {artifacts:?}")
+    };
+    assert!(artifact.starts_with(root.join("custom artifacts/release")));
+    let result = capture(
+        &ProcessSpec::new(artifact.to_str().unwrap(), &root).args(["tests::selected", "--exact"]),
+        4096,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(result.outcome.succeeded(), "{}", result.stderr);
+    assert_eq!(
+        fs::read_to_string(root.join("selected-ran")).unwrap(),
+        "selected"
+    );
+    assert!(!root.join("sibling-ran").exists());
 }
 
 #[test]

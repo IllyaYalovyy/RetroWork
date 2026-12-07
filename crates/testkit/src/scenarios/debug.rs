@@ -412,3 +412,169 @@ pub fn toggle_debug_breakpoint(ui: &mut Ui<'_>) -> Outcome {
     )?;
     ui.expect_text_contains("doc.gutter.13", "Unverified breakpoint")
 }
+
+const TEST_PROJECT: &str = "fixtures/debug-tests";
+const PROCESS_FILTER: &str = "view.rust.debug.processes.filter";
+const PROCESS_CLOSE: &str = "dialog.rust.debug.processes.close";
+const PROCESS_ROWS: &str = "view.rust.debug.processes.row.";
+
+pub(super) fn debug_test_and_attach(ui: &mut Ui<'_>) -> Outcome {
+    ui.allowing(DEBUG_PATIENCE, |ui| {
+        ui.double_click(&project_node("target:debug-tests:lib:debug_tests"))
+    })?;
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.test")?;
+    ui.allowing(DEBUG_PATIENCE, |ui| {
+        ui.expect_trace(mark, &[("task.finished", "succeeded")])
+    })?;
+    let selected = format!("{TEST_PROJECT}/selected-ran");
+    let sibling = format!("{TEST_PROJECT}/sibling-ran");
+    ui.expect_file(&selected, "selected")?;
+    ui.expect_file(&sibling, "sibling")?;
+    ui.change_file(&sibling, FileChange::Remove)?;
+
+    go_to_position(ui, "5", "Ln 5, Col 1")?;
+    ui.press("end")?;
+    ui.type_text(" // save this before debugging")?;
+    ui.press("f9")?;
+    ui.expect_text_contains("doc.gutter.5", "Unverified breakpoint")?;
+    let mark = ui.trace_mark()?;
+    select_debug_result(ui)?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.debug-test")?;
+    ui.click("dialog.save-before-launch.cancel")?;
+    ui.expect_trace(mark, &[("dialog.closed", "save-before-launch.cancel")])?;
+    ui.expect_no_trace(mark, "debug.starting")?;
+    ui.expect_no_trace(mark, "task.started")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.checkpoint("debug-test-cancelled")?;
+
+    for surface in ["run-menu", "result", "cursor"] {
+        ui.change_file(&selected, FileChange::Remove)?;
+        let mark = ui.trace_mark()?;
+        match surface {
+            "result" => {
+                let row = select_debug_result(ui)?;
+                ui.right_click(&row)?;
+                choose_context(ui, TEST_MENU, "debug-test", "rust.debug-test")?;
+            }
+            "cursor" => {
+                go_to_position(ui, "5", "Ln 5, Col 1")?;
+                let item = "menu.run.debug-test-at-cursor";
+                ui.click("menu.run")?;
+                wait_for_cursor_menu(ui, item, None)?;
+                ui.click(item)?;
+            }
+            _ => {
+                ui.click("menu.run")?;
+                ui.click("menu.run.debug-test")?;
+                ui.click(SAVE_LAUNCH_CONFIRM)?;
+            }
+        }
+        ui.allowing(DEBUG_PATIENCE, |ui| {
+            ui.expect_trace(
+                mark,
+                &[
+                    ("task.started", "--no-run"),
+                    ("debug.starting", ""),
+                    ("debug.location", "src/lib.rs:5"),
+                ],
+            )
+        })?;
+        ui.expect_text_contains("doc.gutter.5", "Current execution line")?;
+        ui.checkpoint(&format!("debug-test-{surface}"))?;
+        ui.press("f8")?;
+        ui.allowing(DEBUG_PATIENCE, |ui| {
+            ui.expect_trace(mark, &[("debug.ended", "")])
+        })?;
+        ui.expect_file(&selected, "selected")?;
+        if ui.read_file(&sibling).is_ok() {
+            return Err(format!("the sibling test ran during {surface}"));
+        }
+        ui.expect_trace_count(mark, "debug.starting", "", 1)?;
+    }
+
+    prepare_attach_process(ui)?;
+    ui.click(PROCESS_CLOSE)?;
+    ui.expect_absent(PROCESS_FILTER)?;
+    prepare_attach_process(ui)?;
+    ui.press("escape")?;
+    ui.expect_absent(PROCESS_FILTER)?;
+    prepare_attach_process(ui)?;
+    ui.checkpoint("filtered-process")?;
+    let denied = ui.trace_mark()?;
+    attach_selected_process(ui)?;
+    ui.allowing(DEBUG_PATIENCE, |ui| {
+        ui.expect_trace(denied, &[("debug.failed", "ptrace")])
+    })?;
+    ui.expect_text_contains("status.message", "ask your administrator")?;
+    ui.checkpoint("attach-denied")?;
+
+    ui.change_file("allow-test-attach", FileChange::Write("enable"))?;
+    ui.expect_file("attach-enabled", "enable")?;
+    for shortcut in [false, true] {
+        prepare_attach_process(ui)?;
+        let mark = ui.trace_mark()?;
+        attach_selected_process(ui)?;
+        ui.allowing(DEBUG_PATIENCE, |ui| {
+            ui.expect_trace(mark, &[("debug.stopped", "")])
+        })?;
+        ui.expect_text_contains("status.message", "Debugger stopped")?;
+        if !shortcut {
+            ui.checkpoint("attached")?;
+        }
+        let stopped_tick = ui.read_file("attach-heartbeat")?;
+        if shortcut {
+            ui.press("shift-f2")?;
+        } else {
+            ui.click("menu.debug")?;
+            ui.click("menu.debug.detach")?;
+        }
+        ui.allowing(DEBUG_PATIENCE, |ui| {
+            ui.expect_trace(mark, &[("debug.ended", "Debugger detached")])
+        })?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ui.read_file("attach-heartbeat")? == stopped_tick {
+            if std::time::Instant::now() >= deadline {
+                return Err("fixture heartbeat did not resume after detach".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ui.expect_text("status.message", "Debugger detached")?;
+    }
+    ui.checkpoint("detached")
+}
+
+fn select_debug_result(ui: &mut Ui<'_>) -> Outcome<String> {
+    ui.click(TEST_RESULTS_TAB)?;
+    let row = test_item(ui, "passed  tests::selected")?;
+    ui.click(&row)?;
+    ui.expect_selected(&row, true)?;
+    Ok(row)
+}
+
+/// Filters the process dialog and selects the known live process.
+pub fn prepare_attach_process(ui: &mut Ui<'_>) -> Outcome {
+    let pid = ui.read_file("attach-pid")?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.attach-to-process")?;
+    ui.click(PROCESS_FILTER)?;
+    ui.type_text("retrowork-dap")?;
+    debug_row(ui, PROCESS_ROWS, &format!("retrowork-dap\t{pid}"))?;
+    ui.press("ctrl-a")?;
+    ui.type_text(&pid)?;
+    ui.expect_text(PROCESS_FILTER, &pid)?;
+    let row_by_pid = debug_row(ui, PROCESS_ROWS, &format!("retrowork-dap\t{pid}"))?;
+    ui.click(&row_by_pid)?;
+    ui.expect_selected(&row_by_pid, true)?;
+    ui.click(PROCESS_FILTER)
+}
+
+/// Submits the process picker using the focused filter's Enter key.
+pub fn attach_selected_process(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    let pid = ui.read_file("attach-pid")?;
+    ui.press("enter")?;
+    ui.expect_trace(mark, &[("ui.key_down", "enter"), ("debug.attach", &pid)])
+}

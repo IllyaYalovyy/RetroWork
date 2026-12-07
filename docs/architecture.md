@@ -1298,6 +1298,9 @@ its stdout and stderr as lines. Lines are cut at 8 KiB; at most four batches
 of up to 512 lines wait to be consumed, and a batch is held until the UI has
 applied it, so a tool that floods its output is slowed by its own pipe
 instead of growing memory. Partial batches are delivered after 30 ms.
+Cargo can read larger structured stdout records to identify test executables.
+It keeps rendered lines within the 8 KiB limit before Build Output or Test
+Results stores them.
 The task owns its process group: when it ends, by itself or by
 cancellation, every process still in the group is killed before `Finished`
 is reported. Cancelling sends `SIGTERM` to the group and `SIGKILL` two
@@ -1618,6 +1621,26 @@ and hands it to Rust only after the build completes successfully. The
 launch retains the approved run configuration through saving, discovery
 and building. Cancelled saves and stopped builds cannot start an adapter.
 
+Projects resolves **Debug Test** from a selected Test Results case and its
+suite's Cargo target. When suite names collide, Projects matches the
+executable in the suite header to Cargo's artifact record. The cursor action
+uses rust-analyzer's runnable range, package, target and test name. Both use
+the same save and task pipeline as
+binary debugging. Cargo runs `test --no-run` with debug information enabled.
+The artifact must belong to the requested package and target and be marked
+as a test build. The adapter launches the reported executable from the package
+directory, or the selected result's configured working directory, with a
+single exact libtest filter. Documentation tests, custom harnesses and
+module-wide debugging are outside this workflow.
+
+On Linux, the Rust plugin lists live processes from procfs for the IDE's
+effective user and uses the workbench's filtered table dialog. Submitting a
+row checks its PID and start time before sending a typed attach request.
+GDB resolves the executable by PID. A target can still exit before GDB
+attaches. Permission errors preserve GDB's reason with ptrace guidance.
+The stack view and output offer rebuild guidance when line
+information is unavailable for the selected frame.
+
 Editor sessions own live breakpoint anchors and remap them with edits. The
 Rust module keeps the requested lines in local session state, keyed by
 workspace and source file, and treats verification and the current execution
@@ -1650,7 +1673,10 @@ Editing or removing a watch invalidates its outstanding evaluation.
 The workbench renders the platform models through the pinned GPUI
 component tree and table.
 
-Stop requests a terminating disconnect so the adapter can reap its inferior.
+Stop requests a terminating disconnect for launched programs. Detach and
+Stop both send a non-terminating disconnect for attached processes. The Linux
+supervisor owns the adapter and its descendants, so the external target
+remains outside its cleanup scope.
 A failed protocol write closes the session with the write error. Stop has a
 deadline even when disconnect cannot be queued. On Linux a per-launch
 supervisor runs the adapter in a private session and adopts orphaned
@@ -1659,5 +1685,5 @@ kills and reaps survivors after disconnect, adapter exit or forced teardown,
 including descendants that started their own process groups or sessions. A
 worker waits for cleanup to finish. The supervisor reports the adapter's exit
 status separately so the client can detect a closed protocol output stream
-while the adapter is still running. The workflow covers one local launch
-without source mapping or terminal allocation.
+while the adapter is still running. The workflow covers one local session without
+source mapping or terminal allocation.

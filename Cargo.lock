@@ -7273,6 +7273,7 @@ dependencies = [
  "retrowork-language-server",
  "retrowork-platform",
  "retrowork-projects",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

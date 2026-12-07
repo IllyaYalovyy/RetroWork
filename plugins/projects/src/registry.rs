@@ -47,7 +47,7 @@ impl ProjectRegistry {
                     ));
                 }
                 // The debugger owns the command that consumes this build's executable.
-                if action == ActionId::DEBUG {
+                if action.is_debug() {
                     continue;
                 }
                 let workspace = cx.require_service::<ProjectWorkspace>()?;

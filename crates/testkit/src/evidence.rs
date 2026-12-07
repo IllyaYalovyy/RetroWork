@@ -115,6 +115,21 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "installed-application",
     },
     Subject {
+        scenario: crate::scenarios::DEBUG_TEST_ATTACH,
+        control: crate::scenarios::DROPPED_ATTACH,
+        checkpoints: &[
+            "debug-test-cancelled",
+            "debug-test-run-menu",
+            "debug-test-result",
+            "debug-test-cursor",
+            "filtered-process",
+            "attach-denied",
+            "attached",
+            "detached",
+        ],
+        prefix: "debug-test-and-attach",
+    },
+    Subject {
         scenario: crate::scenarios::DEBUG_RUST,
         control: crate::scenarios::DROPPED_DEBUG_FRAME,
         checkpoints: &[
@@ -661,7 +676,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::CARGO_ACTIONS];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::DEBUG_TEST_ATTACH];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
