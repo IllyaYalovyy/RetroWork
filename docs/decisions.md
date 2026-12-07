@@ -1,5 +1,15 @@
 # Decisions
 
+## Cargo dependency management
+
+Reuse the project's Cargo executable and the existing Projects task runner,
+command confirmation, editor reservations and refresh. Cargo applies its own
+dependency resolution and manifest editing rules and writes the workspace
+lockfile. Direct TOML edits in the IDE would also need to reproduce Cargo's
+registry, feature and lockfile behavior. The native test uses Cargo's offline
+directory source replacement so it can exercise updates with newly available
+versions. This adds no library or external tool.
+
 ## Cargo package creation
 
 Reuse the installed Cargo executable through the platform process runner.

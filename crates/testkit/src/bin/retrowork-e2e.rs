@@ -609,6 +609,63 @@ fn seed_dependency_checkout(setup: &Setup, directory: &Path) -> Outcome<PathBuf>
     Ok(cache)
 }
 
+/// Seeds an offline replacement source with two later releases held aside.
+fn seed_dependency_changes(directory: &Path, workspace: &Path) -> Outcome {
+    fn write(path: &Path, contents: &str) -> Outcome {
+        io(
+            fs::create_dir_all(path.parent().expect("fixture file parent")),
+            "create fixture folder",
+        )?;
+        io(fs::write(path, contents), "write dependency fixture")
+    }
+    write(
+        &workspace.join(".retrowork/project.toml"),
+        "version = 1\nname = \"dependency-edit\"\nprovider = \"cargo\"\n",
+    )?;
+    write(
+        &workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\", \"sibling\"]\nresolver = \"3\"\n",
+    )?;
+    write(
+        &workspace.join("member/Cargo.toml"),
+        "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    write(&workspace.join("member/src/lib.rs"), "")?;
+    let sibling = workspace.join("sibling/Cargo.toml");
+    write(
+        &sibling,
+        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    write(&workspace.join("sibling/src/lib.rs"), "")?;
+    io(
+        fs::hard_link(sibling, workspace.join("member/src/sibling-draft.toml")),
+        "link the sibling manifest under another path",
+    )?;
+    write(
+        &workspace.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"fixture\"\n[source.fixture]\ndirectory = \"vendor\"\n[net]\noffline = true\n",
+    )?;
+    for (version, source) in [
+        ("1.0.0", workspace.join("vendor")),
+        ("1.1.0", directory.join("pending")),
+        ("1.2.0", directory.join("pending")),
+    ] {
+        let package = source.join(format!("fixture-crate-{version}"));
+        write(
+            &package.join("Cargo.toml"),
+            &format!(
+                "[package]\nname = \"fixture-crate\"\nversion = \"{version}\"\nedition = \"2024\"\n[features]\nextra = []\nfast = []\n"
+            ),
+        )?;
+        write(
+            &package.join(".cargo-checksum.json"),
+            r#"{"files":{},"package":null}"#,
+        )?;
+        write(&package.join("src/lib.rs"), "")?;
+    }
+    Ok(())
+}
+
 /// Seeds the project session and selects the scripted server for scenarios that need it.
 fn launch_shared_app<'a>(
     server: &'a XServer,
@@ -620,6 +677,12 @@ fn launch_shared_app<'a>(
     let (workspace, open) = match scenario {
         scenarios::CARGO_DEPENDENCIES => {
             let workspace = directory.join("fixtures/dependencies");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
+        scenarios::CARGO_DEPENDENCY_CHANGES => {
+            let workspace = directory.join("dependency-edit");
+            seed_dependency_changes(directory, &workspace)?;
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
@@ -719,6 +782,11 @@ fn launch_shared_app<'a>(
         let cache = seed_dependency_checkout(setup, directory)?;
         return App::launch_configured(server, setup, &state, directory, "app", |command| {
             command.env("CARGO_HOME", cache);
+        });
+    }
+    if scenario == scenarios::CARGO_DEPENDENCY_CHANGES {
+        return App::launch_configured(server, setup, &state, directory, "app", |command| {
+            command.env("CARGO_HOME", directory.join("cargo-home"));
         });
     }
     if scenario == scenarios::PROJECT_TOOLCHAIN {
@@ -2183,6 +2251,11 @@ fn run_negative_controls(
 ) -> Vec<ControlReport> {
     let controls = [
         (
+            scenarios::DROPPED_DEPENDENCY_CONFIRM,
+            Fault::DropPointer,
+            scenarios::CARGO_DEPENDENCY_CHANGES,
+        ),
+        (
             scenarios::DROPPED_DEPENDENCIES,
             Fault::DropPointer,
             scenarios::CARGO_DEPENDENCIES,
@@ -2453,6 +2526,9 @@ fn run_negative_controls(
                 if scenario == scenarios::CARGO_DEPENDENCIES {
                     scenarios::open_dependencies(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::CARGO_DEPENDENCY_CHANGES {
+                    scenarios::prepare_dependency_change(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::CARGO_CREATION {
                     scenarios::prepare_cargo_creation(&mut Ui::new(&mut app))?;
                 }
@@ -2479,6 +2555,9 @@ fn run_negative_controls(
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
                     match (scenario, main) {
+                        (scenarios::CARGO_DEPENDENCY_CHANGES, _) => {
+                            scenarios::confirm_dependency_change(&mut ui)
+                        }
                         (scenarios::CARGO_CREATION, _) => scenarios::choose_cargo_binary(&mut ui),
                         (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_CHANGES => {
                             scenarios::open_git_changes(&mut ui)
@@ -2550,6 +2629,9 @@ fn run_negative_controls(
                 if name == scenarios::DROPPED_GIT_COMMIT && outcome.is_err() {
                     scenarios::expect_git_commit_undelivered(&mut Ui::new(&mut app))?;
                 }
+                if name == scenarios::DROPPED_DEPENDENCY_CONFIRM && outcome.is_err() {
+                    Ui::new(&mut app).expect_no_trace(0, "task.started")?;
+                }
                 app.screenshot("after")?;
                 Ok::<_, String>(outcome)
             })();
@@ -2557,6 +2639,9 @@ fn run_negative_controls(
                 // The scenario failed because of the fault: detected.
                 Ok(Err(failure)) => {
                     let expected = match name {
+                        scenarios::DROPPED_DEPENDENCY_CONFIRM => {
+                            "trace has no `dialog.closed dependency-command.confirm`"
+                        }
                         scenarios::DROPPED_DEPENDENCIES => {
                             "trace has no `project.dependency-toggled p1/package:workspace-app/dependencies`"
                         }

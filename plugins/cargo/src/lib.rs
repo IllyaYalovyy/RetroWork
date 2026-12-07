@@ -16,6 +16,7 @@
 //!   metadata before anything runs.
 
 mod creation;
+mod dependencies;
 mod metadata;
 mod settings;
 mod test_output;
@@ -916,6 +917,7 @@ impl Module for CargoModule {
         let registry: Rc<ProjectRegistry> = cx.require_service()?;
         registry.register(cx, Arc::new(CargoProvider))?;
         creation::contribute(cx)?;
+        dependencies::contribute(cx)?;
         if let Some(home) =
             cargo_home(|name| std::env::var_os(name)).filter(|home| home.is_absolute())
         {

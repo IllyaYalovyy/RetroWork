@@ -47,6 +47,22 @@ pub struct Subject {
 /// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
+        scenario: crate::scenarios::CARGO_DEPENDENCY_CHANGES,
+        control: crate::scenarios::DROPPED_DEPENDENCY_CONFIRM,
+        checkpoints: &[
+            "add-command-preview",
+            "dirty-manifest-blocked",
+            "normal-dependency-added",
+            "all-dependency-kinds",
+            "dirty-sibling-alias-blocked",
+            "updated-1.1.0",
+            "updated-1.2.0",
+            "cargo-remove-error",
+            "dependencies-removed",
+        ],
+        prefix: "cargo-dependency-changes",
+    },
+    Subject {
         scenario: crate::scenarios::CARGO_DEPENDENCIES,
         control: crate::scenarios::DROPPED_DEPENDENCIES,
         checkpoints: &[
@@ -630,7 +646,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::CARGO_DEPENDENCIES];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::CARGO_DEPENDENCY_CHANGES];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

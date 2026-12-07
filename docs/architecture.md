@@ -428,6 +428,25 @@ the new manifest became a member. Failures report the destination and retain
 any output Cargo wrote. Discovery failures after creation identify the
 existing workflows for opening or reloading the result.
 
+The Cargo plugin contributes **Add Dependency**, **Remove Dependency** and
+**Update Dependencies** to package Dependencies nodes. It uses the shared
+input dialog, builds argument vectors for `cargo add`, `cargo remove` and
+`cargo update`, and names the selected member manifest explicitly. Add
+accepts a registry crate, an optional version requirement and features, and
+a normal, dev or build dependency kind. Remove takes the declared key and
+kind. Update takes an optional package specification and updates the
+workspace lockfile. The plugin uses the project's Cargo toolchain and Cargo's
+configuration for source selection and authentication. Path, Git, rename
+and target-specific declarations use the manifest editor.
+
+Projects displays the planned command and working directory before starting
+the usual Build Output task. At approval it checks the originating package,
+the planned invocation and the editor state again. Unsaved or saving
+workspace manifests and lockfiles block the command. An edit reservation
+keeps the selected manifest, workspace manifest and lockfile available
+to Cargo until the task settles. Cargo owns all writes and error reporting.
+Projects uses its existing reload path after success, failure or Stop.
+
 Providers are pure: they describe invocations and read output, and never
 start processes or touch the UI. A Maven, Go or Gradle provider implements
 the same methods; the scope (project, unit, target) and actions are
@@ -439,8 +458,8 @@ contribute commands/menu items.
 Build and run configurations are part of the Projects contract. A
 `BuildConfiguration` has a name, environment variables and provider-owned
 settings; a `RunConfiguration` names a launchable target, its arguments,
-working directory and environment, and may pin a build configuration. Every
-action uses the Projects save and admission pipeline. It rereads the shared
+working directory and environment, and may pin a build configuration. Build,
+Run and Test use the Projects save and admission pipeline. It rereads the shared
 file, checks the configurations, gives the build configuration and working
 directory to `plan` in a `Request`, adds the environment and writes the
 configuration name and the command line to Build Output. Shared

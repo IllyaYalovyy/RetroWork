@@ -15,11 +15,16 @@ use crate::driver::{FileChange, Outcome, Ui};
 
 mod debug;
 mod dependencies;
+mod dependency_changes;
 mod everyday;
 mod git;
 pub use debug::{click_debug_caller, prepare_debug, prepare_debug_frame, toggle_debug_breakpoint};
 pub use dependencies::{
     CARGO_DEPENDENCIES, DROPPED_DEPENDENCIES, expand_dependencies, open_dependencies,
+};
+pub use dependency_changes::{
+    CARGO_DEPENDENCY_CHANGES, DROPPED_DEPENDENCY_CONFIRM, confirm_dependency_change,
+    prepare_dependency_change,
 };
 use everyday::everyday_rust;
 pub use everyday::{
@@ -285,6 +290,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: CARGO_DEPENDENCIES,
         proves: "workspace target groups and lazy dependencies work with native input; a writable Git checkout uses the workspace's rust-analyzer for definitions, documentation and references and rejects writes",
         run: dependencies::browse_dependencies,
+        native_only: true,
+    },
+    Scenario {
+        name: CARGO_DEPENDENCY_CHANGES,
+        proves: "Cargo adds and removes each dependency kind, updates one or all locked packages, and protects unsaved manifests and cancelled previews",
+        run: dependency_changes::manage_dependencies,
         native_only: true,
     },
     Scenario {

@@ -31,7 +31,7 @@ impl ProjectWorkspace {
         Self::available_in(&self.state.borrow().active, action, scope)
     }
 
-    fn idle(&self) -> Result<(), String> {
+    pub(super) fn idle(&self) -> Result<(), String> {
         if self.preparing.borrow().is_some() {
             return Err("an action is waiting for files to save; stop it first".into());
         }
@@ -588,11 +588,12 @@ impl ProjectWorkspace {
             spec,
             warning: configured.error.clone(),
             debug_environment,
+            manifest_edit: None,
         })
     }
 
     /// Starts an admitted action after its editor revisions are on disk.
-    fn spawn_action(
+    pub(super) fn spawn_action(
         &self,
         action: &ActionId,
         launch: &Launch,
@@ -604,6 +605,7 @@ impl ProjectWorkspace {
             spec,
             warning,
             debug_environment,
+            manifest_edit,
         } = prepared;
         let RequestedAction {
             project,
@@ -761,6 +763,7 @@ impl ProjectWorkspace {
                         ready,
                     )
                 }),
+            manifest_edit,
             stopped: false,
         });
         if *action == ActionId::RUN || testing {
@@ -895,8 +898,16 @@ impl ProjectWorkspace {
                     .debug
                     .take()
                     .filter(|_| result.outcome.succeeded() && !running.stopped);
+                let reload = running.manifest_edit.take().map(|lease| {
+                    drop(lease);
+                    session.manifest_revision += 1;
+                    session.id
+                });
                 session.last = Some(result);
                 drop(state);
+                if let Some(id) = reload {
+                    self.reload_project(Some(id), cx).ok();
+                }
                 if let Some((mut program, ready)) = debug {
                     match artifact {
                         Ok(Some(executable)) => {
@@ -1009,6 +1020,28 @@ pub(super) struct RequestedAction {
 }
 
 impl RequestedAction {
+    /// Captures a provider action that does not use a build or run configuration.
+    pub(super) fn manifest_action(
+        current: &ProjectSession,
+        definition: &'static ActionDefinition,
+    ) -> Result<Self, CommandError> {
+        Ok(Self {
+            project: current.project.clone(),
+            provider: current
+                .provider
+                .clone()
+                .ok_or_else(|| CommandError::failed("Project provider unavailable"))?,
+            definition,
+            stored_run: None,
+            build: None,
+            directory: None,
+            environment: BTreeMap::new(),
+            local: BTreeSet::new(),
+            frozen: false,
+            debug: None,
+        })
+    }
+
     /// Reports whether the effective build or run settings changed while waiting.
     pub(super) fn same_configuration(&self, other: &Self) -> bool {
         self.stored_run == other.stored_run
@@ -1020,10 +1053,23 @@ impl RequestedAction {
 }
 
 /// The process and warning prepared for a launch.
-struct PreparedAction {
+pub(super) struct PreparedAction {
     spec: task::ProcessSpec,
     warning: Option<String>,
     debug_environment: Option<BTreeMap<String, String>>,
+    manifest_edit: Option<Arc<()>>,
+}
+
+impl PreparedAction {
+    /// Retains editor ownership until the manifest command finishes.
+    pub(super) fn manifest_edit(spec: task::ProcessSpec, lease: Arc<()>) -> Self {
+        Self {
+            spec,
+            warning: None,
+            debug_environment: None,
+            manifest_edit: Some(lease),
+        }
+    }
 }
 
 /// The last action that started a program or test process.

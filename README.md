@@ -596,6 +596,18 @@ default. **Tools > Include Dependency Sources**
 adds them to the search until you turn the option off.
 Clean dependency tabs update when the file changes on disk.
 
+Right-click a package's **Dependencies** row to add, remove or update
+dependencies. For **Add Dependency**, enter a crate name or `name@version`,
+optional features, and Normal, Dev or Build. **Remove Dependency** takes the
+name declared in the manifest and its kind. **Update Dependencies** takes a
+Cargo package specification. Leave it blank to update the workspace lockfile
+for all packages. Review the command and choose **Run** to start it.
+Save or discard unsaved changes in workspace manifests or the lockfile first.
+Build Output shows Cargo's output, including errors. RetroWork refreshes the
+project after Cargo exits or stops and keeps any files Cargo wrote. Use Cargo
+configuration for registries and credentials. Git and path declarations,
+renames, and target-specific changes can be edited in Cargo.toml.
+
 Cargo reads a locked graph from the local cache. Project Health reports a missing
 lockfile or unavailable dependency. The target tree and declared requirements
 remain available, with Reload Project to retry after preparing the lockfile or

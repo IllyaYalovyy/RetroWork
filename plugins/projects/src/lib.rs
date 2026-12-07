@@ -38,6 +38,7 @@ pub mod config;
 mod configuration_view;
 pub mod configurations;
 mod configured;
+mod dependencies;
 mod discovery;
 mod git;
 mod health;
@@ -52,6 +53,7 @@ mod session;
 mod testing;
 mod views;
 pub use configurations::RunConfiguration;
+pub use dependencies::DependencyPackage;
 pub use health::ProjectIssue;
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
@@ -196,6 +198,7 @@ struct RunningTask {
     build: Option<actions::Launch>,
     batches: Option<module_tests::BatchRun>,
     debug: Option<(DebugProgram, DebugReady)>,
+    manifest_edit: Option<Arc<()>>,
     stopped: bool,
 }
 

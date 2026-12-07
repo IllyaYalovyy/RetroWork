@@ -304,6 +304,16 @@ work beyond the MVP.
   executable target. Each package's **Dependencies** row shows normal, dev
   and build dependencies and expands the locked graph as requested.
   **More dependencies** continues lists that reach the tree’s rendering limits.
+- The package's **Dependencies** context menu runs Cargo to add and remove
+  normal, dev and build dependencies. Add accepts `name@version` and optional
+  features. Remove accepts the manifest key and dependency kind. Update accepts
+  a Cargo package specification or refreshes the entire workspace lockfile
+  when left blank. The confirmation displays the command and working directory.
+  Save or discard unsaved workspace manifest or lockfile changes first.
+  Build Output shows Cargo's output and errors. The project refreshes on
+  completion, failure or cancellation and preserves Cargo's writes. Cargo
+  configuration supplies registries and credentials. Use the manifest editor
+  for path, Git, renamed and target-specific declarations.
 - Dependency discovery runs offline with an existing lockfile. A missing
   lockfile or uncached dependency leaves workspace targets and declaration
   details available, with a retry in Project Health. Resolved versions and

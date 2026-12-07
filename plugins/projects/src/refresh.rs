@@ -738,6 +738,7 @@ const WORK: u8 = FULL | MANUAL;
 pub(super) struct Refresh {
     watch: Option<Watch>,
     running: Option<task::Cancellation>,
+    reload_pending: bool,
     published: u64,
     /// Generated packages awaiting a fresh provider model.
     created: Vec<PathBuf>,
@@ -1058,6 +1059,10 @@ impl ProjectWorkspace {
                 .session_mut(id)
                 .filter(|session| session.current.is_some())
                 .ok_or_else(|| CommandError::failed("no project is open"))?;
+            if session.refresh.watch.is_none() && session.refresh.running.is_some() {
+                session.refresh.reload_pending = true;
+                return Ok(());
+            }
             (
                 id,
                 session
@@ -1219,6 +1224,11 @@ impl ProjectWorkspace {
                 return;
             };
             session.refresh.running = None;
+            if std::mem::take(&mut session.refresh.reload_pending) {
+                drop(state);
+                self.run_refresh(id, FULL | MANUAL, cx);
+                return;
+            }
             if session.manifest_revision != result.revision
                 || session.refresh.published != result.published
                 || active && self.preparing.borrow().is_some()
