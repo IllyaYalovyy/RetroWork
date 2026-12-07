@@ -16,7 +16,7 @@ use ropey::Rope;
 
 use crate::{
     CommandContext, DocumentId, Inbox, NativeValue, Shell, TextPoint, ViewEvent,
-    document_file::{DocumentFile, FileError, FileIdentity},
+    document_file::{DocumentFile, FileError, FileIdentity, SearchFileVersion},
     document_session::DocumentSession,
     recovery::{self, Live},
     workspace_recovery::{Journal, Location, MAX_PATHS, Original, Pending},
@@ -31,7 +31,8 @@ pub struct EditError {
 }
 
 impl EditError {
-    fn at(path: &Path, reason: impl std::fmt::Display) -> Self {
+    /// Reports why an edit could not proceed at this path.
+    pub fn at(path: &Path, reason: impl std::fmt::Display) -> Self {
         Self {
             path: path.to_owned(),
             reason: reason.to_string(),
@@ -45,6 +46,13 @@ struct Open {
     revision: u64,
     saved: u64,
     resource: Option<OpenResource>,
+    searched_disk: Option<Arc<OpenDiskCheck>>,
+}
+
+struct OpenDiskCheck {
+    document: DocumentId,
+    saved: DocumentFile,
+    version: SearchFileVersion,
 }
 
 struct OpenResource {
@@ -92,6 +100,32 @@ struct Disk {
     parent: Option<FileIdentity>,
 }
 
+/// A closed file read during replacement search, with its original metadata.
+#[derive(Clone, Debug)]
+pub struct ScannedFile {
+    file: DocumentFile,
+    source: Arc<File>,
+    parent: Option<FileIdentity>,
+}
+
+impl ScannedFile {
+    /// Reads the UTF-8 text and captures the identities needed for publication.
+    pub fn read(path: &Path, limit: u64) -> Result<Self, FileError> {
+        let parent = DocumentFile::workspace_parent(path)?;
+        let (file, source) = DocumentFile::replacement_snapshot(path, limit)?;
+        Ok(Self {
+            file,
+            source,
+            parent,
+        })
+    }
+
+    /// Returns the text read by the search.
+    pub fn text(&self) -> Arc<str> {
+        self.file.text()
+    }
+}
+
 /// An open session, closed file, or vacant path checked before planning an edit.
 pub struct Target {
     path: PathBuf,
@@ -115,6 +149,7 @@ impl Target {
                     revision,
                     saved,
                     resource: None,
+                    searched_disk: None,
                 }),
                 None,
             )
@@ -150,6 +185,76 @@ impl Target {
             limit,
             baseline,
             image,
+        })
+    }
+
+    /// Checks ownership of a scanned closed file. The worker checks its disk state.
+    pub fn scanned_file(
+        shell: &Shell,
+        scanned: &ScannedFile,
+        limit: u64,
+    ) -> Result<Self, EditError> {
+        let path = scanned.file.path();
+        check_dependency_source(shell, path)?;
+        check_closed(shell, path, Some(&scanned.file), None)?;
+        Ok(Self {
+            path: path.to_owned(),
+            limit,
+            baseline: Baseline::Disk(Disk {
+                file: Some((scanned.file.clone(), scanned.source.clone())),
+                parent: scanned.parent,
+            }),
+            image: Some(FileImage {
+                text: scanned.text(),
+                source: Some(scanned.source.clone()),
+            }),
+        })
+    }
+
+    /// Captures the session that supplied the search text. Refuses a closed,
+    /// edited, saving or read-only document. The worker checks the saved file.
+    /// The expected values are the document ID, revision and save baseline.
+    pub fn scanned_session(
+        shell: &Shell,
+        path: PathBuf,
+        limit: u64,
+        expected: (DocumentId, u64, u64),
+        version: SearchFileVersion,
+    ) -> Result<Self, EditError> {
+        check_dependency_source(shell, &path)?;
+        let (document, session) = session_at(shell, &path)
+            .ok_or_else(|| EditError::at(&path, "the searched document closed"))?;
+        let (id, revision, saved) = expected;
+        if document != id
+            || session.revision() != revision
+            || session.baseline().load(Ordering::Acquire) != saved
+        {
+            return Err(EditError::at(
+                &path,
+                "the document changed since the search",
+            ));
+        }
+        let file = session
+            .rename_baseline()
+            .map_err(|error| EditError::at(&path, error))?;
+        let open = Open {
+            document,
+            session,
+            revision,
+            saved,
+            resource: None,
+            searched_disk: Some(Arc::new(OpenDiskCheck {
+                document,
+                saved: file,
+                version,
+            })),
+        };
+        open.check_writable(&path)?;
+        Ok(Self {
+            path,
+            limit,
+            baseline: Baseline::Open(open),
+            image: None,
         })
     }
 
@@ -286,6 +391,7 @@ impl FileChange<Baseline> {
         match &self.baseline {
             Baseline::Open(open) => {
                 let path = open.path(&self.path, forward);
+                open.check_writable(path)?;
                 let detached = !forward
                     && open
                         .resource
@@ -410,6 +516,21 @@ fn open_text<'a>(
 }
 
 impl Open {
+    fn check_writable(&self, path: &Path) -> Result<(), EditError> {
+        if self.session.is_read_only() {
+            return Err(EditError::at(path, "the document is read-only"));
+        }
+        if self.session.edits_protected() {
+            return Err(EditError::at(path, "a file update is in progress"));
+        }
+        if self.searched_disk.is_some() {
+            self.session
+                .rename_baseline()
+                .map_err(|error| EditError::at(path, error))?;
+        }
+        Ok(())
+    }
+
     fn path<'a>(&'a self, original: &'a Path, forward: bool) -> &'a Path {
         if !forward
             && let Some(destination) = self
@@ -737,19 +858,21 @@ impl WorkspaceEdit {
         let resource_sequence = shell.next_resource_sequence();
         let job = DiskJob {
             changes: self.disk_changes(),
+            open_checks: self.open_disk_checks(),
             forward,
             lease: Arc::new(()),
             resource_sequence,
             recovery: self.recovery(shell, forward, resource_sequence),
             before_write: None,
+            before_check: None,
         };
-        let completed = job.run(before_write, |published| {
+        let completed = job.run(before_write, None, |published| {
             self.commit_buffers(shell, forward, &published)
         });
         self.finish(completed, shell)
     }
 
-    /// Whether this edit includes changes requiring disk I/O.
+    /// Whether this edit writes, creates or removes files on disk.
     pub fn has_disk_changes(&self) -> bool {
         self.changes.iter().any(|change| change.disk().is_some())
     }
@@ -788,12 +911,43 @@ impl WorkspaceEdit {
         let resource_sequence = shell.next_resource_sequence();
         Ok(DiskJob {
             changes,
+            open_checks: self.open_disk_checks(),
             forward,
             lease,
             resource_sequence,
             recovery: self.recovery(shell, forward, resource_sequence),
             before_write: shell.edit_write_hook.clone(),
+            before_check: shell.edit_check_hook.clone(),
         })
+    }
+
+    /// Removes targets rejected by replacement preflight and rechecks session
+    /// ownership before the worker can write any remaining file.
+    pub fn accept_replacement_preflight(
+        &mut self,
+        shell: &Shell,
+        forward: bool,
+        mut skipped: Vec<EditError>,
+    ) -> Result<Vec<EditError>, EditError> {
+        for change in &self.changes {
+            if skipped.iter().any(|error| error.path == change.path) {
+                continue;
+            }
+            let checked = match change.baseline {
+                Baseline::Open(_) => change.check_shell(shell, forward, None),
+                // Closed targets are already reserved by this worker.
+                Baseline::Disk(_) => check_dependency_source(shell, &change.path),
+            };
+            if let Err(error) = checked {
+                if !forward {
+                    return Err(error);
+                }
+                skipped.push(error);
+            }
+        }
+        self.changes
+            .retain(|change| !skipped.iter().any(|error| error.path == change.path));
+        Ok(skipped)
     }
 
     /// Rechecks every open session, then commits all buffer and resource changes in one UI turn.
@@ -979,6 +1133,16 @@ impl WorkspaceEdit {
             .collect()
     }
 
+    fn open_disk_checks(&self) -> Vec<Arc<OpenDiskCheck>> {
+        self.changes
+            .iter()
+            .filter_map(|change| match &change.baseline {
+                Baseline::Open(open) => open.searched_disk.clone(),
+                Baseline::Disk(_) => None,
+            })
+            .collect()
+    }
+
     fn check_shell(&self, shell: &Shell, forward: bool) -> Result<(), EditError> {
         for change in &self.changes {
             let mut moving = None;
@@ -1017,6 +1181,14 @@ impl WorkspaceEdit {
 pub(crate) type WriteHook = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 
 impl Shell {
+    /// Installs a test gate before the worker validates workspace files.
+    pub fn before_workspace_check(
+        &mut self,
+        hook: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.edit_check_hook = Some(Arc::new(hook));
+    }
+
     /// Installs a deterministic gate before each workspace disk write in tests.
     pub fn before_workspace_write(
         &mut self,
@@ -1029,12 +1201,20 @@ impl Shell {
 /// The disk half of a transaction, which owns the reservation until delivery.
 pub struct DiskJob {
     changes: Vec<FileChange<Disk>>,
+    open_checks: Vec<Arc<OpenDiskCheck>>,
     forward: bool,
     lease: Arc<()>,
     resource_sequence: u64,
     recovery: Option<EditDrafts>,
     before_write: Option<WriteHook>,
+    before_check: Option<WriteHook>,
 }
+
+type Preflight = Box<dyn FnOnce(Vec<EditError>) -> Result<Vec<EditError>, EditError>>;
+type PreflightDelivery = Box<
+    dyn FnOnce(Vec<EditError>, &mut CommandContext<'_>) -> Option<Result<Vec<EditError>, EditError>>
+        + Send,
+>;
 
 /// The final published files handed to the UI after the worker checks them.
 pub struct PublishedFiles {
@@ -1092,10 +1272,46 @@ impl DiskJob {
         + 'static,
         finished: impl FnOnce(DiskCompletion, &mut CommandContext<'_>) + Send + 'static,
     ) -> std::io::Result<thread::JoinHandle<()>> {
+        self.spawn_inner(inbox, None, ready, finished)
+    }
+
+    /// Validates all replacement baselines on the worker, reporting refused
+    /// files to the UI before publication. Undo aborts on any refusal.
+    pub fn spawn_replacement(
+        self,
+        inbox: Inbox,
+        preflight: impl FnOnce(
+            Vec<EditError>,
+            &mut CommandContext<'_>,
+        ) -> Option<Result<Vec<EditError>, EditError>>
+        + Send
+        + 'static,
+        ready: impl FnOnce(&mut CommandContext<'_>, &PublishedFiles) -> Option<Result<(), EditError>>
+        + Send
+        + 'static,
+        finished: impl FnOnce(DiskCompletion, &mut CommandContext<'_>) + Send + 'static,
+    ) -> std::io::Result<thread::JoinHandle<()>> {
+        self.spawn_inner(inbox, Some(Box::new(preflight)), ready, finished)
+    }
+
+    fn spawn_inner(
+        self,
+        inbox: Inbox,
+        preflight: Option<PreflightDelivery>,
+        ready: impl FnOnce(&mut CommandContext<'_>, &PublishedFiles) -> Option<Result<(), EditError>>
+        + Send
+        + 'static,
+        finished: impl FnOnce(DiskCompletion, &mut CommandContext<'_>) + Send + 'static,
+    ) -> std::io::Result<thread::JoinHandle<()>> {
         thread::Builder::new()
             .name("workspace-edit".into())
             .spawn(move || {
                 let before_write = self.before_write.clone();
+                let preflight: Option<Preflight> = preflight.map(|preflight| {
+                    let inbox = inbox.clone();
+                    Box::new(move |skipped| ask_workbench(&inbox, move |cx| preflight(skipped, cx)))
+                        as Preflight
+                });
                 let completed = self.run(
                     |_path| {
                         if let Some(hook) = &before_write {
@@ -1103,26 +1319,79 @@ impl DiskJob {
                         }
                         Ok(())
                     },
-                    |published| {
-                        let (decision, answer) = mpsc::sync_channel(1);
-                        let _ = inbox.post_blocking(Box::new(move |cx| {
-                            let _ = decision.send(ready(cx, &published));
-                        }));
-                        answer.recv().ok().flatten().unwrap_or_else(|| {
-                            Err(EditError::at(
-                                Path::new("workspace edit"),
-                                "the workbench closed during the edit",
-                            ))
-                        })
-                    },
+                    preflight,
+                    |published| ask_workbench(&inbox, move |cx| ready(cx, &published)),
                 );
                 let _ = inbox.post_blocking(Box::new(move |cx| finished(completed, cx)));
             })
     }
 
+    fn check_baselines(&mut self, preflight: Option<Preflight>) -> Result<(), EditError> {
+        if let Some(hook) = &self.before_check
+            && let Some(path) = self
+                .changes
+                .first()
+                .map(|change| change.path.as_path())
+                .or_else(|| self.open_checks.first().map(|check| check.saved.path()))
+        {
+            hook(path).map_err(|error| EditError::at(path, error))?;
+        }
+        let mut skipped = Vec::new();
+        let mut check = |result| match result {
+            Err(error) if self.forward && preflight.is_some() => {
+                skipped.push(error);
+                Ok(())
+            }
+            result => result,
+        };
+        for change in &self.changes {
+            check(change.check_disk().and_then(|()| {
+                if preflight.is_some()
+                    && let Some((file, _)) = &change.baseline.file
+                {
+                    file.check_replacement_parent()
+                        .map_err(|error| EditError::at(&change.path, error))?;
+                }
+                Ok(())
+            }))?;
+        }
+        for open in &self.open_checks {
+            let path = open.saved.path();
+            check(
+                open.version
+                    .check(path)
+                    .and_then(|()| open.saved.check_workspace_baseline())
+                    .and_then(|()| open.version.check(path))
+                    .map_err(|error| EditError::at(path, error)),
+            )?;
+        }
+        if let Some(preflight) = preflight {
+            let skipped = preflight(skipped)?;
+            let refused = |path: &Path| skipped.iter().any(|error| error.path == path);
+            let skipped_documents: HashSet<_> = self
+                .open_checks
+                .iter()
+                .filter(|open| refused(open.saved.path()))
+                .map(|open| open.document)
+                .collect();
+            if let Some(drafts) = &mut self.recovery {
+                drafts
+                    .before
+                    .retain(|draft| !skipped_documents.contains(&draft.document));
+                drafts
+                    .after
+                    .retain(|draft| !skipped_documents.contains(&draft.document));
+            }
+            self.open_checks.retain(|open| !refused(open.saved.path()));
+            self.changes.retain(|change| !refused(&change.path));
+        }
+        Ok(())
+    }
+
     fn run(
         mut self,
         mut before_write: impl FnMut(&Path) -> Result<(), EditError>,
+        preflight: Option<Preflight>,
         ready: impl FnOnce(PublishedFiles) -> Result<(), EditError>,
     ) -> DiskCompletion {
         let mut backups = Vec::with_capacity(self.changes.len());
@@ -1130,9 +1399,7 @@ impl DiskJob {
         let mut draft_ids = Vec::new();
         let committed = Arc::new(AtomicBool::new(false));
         let result = (|| {
-            for change in &self.changes {
-                change.check_disk()?;
-            }
+            self.check_baselines(preflight)?;
             if let Some(EditDrafts {
                 location,
                 before,
@@ -1192,6 +1459,12 @@ impl DiskJob {
             }
             for change in &self.changes {
                 change.check_disk()?;
+            }
+            for open in &self.open_checks {
+                let path = open.saved.path();
+                open.version
+                    .check(path)
+                    .map_err(|error| EditError::at(path, error))?;
             }
             let published = self
                 .changes
@@ -1265,6 +1538,22 @@ impl DiskJob {
             journal,
         }
     }
+}
+
+fn ask_workbench<T: Send + 'static>(
+    inbox: &Inbox,
+    decide: impl FnOnce(&mut CommandContext<'_>) -> Option<Result<T, EditError>> + Send + 'static,
+) -> Result<T, EditError> {
+    let (decision, answer) = mpsc::sync_channel(1);
+    let _ = inbox.post_blocking(Box::new(move |cx| {
+        let _ = decision.send(decide(cx));
+    }));
+    answer.recv().ok().flatten().unwrap_or_else(|| {
+        Err(EditError::at(
+            Path::new("workspace edit"),
+            "the workbench closed during the edit",
+        ))
+    })
 }
 
 fn check_missing(path: &Path) -> Result<(), FileError> {

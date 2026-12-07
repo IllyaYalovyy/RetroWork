@@ -2,22 +2,26 @@
 
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, ClipboardEntry, ClipboardItem, Entity, Focusable,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window,
+    InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window,
     component::{
         ActiveTheme, Selectable, Sizable,
-        button::Button,
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        diff::{Diff, DiffState},
         input::{Input, InputEvent, InputState},
     },
-    div, px, uniform_list,
+    div, list,
+    prelude::FluentBuilder as _,
+    px, uniform_list,
 };
 use retrowork_file_finder::project_search::{
-    FIELD_BYTES, FIELD_LIMIT_MESSAGE, FileHits, SearchEvent, SearchOptions, SearchResults,
+    FIELD_BYTES, FIELD_LIMIT_MESSAGE, FileHits, Review, SearchEvent, SearchOptions, SearchResults,
 };
 use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
 use retrowork_workbench::{
     semantics::{Control, Role},
-    views::{ViewContext, ViewRenderer, ViewRenderers},
+    views::{ViewContext, ViewRenderer, ViewRenderers, workspace_diff},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -59,6 +63,10 @@ const START: &str = "project-search.start";
 const STOP: &str = "project-search.stop";
 const SUMMARY: &str = "project-search.summary";
 const FIELD_WARNING: &str = "project-search.field-warning";
+const REPLACEMENT: &str = "project-replace.text";
+const PREVIEW: &str = "project-replace.preview";
+const APPLY: &str = "project-replace.apply";
+const CANCEL: &str = "project-replace.cancel";
 
 #[derive(Clone, Copy)]
 struct Toggle {
@@ -99,22 +107,29 @@ const TOGGLES: [Toggle; 5] = [
 struct Renderer {
     form: RefCell<Option<Form>>,
     focus: Cell<u64>,
+    review: RefCell<Option<ReviewUi>>,
 }
 
 struct Form {
     query: Entity<InputState>,
     include: Entity<InputState>,
     exclude: Entity<InputState>,
+    replacement: Entity<InputState>,
     toggles: Rc<RefCell<SearchOptions>>,
     limit_reached: Rc<Cell<bool>>,
-    submit: Rc<RefCell<Rc<Submit>>>,
+    submit: Rc<RefCell<Rc<SubmitForm>>>,
     _subscriptions: Vec<Subscription>,
 }
 
-type Submit = dyn Fn(&SearchEvent, &mut Window, &mut App);
+enum FormAction {
+    Changed,
+    Submit,
+}
+
+type SubmitForm = dyn Fn(FormAction, &mut Window, &mut App);
 
 impl Form {
-    fn new(context: &mut ViewContext<'_, SearchEvent>, start: Rc<Submit>) -> Self {
+    fn new(context: &mut ViewContext<'_, SearchEvent>) -> Self {
         let limit_reached = Rc::new(Cell::new(false));
         let field = |placeholder: &'static str, window: &mut Window, app: &mut App| {
             let limit_reached = limit_reached.clone();
@@ -133,29 +148,39 @@ impl Form {
         let query = field("Text to find", context.window, context.app);
         let include = field("Include files (e.g. *.rs)", context.window, context.app);
         let exclude = field("Exclude files (e.g. tests/**)", context.window, context.app);
+        let replacement = field(
+            "Replace with (empty deletes the match)",
+            context.window,
+            context.app,
+        );
         let toggles = Rc::new(RefCell::new(SearchOptions::default()));
-        let options = read_form(&query, &include, &exclude, &toggles);
-        let submit = Rc::new(RefCell::new(start));
-        let options = Rc::new(options);
-        let subscriptions = [&query, &include, &exclude]
+        let idle: Rc<SubmitForm> = Rc::new(|_, _, _| {});
+        let submit = Rc::new(RefCell::new(idle));
+        let subscriptions = [&query, &include, &exclude, &replacement]
             .into_iter()
             .map(|field| {
                 let submit = submit.clone();
-                let options = options.clone();
                 let limit_reached = limit_reached.clone();
+                let mut previous = field.read(context.app).value();
                 context.window.subscribe(
                     field,
                     context.app,
-                    move |_, event: &InputEvent, window, app| match event {
+                    move |field, event: &InputEvent, window, app| match event {
                         InputEvent::Change => {
                             limit_reached.set(false);
                             window.refresh();
+                            let value = field.read(app).value();
+                            if value != previous {
+                                previous = value;
+                                let send = submit.borrow().clone();
+                                send(FormAction::Changed, window, app);
+                            }
                         }
                         InputEvent::PressEnter {
                             secondary: false, ..
                         } => {
                             let send = submit.borrow().clone();
-                            send(&SearchEvent::Start(options(app)), window, app);
+                            send(FormAction::Submit, window, app);
                         }
                         _ => {}
                     },
@@ -166,6 +191,7 @@ impl Form {
             query,
             include,
             exclude,
+            replacement,
             toggles,
             limit_reached,
             submit,
@@ -202,7 +228,6 @@ impl ViewRenderer for Renderer {
             QUERY,
             INCLUDE,
             EXCLUDE,
-            START,
             STOP,
             SUMMARY,
             "project-search.regex",
@@ -218,41 +243,79 @@ impl ViewRenderer for Renderer {
         model: &SearchResults,
         context: &mut ViewContext<'_, SearchEvent>,
     ) -> AnyElement {
-        let start: Rc<Submit> =
-            Rc::new(context.listener(START, |event: &SearchEvent| Some(event.clone())));
+        let (submit_id, submit_label) = if model.replacing {
+            (PREVIEW, "Preview")
+        } else {
+            (START, "Search")
+        };
+        let send = context.listener(submit_id, |event: &SearchEvent| Some(event.clone()));
+        let changed = context.component_listener("project-search.inputs", |_: &()| {
+            Some(SearchEvent::InputsChanged)
+        });
         let mut form = self.form.borrow_mut();
-        let form = form.get_or_insert_with(|| Form::new(context, start.clone()));
-        *form.submit.borrow_mut() = start.clone();
+        let form = form.get_or_insert_with(|| Form::new(context));
+        let options = read_form(&form.query, &form.include, &form.exclude, &form.toggles);
+        let replacing = model.replacing;
+        let replacement = model.replacing.then(|| form.replacement.clone());
+        let submit: Rc<SubmitForm> = Rc::new(move |action, window, app| {
+            if matches!(action, FormAction::Changed) {
+                if replacing {
+                    changed(&(), window, app);
+                } else {
+                    window.refresh();
+                }
+                return;
+            }
+            let options = options(app);
+            let event = match &replacement {
+                Some(replacement) => {
+                    SearchEvent::Preview(options, replacement.read(app).value().to_string())
+                }
+                None => SearchEvent::Start(options),
+            };
+            send(&event, window, app);
+        });
+        *form.submit.borrow_mut() = submit.clone();
         if self.focus.replace(model.focus) != model.focus {
-            let query = form.query.clone();
+            let focus_replacement =
+                model.replacing && !form.query.read(context.app).value().is_empty();
+            let input = if focus_replacement {
+                form.replacement.clone()
+            } else {
+                form.query.clone()
+            };
             context.window.defer(context.app, move |window, app| {
-                query.update(app, |input, cx| {
-                    input.focus(window, cx);
-                    input.select_all(window, cx);
+                input.update(app, |input, cx| {
+                    if focus_replacement {
+                        input.set_cursor_position(input.cursor_position(), window, cx);
+                    } else {
+                        input.focus(window, cx);
+                        input.select_all(window, cx);
+                    }
                 });
             });
         }
-        let options = read_form(&form.query, &form.include, &form.exclude, &form.toggles);
         let stop = context.listener(STOP, |_: &ClickEvent| Some(SearchEvent::Stop));
-        let search = button(context, START, "Search", false, move |_, window, app| {
-            start(&SearchEvent::Start(options(app)), window, app);
+        let search = (!model.editing).then(|| {
+            button(context, submit_id, submit_label, false, {
+                let submit = submit.clone();
+                move |_, window, app| submit(FormAction::Submit, window, app)
+            })
         });
         let stop = button(context, STOP, "Stop", false, stop);
         let toggles = TOGGLES.map(|toggle| {
             let state = form.toggles.clone();
             let selected = *(toggle.field)(&mut state.borrow_mut());
-            button(
-                context,
-                toggle.id,
-                toggle.label,
-                selected,
-                move |_, window, _| {
+            button(context, toggle.id, toggle.label, selected, {
+                let submit = submit.clone();
+                move |_, window, app| {
                     let mut options = state.borrow_mut();
                     let selected = (toggle.field)(&mut options);
                     *selected = !*selected;
-                    window.refresh();
-                },
-            )
+                    drop(options);
+                    submit(FormAction::Changed, window, app);
+                }
+            })
         });
         let warning = form.limit_reached.get().then(|| {
             div()
@@ -265,6 +328,56 @@ impl ViewRenderer for Renderer {
                 )))
         });
         let chrome = context.app.theme().muted;
+        let decisions = model.review.as_ref().map(|_| {
+            let generation = model.generation;
+            let cancel = context.listener(CANCEL, move |_: &ClickEvent| {
+                Some(SearchEvent::Cancel(generation))
+            });
+            let apply = context.listener(APPLY, move |_: &ClickEvent| {
+                Some(SearchEvent::Apply(generation))
+            });
+            div()
+                .flex()
+                .gap_2()
+                .child(button(context, CANCEL, "Cancel Preview", false, cancel))
+                .child(button(context, APPLY, "Apply Replacement", false, apply))
+        });
+        let replacement = model.replacing.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(field(
+                    context,
+                    &form.replacement,
+                    REPLACEMENT,
+                    "Replace with",
+                    &form.limit_reached,
+                ))
+                .children(decisions)
+        });
+        let skipped = (!model.skipped.is_empty()).then(|| {
+            div()
+                .id("project-replace.skipped")
+                .max_h(px(90.))
+                .overflow_y_scroll()
+                .children(model.skipped.iter().enumerate().map(|(i, message)| {
+                    div()
+                        .relative()
+                        .child(message.clone())
+                        .child(context.observe(Control::new(
+                            format!("project-replace.skipped.{i}"),
+                            Role::Text,
+                            message.clone(),
+                        )))
+                }))
+        });
+        let body = if let Some(review) = &model.review {
+            self.render_review(model, review, context)
+        } else {
+            self.review.borrow_mut().take();
+            results(model, context).into_any_element()
+        };
         div()
             .size_full()
             .flex()
@@ -290,7 +403,7 @@ impl ViewRenderer for Renderer {
                                 "Text to find",
                                 &form.limit_reached,
                             ))
-                            .child(search)
+                            .children(search)
                             .child(stop),
                     )
                     .child(
@@ -313,12 +426,14 @@ impl ViewRenderer for Renderer {
                             )),
                     )
                     .child(div().flex().flex_wrap().gap_1().children(toggles))
+                    .children(replacement)
                     .children(warning)
                     .child(div().relative().child(model.summary.clone()).child(
                         context.observe(Control::new(SUMMARY, Role::Text, model.summary.clone())),
-                    )),
+                    ))
+                    .children(skipped),
             )
-            .child(results(model, context))
+            .child(body)
             .into_any_element()
     }
 }
@@ -410,6 +525,7 @@ fn button<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
                 .small()
                 .label(label)
                 .selected(selected)
+                .when(id == APPLY, |button| button.primary())
                 .on_click(click),
         )
         .child(
@@ -427,12 +543,8 @@ struct Row {
     hit: Option<usize>,
 }
 
-fn results(
-    model: &SearchResults,
-    context: &mut ViewContext<'_, SearchEvent>,
-) -> impl IntoElement + use<> {
-    let rows: Vec<_> = model
-        .files
+fn rows(files: &[Arc<FileHits>]) -> Vec<Row> {
+    files
         .iter()
         .flat_map(|file| {
             std::iter::once(None)
@@ -442,7 +554,182 @@ fn results(
                     hit,
                 })
         })
-        .collect();
+        .collect()
+}
+
+struct ReviewUi {
+    generation: u64,
+    files: Rc<Vec<Arc<FileHits>>>,
+    selection: Rc<Review>,
+    list: ListState,
+    diff: Result<Entity<DiffState>, String>,
+}
+
+impl Renderer {
+    fn render_review(
+        &self,
+        model: &SearchResults,
+        review: &Rc<Review>,
+        context: &mut ViewContext<'_, SearchEvent>,
+    ) -> AnyElement {
+        let rows = rows(&model.files);
+        let mut cached = self.review.borrow_mut();
+        let generation = model.generation;
+        let same_scan = cached.as_ref().filter(|cached| {
+            cached.generation == generation && Rc::ptr_eq(&cached.files, &model.files)
+        });
+        if same_scan.is_none_or(|cached| !Rc::ptr_eq(&cached.selection, review)) {
+            let list = same_scan.map_or_else(
+                || ListState::new(rows.len(), ListAlignment::Top, px(100.)),
+                |cached| cached.list.clone(),
+            );
+            let previews: Vec<_> = model
+                .files
+                .iter()
+                .filter_map(|file| review.diff(file))
+                .collect();
+            let diff = workspace_diff(&previews, context.app).map_err(|error| error.to_string());
+            *cached = Some(ReviewUi {
+                generation,
+                files: model.files.clone(),
+                selection: review.clone(),
+                list,
+                diff,
+            });
+        }
+        let cached = cached.as_ref().expect("replacement review initialized");
+        let observer = context.observer();
+        let state = cached.list.clone();
+        let send = Rc::new(
+            context.component_listener("project-replace.selection", |event: &SearchEvent| {
+                Some(event.clone())
+            }),
+        );
+        let selection = review.clone();
+        let checklist = list(state, {
+            let observer = observer.clone();
+            move |index, _, app| {
+                let Row { file, hit } = &rows[index];
+                let (id, label, selected, mixed) = if let Some(hit) = *hit {
+                    let (before, after) = file
+                        .substitution(hit)
+                        .expect("review includes substitutions");
+                    (
+                        format!("project-replace.match.{index}"),
+                        format!("{}  {before:?} → {after:?}", file.hits[hit].point),
+                        selection.includes(file, hit),
+                        false,
+                    )
+                } else {
+                    let path = file.path.strip_prefix(&file.root).unwrap_or(&file.path);
+                    let all = (0..file.hits.len()).all(|hit| selection.includes(file, hit));
+                    (
+                        format!("project-replace.file.{index}"),
+                        format!("{} / {}", file.project, path.display()),
+                        all,
+                        !all && selection.includes_file(file),
+                    )
+                };
+                let path = file.path.clone();
+                let hit = *hit;
+                let send = send.clone();
+                let checkbox_id =
+                    SharedString::from(format!("{generation}.{}.{hit:?}", path.display()));
+                let control =
+                    Control::new(id.clone(), Role::Button, label.clone()).selected(selected);
+                let control = if mixed {
+                    control.value("Some matches included")
+                } else {
+                    control
+                };
+                div()
+                    .relative()
+                    .px_2()
+                    .py_1()
+                    .when(hit.is_some(), |row| row.pl_5())
+                    .when(hit.is_none(), |row| row.bg(app.theme().secondary))
+                    .child(
+                        Checkbox::new(checkbox_id)
+                            .small()
+                            .w_full()
+                            .checked(selected)
+                            .indeterminate(mixed)
+                            .label(SharedString::from(label.clone()))
+                            .on_change(move |include, window, app| {
+                                send(
+                                    &SearchEvent::Include {
+                                        generation,
+                                        path: path.clone(),
+                                        hit,
+                                        include: *include,
+                                    },
+                                    window,
+                                    app,
+                                );
+                            }),
+                    )
+                    .child(observer.observe(control))
+                    .into_any_element()
+            }
+        });
+        let diff = match &cached.diff {
+            Ok(state) => {
+                let header_state = state.clone();
+                Diff::new(state)
+                    .syntax_highlight(false)
+                    .render_header(move |file, _, app| {
+                        let path = file.path().to_string();
+                        let counts = format!("+{} −{}", file.additions(), file.deletions());
+                        div()
+                            .relative()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().truncate().child(path.clone()))
+                            .child(div().flex_shrink_0().child(counts.clone()))
+                            .child(
+                                observer.observe(
+                                    Control::new(
+                                        format!("project-replace.diff.{path}"),
+                                        Role::Text,
+                                        path,
+                                    )
+                                    .selected(header_state.read(app).is_file_collapsed(file.path()))
+                                    .value(counts),
+                                ),
+                            )
+                    })
+                    .size_full()
+                    .into_any_element()
+            }
+            Err(error) => div()
+                .child(format!("Cannot display file diff: {error}"))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .w_1_2()
+                    .min_w_0()
+                    .h_full()
+                    .border_r_1()
+                    .border_color(context.app.theme().border)
+                    .child(checklist.size_full()),
+            )
+            .child(div().flex_1().min_w_0().h_full().child(diff))
+            .into_any_element()
+    }
+}
+
+fn results(
+    model: &SearchResults,
+    context: &mut ViewContext<'_, SearchEvent>,
+) -> impl IntoElement + use<> {
+    let rows = rows(&model.files);
     let send = Rc::new(
         context.listener("project-search.open", |event: &SearchEvent| {
             Some(event.clone())

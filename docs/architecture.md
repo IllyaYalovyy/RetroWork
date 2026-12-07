@@ -803,6 +803,28 @@ over-4-MiB and unreadable inputs. It stops when the 1,000-match or 2-MiB result
 payload limit is exceeded, and the provider refuses snapshots over 32 MiB.
 The feature stores no index and scans again for each request.
 
+Replace in Projects adds a template to the same scan job. The matcher
+records byte ranges against the original line endings and expands captures
+from the same match. The provider retains matched text and the backing
+file's identity and metadata for both closed and open files. For an open
+document it also retains the session identity, revision and save baseline.
+Only a completed scan within the result limits can enter review. Editing
+any form input invalidates the scan and its preview.
+The native checklist and component diff use the same selected substitutions
+as confirmation.
+
+On confirmation, the UI checks session ownership and revision. The
+`WorkspaceEdit` disk worker validates backing-file baselines, including
+for edits that only change buffers. It reports unavailable, read-only and
+changed files before publishing any eligible change. Later checks can
+still abort the edit. The worker rolls back published files if a write
+or the final buffer check fails. The
+recovery journal covers interrupted disk writes and the corresponding open
+buffers. Open sessions change in one UI turn after the worker finishes
+publishing files. Undo retains one successful transaction in memory and
+checks all affected paths and sessions before reversing it. After an apply
+failure, a new preview captures fresh baselines for a retry.
+
 ### Line commands and bracket matching
 
 The editor contributes seven line commands to the Edit menu. A command checks

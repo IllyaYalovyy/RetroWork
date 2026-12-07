@@ -27,6 +27,7 @@
 mod catalog;
 mod finder;
 pub mod project_search;
+mod replace;
 mod scan;
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};

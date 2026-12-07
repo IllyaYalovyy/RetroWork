@@ -323,6 +323,22 @@ globs. The native form uses the existing GPUI components and renderer
 registry. Scan on demand and defer an index until measurements justify
 its storage and update costs. No new external tool is required.
 
+### Replace in Projects
+
+- Project replacement uses the existing `ignore`, `grep-searcher` and
+  `grep-regex` scan. Captures come from the match that supplied the preview
+  range, preserving the scan's byte ranges, CRLF handling and whole-word
+  semantics.
+- Project replacement shares the editor's bounded
+  `regex_automata::util::interpolate` expansion in place of calling
+  `regex::Captures::expand` directly. The regex crate uses the same expansion
+  routine, but its public capture type would require matching again. The
+  shared routine can also enforce the memory limit before copying a capture.
+- The preview uses the existing `gpui-component` 0.10.0 diff and the
+  unified-patch adapter shared with the language-edit preview. Component
+  checkboxes supply per-match and per-file selection. There are no new
+  dependencies or external tools.
+
 ## UI stack: GPUI through GPUI Kit 0.10.0
 
 Status: accepted for the foundation, 2026-11-17.
@@ -784,6 +800,7 @@ is per machine and not per project, and the window size is not saved.
   crate's engine and becomes a direct dependency of `retrowork-platform`
   without new code or features; it is not a second regular-expression library.
   Writing a template parser here would duplicate its rules.
+
 - **Own bar, not the component's panel.** The panel offers case only, so the
   workbench draws a bar with plain GPUI elements and component buttons and
   inputs, with stable semantic ids (`doc.find.*`, `doc.goto.*`). The component's

@@ -789,6 +789,14 @@ fn launch_shared_app<'a>(
                 );
             });
         }
+        scenarios::PROJECT_REPLACEMENT => {
+            return App::launch_configured(server, setup, &state, directory, "app", |command| {
+                command.env(
+                    "RETROWORK_TEST_PAUSE_WORKSPACE_CHECK",
+                    directory.join(scenarios::REPLACE_CHECK_PAUSE),
+                );
+            });
+        }
         scenarios::EVERYDAY_RUST => {
             everyday::prepare_import(setup, directory)?;
             return App::launch(server, setup, &state, directory, "app");
@@ -2551,6 +2559,11 @@ fn run_negative_controls(
             scenarios::PROJECT_TEXT_SEARCH,
         ),
         (
+            scenarios::DROPPED_PROJECT_REPLACEMENT,
+            Fault::DropPointer,
+            scenarios::PROJECT_REPLACEMENT,
+        ),
+        (
             "dropped-keyboard-finding-files",
             Fault::DropKeyboard,
             "file-finder-search-and-open",
@@ -2719,6 +2732,9 @@ fn run_negative_controls(
                 if scenario == scenarios::PROJECT_TEXT_SEARCH {
                     scenarios::prepare_project_text_search(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::PROJECT_REPLACEMENT {
+                    scenarios::prepare_project_replacement(&mut Ui::new(&mut app))?;
+                }
                 if name == scenarios::DROPPED_GIT_REVIEW {
                     scenarios::prepare_git_review(&mut Ui::new(&mut app))?;
                 }
@@ -2744,6 +2760,9 @@ fn run_negative_controls(
                         (scenarios::GIT_REVIEW, _) => scenarios::next_git_change(&mut ui),
                         (scenarios::PROJECT_TEXT_SEARCH, _) => {
                             scenarios::open_project_text_search(&mut ui)
+                        }
+                        (scenarios::PROJECT_REPLACEMENT, _) => {
+                            scenarios::confirm_project_replacement(&mut ui)
                         }
                         ("rust-analyzer-diagnostics-and-navigation", Some(main)) => {
                             scenarios::diagnose_and_navigate_rust(&mut ui, &main)
@@ -2805,6 +2824,9 @@ fn run_negative_controls(
                 if name == scenarios::DROPPED_GIT_COMMIT && outcome.is_err() {
                     scenarios::expect_git_commit_undelivered(&mut Ui::new(&mut app))?;
                 }
+                if name == scenarios::DROPPED_PROJECT_REPLACEMENT && outcome.is_err() {
+                    scenarios::expect_project_replacement_pending(&mut Ui::new(&mut app))?;
+                }
                 if matches!(name, scenarios::DROPPED_DEPENDENCY_CONFIRM | scenarios::DROPPED_CARGO_CHECK)
                     && outcome.is_err()
                 {
@@ -2842,6 +2864,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_PROJECT_SEARCH => {
                             "trace has no `ui.activate key.ctrl-shift-f`"
+                        }
+                        scenarios::DROPPED_PROJECT_REPLACEMENT => {
+                            "trace has no `ui.activate doc.project-replace.apply`"
                         }
                         "dropped-keyboard-opening-a-project" => {
                             "timed out waiting for `view.projects.tree.node.p1/unit:app`"

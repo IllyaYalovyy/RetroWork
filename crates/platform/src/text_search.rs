@@ -168,26 +168,42 @@ impl Pattern {
         if !self.expands {
             return (template.len() <= room).then(|| template.to_owned());
         }
-        let (mut expanded, mut too_long) = (String::new(), false);
-        interpolate::string(
+        expand_captures(
             template,
-            |index, dst| {
-                let piece = captures.get(index).map_or("", |found| found.as_str());
-                if dst.len() + piece.len() > room {
-                    too_long = true;
-                } else {
-                    dst.push_str(piece);
-                }
-            },
+            room,
+            |index| captures.get(index).map(|found| found.as_str()),
             |name| {
                 self.regex
                     .capture_names()
                     .position(|found| found == Some(name))
             },
-            &mut expanded,
-        );
-        (!too_long && expanded.len() <= room).then_some(expanded)
+        )
     }
+}
+
+/// Expands a regex replacement template using the matcher's own captures.
+/// Returns no text when the expansion exceeds the byte budget.
+pub fn expand_captures<'a>(
+    template: &str,
+    room: usize,
+    capture: impl Fn(usize) -> Option<&'a str>,
+    name_to_index: impl FnMut(&str) -> Option<usize>,
+) -> Option<String> {
+    let (mut expanded, mut too_long) = (String::new(), false);
+    interpolate::string(
+        template,
+        |index, dst| {
+            let piece = capture(index).unwrap_or_default();
+            if dst.len() + piece.len() > room {
+                too_long = true;
+            } else {
+                dst.push_str(piece);
+            }
+        },
+        name_to_index,
+        &mut expanded,
+    );
+    (!too_long && expanded.len() <= room).then_some(expanded)
 }
 
 /// The last line of a regular-expression error, which holds its reason.

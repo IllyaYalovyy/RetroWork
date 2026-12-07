@@ -11,6 +11,8 @@ use retrowork_platform::{
 };
 use std::{collections::HashMap, marker::PhantomData, rc::Rc};
 
+pub use crate::workbench::edit_preview::workspace_diff;
+
 /// Module that owns the native renderer registry.
 pub const MODULE_ID: &str = "retrowork.workbench";
 
@@ -19,13 +21,15 @@ pub struct EventSink<E> {
     owner: WeakEntity<Workbench>,
     target: ViewTarget,
     control: String,
-    focus: FocusHandle,
+    focus: Option<FocusHandle>,
     event: PhantomData<E>,
 }
 impl<E: Clone + std::fmt::Debug + PartialEq + 'static> EventSink<E> {
     /// Sends an event through its owning provider. Returns false after the window is gone.
     pub fn send(&self, event: E, window: &mut Window, cx: &mut App) -> bool {
-        self.focus.focus(window, cx);
+        if let Some(focus) = &self.focus {
+            focus.focus(window, cx);
+        }
         self.owner
             .update(cx, |workbench, cx| {
                 workbench.activated(&self.control);
@@ -97,11 +101,30 @@ impl<E: Clone + std::fmt::Debug + PartialEq + 'static> ViewContext<'_, E> {
         id: &str,
         map: F,
     ) -> impl Fn(&I, &mut Window, &mut App) + use<E, I, F> {
+        let focus = self.focus_handle(id);
+        self.bind_listener(id, map, Some(focus))
+    }
+
+    /// Creates a callback for a component that already manages its own focus.
+    pub fn component_listener<I: 'static, F: Fn(&I) -> Option<E> + 'static>(
+        &self,
+        id: &str,
+        map: F,
+    ) -> impl Fn(&I, &mut Window, &mut App) + use<E, I, F> {
+        self.bind_listener(id, map, None)
+    }
+
+    fn bind_listener<I: 'static, F: Fn(&I) -> Option<E> + 'static>(
+        &self,
+        id: &str,
+        map: F,
+        focus: Option<FocusHandle>,
+    ) -> impl Fn(&I, &mut Window, &mut App) + use<E, I, F> {
         let sink = EventSink {
             owner: self.raw.owner.clone(),
             target: self.raw.target.clone(),
             control: format!("{}.{}", self.raw.prefix, id),
-            focus: self.focus_handle(id),
+            focus,
             event: PhantomData,
         };
         move |input, window, cx| {
@@ -117,7 +140,7 @@ impl<E: Clone + std::fmt::Debug + PartialEq + 'static> ViewContext<'_, E> {
 pub trait ViewRenderer: 'static {
     /// State accepted by this renderer and the events its controls may emit.
     type Model: NativeModel;
-    /// Every control and value that tests must be able to observe in this view.
+    /// Controls that must be observable whenever this view is drawn.
     fn controls(&self) -> &'static [&'static str];
     /// Draws native GPUI elements without changing the model or performing I/O.
     fn render(

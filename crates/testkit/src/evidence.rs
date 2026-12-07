@@ -393,6 +393,21 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "project-text-search",
     },
     Subject {
+        scenario: crate::scenarios::PROJECT_REPLACEMENT,
+        control: crate::scenarios::DROPPED_PROJECT_REPLACEMENT,
+        checkpoints: &[
+            "preview",
+            "cancelled",
+            "scope-changed",
+            "selected",
+            "applied",
+            "undone",
+            "preflight-responsive",
+            "open-file-skipped",
+        ],
+        prefix: "project-replacement",
+    },
+    Subject {
         scenario: "file-finder-search-and-open",
         control: "dropped-keyboard-finding-files",
         checkpoints: &[
@@ -676,7 +691,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::DEBUG_TEST_ATTACH];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::PROJECT_REPLACEMENT];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

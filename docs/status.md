@@ -830,6 +830,24 @@ The status shows when the search reaches 1,000 matches or 2 MiB in result
 data, or refuses to start because open buffer snapshots would exceed
 32 MiB. Results are in memory for the current session.
 
+**Edit > Replace in Projects** (`Ctrl+Shift+H`) uses the same search scope
+and fields, plus a 4,096-byte replacement field. **Preview** shows the
+original and expanded text at each match with a diff of the selected
+changes. File and match checkboxes start included. **Cancel Preview**
+discards the preview and **Apply Replacement** confirms it. Regex
+replacements accept numbered and named captures. Changing an input cancels
+any replacement scan in progress and clears its preview.
+
+Confirmation reports and skips inaccessible, read-only or changed files and
+files opened or closed since their search snapshot. The remaining changes
+apply as one checked transaction. Open files remain unsaved, and closed
+files are written with workspace-edit recovery. **Edit > Undo Project
+Replacement** reverses the most recent successful replacement in this
+session if each affected path and buffer still matches. A conflict aborts
+the entire undo and reports its reason. A stopped or capped scan cannot be
+confirmed. Preview is limited to 128 files and uses the same 1,000-match and
+2-MiB result limits, including retained text and expanded replacements.
+
 ### Rust formatting
 
 - **Code > Format Document** (`Alt+Shift+F`) and **Format Selection** format the

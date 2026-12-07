@@ -505,7 +505,39 @@ pub struct DocumentFile {
     limit: u64,
     read_only: bool,
     write_only_version: Option<Stamp>,
+    search_version: Option<Stamp>,
     identity: Option<FileIdentity>,
+}
+
+/// The identity and metadata of a backing file at the time it was searched.
+#[derive(Clone, Debug)]
+pub struct SearchFileVersion {
+    identity: Option<FileIdentity>,
+    stamp: Stamp,
+}
+
+impl SearchFileVersion {
+    /// Records a regular file's version without loading its contents.
+    pub fn capture(path: &Path) -> Result<Self, FileError> {
+        DocumentFile::workspace_parent(path)?;
+        let (file, metadata) = open_regular(path)?;
+        Ok(Self {
+            identity: FileIdentity::from_file(&file, &metadata),
+            stamp: stamp(&metadata),
+        })
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> Result<(), FileError> {
+        DocumentFile::workspace_parent(path)?;
+        let (file, metadata) = open_regular(path)?;
+        check_writable(path, &metadata)?;
+        if FileIdentity::from_file(&file, &metadata) != self.identity
+            || stamp(&metadata) != self.stamp
+        {
+            return Err(FileError::Conflict);
+        }
+        Ok(())
+    }
 }
 
 impl DocumentFile {
@@ -534,11 +566,24 @@ impl DocumentFile {
         path: &Path,
         limit: u64,
     ) -> Result<(Self, Arc<File>), FileError> {
+        Self::snapshot(path, limit, false)
+    }
+
+    fn snapshot(path: &Path, limit: u64, for_search: bool) -> Result<(Self, Arc<File>), FileError> {
         if resolve(path)? != path {
             return Err(FileError::Conflict);
         }
         let (text, file, metadata) = read(path, limit)?;
         let identity = FileIdentity::from_file(&file, &metadata);
+        let search_version = if for_search {
+            let version = stamp(&metadata);
+            if version != stamp(&file.metadata()?) {
+                return Err(FileError::Conflict);
+            }
+            Some(version)
+        } else {
+            None
+        };
         Ok((
             Self {
                 path: path.to_owned(),
@@ -546,6 +591,7 @@ impl DocumentFile {
                 limit,
                 read_only: metadata.permissions().readonly(),
                 write_only_version: None,
+                search_version,
                 identity,
             },
             Arc::new(file),
@@ -563,10 +609,29 @@ impl DocumentFile {
             return Err(FileError::Conflict);
         }
         let (file, metadata) = self.check_current()?;
-        if FileIdentity::from_file(&file, &metadata) != self.identity {
+        if FileIdentity::from_file(&file, &metadata) != self.identity
+            || self
+                .search_version
+                .as_ref()
+                .is_some_and(|version| *version != stamp(&metadata))
+        {
             return Err(FileError::Conflict);
         }
         Ok((file, metadata))
+    }
+
+    /// Loads a replacement search baseline with its metadata and descriptor.
+    pub(crate) fn replacement_snapshot(
+        path: &Path,
+        limit: u64,
+    ) -> Result<(Self, Arc<File>), FileError> {
+        Self::snapshot(path, limit, true)
+    }
+
+    /// Checks whether a replacement can be staged beside the file.
+    pub(crate) fn check_replacement_parent(&self) -> Result<(), FileError> {
+        let parent = self.path.parent().expect("a resolved file has a parent");
+        check_writable(parent, &fs::metadata(parent)?)
     }
 
     /// Publishes a complete new document without clobbering any existing entry.
@@ -656,6 +721,7 @@ impl DocumentFile {
             limit,
             read_only: false,
             write_only_version: None,
+            search_version: None,
             identity: descriptor_identity(&published),
         };
         Ok((file, Arc::new(published)))
@@ -869,6 +935,7 @@ impl DocumentFile {
             limit,
             read_only: metadata.permissions().readonly(),
             write_only_version: None,
+            search_version: None,
             identity: FileIdentity::from_file(&file, &metadata),
         })
     }
@@ -962,12 +1029,22 @@ impl DocumentFile {
         self.identity = descriptor_identity(&published);
         self.text = text;
         self.write_only_version = None;
+        self.search_version = None;
         Ok(published)
     }
 
     /// Verifies the saved text and checks that the source can be written.
     fn check_writable_version(&self) -> Result<(File, Metadata), FileError> {
-        let (text, file, metadata) = read(&self.path, self.limit)?;
+        let checking_search = self.search_version.is_some();
+        let limit = if checking_search {
+            self.text.len() as u64
+        } else {
+            self.limit
+        };
+        let (text, file, metadata) = match read(&self.path, limit) {
+            Err(FileError::TooLarge(_)) if checking_search => return Err(FileError::Conflict),
+            result => result?,
+        };
         if text != self.text {
             return Err(FileError::Conflict);
         }

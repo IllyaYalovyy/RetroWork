@@ -7,9 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use retrowork_file_finder::project_search::{
+    COMMAND_REPLACE, COMMAND_UNDO_REPLACE, SearchEvent, SearchOptions, SearchResults,
+};
 use retrowork_file_finder::{COMMAND_FIND, FileFinderModule};
 use retrowork_platform::{
-    CommandId, DocumentId, Platform, TableModel, ViewContent, ViewEvent, ViewId, ViewTarget,
+    CommandId, DocumentId, NativeValue, Platform, TableModel, ViewContent, ViewEvent, ViewId,
+    ViewTarget,
 };
 use retrowork_projects::{
     ProjectWorkspace, ProjectsModule, VIEW_TREE,
@@ -80,6 +84,290 @@ fn open_project(platform: &mut Platform, directory: &Path) {
 
 fn command(platform: &mut Platform, id: &str) -> Result<(), retrowork_platform::CommandError> {
     platform.execute(&CommandId::new(id).unwrap(), None)
+}
+
+fn search_results(platform: &Platform, id: DocumentId) -> SearchResults {
+    let Some(ViewContent::Native(model)) = platform.document_content(id) else {
+        panic!("search results are missing");
+    };
+    model.get::<SearchResults>().unwrap().clone()
+}
+
+fn search_action(platform: &mut Platform, id: DocumentId, event: SearchEvent) {
+    platform
+        .view_event(
+            &ViewTarget::Document(id),
+            ViewEvent::Native(NativeValue::new(event)),
+        )
+        .unwrap();
+}
+
+fn preview_replacement(platform: &mut Platform, id: DocumentId) -> SearchResults {
+    search_action(
+        platform,
+        id,
+        SearchEvent::Preview(
+            SearchOptions {
+                query: r"(?<key>old)([0-9]+)".into(),
+                regex: true,
+                include: "*.txt".into(),
+                ..SearchOptions::default()
+            },
+            concat!("$2-$", "{key}").into(),
+        ),
+    );
+    settle(platform, "replacement preview", |platform| {
+        search_results(platform, id).review.is_some()
+    });
+    search_results(platform, id)
+}
+
+#[test]
+fn replacement_skips_unwritable_and_stale_files_and_undo_refuses_a_partial_restore() {
+    let folder = project("replacement");
+    let root = folder.path().canonicalize().unwrap();
+    let [closed, stale, readonly, open, other] =
+        ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"].map(|name| root.join(name));
+    for path in [&closed, &stale, &readonly, &open, &other] {
+        fs::write(path, "old10 old20\r\n").unwrap();
+    }
+    let mut permissions = fs::metadata(&readonly).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&readonly, permissions).unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    retrowork_editor::open_source_file(platform.shell_mut(), &open);
+    settle(&mut platform, "the source is open", |platform| {
+        platform
+            .shell()
+            .documents()
+            .iter()
+            .any(|doc| doc.provider.session().is_some())
+    });
+    let session = platform
+        .shell()
+        .active_document()
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    session.edit("draft old30\r\n".into());
+    command(&mut platform, COMMAND_REPLACE).unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    let model = preview_replacement(&mut platform, id);
+    assert_eq!(model.files.len(), 5);
+    assert_eq!(model.files[0].substitution(0), Some(("old10", "10-old")));
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "old10 old20\r\n");
+    // Replacing a file with identical bytes still invalidates its preview.
+    let incoming = root.join("incoming");
+    fs::write(&incoming, "old10 old20\r\n").unwrap();
+    fs::rename(incoming, &stale).unwrap();
+    search_action(
+        &mut platform,
+        id,
+        SearchEvent::Include {
+            generation: model.generation,
+            path: closed.clone(),
+            hit: Some(1),
+            include: false,
+        },
+    );
+    search_action(&mut platform, id, SearchEvent::Apply(model.generation));
+    settle(&mut platform, "replacement applied", |platform| {
+        platform
+            .shell()
+            .status()
+            .contains("Applied project replacement")
+    });
+    let model = search_results(&platform, id);
+    assert_eq!(model.skipped.len(), 2);
+    assert!(
+        model
+            .skipped
+            .iter()
+            .any(|message| message.contains("b.txt"))
+    );
+    assert!(
+        model
+            .skipped
+            .iter()
+            .any(|message| message.contains("c.txt") && message.contains("read-only"))
+    );
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "10-old old20\r\n");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "10-old 20-old\r\n");
+    assert_eq!(session.text().to_string(), "draft 30-old\r\n");
+    assert_eq!(fs::read_to_string(&open).unwrap(), "old10 old20\r\n");
+    for path in [&stale, &readonly] {
+        assert_eq!(fs::read_to_string(path).unwrap(), "old10 old20\r\n");
+    }
+
+    fs::write(&other, "external").unwrap();
+    command(&mut platform, COMMAND_UNDO_REPLACE).unwrap();
+    settle(&mut platform, "undo refused", |platform| {
+        platform
+            .shell()
+            .status()
+            .contains("Cannot undo project replacement")
+    });
+    assert!(platform.shell().status().contains("e.txt"));
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "10-old old20\r\n");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "external");
+    assert_eq!(session.text().to_string(), "draft 30-old\r\n");
+    fs::write(&other, "10-old 20-old\r\n").unwrap();
+    command(&mut platform, COMMAND_UNDO_REPLACE).unwrap();
+    settle(
+        &mut platform,
+        "undo after resolving the conflict",
+        |platform| {
+            platform
+                .shell()
+                .status()
+                .contains("Undid project replacement in 3 files")
+        },
+    );
+    for path in [&closed, &other] {
+        assert_eq!(fs::read_to_string(path).unwrap(), "old10 old20\r\n");
+    }
+    assert_eq!(session.text().to_string(), "draft old30\r\n");
+}
+
+#[test]
+fn replacement_checks_open_backing_files_on_the_worker_and_can_retry() {
+    use std::{
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::SystemTime,
+    };
+
+    let folder = project("replacement-open-check");
+    let root = folder.path().canonicalize().unwrap();
+    let path = root.join("open.txt");
+    fs::write(&path, "old10").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    retrowork_editor::open_source_file(platform.shell_mut(), &path);
+    settle(&mut platform, "the source is open", |platform| {
+        platform
+            .shell()
+            .active_document()
+            .is_some_and(|doc| doc.provider.session().is_some())
+    });
+    let session = platform
+        .shell()
+        .active_document()
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    session.edit("draft old20".into());
+    command(&mut platform, COMMAND_REPLACE).unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    let preview = preview_replacement(&mut platform, id);
+    let (entered, checking) = mpsc::sync_channel(1);
+    let (resume, wait) = mpsc::sync_channel(1);
+    let once = AtomicBool::new(true);
+    let wait = Mutex::new(wait);
+    let ui = std::thread::current().id();
+    platform.shell_mut().before_workspace_check(move |_| {
+        assert_ne!(std::thread::current().id(), ui);
+        if once.swap(false, Ordering::Relaxed) {
+            entered.send(()).map_err(std::io::Error::other)?;
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    });
+
+    search_action(&mut platform, id, SearchEvent::Apply(preview.generation));
+    checking.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(search_results(&platform, id).editing);
+    assert_eq!(session.text().to_string(), "draft old20");
+    let old = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "old10").unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(
+            old.checked_sub(Duration::from_secs(2))
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+        )
+        .unwrap();
+    resume.send(()).unwrap();
+    settle(&mut platform, "stale open file skipped", |platform| {
+        platform
+            .shell()
+            .status()
+            .contains("No changes to apply · 1 skipped")
+    });
+    assert!(search_results(&platform, id).skipped[0].contains("open.txt"));
+    assert_eq!(session.text().to_string(), "draft old20");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old10");
+    assert!(command(&mut platform, COMMAND_UNDO_REPLACE).is_err());
+
+    let retry = preview_replacement(&mut platform, id);
+    search_action(&mut platform, id, SearchEvent::Apply(retry.generation));
+    settle(&mut platform, "fresh preview applied", |platform| {
+        platform.shell().status() == "Applied project replacement in 1 file"
+    });
+    assert_eq!(session.text().to_string(), "draft 20-old");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old10");
+}
+
+#[test]
+fn replacement_rolls_back_a_late_write_failure_and_a_fresh_preview_can_retry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let folder = project("replacement-retry");
+    let root = folder.path().canonicalize().unwrap();
+    let [first, second] = ["a.txt", "b.txt"].map(|name| root.join(name));
+    fs::write(&first, "old10").unwrap();
+    fs::write(&second, "old20").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    command(&mut platform, COMMAND_REPLACE).unwrap();
+    let id = platform.shell().active_document().unwrap().id;
+    let fail = Arc::new(AtomicBool::new(true));
+    platform.shell_mut().before_workspace_write({
+        let first = first.clone();
+        let second = second.clone();
+        let fail = fail.clone();
+        move |path| {
+            if path == second && fail.load(Ordering::Relaxed) {
+                assert_eq!(fs::read_to_string(&first)?, "10-old");
+                return Err(std::io::Error::other("second write refused"));
+            }
+            Ok(())
+        }
+    });
+    let preview = preview_replacement(&mut platform, id);
+    search_action(&mut platform, id, SearchEvent::Apply(preview.generation));
+    settle(&mut platform, "the write failure is reported", |platform| {
+        platform.shell().status().contains("second write refused")
+    });
+    assert_eq!(fs::read_to_string(&first).unwrap(), "old10");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "old20");
+    assert!(search_results(&platform, id).review.is_none());
+    assert!(command(&mut platform, COMMAND_UNDO_REPLACE).is_err());
+    fail.store(false, Ordering::Relaxed);
+    let retry = preview_replacement(&mut platform, id);
+    search_action(&mut platform, id, SearchEvent::Apply(preview.generation));
+    assert_eq!(fs::read_to_string(&first).unwrap(), "old10");
+    search_action(&mut platform, id, SearchEvent::Apply(retry.generation));
+    settle(&mut platform, "replacement after retry", |platform| {
+        platform
+            .shell()
+            .status()
+            .contains("Applied project replacement in 2 files")
+    });
+    assert_eq!(fs::read_to_string(&first).unwrap(), "10-old");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "20-old");
 }
 
 /// The Find File document, opened.

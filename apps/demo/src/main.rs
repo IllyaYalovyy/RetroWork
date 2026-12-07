@@ -35,6 +35,11 @@ fn main() -> ExitCode {
             pause_workspace_edit(platform.shell_mut(), marker.into());
         }
         if options.automation_socket.is_some()
+            && let Some(marker) = std::env::var_os("RETROWORK_TEST_PAUSE_WORKSPACE_CHECK")
+        {
+            pause_workspace_check(platform.shell_mut(), marker.into());
+        }
+        if options.automation_socket.is_some()
             && let Some(marker) = std::env::var_os("RETROWORK_TEST_PAUSE_SEARCH")
         {
             pause_search_delivery(&platform, marker.into());
@@ -76,6 +81,29 @@ fn main() -> ExitCode {
         cx.activate(true);
     });
     ExitCode::SUCCESS
+}
+
+/// Lets a native test hold the worker before it checks the search baselines.
+fn pause_workspace_check(shell: &mut retrowork_platform::Shell, marker: std::path::PathBuf) {
+    use std::{
+        fs, io, thread,
+        time::{Duration, Instant},
+    };
+
+    shell.before_workspace_check(move |_| {
+        if !marker.try_exists()? {
+            return Ok(());
+        }
+        fs::write(&marker, "checking")?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while marker.try_exists()? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("workspace check gate was never released"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    });
 }
 
 /// Gives the native runner a stable interruption point between disk writes.

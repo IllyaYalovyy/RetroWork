@@ -28,19 +28,12 @@ impl Workbench {
             .as_ref()
             .is_some_and(|shown| shown.files == files)
         {
-            let deadline = Instant::now() + Duration::from_millis(100);
-            let base = common_parent(&files);
-            let diffs = match files
-                .iter()
-                .map(|file| diff_file(file, base, deadline))
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(diffs) => diffs,
+            let state = match workspace_diff(&files, cx) {
+                Ok(state) => state,
                 Err(error) => {
                     return self.hint(prefix, &format!("Cannot display the changes: {error}"));
                 }
             };
-            let state = cx.new(|cx| DiffState::new(diffs, cx).with_mode(DiffMode::Unified));
             let events = cx.subscribe(&state, |this, _, event, cx| {
                 let (kind, file) = match event {
                     DiffEvent::FileCollapsed(file) => ("diff.file-collapsed", file),
@@ -122,6 +115,20 @@ impl Workbench {
             .child(div().flex_1().min_h_0().child(diff.size_full()))
             .into_any_element()
     }
+}
+
+/// Builds the component diff for a set of checked text changes.
+pub fn workspace_diff(
+    files: &[PreviewFile],
+    app: &mut App,
+) -> Result<Entity<DiffState>, gpui::component::diff::DiffParseError> {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let base = common_parent(files);
+    let diffs = files
+        .iter()
+        .map(|file| diff_file(file, base, deadline))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(app.new(|cx| DiffState::new(diffs, cx).with_mode(DiffMode::Unified)))
 }
 
 /// The common directory keeps long absolute prefixes out of each file header.

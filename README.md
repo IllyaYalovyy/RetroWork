@@ -342,6 +342,23 @@ skipped binary, over-4-MiB and unreadable files and reports the 1,000-match,
 project files on demand. In the log sample, **Clear Filter** uses
 `Ctrl+Alt+F`.
 
+**Edit > Replace in Projects** (`Ctrl+Shift+H`) keeps the search fields and
+adds **Replace with**. **Preview** scans with those settings and shows each
+match and its replacement alongside the file diff. Clear a file or match
+checkbox to exclude it, then choose **Apply Replacement**. An empty
+replacement deletes the match. In Regex mode, use `$1` or `${name}` for
+captures and `$$` for a literal dollar sign.
+
+Changing a search setting or the replacement text discards the preview.
+Choose **Preview** again to review the new results.
+
+Confirmation reports and skips read-only or stale files before applying the
+rest together. Open files change in the editor and stay unsaved. **Edit >
+Undo Project Replacement** reverses the last successful replacement in this
+session. If a changed file or buffer prevents undo, the app reports the
+conflict and leaves the entire replacement in place. A preview that hits the
+128-file, 1,000-match or 2-MiB result limit must be narrowed before applying.
+
 After a jump, Go > Back (`Alt+Left`) returns to where you were and
 Go > Forward (`Alt+Right`) goes there again. A jump is a definition,
 reference, symbol, problem, test result, Find File or Projects selection that

@@ -4,7 +4,7 @@ use crate::{
     catalog,
     project_search::{FIELD_BYTES, FIELD_LIMIT_MESSAGE, SearchOptions},
 };
-use grep_matcher::{LineTerminator, Matcher};
+use grep_matcher::{Captures, LineTerminator, Match, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkFinish, SinkMatch};
 use ignore::{
@@ -14,13 +14,16 @@ use ignore::{
 use retrowork_editor::MAX_SOURCE_BYTES;
 use retrowork_platform::{
     TextPoint,
-    document_file::{DocumentFile, FileError},
+    document_file::{DocumentFile, FileError, SearchFileVersion},
+    text_search::expand_captures,
+    workspace_edit::ScannedFile,
 };
 use retrowork_projects::OpenProject;
 use ropey::Rope;
 use std::{
     collections::HashMap,
     io::{self, Read},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -40,7 +43,38 @@ const THREADS: usize = 4;
 pub struct Hit {
     pub point: TextPoint,
     pub preview: String,
+    pub(crate) replacement: Option<Replacement>,
 }
+
+/// One exact substitution in the scanned UTF-8 text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Replacement {
+    pub range: Range<usize>,
+    pub text: String,
+}
+
+/// Search input retained only while reviewing a replacement.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplaceFile {
+    pub before: Arc<str>,
+    pub source: ReplacementSource,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ReplacementSource {
+    Open(Arc<Result<SearchFileVersion, String>>),
+    Closed(Arc<ScannedFile>),
+}
+
+impl PartialEq for ReplaceFile {
+    fn eq(&self, other: &Self) -> bool {
+        // Each scan publishes immutable results. Equal text from a later scan
+        // has a different baseline even if the display would be identical.
+        Arc::ptr_eq(&self.before, &other.before)
+    }
+}
+
+impl Eq for ReplaceFile {}
 
 /// Matches in one file, in source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +83,7 @@ pub struct FileHits {
     pub project: String,
     pub path: PathBuf,
     pub hits: Vec<Hit>,
+    pub(crate) replacement: Option<ReplaceFile>,
 }
 
 /// Project policy and a cancellation flag for when its session closes.
@@ -80,12 +115,15 @@ pub(super) struct Job {
     pub projects: Vec<ProjectScan>,
     pub buffers: HashMap<PathBuf, Option<Rope>>,
     pub cancelled: Arc<AtomicBool>,
+    pub replacement: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Limit {
     Matches,
     Memory,
+    Utf8,
+    Files,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,6 +144,7 @@ struct Pattern {
     include: Override,
     exclude: Override,
     extra: bool,
+    expand: bool,
 }
 
 impl Pattern {
@@ -151,6 +190,7 @@ impl Pattern {
             include: globs(&options.include)?,
             exclude: globs(&options.exclude)?,
             extra: options.include_generated,
+            expand: options.regex,
         })
     }
 
@@ -161,11 +201,12 @@ impl Pattern {
 }
 
 enum FileResult {
-    Hits(Vec<Hit>),
+    Hits(Vec<Hit>, Option<ReplaceFile>),
     Binary,
     Oversized,
     Unreadable,
     Cancelled,
+    ReplacementLimit(Limit),
 }
 
 fn searcher() -> Searcher {
@@ -180,55 +221,88 @@ fn searcher() -> Searcher {
 
 fn scan_file(
     searcher: &mut Searcher,
-    matcher: &RegexMatcher,
+    pattern: &Pattern,
     path: &Path,
     buffer: Option<&Rope>,
     cancelled: &dyn Fn() -> bool,
+    replacement: Option<&str>,
 ) -> FileResult {
     if path.to_str().is_none() {
         // The editor's document keys require UTF-8 path names.
         return FileResult::Unreadable;
     }
     let snapshot;
-    let disk;
+    let disk_text;
+    let source;
     let text = if let Some(text) = buffer {
         if text.len() > MAX_SOURCE_BYTES as usize {
             return FileResult::Oversized;
         }
+        source = replacement.map(|_| {
+            ReplacementSource::Open(Arc::new(
+                SearchFileVersion::capture(path).map_err(|error| error.to_string()),
+            ))
+        });
         snapshot = text.to_string();
         snapshot.as_str()
     } else {
-        disk = match DocumentFile::open(path, MAX_SOURCE_BYTES) {
-            Ok(file) if file.path() == path => file.text(),
+        let opened = if replacement.is_some() {
+            ScannedFile::read(path, MAX_SOURCE_BYTES)
+                .map(|file| (file.text(), Some(ReplacementSource::Closed(Arc::new(file)))))
+        } else {
+            DocumentFile::open(path, MAX_SOURCE_BYTES).and_then(|file| {
+                if file.path() == path {
+                    Ok((file.text(), None))
+                } else {
+                    Err(FileError::Conflict)
+                }
+            })
+        };
+        (disk_text, source) = match opened {
+            Ok(snapshot) => snapshot,
             Err(FileError::TooLarge(_)) => return FileResult::Oversized,
             Err(FileError::InvalidUtf8) => return FileResult::Binary,
             _ => return FileResult::Unreadable,
         };
-        disk.as_ref()
+        disk_text.as_ref()
     };
     if cancelled() {
         return FileResult::Cancelled;
     }
     let mut lines = Matches {
-        matcher,
+        pattern,
         hits: Vec::new(),
         binary: false,
         cancelled,
+        replacement,
+        remaining: RESULT_BYTES.saturating_sub(text.len()),
+        limit: None,
     };
     // The buffered reader detects NUL throughout the file, including after its last match.
     let reader = SearchRead {
         bytes: text.as_bytes(),
         cancelled,
     };
-    let searched = searcher.search_reader(matcher, reader, &mut lines);
+    let searched = searcher.search_reader(&pattern.matcher, reader, &mut lines);
     if cancelled() {
         FileResult::Cancelled
     } else if searched.is_err() {
         FileResult::Unreadable
     } else if lines.binary {
         FileResult::Binary
+    } else if let Some(limit) = lines.limit {
+        FileResult::ReplacementLimit(limit)
     } else {
-        FileResult::Hits(lines.hits)
+        let input = source
+            .filter(|_| !lines.hits.is_empty())
+            .map(|source| ReplaceFile {
+                before: match &source {
+                    ReplacementSource::Open(_) => Arc::from(text),
+                    ReplacementSource::Closed(file) => file.text(),
+                },
+                source,
+            });
+        FileResult::Hits(lines.hits, input)
     }
 }
 
@@ -249,10 +323,13 @@ impl Read for SearchRead<'_> {
 }
 
 struct Matches<'a> {
-    matcher: &'a RegexMatcher,
+    pattern: &'a Pattern,
     hits: Vec<Hit>,
     binary: bool,
     cancelled: &'a dyn Fn() -> bool,
+    replacement: Option<&'a str>,
+    remaining: usize,
+    limit: Option<Limit>,
 }
 
 impl Sink for Matches<'_> {
@@ -262,29 +339,56 @@ impl Sink for Matches<'_> {
         if (self.cancelled)() {
             return Ok(false);
         }
-        if self.hits.len() > MATCH_LIMIT {
+        if self.hits.len() > MATCH_LIMIT || self.limit.is_some() {
             return Ok(true);
         }
         let text = std::str::from_utf8(line.bytes()).map_err(io::Error::other)?;
         let text = text
             .strip_suffix('\n')
             .map_or(text, |line| line.strip_suffix('\r').unwrap_or(line));
-        let line = line.line_number().expect("line numbering is enabled") as usize;
+        let offset = line.absolute_byte_offset() as usize;
+        let number = line.line_number().expect("line numbering is enabled") as usize;
         let mut previous = 0;
         let mut column = 1;
-        self.matcher
-            .find_iter(text.as_bytes(), |matched| {
-                // An editor cursor can only land at the start of a character.
-                let start = text.floor_char_boundary(matched.start());
-                column += text[previous..start].chars().count();
-                previous = start;
-                self.hits.push(Hit {
-                    point: TextPoint::new(line, column),
-                    preview: preview(text, start),
-                });
-                self.hits.len() <= MATCH_LIMIT
+        let matcher = &self.pattern.matcher;
+        let mut record = |matched: Match, change: Result<Option<Replacement>, Limit>| {
+            let replacement = match change {
+                Ok(change) => change,
+                Err(limit) => {
+                    self.limit = Some(limit);
+                    return false;
+                }
+            };
+            // An editor cursor can only land at the start of a character.
+            let start = text.floor_char_boundary(matched.start());
+            column += text[previous..start].chars().count();
+            previous = start;
+            self.hits.push(Hit {
+                point: TextPoint::new(number, column),
+                preview: preview(text, start),
+                replacement,
+            });
+            self.hits.len() <= MATCH_LIMIT
+        };
+        if let Some(template) = self.replacement {
+            let mut captures = matcher.new_captures().map_err(io::Error::other)?;
+            matcher.captures_iter(text.as_bytes(), &mut captures, |captures| {
+                let matched = captures.as_match();
+                let change = replacement(
+                    matcher,
+                    captures,
+                    self.pattern.expand,
+                    text,
+                    template,
+                    offset,
+                    &mut self.remaining,
+                );
+                record(matched, change.map(Some))
             })
-            .map_err(io::Error::other)?;
+        } else {
+            matcher.find_iter(text.as_bytes(), |matched| record(matched, Ok(None)))
+        }
+        .map_err(io::Error::other)?;
         Ok(true)
     }
 
@@ -292,6 +396,53 @@ impl Sink for Matches<'_> {
         self.binary = stats.binary_byte_offset().is_some();
         Ok(())
     }
+}
+
+fn replacement(
+    matcher: &RegexMatcher,
+    captures: &impl Captures,
+    expand: bool,
+    line: &str,
+    template: &str,
+    offset: usize,
+    remaining: &mut usize,
+) -> Result<Replacement, Limit> {
+    let matched = captures.as_match();
+    let start = matched.start();
+    let end = matched.end();
+    if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+        return Err(Limit::Utf8);
+    }
+    let text = if expand {
+        let split = std::cell::Cell::new(false);
+        let text = expand_captures(
+            template,
+            *remaining,
+            |index| {
+                let group = captures.get(index)?;
+                let piece = line.get(group.start()..group.end());
+                if piece.is_none() {
+                    split.set(true);
+                }
+                piece
+            },
+            |name| matcher.capture_index(name),
+        );
+        if split.get() {
+            return Err(Limit::Utf8);
+        }
+        text.ok_or(Limit::Memory)?
+    } else {
+        if template.len() > *remaining {
+            return Err(Limit::Memory);
+        }
+        template.to_owned()
+    };
+    *remaining -= text.len();
+    Ok(Replacement {
+        range: offset + start..offset + end,
+        text,
+    })
 }
 
 fn preview(line: &str, start: usize) -> String {
@@ -323,6 +474,7 @@ struct Output<F> {
     matches: usize,
     bytes: usize,
     limit: Option<Limit>,
+    files: usize,
     last: Option<Instant>,
 }
 
@@ -337,13 +489,16 @@ impl<F: FnMut(Update)> Output<F> {
 
     fn file(&mut self, project: &OpenProject, path: &Path, result: FileResult) -> bool {
         match result {
-            FileResult::Hits(hits) if !hits.is_empty() => self.push(project, path, hits),
+            FileResult::Hits(hits, replacement) if !hits.is_empty() => {
+                self.push(project, path, hits, replacement)
+            }
             FileResult::Binary => self.counts.binary += 1,
             FileResult::Oversized => self.counts.oversized += 1,
             FileResult::Unreadable => self.counts.unreadable += 1,
-            FileResult::Hits(_) if self.pending.is_empty() => return self.limit.is_some(),
-            FileResult::Hits(_) => {}
+            FileResult::Hits(..) if self.pending.is_empty() => return self.limit.is_some(),
+            FileResult::Hits(..) => {}
             FileResult::Cancelled => return self.limit.is_some(),
+            FileResult::ReplacementLimit(limit) => self.limit = Some(limit),
         }
         if self.pending.len() >= 32
             || self
@@ -355,11 +510,22 @@ impl<F: FnMut(Update)> Output<F> {
         self.limit.is_some()
     }
 
-    fn push(&mut self, project: &OpenProject, path: &Path, mut hits: Vec<Hit>) {
+    fn push(
+        &mut self,
+        project: &OpenProject,
+        path: &Path,
+        mut hits: Vec<Hit>,
+        replacement: Option<ReplaceFile>,
+    ) {
+        if replacement.is_some() && self.files == 128 {
+            self.limit = Some(Limit::Files);
+            return;
+        }
         let file_bytes = size_of::<FileHits>()
             + project.root.as_os_str().len()
             + project.name.len()
-            + path.as_os_str().len();
+            + path.as_os_str().len()
+            + replacement.as_ref().map_or(0, |input| input.before.len());
         let mut bytes = self.bytes + file_bytes;
         let mut kept = 0;
         for hit in &hits {
@@ -367,7 +533,12 @@ impl<F: FnMut(Update)> Output<F> {
                 self.limit = Some(Limit::Matches);
                 break;
             }
-            let hit_bytes = size_of::<Hit>() + hit.preview.capacity();
+            let hit_bytes = size_of::<Hit>()
+                + hit.preview.capacity()
+                + hit
+                    .replacement
+                    .as_ref()
+                    .map_or(0, |change| change.text.capacity());
             if bytes + hit_bytes > RESULT_BYTES {
                 self.limit = Some(Limit::Memory);
                 break;
@@ -377,6 +548,7 @@ impl<F: FnMut(Update)> Output<F> {
             self.matches += 1;
         }
         if kept > 0 {
+            self.files += 1;
             self.bytes = bytes;
             hits.truncate(kept);
             hits.shrink_to_fit();
@@ -385,6 +557,7 @@ impl<F: FnMut(Update)> Output<F> {
                 project: project.name.clone(),
                 path: path.to_owned(),
                 hits,
+                replacement,
             }));
         }
     }
@@ -409,6 +582,7 @@ impl Job {
             bytes: 0,
             limit: None,
             last: None,
+            files: 0,
         });
         for project in &self.projects {
             if self.cancelled.load(Relaxed) || limited.load(Relaxed) {
@@ -464,8 +638,14 @@ impl Job {
                                 .strip_prefix(root)
                                 .is_ok_and(|path| pattern.includes(path)) =>
                     {
-                        let result =
-                            scan_file(searcher, &pattern.matcher, entry.path(), None, &cancelled);
+                        let result = scan_file(
+                            searcher,
+                            &pattern,
+                            entry.path(),
+                            None,
+                            &cancelled,
+                            self.replacement.as_deref(),
+                        );
                         (entry.into_path(), result)
                     }
                     Err(_) => (root.clone(), FileResult::Unreadable),
@@ -498,10 +678,11 @@ impl Job {
                     let result = buffer.as_ref().map_or(FileResult::Oversized, |buffer| {
                         scan_file(
                             &mut searcher,
-                            &pattern.matcher,
+                            &pattern,
                             path,
                             Some(buffer),
                             &cancelled,
+                            self.replacement.as_deref(),
                         )
                     });
                     if output.get_mut().expect("search result collector").file(
@@ -542,6 +723,7 @@ mod tests {
             }],
             buffers: HashMap::new(),
             cancelled: Arc::default(),
+            replacement: None,
         }
     }
 
@@ -674,6 +856,68 @@ mod tests {
     }
 
     #[test]
+    fn replacement_preserves_crlf_and_expands_the_same_matches_as_find() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        fs::write(root.join("source"), "É10 outsideÉ12\r\né20 É30\r\n").unwrap();
+        let options = SearchOptions {
+            query: r"(?<letter>é)([0-9]+)".into(),
+            regex: true,
+            whole_word: true,
+            ..SearchOptions::default()
+        };
+        let (found, _, _) = summaries(job(root, options.clone()));
+        let mut replace = job(root, options);
+        replace.replacement = Some(concat!("$2-$", "{letter}").into());
+        let (preview, _, limit) = summaries(replace);
+        assert_eq!(limit, None);
+        let file = &preview[0];
+        let points = |file: &FileHits| file.hits.iter().map(|hit| hit.point).collect::<Vec<_>>();
+        assert_eq!(points(file), points(&found[0]));
+        assert_eq!(file.substitution(0), Some(("É10", "10-É")));
+        assert_eq!(file.substitution(1), Some(("é20", "20-é")));
+        let diff = crate::project_search::Review::default().diff(file).unwrap();
+        assert_eq!(
+            diff.after.as_deref(),
+            Some("10-É outsideÉ12\r\n20-é 30-É\r\n")
+        );
+    }
+
+    #[test]
+    fn replacement_limits_refuse_partial_utf8_and_excessive_expansion() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let path = root.join("source");
+        fs::write(&path, "é").unwrap();
+        let mut replace = job(
+            root,
+            SearchOptions {
+                query: r"(?-u:\xA9)".into(),
+                regex: true,
+                ..SearchOptions::default()
+            },
+        );
+        replace.replacement = Some("x".into());
+        let (files, _, limit) = summaries(replace);
+        assert!(files.is_empty());
+        assert_eq!(limit, Some(Limit::Utf8));
+
+        fs::write(path, "x".repeat(8_192)).unwrap();
+        let mut replace = job(
+            root,
+            SearchOptions {
+                query: r"(.+)".into(),
+                regex: true,
+                ..SearchOptions::default()
+            },
+        );
+        replace.replacement = Some("$1".repeat(512));
+        let (files, _, limit) = summaries(replace);
+        assert!(files.is_empty());
+        assert_eq!(limit, Some(Limit::Memory));
+    }
+
+    #[test]
     fn caps_matches_and_result_bytes() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
@@ -694,6 +938,7 @@ mod tests {
             bytes: RESULT_BYTES - 1,
             limit: None,
             last: None,
+            files: 0,
         };
         let project = OpenProject {
             dependencies: Vec::new(),
@@ -704,10 +949,14 @@ mod tests {
         assert!(output.file(
             &project,
             &root.join("matches"),
-            FileResult::Hits(vec![Hit {
-                point: TextPoint::default(),
-                preview: "a".into()
-            }])
+            FileResult::Hits(
+                vec![Hit {
+                    point: TextPoint::default(),
+                    preview: "a".into(),
+                    replacement: None,
+                }],
+                None
+            )
         ));
         assert_eq!(output.limit, Some(Limit::Memory));
         assert!(output.pending.is_empty());
@@ -735,6 +984,7 @@ mod tests {
             bytes: 0,
             limit: None,
             last: Some(Instant::now()),
+            files: 0,
         };
         output.push(
             &project,
@@ -742,10 +992,16 @@ mod tests {
             vec![Hit {
                 point: TextPoint::default(),
                 preview: "match".into(),
+                replacement: None,
             }],
+            None,
         );
         output.last = Some(Instant::now() - Duration::from_millis(31));
-        assert!(!output.file(&project, &root.join("empty"), FileResult::Hits(Vec::new())));
+        assert!(!output.file(
+            &project,
+            &root.join("empty"),
+            FileResult::Hits(Vec::new(), None)
+        ));
         assert!(output.pending.is_empty());
         assert_eq!(batches[0][0].path, root.join("matched"));
     }

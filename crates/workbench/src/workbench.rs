@@ -9,7 +9,7 @@ mod comparison;
 mod confirm;
 mod context_menu;
 mod dialog_view;
-mod edit_preview;
+pub(crate) mod edit_preview;
 mod find;
 mod lines;
 mod palette;

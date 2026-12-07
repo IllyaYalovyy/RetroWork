@@ -473,6 +473,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: PROJECT_REPLACEMENT,
+        proves: "Replace in Projects previews capture expansions, excludes a file and a match, skips a stale file, edits open and closed files, and undoes both from one menu item",
+        run: project_replacement,
+        native_only: true,
+    },
+    Scenario {
         name: "file-finder-live-changes",
         proves: "Find File follows files created, renamed, deleted and newly ignored by other programs, and drops a project's files when it closes",
         run: file_finder_live_changes,
@@ -6696,6 +6702,12 @@ fn file_finder_search_and_open(ui: &mut Ui<'_>) -> Outcome {
 pub const PROJECT_TEXT_SEARCH: &str = "project-text-search";
 /// Drops the shortcut after the search fixture projects are open.
 pub const DROPPED_PROJECT_SEARCH: &str = "dropped-project-search-shortcut";
+/// Native preview, confirmation and undo for project replacements.
+pub const PROJECT_REPLACEMENT: &str = "project-replacement";
+/// Drops the explicit replacement confirmation click.
+pub const DROPPED_PROJECT_REPLACEMENT: &str = "dropped-project-replacement-confirmation";
+/// Private marker used to pause replacement disk preflight.
+pub const REPLACE_CHECK_PAUSE: &str = "pause-replacement-check";
 /// Private marker used to pause a result batch before delivery.
 pub const SEARCH_PAUSE: &str = "pause-search";
 
@@ -6704,6 +6716,153 @@ const SEARCH_INCLUDE: &str = "doc.project-search.include";
 const SEARCH_EXCLUDE: &str = "doc.project-search.exclude";
 const SEARCH_START: &str = "doc.project-search.start";
 const SEARCH_SUMMARY: &str = "doc.project-search.summary";
+const REPLACE_TEXT: &str = "doc.project-replace.text";
+const REPLACE_PREVIEW: &str = "doc.project-replace.preview";
+const REPLACE_APPLY: &str = "doc.project-replace.apply";
+const REPLACE_CANCEL: &str = "doc.project-replace.cancel";
+const REPLACE_CLOSED: &str = "fixtures/finder-beta/replace-closed.txt";
+const REPLACE_EXCLUDED: &str = "fixtures/finder-beta/replace-excluded.txt";
+const REPLACE_OPEN: &str = "fixtures/finder-beta/replace-open.txt";
+const REPLACE_STALE: &str = "fixtures/finder-beta/replace-stale.txt";
+
+/// Opens the search and prepares a checked preview using real input.
+pub fn prepare_project_replacement(ui: &mut Ui<'_>) -> Outcome {
+    open_finder_projects(ui)?;
+    for (file, text) in [
+        (REPLACE_CLOSED, "old10\n"),
+        (REPLACE_EXCLUDED, "old20\n"),
+        (REPLACE_OPEN, "old30 old31\n"),
+        (REPLACE_STALE, "old40\n"),
+    ] {
+        ui.change_file(file, FileChange::Write(text))?;
+    }
+    ui.press("ctrl-alt-o")?;
+    ui.choose_file(Some(REPLACE_OPEN))?;
+    ui.expect_text_contains("doc.source", "old30 old31")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("draft old30 old31")?;
+
+    open_project_text_search(ui)?;
+    set_search_field(ui, SEARCH_QUERY, "(?<key>old)([0-9]+)")?;
+    ui.click("doc.project-search.regex")?;
+    set_search_field(ui, SEARCH_INCLUDE, "replace-*.txt")?;
+    ui.press("enter")?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "5 matches in 4 files")?;
+    choose(ui, "edit", "replace-in-projects")?;
+    ui.expect_focused(REPLACE_TEXT)?;
+    set_search_field(ui, REPLACE_TEXT, "$2-${key}")?;
+    ui.click(REPLACE_PREVIEW)?;
+    ui.expect_text_contains("doc.project-replace.match.5", "old30\" → \"30-old")?;
+    ui.expect_text_contains("doc.project-replace.match.6", "old31\" → \"31-old")?;
+    ui.expect_file(REPLACE_CLOSED, "old10\n")
+}
+
+/// Clicks confirmation and requires that the actual control received the input.
+pub fn confirm_project_replacement(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(REPLACE_APPLY)?;
+    ui.expect_trace(mark, &[("ui.activate", REPLACE_APPLY)])
+}
+
+/// Checks the negative control left the original file and review in place.
+pub fn expect_project_replacement_pending(ui: &mut Ui<'_>) -> Outcome {
+    ui.visible(REPLACE_APPLY)?;
+    ui.expect_file(REPLACE_CLOSED, "old10\n")
+}
+
+fn project_replacement(ui: &mut Ui<'_>) -> Outcome {
+    prepare_project_replacement(ui)?;
+    ui.checkpoint("preview")?;
+    let diff = "doc.project-replace.diff.replace-closed.txt";
+    for collapsed in [true, false] {
+        let header = ui.visible(diff)?.bounds;
+        ui.click_at(header.x - 15., header.center().1)?;
+        ui.expect_selected(diff, collapsed)?;
+    }
+    ui.click(REPLACE_CANCEL)?;
+    ui.expect_absent(REPLACE_APPLY)?;
+    ui.expect_focused(REPLACE_TEXT)?;
+    ui.expect_file(REPLACE_CLOSED, "old10\n")?;
+    ui.checkpoint("cancelled")?;
+
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-shift-h")?;
+    ui.expect_trace(mark, &[("ui.activate", "key.ctrl-shift-h")])?;
+    ui.expect_focused(REPLACE_TEXT)?;
+    ui.press("enter")?;
+    ui.expect_text_contains("doc.project-replace.match.5", "old30\" → \"30-old")?;
+    set_search_field(ui, SEARCH_INCLUDE, "replace-closed.txt")?;
+    ui.expect_absent(REPLACE_APPLY)?;
+    ui.expect_file(REPLACE_CLOSED, "old10\n")?;
+    ui.expect_file(REPLACE_OPEN, "old30 old31\n")?;
+    ui.checkpoint("scope-changed")?;
+    ui.click(REPLACE_PREVIEW)?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "1 match in 1 file")?;
+    ui.expect_text_contains("doc.project-replace.file.0", "replace-closed.txt")?;
+    ui.expect_absent("doc.project-replace.file.2")?;
+    set_search_field(ui, SEARCH_INCLUDE, "replace-*.txt")?;
+    ui.expect_absent(REPLACE_APPLY)?;
+    ui.click(REPLACE_PREVIEW)?;
+    ui.expect_selected("doc.project-replace.file.2", true)?;
+    ui.click("doc.project-replace.file.2")?;
+    ui.expect_selected("doc.project-replace.file.2", false)?;
+    ui.expect_selected("doc.project-replace.match.3", false)?;
+    ui.click("doc.project-replace.match.6")?;
+    ui.expect_selected("doc.project-replace.match.6", false)?;
+    ui.checkpoint("selected")?;
+
+    ui.change_file(REPLACE_STALE, FileChange::Write("external old99\n"))?;
+    confirm_project_replacement(ui)?;
+    ui.expect_text_contains(
+        SEARCH_SUMMARY,
+        "Applied project replacement in 2 files · 1 skipped",
+    )?;
+    ui.expect_text_contains("doc.project-replace.skipped.0", "replace-stale.txt")?;
+    ui.expect_file(REPLACE_CLOSED, "10-old\n")?;
+    ui.expect_file(REPLACE_EXCLUDED, "old20\n")?;
+    ui.expect_file(REPLACE_STALE, "external old99\n")?;
+    ui.expect_file(REPLACE_OPEN, "old30 old31\n")?;
+    ui.checkpoint("applied")?;
+    ui.press("ctrl-alt-o")?;
+    ui.choose_file(Some(REPLACE_OPEN))?;
+    ui.expect_text_contains("doc.source", "draft 30-old old31")?;
+    let (source_tab, _) = selected_document(ui, "projects.source")?;
+
+    let mark = ui.trace_mark()?;
+    choose(ui, "edit", "undo-project-replacement")?;
+    ui.expect_trace(
+        mark,
+        &[("command.executed", "finder.undo-project-replacement")],
+    )?;
+    ui.expect_text("status.message", "Undid project replacement in 2 files")?;
+    ui.expect_file(REPLACE_CLOSED, "old10\n")?;
+    ui.expect_text_contains("doc.source", "draft old30 old31")?;
+    ui.checkpoint("undone")?;
+
+    ui.press("ctrl-shift-h")?;
+    ui.expect_focused(REPLACE_TEXT)?;
+    set_search_field(ui, SEARCH_INCLUDE, "replace-open.txt")?;
+    ui.click(REPLACE_PREVIEW)?;
+    ui.expect_text_contains("doc.project-replace.match.1", "old30\" → \"30-old")?;
+    ui.change_file(REPLACE_OPEN, FileChange::Write("old30 old31\n"))?;
+    ui.change_file(REPLACE_CHECK_PAUSE, FileChange::Write("armed"))?;
+    confirm_project_replacement(ui)?;
+    ui.expect_file(REPLACE_CHECK_PAUSE, "checking")?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Applying project replacement")?;
+    ui.click("menu.view")?;
+    ui.expect_present("menu.view.toggle-left-dock")?;
+    ui.checkpoint("preflight-responsive")?;
+    ui.press("escape")?;
+    ui.expect_absent("menu.view.toggle-left-dock")?;
+    ui.change_file(REPLACE_CHECK_PAUSE, FileChange::Remove)?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "No changes to apply · 1 skipped")?;
+    ui.expect_text_contains("doc.project-replace.skipped.0", "replace-open.txt")?;
+    ui.expect_file(REPLACE_OPEN, "old30 old31\n")?;
+    ui.checkpoint("open-file-skipped")?;
+    ui.click(&source_tab)?;
+    ui.expect_text_contains("doc.source", "draft old30 old31")
+}
 
 fn project_text_search(ui: &mut Ui<'_>) -> Outcome {
     open_finder_projects(ui)?;
