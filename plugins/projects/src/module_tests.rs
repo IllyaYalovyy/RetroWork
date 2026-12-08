@@ -23,7 +23,7 @@ impl Runner {
         spec: &ProcessSpec,
         listing: Option<Listing>,
     ) -> Result<TaskHandle, String> {
-        self.spawn_with_artifact(spec, listing, None, None)
+        self.spawn_with_artifact(spec, listing, None, None, None)
     }
 
     pub(super) fn spawn_with_artifact(
@@ -32,6 +32,7 @@ impl Runner {
         mut listing: Option<Listing>,
         debug: Option<(ActionId, Scope)>,
         documentation: Option<Scope>,
+        mut coverage: Option<CoverageRead>,
     ) -> Result<TaskHandle, String> {
         let test_records =
             self.testing && listing.is_none() && self.provider.reports_test_executables();
@@ -78,6 +79,10 @@ impl Runner {
                     listed: listing.take().map(Listing::names),
                     artifact: std::mem::replace(&mut artifact, Ok(None)),
                     index: index.take(),
+                    coverage: coverage
+                        .take()
+                        .filter(|_| outcome.succeeded())
+                        .map(|read| read()),
                     outcome,
                     duration,
                 },

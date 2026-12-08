@@ -1,0 +1,17 @@
+version = 1
+name = "coverage-fixture"
+provider = "cargo"
+
+[[build]]
+name = "Instrumented"
+features = ["metrics/extended"]
+no-default-features = true
+
+[[run]]
+name = "Coverage integration"
+unit = "metrics"
+target = "test:exercise"
+arguments = ["measures_library", "--exact", "--nocapture"]
+build = "Instrumented"
+working-directory = "run-here"
+environment = { RETROWORK_COVERAGE_FIXTURE = "configured" }

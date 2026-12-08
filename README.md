@@ -40,8 +40,10 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 - For UI and performance tests: a Wayland session with `Xwayland` installed
   (each run starts a private nested X server), or `RETROWORK_E2E_DISPLAY`
   pointing at an X display with XTEST, such as Xvfb.
-- For the coverage gate: `rustup component add llvm-tools-preview` and
-  `cargo install cargo-llvm-cov --locked`.
+- For Test with Coverage and the development coverage gate, install
+  `cargo-llvm-cov` 0.9 with `cargo install cargo-llvm-cov --locked --version '^0.9'`
+  and add `llvm-tools-preview` with `rustup component add llvm-tools-preview`
+  for the Rust toolchain that runs the tests.
 
 `bash scripts/prereqs.sh build` reports exactly what is missing and installs nothing.
 
@@ -93,6 +95,16 @@ scripts and procedural macros. rust-analyzer can also run project code during
 analysis when enabled through the Rust project policy and confirmed for that
 workspace. The debugger handles one local session at a time. See
 [MVP support and limits](docs/status.md#rust-mvp-support).
+
+**Run > Test with Coverage** measures the selected Cargo workspace or
+package, or the active run configuration when one is selected. Open a file
+from the Coverage dock to see its measured lines in the gutter. Use
+**Next Uncovered Line** (Alt+Shift+F8) or **Previous Uncovered Line**
+(Alt+Shift+F7) in Run to navigate within that file. Lines without coverage
+instrumentation have no coverage mark. Editing a measured file marks the
+result stale for that file. **Run > Clear Coverage** removes the active
+project's report. Reports last for the open project session. Build Output
+shows failures and any missing-tool instructions.
 
 ## Git status and change review
 

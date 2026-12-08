@@ -314,6 +314,25 @@ impl ProjectWorkspace {
         self.launch_current(&action, launch, cx)
     }
 
+    pub(super) fn coverage_available(&self) -> Result<(), String> {
+        let (_, launch) = self.run_request()?;
+        self.available_on(&ActionId::COVERAGE, &launch.scope)
+    }
+
+    pub(super) fn test_with_coverage(
+        &self,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.reload(cx);
+        let (action, mut launch) = self.run_request().map_err(CommandError::Failed)?;
+        // A binary or example configuration's arguments belong to its program.
+        if action != ActionId::TEST {
+            launch.arguments.clear();
+            launch.base.clear();
+        }
+        self.launch_current(&ActionId::COVERAGE, launch, cx)
+    }
+
     fn debug_request(&self) -> Result<Launch, String> {
         let (action, mut launch) = self.run_request()?;
         if action != ActionId::RUN {
@@ -642,11 +661,21 @@ impl ProjectWorkspace {
         }
         spec.env.extend(requested.environment.clone());
         spec.env.extend(provider_environment);
+        let coverage = if *action == ActionId::COVERAGE {
+            Some(
+                provider
+                    .prepare_coverage(project, &request, &mut spec)
+                    .map_err(CommandError::failed)?,
+            )
+        } else {
+            None
+        };
         Ok(PreparedAction {
             spec,
             warning: configured.error.clone(),
             debug_environment,
             manifest_edit: None,
+            coverage,
         })
     }
 
@@ -664,6 +693,7 @@ impl ProjectWorkspace {
             warning,
             debug_environment,
             manifest_edit,
+            coverage,
         } = prepared;
         let RequestedAction {
             project,
@@ -729,6 +759,7 @@ impl ProjectWorkspace {
                     .provider
                     .produces_documentation(action)
                     .then(|| launch.scope.clone()),
+                coverage,
             )
             .map_err(|reason| {
                 self.record_build_failure(action, launch, reason.clone());
@@ -742,6 +773,18 @@ impl ProjectWorkspace {
             let mut state = self.state.borrow_mut();
             let session = &mut state.active;
             session.generation = generation;
+            if *action == ActionId::COVERAGE {
+                let scope = match &launch.scope {
+                    Scope::Project => format!("Workspace {}", project.name),
+                    Scope::Unit(_) => format!("Package {target}"),
+                    Scope::Target { unit, .. } => format!("{unit} · {target}"),
+                };
+                let scope = match &launch.run {
+                    Some(run) => format!("Run configuration {} · {scope}", run.name),
+                    None => scope,
+                };
+                session.measuring = Some(coverage::Measuring::new(scope));
+            }
             session.output.clear();
             session.documentation_index = None;
             for line in session.tool_commands.values() {
@@ -897,6 +940,7 @@ impl ProjectWorkspace {
                 listed,
                 artifact,
                 index,
+                coverage,
             } => {
                 let Some(mut running) = session.task.take() else {
                     return;
@@ -941,6 +985,36 @@ impl ProjectWorkspace {
                 }
                 if let Some(run) = tests {
                     run.finish(outcome.clone());
+                }
+                if running.stopped && running.action.id == ActionId::COVERAGE.as_str() {
+                    outcome = TaskOutcome::Cancelled;
+                }
+                if let Some(measuring) = session.measuring.take()
+                    && outcome.succeeded()
+                {
+                    match coverage
+                        .unwrap_or_else(|| Err("Coverage report was not delivered".into()))
+                    {
+                        Ok(report) => {
+                            let root = &session
+                                .current
+                                .as_ref()
+                                .expect("coverage has a project")
+                                .project
+                                .root;
+                            session.coverage = Some(measuring.complete(generation, report, root));
+                            cx.shell
+                                .trace_mut()
+                                .record("coverage.published", &running.target);
+                            if is_active {
+                                cx.shell.show_view(ViewId::literal(coverage::VIEW));
+                            }
+                        }
+                        Err(reason) => {
+                            session.output.push(reason, Tone::Error);
+                            outcome = TaskOutcome::Exited(1);
+                        }
+                    }
                 }
                 let result = TaskResult {
                     action: running.action,
@@ -1182,6 +1256,7 @@ pub(super) struct PreparedAction {
     warning: Option<String>,
     debug_environment: Option<BTreeMap<String, String>>,
     manifest_edit: Option<Arc<()>>,
+    coverage: Option<CoverageRead>,
 }
 
 impl PreparedAction {
@@ -1192,6 +1267,7 @@ impl PreparedAction {
             warning: None,
             debug_environment: None,
             manifest_edit: Some(lease),
+            coverage: None,
         }
     }
 }

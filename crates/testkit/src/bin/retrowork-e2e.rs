@@ -739,6 +739,11 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::TEST_COVERAGE => {
+            let workspace = directory.join("fixtures/coverage");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::EXTERNAL_TERMINAL => {
             scenarios::seed_terminal(directory, true)?;
             let workspace = directory.join("terminal-project");
@@ -2545,6 +2550,11 @@ fn run_negative_controls(
 ) -> Vec<ControlReport> {
     let controls = [
         (
+            scenarios::DROPPED_COVERAGE,
+            Fault::DropPointer,
+            scenarios::TEST_COVERAGE,
+        ),
+        (
             scenarios::DROPPED_CARGO_CHECK,
             Fault::DropPointer,
             scenarios::CARGO_ACTIONS,
@@ -2853,6 +2863,9 @@ fn run_negative_controls(
                 if scenario == scenarios::CARGO_ACTIONS {
                     scenarios::prepare_cargo_check(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::TEST_COVERAGE {
+                    scenarios::prepare_coverage(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::CARGO_CREATION {
                     scenarios::prepare_cargo_creation(&mut Ui::new(&mut app))?;
                 }
@@ -2884,6 +2897,7 @@ fn run_negative_controls(
                     match (scenario, main) {
                         (scenarios::DEBUG_TEST_ATTACH, _) => scenarios::attach_selected_process(&mut ui),
                         (scenarios::CARGO_ACTIONS, _) => scenarios::choose_cargo_check(&mut ui),
+                        (scenarios::TEST_COVERAGE, _) => scenarios::choose_coverage(&mut ui),
                         (scenarios::CARGO_DEPENDENCY_CHANGES, _) => {
                             scenarios::confirm_dependency_change(&mut ui)
                         }
@@ -2965,7 +2979,7 @@ fn run_negative_controls(
                 if name == scenarios::DROPPED_PROJECT_REPLACEMENT && outcome.is_err() {
                     scenarios::expect_project_replacement_pending(&mut Ui::new(&mut app))?;
                 }
-                if matches!(name, scenarios::DROPPED_DEPENDENCY_CONFIRM | scenarios::DROPPED_CARGO_CHECK)
+                if matches!(name, scenarios::DROPPED_DEPENDENCY_CONFIRM | scenarios::DROPPED_CARGO_CHECK | scenarios::DROPPED_COVERAGE)
                     && outcome.is_err()
                 {
                     Ui::new(&mut app).expect_no_trace(0, "task.started")?;
@@ -2982,6 +2996,7 @@ fn run_negative_controls(
                     let expected = match name {
                         scenarios::DROPPED_ATTACH => "trace has no `ui.key_down enter`",
                         scenarios::DROPPED_CARGO_CHECK => "trace has no `ui.activate menu.run.cargo.check`",
+                        scenarios::DROPPED_COVERAGE => "trace has no `ui.activate menu.run.cargo.coverage`",
                         scenarios::DROPPED_DEPENDENCY_CONFIRM => {
                             "trace has no `dialog.closed dependency-command.confirm`"
                         }

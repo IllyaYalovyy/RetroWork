@@ -1,0 +1,391 @@
+//! Reads the line information produced by cargo-llvm-cov's LLVM JSON export.
+
+use std::{
+    fs::File,
+    io::{BufReader, Read},
+    path::{Path, PathBuf},
+};
+
+use retrowork_platform::{MAX_GUTTER_SNAPSHOT_MARKS, task::ProcessSpec};
+use retrowork_projects::{
+    CoverageCounts, CoverageFile, CoverageRead, CoverageReport, Project, Request,
+};
+use serde::Deserialize;
+
+use crate::CargoSettings;
+
+const MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_REPORT_LINES: usize = 500_000;
+const MAX_FILES: usize = 10_000;
+
+/// Settings which could replace the report, change its labelled scope, or
+/// allow publication even though the tests failed belong to the IDE.
+pub(super) fn check_options(arguments: &[String]) -> Result<(), String> {
+    let reserved = [
+        "--all",
+        "--workspace",
+        "--manifest-path",
+        "--package",
+        "--exclude",
+        "--exclude-from-test",
+        "--exclude-from-report",
+        "--dep-coverage",
+        "--lib",
+        "--bin",
+        "--bins",
+        "--example",
+        "--examples",
+        "--test",
+        "--tests",
+        "--bench",
+        "--benches",
+        "--all-targets",
+        "--doc",
+        "--json",
+        "--lcov",
+        "--cobertura",
+        "--codecov",
+        "--text",
+        "--html",
+        "--open",
+        "--output-path",
+        "--output-dir",
+        "--summary-only",
+        "--no-report",
+        "--no-run",
+        "--no-clean",
+        "--ignore-run-fail",
+        "--skip-functions",
+        "--remap-path-prefix",
+    ];
+    for argument in arguments {
+        let option = argument.split('=').next().unwrap_or_default();
+        let short_selector = option
+            .strip_prefix('-')
+            .filter(|flags| !flags.starts_with('-'))
+            .is_some_and(|flags| {
+                matches!(
+                    flags.chars().find(|flag| "mpFjZ".contains(*flag)),
+                    Some('m' | 'p')
+                )
+            });
+        if reserved.contains(&option) || short_selector {
+            return Err(format!(
+                "Remove {option} from extra Cargo arguments for Test with Coverage"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn install_hint(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.starts_with("error: no such command: `llvm-cov`") {
+        Some("cargo-llvm-cov is missing. Run `cargo install cargo-llvm-cov --locked --version '^0.9'`.".into())
+    } else if line.starts_with("error: failed to find llvm-tools-preview") {
+        if line.contains("rustup component add") {
+            Some(line.to_owned())
+        } else {
+            Some(format!(
+                "{line}. For a rustup toolchain, run `rustup component add llvm-tools-preview`."
+            ))
+        }
+    } else {
+        None
+    }
+}
+
+pub(super) fn prepare(
+    project: &Project,
+    request: &Request<'_>,
+    spec: &mut ProcessSpec,
+) -> Result<CoverageRead, String> {
+    let settings = request
+        .build
+        .map(CargoSettings::of)
+        .transpose()?
+        .unwrap_or_default();
+    let mut features = vec![if settings.no_default_features {
+        "no default features"
+    } else {
+        "default features enabled"
+    }];
+    if settings.all_features {
+        features.push("all features");
+    }
+    features.extend(settings.features.iter().map(String::as_str));
+    let features = features.join(", ");
+    let private = tempfile::Builder::new()
+        .prefix("retrowork-coverage-")
+        .tempdir()
+        .map_err(|error| format!("Cannot create a private coverage report directory: {error}"))?;
+    let path = private.path().join("coverage.json");
+    let output = path
+        .to_str()
+        .ok_or("Coverage report path is not UTF-8")?
+        .to_owned();
+    // The pinned invocation can have a rustup and env prefix before Cargo.
+    let position = spec
+        .args
+        .iter()
+        .position(|argument| argument == "--json")
+        .ok_or("Coverage invocation is missing its JSON output option")?;
+    spec.args
+        .splice(position..position, ["--output-path".into(), output]);
+    let root = project.root.clone();
+    Ok(Box::new(move || {
+        let _private = private;
+        let file =
+            File::open(path).map_err(|error| format!("Cannot open coverage report: {error}"))?;
+        let size = file
+            .metadata()
+            .map_err(|error| format!("Cannot inspect coverage report: {error}"))?
+            .len();
+        if size > MAX_REPORT_BYTES {
+            return Err("Coverage report exceeds 64 MiB".into());
+        }
+        read(
+            BufReader::new(file.take(MAX_REPORT_BYTES + 1)),
+            &root,
+            features,
+        )
+    }))
+}
+
+#[derive(Deserialize)]
+struct Export {
+    #[serde(rename = "type")]
+    kind: String,
+    version: String,
+    data: Vec<ExportData>,
+}
+
+#[derive(Deserialize)]
+struct ExportData {
+    files: Vec<ExportFile>,
+    totals: Summary,
+}
+
+#[derive(Deserialize)]
+struct ExportFile {
+    filename: PathBuf,
+    segments: Vec<Segment>,
+    summary: Summary,
+}
+
+#[derive(Deserialize)]
+struct Summary {
+    lines: CoverageCounts,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+struct Segment(usize, usize, u64, bool, bool, bool);
+
+impl Segment {
+    fn starts_region(self) -> bool {
+        self.3 && self.4 && !self.5
+    }
+}
+
+fn read(input: impl Read, root: &Path, features: String) -> Result<CoverageReport, String> {
+    let export: Export = serde_json::from_reader(input)
+        .map_err(|error| format!("Cannot read coverage JSON: {error}"))?;
+    let supported_version =
+        semver::Version::parse(&export.version).is_ok_and(|version| matches!(version.major, 2 | 3));
+    if export.kind != "llvm.coverage.json.export" || !supported_version {
+        return Err(format!(
+            "Unsupported coverage export version {}",
+            export.version
+        ));
+    }
+    let [data]: [ExportData; 1] = export
+        .data
+        .try_into()
+        .map_err(|_| "Expected one LLVM coverage export")?;
+    if data.files.len() > MAX_FILES {
+        return Err("Coverage report exceeds 10,000 files".into());
+    }
+    let mut files = Vec::with_capacity(data.files.len());
+    let mut remaining = MAX_REPORT_LINES;
+    for file in data.files {
+        if file.filename.as_os_str().is_empty() {
+            return Err("Coverage report contains an empty source path".into());
+        }
+        let path = root.join(file.filename);
+        let path = path.canonicalize().unwrap_or(path);
+        let lines = measured_lines(&file.segments, remaining.min(MAX_GUTTER_SNAPSHOT_MARKS))?;
+        remaining -= lines.len();
+        files.push(CoverageFile {
+            path,
+            lines,
+            counts: file.summary.lines,
+        });
+    }
+    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    if files.windows(2).any(|pair| pair[0].path == pair[1].path) {
+        return Err("Coverage report contains duplicate source paths".into());
+    }
+    Ok(CoverageReport {
+        features,
+        files,
+        totals: data.totals.lines,
+    })
+}
+
+/// The export records ordered transitions between counted and skipped regions.
+/// A line can inherit a count from a preceding line or begin a counted region.
+/// A region entry on the same line can cover it even when another entry did not run.
+fn measured_lines(segments: &[Segment], limit: usize) -> Result<Vec<(usize, bool)>, String> {
+    if segments.iter().any(|segment| segment.0 == 0)
+        || segments
+            .windows(2)
+            .any(|pair| (pair[0].0, pair[0].1) > (pair[1].0, pair[1].1))
+    {
+        return Err("Coverage report contains unordered or invalid source positions".into());
+    }
+    let mut measured = Vec::new();
+    let mut previous: Option<Segment> = None;
+    for row in segments.chunk_by(|left, right| left.0 == right.0) {
+        let first = row[0];
+        if let Some(previous) = previous.filter(|segment| segment.3) {
+            append(
+                &mut measured,
+                previous.0 + 1..first.0,
+                previous.2 > 0,
+                limit,
+            )?;
+        }
+        let starts_skipped = !first.3 && first.4;
+        let inherits_count = previous.is_some_and(|segment| segment.3) && !starts_skipped;
+        if inherits_count || row.iter().any(|segment| segment.3 && segment.4) {
+            let covered = previous.is_some_and(|segment| segment.2 > 0)
+                || row
+                    .iter()
+                    .any(|segment| segment.starts_region() && segment.2 > 0);
+            append(&mut measured, std::iter::once(first.0), covered, limit)?;
+        }
+        previous = row.last().copied();
+    }
+    Ok(measured)
+}
+
+fn append(
+    measured: &mut Vec<(usize, bool)>,
+    lines: impl ExactSizeIterator<Item = usize>,
+    covered: bool,
+    limit: usize,
+) -> Result<(), String> {
+    if lines.len() > limit - measured.len() {
+        return Err("Coverage report exceeds the supported number of measured lines".into());
+    }
+    measured.extend(lines.map(|line| (line, covered)));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_json_distinguishes_counted_regions_and_skipped_lines() {
+        let root = Path::new("/example/workspace");
+        let export = br#"{
+            "type":"llvm.coverage.json.export","version":"3.1.0","data":[{"files":[
+                {"filename":"src/lib.rs","summary":{"lines":{"count":7,"covered":4}},"segments":[
+                    [2,1,1,true,true,false],
+                    [4,1,0,false,true,false],
+                    [5,1,0,true,true,false],
+                    [6,4,1,true,true,false],
+                    [6,8,0,true,false,false],
+                    [8,2,0,false,false,false]
+                ]},
+                {"filename":"src/unused.rs","summary":{"lines":{"count":0,"covered":0}},"segments":[]}
+            ],"totals":{"lines":{"count":8,"covered":5}}}]
+        }"#;
+        let report = read(&export[..], root, "defaults".into()).unwrap();
+        assert_eq!(report.features, "defaults");
+        assert_eq!(report.files[0].path, root.join("src/lib.rs"));
+        assert_eq!(
+            report.files[0].counts,
+            CoverageCounts {
+                count: 7,
+                covered: 4
+            }
+        );
+        assert_eq!(
+            report.totals,
+            CoverageCounts {
+                count: 8,
+                covered: 5
+            }
+        );
+        assert_eq!(
+            report.files[0].lines,
+            [
+                (2, true),
+                (3, true),
+                (5, false),
+                (6, true),
+                (7, false),
+                (8, false)
+            ]
+        );
+        assert!(report.files[1].lines.is_empty());
+    }
+
+    #[test]
+    fn invalid_or_excessive_regions_do_not_produce_a_partial_report() {
+        assert!(read(&b"{\"version\":"[..], Path::new("/"), String::new()).is_err());
+        assert!(measured_lines(&[Segment(0, 1, 1, true, true, false)], 1).is_err());
+        assert!(
+            measured_lines(
+                &[
+                    Segment(3, 1, 1, true, true, false),
+                    Segment(2, 1, 0, false, false, false)
+                ],
+                10,
+            )
+            .is_err()
+        );
+        assert!(
+            measured_lines(
+                &[
+                    Segment(1, 1, 1, true, true, false),
+                    Segment(usize::MAX, 1, 0, false, false, false)
+                ],
+                10,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn coverage_options_cannot_bypass_test_exit_or_replace_report_and_scope() {
+        for option in [
+            "--ignore-run-fail",
+            "--output-path=other.json",
+            "--no-clean",
+            "-qpmetrics",
+            "-m",
+            "-qm../other/Cargo.toml",
+            "--manifest-path=../other/Cargo.toml",
+        ] {
+            assert!(check_options(&[option.into()]).is_err());
+        }
+        assert!(check_options(&["--offline".into(), "-j2".into()]).is_ok());
+    }
+
+    #[test]
+    fn missing_tools_name_the_exact_install_actions() {
+        let hint = install_hint("error: no such command: `llvm-cov`").unwrap();
+        assert!(hint.contains("cargo install cargo-llvm-cov --locked --version '^0.9'"));
+        let pinned = "error: failed to find llvm-tools-preview, please install it with `rustup component add llvm-tools-preview --toolchain stable-x86_64-unknown-linux-gnu`";
+        assert_eq!(install_hint(pinned).as_deref(), Some(pinned));
+        assert!(
+            install_hint("error: failed to find llvm-tools-preview")
+                .unwrap()
+                .contains("rustup component add llvm-tools-preview")
+        );
+        assert_eq!(install_hint("error: could not compile the tests"), None);
+    }
+}

@@ -62,7 +62,11 @@ struct HeldScan {
 
 impl ProjectProvider for Isolated {
     fn actions(&self) -> &'static [retrowork_projects::ActionDefinition] {
-        retrowork_projects::STANDARD_ACTIONS
+        if self.1.coverage_export.is_some() {
+            self.0.actions()
+        } else {
+            retrowork_projects::STANDARD_ACTIONS
+        }
     }
     fn id(&self) -> &'static str {
         self.0.id()
@@ -142,6 +146,38 @@ impl ProjectProvider for Isolated {
     fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String> {
         self.0.plan(project, request).map(isolate)
     }
+    fn reads_sources(&self, action: &ActionId) -> bool {
+        *action == ActionId::COVERAGE
+    }
+    fn prepare_coverage(
+        &self,
+        project: &Project,
+        request: &Request<'_>,
+        spec: &mut ProcessSpec,
+    ) -> Result<retrowork_projects::CoverageRead, String> {
+        let report = self.0.prepare_coverage(project, request, spec)?;
+        let output = spec
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--output-path")
+            .ok_or("Coverage output path missing")?[1]
+            .clone();
+        let export = self
+            .1
+            .coverage_export
+            .as_ref()
+            .ok_or("Coverage fixture missing")?;
+        *spec = ProcessSpec::new("sh", &spec.cwd).args([
+            "-c",
+            r#"while test -f "$1.hold"; do sleep 0.02; done; cp -- "$1" "$2""#,
+            "coverage-fixture",
+            export
+                .to_str()
+                .ok_or("Coverage fixture path is not UTF-8")?,
+            &output,
+        ]);
+        Ok(report)
+    }
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
         self.0.interpret(project, line)
     }
@@ -186,6 +222,7 @@ struct IsolatedCargo {
     discovery_calls: Option<Arc<AtomicUsize>>,
     held_scan: Option<Arc<HeldScan>>,
     cargo_home: Option<String>,
+    coverage_export: Option<PathBuf>,
 }
 
 impl Module for IsolatedCargo {
@@ -3108,4 +3145,124 @@ fn build_offers_the_corrected_manifest_when_discovery_on_disk_would_fail() {
     );
     assert!(task_started_after(&platform, mark));
     assert_eq!(fs::read_to_string(manifest).unwrap(), valid);
+}
+
+#[test]
+fn llvm_export_publishes_its_totals_and_stales_an_external_source_edited_in_flight() {
+    use retrowork_platform::document_session::SourceEvent;
+
+    const RUN: &str = "projects.action.cargo.coverage";
+    let (scratch, root) = fixture("coverage");
+    let export = scratch.path().join("report.json");
+    let hold = scratch.path().join("report.json.hold");
+    let source = scratch.path().join("outside.rs");
+    let text = "// source\n".repeat(17);
+    fs::write(&source, &text).unwrap();
+    let alias = root.join("metrics/src/lib.rs");
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&source, &alias).unwrap();
+
+    // These segments include a first region with column zero and three
+    // uncovered lines. The source path is relative to the workspace.
+    let counters = serde_json::json!({ "count": 11, "covered": 8 });
+    let mut json = serde_json::json!({
+        "type": "llvm.coverage.json.export", "version": "2.0.1",
+        "data": [{
+            "files": [{
+                "filename": "metrics/src/lib.rs",
+                "segments": [
+                    [1,0,1,true,true,false], [1,1,0,false,false,false],
+                    [3,1,1,true,true,false], [5,2,0,false,false,false],
+                    [7,1,0,true,true,false], [8,13,0,true,true,false],
+                    [8,14,0,false,false,false], [9,1,0,true,true,false],
+                    [9,2,0,false,false,false], [14,5,1,true,true,false],
+                    [14,12,0,false,false,false], [15,5,1,true,true,false],
+                    [17,6,0,false,false,false]
+                ],
+                "summary": { "lines": counters }
+            }],
+            "totals": { "lines": counters }
+        }]
+    });
+    fs::write(&export, json.to_string()).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(IsolatedCargo {
+            coverage_export: Some(export.clone()),
+            ..IsolatedCargo::default()
+        })
+        .build();
+    open_project(&mut platform, &root);
+    let session = source_session(&mut platform, &alias);
+    let target = ViewTarget::Document(platform.shell().active_document().unwrap().id);
+    let coverage = |platform: &Platform| {
+        let Some(ViewContent::ComponentTable(table)) =
+            platform.view_content(&ViewId::literal("projects.coverage"))
+        else {
+            panic!("coverage report was not published");
+        };
+        table
+    };
+    run_action(&mut platform, RUN, None);
+    assert_eq!(coverage(&platform).rows[0].cells[2], "8 / 11");
+    assert_eq!(session.gutter_marks().len(), 11);
+    assert_eq!(session.gutter_marks()[0].mark.line, 1);
+
+    // LLVM counts overlapping locations independently of the gutter. Use
+    // distinct file and export counts so mixing either with the other fails.
+    json["data"][0]["files"][0]["summary"]["lines"] =
+        serde_json::json!({ "count": 12, "covered": 9 });
+    json["data"][0]["totals"]["lines"] = serde_json::json!({ "count": 13, "covered": 10 });
+    fs::write(&export, json.to_string()).unwrap();
+    fs::write(&hold, "").unwrap();
+    let mark = platform.shell().trace().last_seq();
+    platform.execute(&CommandId::literal(RUN), None).unwrap();
+    settle(
+        &mut platform,
+        "coverage starts",
+        Duration::from_secs(15),
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "task.started")
+        },
+    );
+    for contents in [format!("{text}// edit\n"), text] {
+        platform
+            .view_event(&target, SourceEvent::Edited(contents.into()).into())
+            .unwrap();
+    }
+    fs::remove_file(&hold).unwrap();
+    settle(
+        &mut platform,
+        "coverage is published",
+        Duration::from_secs(15),
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "coverage.published")
+        },
+    );
+    let table = coverage(&platform);
+    assert_eq!(table.rows[0].cells[1..], ["75.0%", "9 / 12", "Stale"]);
+    assert!(
+        table.summary.contains("76.9% (10 / 13 lines)"),
+        "{}",
+        table.summary
+    );
+    assert!(session.gutter_marks().is_empty());
+
+    run_action(&mut platform, RUN, None);
+    assert_eq!(
+        coverage(&platform).rows[0].cells[1..],
+        ["75.0%", "9 / 12", ""]
+    );
+    assert_eq!(session.gutter_marks().len(), 11);
 }

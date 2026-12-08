@@ -82,7 +82,9 @@ pub use contribution::{
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, ToolbarItem, ViewLocation,
     ViewSpec,
 };
-pub use gutter::{GutterClick, GutterMark, MAX_GUTTER_MARKS, PlacedGutterMark};
+pub use gutter::{
+    GutterClick, GutterMark, MAX_GUTTER_MARKS, MAX_GUTTER_SNAPSHOT_MARKS, PlacedGutterMark,
+};
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};
 pub use line_edit::{LineCommand, LineEdit, TextChange};

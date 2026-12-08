@@ -1051,7 +1051,9 @@ fn report_blocked(error: CommandError, cx: &mut CommandContext<'_>) {
 }
 
 impl DocumentObserver for ProjectWorkspace {
-    fn documents_changed(&self, _: &Shell) {}
+    fn update_documents(&self, cx: &mut CommandContext<'_>) {
+        self.update_coverage(cx);
+    }
 
     fn document_save_finished(
         &self,

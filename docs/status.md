@@ -24,6 +24,7 @@ native workbench views still need to be compiled into the application.
 |---|---|
 | Create, import and edit | Create Cargo binaries, libraries and workspace packages. Import existing Cargo workspaces. Find project files by name or path, navigate across workspace crates, use completion with auto-import, extract from a selection, preview and undo rename across files, and format via rustfmt. Analysis depends on the selected toolchain, configuration and rust-analyzer capabilities. |
 | Build, run and test | Cargo builds and runs selected targets with named build and run configurations. The IDE can save dirty source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
+| Test coverage | Run > Test with Coverage instruments and tests the selected Cargo workspace, package or target. An active named run configuration supplies its target and settings. The Coverage dock shows the latest completed report with its scope, feature options, UTC completion time, line counts and per-file percentages. Select a file to open it with coverage marks. Next and Previous Uncovered Line wrap within the active source. Uninstrumented lines have no coverage mark. Editor changes mark the file stale and remove its marks until another successful run. Clear Coverage removes the report from the open project. Failed or stopped runs leave any last completed report in place. |
 | External terminal | Open a Linux terminal from the Project menu, palette, shortcut or Projects tree. The shell starts in the selected directory or project root with the Cargo workspace's toolchain, and survives project and IDE closure. User settings override discovery. Launchers that delegate to a server can report only the handoff. |
 | Check, Clippy, Clean and Build Documentation | The Run and Projects context menus and keyboard shortcuts launch the selected Cargo scope in the shared task runner with Stop and visible commands. Check and Clippy diagnostics open their source from Problems and Clippy includes lint names. Check, Clippy and Doc use Cargo's default members at the workspace root. A target Clean applies to the owning package across profiles. Doc builds HTML for libraries, binaries and examples without dependency docs. A successful Doc offers to open the first reported index through the desktop handler until the next task starts for that project. |
 | Debug | Launch a local Cargo binary, example or single Rust test. Attach to a process under the current Linux user with GDB and detach without terminating it. One local session is supported at a time. Remote debugging is outside the MVP. |
@@ -43,6 +44,15 @@ The native debugger exercises GDB's DAP adapter on Linux. CodeLLDB 1.12.1
 is a configured stdio alternative. Other platforms and versions require
 their own evidence. The [scope](scope-of-work.md#after-the-rust-mvp) lists
 work beyond the MVP.
+
+Coverage requires cargo-llvm-cov 0.9 and LLVM tools for the selected Rust
+toolchain. Build Output shows installation commands for missing tools. The
+report covers the exported, instrumented source lines. Feature-gated code
+that was omitted from the build and files absent from the tool's export
+have no measurements. Standard coverage uses Cargo's supported test
+targets. Doctest coverage requires separate nightly tool support. Results
+are kept in memory, and edits made outside the editor while a file is
+closed may require a new measurement.
 
 ## Current behavior
 

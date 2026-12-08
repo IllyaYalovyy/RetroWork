@@ -58,13 +58,21 @@ impl ProjectRegistry {
                     .map_err(|error| ActivationError::new(error.to_string()))?;
                 cx.register_command(
                     CommandDefinition::new(command.clone(), definition.title, move |cx| {
-                        workspace.start(&action, cx)
+                        if action == ActionId::COVERAGE {
+                            workspace.test_with_coverage(cx)
+                        } else {
+                            workspace.start(&action, cx)
+                        }
                     })
                     .available_when(move |_, services, _| {
-                        services
+                        let workspace = services
                             .get::<ProjectWorkspace>()
-                            .ok_or("project service unavailable")?
-                            .action_available(&available)
+                            .ok_or("project service unavailable")?;
+                        if available == ActionId::COVERAGE {
+                            workspace.coverage_available()
+                        } else {
+                            workspace.action_available(&available)
+                        }
                     }),
                 )?;
                 cx.menu_item(

@@ -38,6 +38,7 @@ pub mod config;
 mod configuration_view;
 pub mod configurations;
 mod configured;
+mod coverage;
 mod dependencies;
 mod discovery;
 mod git;
@@ -54,6 +55,7 @@ mod terminal;
 mod testing;
 mod views;
 pub use configurations::RunConfiguration;
+pub use coverage::{CoverageCounts, CoverageFile, CoverageRead, CoverageReport};
 pub use dependencies::DependencyPackage;
 pub use health::ProjectIssue;
 pub use registry::ProjectRegistry;
@@ -269,6 +271,8 @@ struct Session {
     task: Option<RunningTask>,
     last: Option<TaskResult>,
     documentation_index: Option<PathBuf>,
+    coverage: Option<coverage::Completed>,
+    measuring: Option<coverage::Measuring>,
     build_failure: Option<(actions::Launch, String)>,
     paths: discovery::ProjectPaths,
     /// Displaced manifest revisions that a retry must leave alone.
@@ -350,6 +354,8 @@ impl Default for Session {
             task: None,
             last: None,
             documentation_index: None,
+            coverage: None,
+            measuring: None,
             build_failure: None,
             paths: discovery::ProjectPaths::default(),
             former_manifest_tabs: BTreeMap::new(),
@@ -399,6 +405,7 @@ pub struct ProjectWorkspace {
     observers: retrowork_platform::Registry<ConfigurationObserver>,
     refresh_observers: retrowork_platform::Registry<RefreshObserver>,
     health: retrowork_platform::Registry<health::IssueProvider>,
+    coverage_editor: RefCell<coverage::Editor>,
 }
 
 type RefreshObserver = Rc<dyn Fn(&Path, &BTreeSet<PathBuf>, &mut CommandContext<'_>)>;
@@ -446,6 +453,7 @@ impl ProjectWorkspace {
             preparing: RefCell::default(),
             argument_writer: RefCell::default(),
             terminal_launches: Arc::default(),
+            coverage_editor: RefCell::default(),
         }
     }
 
@@ -938,6 +946,7 @@ enum Update {
         listed: Option<Result<Vec<String>, String>>,
         artifact: Result<Option<PathBuf>, String>,
         index: Option<PathBuf>,
+        coverage: Option<Result<CoverageReport, String>>,
     },
 }
 
@@ -1179,6 +1188,7 @@ impl Module for ProjectsModule {
         )?;
 
         cx.menu(MenuId::literal(MENU_RUN), "Run", 160)?;
+        coverage::contribute(cx, &workspace)?;
         let open_docs = CommandId::literal("projects.open-generated-documentation");
         let generated = workspace.clone();
         let title = "Open Generated Documentation";

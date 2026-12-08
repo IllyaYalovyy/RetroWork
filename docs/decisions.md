@@ -1,5 +1,24 @@
 # Decisions
 
+## Cargo test coverage
+
+Use the installed cargo-llvm-cov 0.9 and the selected Rust toolchain's
+LLVM tools. The subcommand runs the instrumented tests, merges profiles
+and exports LLVM JSON. Cargo test's existing JSON describes compilation
+and artifacts. The coverage export also includes the source counters
+needed to distinguish covered, uncovered and unmeasured lines.
+Reuse serde_json for the export and tempfile for private report ownership.
+The plugin projects the tool's source counters onto lines and does not
+instrument code, merge profiles, or parse LCOV.
+
+Reuse the Projects task runner, editor gutter and XTEST harness. The
+ordinary gutter marks track edits and have a small shared limit.
+Coverage uses a revision-bound snapshot to display a whole measured
+source and invalidates it on text changes. Projects uses Chrono, already
+in the locked dependency graph, to format the report completion time in
+UTC. The standard library supplies the clock value and Chrono supplies
+the calendar formatting.
+
 ## External terminals
 
 Use Rust's standard process API, the desktop's `xdg-terminal-exec` when

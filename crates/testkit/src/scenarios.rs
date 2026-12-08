@@ -14,6 +14,7 @@ use retrowork_workbench::semantics::{Rect, UiSnapshot};
 use crate::driver::{FileChange, Outcome, Ui};
 
 mod cargo_actions;
+mod coverage;
 mod debug;
 mod dependencies;
 mod dependency_changes;
@@ -24,6 +25,7 @@ mod terminal;
 pub use cargo_actions::{
     CARGO_ACTIONS, DROPPED_CARGO_CHECK, choose_cargo_check, prepare_cargo_check,
 };
+pub use coverage::{DROPPED_COVERAGE, TEST_COVERAGE, choose_coverage, prepare_coverage};
 pub use debug::{
     attach_selected_process, click_debug_caller, prepare_attach_process, prepare_debug,
     prepare_debug_frame, toggle_debug_breakpoint,
@@ -130,6 +132,12 @@ pub const DROPPED_ATTACH: &str = "dropped-attach-enter";
 
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: TEST_COVERAGE,
+        proves: "measures workspace, package and configured tests, opens measured source, navigates uncovered lines, marks edits stale, clears results and retries after cancellation and failure",
+        run: coverage::run,
+        native_only: true,
+    },
     Scenario {
         name: EXTERNAL_TERMINAL,
         proves: "opens shells from the Project menu, palette, shortcut and both tree contexts in the correct directory",

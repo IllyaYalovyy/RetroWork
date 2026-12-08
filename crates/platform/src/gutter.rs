@@ -1,6 +1,7 @@
 //! Plugin-owned marks for the editing session of an open source document.
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     hash::Hash,
     ops::Range,
@@ -15,6 +16,8 @@ use crate::{CommandContext, CommandError, DocumentId, ModuleId, Tone};
 
 /// The maximum number of marks, including hidden marks, in one editing session.
 pub const MAX_GUTTER_MARKS: usize = 256;
+/// Maximum revision-bound marks per plugin in a document.
+pub const MAX_GUTTER_SNAPSHOT_MARKS: usize = 100_000;
 const MAX_KIND_BYTES: usize = 64;
 const MAX_DESCRIPTION_BYTES: usize = 256;
 const MAX_DIFF_LINES: usize = 32_768;
@@ -60,7 +63,8 @@ pub(crate) type GutterHandler =
 #[derive(Debug, Default)]
 pub(crate) struct GutterMarks {
     owners: BTreeMap<ModuleId, Vec<Anchor>>,
-    visible: Rc<[PlacedGutterMark]>,
+    snapshots: BTreeMap<ModuleId, Vec<(GutterMark, Tone)>>,
+    visible: OnceCell<Rc<[PlacedGutterMark]>>,
     generation: u64,
     next_anchor: u64,
     history: VecDeque<Vec<TrackedEdit>>,
@@ -150,7 +154,7 @@ impl DeletedLine {
 
 impl GutterMarks {
     pub(crate) fn visible(&self) -> Rc<[PlacedGutterMark]> {
-        Rc::clone(&self.visible)
+        Rc::clone(self.visible.get_or_init(|| self.collect_visible()))
     }
 
     pub(crate) fn set(
@@ -215,6 +219,33 @@ impl GutterMarks {
         }
     }
 
+    pub(crate) fn set_snapshot(
+        &mut self,
+        owner: &ModuleId,
+        marks: Vec<(GutterMark, Tone)>,
+        lines: usize,
+    ) -> Result<(), CommandError> {
+        if marks.len() > MAX_GUTTER_SNAPSHOT_MARKS
+            || marks
+                .windows(2)
+                .any(|pair| pair[0].0.line >= pair[1].0.line)
+            || marks.iter().any(|(mark, _)| {
+                !(1..=lines).contains(&mark.line)
+                    || !(1..=MAX_KIND_BYTES).contains(&mark.kind.len())
+                    || !(1..=MAX_DESCRIPTION_BYTES).contains(&mark.description.len())
+            })
+        {
+            return Err(CommandError::failed("Invalid gutter snapshot"));
+        }
+        if marks.is_empty() {
+            self.snapshots.remove(owner);
+        } else {
+            self.snapshots.insert(owner.clone(), marks);
+        }
+        self.refresh();
+        Ok(())
+    }
+
     /// Installs a file snapshot and drops history from the discarded editor buffer.
     pub(crate) fn reload(&mut self, old: &Rope, new: &Rope) {
         self.clear_history();
@@ -225,6 +256,11 @@ impl GutterMarks {
         if self.owners.is_empty() {
             self.clear_history();
         }
+        // Publishers can update many anchors before the workbench reads them.
+        self.visible.take();
+    }
+
+    fn collect_visible(&self) -> Rc<[PlacedGutterMark]> {
         let mut visible: Vec<_> = self
             .owners
             .iter()
@@ -238,6 +274,13 @@ impl GutterMarks {
                         tone: anchor.tone,
                     })
             })
+            .chain(self.snapshots.iter().flat_map(|(owner, marks)| {
+                marks.iter().map(|(mark, tone)| PlacedGutterMark {
+                    owner: owner.clone(),
+                    mark: mark.clone(),
+                    tone: *tone,
+                })
+            }))
             .collect();
         visible.sort_by(|a, b| {
             (a.mark.line, &a.owner, &a.mark.kind, &a.mark.description).cmp(&(
@@ -247,9 +290,7 @@ impl GutterMarks {
                 &b.mark.description,
             ))
         });
-        if *self.visible != visible {
-            self.visible = visible.into();
-        }
+        visible.into()
     }
 
     /// Remaps anchors after a checked text change. A range from the editor
@@ -259,6 +300,10 @@ impl GutterMarks {
     }
 
     fn update(&mut self, old: &Rope, new: &Rope, edit: Option<(Range<usize>, usize)>, track: bool) {
+        if !self.snapshots.is_empty() {
+            self.snapshots.clear();
+            self.refresh();
+        }
         if self.owners.is_empty() {
             self.clear_history();
             return;
@@ -1561,5 +1606,71 @@ mod tests {
         marks.remap(&tail, &original, Some((0..0, 7)));
         assert_eq!(marks.saved_positions, 0);
         assert_eq!(marks.visible().len(), MAX_GUTTER_MARKS);
+    }
+
+    #[test]
+    fn revision_snapshots_and_anchored_marks_clear_independently() {
+        let owner = ModuleId::literal("test.gutter");
+        let mut marks = GutterMarks::default();
+        marks
+            .set(&owner, 1, 0, "bookmark", Some(("Bookmark", Tone::Normal)))
+            .unwrap();
+        let snapshot = || {
+            vec![(
+                GutterMark {
+                    line: 2,
+                    kind: "coverage".into(),
+                    description: "Covered".into(),
+                },
+                Tone::Info,
+            )]
+        };
+        assert!(marks.set_snapshot(&owner, snapshot(), 1).is_err());
+        marks.set_snapshot(&owner, snapshot(), 2).unwrap();
+        assert_eq!(marks.visible().len(), 2);
+        marks.clear_owner(&owner);
+        assert_eq!(marks.visible()[0].mark.kind, "coverage");
+        marks.set_snapshot(&owner, Vec::new(), 2).unwrap();
+        assert!(marks.visible().is_empty());
+        marks
+            .set(&owner, 1, 0, "bookmark", Some(("Bookmark", Tone::Normal)))
+            .unwrap();
+        marks.set_snapshot(&owner, snapshot(), 2).unwrap();
+        marks.remap(&Rope::from_str("a\nb"), &Rope::from_str("a\nc"), None);
+        assert_eq!(marks.visible().len(), 1);
+        assert_eq!(marks.visible()[0].mark.kind, "bookmark");
+    }
+
+    #[test]
+    fn anchor_batches_defer_combining_large_snapshots_until_read() {
+        let owner = ModuleId::literal("test.coverage");
+        let mut marks = GutterMarks::default();
+        let snapshot = (1..=10_000)
+            .map(|line| {
+                (
+                    GutterMark {
+                        line,
+                        kind: "coverage".into(),
+                        description: "Covered".into(),
+                    },
+                    Tone::Info,
+                )
+            })
+            .collect();
+        marks.set_snapshot(&owner, snapshot, 10_000).unwrap();
+        let before = marks.visible();
+        let git = ModuleId::literal("test.changes");
+        for line in 1..=MAX_GUTTER_MARKS {
+            marks
+                .set(&git, line, 0, "changed", Some(("Changed", Tone::Normal)))
+                .unwrap();
+            assert!(marks.visible.get().is_none());
+        }
+        let after = marks.visible();
+        assert_eq!(before.len(), 10_000);
+        assert_eq!(after.len(), 10_000 + MAX_GUTTER_MARKS);
+        assert_eq!(after[0].owner, git);
+        assert_eq!(after[1].owner, owner);
+        assert!(Rc::ptr_eq(&after, &marks.visible()));
     }
 }

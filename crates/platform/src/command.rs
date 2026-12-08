@@ -70,11 +70,24 @@ impl CommandContext<'_> {
         session.set_gutter_mark(owner, revision, line, kind, None)
     }
 
-    /// Removes all of this plugin's marks in the document, including hidden marks.
+    /// Removes this plugin's edit-tracking marks in the document, including hidden marks.
     pub fn clear_gutter_marks(&mut self, document: crate::DocumentId) -> Result<(), CommandError> {
         let (owner, session) = self.gutter_session(document)?;
         session.clear_gutter_owner(owner);
         Ok(())
+    }
+
+    /// Replaces this plugin's revision-bound marks in one operation. Supply
+    /// at most one mark per line, in ascending order. Text changes discard
+    /// the snapshot, independently of marks that track edits.
+    pub fn set_gutter_snapshot(
+        &mut self,
+        document: crate::DocumentId,
+        revision: u64,
+        marks: Vec<(crate::GutterMark, crate::Tone)>,
+    ) -> Result<(), CommandError> {
+        let (owner, session) = self.gutter_session(document)?;
+        session.set_gutter_snapshot(owner, revision, marks)
     }
 
     fn gutter_session(

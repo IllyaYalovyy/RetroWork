@@ -686,6 +686,20 @@ impl DocumentSession {
         self.0.borrow_mut().gutter.clear_owner(owner);
     }
 
+    pub(crate) fn set_gutter_snapshot(
+        &self,
+        owner: &ModuleId,
+        revision: u64,
+        marks: Vec<(crate::GutterMark, crate::Tone)>,
+    ) -> Result<(), CommandError> {
+        let mut state = self.0.borrow_mut();
+        if state.revision != revision {
+            return Err(CommandError::failed("Gutter snapshot revision changed"));
+        }
+        let lines = state.current.len_lines(ropey::LineType::LF);
+        state.gutter.set_snapshot(owner, marks, lines)
+    }
+
     pub(crate) fn clear_gutter(&self) {
         self.0.borrow_mut().gutter = GutterMarks::default();
     }

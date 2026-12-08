@@ -15,6 +15,7 @@
 //!   that every action uses; they are checked against the project's
 //!   metadata before anything runs.
 
+mod coverage;
 mod creation;
 mod dependencies;
 mod metadata;
@@ -430,6 +431,10 @@ impl ProjectProvider for CargoProvider {
                 id: DOC,
                 title: "Build Documentation",
             },
+            retrowork_projects::ActionDefinition {
+                id: "cargo.coverage",
+                title: "Test with Coverage",
+            },
         ];
         ACTIONS
     }
@@ -449,7 +454,7 @@ impl ProjectProvider for CargoProvider {
     }
 
     fn reads_sources(&self, action: &ActionId) -> bool {
-        matches!(action.as_str(), CHECK | CLIPPY | DOC)
+        *action == ActionId::COVERAGE || matches!(action.as_str(), CHECK | CLIPPY | DOC)
     }
 
     fn id(&self) -> &'static str {
@@ -677,7 +682,9 @@ impl ProjectProvider for CargoProvider {
             facts,
         } = *request;
         self.availability(project, action, scope)?;
-        if !arguments.is_empty() && *action != ActionId::RUN && *action != ActionId::TEST {
+        let coverage = *action == ActionId::COVERAGE;
+        let testing = *action == ActionId::TEST || coverage;
+        if !arguments.is_empty() && *action != ActionId::RUN && !testing {
             return Err(if *action == ActionId::BUILD {
                 "Build does not accept program arguments"
             } else {
@@ -697,13 +704,25 @@ impl ProjectProvider for CargoProvider {
             CLIPPY => "clippy",
             CLEAN => "clean",
             DOC => "doc",
+            _ if coverage => "test",
             _ if debug_test => "test",
             _ if debug => "rustc",
             other => other,
         };
         let clean = action.as_str() == CLEAN;
-        let mut args = vec![subcommand.to_owned()];
+        let mut args = if coverage {
+            coverage::check_options(&settings.cargo_arguments)?;
+            vec![
+                "llvm-cov".into(),
+                subcommand.into(),
+                "--json".into(),
+                "--skip-functions".into(),
+            ]
+        } else {
+            vec![subcommand.to_owned()]
+        };
         match scope {
+            Scope::Project if coverage => args.push("--workspace".into()),
             Scope::Project => {}
             Scope::Unit(unit) => {
                 args.extend(["-p".to_owned(), unit.clone()]);
@@ -737,7 +756,9 @@ impl ProjectProvider for CargoProvider {
                 }
             }
             args.extend(settings.options());
-            args.push("--message-format=json".into());
+            if !coverage {
+                args.push("--message-format=json".into());
+            }
         }
         args.extend(["--color".to_owned(), "never".to_owned()]);
         if debug_test {
@@ -755,7 +776,7 @@ impl ProjectProvider for CargoProvider {
             // the `cfg` runners a user may have instead of conflicting, and
             // the command names that triple, so a target chosen in Cargo's
             // own configuration cannot start the tests without the runner.
-            Some(directory) if *action == ActionId::TEST => {
+            Some(directory) if testing => {
                 let triple = settings::target_triple(&settings, facts).map_err(|reason| {
                     let name = build.map_or("", |build| build.name.as_str());
                     format!(
@@ -797,13 +818,31 @@ impl ProjectProvider for CargoProvider {
         // Test results follow Cargo's suite lines only when both streams
         // keep their order.
         spec.merge_output = *action == ActionId::TEST;
+        if coverage {
+            spec.env.insert("CARGO_LLVM_COV_SETUP".into(), "no".into());
+        }
         match Toolchain::from_facts(facts) {
             Some(toolchain) => toolchain.pin(spec),
             None => Ok(without_install(spec)),
         }
     }
 
+    fn prepare_coverage(
+        &self,
+        project: &Project,
+        request: &Request<'_>,
+        spec: &mut ProcessSpec,
+    ) -> Result<retrowork_projects::CoverageRead, String> {
+        coverage::prepare(project, request, spec)
+    }
+
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
+        if let Some(message) = coverage::install_hint(&line.text) {
+            return vec![Interpretation::Line {
+                text: message,
+                tone: Tone::Error,
+            }];
+        }
         if line.stream == Stream::Stdout
             && line.text.starts_with('{')
             && let Ok(message) = serde_json::from_str::<Value>(&line.text)
@@ -1289,6 +1328,18 @@ mod tests {
             .chain(TAIL.iter())
             .map(|part| (*part).to_owned())
             .collect()
+    }
+
+    #[test]
+    fn coverage_rejects_a_manifest_override_in_the_build_configuration() {
+        let build = configuration(json!({
+            "cargo-arguments": ["-m", "../other/Cargo.toml"],
+        }));
+        let error = plan(&ActionId::COVERAGE, &Scope::Project, &[], Some(&build)).unwrap_err();
+        assert_eq!(
+            error,
+            "Remove -m from extra Cargo arguments for Test with Coverage"
+        );
     }
 
     #[test]

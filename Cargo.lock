@@ -7248,6 +7248,7 @@ dependencies = [
 name = "retrowork-projects"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gix",
  "notify",
  "retrowork-editor",

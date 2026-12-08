@@ -176,6 +176,8 @@ impl ActionId {
     pub const DEBUG_TEST: Self = Self(Cow::Borrowed("cargo.debug-test"));
     /// The shared test action.
     pub const TEST: Self = Self(Cow::Borrowed("test"));
+    /// Runs tests and publishes source coverage supplied by Cargo.
+    pub const COVERAGE: Self = Self(Cow::Borrowed("cargo.coverage"));
     /// Validates an action name supplied by a provider or command.
     pub fn new(id: &str) -> Result<Self, retrowork_platform::IdError> {
         retrowork_platform::CommandId::new(id)?;
@@ -467,6 +469,17 @@ pub trait ProjectProvider: Send + Sync {
     /// validate the request again before planning. The Projects module adds
     /// the environment of the configurations in effect to the result.
     fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String>;
+
+    /// Allocates the private output for a coverage invocation. The reader runs
+    /// on the task worker after a successful exit. Dropping it discards the output.
+    fn prepare_coverage(
+        &self,
+        _project: &Project,
+        _request: &Request<'_>,
+        _spec: &mut ProcessSpec,
+    ) -> Result<crate::CoverageRead, String> {
+        Err("the provider does not export coverage".into())
+    }
 
     /// What one line of output from a planned invocation means. May return
     /// several items, e.g. a diagnostic and the lines that render it.

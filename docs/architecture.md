@@ -456,7 +456,7 @@ uses. A build tool connects to these workflows through a `ProjectProvider`, regi
 
 | Provider method | Cargo |
 |---|---|
-| `actions()` | shared Build/Run/Test plus Cargo Check, Clippy, Clean and Build Documentation |
+| `actions()` | shared Build/Run/Test plus Cargo Check, Clippy, Clean, Build Documentation and Test with Coverage |
 | `detect(directory)` | `Cargo.toml` exists |
 | `discovery(directory)` → tool invocation | `cargo metadata --format-version 1 --no-deps` |
 | `parse_discovery(output)` → `Project` | typed workspace packages, default members, targets and declared dependencies |
@@ -470,6 +470,35 @@ uses. A build tool connects to these workflows through a `ProjectProvider`, regi
 | `check_build_configuration(project, facts, configuration)` | names checked against metadata and facts |
 | `interpret(project, line)` → output lines and diagnostics | `compiler-message` JSON to located diagnostics, including Clippy lint names |
 | `produces_documentation(action)` and `documentation_index(project, scope, line)` | Doc opts into the runner's larger limit for stdout records and reads the local HTML index from a matching Cargo `compiler-artifact` record |
+| `prepare_coverage(project, request, spec)` | Gives the Cargo process a private JSON output path and supplies a worker-side reader for successful exits |
+
+#### Test coverage
+
+Projects runs coverage through its normal launch, save and cancellation path.
+The Cargo provider pins the workspace toolchain and invokes
+`cargo llvm-cov test`, selecting all workspace members for a workspace
+run or passing the requested package and target. An active run
+configuration supplies its target, environment, working directory and
+build settings. Test configurations also supply their harness arguments.
+The coverage invocation disables automatic
+LLVM tool installation.
+
+The worker reads LLVM's JSON export from a private temporary file. The
+Coverage view uses LLVM's file and export line summaries. The worker
+projects the exported counted regions onto buffer lines for gutter marks
+and navigation. An absent line is unmeasured. The reader bounds the
+report at 64 MiB, 10,000 files and 500,000 measured lines, with at most
+100,000 per file. It rejects malformed or oversized reports and removes
+the private report file after reading, failure or cancellation. Cargo owns
+the instrumented build outputs.
+
+Projects publishes a complete report only when the matching task succeeds
+and has not been stopped or cleared. A new failure leaves the previous
+completed report available. Reports are held per open project in memory.
+Projects observes editor revisions during and after measurement, including
+open files that workspace symlinks resolve to outside the project. It marks
+a changed file stale and suppresses navigation and gutter marks on that
+file. Changes to closed files outside the IDE may require a rerun.
 
 The Cargo module also contributes **File > New Project** and
 **Project > New Package**. Both share the workbench's submitted-name field
@@ -749,6 +778,10 @@ line and a plugin-defined kind. A mark also carries a short description.
 Ownership follows the command or completion's module. A module can clear
 its own marks, including hidden ones, with `clear_gutter_marks`. The platform
 rejects stale revisions and limits each editable document to 256 marks.
+Coverage uses `set_gutter_snapshot` for a separately bounded set of
+annotations tied to one source revision. An edit or reload discards the
+snapshot. This lets coverage and edit-tracking marks coexist in the same
+strip.
 
 `ActivationContext::on_gutter_click` subscribes to primary clicks in the
 strip, including unmarked rows. The platform checks the active document,
