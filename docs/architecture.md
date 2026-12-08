@@ -83,6 +83,18 @@ crates/testkit                   tests and gate runners; depends on all of the a
 - **The demo** composes these: bundled modules, packages from a directory,
   a state file, one window.
 
+## External terminal
+
+Projects resolves the active root and tree selection when the command
+runs. Cargo supplies shell variables from the same project facts used
+to pin its tools. A background worker starts the launcher with literal
+arguments and reaps it after exit. The shell command sets its directory
+and toolchain after delegation to a terminal server. Projects reports
+worker and launcher failures in the status bar and Output. An independent
+process group keeps the launch out of project task cancellation and
+workbench shutdown. The lifetime of the shell and window belongs to the
+terminal. Neither active configuration contributes environment variables.
+
 ## Git status
 
 The Projects plugin maps each configured project root to the nearest Git

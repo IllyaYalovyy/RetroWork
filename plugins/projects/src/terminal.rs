@@ -1,0 +1,458 @@
+//! Opens an independent external terminal for the selected project directory.
+
+use std::{
+    ffi::{OsStr, OsString},
+    os::unix::process::CommandExt,
+    process::{Command, Stdio},
+};
+
+use retrowork_platform::SettingDefinition;
+use rustix::fs::{Access, AtFlags, CWD, accessat};
+
+use super::*;
+
+const TITLE: &str = "Open in Terminal";
+const LIMIT: usize = 32;
+
+pub(super) fn contribute(
+    cx: &mut ActivationContext<'_>,
+    workspace: &Rc<ProjectWorkspace>,
+    menu: MenuId,
+    context: MenuContext,
+) -> Result<(), ActivationError> {
+    let executable = cx.setting(
+        SettingDefinition::new(
+            "terminal.executable",
+            String::new(),
+            "External terminal executable. Leave empty to discover a launcher.",
+        )
+        .user_only(),
+    )?;
+    let arguments = cx.setting(
+        SettingDefinition::new(
+            "terminal.arguments",
+            Vec::<String>::new(),
+            "Launcher arguments before the shell command. Use {directory} as a separate argument for the directory.",
+        )
+        .user_only(),
+    )?;
+    let command = CommandId::literal("projects.open-in-terminal");
+    let workspace = workspace.clone();
+    cx.register_command(
+        CommandDefinition::new(command.clone(), TITLE, move |cx| {
+            workspace.open_terminal(executable.get(), arguments.get(), cx)
+        })
+        .available_when(|_, services, args| {
+            let workspace = services
+                .get::<ProjectWorkspace>()
+                .ok_or("Project service unavailable")?;
+            terminal_directory(&workspace.state.borrow().active, from_tree(args)).map(drop)
+        }),
+    )?;
+    cx.menu_item(menu, "open-in-terminal", TITLE, command.clone(), None, 2)?;
+    cx.context_menu_item(
+        context,
+        "open-in-terminal",
+        TITLE,
+        command.clone(),
+        Some(serde_json::json!({ "tree": true })),
+        6,
+    )?;
+    cx.key_binding("alt-shift-t", command, None)
+}
+
+fn from_tree(args: Option<&serde_json::Value>) -> bool {
+    args.and_then(|args| args.get("tree"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+fn terminal_directory(session: &Session, tree: bool) -> Result<&Path, String> {
+    let current = session.current.as_ref().ok_or("Open a project first")?;
+    let local = session
+        .selected
+        .as_deref()
+        .and_then(|node| node.split_once('/'))
+        .map(|(_, local)| local);
+    if let Some(path) = local.and_then(|id| session.navigation.directory(id)) {
+        return Ok(path);
+    }
+    if tree && local != Some(PROJECT_NODE) {
+        return Err("Select a project or a directory in Projects".into());
+    }
+    Ok(&current.project.root)
+}
+
+impl ProjectWorkspace {
+    fn open_terminal(
+        &self,
+        executable: String,
+        arguments: Vec<String>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        if Arc::strong_count(&self.terminal_launches) > LIMIT {
+            return Err(CommandError::failed(
+                "Too many external terminal launchers are still running",
+            ));
+        }
+        let (directory, project, provider, facts) = {
+            let state = self.state.borrow();
+            let session = &state.active;
+            let directory = terminal_directory(session, from_tree(cx.args))
+                .map_err(CommandError::failed)?
+                .to_owned();
+            let current = session
+                .current
+                .as_ref()
+                .expect("terminal directory needs a project");
+            (
+                directory,
+                current.project.clone(),
+                current.provider.clone(),
+                session.configured.facts.clone(),
+            )
+        };
+        let inbox = cx.services.inbox();
+        let slot = self.terminal_launches.clone();
+        std::thread::Builder::new()
+            .name("external-terminal".into())
+            .spawn(move || {
+                let _slot = slot;
+                let launch = || {
+                    let mut command = launcher(
+                        &executable,
+                        &arguments,
+                        &directory,
+                        std::env::var_os("PATH").as_deref(),
+                    )?;
+                    let environment = match provider {
+                        Some(provider) => provider.terminal_environment(&project.root, &facts)?,
+                        None => BTreeMap::new(),
+                    };
+                    command.args(shell_command(
+                        &directory,
+                        std::env::var_os("SHELL"),
+                        environment,
+                    ));
+                    let program = command.get_program().to_string_lossy().into_owned();
+                    let child = command
+                        .spawn()
+                        .map_err(|error| format!("Cannot start {program}: {error}"))?;
+                    Ok::<_, String>((program, child))
+                };
+                match launch() {
+                    Ok((program, mut child)) => {
+                        let _ = inbox.post_blocking(Box::new(move |cx| {
+                            cx.shell
+                                .trace_mut()
+                                .record("terminal.started", directory.display().to_string());
+                            cx.shell.set_status(format!(
+                                "Started terminal launcher for {}",
+                                directory.display()
+                            ));
+                        }));
+                        match child.wait() {
+                            Ok(status) if status.success() => {}
+                            Ok(status) => {
+                                report_error(&inbox, format!("{program} exited with {status}"))
+                            }
+                            Err(error) => {
+                                report_error(&inbox, format!("Cannot wait for {program}: {error}"))
+                            }
+                        }
+                    }
+                    Err(error) => report_error(&inbox, error),
+                }
+            })
+            .map_err(|error| {
+                CommandError::failed(format!("Cannot start terminal worker: {error}"))
+            })?;
+        Ok(())
+    }
+}
+
+fn report_error(inbox: &retrowork_platform::services::Inbox, error: String) {
+    let _ = inbox.post_blocking(Box::new(move |cx| {
+        let message = format!("{TITLE}: {error}");
+        cx.shell.trace_mut().record("terminal.failed", &message);
+        cx.shell.output().append(&message, Tone::Error);
+        cx.shell.set_status(message);
+    }));
+}
+
+fn launcher(
+    configured: &str,
+    arguments: &[String],
+    directory: &Path,
+    path: Option<&OsStr>,
+) -> Result<Command, String> {
+    let on_path = |program: &str| {
+        // A relative PATH entry is relative to the IDE, not to the project.
+        std::env::split_paths(path?)
+            .filter_map(|folder| std::path::absolute(folder.join(program)).ok())
+            .find(|file| {
+                file.is_file() && accessat(CWD, file, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+            })
+    };
+    let mut command = if !configured.is_empty() {
+        let file = Path::new(configured);
+        let program = if file.components().count() > 1 || configured.contains('/') {
+            std::path::absolute(file)
+                .map_err(|error| format!("Cannot resolve {configured}: {error}"))?
+        } else {
+            on_path(configured).ok_or_else(|| {
+                format!("Configured terminal executable {configured} was not found on PATH")
+            })?
+        };
+        let mut command = Command::new(program);
+        command.args(arguments.iter().map(|arg| {
+            if arg == "{directory}" {
+                directory.as_os_str()
+            } else {
+                OsStr::new(arg)
+            }
+        }));
+        command
+    } else if let Some(program) = on_path("xdg-terminal-exec") {
+        let mut command = Command::new(program);
+        let mut argument = OsString::from("--dir=");
+        argument.push(directory);
+        command.arg(argument).arg("--");
+        command
+    } else if let Some(program) = on_path("cosmic-term") {
+        let mut command = Command::new(program);
+        command
+            .args(["--no-daemon", "--working-directory"])
+            .arg(directory)
+            .arg("--");
+        command
+    } else if let Some(program) = on_path("xterm") {
+        let mut command = Command::new(program);
+        command.arg("-e");
+        command
+    } else {
+        return Err("No external terminal found. Set terminal.executable in user settings or install xdg-terminal-exec, cosmic-term or xterm.".into());
+    };
+    command
+        .current_dir(directory)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
+fn shell_command(
+    directory: &Path,
+    shell: Option<OsString>,
+    environment: BTreeMap<&'static str, Option<OsString>>,
+) -> Vec<OsString> {
+    // A terminal server can ignore the launcher's environment and directory.
+    // Put both on the command that runs inside the terminal.
+    let mut command = vec!["/usr/bin/env".into(), "-C".into(), directory.into()];
+    command.extend(
+        environment
+            .iter()
+            .filter(|(_, value)| value.is_none())
+            .flat_map(|(name, _)| [OsString::from("-u"), (*name).into()]),
+    );
+    command.extend(environment.into_iter().filter_map(|(name, value)| {
+        let value = value?;
+        let mut assignment = OsString::from(name);
+        assignment.push("=");
+        assignment.push(value);
+        Some(assignment)
+    }));
+    let shell = shell
+        .filter(|shell| Path::new(shell).is_absolute())
+        .unwrap_or_else(|| "/bin/sh".into());
+    command.extend([shell, "-i".into()]);
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    use super::*;
+
+    fn executable(folder: &Path, name: &str) -> PathBuf {
+        let file = folder.join(name);
+        fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        file
+    }
+
+    #[test]
+    fn discovers_launchers_and_keeps_configured_arguments_literal() {
+        let bin = tempfile::tempdir().unwrap();
+        let path = Some(bin.path().as_os_str());
+        let directory = Path::new("/project/space λ $;[]");
+        let xterm = executable(bin.path(), "xterm");
+        let cosmic = executable(bin.path(), "cosmic-term");
+        let xdg = executable(bin.path(), "xdg-terminal-exec");
+        let args = ["--where".into(), "{directory}".into(), "$HOME;*".into()];
+        let configured = launcher("xterm", &args, directory, path).unwrap();
+        assert_eq!(configured.get_program(), xterm);
+        assert_eq!(configured.get_current_dir(), Some(directory));
+        assert_eq!(
+            configured.get_args().collect::<Vec<_>>(),
+            ["--where", "/project/space λ $;[]", "$HOME;*"]
+        );
+
+        let discovered = launcher("", &args, directory, path).unwrap();
+        assert_eq!(discovered.get_program(), xdg);
+        assert_eq!(
+            discovered.get_args().collect::<Vec<_>>(),
+            ["--dir=/project/space λ $;[]", "--"]
+        );
+        fs::remove_file(xdg).unwrap();
+        let discovered = launcher("", &[], directory, path).unwrap();
+        assert_eq!(discovered.get_program(), cosmic);
+        assert_eq!(
+            discovered.get_args().collect::<Vec<_>>(),
+            [
+                "--no-daemon",
+                "--working-directory",
+                "/project/space λ $;[]",
+                "--"
+            ]
+        );
+        fs::remove_file(cosmic).unwrap();
+        let discovered = launcher("", &[], directory, path).unwrap();
+        assert_eq!(discovered.get_program(), xterm);
+        assert_eq!(discovered.get_args().collect::<Vec<_>>(), ["-e"]);
+        assert!(
+            launcher("missing", &[], directory, path)
+                .unwrap_err()
+                .contains("Configured terminal executable")
+        );
+        fs::remove_file(xterm).unwrap();
+        assert!(
+            launcher("", &[], directory, path)
+                .unwrap_err()
+                .contains("No external terminal found")
+        );
+    }
+
+    #[test]
+    fn absent_path_requires_an_explicit_launcher_path() {
+        const CHILD: &str = "RETROWORK_TEST_TERMINAL_WITHOUT_PATH";
+        if std::env::var_os(CHILD).is_none() {
+            let folder = tempfile::tempdir().unwrap();
+            executable(folder.path(), "cosmic-term");
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "terminal::tests::absent_path_requires_an_explicit_launcher_path",
+                ])
+                .current_dir(folder.path())
+                .env(CHILD, "1")
+                .env_remove("PATH")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let folder = std::env::current_dir().unwrap();
+        let file = folder.join("cosmic-term");
+        let path = std::env::var_os("PATH");
+        assert!(path.is_none());
+        assert_eq!(
+            launcher("", &[], &folder, Some("".as_ref()))
+                .unwrap()
+                .get_program(),
+            file
+        );
+        assert!(
+            launcher("", &[], &folder, path.as_deref())
+                .unwrap_err()
+                .contains("No external terminal found")
+        );
+        assert!(
+            launcher("cosmic-term", &[], &folder, path.as_deref())
+                .unwrap_err()
+                .contains("Configured terminal executable")
+        );
+        let command = launcher(file.to_str().unwrap(), &[], &folder, path.as_deref()).unwrap();
+        assert_eq!(command.get_program(), file);
+    }
+
+    #[test]
+    fn discovery_skips_a_launcher_the_effective_user_cannot_execute() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let inaccessible = executable(first.path(), "cosmic-term");
+        // The effective owner cannot use the other-user bit. Root can use any
+        // execute bit, so it needs a file with no execute bits.
+        let mode = if rustix::process::geteuid().is_root() {
+            0o600
+        } else {
+            0o601
+        };
+        fs::set_permissions(inaccessible, fs::Permissions::from_mode(mode)).unwrap();
+        let usable = executable(second.path(), "cosmic-term");
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        let command = launcher("", &[], first.path(), Some(&path)).unwrap();
+        assert_eq!(command.get_program(), usable);
+        let configured = launcher("cosmic-term", &[], first.path(), Some(&path)).unwrap();
+        assert_eq!(configured.get_program(), usable);
+    }
+
+    #[test]
+    fn shell_command_replaces_or_removes_launcher_environment() {
+        let folder = tempfile::tempdir().unwrap();
+        let directory = folder.path().join("space λ $;[]");
+        fs::create_dir(&directory).unwrap();
+        executable(&directory, "project-only-command");
+        let launcher = executable(folder.path(), "launcher");
+        fs::write(
+            &launcher,
+            r#"#!/bin/sh
+export PATH=/server/bin RUSTUP_TOOLCHAIN=old-toolchain RUSTUP_TOOLCHAIN_SOURCE=old-source
+exec "$@"
+"#,
+        )
+        .unwrap();
+        let shell = executable(folder.path(), "probe");
+        fs::write(
+            &shell,
+            r#"#!/bin/sh
+printf '%s\n' "$PWD" "${RUSTUP_TOOLCHAIN-unset}" "${RUSTUP_TOOLCHAIN_SOURCE-unset}" "${ACTIVE_RUN_SECRET-unset}" "$1"
+/usr/bin/printenv PATH || printf 'unset\n'
+command -v project-only-command || printf 'missing\n'
+"#,
+        )
+        .unwrap();
+        for (toolchain, path) in [
+            (Some("project-toolchain"), Some("/toolchain/bin")),
+            (None, Some("/standalone/bin")),
+            (None, None),
+        ] {
+            let output = Command::new(&launcher)
+                .args(shell_command(
+                    &directory,
+                    Some(shell.as_os_str().to_owned()),
+                    BTreeMap::from([
+                        ("PATH", path.map(Into::into)),
+                        ("RUSTUP_TOOLCHAIN", toolchain.map(Into::into)),
+                        ("RUSTUP_TOOLCHAIN_SOURCE", None),
+                    ]),
+                ))
+                .env_clear()
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!(
+                    "{}\n{}\nunset\nunset\n-i\n{}\nmissing\n",
+                    directory.display(),
+                    toolchain.unwrap_or("unset"),
+                    path.unwrap_or("unset")
+                )
+            );
+        }
+    }
+}

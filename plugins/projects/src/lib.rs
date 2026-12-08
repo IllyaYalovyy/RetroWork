@@ -50,6 +50,7 @@ mod packages;
 mod refresh;
 mod registry;
 mod session;
+mod terminal;
 mod testing;
 mod views;
 pub use configurations::RunConfiguration;
@@ -392,6 +393,7 @@ pub struct ProjectWorkspace {
     alias_scan: Arc<()>,
     preparing: RefCell<Option<launch_save::PendingLaunch>>,
     argument_writer: RefCell<Option<argument_save::Writer>>,
+    terminal_launches: Arc<()>,
     /// Where local state of projects is stored; `None` keeps it in memory.
     local_state: Option<PathBuf>,
     observers: retrowork_platform::Registry<ConfigurationObserver>,
@@ -443,6 +445,7 @@ impl ProjectWorkspace {
             alias_scan: Arc::default(),
             preparing: RefCell::default(),
             argument_writer: RefCell::default(),
+            terminal_launches: Arc::default(),
         }
     }
 
@@ -1073,7 +1076,14 @@ impl Module for ProjectsModule {
             cx.shell.show_view(ViewId::literal(VIEW_HEALTH));
             Ok(())
         })?;
-        cx.menu_item(menu, "project-health", "Project Health", health, None, 1)?;
+        cx.menu_item(
+            menu.clone(),
+            "project-health",
+            "Project Health",
+            health,
+            None,
+            1,
+        )?;
         cx.command(CommandId::literal(COMMAND_CLOSE), "Close Project", {
             let workspace = workspace.clone();
             move |cx| {
@@ -1112,6 +1122,7 @@ impl Module for ProjectsModule {
             2,
         )?;
         let project_items = MenuContext::TreeNode(ViewId::literal(VIEW_TREE));
+        terminal::contribute(cx, &workspace, menu, project_items.clone())?;
         cx.context_menu_item(
             project_items.clone(),
             "close-project",

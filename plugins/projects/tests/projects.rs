@@ -3642,6 +3642,7 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
         [
             pair("open", COMMAND_OPEN_ITEM),
             pair("rename-file", COMMAND_RENAME_FILE),
+            pair("open-in-terminal", "projects.open-in-terminal"),
             pair("build", COMMAND_BUILD),
             pair("run", COMMAND_RUN),
             pair("test", COMMAND_TEST),
@@ -3655,6 +3656,55 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
             pair("rerun-failed-tests", COMMAND_RERUN_FAILED),
         ]
     );
+}
+
+#[test]
+fn terminal_reports_missing_context_and_failed_launchers_then_retries() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let folder = tempfile::tempdir().unwrap();
+    let project = project("echo built");
+    let settings = folder.path().join("settings.toml");
+    let launcher = folder.path().join("launcher");
+    fs::write(
+        &settings,
+        format!("[terminal]\nexecutable = {}\n", serde_json::json!(launcher)),
+    )
+    .unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(FakeModule)
+        .user_settings(settings)
+        .build();
+    let id = "projects.open-in-terminal";
+    assert!(
+        execute(&mut platform, id)
+            .unwrap_err()
+            .to_string()
+            .contains("Open a project first")
+    );
+    open(&mut platform, project.path());
+    execute(&mut platform, id).unwrap();
+    settle(&mut platform, "terminal executable missing", |p| {
+        p.shell().status().contains("Cannot start")
+    });
+    fs::write(&launcher, "#!/bin/sh\nexit 23\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    execute(&mut platform, id).unwrap();
+    settle(&mut platform, "terminal executable failed", |p| {
+        p.shell().status().contains("exit status: 23")
+    });
+    fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
+    let before = platform.shell().trace().since(0).last().unwrap().seq;
+    execute(&mut platform, id).unwrap();
+    settle(&mut platform, "terminal retry starts", |p| {
+        p.shell()
+            .trace()
+            .since(before)
+            .iter()
+            .any(|event| event.kind == "terminal.started")
+    });
 }
 
 /// Recovers after an import published its configuration but discovery later failed.

@@ -343,6 +343,28 @@ fn run(name: &str, driver: &mut dyn UiDriver) -> Outcome {
 }
 
 fn pass(name: &str, cx: &mut TestAppContext) {
+    if name == scenarios::EXTERNAL_TERMINAL {
+        cx.background_executor.allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        scenarios::seed_terminal(fixture.path(), false).unwrap();
+        let mut platform = Platform::builder()
+            .module(retrowork_workbench::views::WorkbenchModule)
+            .module(retrowork_editor::EditorModule)
+            .module(retrowork_projects::ProjectsModule::default())
+            .user_settings(fixture.path().join("config/settings.toml"))
+            .build();
+        let args = serde_json::json!({ "directory": fixture.path().join("terminal-project") });
+        platform
+            .execute(
+                &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+                Some(&args),
+            )
+            .unwrap();
+        let mut driver = Headless::launch(cx, platform);
+        driver.files = Some(fixture.path().to_owned());
+        run(name, &mut driver).unwrap();
+        return;
+    }
     let packages = sample_packages();
     let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
     if let Err(error) = run(name, &mut driver) {
@@ -435,6 +457,7 @@ macro_rules! scenario_tests {
 }
 
 scenario_tests! {
+    external_terminal => "external-terminal",
     native_plugin_view => "native-plugin-view",
     tree_selection_opens_log => "tree-selection-opens-log",
     tabs_and_panels_switch => "tabs-and-panels-switch",

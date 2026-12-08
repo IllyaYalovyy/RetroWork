@@ -233,6 +233,32 @@ are supported in the [project configuration](docs/project-workspace.md).
 Double-click a file to edit text with line numbers, selection, copying
 and keyboard navigation.
 
+**Project > Open in Terminal** opens an external shell in the directory
+selected in Projects, or at the active project root. The command is also
+available in the command palette, through **Alt+Shift+T**, and by right-clicking
+a project or directory. Cargo shells start with the workspace's resolved
+Rust toolchain. Build and run configuration variables are excluded. The
+terminal stays open when the project or IDE closes.
+
+On Linux, RetroWork looks for `xdg-terminal-exec`, `cosmic-term` and `xterm`,
+in that order. You can override discovery in your user settings. For example,
+to run COSMIC Terminal directly:
+
+```toml
+[terminal]
+executable = "cosmic-term"
+arguments = ["--no-daemon", "--working-directory", "{directory}", "--"]
+```
+
+The executable can be an absolute path or a name on PATH. Each list element
+is one literal argument. An element equal to `{directory}` becomes the
+selected path. The launcher must accept an executable and its arguments
+after this list. RetroWork supplies the absolute `SHELL` from the IDE's
+environment, with `/bin/sh` as the fallback. Shell startup files can still
+change the directory or toolchain. Some desktop launchers report only that
+they handed off a request, so later server or shell errors appear in the
+terminal or its own logs.
+
 The next start brings back the last session: the open projects, the open
 source files in their tab order, the active tab, the cursor of each file, the
 active project and the item selected in each project's tree. Projects reopen

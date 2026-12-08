@@ -385,6 +385,17 @@ pub trait ProjectProvider: Send + Sync {
         Vec::new()
     }
 
+    /// Supplies toolchain variables for an interactive shell from project facts.
+    /// An entry with no value removes that variable from the shell environment.
+    /// This never reads the active build or run configuration.
+    fn terminal_environment(
+        &self,
+        _root: &Path,
+        _facts: &serde_json::Value,
+    ) -> Result<BTreeMap<&'static str, Option<std::ffi::OsString>>, String> {
+        Ok(BTreeMap::new())
+    }
+
     /// The workspace-level manifest, including for workspaces without a root unit.
     fn workspace_manifest(&self, _root: &Path) -> Option<PathBuf> {
         None

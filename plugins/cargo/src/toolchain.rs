@@ -161,6 +161,46 @@ impl Toolchain {
         self.path_tools.get(name).cloned()
     }
 
+    /// Pins the root toolchain in an interactive shell, including one started
+    /// by a server with a different PATH or rustup selection.
+    pub(super) fn terminal_environment(
+        &self,
+        root: &Path,
+        path: Option<&std::ffi::OsStr>,
+    ) -> Result<BTreeMap<&'static str, Option<std::ffi::OsString>>, String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        let toolchain_bin = self
+            .sysroot
+            .as_ref()
+            .filter(|_| self.rustup.is_some())
+            .map(|root| root.join("bin"));
+        let inherited = path
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|entry| root.join(entry));
+        let mut paths = toolchain_bin.into_iter().chain(inherited).peekable();
+        let path = if paths.peek().is_some() {
+            Some(
+                std::env::join_paths(paths)
+                    .map_err(|error| format!("Cannot pass the project toolchain PATH: {error}"))?,
+            )
+        } else {
+            None
+        };
+        let mut environment = BTreeMap::from([
+            ("PATH", path),
+            ("RUSTUP_AUTO_INSTALL", Some("0".into())),
+            ("RUSTUP_TOOLCHAIN", self.name.as_deref().map(Into::into)),
+            ("RUSTUP_TOOLCHAIN_SOURCE", None),
+        ]);
+        if let Some(home) = &self.home {
+            environment.insert("RUSTUP_HOME", Some(home.as_os_str().to_owned()));
+        }
+        Ok(environment)
+    }
+
     /// Pins analyzer launch and records the source tree that it may load.
     pub fn analyzer(&self, root: &Path) -> Result<ProcessSpec, String> {
         let mut spec = self.pin(ProcessSpec::new("rust-analyzer", root))?;
@@ -495,6 +535,26 @@ mod tests {
         };
         let (toolchain, _) = inspect_on_path(root, "bin:run/bin".as_ref(), &mut query);
         assert_eq!(toolchain.summary(), "PATH · rustc 1.95.0 · Found on PATH");
+        let environment = toolchain
+            .terminal_environment(root, Some("bin:run/bin".as_ref()))
+            .unwrap();
+        assert_eq!(
+            std::env::split_paths(environment["PATH"].as_deref().unwrap()).collect::<Vec<_>>(),
+            [bin.clone(), alternate.clone()]
+        );
+        assert_eq!(environment["RUSTUP_TOOLCHAIN"], None);
+        assert_eq!(environment["RUSTUP_TOOLCHAIN_SOURCE"], None);
+        assert_eq!(
+            toolchain.terminal_environment(root, None).unwrap()["PATH"],
+            None
+        );
+        let empty_path = toolchain
+            .terminal_environment(root, Some("".as_ref()))
+            .unwrap();
+        assert_eq!(
+            std::env::split_paths(empty_path["PATH"].as_deref().unwrap()).collect::<Vec<_>>(),
+            [root]
+        );
         assert!(
             toolchain
                 .problems()
@@ -556,6 +616,41 @@ mod tests {
         );
         let mut query = |spec: &ProcessSpec| capture(spec, 8192, Duration::from_secs(5));
         let (toolchain, _) = inspect_on_path(root, root.as_os_str(), &mut query);
+        let environment = toolchain
+            .terminal_environment(root, Some(sdk.as_os_str()))
+            .unwrap();
+        assert_eq!(
+            environment["RUSTUP_TOOLCHAIN"].as_deref(),
+            Some(sysroot.as_os_str())
+        );
+        assert_eq!(environment["RUSTUP_TOOLCHAIN_SOURCE"], None);
+        assert_eq!(
+            environment["RUSTUP_HOME"].as_deref(),
+            Some(root.as_os_str())
+        );
+        assert_eq!(
+            environment["RUSTUP_AUTO_INSTALL"].as_deref(),
+            Some("0".as_ref())
+        );
+        assert_eq!(
+            std::env::split_paths(environment["PATH"].as_deref().unwrap()).collect::<Vec<_>>(),
+            [bin.clone(), sdk.clone()]
+        );
+        script(&root.join("rustc"), "echo project-local Rust");
+        script(&root.join("project-only-command"), "exit 0");
+        let environment = toolchain.terminal_environment(root, None).unwrap();
+        let path = environment["PATH"].as_deref().unwrap();
+        assert_eq!(std::env::split_paths(path).collect::<Vec<_>>(), [bin]);
+        let shell = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .env("PATH", path)
+            .current_dir(root)
+            .args(["-c", "! command -v project-only-command && rustc"])
+            .output()
+            .unwrap();
+        assert!(shell.status.success());
+        assert_eq!(shell.stdout, b"selected Rust\n");
+
         let mut spec = ProcessSpec::new("cargo", root);
         spec.env.insert("PATH".into(), sdk.to_str().unwrap().into());
         let output = query(&toolchain.pin(spec).unwrap()).unwrap();

@@ -1,5 +1,26 @@
 # Decisions
 
+## External terminals
+
+Use Rust's standard process API, the desktop's `xdg-terminal-exec` when
+available, and direct COSMIC Terminal and xterm invocation as fallbacks.
+These launchers can take an executable followed by separate arguments.
+Use the workspace's existing rustix access check to skip launchers the
+effective user cannot execute.
+Use GNU `env -C` inside the terminal so a server can start the child with
+the captured directory and toolchain even when its own environment differs.
+Reuse Cargo's workspace toolchain facts and the platform's user settings
+and inbox. The managed task runner kills its groups at shutdown, so the
+terminal worker instead owns and reaps the launcher without joining it
+on IDE exit.
+
+The native test uses Python's standard `pty` module for real PTYs and a recording of
+the interactive shell. Its launcher supplies a different environment
+before executing the requested child. This keeps the XTEST interaction
+independent of any terminal emulator's window placement. A launcher that
+accepts only a command string or discards child arguments needs a compatible
+user-configured wrapper.
+
 ## Cargo project actions and generated documentation
 
 Use the existing Cargo and pinned Clippy tools, Projects task runner and

@@ -129,8 +129,19 @@ impl Navigation {
     }
     /// The path of node `id` when it is a file shown in the tree, not a folder.
     pub(super) fn leaf(&self, id: &str) -> Option<PathBuf> {
+        let node = self.row(id).filter(|node| !node.is_folder)?;
+        self.paths.get(&node.id).cloned()
+    }
+
+    /// The mapped path of a directory row. Group headers have no path.
+    pub(super) fn directory(&self, id: &str) -> Option<&Path> {
+        let node = self.row(id).filter(|node| node.is_folder)?;
+        self.paths.get(&node.id).map(PathBuf::as_path)
+    }
+
+    fn row(&self, id: &str) -> Option<&TreeNode> {
         fn find<'a>(nodes: &'a [TreeNode], id: &str) -> Option<&'a TreeNode> {
-            (nodes.iter()).find_map(|node| {
+            nodes.iter().find_map(|node| {
                 if node.id == id {
                     Some(node)
                 } else {
@@ -138,8 +149,7 @@ impl Navigation {
                 }
             })
         }
-        let node = find(&self.roots, id).filter(|node| !node.is_folder)?;
-        self.paths.get(&node.id).cloned()
+        find(&self.roots, id)
     }
 
     /// A rename must leave every configured file root pointing to an existing entry.

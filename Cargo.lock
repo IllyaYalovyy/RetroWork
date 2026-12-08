@@ -7253,6 +7253,7 @@ dependencies = [
  "retrowork-editor",
  "retrowork-platform",
  "ropey",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

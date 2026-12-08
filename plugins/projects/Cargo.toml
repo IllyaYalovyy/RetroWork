@@ -12,6 +12,7 @@ notify = { workspace = true }
 ropey = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
+rustix = { workspace = true }
 semver = { workspace = true }
 serde_json = { workspace = true }
 

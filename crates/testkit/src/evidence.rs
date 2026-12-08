@@ -47,6 +47,18 @@ pub struct Subject {
 /// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
+        scenario: crate::scenarios::EXTERNAL_TERMINAL,
+        control: crate::scenarios::DROPPED_TERMINAL,
+        checkpoints: &[
+            "terminal-project-menu",
+            "terminal-directory-context",
+            "terminal-palette",
+            "terminal-root-context",
+            "terminal-sessions-running",
+        ],
+        prefix: "external-terminal",
+    },
+    Subject {
         scenario: crate::scenarios::CARGO_ACTIONS,
         control: crate::scenarios::DROPPED_CARGO_CHECK,
         checkpoints: &[
@@ -711,10 +723,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[
-    crate::scenarios::GIT_SYNC,
-    crate::scenarios::CARGO_DEPENDENCIES,
-];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::EXTERNAL_TERMINAL];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -856,6 +865,17 @@ fn collect_subject(
         files,
         problems,
     );
+    if subject.scenario == crate::scenarios::EXTERNAL_TERMINAL {
+        let control = crate::scenarios::DROPPED_TERMINAL_SHORTCUT;
+        collect_control(
+            e2e,
+            control,
+            named(&report["negative_controls"], control),
+            "external-terminal-shortcut",
+            files,
+            problems,
+        );
+    }
     if subject.scenario == crate::scenarios::GIT_REVIEW {
         for (control, prefix) in [
             (crate::scenarios::DROPPED_GIT_CHANGES, "git-open-changes"),
@@ -935,6 +955,22 @@ fn collect_scenario(
             problems.push(format!(
                 "the report names no `{wanted}` checkpoint of {name}"
             ));
+        }
+    }
+    if name == crate::scenarios::EXTERNAL_TERMINAL {
+        let screen = "terminal-screen.txt";
+        let source = folder.join(screen);
+        if evidence.contains(&screen)
+            && source
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        {
+            files.push(Export {
+                source,
+                name: format!("{prefix}-{screen}"),
+            });
+        } else {
+            problems.push("the external terminal shell recording is missing".into());
         }
     }
     for file in &evidence {
@@ -1292,18 +1328,26 @@ mod tests {
                 evidence.push(format!("{stem}.png"));
             }
             write(&folder.join("system-picker-20.png"));
+            if subject.scenario == crate::scenarios::EXTERNAL_TERMINAL {
+                write(&folder.join("terminal-screen.txt"));
+                evidence.push("terminal-screen.txt".into());
+            }
             write_checkpoint(&control, "01-after");
             scenarios.push(serde_json::json!({
                 "name": subject.scenario, "status": "passed", "evidence": evidence,
             }));
             controls.push(serde_json::json!({ "name": subject.control, "detected": true }));
         }
-        for git_control in [
+        for extra_control in [
             crate::scenarios::DROPPED_GIT_CHANGES,
             crate::scenarios::DROPPED_GIT_COMMIT,
+            crate::scenarios::DROPPED_TERMINAL_SHORTCUT,
         ] {
-            write_checkpoint(&e2e.join("negative-controls").join(git_control), "01-after");
-            controls.push(serde_json::json!({ "name": git_control, "detected": true }));
+            write_checkpoint(
+                &e2e.join("negative-controls").join(extra_control),
+                "01-after",
+            );
+            controls.push(serde_json::json!({ "name": extra_control, "detected": true }));
         }
         let style = crate::scenarios::RUSTFMT_PROJECT_STYLE;
         let checkpoint = format!("01-{style}");
@@ -1448,11 +1492,13 @@ mod tests {
         let disclosure = usize::from(subject.scenario == LANGUAGE_EDIT_PREVIEW);
         let style = usize::from(subject.scenario == crate::scenarios::RUST_FORMATTING);
         let git_open = usize::from(subject.scenario == crate::scenarios::GIT_REVIEW);
+        let terminal = usize::from(subject.scenario == crate::scenarios::EXTERNAL_TERMINAL);
         subject.checkpoints.len() * 3
             + 1
-            + (1 + disclosure + git_open * 2) * 3
+            + (1 + disclosure + git_open * 2 + terminal) * 3
             + disclosure * RESOURCE_CHECKPOINTS.len() * 3
             + style * 3
+            + terminal
     }
 
     #[test]
@@ -1970,11 +2016,10 @@ mod tests {
             write(&file);
             check(&directory).unwrap();
         }
-        for name in SUBJECTS
-            .iter()
-            .map(|subject| subject.control)
-            .chain([crate::scenarios::DROPPED_GIT_CHANGES])
-        {
+        for name in SUBJECTS.iter().map(|subject| subject.control).chain([
+            crate::scenarios::DROPPED_GIT_CHANGES,
+            crate::scenarios::DROPPED_TERMINAL_SHORTCUT,
+        ]) {
             let directory = bundle();
             let control = directory.path().join("e2e/negative-controls").join(name);
             fs::remove_file(control.join("01-after.trace.json")).unwrap();

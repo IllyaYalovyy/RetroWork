@@ -739,6 +739,12 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::EXTERNAL_TERMINAL => {
+            scenarios::seed_terminal(directory, true)?;
+            let workspace = directory.join("terminal-project");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::CARGO_ACTIONS => {
             let workspace = directory.join("cargo-actions");
             seed_cargo_actions(&workspace)?;
@@ -867,6 +873,16 @@ fn launch_shared_app<'a>(
         retrowork_platform::StateStore::new(state.join("state.json")).save(&saved),
         "seed the saved project session",
     )?;
+    if scenario == scenarios::EXTERNAL_TERMINAL {
+        let tools = directory.join("toolchain");
+        retrowork_testkit::e2e::link_toolchain(&tools)?;
+        return App::launch_configured(server, setup, &state, directory, "app", |command| {
+            command
+                .env("RUSTUP_TOOLCHAIN", tools)
+                .env("SHELL", directory.join("terminal-shell"))
+                .env_remove("ACTIVE_RUN_SECRET");
+        });
+    }
     if scenario == scenarios::GIT_SYNC {
         return App::launch_configured(server, setup, &state, directory, "app", |command| {
             command
@@ -1378,16 +1394,33 @@ fn run_shared(
             .transpose()?;
         println!("       started in {:.1?}", app.startup);
         let mut ui = Ui::new(&mut app);
-        let outcome = (scenario.run)(&mut ui).and_then(|()| {
+        let outcome = (|| {
+            if scenario.name == scenarios::EXTERNAL_TERMINAL {
+                ui.visible(&scenarios::project_node("project"))?;
+                ui.click("menu.run")?;
+                ui.click("menu.run.run-configuration.Terminal test")?;
+                ui.expect_text_contains("status.message", "Run configuration: Terminal test")?;
+            }
+            (scenario.run)(&mut ui)?;
             if scenario.name == scenarios::GIT_SYNC {
                 scenarios::recover_git_sync(&mut ui, &directory)?;
             }
             Ok(())
-        });
+        })();
         // Evidence of the final state, pass or fail.
         let last = if outcome.is_ok() { "final" } else { "failure" };
         let shot = app.screenshot(last);
         save_state(&mut app, &directory, "app", &mut evidence, coverage);
+        if scenario.name == scenarios::EXTERNAL_TERMINAL {
+            let lifetime = outcome
+                .and(shot.map(drop))
+                .and_then(|()| verify_terminal_lifetime(&mut app, &directory, coverage));
+            evidence.extend(app.screenshots().iter().cloned());
+            if lifetime.is_ok() {
+                evidence.push("terminal-screen.txt".into());
+            }
+            return lifetime;
+        }
         evidence.extend(app.screenshots().iter().cloned());
         outcome.and(shot.map(drop))
     })();
@@ -1399,6 +1432,85 @@ fn run_shared(
         evidence,
         &directory,
     )
+}
+
+fn verify_terminal_lifetime(
+    app: &mut App<'_>,
+    directory: &Path,
+    coverage: &mut Coverage,
+) -> Outcome {
+    io(
+        fs::write(directory.join("hold-shell"), ""),
+        "hold test shells open",
+    )?;
+    let outcome = (|| {
+        let mut ui = Ui::new(app);
+        scenarios::open_terminal_context(&mut ui)?;
+        scenarios::launch_from_terminal_context(&mut ui)?;
+        ui.right_click(&scenarios::project_node("project"))?;
+        ui.press("escape")?;
+        scenarios::launch_terminal_shortcut(&mut ui)?;
+        ui.checkpoint("terminal-sessions-running")?;
+        ui.click("menu.file")?;
+        ui.click("menu.file.close-project")?;
+        ui.expect_text_contains("status.message", "Project closed")?;
+        ui.press("ctrl-q")?;
+        confirm_exit(app, &KEY_EXIT, coverage)
+    })();
+    // Release the probes even if an earlier UI assertion failed.
+    io(
+        fs::write(directory.join("release-shell"), ""),
+        "release test shells",
+    )?;
+    outcome?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let survived = fs::read_to_string(directory.join("shell-survived.txt"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        if survived == 2 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Expected two shells after IDE exit, found {survived}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let tools = directory.join("toolchain");
+    let mut seen = 0;
+    for file in io(fs::read_dir(directory), "list terminal receipts")? {
+        let file = io(file, "read terminal receipt entry")?;
+        if !file.file_name().to_string_lossy().starts_with("shell-")
+            || file.file_name() == "shell-survived.txt"
+        {
+            continue;
+        }
+        let receipt = io(fs::read_to_string(file.path()), "read shell state")?;
+        let expected = [
+            format!("toolchain={}", tools.display()),
+            format!("rustc={}/bin/rustc", tools.display()),
+            "toolchain-source=unset".into(),
+            "run-secret=unset".into(),
+            "terminal=pty".into(),
+        ];
+        if !expected
+            .iter()
+            .all(|value| receipt.lines().any(|line| line == value))
+            || !receipt
+                .lines()
+                .any(|line| line.starts_with("version=rustc "))
+        {
+            return Err(format!("Unexpected terminal shell state: {receipt}"));
+        }
+        seen += 1;
+    }
+    if seen != 7 {
+        return Err(format!("Expected seven shell receipts, found {seen}"));
+    }
+    Ok(())
 }
 
 fn run_source_files(
@@ -2966,6 +3078,16 @@ fn run_negative_controls(
         })
         .collect();
     let wanted = |scenario| only.is_none_or(|only| only == scenario);
+    if wanted(scenarios::EXTERNAL_TERMINAL) {
+        for (name, fault) in [
+            (scenarios::DROPPED_TERMINAL, Fault::DropPointer),
+            (scenarios::DROPPED_TERMINAL_SHORTCUT, Fault::DropKeyboard),
+        ] {
+            reports.push(terminal_negative_control(
+                server, setup, artifacts, name, fault,
+            ));
+        }
+    }
     if wanted(scenarios::INSTALLED_APP) {
         reports.push(packaging::negative_control(server, setup, artifacts));
     }
@@ -3110,6 +3232,54 @@ fn run_negative_controls(
         }
     }
     reports
+}
+
+fn terminal_negative_control(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    name: &'static str,
+    fault: Fault,
+) -> ControlReport {
+    let scenario = scenarios::EXTERNAL_TERMINAL;
+    let directory = artifacts.join("negative-controls").join(name);
+    let result = (|| {
+        let mut app = launch_shared_app(server, setup, &directory, scenario)?;
+        let context = fault == Fault::DropPointer;
+        let mark = {
+            let mut ui = Ui::new(&mut app);
+            if context {
+                scenarios::open_terminal_context(&mut ui)?;
+            } else {
+                ui.visible(&scenarios::project_node("project"))?;
+            }
+            ui.trace_mark()?
+        };
+        let missed = {
+            let mut input = Sabotage::new(&mut app, fault, Duration::from_millis(1200));
+            let mut ui = Ui::new(&mut input);
+            if context {
+                scenarios::launch_from_terminal_context(&mut ui)
+            } else {
+                scenarios::launch_terminal_shortcut(&mut ui)
+            }
+        };
+        Ui::new(&mut app).expect_no_trace(mark, "terminal.started")?;
+        app.screenshot("after")?;
+        Ui::new(&mut app).expect_file("terminal-receipts", "")?;
+        missed
+    })();
+    let failure = result.err();
+    let detected = failure
+        .as_ref()
+        .is_some_and(|error| error.starts_with("trace has no `terminal.started"));
+    ControlReport {
+        name,
+        fault: format!("{fault:?}"),
+        scenario,
+        detected,
+        failure,
+    }
 }
 
 /// A negative control for a scenario that works in the active source: the

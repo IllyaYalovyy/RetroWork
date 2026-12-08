@@ -1644,14 +1644,19 @@ impl UiDriver for App<'_> {
                 .map(drop),
             InputBackend::XTest => {
                 let (x, y) = self.device(at.0, at.1);
-                self.server.fake(MOTION_NOTIFY_EVENT, 0, x, y)?;
                 // X11 reports the wheel as buttons 4 (away from the user) and 5 (toward).
                 let button = if notches > 0 { 5 } else { 4 };
+                // GPUI limits a scroll position to its content only when it
+                // draws. Sent apart, the notches of a turn past the end can
+                // have a frame drawn between them. The caller then sees the
+                // end reached while notches are still to come, and its next
+                // turn the other way is spent on their excess.
+                let mut events = vec![(MOTION_NOTIFY_EVENT, 0, x, y)];
                 for _ in 0..notches.unsigned_abs() {
-                    self.server.fake(BUTTON_PRESS_EVENT, button, x, y)?;
-                    self.server.fake(BUTTON_RELEASE_EVENT, button, x, y)?;
+                    events.push((BUTTON_PRESS_EVENT, button, x, y));
+                    events.push((BUTTON_RELEASE_EVENT, button, x, y));
                 }
-                Ok(())
+                self.server.fake_together(events)
             }
         }
     }

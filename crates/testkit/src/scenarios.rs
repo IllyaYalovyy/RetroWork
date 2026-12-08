@@ -20,6 +20,7 @@ mod dependency_changes;
 mod everyday;
 mod git;
 mod git_sync;
+mod terminal;
 pub use cargo_actions::{
     CARGO_ACTIONS, DROPPED_CARGO_CHECK, choose_cargo_check, prepare_cargo_check,
 };
@@ -48,6 +49,7 @@ pub use git::{
 pub use git_sync::{
     DROPPED_BRANCH_PICKER, GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync,
 };
+pub use terminal::*;
 
 /// One user workflow.
 pub struct Scenario {
@@ -128,6 +130,12 @@ pub const DROPPED_ATTACH: &str = "dropped-attach-enter";
 
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: EXTERNAL_TERMINAL,
+        proves: "opens shells from the Project menu, palette, shortcut and both tree contexts in the correct directory",
+        run: external_terminal,
+        native_only: false,
+    },
     Scenario {
         name: CARGO_CREATION,
         proves: "creates and opens a binary through the system folder chooser, refreshes a workspace with a new library, and reports collisions, Cargo errors and exclusions",

@@ -981,6 +981,18 @@ impl ProjectProvider for CargoProvider {
         Toolchain::from_facts(facts).map_or_else(Vec::new, |toolchain| toolchain.inputs())
     }
 
+    fn terminal_environment(
+        &self,
+        root: &Path,
+        facts: &Value,
+    ) -> Result<std::collections::BTreeMap<&'static str, Option<std::ffi::OsString>>, String> {
+        Toolchain::from_facts(facts)
+            .ok_or_else(|| {
+                "Cargo toolchain information is unavailable. Reload the project.".to_owned()
+            })?
+            .terminal_environment(root, std::env::var_os("PATH").as_deref())
+    }
+
     fn project_details(&self, facts: &Value) -> Vec<String> {
         Toolchain::from_facts(facts).map_or_else(Vec::new, |toolchain| {
             std::iter::once(format!("Rust toolchain: {}", toolchain.summary()))
