@@ -5,6 +5,10 @@ use super::*;
 pub(super) struct TreeView(pub(super) Rc<ProjectWorkspace>, pub(super) Rc<git::Git>);
 
 impl ViewProvider for TreeView {
+    fn opens_documents(&self) -> bool {
+        true
+    }
+
     fn content(&self, _shell: &Shell) -> ViewContent {
         let state = self.0.state.borrow();
         fn qualify(node: &mut TreeNode, session: &Session) {

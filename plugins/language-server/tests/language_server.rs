@@ -1256,6 +1256,120 @@ fn cancelled_and_outdated_answers_are_never_applied() {
 }
 
 #[test]
+fn outline_discards_late_answers_and_rows_and_retries_interrupted_analysis() {
+    const METHOD: &str = "textDocument/documentSymbol";
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "mod first { fn child() {} }").unwrap();
+    let mut platform = project.platform(&[
+        "--defer-answers",
+        "--capabilities",
+        r#"{"documentSymbolProvider":true}"#,
+    ]);
+    let document = open_ready(&mut platform, &project);
+    let view = ViewId::literal("language-server.outline");
+    let target = ViewTarget::View(view.clone());
+    let outline = |platform: &Platform| match platform.view_content(&view) {
+        Some(ViewContent::Tree(tree)) => tree,
+        other => panic!("expected the Outline tree, got {other:?}"),
+    };
+    let wait_request = |platform: &mut Platform, count: usize| {
+        settle_log(platform, &project, "outline request", |log| {
+            log.iter().filter(|entry| entry["method"] == METHOD).count() == count
+        });
+        project.received_of(METHOD)[count - 1]["id"].clone()
+    };
+    let symbols = |parent: &str| {
+        json!([{
+            "name": parent, "kind": 2,
+            "range": {"start": {"line":0,"character":0}, "end": {"line":0,"character":27}},
+            "selectionRange": range(0, 4),
+            "children": [{
+                "name": "child", "kind": 12,
+                "range": {"start": {"line":0,"character":12}, "end": {"line":0,"character":25}},
+                "selectionRange": range(0, 15),
+            }],
+        }])
+    };
+    let reply = |platform: &mut Platform, request: &Value, result| {
+        server_control(
+            platform,
+            document,
+            "fake/reply",
+            json!({"id": request, "result": result}),
+        );
+    };
+    assert!(project.received_of(METHOD).is_empty());
+    execute(&mut platform, "language-server.show-outline");
+    let first = wait_request(&mut platform, 1);
+    edit(&mut platform, document, "mod newer { fn child() {} }");
+    reply(&mut platform, &first, symbols("first"));
+    assert!(outline(&platform).roots.is_empty());
+    assert_eq!(
+        project.received_of("$/cancelRequest")[0]["params"]["id"],
+        first
+    );
+
+    let interrupted = wait_request(&mut platform, 2);
+    server_control(
+        &mut platform,
+        document,
+        "fake/reply",
+        json!({
+            "id": interrupted, "errorCode": -32801, "error": "Content modified",
+        }),
+    );
+    let current = wait_request(&mut platform, 3);
+    reply(&mut platform, &current, symbols("newer"));
+
+    let tree = outline(&platform);
+    let rows = tree.visible();
+    assert_eq!(
+        rows.iter()
+            .map(|(depth, node)| (*depth, node.label.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, "newer"), (1, "child")]
+    );
+    let parent = rows[0].1.id.clone();
+    let child = rows[1].1.id.clone();
+    let session = session(&platform, document).unwrap();
+    session.set_cursor(TextPoint::new(1, 20));
+    assert_eq!(outline(&platform).selected.as_deref(), Some(child.as_str()));
+    session.set_cursor(TextPoint::new(1, 26));
+    assert_eq!(
+        outline(&platform).selected.as_deref(),
+        Some(parent.as_str())
+    );
+    assert!(platform.shell_mut().take_focus_request().is_none());
+
+    platform
+        .view_event(&target, ViewEvent::TreeSelect(child.clone()))
+        .unwrap();
+    assert_eq!(revealed(&platform, document), Some(TextPoint::new(1, 16)));
+
+    edit(&mut platform, document, "mod later { fn child() {} }");
+    let switched_away = wait_request(&mut platform, 4);
+    open(&mut platform, &project.file("notes.txt"));
+    reply(&mut platform, &switched_away, symbols("later"));
+    let tree = outline(&platform);
+    assert!(tree.roots.is_empty());
+    assert_eq!(tree.empty_hint, "No language server");
+
+    platform.activate_document(document);
+    let switched_back = wait_request(&mut platform, 5);
+    reply(&mut platform, &switched_back, symbols("later"));
+    platform
+        .view_event(&target, ViewEvent::TreeSelect(parent))
+        .unwrap();
+    assert_eq!(revealed(&platform, document), Some(TextPoint::new(1, 16)));
+    assert!(platform.shell_mut().take_focus_request().is_none());
+    let tree = outline(&platform);
+    platform
+        .view_event(&target, ViewEvent::TreeSelect(tree.roots[0].id.clone()))
+        .unwrap();
+    assert_eq!(revealed(&platform, document), Some(TextPoint::new(1, 5)));
+}
+
+#[test]
 fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
     use retrowork_platform::document_session::{SemanticColor, SemanticHighlighting, SemanticKind};
 

@@ -1223,3 +1223,12 @@ result while a new request runs. The decoration collection lets RetroWork
 use modifier bits and clear the previous revision on edit while sharing its
 existing language client. Range fills and frames affect the background
 and outline. No upstream API change, new library or external tool is needed.
+
+## Use the docked tree and existing language client for Outline
+
+Outline shares the document-symbol decoder with Navigation and uses the
+language client's synchronization, cancellation and position conversion.
+The docked tree already renders indentation and selection. Its symbol
+branches stay expanded so users can jump from a parent row with the same
+interaction as a child row. The component tree uses branch clicks for
+disclosure, so it would need a separate navigation interaction.

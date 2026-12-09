@@ -636,6 +636,14 @@ declaration, type or implementation opens at once. Other results appear in
 *Navigation*, where clicking a row jumps to its source. The call hierarchy
 lists direct callers and callees.
 
+**View > Outline** (`Ctrl+Alt+U`) opens the Outline tab in the left dock.
+It follows the active file and refreshes after unsaved edits while leaving
+keyboard focus in the editor. Click a symbol to jump to its name. The
+innermost symbol containing the caret is highlighted. The view shows up to
+1,000 symbols and uses the hierarchy the language server supplies. A flat
+server response appears as a flat list. Files without a server that supports
+document symbols show an explanation.
+
 From an open Rust source, Go to Symbol in Workspace (`Ctrl+T`) focuses a
 search field in *Navigation*. Type a name to search the workspace served by
 that file's language server. Click a match or press Enter to open the

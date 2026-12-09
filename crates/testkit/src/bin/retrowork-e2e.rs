@@ -821,6 +821,7 @@ fn launch_shared_app<'a>(
         scenarios::PROJECT_REFRESH
         | scenarios::RUST_SEMANTIC_HIGHLIGHTING
         | scenarios::RUST_SYMBOL_NAVIGATION
+        | scenarios::RUST_OUTLINE
         | scenarios::RUST_COMPLETION_IMPORT
         | scenarios::RUST_EXTRACT_FUNCTION
         | scenarios::RUST_FORMATTING
@@ -2691,6 +2692,11 @@ fn run_negative_controls(
             scenarios::RUST_SEMANTIC_HIGHLIGHTING,
         ),
         (
+            scenarios::DROPPED_OUTLINE_SHORTCUT,
+            Fault::DropKeyboard,
+            scenarios::RUST_OUTLINE,
+        ),
+        (
             "dropped-keyboard-searching-rust-symbols",
             Fault::DropKeyboard,
             scenarios::RUST_SYMBOL_NAVIGATION,
@@ -2863,6 +2869,12 @@ fn run_negative_controls(
                 let main = prepared
                     .then(|| scenarios::open_workspace_main(&mut Ui::new(&mut app)))
                     .transpose()?;
+                if scenario == scenarios::RUST_OUTLINE {
+                    let mut ui = Ui::new(&mut app);
+                    scenarios::select_workspace_main(&mut ui)?;
+                    ui.click("doc.source")?;
+                    ui.expect_focused("doc.source")?;
+                }
                 if scenario == scenarios::RUST_SYMBOL_NAVIGATION {
                     scenarios::prepare_rust_symbol_navigation(&mut Ui::new(&mut app))?;
                 }
@@ -2972,6 +2984,7 @@ fn run_negative_controls(
                         ("rust-analyzer-diagnostics-and-navigation", Some(main)) => {
                             scenarios::diagnose_and_navigate_rust(&mut ui, &main)
                         }
+                        (scenarios::RUST_OUTLINE, _) => scenarios::show_outline_shortcut(&mut ui),
                         (scenarios::RUST_SYMBOL_NAVIGATION, _) => {
                             scenarios::navigate_rust_symbols(&mut ui)
                         }
@@ -3109,6 +3122,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_COMPLETION_PICK => {
                             "timed out waiting for `status.message`"
+                        }
+                        scenarios::DROPPED_OUTLINE_SHORTCUT => {
+                            "trace has no `ui.activate key.ctrl-alt-u`"
                         }
                         "dropped-keyboard-searching-rust-symbols" => {
                             "trace has no `ui.activate key.ctrl-t`"

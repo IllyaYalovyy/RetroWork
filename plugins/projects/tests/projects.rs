@@ -3685,18 +3685,26 @@ fn terminal_reports_missing_context_and_failed_launchers_then_retries() {
             .contains("Open a project first")
     );
     open(&mut platform, project.path());
+    let before = platform.shell().trace().last_seq();
     execute(&mut platform, id).unwrap();
     settle(&mut platform, "terminal executable missing", |p| {
-        p.shell().status().contains("Cannot start")
+        p.shell()
+            .trace()
+            .since(before)
+            .iter()
+            .any(|event| event.kind == "terminal.failed" && event.detail.contains("Cannot start"))
     });
     fs::write(&launcher, "#!/bin/sh\nexit 23\n").unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let before = platform.shell().trace().last_seq();
     execute(&mut platform, id).unwrap();
     settle(&mut platform, "terminal executable failed", |p| {
-        p.shell().status().contains("exit status: 23")
+        p.shell().trace().since(before).iter().any(|event| {
+            event.kind == "terminal.failed" && event.detail.contains("exit status: 23")
+        })
     });
     fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
-    let before = platform.shell().trace().since(0).last().unwrap().seq;
+    let before = platform.shell().trace().last_seq();
     execute(&mut platform, id).unwrap();
     settle(&mut platform, "terminal retry starts", |p| {
         p.shell()

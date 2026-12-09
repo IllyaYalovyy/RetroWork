@@ -148,6 +148,8 @@ pub struct ViewSpec {
     pub id: ViewId,
     pub title: String,
     pub location: ViewLocation,
+    /// Whether the empty editor can direct users here to open a document.
+    pub opens_documents: bool,
     pub order: i32,
     pub owner: ModuleId,
 }

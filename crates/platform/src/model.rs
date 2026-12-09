@@ -113,8 +113,9 @@ pub struct TreeNode {
     pub id: String,
     pub label: String,
     pub children: Vec<TreeNode>,
-    /// Folders can be expanded; leaves can be activated.
+    /// Whether the row toggles its children instead of activating the item.
     pub is_folder: bool,
+    /// Whether the children are visible, including under selectable rows.
     pub expanded: bool,
 }
 
@@ -162,7 +163,7 @@ impl TreeModel {
         fn walk<'a>(nodes: &'a [TreeNode], depth: usize, out: &mut Vec<(usize, &'a TreeNode)>) {
             for node in nodes {
                 out.push((depth, node));
-                if node.is_folder && node.expanded {
+                if node.expanded {
                     walk(&node.children, depth + 1, out);
                 }
             }
@@ -406,6 +407,11 @@ pub enum CloseError {
 
 /// Supplies the content of a docked view or a document and handles its events.
 pub trait ViewProvider {
+    /// Whether users can open a document from this view when the editor is empty.
+    fn opens_documents(&self) -> bool {
+        false
+    }
+
     /// Rejects closure while owned work would be lost or a write is still running.
     fn can_close(&self) -> Result<(), crate::CloseError> {
         Ok(())
@@ -517,7 +523,11 @@ mod tests {
                     true,
                     vec![leaf("a"), folder("closed", false, vec![leaf("hidden")])],
                 ),
-                leaf("b"),
+                TreeNode {
+                    children: vec![leaf("c")],
+                    expanded: true,
+                    ..leaf("b")
+                },
             ],
             ..Default::default()
         };
@@ -526,7 +536,10 @@ mod tests {
             .into_iter()
             .map(|(depth, node)| (depth, node.id.as_str()))
             .collect();
-        assert_eq!(visible, [(0, "open"), (1, "a"), (1, "closed"), (0, "b")]);
+        assert_eq!(
+            visible,
+            [(0, "open"), (1, "a"), (1, "closed"), (0, "b"), (1, "c")]
+        );
     }
 
     #[test]

@@ -402,6 +402,13 @@ closed may require a new measurement.
   exceeds the size limit or Cargo exceeds the diagnostic count limit.
   Cargo can run scripts and macros during a check even when those are off for analysis.
   With check on save off, compiler-only diagnostics still appear after Build.
+- Outline in the left dock follows the active source and its unsaved edits.
+  Open it from View, with Ctrl+Alt+U or from its dock tab. Parent and child
+  symbols each jump to their declaration, and the innermost symbol containing
+  the caret is highlighted. Background refresh leaves focus alone and
+  discards replies for old text or tabs. The list is capped at 1,000 symbols,
+  requires a language server with document symbol support and uses the
+  hierarchy provided by that server.
 - Completion, signature help, documentation, rename and code actions run only
   from the Code menu or their shortcuts and answer in the Assistance view;
   there are no automatic popups, hover text or inserted virtual text. A

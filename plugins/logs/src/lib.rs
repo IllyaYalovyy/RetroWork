@@ -361,6 +361,10 @@ const SOURCE_PREFIX: &str = "source:";
 struct SourcesView(Rc<LogWorkspace>);
 
 impl ViewProvider for SourcesView {
+    fn opens_documents(&self) -> bool {
+        true
+    }
+
     fn content(&self, _shell: &Shell) -> ViewContent {
         let state = self.0.state.borrow();
         let mut groups: Vec<&str> = state

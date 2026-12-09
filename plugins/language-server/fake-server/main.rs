@@ -388,7 +388,10 @@ fn main() {
                     if let Some(error) = request.params["error"].as_str() {
                         send(Response::new_err(
                             id,
-                            ErrorCode::RequestFailed as i32,
+                            request.params["errorCode"]
+                                .as_i64()
+                                .and_then(|code| i32::try_from(code).ok())
+                                .unwrap_or(ErrorCode::RequestFailed as i32),
                             error.into(),
                         ));
                     } else {
@@ -523,9 +526,12 @@ fn main() {
                     for id in held.drain(..) {
                         send(Response::new_ok(id, json!({ "version": version })));
                     }
-                    // The semantic test releases old and new replies separately.
+                    // These requests let tests release replies out of order.
                     for (id, method) in deferred.extract_if(.., |(_, method)| {
-                        method != "textDocument/semanticTokens/full"
+                        !matches!(
+                            method.as_str(),
+                            "textDocument/semanticTokens/full" | "textDocument/documentSymbol"
+                        )
                     }) {
                         send(Response::new_ok(id, navigation_answer(&options, &method)));
                     }

@@ -441,6 +441,7 @@ impl<'a> ActivationContext<'a> {
                 id,
                 title: title.to_owned(),
                 location,
+                opens_documents: provider.opens_documents(),
                 order,
                 owner: self.manifest.id.clone(),
             },

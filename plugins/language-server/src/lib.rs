@@ -47,10 +47,12 @@ mod files;
 mod formatting;
 mod found;
 mod navigation;
+mod outline;
 mod progress;
 mod roots;
 mod semantic;
 mod servers;
+mod symbols;
 mod text;
 
 use std::{
@@ -253,6 +255,7 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.manage(servers.clone());
     cx.observe_documents(servers.clone());
     semantic::contribute(cx, &servers)?;
+    outline::contribute(cx, Rc::clone(&servers))?;
     let status = Rc::clone(&servers);
     cx.status_item(move |shell| status.status_text(shell));
     cx.view(

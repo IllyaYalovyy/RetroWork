@@ -788,6 +788,24 @@ mod tests {
     fn shutdown_blocks_exit_for_a_group_not_yet_published() {
         use std::{fs::File, os::fd::AsFd};
 
+        // Another test forking during launch can inherit the pipe writer until
+        // its child execs. Only the plugin should be able to delay EOF here.
+        const ISOLATED: &str = "RETROWORK_TEST_ISOLATED_PLUGIN_LAUNCH";
+        if std::env::var_os(ISOLATED).is_none() {
+            let thread = thread::current();
+            let test = thread
+                .name()
+                .filter(|name| name.contains("::"))
+                .expect("expected the full test name");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(ISOLATED, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated shutdown test failed: {status}");
+            return;
+        }
+
         const LIMIT: Duration = Duration::from_secs(3);
         let (launching, launch_pending) = bounded(1);
         let (release, hold) = bounded(1);

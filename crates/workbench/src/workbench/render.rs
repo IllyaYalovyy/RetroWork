@@ -592,14 +592,14 @@ impl Workbench {
             .child(div().flex_1().min_h_0().child(content))
     }
 
-    /// What the centre says when no document is open: where documents come
-    /// from, named by the views the modules docked on the left.
+    /// Names the left-dock views that can open the first document.
     fn no_document_hint(&self) -> String {
         let titles: Vec<&str> = self
             .platform
             .contributions()
             .views(ViewLocation::Left)
             .into_iter()
+            .filter(|view| view.opens_documents)
             .map(|view| view.title.as_str())
             .collect();
         match titles.as_slice() {

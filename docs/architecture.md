@@ -1361,6 +1361,19 @@ advertised in the server's initialization response to determine the
 availability of each Go and Code command. Menus and the command palette use
 the same disabled reason. Capability registration is static.
 
+Outline is a left-dock tree contributed by Language Servers. While visible,
+it requests `textDocument/documentSymbol` after a short debounce and shares
+the document-symbol decoder with Navigation. The plugin keeps one request
+or result, keyed by document, path, text revision and server analysis epoch.
+Changing that key or hiding the view withdraws the previous request. Replies
+and row selections are checked against the current key. A row uses the
+server's selection range for the editor jump. Highlighting reads the caret
+in the negotiated position encoding and uses the deepest enclosing symbol
+range. Refresh requests never move focus. The tree shows up to 1,000
+symbols and keeps all branches expanded. Legacy flat replies stay flat.
+An unserved document or a server without document symbol support shows an
+empty state with the reason.
+
 Workspace symbol search shows a table filter in Navigation. Each nonblank
 query uses `workspace/symbol` on the server of the source that opened the
 filter. Typing clears the previous rows and cancels their outstanding

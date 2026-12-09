@@ -20,14 +20,13 @@ use std::{
 use lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
     CallHierarchyOutgoingCall, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
-    DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, GotoDefinitionParams,
-    GotoDefinitionResponse, Location, OneOf, Position, ReferenceContext, ReferenceParams,
-    TextDocumentIdentifier, TextDocumentPositionParams, Uri, WorkspaceSymbolParams,
-    WorkspaceSymbolResponse,
+    GotoDefinitionParams, GotoDefinitionResponse, Location, OneOf, Position, ReferenceContext,
+    ReferenceParams, TextDocumentIdentifier, TextDocumentPositionParams, Uri,
+    WorkspaceSymbolParams, WorkspaceSymbolResponse,
     request::{
         CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
-        DocumentSymbolRequest, GotoDeclaration, GotoDefinition, GotoImplementation,
-        GotoTypeDefinition, References, Request as _, WorkspaceSymbolRequest,
+        GotoDeclaration, GotoDefinition, GotoImplementation, GotoTypeDefinition, References,
+        Request as _, WorkspaceSymbolRequest,
     },
 };
 use retrowork_platform::{
@@ -42,6 +41,7 @@ use crate::{
     files::{FileWorker, Looks},
     found::{self, Found, Loaded, Seen, file_name},
     servers::path_of,
+    symbols,
     text::{self, Encoding},
 };
 
@@ -72,7 +72,7 @@ impl Query {
             Self::CallHierarchy => CallHierarchyPrepare::METHOD,
             Self::WorkspaceSymbols => WorkspaceSymbolRequest::METHOD,
             Self::References => References::METHOD,
-            Self::Symbols => DocumentSymbolRequest::METHOD,
+            Self::Symbols => symbols::METHOD,
         }
     }
 
@@ -105,11 +105,7 @@ impl Query {
                 work_done_progress_params: Default::default(),
                 partial_result_params: Default::default(),
             }),
-            Self::Symbols => serde_json::to_value(DocumentSymbolParams {
-                text_document: document,
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-            }),
+            Self::Symbols => return symbols::params(document),
         };
         value.expect("protocol parameters serialize")
     }
@@ -811,26 +807,16 @@ impl Answer {
                 })
                 .take(MAX_RESULTS)
                 .collect(),
-            Query::Symbols => {
-                match serde_json::from_value::<Option<DocumentSymbolResponse>>(value)
-                    .map_err(invalid)?
-                {
-                    None => Vec::new(),
-                    Some(DocumentSymbolResponse::Flat(symbols)) => (symbols.iter())
-                        .filter_map(|symbol| {
-                            let kind = format!("{:?}", symbol.kind);
-                            let location = &symbol.location;
-                            at(&symbol.name, &kind, &location.uri, location.range.start)
-                        })
-                        .take(MAX_RESULTS)
-                        .collect(),
-                    Some(DocumentSymbolResponse::Nested(symbols)) => {
-                        let mut places = Vec::new();
-                        flatten(symbols, 0, &self.origin, &mut places);
-                        places
-                    }
-                }
-            }
+            Query::Symbols => symbols::decode(value, &self.origin)
+                .map_err(invalid)?
+                .into_iter()
+                .map(|symbol| Place {
+                    name: format!("{}{}", "  ".repeat(symbol.depth), symbol.name),
+                    kind: format!("{:?}", symbol.kind),
+                    path: symbol.path,
+                    start: symbol.selection,
+                })
+                .collect(),
             Query::WorkspaceSymbols => {
                 match serde_json::from_value::<Option<WorkspaceSymbolResponse>>(value)
                     .map_err(invalid)?
@@ -911,22 +897,6 @@ impl Answer {
                 })
             })
             .collect()
-    }
-}
-
-/// Lists nested symbols depth first, each name indented by its depth.
-fn flatten(symbols: Vec<DocumentSymbol>, depth: usize, path: &Path, places: &mut Vec<Place>) {
-    for symbol in symbols {
-        if places.len() >= MAX_RESULTS {
-            return;
-        }
-        places.push(Place {
-            name: format!("{}{}", "  ".repeat(depth), symbol.name),
-            kind: format!("{:?}", symbol.kind),
-            path: path.to_path_buf(),
-            start: symbol.selection_range.start,
-        });
-        flatten(symbol.children.unwrap_or_default(), depth + 1, path, places);
     }
 }
 

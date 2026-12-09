@@ -445,6 +445,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_OUTLINE,
+        proves: "the Outline menu, shortcut, dock tab and symbol rows work with real input; nested symbols follow unsaved text and tab changes, and caret motion updates the highlight",
+        run: rust_outline,
+        native_only: true,
+    },
+    Scenario {
         name: RUST_SYMBOL_NAVIGATION,
         proves: "Go menu declaration, type and implementation jumps, incoming and outgoing call results, and live workspace symbol search by menu and Ctrl+T with result selection by Enter and pointer, using rust-analyzer",
         run: rust_symbol_navigation,
@@ -1528,6 +1534,128 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     ui.click(&symbol)?;
     ui.expect_text_contains("doc.position", "Ln 2, Col 4")?;
     ui.checkpoint("symbol-opened")
+}
+
+/// Native navigation through the active document's Outline.
+pub const RUST_OUTLINE: &str = "rust-outline";
+/// Keyboard fault applied to the Outline shortcut.
+pub const DROPPED_OUTLINE_SHORTCUT: &str = "dropped-outline-shortcut";
+const OUTLINE_TAB: &str = "dock.left.tab.language-server.outline";
+const OUTLINE_ROW: &str = "view.language-server.outline.node.";
+
+fn rust_outline(ui: &mut Ui<'_>) -> Outcome {
+    let main = select_workspace_main(ui)?;
+    let main = format!("doc.tab.projects.source:{main}");
+    ui.double_click(&project_node("target:greeter:lib:greeter"))?;
+    ui.expect_text_contains("doc.source", "pub fn greeting")?;
+    let (library, _) = selected_document(ui, "projects.source")?;
+    ui.double_click(&project_node("file:Cargo.toml"))?;
+    ui.expect_text_contains("doc.source", "[workspace]")?;
+    let (manifest, _) = selected_document(ui, "projects.source")?;
+    ui.click(&main)?;
+    ui.click("doc.source")?;
+
+    let mark = ui.trace_mark()?;
+    ui.click("menu.view")?;
+    ui.expect_present("menu.view.outline")?;
+    ui.checkpoint("outline-menu")?;
+    ui.click("menu.view.outline")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "menu.view.outline"),
+            ("view.activated", "language-server.outline"),
+        ],
+    )?;
+    ui.expect_selected(OUTLINE_TAB, true)?;
+    outline_row(ui, "main")?;
+    ui.click("doc.source")?;
+
+    ui.press("ctrl-end")?;
+    ui.type_text("mod outline_fixture { fn outline_inner() {} }")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    let parent = outline_row(ui, "outline_fixture")?;
+    let child = outline_row(ui, "outline_inner")?;
+    ui.expect_focused("doc.source")?;
+    ui.checkpoint("outline-after-edit")?;
+    let mark = ui.trace_mark()?;
+    ui.click(&child)?;
+    ui.expect_trace(
+        mark,
+        &[("ui.mouse_down", ""), ("outline.revealed", "outline_inner")],
+    )?;
+    ui.expect_text_contains("doc.position", "Ln 4, Col 26")?;
+    ui.expect_selected(&child, true)?;
+    ui.expect_selected(&parent, false)?;
+    ui.checkpoint("outline-child-selected")?;
+
+    ui.click(&parent)?;
+    ui.expect_text_contains("doc.position", "Ln 4, Col 5")?;
+    ui.expect_selected(&parent, true)?;
+    ui.expect_focused("doc.source")?;
+    ui.press_repeatedly("right", 21)?;
+    ui.expect_selected(&child, true)?;
+
+    ui.click(&library)?;
+    outline_row(ui, "greeting")?;
+    ui.expect_absent(&child)?;
+    ui.checkpoint("outline-other-tab")?;
+    ui.click(&manifest)?;
+    ui.expect_text("view.language-server.outline.empty", "No language server")?;
+    ui.expect_count(OUTLINE_ROW, 0)?;
+    ui.checkpoint("outline-unserved")?;
+
+    ui.click(&main)?;
+    reach_dock_tab(ui, "left", PROJECTS_TAB)?;
+    ui.click("doc.source")?;
+    show_outline_shortcut(ui)?;
+    outline_row(ui, "outline_inner")?;
+    ui.expect_focused("doc.source")?;
+    ui.checkpoint("outline-shortcut")?;
+
+    reach_dock_tab(ui, "left", PROJECTS_TAB)?;
+    let mark = ui.trace_mark()?;
+    reach_dock_tab(ui, "left", OUTLINE_TAB)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", OUTLINE_TAB),
+            ("view.activated", "language-server.outline"),
+        ],
+    )?;
+    ui.expect_selected(OUTLINE_TAB, true)?;
+    outline_row(ui, "outline_inner")?;
+    ui.checkpoint("outline-dock-tab")
+}
+
+/// Shows Outline from the editor and checks that the shortcut reached it.
+pub fn show_outline_shortcut(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-alt-u")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.ctrl-alt-u"),
+            ("command.executed", "language-server.show-outline"),
+        ],
+    )?;
+    ui.expect_selected(OUTLINE_TAB, true)
+}
+
+fn outline_row(ui: &mut Ui<'_>, name: &str) -> Outcome<String> {
+    let row = |node: &&retrowork_workbench::semantics::UiNode| node.label == name;
+    let snapshot = ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.wait_for(&format!("Outline symbol {name}"), |snapshot| {
+            snapshot.with_prefix(OUTLINE_ROW).iter().any(row)
+        })
+    })?;
+    Ok(snapshot
+        .with_prefix(OUTLINE_ROW)
+        .into_iter()
+        .find(row)
+        .expect("the condition found the symbol")
+        .id
+        .clone())
 }
 
 /// Native cursor and workspace navigation against the Rust fixture.
@@ -5766,7 +5894,6 @@ fn open_auth(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn tree_selection_opens_log(ui: &mut Ui<'_>) -> Outcome {
-    // The workbench names the left-dock views, where documents come from.
     ui.expect_text(
         "doc.empty",
         "No document is open. Open one from Sources or Projects.",
