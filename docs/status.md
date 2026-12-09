@@ -247,11 +247,19 @@ closed may require a new measurement.
 - Rust sources (`.rs`) are highlighted by GPUI Kit's Tree-sitter editor
   integration with the `tree-sitter-rust` grammar. The editor module names the
   language in `SourceModel::language`, following Save As; the workbench hands
-  it to the editor and shows it in the status line. No highlighter code is
-  custom: edits reparse incrementally within 2 ms on the UI thread, larger
+  it to the editor and shows it in the status line. GPUI Kit reparses edits
+  incrementally within 2 ms on the UI thread, while larger
   files and slower parses finish in a debounced, cancellable background parse,
   and a background tree whose text has changed is discarded. Closing a
   document drops its editor, parser, tree and pending parse.
+- In the active Rust source, rust-analyzer refines the foreground for types,
+  traits, functions, macros, mutable bindings, lifetimes and unsafe operations
+  in both themes. During indexing, after an edit, or without a ready server,
+  Tree-sitter supplies the colors until tokens for the current text arrive.
+  Closing the tab or switching away releases its semantic colors and cancels
+  pending work. The live `editor.semantic-highlighting` setting defaults to
+  `true`. Sources over 256 KiB or results over 16,384 tokens use syntax colors
+  with a limit message on the editor status line.
 - Rust sources in Cargo projects are analysed by rust-analyzer through the
   Language Servers module (`plugins/language-server`), a reusable client built
   on `lsp-server` and `lsp-types`; `plugins/rust` holds all rust-analyzer

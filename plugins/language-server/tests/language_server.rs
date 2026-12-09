@@ -47,6 +47,7 @@ fn fake_root(file: &Path) -> Option<PathBuf> {
 /// An adapter that registers the fake server for `.fake` files.
 struct FakeAdapter {
     name: &'static str,
+    language: &'static str,
     program: String,
     args: Vec<String>,
     start_timeout: Duration,
@@ -68,8 +69,15 @@ impl Module for FakeAdapter {
                 process: None,
                 workspace_command: None,
                 name: self.name.into(),
-                language_id: "fake".into(),
-                extensions: vec!["fake".into()],
+                language_id: self.language.into(),
+                extensions: vec![
+                    if self.language == "rust" {
+                        "rs"
+                    } else {
+                        "fake"
+                    }
+                    .into(),
+                ],
                 program: self.program.clone(),
                 args: self.args.clone(),
                 // The mode is what `project.fake` says, `test` when empty.
@@ -162,6 +170,7 @@ impl Project {
         args.extend(flags.iter().map(|flag| (*flag).to_owned()));
         FakeAdapter {
             name: "fake",
+            language: "fake",
             program: program.into(),
             args,
             start_timeout,
@@ -1247,6 +1256,168 @@ fn cancelled_and_outdated_answers_are_never_applied() {
 }
 
 #[test]
+fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
+    use retrowork_platform::document_session::{SemanticColor, SemanticHighlighting, SemanticKind};
+
+    const METHOD: &str = "textDocument/semanticTokens/full";
+    let project = Project::new();
+    let rust = project.file("main.rs");
+    let settings = project.file("settings.toml");
+    fs::write(&rust, "Type").unwrap();
+    let mut platform = Platform::builder()
+        .user_settings(&settings)
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .module(FakeAdapter {
+            language: "rust",
+            ..project.adapter(
+                FAKE,
+                &[
+                    "--defer-answers",
+                    "--capabilities",
+                    r#"{"semanticTokensProvider":{"legend":{"tokenTypes":["struct"],"tokenModifiers":[]},"full":true}}"#,
+                ],
+                Duration::from_secs(8),
+            )
+        })
+        .build();
+    let id = open(&mut platform, &rust);
+    let document = session(&platform, id).unwrap();
+    let wait_request = |platform: &mut Platform, count: usize| {
+        settle_log(platform, &project, "semantic request", |log| {
+            log.iter().filter(|entry| entry["method"] == METHOD).count() == count
+        });
+        project.received_of(METHOD)[count - 1]["id"].clone()
+    };
+    let expect_no_request = |platform: &mut Platform, id, count| {
+        let deadline = Instant::now() + Duration::from_millis(220);
+        settle(platform, "the debounce to elapse", |_| {
+            Instant::now() >= deadline
+        });
+        server_control(platform, id, "fake/echo", Value::Null);
+        assert_eq!(project.received_of(METHOD).len(), count);
+    };
+    let reply = |platform: &mut Platform, id, request: &Value, data: Value| {
+        server_control(
+            platform,
+            id,
+            "fake/reply",
+            json!({
+                "id": request, "result": { "data": data },
+            }),
+        );
+    };
+    let first = wait_request(&mut platform, 1);
+    edit(&mut platform, id, "intermediate");
+    edit(&mut platform, id, "/*😀*/ Type");
+    reply(&mut platform, id, &first, json!([0, 0, 4, 0, 0]));
+    assert!(document.semantic_highlighting().is_none());
+    assert_eq!(
+        project.received_of("$/cancelRequest")[0]["params"]["id"],
+        first
+    );
+    let latest = wait_request(&mut platform, 2);
+    reply(&mut platform, id, &latest, json!([0, 7, 4, 0, 0]));
+    let Some(SemanticHighlighting::Colors(colors)) = document.semantic_highlighting() else {
+        panic!("the current reply did not color the document");
+    };
+    assert_eq!(
+        &*colors,
+        &[SemanticColor {
+            range: 9..13,
+            kind: SemanticKind::Type
+        }]
+    );
+
+    edit(&mut platform, id, &" ".repeat(256 * 1024 + 1));
+    assert!(matches!(
+        document.semantic_highlighting(),
+        Some(SemanticHighlighting::Reduced)
+    ));
+    expect_no_request(&mut platform, id, 2);
+    edit(&mut platform, id, "Type");
+    let closing = wait_request(&mut platform, 3);
+    platform.close_document(id);
+    settle_log(&mut platform, &project, "cancel after closing", |log| {
+        log.iter()
+            .any(|entry| entry["method"] == "$/cancelRequest" && entry["params"]["id"] == closing)
+    });
+    assert!(document.semantic_highlighting().is_none());
+
+    let reopened = open(&mut platform, &rust);
+    let current = wait_request(&mut platform, 4);
+    let reopened_session = session(&platform, reopened).unwrap();
+    reply(&mut platform, reopened, &closing, json!([0, 0, 4, 0, 0]));
+    assert!(reopened_session.semantic_highlighting().is_none());
+    reply(&mut platform, reopened, &current, json!([0, 0, 4, 0, 0]));
+    assert!(matches!(
+        reopened_session.semantic_highlighting(),
+        Some(SemanticHighlighting::Colors(_))
+    ));
+
+    fs::write(&settings, "[editor]\nsemantic-highlighting = false\n").unwrap();
+    platform.settings().reload(platform.shell_mut());
+    execute(&mut platform, COMMAND_CLEAR_OUTPUT);
+    assert!(reopened_session.semantic_highlighting().is_none());
+    edit(&mut platform, reopened, "More");
+    let analysis_epoch = servers(&platform)
+        .analysis_epoch(reopened, "fake/echo")
+        .unwrap();
+    server_control(
+        &mut platform,
+        reopened,
+        "fake/semantic-refresh",
+        Value::Null,
+    );
+    assert_eq!(
+        servers(&platform)
+            .analysis_epoch(reopened, "fake/echo")
+            .unwrap(),
+        analysis_epoch
+    );
+    expect_no_request(&mut platform, reopened, 4);
+
+    fs::write(&settings, "[editor]\nsemantic-highlighting = true\n").unwrap();
+    platform.settings().reload(platform.shell_mut());
+    execute(&mut platform, COMMAND_CLEAR_OUTPUT);
+    let enabled = wait_request(&mut platform, 5);
+    reply(&mut platform, reopened, &enabled, json!([0, 0, 4, 0, 0]));
+    assert!(matches!(
+        reopened_session.semantic_highlighting(),
+        Some(SemanticHighlighting::Colors(_))
+    ));
+
+    server_control(
+        &mut platform,
+        reopened,
+        "fake/semantic-refresh",
+        Value::Null,
+    );
+    assert!(reopened_session.semantic_highlighting().is_none());
+    let stale = wait_request(&mut platform, 6);
+    server_control(
+        &mut platform,
+        reopened,
+        "fake/semantic-refresh",
+        Value::Null,
+    );
+    let fresh = wait_request(&mut platform, 7);
+    reply(&mut platform, reopened, &stale, json!([0, 0, 4, 0, 0]));
+    assert!(reopened_session.semantic_highlighting().is_none());
+    reply(&mut platform, reopened, &fresh, json!([0, 0, 4, 0, 0]));
+    assert!(matches!(
+        reopened_session.semantic_highlighting(),
+        Some(SemanticHighlighting::Colors(_))
+    ));
+    assert_eq!(
+        servers(&platform)
+            .analysis_epoch(reopened, "fake/echo")
+            .unwrap(),
+        analysis_epoch
+    );
+}
+
+#[test]
 fn requests_are_refused_with_a_reason() {
     let project = Project::new();
     let replies = Replies::default();
@@ -1498,6 +1669,7 @@ fn server_names_are_unique() {
         .module(LanguageServerModule)
         .module(FakeAdapter {
             name: "fake",
+            language: "fake",
             program: FAKE.into(),
             args: Vec::new(),
             start_timeout: Duration::from_secs(1),

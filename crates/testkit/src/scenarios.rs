@@ -439,6 +439,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_SEMANTIC_HIGHLIGHTING,
+        proves: "real rust-analyzer foreground colors differ from syntax colors in light and dark themes, and saving the semantic highlighting setting switches between them",
+        run: rust_semantic_highlighting,
+        native_only: true,
+    },
+    Scenario {
         name: RUST_SYMBOL_NAVIGATION,
         proves: "Go menu declaration, type and implementation jumps, incoming and outgoing call results, and live workspace symbol search by menu and Ctrl+T with result selection by Enter and pointer, using rust-analyzer",
         run: rust_symbol_navigation,
@@ -1176,7 +1182,11 @@ fn source_files(ui: &mut Ui<'_>) -> Outcome {
 
     enter_file_rename(ui, "file:app/src/added_module.rs", "moved_module.rs")?;
     confirm_file_rename(ui, MOVED_MODULE)?;
-    let (moved_tab, _) = selected_document(ui, "projects.source")?;
+    let tab_prefix = added_tab
+        .strip_suffix(ADDED_MODULE)
+        .ok_or_else(|| format!("expected the created file's tab, got {added_tab}"))?;
+    let moved_tab = format!("{tab_prefix}{MOVED_MODULE}");
+    ui.expect_selected(&moved_tab, true)?;
     ui.expect_absent(&added_tab)?;
     ui.expect_text("doc.source", MOVED_MODULE_TEXT)?;
     ui.expect_text("doc.save-state", "Modified")?;
@@ -7362,6 +7372,90 @@ const SETTINGS_TAB: &str = "doc.tab.workbench.settings:all";
 const RESULT_LIMIT: &str = "doc.setting.file-finder.result-limit";
 /// The core setting that needs a restart, in the Settings document.
 const RESTORE_DOCUMENTS: &str = "doc.setting.workbench.restore-documents";
+
+/// Native semantic highlighting and its setting.
+pub const RUST_SEMANTIC_HIGHLIGHTING: &str = "rust-semantic-highlighting";
+/// Gives painted glyphs enough interior pixels for the semantic color checks.
+pub const SEMANTIC_FIXTURE_FONT_SIZE: u32 = 18;
+/// Withdraws the keyboard text used to change the setting.
+pub const DROPPED_SEMANTIC_SETTING: &str = "dropped-text-changing-semantic-highlighting";
+
+/// Opens the editor settings using the File menu.
+pub fn open_semantic_settings(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("menu.file")?;
+    ui.click("menu.file.settings")?;
+    ui.expect_selected(SETTINGS_TAB, true)
+}
+
+/// Enters and saves light-theme settings with semantic colors disabled.
+pub fn disable_light_semantic_colors(ui: &mut Ui<'_>) -> Outcome {
+    save_semantic_settings(ui, "# RetroWork user settings.", "light", false)
+}
+
+fn save_semantic_settings(ui: &mut Ui<'_>, heading: &str, theme: &str, enabled: bool) -> Outcome {
+    edit_settings_file(
+        ui,
+        "doc.open-user",
+        heading,
+        &[
+            "[editor]",
+            &format!("semantic-highlighting = {enabled}"),
+            &format!("font-size = {SEMANTIC_FIXTURE_FONT_SIZE}"),
+            "[workbench]",
+            &format!("theme = \"{theme}\""),
+        ],
+    )
+}
+
+fn rust_semantic_highlighting(ui: &mut Ui<'_>) -> Outcome {
+    let main = select_workspace_main(ui)?;
+    let tab = format!("doc.tab.projects.source:{main}");
+    let expect_colors = |ui: &mut Ui<'_>, dark: bool, enabled| {
+        let palette = [
+            ("types", [0, 107, 107], [98, 218, 207]),
+            ("traits", [48, 83, 165], [147, 175, 255]),
+            ("functions", [112, 67, 142], [208, 168, 240]),
+            ("macros", [133, 72, 7], [245, 188, 115]),
+            ("mutable bindings", [159, 40, 99], [255, 155, 209]),
+            ("lifetimes", [73, 99, 18], [182, 216, 123]),
+            ("unsafe operations", [163, 41, 28], [255, 157, 139]),
+        ];
+        ui.expect_text("status.theme", if dark { "dark" } else { "light" })?;
+        for (meaning, light, dark_color) in palette {
+            let expected = if dark { dark_color } else { light };
+            // Compare the glyph's solid foreground. Subpixel edges can
+            // resemble a semantic color even in the syntax-only frame.
+            ui.expect_painted("doc.source", meaning, enabled, |pixel| pixel == expected)?;
+        }
+        Ok(())
+    };
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| expect_colors(ui, false, true))?;
+    ui.checkpoint("light-semantic")?;
+
+    open_semantic_settings(ui)?;
+    expect_setting(
+        ui,
+        "doc.setting.editor.semantic-highlighting",
+        "true (default)",
+    )?;
+    disable_light_semantic_colors(ui)?;
+    ui.click(&tab)?;
+    expect_colors(ui, false, false)?;
+    ui.expect_painted("doc.source", "syntax keywords", true, keyword_colour)?;
+    ui.checkpoint("light-syntax")?;
+
+    open_semantic_settings(ui)?;
+    save_semantic_settings(ui, "theme = \"light\"", "dark", false)?;
+    ui.click(&tab)?;
+    expect_colors(ui, true, false)?;
+    ui.checkpoint("dark-syntax")?;
+
+    open_semantic_settings(ui)?;
+    save_semantic_settings(ui, "theme = \"dark\"", "dark", true)?;
+    ui.click(&tab)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| expect_colors(ui, true, true))?;
+    ui.checkpoint("dark-semantic")
+}
 
 /// Waits until the Settings document lists `id` with a value containing
 /// `part`. The list draws only the settings that fit, so the search field

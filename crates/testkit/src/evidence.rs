@@ -302,6 +302,17 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "rust-navigation",
     },
     Subject {
+        scenario: crate::scenarios::RUST_SEMANTIC_HIGHLIGHTING,
+        control: crate::scenarios::DROPPED_SEMANTIC_SETTING,
+        checkpoints: &[
+            "light-semantic",
+            "light-syntax",
+            "dark-syntax",
+            "dark-semantic",
+        ],
+        prefix: "rust-semantic",
+    },
+    Subject {
         scenario: crate::scenarios::LANGUAGE_EDIT_PREVIEW,
         control: "dropped-pointer-applying-language-edit",
         checkpoints: &[
@@ -736,7 +747,10 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::TEST_COVERAGE];
+pub const UNDER_REVIEW: &[&str] = &[
+    crate::scenarios::RUST_SEMANTIC_HIGHLIGHTING,
+    crate::scenarios::SOURCE_FILES,
+];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

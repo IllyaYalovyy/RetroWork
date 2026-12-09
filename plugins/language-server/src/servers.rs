@@ -268,6 +268,8 @@ struct Server {
     progress: Progress,
     /// Counts transitions from idle to active work within this process.
     analysis_cycle: u64,
+    /// Invalidates semantic colors without invalidating other analysis results.
+    semantic_refreshes: u64,
     trace: VecDeque<String>,
     stderr: Vec<String>,
     accepts: Accepts,
@@ -279,7 +281,22 @@ struct Server {
     jam_reported: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SemanticEpoch {
+    generation: u64,
+    analysis_cycle: u64,
+    refreshes: u64,
+}
+
 impl Server {
+    fn semantic_epoch(&self) -> SemanticEpoch {
+        SemanticEpoch {
+            generation: self.generation,
+            analysis_cycle: self.analysis_cycle,
+            refreshes: self.semantic_refreshes,
+        }
+    }
+
     fn process(&self) -> Result<ProcessSpec, String> {
         self.spec
             .process
@@ -299,6 +316,9 @@ impl Server {
 
         let caps = &self.capabilities;
         let supported = match method {
+            SemanticTokensFullRequest::METHOD => {
+                self.spec.language_id == "rust" && crate::semantic::full_options(caps).is_some()
+            }
             GotoDefinition::METHOD => matches!(
                 caps.definition_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
@@ -894,6 +914,29 @@ impl LanguageServers {
         document: DocumentId,
         method: &str,
     ) -> Result<(u64, u64), RequestError> {
+        self.with_ready_analysis(document, method, |server| {
+            (server.generation, server.analysis_cycle)
+        })
+    }
+
+    /// Identifies the analysis and semantic refresh used for a token request.
+    pub(crate) fn semantic_epoch(
+        &self,
+        document: DocumentId,
+    ) -> Result<SemanticEpoch, RequestError> {
+        self.with_ready_analysis(
+            document,
+            lsp_types::request::SemanticTokensFullRequest::METHOD,
+            Server::semantic_epoch,
+        )
+    }
+
+    fn with_ready_analysis<T>(
+        &self,
+        document: DocumentId,
+        method: &str,
+        inspect: impl FnOnce(&Server) -> T,
+    ) -> Result<T, RequestError> {
         self.check(document, method)?;
         let state = self.state.borrow();
         let tracked = &state.documents[&document];
@@ -906,7 +949,23 @@ impl LanguageServers {
         if server.progress.is_active() {
             return Err(RequestError::Loading(server.spec.name.clone()));
         }
-        Ok((server.generation, server.analysis_cycle))
+        Ok(inspect(server))
+    }
+
+    /// Supplies the negotiated Rust token legend for the selected semantic epoch.
+    pub(crate) fn semantic_format(
+        &self,
+        document: DocumentId,
+        epoch: SemanticEpoch,
+    ) -> Option<(Encoding, lsp_types::SemanticTokensLegend)> {
+        let state = self.state.borrow();
+        let tracked = state.documents.get(&document)?;
+        let server = state.servers.get(tracked.server?)?;
+        if server.spec.language_id != "rust" || server.semantic_epoch() != epoch {
+            return None;
+        }
+        let options = crate::semantic::full_options(&server.capabilities)?;
+        Some((server.encoding, options.legend.clone()))
     }
 
     /// Returns the URI and caret position in the serving client's encoding.
@@ -1674,6 +1733,7 @@ impl LanguageServers {
                         server.note_work();
                     }
                 }
+                Event::SemanticRefresh => server.semantic_refreshes += 1,
                 Event::Trace(text) => server.record(&text),
                 Event::Diagnostics(params) => {
                     if let Some(document) = publish(&state, index, params, cx.shell) {
@@ -2027,6 +2087,7 @@ impl LanguageServers {
             timeout: None,
             progress: Progress::default(),
             analysis_cycle: 0,
+            semantic_refreshes: 0,
             trace: VecDeque::new(),
             stderr: Vec::new(),
             accepts: Accepts::default(),
@@ -2159,6 +2220,7 @@ fn start(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     let server = &mut state.servers[index];
     server.generation = generation;
     server.analysis_cycle = 0;
+    server.semantic_refreshes = 0;
     server.overlay = None;
     server.stderr.clear();
     server.trace.clear();
@@ -2434,6 +2496,7 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                 ..Default::default()
             }),
             text_document: Some(TextDocumentClientCapabilities {
+                semantic_tokens: Some(crate::semantic::capabilities()),
                 synchronization: Some(TextDocumentSyncClientCapabilities {
                     dynamic_registration: Some(false),
                     will_save: Some(false),
@@ -2523,6 +2586,9 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                 ..TextDocumentClientCapabilities::default()
             }),
             workspace: Some(WorkspaceClientCapabilities {
+                semantic_tokens: Some(lsp_types::SemanticTokensWorkspaceClientCapabilities {
+                    refresh_support: Some(true),
+                }),
                 symbol: Some(lsp_types::WorkspaceSymbolClientCapabilities {
                     dynamic_registration: Some(false),
                     ..Default::default()

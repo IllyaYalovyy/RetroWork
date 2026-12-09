@@ -16,7 +16,7 @@ use std::{
 
 use retrowork_testkit::{
     driver::{Outcome, Ui, UiDriver},
-    e2e::{App, InputBackend, Setup, XServer, copy_dir},
+    e2e::{App, InputBackend, Setup, USER_SETTINGS, XServer, copy_dir},
     sabotage::{Fault, Sabotage},
     scenarios::{
         self, BOTTOM_OUTPUT, BOTTOM_STATISTICS, SCENARIOS, SOURCE_API, SOURCE_AUTH, Scenario,
@@ -819,6 +819,7 @@ fn launch_shared_app<'a>(
             return App::launch(server, setup, &state, directory, "app");
         }
         scenarios::PROJECT_REFRESH
+        | scenarios::RUST_SEMANTIC_HIGHLIGHTING
         | scenarios::RUST_SYMBOL_NAVIGATION
         | scenarios::RUST_COMPLETION_IMPORT
         | scenarios::RUST_EXTRACT_FUNCTION
@@ -984,6 +985,50 @@ esac
         io(
             fs::write(workspace.join(".retrowork-e2e-loaded"), ""),
             "mark the fake analyzer ready",
+        )?;
+    }
+    if scenario == scenarios::RUST_SEMANTIC_HIGHLIGHTING {
+        copy_dir(&setup.fixtures, &directory.join("fixtures"))?;
+        let settings = directory.join(USER_SETTINGS);
+        io(
+            fs::create_dir_all(directory.join("config")),
+            "create semantic highlighting settings folder",
+        )?;
+        io(
+            fs::write(
+                settings,
+                format!(
+                    "# RetroWork user settings.\n[editor]\nfont-size = {}\n",
+                    scenarios::SEMANTIC_FIXTURE_FONT_SIZE,
+                ),
+            ),
+            "seed semantic highlighting font size",
+        )?;
+        io(
+            fs::write(
+                workspace.join("app/src/main.rs"),
+                r#"fn main() {
+    macro_rules! show_total { ($item:expr) => { let _ = $item.0; } }
+    fn measure_sample<'sample_input>(
+        item: &'sample_input impl MeasureMagnitude,
+    ) -> i32 { item.measure_magnitude() }
+    let mut counter_total = CounterValue(10);
+    counter_total.0 += measure_sample(&counter_total);
+    show_total!(counter_total);
+    unsafe { read_counter(&counter_total); }
+}
+
+struct CounterValue(i32);
+trait MeasureMagnitude { fn measure_magnitude(&self) -> i32; }
+impl MeasureMagnitude for CounterValue {
+    fn measure_magnitude(&self) -> i32 { self.0 }
+}
+unsafe fn read_counter(item: *const CounterValue) -> i32 {
+    unsafe { (*item).0 }
+}
+"#,
+            ),
+            "seed Rust semantic highlighting fixture",
         )?;
     }
     if !matches!(
@@ -2641,6 +2686,11 @@ fn run_negative_controls(
             "rust-analyzer-diagnostics-and-navigation",
         ),
         (
+            scenarios::DROPPED_SEMANTIC_SETTING,
+            Fault::DropTypedText,
+            scenarios::RUST_SEMANTIC_HIGHLIGHTING,
+        ),
+        (
             "dropped-keyboard-searching-rust-symbols",
             Fault::DropKeyboard,
             scenarios::RUST_SYMBOL_NAVIGATION,
@@ -2816,6 +2866,9 @@ fn run_negative_controls(
                 if scenario == scenarios::RUST_SYMBOL_NAVIGATION {
                     scenarios::prepare_rust_symbol_navigation(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::RUST_SEMANTIC_HIGHLIGHTING {
+                    scenarios::open_semantic_settings(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::LANGUAGE_EDIT_PREVIEW {
                     scenarios::select_workspace_main(&mut Ui::new(&mut app))?;
                     scenarios::enlarge_edit_preview(&mut Ui::new(&mut app))?;
@@ -2922,6 +2975,9 @@ fn run_negative_controls(
                         (scenarios::RUST_SYMBOL_NAVIGATION, _) => {
                             scenarios::navigate_rust_symbols(&mut ui)
                         }
+                        (scenarios::RUST_SEMANTIC_HIGHLIGHTING, _) => {
+                            scenarios::disable_light_semantic_colors(&mut ui)
+                        }
                         (scenarios::LANGUAGE_EDIT_PREVIEW, _)
                             if name == scenarios::DROPPED_EDIT_DISCLOSURE =>
                         {
@@ -2994,6 +3050,9 @@ fn run_negative_controls(
                 // The scenario failed because of the fault: detected.
                 Ok(Err(failure)) => {
                     let expected = match name {
+                        scenarios::DROPPED_SEMANTIC_SETTING => {
+                            "timed out waiting for `doc.source` to read \"[editor]\""
+                        }
                         scenarios::DROPPED_ATTACH => "trace has no `ui.key_down enter`",
                         scenarios::DROPPED_CARGO_CHECK => "trace has no `ui.activate menu.run.cargo.check`",
                         scenarios::DROPPED_COVERAGE => "trace has no `ui.activate menu.run.cargo.coverage`",

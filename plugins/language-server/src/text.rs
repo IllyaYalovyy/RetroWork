@@ -169,7 +169,7 @@ fn line_chars(text: &Rope, line: usize) -> impl Iterator<Item = char> + '_ {
 }
 
 /// The line content without its LF, CRLF, or CR terminator.
-fn line_content(text: &Rope, line: usize) -> RopeSlice<'_> {
+pub(crate) fn line_content(text: &Rope, line: usize) -> RopeSlice<'_> {
     let line = text.line(line, LineType::LF_CR);
     let mut end = line.len();
     if end > 0 && line.byte(end - 1) == b'\n' {

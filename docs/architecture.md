@@ -1236,6 +1236,28 @@ meanwhile. Shown diagnostics are kept across edits until newer ones arrive
 rather than cleared at every edit, which would leave a document without the
 errors it still has.
 
+### Semantic highlighting
+
+The Language Servers module observes the active Rust document after
+synchronization. It asks for full semantic tokens after 180 ms of quiet,
+using the server's negotiated legend and column encoding. The observer
+keeps one request or result and withdraws it when the active tab, path,
+revision or analysis epoch changes. Semantic refresh requests invalidate
+only semantic colors. A reply must match the synchronized document and
+process before it can publish ranges. The session exposes those ranges only
+for its current revision. The editor clears applied decorations before
+drawing changed text, including input-method composition that has yet to
+reach the session. Undo and redo need fresh tokens like any other edit.
+
+The workbench uses GPUI's text decoration collection to add foreground
+colors to the existing Tree-sitter styles. The live
+`editor.semantic-highlighting` setting disables the request and the layer.
+Sources over 256 KiB skip the request. Replies with more than 16,384 tokens
+are discarded before decoding and the editor shows the same limit message
+as for oversized sources. Full responses share the language client's
+existing message size limit, bounded queues and cancellation. The editor
+uses syntax colors while waiting and whenever semantic analysis is unavailable.
+
 ### Formatting
 
 The Language Servers module sends `textDocument/formatting` or

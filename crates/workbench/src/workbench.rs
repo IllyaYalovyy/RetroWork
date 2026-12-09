@@ -744,6 +744,12 @@ impl Workbench {
             .active_document()
             .map(|document| document.id);
         if self.active_document != active {
+            if let Some(editor) = self
+                .active_document
+                .and_then(|id| self.source_editors.get_mut(&id))
+            {
+                editor.clear_semantic(cx);
+            }
             self.active_document = active;
             if self.path_prompt.is_none() && self.focused_component_table(window, cx).is_none() {
                 // The previous document's focused control may disappear in the next layout.

@@ -10,6 +10,7 @@
 //! - `fake/stderr` by writing the supplied text to stderr and acknowledging it;
 //! - `fake/reply` by releasing a deferred request with the supplied result or error;
 //! - `fake/progress` by publishing a work-done update, then with `null`;
+//! - `fake/semantic-refresh` by asking the client to refresh semantic tokens;
 //! - `fake/held` only when the next `textDocument/didOpen`, `didChange` or
 //!   `didClose` arrives, with that message's version. Cancellation is logged
 //!   but does not answer;
@@ -170,6 +171,7 @@ const SCRIPTED: &[&str] = &[
     "textDocument/codeAction",
     "textDocument/formatting",
     "textDocument/rangeFormatting",
+    "textDocument/semanticTokens/full",
 ];
 
 fn send(message: impl Into<Message>) {
@@ -398,6 +400,14 @@ fn main() {
                     progress(request.params);
                     send(Response::new_ok(request.id, Value::Null));
                 }
+                "fake/semantic-refresh" => {
+                    send(Request::new(
+                        RequestId::from("semantic-refresh".to_owned()),
+                        "workspace/semanticTokens/refresh".into(),
+                        (),
+                    ));
+                    send(Response::new_ok(request.id, Value::Null));
+                }
                 "fake/held" if options.close_input_on_held => close_input(),
                 "fake/held" => held.push(request.id),
                 "textDocument/diagnostic" => {
@@ -513,7 +523,10 @@ fn main() {
                     for id in held.drain(..) {
                         send(Response::new_ok(id, json!({ "version": version })));
                     }
-                    for (id, method) in deferred.drain(..) {
+                    // The semantic test releases old and new replies separately.
+                    for (id, method) in deferred.extract_if(.., |(_, method)| {
+                        method != "textDocument/semanticTokens/full"
+                    }) {
                         send(Response::new_ok(id, navigation_answer(&options, &method)));
                     }
                     let text = (document["text"].as_str())

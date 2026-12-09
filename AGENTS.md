@@ -42,6 +42,7 @@ Every commit must use Illya Yalovyy <1623643+IllyaYalovyy@users.noreply.github.c
 ## Current execution
 
 ktask runs the task queue. Its supervisor gives one task at a time to an agent, runs `bash scripts/check.sh`, has the change reviewed and creates the commit. An agent working on a task changes only what the task needs and does not commit, push, stash or manage tasks; work found outside the task is filed as a follow-up through the supervisor. Supervisor commits use the subject `ktask: task #N, attempt #M`; the commit-message rules above apply to commits made by hand. Do not edit the worktree by hand while a task is running, paused or waiting.
+Native XTEST scenarios cannot start Xwayland inside the worker sandbox; leave them to the supervisor's `bash scripts/check.sh` on the host and do not request a display as a dependency.
 
 ## Resource use
 

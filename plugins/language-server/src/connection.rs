@@ -127,6 +127,8 @@ pub(crate) enum Event {
     Deadline,
     /// A work-done progress update from the server.
     Progress(ProgressParams),
+    /// The server invalidated previously returned semantic tokens.
+    SemanticRefresh,
     /// A server log or trace message, cut before delivery.
     Trace(String),
     /// The server's output ended and its process group was stopped. The text
@@ -363,8 +365,8 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
         .map(drop)
 }
 
-/// Reads messages until the output ends. Answers requests from the server,
-/// which this client supports none of, sends `exit` once `shutdown` is
+/// Reads messages until the output ends. Answers supported server requests,
+/// sends `exit` once `shutdown` is
 /// answered, and passes on other responses and messages meant for the user.
 /// Returns why reading stopped early: a malformed message, or a request whose
 /// answer did not fit in the queue, since the server would wait for it.
@@ -394,6 +396,9 @@ fn read_messages(
                             error.to_string(),
                         ),
                     }
+                } else if method == lsp_types::request::SemanticTokensRefresh::METHOD {
+                    deliver(Event::SemanticRefresh);
+                    Response::new_ok(request.id, ())
                 } else {
                     Response::new_err(
                         request.id,

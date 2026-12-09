@@ -1204,3 +1204,22 @@ It keeps the edit boundaries for individual deletion replay and separate
 undos, and shares identical position snapshots within a group.
 This uses the existing rope and diff libraries and needs no additional
 rendering library or test tool.
+## Rust semantic highlighting
+
+Use the existing `lsp-types` 0.97 capability, legend, request and full token
+result types with the Language Servers module's synchronization, debounce
+timer and request cancellation. Full requests provide one bounded snapshot
+for the active editor and need no delta cache. The existing rust-analyzer
+executable supplies the tokens. The native scenario uses the existing XTEST
+runner to compare rendered foregrounds against Tree-sitter with the setting
+disabled in each theme.
+
+Keep the pinned GPUI Kit 0.10.0 editor and its Tree-sitter adapter.
+GPUI Base's public `EditorState::create_decorations_collection` accepts
+byte ranges and foreground styles layered over syntax. Its
+`DocumentRangeSemanticTokensProvider` asks for the whole buffer via its
+range interface, maps only token types to colors, and keeps the previous
+result while a new request runs. The decoration collection lets RetroWork
+use modifier bits and clear the previous revision on edit while sharing its
+existing language client. Range fills and frames affect the background
+and outline. No upstream API change, new library or external tool is needed.

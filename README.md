@@ -96,6 +96,13 @@ analysis when enabled through the Rust project policy and confirmed for that
 workspace. The debugger handles one local session at a time. See
 [MVP support and limits](docs/status.md#rust-mvp-support).
 
+The active Rust editor uses rust-analyzer to color types, traits, functions,
+macros, mutable bindings, lifetimes and unsafe operations in both themes.
+Tree-sitter supplies syntax colors while analysis is pending or unavailable.
+In **File > Settings**, open the user or project settings file and set
+`editor.semantic-highlighting = false` to use syntax colors alone. The editor
+status line reports when semantic highlighting reaches its file or token limit.
+
 **Run > Test with Coverage** measures the selected Cargo workspace or
 package, or the active run configuration when one is selected. Open a file
 from the Coverage dock to see its measured lines in the gutter. Use

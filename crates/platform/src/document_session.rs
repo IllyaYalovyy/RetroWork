@@ -19,6 +19,34 @@ use std::{
     },
 };
 
+/// A source token's meaning, independent of the editor's theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticKind {
+    Type,
+    Trait,
+    Function,
+    Macro,
+    Mutable,
+    Lifetime,
+    Unsafe,
+}
+
+/// One semantic foreground style and its UTF-8 byte range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemanticColor {
+    pub range: Range<usize>,
+    pub kind: SemanticKind,
+}
+
+/// Semantic foreground styles for one source snapshot.
+#[derive(Clone, Debug)]
+pub enum SemanticHighlighting {
+    /// Byte ranges into the exact text analyzed by the server.
+    Colors(Rc<[SemanticColor]>),
+    /// The source or the server's result exceeded the highlighting budget.
+    Reduced,
+}
+
 /// Typed interactions shared by source providers and their editor views.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SourceEvent {
@@ -166,6 +194,7 @@ struct State {
     cursor: TextPoint,
     selection: Option<Range<usize>>,
     diagnostics: Rc<[Diagnostic]>,
+    semantic_highlighting: Option<(u64, SemanticHighlighting)>,
     /// Diagnostics for one saved revision, merged with live analysis for painting.
     saved_diagnostics: Option<SavedDiagnostics>,
     gutter: GutterMarks,
@@ -304,6 +333,7 @@ impl DocumentSession {
             cursor: TextPoint::default(),
             selection: None,
             diagnostics: Rc::from([]),
+            semantic_highlighting: None,
             saved_diagnostics: None,
             gutter: GutterMarks::default(),
         })))
@@ -872,6 +902,21 @@ impl DocumentSession {
             return Rc::clone(&saved.merged);
         }
         Rc::clone(&state.diagnostics)
+    }
+
+    /// Semantic styles are visible only for the current text revision.
+    pub fn semantic_highlighting(&self) -> Option<SemanticHighlighting> {
+        let state = self.0.borrow();
+        let (revision, highlighting) = state.semantic_highlighting.as_ref()?;
+        (*revision == state.revision).then(|| highlighting.clone())
+    }
+
+    /// Publishes styles for a checked revision, or drops any retained styles.
+    pub fn set_semantic_highlighting(&self, revision: u64, styles: Option<SemanticHighlighting>) {
+        let mut state = self.0.borrow_mut();
+        if styles.is_none() || revision == state.revision {
+            state.semantic_highlighting = styles.map(|styles| (revision, styles));
+        }
     }
 
     /// Live analysis diagnostics. Saved diagnostics have their own project list.

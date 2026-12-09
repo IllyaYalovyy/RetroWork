@@ -49,6 +49,7 @@ mod found;
 mod navigation;
 mod progress;
 mod roots;
+mod semantic;
 mod servers;
 mod text;
 
@@ -251,6 +252,7 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.provide(Rc::clone(&servers))?;
     cx.manage(servers.clone());
     cx.observe_documents(servers.clone());
+    semantic::contribute(cx, &servers)?;
     let status = Rc::clone(&servers);
     cx.status_item(move |shell| status.status_text(shell));
     cx.view(
