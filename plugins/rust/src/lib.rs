@@ -15,6 +15,7 @@
 //! checks on save use the Cargo module's compiler diagnostics.
 
 mod debugger;
+mod modules;
 mod policy;
 mod runnables;
 mod save_checks;
@@ -228,6 +229,7 @@ impl Module for RustModule {
             Some(toolchain.pin(ProcessSpec::new("cargo", folder)))
         }));
         servers.register(cx, analyzer)?;
+        modules::contribute(cx, &workspace, &servers)?;
         let projects = Rc::downgrade(&workspace);
         servers.register_project_names(cx, move || {
             projects

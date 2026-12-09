@@ -12,12 +12,14 @@ impl ViewProvider for TreeView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         let state = self.0.state.borrow();
         fn qualify(node: &mut TreeNode, session: &Session) {
-            node.expanded =
-                if navigation::is_file_id(&node.id) || packages::starts_collapsed(&node.id) {
-                    session.collapsed.contains(&node.id)
-                } else {
-                    !session.collapsed.contains(&node.id) && node.expanded
-                };
+            node.expanded = if navigation::is_file_id(&node.id)
+                || packages::starts_collapsed(&node.id)
+                || source_trees::is_source_tree(&node.id)
+            {
+                session.collapsed.contains(&node.id)
+            } else {
+                !session.collapsed.contains(&node.id) && node.expanded
+            };
             for child in &mut node.children {
                 qualify(child, session);
             }
@@ -55,6 +57,7 @@ impl ViewProvider for TreeView {
                         children: units,
                     });
                 }
+                children.extend(self.0.source_tree_group(project, session));
                 let mut root = TreeNode {
                     id: PROJECT_NODE.into(),
                     label: format!(
@@ -139,8 +142,14 @@ impl TreeView {
                 self.0.expand(&local, cx);
                 let mut state = self.0.state.borrow_mut();
                 let dependency = packages::starts_collapsed(&local);
+                let source_tree = source_trees::is_source_tree(&local);
                 if !state.active.collapsed.remove(&local) {
                     state.active.collapsed.insert(local);
+                }
+                if source_tree {
+                    cx.shell
+                        .trace_mut()
+                        .record("project.source-tree-toggled", &node);
                 }
                 if dependency {
                     cx.shell
@@ -185,7 +194,8 @@ impl TreeView {
                     }
                 }
                 // Folders and units open nothing.
-                if self.0.selected_source().is_ok() {
+                if self.0.selected_source_tree_link().is_some() || self.0.selected_source().is_ok()
+                {
                     self.0.open_selected(cx)?;
                 }
                 Ok(())

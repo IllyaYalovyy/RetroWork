@@ -28,6 +28,7 @@ use lsp_types::{
 };
 use retrowork_platform::task::{Process, ProcessSpec, TaskOutcome};
 use ropey::Rope;
+use serde::Deserialize;
 
 /// Messages waiting for the writer thread. A full queue refuses more, so a
 /// server that stops reading cannot make the application grow without bound.
@@ -485,8 +486,72 @@ pub(crate) fn short_text(text: &str) -> String {
         .collect()
 }
 
+/// Limits recursive decoding and dropping of owned JSON. Nested symbol
+/// arrays and objects use two levels for each source nesting level.
+const MAX_LSP_JSON_DEPTH: usize = 256;
+
 pub(crate) fn read_message(input: &mut impl BufRead) -> io::Result<Option<Message>> {
-    retrowork_platform::framing::read(input)
+    let Some(body) = retrowork_platform::framing::read_body(input)? else {
+        return Ok(None);
+    };
+    let malformed = |error: serde_json::Error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed message: {error}"),
+        )
+    };
+    if exceeds_json_depth(&body) {
+        // Capture an overdeep result as a borrowed JSON range. It can be
+        // traversed without constructing recursive values on either thread.
+        #[derive(Deserialize)]
+        struct Header<'a> {
+            id: Option<RequestId>,
+            method: Option<String>,
+            #[serde(borrow)]
+            result: Option<&'a serde_json::value::RawValue>,
+        }
+        let header: Header<'_> = serde_json::from_slice(&body).map_err(malformed)?;
+        let reason = format!("message exceeds {MAX_LSP_JSON_DEPTH} nested JSON containers");
+        if let Some(id) = header.id
+            && header.method.is_none()
+        {
+            let response = match header.result.and_then(super::deep_symbols::flatten) {
+                Some(symbols) => Response::new_ok(id, symbols),
+                None => Response::new_err(id, ErrorCode::InternalError as i32, reason),
+            };
+            return Ok(Some(response.into()));
+        }
+        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+    }
+    let mut decoder = serde_json::Deserializer::from_slice(&body);
+    decoder.disable_recursion_limit();
+    let message = Message::deserialize(&mut decoder).map_err(malformed)?;
+    decoder.end().map_err(malformed)?;
+    Ok(Some(message))
+}
+
+/// Counts containers outside JSON strings; serde validates the syntax.
+fn exceeds_json_depth(body: &[u8]) -> bool {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut bytes = body.iter();
+    while let Some(&byte) = bytes.next() {
+        match byte {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b'{' | b'[' if !quoted => {
+                depth += 1;
+                if depth > MAX_LSP_JSON_DEPTH {
+                    return true;
+                }
+            }
+            b'}' | b']' if !quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Says how a server ended, for an error message. `stopped` is why reading
@@ -577,6 +642,75 @@ mod tests {
             Some(Message::Notification(notification)) if notification.method == "exit"
         ));
         assert!(read_message(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_overdeep_reply_fails_its_request_without_losing_the_next_frame() {
+        let nested_frame = |depth: usize, id| {
+            let text = serde_json::json!(r#"\"["#.repeat(256));
+            frame(&format!(
+                r#"{{"jsonrpc":"2.0","result":{}{text}{},"id":{id}}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth),
+            ))
+        };
+        let mut bytes = nested_frame(MAX_LSP_JSON_DEPTH - 1, 0);
+        bytes.extend(nested_frame(MAX_LSP_JSON_DEPTH, 1));
+        bytes.extend(frame(r#"{"jsonrpc":"2.0","id":2,"result":"ok"}"#));
+        let mut input = io::Cursor::new(bytes);
+        assert!(matches!(
+            read_message(&mut input).unwrap(),
+            Some(Message::Response(response)) if response.id == 0.into()
+                && response.response_result.is_ok()
+        ));
+        assert!(matches!(
+            read_message(&mut input).unwrap(),
+            Some(Message::Response(response)) if response.id == 1.into()
+                && response.response_result.as_ref().is_err_and(|error| error.message.contains("nested JSON containers"))
+        ));
+        assert!(matches!(
+            read_message(&mut input).unwrap(),
+            Some(Message::Response(response)) if response.id == 2.into()
+                && response.response_result.as_ref().is_ok_and(|value| value == "ok")
+        ));
+    }
+
+    #[test]
+    fn deeply_nested_symbols_keep_their_wide_branch_and_siblings() {
+        let fields = r#""kind":2,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}"#;
+        let ordinary = format!(r#"{{"name":"ordinary",{fields}}}"#);
+        let padding = "x".repeat(768);
+        let wide_symbol = format!(
+            r#"{{"detail":"escaped \" and [{{","name":"{padding}",{fields},"children":null}}"#
+        );
+        const WIDTH: usize = 420;
+        let depth = 132;
+        let mut tree = String::new();
+        for _ in 0..depth {
+            tree.push_str(r#"{"children":["#);
+        }
+        let wide = [wide_symbol.as_str(); WIDTH].join(",");
+        assert!(wide.len() * depth * 2 > retrowork_platform::framing::MAX_MESSAGE_BYTES);
+        tree.push_str(&wide);
+        for _ in 0..depth {
+            tree.push_str(&format!(r#"],"name":"branch",{fields}}}"#));
+        }
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":[{ordinary},{tree},{ordinary}]}}"#);
+        let Some(Message::Response(response)) = read(&frame(&body)).unwrap() else {
+            panic!("expected a document symbols reply")
+        };
+        let symbols: crate::deep_symbols::FlatDocumentSymbols =
+            serde_json::from_value(response.response_result.unwrap()).unwrap();
+        let symbols = symbols.flat_document_symbols;
+        assert_eq!(symbols.len(), 2 + depth + WIDTH);
+        assert_eq!(symbols[0].name, "ordinary");
+        assert_eq!(symbols[0].parent, None);
+        assert_eq!(symbols[depth].parent, Some(depth - 1));
+        assert_eq!(symbols[depth + WIDTH].name, padding);
+        assert_eq!(symbols[depth + WIDTH].parent, Some(depth));
+        let sibling = symbols.last().unwrap();
+        assert_eq!(sibling.name, "ordinary");
+        assert_eq!(sibling.parent, None);
     }
 
     #[test]

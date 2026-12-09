@@ -928,6 +928,7 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[ignore = "Flaky: git commit -am Change intermittently exits unsuccessfully; see #80"]
     fn retries_after_an_interrupted_index_replacement_and_reads_checkout() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

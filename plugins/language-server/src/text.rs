@@ -10,7 +10,7 @@ use ropey::{LineType, Rope, RopeSlice};
 
 /// How a server counts columns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Encoding {
+pub enum Encoding {
     /// UTF-16 code units, the protocol's default.
     #[default]
     Utf16,

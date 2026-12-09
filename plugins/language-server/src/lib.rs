@@ -42,6 +42,7 @@
 mod answers;
 mod assist;
 mod connection;
+mod deep_symbols;
 mod edits;
 mod files;
 mod formatting;
@@ -64,7 +65,7 @@ use std::{
 
 use assist::{Action, Assist, AssistView};
 use files::FileWorker;
-use navigation::{LocationsView, Navigation, Query};
+use navigation::{LocationsView, Query};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, TableColumn, TableModel,
@@ -73,12 +74,18 @@ use retrowork_platform::{
 use semver::Version;
 use serde_json::Value;
 
+pub use deep_symbols::{FlatDocumentSymbol, FlatDocumentSymbols};
 pub use formatting::{COMMAND_FORMAT_DOCUMENT, COMMAND_FORMAT_SELECTION};
-pub use navigation::MAX_RESULTS;
+pub use navigation::{
+    MAX_RESULTS, Navigation, SourceLocation, SourceRead, SourceReader, SourceSnapshots,
+};
+pub use servers::WorkspaceAnalysis;
 pub use servers::{
     LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, REQUEST_TIMEOUT, RequestError,
     RequestHandle, ServerState, ServerStatus, WorkspaceFailure,
 };
+pub use servers::{file_uri, path_of};
+pub use text::Encoding;
 
 /// Module id that adapter modules depend on.
 pub const MODULE_ID: &str = "retrowork.language-server";

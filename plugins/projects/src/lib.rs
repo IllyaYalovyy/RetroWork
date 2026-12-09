@@ -51,6 +51,7 @@ mod packages;
 mod refresh;
 mod registry;
 mod session;
+mod source_trees;
 mod terminal;
 mod testing;
 mod views;
@@ -60,6 +61,7 @@ pub use dependencies::DependencyPackage;
 pub use health::ProjectIssue;
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
+pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree};
 use views::{OutputView, ProblemsView, TreeView};
 #[cfg(test)]
 use {actions::summary, discovery::resolve_directory};
@@ -405,6 +407,7 @@ pub struct ProjectWorkspace {
     observers: retrowork_platform::Registry<ConfigurationObserver>,
     refresh_observers: retrowork_platform::Registry<RefreshObserver>,
     health: retrowork_platform::Registry<health::IssueProvider>,
+    source_trees: retrowork_platform::Registry<SourceTrees>,
     coverage_editor: RefCell<coverage::Editor>,
 }
 
@@ -436,6 +439,7 @@ impl ProjectWorkspace {
             observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             refresh_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             health: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            source_trees: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
                 last_launch: None,
                 active: Session::default(),
@@ -803,6 +807,8 @@ impl ProjectWorkspace {
                 .iter()
                 .find(|unit| unit_node(&unit.id) == local)
                 .map(|unit| Scope::Unit(unit.id.clone()))
+        } else if let Some(scope) = self.source_tree_scope(project, local) {
+            Some(scope)
         } else {
             project.units.iter().find_map(|unit| {
                 unit.targets
@@ -923,6 +929,15 @@ impl ProjectWorkspace {
 
     /// Opens the item selected in Projects in the editor.
     fn open_selected(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        if let Some(open) = self.selected_source_tree_link() {
+            if let Some(selected) = self.state.borrow().active.selected.as_deref() {
+                cx.shell
+                    .trace_mut()
+                    .record("project.source-tree-opened", selected);
+            }
+            open(cx.shell);
+            return Ok(());
+        }
         let file = self.selected_source().map_err(CommandError::Failed)?;
         if let Some(project) = self.project() {
             cx.shell.use_dependency_workspace(&file, &project.root);
@@ -1146,10 +1161,13 @@ impl Module for ProjectsModule {
                 opened.open_selected(cx)
             })
             .available_when(|_, services, _| {
-                (services.get::<ProjectWorkspace>())
-                    .ok_or("project service unavailable")?
-                    .selected_source()
-                    .map(drop)
+                let workspace = services
+                    .get::<ProjectWorkspace>()
+                    .ok_or("project service unavailable")?;
+                if workspace.selected_source_tree_link().is_some() {
+                    return Ok(());
+                }
+                workspace.selected_source().map(drop)
             }),
         )?;
         cx.context_menu_item(

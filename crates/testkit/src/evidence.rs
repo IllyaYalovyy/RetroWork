@@ -741,6 +741,18 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "rust-symbol-navigation",
     },
     Subject {
+        scenario: crate::scenarios::RUST_MODULE_TREE,
+        control: crate::scenarios::DROPPED_MODULE_TREE,
+        checkpoints: &[
+            "binary-module-opened",
+            "library-module-hierarchy",
+            "inactive-module-declaration",
+            "continued-module-tree",
+            "modules-after-unsaved-edit",
+        ],
+        prefix: "rust-module-tree",
+    },
+    Subject {
         scenario: crate::scenarios::RUST_OUTLINE,
         control: crate::scenarios::DROPPED_OUTLINE_SHORTCUT,
         checkpoints: &[
@@ -761,7 +773,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::RUST_OUTLINE];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::RUST_MODULE_TREE];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

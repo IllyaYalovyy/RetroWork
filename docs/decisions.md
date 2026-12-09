@@ -1232,3 +1232,128 @@ The docked tree already renders indentation and selection. Its symbol
 branches stay expanded so users can jump from a parent row with the same
 interaction as a child row. The component tree uses branch clicks for
 disclosure, so it would need a separate navigation interaction.
+
+## Rust module trees
+
+Reuse the existing rust-analyzer process, LSP transport and `lsp-types`. Cargo
+metadata identifies the library and binary roots. rust-analyzer owns the
+source hierarchy, cfg evaluation and module resolution. No additional library
+or runtime tool is needed.
+
+Before integration, rust-analyzer **1.100.0 (0ef1bc3 2026-11-09)** was queried
+against `fixtures/projects/module-tree` with closed files and with and without
+the `extra` Cargo feature. Request and response transcripts are recorded as
+`module-protocol-default.txt` and `module-protocol-extra.txt`. Representative
+positions in the probe use zero-based UTF-16 columns. The timestamped
+execution excerpt records the two probe processes finishing at 10:15:10 UTC
+on 2026-12-09 and the first module traversal write beginning at 10:19:00 UTC.
+
+| Request and position | Result |
+| --- | --- |
+| `textDocument/documentSymbol`, `src/lib.rs` | Module symbols include `inline` at 0:8 with child `child` at 1:12, `nested` at 4:8, `renamed` at 7:8, `optional` at 10:8 with child `leaf` at 11:12, `disabled_file` at 15:8 and `default_branch` at 18:8. |
+| `textDocument/documentSymbol`, `src/main.rs` | The binary has its own `executable` module at 0:4. |
+| `textDocument/definition`, `nested` and `renamed` | Links point to `src/nested/mod.rs` and `src/alternate/implementation.rs` at 0:0. Symbols in those files identify `deeper` and `inside`. |
+| `textDocument/diagnostic`, `src/lib.rs` | The default configuration marks ranges 9:0–12:1 and 14:0–15:22 as `inactive_code`. With `extra`, `default_branch` is inactive instead. |
+| `textDocument/definition`, `disabled_file` | The default configuration returns an empty list. With `extra`, it points to `src/disabled_file.rs` at 0:0 and symbols there identify `hidden_child`. |
+| `experimental/parentModule`, `src/nested/mod.rs` | The result points to the `nested` declaration at 4:8. For `disabled_file.rs` with `extra` off, the result is null. |
+| `experimental/childModules`, `src/lib.rs` | The server advertises and implements this method. At 3:0 it returns active root declarations. At 0:0 it returns `inline`'s children because that position is inside `inline`. It omits inactive declarations. |
+
+Use hierarchical document symbols to obtain named declarations, diagnostic
+ranges to mark inactive code and definition links to traverse active external
+modules. This works at crate roots whose first token belongs to an inline
+module and shows cfg-disabled declarations present in the source. Inactive
+external modules have neither a definition link nor a parent relationship in
+the active crate. The tree shows their declaration and leaves their external
+file and descendants unresolved. Names and edges created only by macro
+expansion are outside this source-symbol browser.
+
+The shared-source probe in `shared-source-crate-context.txt` used two packages
+with one canonical library file and enabled only `on/extra`. The crate graph
+showed both packages, and `analyzerStatus` confirmed their distinct cfg sets.
+URI-scoped diagnostics marked `feature` inactive. Trial `crateId` and `target`
+fields left the replies identical. In `shared-child-crate-context.txt`, two
+different roots reached the same `#[path]` child. Both definitions reached
+`shared.rs`, its parent query returned null, and its status listed both crates.
+The diagnostic marked `extra` inactive, which was correct for one crate.
+
+The `isolated-target-context.txt` probe used rust-analyzer 1.100.0
+(`0ef1bc3`) and tested the shared-root, shared-child and mixed root/child cases
+with one explicit crate graph per target. Inline `linkedProjects` entries used
+the fixture's known roots, edition and cfg. In each case, the status identified
+one crate and its root file ID. The `on` graph marked the inverse cfg declaration
+inactive and resolved `extra` to `extra.rs` at 0:0. The `off` graph marked
+`extra` inactive and returned an empty definition. Parent queries for
+`extra.rs` returned null. Pointing `linkedProjects` at a member's Cargo manifest
+loaded the containing workspace and did not provide a verified single-target
+context. See the [rust-analyzer project configuration](https://rust-analyzer.github.io/book/non_cargo_based_projects.html)
+and [LSP extensions](https://rust-analyzer.github.io/book/contributing/lsp-extensions.html).
+
+The Cargo loader was tested directly in `cargo-loader-target-context.txt`.
+With only `enabled/extra` selected, `cargo metadata` returned both workspace
+members from either member manifest, with different resolved features.
+rust-analyzer loaded both crates when linked to either manifest. Its status
+listed both crate IDs and their cfg sets for the shared URI, but diagnostics
+and definitions behaved the same for both member manifests. They marked
+`extra` inactive and resolved `base` to `base.rs` at 0:0. Passing `--package`
+or `--lib` through `cargo.metadataExtraArgs` failed because Cargo metadata
+rejected those arguments. The crate graph view returned both crate names and
+IDs as a DOT diagram. It supplies neither target selection nor the resolved
+data needed as input to an isolated project.
+
+`selected-crate-semantics.txt` records an additional probe against the full
+Cargo workspace. Supplying each crate ID reported by `analyzerStatus` along
+with the crate and target names left the replies identical. Both requests
+for `base` resolved to the same file, both diagnostic requests marked
+`extra` inactive, and `experimental/openCargoToml` returned null. The
+status IDs describe contexts present in the server; the tested semantic
+requests cannot select one by ID.
+
+`module-index-capabilities.txt` probes the same rust-analyzer version's
+LSIF export using real Cargo manifests. Two libraries share `shared.rs`.
+Cargo resolves `extra` for `enabled` and no features for `disabled`.
+The index includes both implementations and the monikers
+`enabled::extra` and `disabled::base`. It emits one document for
+`shared.rs` and a definition edge from the `base` declaration only.
+There are no cfg diagnostics or target-scoped definition edges from the
+shared file. In the default-only fixture the active `linked.rs` has a
+definition edge and the inactive `disabled_file.rs` is absent from the
+index. The export cannot supply either missing module-tree relationship.
+Keep the live LSP path. See the [rust-analyzer static index implementation](https://github.com/rust-lang/rust-analyzer/blob/master/crates/ide/src/static_index.rs).
+
+`cargo-loader-target-context.txt` verifies alternate cfg through the fixture's Cargo
+manifest. Under `extra`, the server links the declaration at 15:8 to
+`disabled_file.rs` at 0:0, and a parent query links back to 15:8. With the
+default configuration, definition and parent queries yield no relationship
+even though a direct symbol query for the file returns `hidden_child`. The
+tree can use the link after selecting the Extra build configuration. A link
+from that configuration describes that graph. In general, an alternate cfg
+can change a declaration's destination through `cfg_attr`.
+In the default configuration, the additional probe confirmed that
+`experimental/childModules` omits `disabled_file` and neither definition
+nor parent navigation links it. `textDocument/documentLink` is unsupported
+in the tested server. The active `renamed` module returned links in both
+directions in the same probe.
+
+The explicit graphs work when the caller already knows the resolved crates
+and their configurations. RetroWork's Cargo target metadata supplies target
+identity and source paths. It has no verified export of the analyzer's
+complete Cargo graph, including target cfg, build script output and
+proc-macro data. Keep a single workspace analysis and verify each file
+through its `Crates for file` status section. Require a single context at the
+Cargo root, then require the same analyzer root file ID for external modules.
+Rows with more than one context explain the ambiguity, and an external
+declaration still opens. Shared-source hierarchies and cfg labels remain
+unavailable until rust-analyzer can supply the selected context from Cargo.
+Disabled external descendants remain unavailable in configurations where
+rust-analyzer supplies no relationship.
+
+Hierarchical symbol replies can exceed the default serde_json recursion limit
+before a module page can be rendered. The LSP transport retains its
+256-container limit for recursive JSON decoding. For deeper document-symbol
+replies, serde_json borrows the raw result and validates its syntax. The
+transport walks array boundaries once, and serde_json decodes shallow symbol
+records with parent indices. The framed byte limit bounds the work and the
+number of owned records. Module browsing uses those indices to
+build the requested pages. An overdeep reply outside that symbol format
+fails its own request and leaves the connection open. This uses the
+existing serde_json dependency and requires no extra decoder library.

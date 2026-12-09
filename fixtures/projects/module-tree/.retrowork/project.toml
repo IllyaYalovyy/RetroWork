@@ -1,0 +1,10 @@
+version = 1
+name = "module-tree"
+provider = "cargo"
+
+[[build]]
+name = "Default"
+
+[[build]]
+name = "Extra"
+features = ["extra"]

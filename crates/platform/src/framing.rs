@@ -15,7 +15,16 @@ const MAX_HEADER_BYTES: u64 = 1024;
 /// messages. Lines longer than a header can be, bodies over
 /// [`MAX_MESSAGE_BYTES`] and malformed messages are errors.
 pub fn read<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<Option<T>> {
-    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    read_body(input)?
+        .map(|body| {
+            serde_json::from_slice(&body)
+                .map_err(|error| invalid(format!("malformed message: {error}")))
+        })
+        .transpose()
+}
+
+/// Reads the bounded body of a framed message for a protocol-specific decoder.
+pub fn read_body(input: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut length = None;
     let mut line = String::new();
     let mut first = true;
@@ -53,9 +62,11 @@ pub fn read<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<Option<
     }
     let mut body = vec![0; length];
     input.read_exact(&mut body)?;
-    serde_json::from_slice(&body)
-        .map(Some)
-        .map_err(|error| invalid(format!("malformed message: {error}")))
+    Ok(Some(body))
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 /// Writes a JSON message and flushes the pipe before returning.

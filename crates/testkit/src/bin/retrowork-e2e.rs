@@ -834,6 +834,11 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
+        scenarios::RUST_MODULE_TREE => {
+            let workspace = directory.join("fixtures/module-tree");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::DEBUG_TEST_ATTACH => {
             let workspace = directory.join("fixtures/debug-tests");
             let open = serde_json::json!([{ "root": workspace }]);
@@ -2692,6 +2697,11 @@ fn run_negative_controls(
             scenarios::RUST_SEMANTIC_HIGHLIGHTING,
         ),
         (
+            scenarios::DROPPED_MODULE_TREE,
+            Fault::DropPointer,
+            scenarios::RUST_MODULE_TREE,
+        ),
+        (
             scenarios::DROPPED_OUTLINE_SHORTCUT,
             Fault::DropKeyboard,
             scenarios::RUST_OUTLINE,
@@ -2869,6 +2879,9 @@ fn run_negative_controls(
                 let main = prepared
                     .then(|| scenarios::open_workspace_main(&mut Ui::new(&mut app)))
                     .transpose()?;
+                if scenario == scenarios::RUST_MODULE_TREE {
+                    scenarios::prepare_module_tree(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::RUST_OUTLINE {
                     let mut ui = Ui::new(&mut app);
                     scenarios::select_workspace_main(&mut ui)?;
@@ -2984,6 +2997,7 @@ fn run_negative_controls(
                         ("rust-analyzer-diagnostics-and-navigation", Some(main)) => {
                             scenarios::diagnose_and_navigate_rust(&mut ui, &main)
                         }
+                        (scenarios::RUST_MODULE_TREE, _) => scenarios::expand_module_tree(&mut ui),
                         (scenarios::RUST_OUTLINE, _) => scenarios::show_outline_shortcut(&mut ui),
                         (scenarios::RUST_SYMBOL_NAVIGATION, _) => {
                             scenarios::navigate_rust_symbols(&mut ui)
@@ -3122,6 +3136,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_COMPLETION_PICK => {
                             "timed out waiting for `status.message`"
+                        }
+                        scenarios::DROPPED_MODULE_TREE => {
+                            "trace has no `project.source-tree-toggled p1/source-trees`"
                         }
                         scenarios::DROPPED_OUTLINE_SHORTCUT => {
                             "trace has no `ui.activate key.ctrl-alt-u`"

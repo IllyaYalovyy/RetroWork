@@ -346,6 +346,17 @@ closed may require a new measurement.
   executable target. Each package's **Dependencies** row shows normal, dev
   and build dependencies and expands the locked graph as requested.
   **More dependencies** continues lists that reach the tree’s rendering limits.
+- **Modules** opens a rust-analyzer tree for each Cargo library and binary.
+  Inline modules and active external modules, including `mod.rs` and `#[path]`,
+  appear in their source hierarchy. Opening a row jumps to its declaration or
+  implementation. The tree follows unsaved edits and build configuration changes.
+  Inactive declarations are marked and inactive external modules only link to
+  their declarations. Projects reports ambiguous analysis where rust-analyzer
+  cannot select a crate context for a shared file, including a crate root used
+  as an external module in another crate.
+  **More modules…** continues a large or deep tree.
+  Macro-only modules are outside this view. The project's
+  file groups remain usable while analysis is unavailable.
 - The package's **Dependencies** context menu runs Cargo to add and remove
   normal, dev and build dependencies. Add accepts `name@version` and optional
   features. Remove accepts the manifest key and dependency kind. Update accepts

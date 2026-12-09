@@ -993,6 +993,33 @@ the retained tabs have all closed, a fresh file open can start analysis
 again, even if it arrived during shutdown. On restart or rapid reopening
 the client waits for the old process to be reaped before starting another.
 
+Projects contributes a collapsed **Modules** group when the Rust plugin
+registers a source-tree provider for Cargo. Each expanded target starts or
+reuses the project's server without opening an editor tab. The Rust plugin
+combines hierarchical document symbols, `inactive_code` diagnostic ranges and
+definition links. It follows cross-file links returned by rust-analyzer and
+keeps inline nesting from document symbols. Language Servers interprets
+positions in the negotiated encoding and validates the destination revision
+or fingerprint before moving the caret. Closing the destination tab or issuing
+a newer reveal supersedes a jump waiting for the file to load.
+
+The plugin cancels pending queries when their target is collapsed, the project
+closes, or the server's text or analysis revision changes. Only a complete
+tree from the current revision is published. The traversal admits up to eight
+concurrent target requests, and shows up to 1,024 module rows or six levels
+per page. A continuation opens the remaining siblings or children, and
+**Back to crate modules** returns to the root. After a refresh, traversal starts
+at the selected crate root and replays continuation links using freshly resolved
+declarations. If a link is gone, the tree returns to the crate root, even if
+another target still includes its destination file. Each tree is keyed by its
+Cargo package and target. Before asking for symbols or cfg diagnostics for a
+file, the plugin verifies that rust-analyzer reports a single crate context
+with the selected root. Shared roots, shared children, and a file used as
+both a root and a child can report ambiguous analysis. The Projects file
+groups have an independent data source. Inactive external declarations
+have no resolved children in the current analysis. Source symbols also omit
+declarations that exist only after macro expansion.
+
 After the editor publishes a successful save and delivers its baseline, the
 platform notifies document observers. The Rust plugin matches Rust sources
 and manifests to open Cargo workspaces and runs the selected Cargo check

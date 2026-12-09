@@ -5809,6 +5809,65 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
 }
 
 #[test]
+fn workspace_probe_can_answer_after_the_interactive_deadline_without_cancellation() {
+    use retrowork_language_server::REQUEST_TIMEOUT;
+
+    let project = Project::new();
+    let root = project.root().canonicalize().unwrap();
+    let mut adapter = project.adapter(FAKE, &[], Duration::from_secs(20));
+    adapter.workspace_root = Some(fake_workspace_root);
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .module(adapter)
+        .build();
+    platform
+        .execute(
+            &CommandId::literal(SET_PROJECT),
+            Some(&json!({ "root": root })),
+        )
+        .unwrap();
+    let service = servers(&platform);
+    settle(
+        &mut platform,
+        "the workspace server is ready without editor tabs",
+        |p| service.workspace_analysis("fake", &root, p.shell()).is_ok(),
+    );
+    assert!(platform.shell().documents().is_empty());
+
+    let analysis = service
+        .workspace_analysis("fake", &root, platform.shell())
+        .unwrap();
+    let answer = Rc::new(RefCell::new(None));
+    let result = answer.clone();
+    let queued = Instant::now();
+    service
+        .workspace_probe(
+            analysis,
+            platform.shell(),
+            "fake/held",
+            Value::Null,
+            move |reply, _| *result.borrow_mut() = Some(reply),
+        )
+        .unwrap();
+    while queued.elapsed() < REQUEST_TIMEOUT + Duration::from_millis(100) {
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    assert!(answer.borrow().is_none());
+
+    // The fake releases the queued answer on didOpen.
+    open(&mut platform, &project.file("main.fake"));
+    settle(
+        &mut platform,
+        "the original workspace probe answers",
+        |_| answer.borrow().is_some(),
+    );
+    assert!(answer.borrow_mut().take().unwrap().is_ok());
+    assert!(project.received_of("$/cancelRequest").is_empty());
+}
+
+#[test]
 fn background_probe_timeout_wakes_a_retry_without_input() {
     let project = Project::new();
     let mut platform = project.platform(&[]);

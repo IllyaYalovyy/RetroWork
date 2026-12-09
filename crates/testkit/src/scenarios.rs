@@ -445,6 +445,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_MODULE_TREE,
+        proves: "the Projects module tree browses library and binary targets, opens declarations and external files, labels inactive modules and follows unsaved edits through real input",
+        run: rust_module_tree,
+        native_only: true,
+    },
+    Scenario {
         name: RUST_OUTLINE,
         proves: "the Outline menu, shortcut, dock tab and symbol rows work with real input; nested symbols follow unsaved text and tab changes, and caret motion updates the highlight",
         run: rust_outline,
@@ -1534,6 +1540,158 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     ui.click(&symbol)?;
     ui.expect_text_contains("doc.position", "Ln 2, Col 4")?;
     ui.checkpoint("symbol-opened")
+}
+
+/// Browses the module tree of closed library and binary sources.
+pub const RUST_MODULE_TREE: &str = "rust-module-tree";
+/// Fault applied to the module tree's group disclosure.
+pub const DROPPED_MODULE_TREE: &str = "dropped-module-tree-disclosure";
+const MODULE_GROUP: &str = "source-trees";
+const LIB_MODULES: &str = "source-trees/target:module-tree:lib:module_tree";
+const BIN_MODULES: &str = "source-trees/target:module-tree:bin:module-tree";
+
+/// Positions the pointer target for the module tree disclosure.
+pub fn prepare_module_tree(ui: &mut Ui<'_>) -> Outcome {
+    ui.click(PROJECTS_TAB)?;
+    reveal_project_item(ui, &project_node(MODULE_GROUP))
+}
+
+/// Expands Modules, proving the pointer event reached the project tree.
+pub fn expand_module_tree(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(&project_node(MODULE_GROUP))?;
+    ui.expect_trace(mark, &[("project.source-tree-toggled", "p1/source-trees")])?;
+    ui.expect_text(&project_node(MODULE_GROUP), "expanded")
+}
+
+fn expect_module_source(ui: &mut Ui<'_>, file: &str, line: &str, position: &str) -> Outcome {
+    let suffix = format!("/fixtures/module-tree/src/{file}");
+    let caret = format!(" · {position} · ");
+    ui.wait_for(&format!("{file} at {position} on {line:?}"), |snapshot| {
+        snapshot
+            .with_prefix("doc.tab.projects.source:")
+            .iter()
+            .any(|tab| tab.selected && tab.id.ends_with(&suffix))
+            && snapshot
+                .text("doc.source")
+                .is_some_and(|text| text.contains(line))
+            && snapshot
+                .text("doc.position")
+                .is_some_and(|text| text.contains(&caret))
+    })?;
+    Ok(())
+}
+
+fn rust_module_tree(ui: &mut Ui<'_>) -> Outcome {
+    prepare_module_tree(ui)?;
+    expand_module_tree(ui)?;
+    let lib = project_node(LIB_MODULES);
+    let bin = project_node(BIN_MODULES);
+    reveal_project_item(ui, &bin)?;
+    ui.click(&bin)?;
+    let executable = format!("{bin}/mod/executable:1");
+    reveal_project_item(ui, &executable)?;
+    ui.double_click(&executable)?;
+    expect_module_source(ui, "main.rs", "mod executable {", "Ln 1, Col 5")?;
+    ui.checkpoint("binary-module-opened")?;
+    ui.click(&bin)?;
+
+    reveal_project_item(ui, &lib)?;
+    ui.click(&lib)?;
+    let module = |name: &str| format!("{lib}/mod/{name}:1");
+    let inactive = module("disabled_file");
+    expect_label(ui, &inactive, "disabled_file (inactive)")?;
+    let nested = module("nested");
+    reveal_project_item(ui, &nested)?;
+    ui.click(&nested)?;
+    let deeper = format!("{nested}/deeper:1");
+    reveal_project_item(ui, &deeper)?;
+    ui.double_click(&deeper)?;
+    expect_module_source(ui, "nested/deeper.rs", "pub fn value", "Ln 1, Col 1")?;
+    let renamed = module("renamed");
+    reveal_project_item(ui, &renamed)?;
+    ui.click(&renamed)?;
+    ui.right_click(&renamed)?;
+    choose_context(ui, PROJECT_MENU, "open", "projects.open-item")?;
+    expect_module_source(
+        ui,
+        "alternate/implementation.rs",
+        "pub mod inside",
+        "Ln 1, Col 1",
+    )?;
+    ui.checkpoint("library-module-hierarchy")?;
+    let inside = format!("{renamed}/inside:1");
+    reveal_project_item(ui, &inside)?;
+    ui.double_click(&inside)?;
+    expect_module_source(
+        ui,
+        "alternate/implementation.rs",
+        "pub mod inside",
+        "Ln 1, Col 9",
+    )?;
+
+    let inline = module("inline");
+    reveal_project_item(ui, &inline)?;
+    ui.click(&inline)?;
+    let child = format!("{inline}/child:1");
+    reveal_project_item(ui, &child)?;
+    ui.double_click(&child)?;
+    expect_module_source(ui, "lib.rs", "pub mod child", "Ln 2, Col 13")?;
+    let optional = module("optional");
+    reveal_project_item(ui, &optional)?;
+    ui.click(&optional)?;
+    let leaf = format!("{optional}/leaf:1");
+    expect_label(ui, &leaf, "leaf (inactive)")?;
+    reveal_project_item(ui, &leaf)?;
+    ui.double_click(&leaf)?;
+    expect_module_source(ui, "lib.rs", "pub mod leaf", "Ln 12, Col 13")?;
+    reveal_project_item(ui, &inactive)?;
+    ui.double_click(&inactive)?;
+    expect_module_source(ui, "lib.rs", "pub mod disabled_file;", "Ln 16, Col 9")?;
+    ui.checkpoint("inactive-module-declaration")?;
+
+    page_rust_modules(ui, &nested, &inactive)?;
+
+    replace_source_text(ui, "pub mod updated { pub mod added {} }")?;
+    let updated = module("updated");
+    reveal_project_item(ui, &updated)?;
+    ui.click(&updated)?;
+    reveal_project_item(ui, &format!("{updated}/added:1"))?;
+    ui.expect_absent(&module("nested"))?;
+    ui.expect_absent(&module("inline"))?;
+    ui.checkpoint("modules-after-unsaved-edit")
+}
+
+/// Crosses the row budget with a collapsed inactive subtree so the continuation
+/// stays reachable beside it in the Projects tree.
+fn page_rust_modules(ui: &mut Ui<'_>, nested: &str, inactive: &str) -> Outcome {
+    ui.change_file(
+        "fixtures/module-tree/src/nested/resumed.rs",
+        FileChange::Write("pub mod beyond {}\n"),
+    )?;
+    let mut source = String::from("pub mod deeper;\npub mod resumed;\n#[cfg(any())] mod bulk {\n");
+    for index in 0..1024 {
+        use std::fmt::Write;
+        writeln!(source, "mod part{index} {{}}").expect("writing to a String cannot fail");
+    }
+    source.push('}');
+    ui.change_file(
+        "fixtures/module-tree/src/nested/mod.rs",
+        FileChange::Replace(&source),
+    )?;
+    let resumed = format!("{nested}/resumed:1");
+    reveal_project_item(ui, &resumed)?;
+    ui.click(&resumed)?;
+    let more = format!("{resumed}/more");
+    reveal_project_item(ui, &more)?;
+    ui.double_click(&more)?;
+    let beyond = project_node(&format!("{LIB_MODULES}/mod/beyond:1"));
+    reveal_project_item(ui, &beyond)?;
+    ui.checkpoint("continued-module-tree")?;
+    let back = project_node(&format!("{LIB_MODULES}/back"));
+    reveal_project_item(ui, &back)?;
+    ui.double_click(&back)?;
+    reveal_project_item(ui, inactive)
 }
 
 /// Native navigation through the active document's Outline.

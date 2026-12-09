@@ -712,6 +712,21 @@ Regular UTF-8 files within the server's workspace are eligible for disk edits. I
 files, generated output, directory operations and actions that require a
 separate server command are outside this workflow.
 
+Expand **Modules** in Projects and choose a library or binary to browse its
+source-declared Rust modules. Double-click a leaf or use **Open** in a module's
+context menu to jump to its Rust declaration or implementation file.
+rust-analyzer follows the active Cargo build configuration and unsaved Rust
+edits. Inactive declarations are marked **(inactive)**. An inactive external
+module opens at its declaration because rust-analyzer does not resolve its file
+in that configuration. The tree covers source declarations, including
+`#[path]` and `mod.rs`, and omits modules generated only by macro expansion.
+When a file belongs to multiple crates, Projects shows where rust-analyzer
+cannot select a target's cfg context. This includes files used as the root of
+one crate and an external module of another. The file
+groups still open shared sources.
+**More modules…** opens a continuation when a tree reaches a page limit.
+The file groups remain available when analysis is loading or unavailable.
+
 Cargo discovery runs in the background. *Workspace Packages* marks default
 members and shows libraries, binaries, tests, examples, benchmarks and build
 scripts by package and kind. Build and Test select an individual Cargo target

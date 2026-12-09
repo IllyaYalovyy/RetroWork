@@ -51,7 +51,7 @@ pub const MAX_PENDING_REQUESTS: usize = 64;
 /// How long an interactive request waits when the server has reported no work.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Maximum time from queuing a request that overlaps server-reported work.
+/// Maximum time for workspace probes and requests overlapping reported work.
 const LOADING_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_TRACE_LINES: usize = 128;
@@ -127,6 +127,14 @@ pub struct WorkspaceFailure {
     pub reason: String,
 }
 
+/// The server revision and position format used for a workspace query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceAnalysis {
+    revision: (u64, u64, u64, u64),
+    /// How this server counts source columns.
+    pub encoding: Encoding,
+}
+
 /// Why a request has no result.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
@@ -182,11 +190,8 @@ pub struct RequestHandle {
 
 enum Pending {
     Initialize,
-    /// A request about the text `revision` of `document` at `path`.
     Request {
-        document: DocumentId,
-        path: PathBuf,
-        revision: u64,
+        document: Option<(DocumentId, PathBuf, u64)>,
         method: String,
         deadline: Instant,
         loading: bool,
@@ -270,6 +275,7 @@ struct Server {
     analysis_cycle: u64,
     /// Invalidates semantic colors without invalidating other analysis results.
     semantic_refreshes: u64,
+    source_changes: u64,
     trace: VecDeque<String>,
     stderr: Vec<String>,
     accepts: Accepts,
@@ -289,6 +295,24 @@ pub(crate) struct SemanticEpoch {
 }
 
 impl Server {
+    fn workspace_analysis(&self) -> Result<WorkspaceAnalysis, RequestError> {
+        if self.state != ServerState::Ready || self.stopping {
+            return Err(self.not_ready());
+        }
+        if self.progress.is_active() {
+            return Err(RequestError::Loading(self.spec.name.clone()));
+        }
+        Ok(WorkspaceAnalysis {
+            revision: (
+                self.generation,
+                self.analysis_cycle,
+                self.semantic_refreshes,
+                self.source_changes,
+            ),
+            encoding: self.encoding,
+        })
+    }
+
     fn semantic_epoch(&self) -> SemanticEpoch {
         SemanticEpoch {
             generation: self.generation,
@@ -362,6 +386,7 @@ impl Server {
                 caps.references_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
+            DocumentDiagnosticRequest::METHOD => caps.diagnostic_provider.is_some(),
             DocumentSymbolRequest::METHOD => matches!(
                 caps.document_symbol_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
@@ -456,6 +481,7 @@ impl Server {
         let now = Instant::now();
         for pending in self.pending.values_mut() {
             if let Pending::Request {
+                document: Some(_),
                 method,
                 deadline,
                 loading,
@@ -558,6 +584,8 @@ struct Tracked {
     version: i32,
     /// The session revision of the text that was sent.
     revision: u64,
+    /// Whether the synchronized text differs from the file on disk.
+    dirty: bool,
 }
 
 #[derive(Default)]
@@ -847,6 +875,102 @@ impl LanguageServers {
             .collect()
     }
 
+    /// Starts or reuses the named server for an already resolved, open project.
+    /// This permits workspace queries without opening editor tabs.
+    pub fn workspace_analysis(
+        &self,
+        name: &str,
+        root: &Path,
+        shell: &Shell,
+    ) -> Result<WorkspaceAnalysis, RequestError> {
+        let mut state = self.state.borrow_mut();
+        if state.closed || !state.open_projects.contains(root) {
+            return Err(RequestError::NotServed);
+        }
+        let spec = self.specs.get(name).ok_or(RequestError::NotServed)?;
+        let index = self
+            .route(&mut state, spec, root.to_owned(), None, shell.output())
+            .ok_or(RequestError::NotServed)?;
+        state.servers[index].workspace_analysis()
+    }
+
+    /// Queues a request on the exact project server and revision returned by
+    /// [`Self::workspace_analysis`]. Parameters may name closed files.
+    pub fn workspace_probe(
+        &self,
+        analysis: WorkspaceAnalysis,
+        shell: &Shell,
+        method: &str,
+        params: Value,
+        reply: impl FnOnce(Result<Value, RequestError>, &mut CommandContext<'_>) + 'static,
+    ) -> Result<RequestHandle, RequestError> {
+        let mut state = self.state.borrow_mut();
+        let id = next_request(&mut state);
+        let server = state
+            .servers
+            .iter_mut()
+            .find(|server| server.generation == analysis.revision.0 && !server.retiring)
+            .ok_or(RequestError::Outdated)?;
+        if server.workspace_analysis()? != analysis {
+            return Err(RequestError::Outdated);
+        }
+        server.check_method(method)?;
+        let request = lsp_server::Request::new(RequestId::from(id), method.to_owned(), params);
+        if server.pending.len() >= MAX_PENDING_REQUESTS
+            || !server.send(Outgoing::Message(request.into()), shell.output())
+        {
+            return Err(RequestError::Busy(server.spec.name.clone()));
+        }
+        server.pending.insert(
+            RequestId::from(id),
+            Pending::Request {
+                document: None,
+                method: method.to_owned(),
+                // Closed-file analysis can still be catching up after work-done progress.
+                deadline: Instant::now() + LOADING_REQUEST_TIMEOUT,
+                loading: false,
+                background: true,
+                reply: Box::new(move |result, cx| reply(result.map(|answer| answer.value), cx)),
+            },
+        );
+        server.record(&format!("Sent {method} ({id})"));
+        server.arm_deadline();
+        Ok(RequestHandle {
+            generation: server.generation,
+            id,
+        })
+    }
+
+    /// Checks whether this workspace process has the supplied editor revision.
+    pub fn workspace_has_text(
+        &self,
+        analysis: WorkspaceAnalysis,
+        document: DocumentId,
+        revision: u64,
+    ) -> bool {
+        self.state
+            .borrow()
+            .documents
+            .get(&document)
+            .is_some_and(|tracked| {
+                tracked.generation == analysis.revision.0 && tracked.revision == revision
+            })
+    }
+
+    /// Wakes workspace observers after a transient query failure.
+    pub fn wake_workspace_at(&self, analysis: WorkspaceAnalysis, deadline: Instant) {
+        let mut state = self.state.borrow_mut();
+        if let Some(server) = state.servers.iter_mut().find(|server| {
+            server.generation == analysis.revision.0
+                && !server.retiring
+                && server.state == ServerState::Ready
+                && server.observer_wake.is_none_or(|when| deadline < when)
+        }) {
+            server.observer_wake = Some(deadline);
+            server.arm_deadline();
+        }
+    }
+
     /// Sends `method` to the server of `document` once it has the document's
     /// current text. `params` builds the parameters from the document's
     /// identifier. `reply` runs on the UI thread with the result, an error,
@@ -1132,9 +1256,7 @@ impl LanguageServers {
         server.pending.insert(
             RequestId::from(id),
             Pending::Request {
-                document,
-                path,
-                revision,
+                document: Some((document, path, revision)),
                 method: method.to_owned(),
                 deadline: Instant::now() + request_timeout(loading),
                 loading,
@@ -1924,6 +2046,7 @@ impl LanguageServers {
                 generation: 0,
                 version,
                 revision: 0,
+                dirty: false,
             },
         );
         true
@@ -2012,7 +2135,9 @@ impl LanguageServers {
         }
         let revision = session.revision();
         let version = tracked.version + 1;
-        let message = if tracked.generation != server.generation {
+        let opened = tracked.generation != server.generation;
+        let dirty = session.status().dirty;
+        let message = if opened {
             Outgoing::Open {
                 uri,
                 language: server.spec.language_id.clone(),
@@ -2026,12 +2151,20 @@ impl LanguageServers {
                 text: session.text(),
             }
         } else {
+            if tracked.revision == revision && tracked.dirty != dirty {
+                tracked.dirty = dirty;
+                server.source_changes += 1;
+            }
             return;
         };
         if server.send(message, output) {
             tracked.version = version;
             tracked.generation = server.generation;
             tracked.revision = revision;
+            tracked.dirty = dirty;
+            if !opened || dirty {
+                server.source_changes += 1;
+            }
         }
     }
 
@@ -2088,6 +2221,7 @@ impl LanguageServers {
             progress: Progress::default(),
             analysis_cycle: 0,
             semantic_refreshes: 0,
+            source_changes: 0,
             trace: VecDeque::new(),
             stderr: Vec::new(),
             accepts: Accepts::default(),
@@ -2209,7 +2343,13 @@ fn close(state: &mut State, document: DocumentId, output: &OutputLog) -> bool {
         text_document: TextDocumentIdentifier { uri },
     };
     let message = Notification::new(DidCloseTextDocument::METHOD.into(), params);
-    server.send(Outgoing::Message(message.into()), output)
+    if !server.send(Outgoing::Message(message.into()), output) {
+        return false;
+    }
+    if tracked.dirty {
+        server.source_changes += 1;
+    }
+    true
 }
 
 /// Starts a new process for the server at `index`, which must have none.
@@ -2371,18 +2511,18 @@ fn answer(
         }
         Pending::Request {
             document,
-            path,
-            revision,
             method,
             deadline,
             loading,
             background,
             reply,
         } => {
-            let current =
-                session_of(shell, document).map(|session| (session.revision(), session.path()));
             // Save As keeps the revision, so the path tells a moved document apart.
-            let result = if current != Some((revision, path)) {
+            let outdated = document.is_some_and(|(id, path, revision)| {
+                session_of(shell, id)
+                    .is_none_or(|session| session.revision() != revision || session.path() != path)
+            });
+            let result = if outdated {
                 Err(RequestError::Outdated)
             } else {
                 response.response_result.map_err(|error| match error.code {
@@ -2441,6 +2581,7 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
     let mut replies = Vec::new();
     for id in expired {
         let Some(Pending::Request {
+            document,
             method,
             loading,
             background,
@@ -2452,12 +2593,12 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
         };
         server.send_cancel(&id);
         server.close_overlay();
-        if method == DocumentDiagnosticRequest::METHOD {
+        if document.is_some() && method == DocumentDiagnosticRequest::METHOD {
             continue;
         }
         let reason = format!(
             "did not answer {method} within {} seconds",
-            request_timeout(loading).as_secs(),
+            request_timeout(loading || document.is_none()).as_secs(),
         );
         if background {
             server.record(&format!("Availability probe {reason}"));
@@ -2638,11 +2779,11 @@ pub(crate) fn file_session(document: &Document) -> Option<DocumentSession> {
 }
 
 /// The path of a `file:` URI.
-pub(crate) fn path_of(uri: &Uri) -> Option<PathBuf> {
+pub fn path_of(uri: &Uri) -> Option<PathBuf> {
     url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
 }
 
 /// The `file:` URI of an absolute path.
-pub(crate) fn file_uri(path: &Path) -> Option<Uri> {
+pub fn file_uri(path: &Path) -> Option<Uri> {
     url::Url::from_file_path(path).ok()?.as_str().parse().ok()
 }
