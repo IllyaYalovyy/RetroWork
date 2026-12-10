@@ -69,6 +69,8 @@ pub use registry::Registry;
 pub mod services;
 pub mod settings;
 pub mod shell;
+mod source_language;
+pub use source_language::{ClosingPair, SourceLanguage, SourceLanguages};
 pub mod state;
 pub mod task;
 pub mod text_search;

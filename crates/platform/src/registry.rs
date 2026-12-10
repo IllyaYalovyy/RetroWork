@@ -30,23 +30,39 @@ impl<T: Clone + 'static> Registry<T> {
         key: &str,
         value: T,
     ) -> Result<(), ActivationError> {
-        if key.is_empty() || self.entries.borrow().contains_key(key) {
+        self.register_keys(cx, vec![key.to_owned()], value)
+    }
+
+    /// Stages a value under several keys as a single registration.
+    pub(crate) fn register_keys(
+        &self,
+        cx: &mut ActivationContext<'_>,
+        keys: Vec<String>,
+        value: T,
+    ) -> Result<(), ActivationError> {
+        if let Some(key) = keys
+            .iter()
+            .find(|key| self.entries.borrow().contains_key(*key))
+        {
             return Err(ActivationError::new(format!(
                 "duplicate or empty registration key `{key}`"
             )));
         }
         let entries = Rc::clone(&self.entries);
-        let key = key.to_owned();
         let contributor = cx.module().clone();
-        cx.stage_registration(self.owner.clone(), &key.clone(), move || {
-            entries.borrow_mut().insert(
-                key.clone(),
-                Entry {
-                    owner: contributor,
-                    value,
-                },
-            );
-            Rc::new(Registration { entries, key })
+        cx.stage_registration(self.owner.clone(), &keys.clone(), move || {
+            let mut registered = entries.borrow_mut();
+            for key in &keys {
+                registered.insert(
+                    key.clone(),
+                    Entry {
+                        owner: contributor.clone(),
+                        value: value.clone(),
+                    },
+                );
+            }
+            drop(registered);
+            Rc::new(Registration { entries, keys })
         })
     }
 
@@ -79,10 +95,13 @@ impl<T: Clone + 'static> Registry<T> {
 /// Removes a committed registration while its registry is still alive.
 struct Registration<T> {
     entries: Rc<RefCell<BTreeMap<String, Entry<T>>>>,
-    key: String,
+    keys: Vec<String>,
 }
 impl<T> ModuleResource for Registration<T> {
     fn shutdown(&self) {
-        self.entries.borrow_mut().remove(&self.key);
+        let mut entries = self.entries.borrow_mut();
+        for key in &self.keys {
+            entries.remove(key);
+        }
     }
 }

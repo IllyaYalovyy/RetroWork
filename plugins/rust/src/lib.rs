@@ -30,6 +30,7 @@ use std::{
 
 use policy::Policy;
 use retrowork_cargo::{CargoSettings, Toolchain, locate_workspace, workspace_root};
+use retrowork_editor::{ClosingPair, SourceLanguage, SourceLanguages};
 use retrowork_language_server::{LanguageServers, ResolvedWorkspace, ServerSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, task::ProcessSpec,
@@ -45,6 +46,24 @@ pub use module_analysis::{
 
 /// Module id of the Rust module.
 pub const MODULE_ID: &str = "retrowork.rust";
+
+const LANGUAGE: &str = "rust";
+const EXTENSIONS: &[&str] = &["rs"];
+const CLOSING_PAIRS: &[ClosingPair] = &[
+    pair("(", ")"),
+    pair("[", "]"),
+    pair("{", "}"),
+    pair("\"", "\""),
+];
+
+/// Rust pairs delimiters in code. A single quote can begin a lifetime or a label.
+const fn pair(open: &'static str, close: &'static str) -> ClosingPair {
+    ClosingPair {
+        open,
+        close,
+        code_only: true,
+    }
+}
 
 /// rust-analyzer's options for analysing with `configuration`: its Cargo
 /// features, target triple and environment. Without a configuration, or
@@ -91,8 +110,11 @@ pub fn rust_analyzer(
 fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
     ServerSpec {
         name: "rust-analyzer".into(),
-        language_id: "rust".into(),
-        extensions: vec!["rs".into()],
+        language_id: LANGUAGE.into(),
+        extensions: EXTENSIONS
+            .iter()
+            .map(|extension| (*extension).into())
+            .collect(),
         program: "rust-analyzer".into(),
         args: Vec::new(),
         process: None,
@@ -186,9 +208,20 @@ impl Module for RustModule {
         ))
         .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
         .depends_on(Dependency::literal(retrowork_cargo::MODULE_ID, "^0.1"))
+        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.require_service::<SourceLanguages>()?.register(
+            cx,
+            SourceLanguage {
+                name: LANGUAGE,
+                extensions: EXTENSIONS,
+                line_comment: Some("//"),
+                closing_pairs: CLOSING_PAIRS,
+                match_brackets: true,
+            },
+        )?;
         let servers: Rc<LanguageServers> = cx.require_service()?;
         let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
         policy::contribute(cx, &workspace)?;

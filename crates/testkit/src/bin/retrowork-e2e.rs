@@ -739,6 +739,17 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::SAMPLE_LANGUAGE => {
+            io(
+                fs::create_dir_all(directory),
+                "create sample language fixture directory",
+            )?;
+            io(
+                fs::write(directory.join(scenarios::SAMPLE_SOURCE), "start"),
+                "write sample script",
+            )?;
+            return App::launch(server, setup, &state, directory, "app");
+        }
         scenarios::TEST_COVERAGE => {
             let workspace = directory.join("fixtures/coverage");
             let open = serde_json::json!([{ "root": workspace }]);
@@ -2601,6 +2612,11 @@ fn run_negative_controls(
 ) -> Vec<ControlReport> {
     let controls = [
         (
+            scenarios::DROPPED_SAMPLE_COMMENT,
+            Fault::DropKeyboard,
+            scenarios::SAMPLE_LANGUAGE,
+        ),
+        (
             scenarios::DROPPED_COVERAGE,
             Fault::DropPointer,
             scenarios::TEST_COVERAGE,
@@ -2890,6 +2906,9 @@ fn run_negative_controls(
                 if scenario == scenarios::RUST_MACRO_EXPANSION {
                     scenarios::prepare_macro_expansion(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::SAMPLE_LANGUAGE {
+                    scenarios::prepare_sample_language(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::RUST_OUTLINE {
                     let mut ui = Ui::new(&mut app);
                     scenarios::select_workspace_main(&mut ui)?;
@@ -3006,6 +3025,7 @@ fn run_negative_controls(
                             scenarios::diagnose_and_navigate_rust(&mut ui, &main)
                         }
                         (scenarios::RUST_MODULE_TREE, _) => scenarios::expand_module_tree(&mut ui),
+                        (scenarios::SAMPLE_LANGUAGE, _) => scenarios::comment_sample_language(&mut ui),
                         (scenarios::RUST_MACRO_EXPANSION, _) => {
                             scenarios::choose_macro_expansion(&mut ui)
                         }
@@ -3154,6 +3174,7 @@ fn run_negative_controls(
                         scenarios::DROPPED_MACRO_EXPANSION => {
                             "trace has no `ui.activate menu.code.expand-macro`"
                         }
+                        scenarios::DROPPED_SAMPLE_COMMENT => "timed out waiting for `doc.source`",
                         scenarios::DROPPED_OUTLINE_SHORTCUT => {
                             "trace has no `ui.activate key.ctrl-alt-u`"
                         }

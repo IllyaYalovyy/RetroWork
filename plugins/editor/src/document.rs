@@ -2,7 +2,7 @@
 //! reads, watches and saves their files off the UI thread.
 
 use crate::{
-    DOCUMENT_SOURCE, MAX_SOURCE_BYTES, SaveFormatters,
+    DOCUMENT_SOURCE, MAX_SOURCE_BYTES, SaveFormatters, SourceLanguages,
     history::History,
     indentation::{FileIndentation, is_config_file},
     settings::StyleOf,
@@ -487,6 +487,7 @@ fn take_job(
 pub(crate) struct SourceFactory {
     style_of: StyleOf,
     history: Rc<History>,
+    languages: Rc<SourceLanguages>,
     sender: RefCell<Option<Arc<mpsc::SyncSender<Job>>>>,
     loads: Loads,
     watches: RefCell<Option<Rc<Watches<Observer>>>>,
@@ -584,7 +585,11 @@ impl SourceFactory {
             .map_err(|_| CommandError::failed("Source worker is busy; retry New File"))
     }
 
-    pub(crate) fn new(style_of: StyleOf, history: Rc<History>) -> io::Result<Self> {
+    pub(crate) fn new(
+        style_of: StyleOf,
+        history: Rc<History>,
+        languages: Rc<SourceLanguages>,
+    ) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
         let sender = Arc::new(sender);
         let wake_sender = Arc::downgrade(&sender);
@@ -749,6 +754,7 @@ impl SourceFactory {
         Ok(Self {
             style_of,
             history,
+            languages,
             sender: RefCell::new(Some(sender)),
             loads,
             watches: RefCell::new(watches),
@@ -792,6 +798,7 @@ impl SourceFactory {
         let document = SourceDocument::new(
             Rc::clone(&self.style_of),
             Rc::clone(&self.history),
+            Rc::clone(&self.languages),
             self.sender
                 .borrow()
                 .as_ref()
@@ -901,11 +908,6 @@ pub(crate) fn check_file(resource: &str) -> Result<(), String> {
         .map_err(|error| format!("the file cannot be read: {error}"))
 }
 
-/// The language a source file is highlighted as, judged by its extension.
-fn language(path: &Path) -> Option<&'static str> {
-    (path.extension()? == "rs").then_some("rust")
-}
-
 /// Loads the file admitted at `path`, which must already be its resolved path.
 ///
 /// Fails if the path now resolves elsewhere, such as after it was replaced by a
@@ -997,6 +999,7 @@ impl Monitor {
 /// Holds loaded text and a navigation request that may arrive before the read completes.
 struct SourceDocument {
     style_of: StyleOf,
+    languages: Rc<SourceLanguages>,
     /// What the indentation files decided for the file at the path, read
     /// again after a load or when one of those files is saved.
     indentation: RefCell<Option<(PathBuf, FileIndentation)>>,
@@ -1025,12 +1028,14 @@ impl SourceDocument {
     fn new(
         style_of: StyleOf,
         history: Rc<History>,
+        languages: Rc<SourceLanguages>,
         sender: Weak<mpsc::SyncSender<Job>>,
         monitor: Monitor,
     ) -> Self {
         Self {
             style_of,
             history,
+            languages,
             indentation: RefCell::new(None),
             pending: Cell::new(None),
             reload_revision: Cell::new(None),
@@ -1128,7 +1133,10 @@ impl ViewProvider for SourceDocument {
             .or_else(|| self.path.borrow().clone());
         ViewContent::Source(SourceModel {
             text: lines,
-            language: path.as_deref().and_then(language),
+            language: path
+                .as_deref()
+                .and_then(|path| self.languages.for_path(path))
+                .map(|language| language.name),
             style: self.style(path.as_deref(), shell),
             editing: self.session(),
             reveal: self.reveal.get(),
@@ -1794,6 +1802,12 @@ mod tests {
         })
     }
 
+    fn empty_languages() -> Rc<SourceLanguages> {
+        Rc::new(SourceLanguages::new(retrowork_platform::ModuleId::literal(
+            crate::MODULE_ID,
+        )))
+    }
+
     /// A first load of `path` whose document is alive while `delivery` is.
     fn load(path: &str, delivery: &Arc<Delivery>) -> Load {
         Load {
@@ -1898,6 +1912,7 @@ mod tests {
         let document = SourceDocument::new(
             default_style(),
             Rc::default(),
+            empty_languages(),
             Weak::new(),
             Monitor::new(None, Inbox::default()),
         );
@@ -1934,6 +1949,7 @@ mod tests {
         let document = SourceDocument::new(
             default_style(),
             Rc::default(),
+            empty_languages(),
             Weak::new(),
             Monitor::new(None, Inbox::default()),
         );
@@ -1969,6 +1985,7 @@ mod tests {
             let document = Rc::new(SourceDocument::new(
                 default_style(),
                 Rc::default(),
+                empty_languages(),
                 Weak::new(),
                 monitor,
             ));
@@ -2122,6 +2139,7 @@ mod tests {
         let document = SourceDocument::new(
             default_style(),
             Rc::default(),
+            empty_languages(),
             Weak::new(),
             Monitor::new(None, Inbox::default()),
         );

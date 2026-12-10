@@ -5,6 +5,7 @@
 use std::{
     fs,
     path::Path,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,11 +14,12 @@ use retrowork_editor::{
     COMMAND_COPY, COMMAND_CUT, COMMAND_DELETE_LINE, COMMAND_DUPLICATE_LINE, COMMAND_FIND,
     COMMAND_GO_TO_LINE, COMMAND_INDENT, COMMAND_MOVE_LINE_DOWN, COMMAND_MOVE_LINE_UP,
     COMMAND_OUTDENT, COMMAND_PASTE, COMMAND_REPLACE, COMMAND_TOGGLE_COMMENT, DOCUMENT_SOURCE,
-    EditorModule, MENU_EDIT,
+    EditorModule, MENU_EDIT, SourceLanguage, SourceLanguages,
 };
 use retrowork_platform::{
-    CommandError, CommandId, DocumentId, DocumentKind, FocusTarget, Indentation, IndentationOrigin,
-    LineCommand, LineEdit, MenuContext, MenuId, Platform, ViewContent, ViewTarget,
+    ActivationContext, ActivationError, CommandError, CommandId, Dependency, DocumentId,
+    DocumentKind, FocusTarget, Indentation, IndentationOrigin, LineCommand, LineEdit, MenuContext,
+    MenuId, Module, ModuleManifest, Platform, ViewContent, ViewTarget,
     document_session::DocumentSession,
 };
 
@@ -37,6 +39,37 @@ fn platform() -> Platform {
         ]
     );
     platform
+}
+
+/// Supplies the Rust file mapping and comment token in an Editor-only test.
+struct RustEditorRules;
+
+impl Module for RustEditorRules {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.rust", "Rust", semver::Version::new(0, 1, 0))
+            .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let languages: Rc<SourceLanguages> = cx.require_service()?;
+        languages.register(
+            cx,
+            SourceLanguage {
+                name: "rust",
+                extensions: &["rs"],
+                line_comment: Some("//"),
+                closing_pairs: &[],
+                match_brackets: false,
+            },
+        )
+    }
+}
+
+fn platform_with_rust_rules() -> Platform {
+    Platform::builder()
+        .module(EditorModule)
+        .module(RustEditorRules)
+        .build()
 }
 
 /// A directory with two source files, `main.src` and `tool.src`.
@@ -795,7 +828,7 @@ fn rust_sources_name_their_language_and_follow_save_as() {
     fs::write(&main, "fn main() {}\n").unwrap();
     fs::write(&library, "pub fn shared() {}\n").unwrap();
     fs::set_permissions(&library, fs::Permissions::from_mode(0o444)).unwrap();
-    let mut platform = platform();
+    let mut platform = platform_with_rust_rules();
     let language = |platform: &Platform, id| match platform.document_content(id) {
         Some(ViewContent::Source(model)) => model.language,
         _ => panic!("source"),
@@ -2568,7 +2601,7 @@ fn toggle_comment_uses_the_comment_token_of_the_language() {
     let directory = sources();
     let rust = directory.path().join("lib.rs");
     fs::write(&rust, "fn main() {}\n").unwrap();
-    let mut platform = platform();
+    let mut platform = platform_with_rust_rules();
     open_source(&mut platform, &directory.path().join("main.src"));
     let reason = platform.command_disabled_reason(&command(COMMAND_TOGGLE_COMMENT), None);
     assert_eq!(

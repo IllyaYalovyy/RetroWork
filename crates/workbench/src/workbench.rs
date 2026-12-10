@@ -81,7 +81,6 @@ pub struct RunCommand {
 pub fn init(cx: &mut App) {
     gpui::init(cx);
     Theme::change(ThemeMode::Light, None, cx);
-    sources::configure_rust(cx);
     context_menu::bind_keys(cx);
 }
 

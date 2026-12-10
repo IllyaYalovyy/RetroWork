@@ -167,15 +167,23 @@ impl<'a> ActivationContext<'a> {
     pub(crate) fn stage_registration(
         &mut self,
         owner: ModuleId,
-        key: &str,
+        keys: &[String],
         apply: impl FnOnce() -> Rc<dyn ModuleResource> + 'static,
     ) -> Result<(), ActivationError> {
         self.check_owner(&owner)?;
-        if key.is_empty() || !self.registration_keys.insert((owner, key.to_owned())) {
-            return Err(ActivationError::new(format!(
-                "duplicate or empty registration key `{key}`"
-            )));
+        let mut staged = BTreeSet::new();
+        for key in keys {
+            let registration = (owner.clone(), key.clone());
+            if key.is_empty()
+                || self.registration_keys.contains(&registration)
+                || !staged.insert(registration)
+            {
+                return Err(ActivationError::new(format!(
+                    "duplicate or empty registration key `{key}`"
+                )));
+            }
         }
+        self.registration_keys.append(&mut staged);
         self.staged_registrations.push(Box::new(apply));
         Ok(())
     }
@@ -552,7 +560,7 @@ impl<'a> ActivationContext<'a> {
             .map_err(ActivationError::new)?;
         self.stage_registration(
             ModuleId::literal(CORE_MODULE_ID),
-            &format!("setting:{key}"),
+            &[format!("setting:{key}")],
             move || {
                 commit();
                 Rc::new(SettingRegistration { settings, key })

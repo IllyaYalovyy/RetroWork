@@ -296,18 +296,16 @@ fn editable_source(shell: &Shell) -> Result<SourceModel, String> {
     }
 }
 
-/// The token that starts a line comment in `language`, if the editor knows it.
-fn line_comment(language: Option<&str>) -> Option<&'static str> {
-    match language? {
-        "rust" => Some("//"),
-        _ => None,
-    }
-}
-
 /// Toggle Comment needs an editable source in a language with a line comment.
-pub(crate) fn toggle_comment(shell: &Shell) -> Result<LineCommand, String> {
+pub(crate) fn toggle_comment(
+    shell: &Shell,
+    languages: &crate::SourceLanguages,
+) -> Result<LineCommand, String> {
     let model = editable_source(shell)?;
-    let token = line_comment(model.language)
+    let token = model
+        .language
+        .and_then(|name| languages.get(name))
+        .and_then(|language| language.line_comment)
         .ok_or("This document's language has no known line-comment syntax")?;
     Ok(LineCommand::Edit(LineEdit::ToggleComment(token)))
 }

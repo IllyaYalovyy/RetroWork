@@ -251,8 +251,7 @@ pub struct SourceModel {
     /// Where the cursor was last asked to go.
     pub reveal: Option<Reveal>,
     pub message: String,
-    /// Language the front end highlights the text as, such as `"rust"`.
-    /// `None` shows plain text.
+    /// Language used for highlighting and editing rules. `None` shows plain text.
     pub language: Option<&'static str>,
     /// The font and indentation the editor uses.
     pub style: SourceStyle,

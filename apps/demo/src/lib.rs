@@ -7,6 +7,7 @@
 mod about;
 mod custom_view;
 mod gutter_sample;
+mod language_sample;
 mod project_search;
 
 use std::{
@@ -33,7 +34,7 @@ RetroWork: a native project workbench built on the RetroWork platform.
 Usage: retrowork [OPTIONS]
 
 Options:
-  --samples                  Enable the optional log, native-view and gutter demonstrations
+  --samples                  Enable the optional log, native-view, gutter and language demonstrations
   --packages <DIR>            Directory of packages to load
                               [default: $RETROWORK_PACKAGES, then installed samples with --samples]
   --state-dir <DIR>           Directory for persisted state, crash recovery and
@@ -217,7 +218,8 @@ pub fn build_platform(options: &Options) -> Platform {
             .module(LogsModule)
             .module(LogStatsModule)
             .module(custom_view::CustomViewModule)
-            .module(gutter_sample::GutterSample);
+            .module(gutter_sample::GutterSample)
+            .module(language_sample::LanguageSample);
     }
     let mut problems = Vec::new();
     if let Some(directory) = &options.packages {
@@ -315,6 +317,35 @@ mod tests {
                 .is_some_and(|servers| servers.servers().is_empty()),
             "language servers start only for open sources"
         );
+    }
+
+    #[test]
+    fn the_sample_language_is_optional_alongside_rust() {
+        for samples in [false, true] {
+            let platform = build_platform(&Options {
+                samples,
+                ..Options::default()
+            });
+            let languages = platform
+                .services()
+                .get::<retrowork_editor::SourceLanguages>()
+                .unwrap();
+            let language = |path| languages.for_path(Path::new(path)).map(|rules| rules.name);
+            assert_eq!(language("lib.rs"), Some("rust"));
+            assert_eq!(language("notes.txt"), None);
+            assert_eq!(language("example.rws"), samples.then_some("sample-script"));
+            assert_eq!(
+                languages.contributor("rust").unwrap().as_str(),
+                retrowork_rust::MODULE_ID
+            );
+            assert_eq!(
+                languages
+                    .contributor("sample-script")
+                    .as_ref()
+                    .map(|id| id.as_str()),
+                samples.then_some("sample.script"),
+            );
+        }
     }
 
     #[test]

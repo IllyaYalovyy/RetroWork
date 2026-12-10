@@ -28,8 +28,8 @@ use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, LoadOutcome, MenuId, Module,
-    ModuleManifest, Package, Platform, PropertyModel, Shell, StateStore, Tone, TraceEvent,
-    ViewContent, ViewId, ViewLocation, ViewProvider,
+    ModuleManifest, Package, Platform, PlatformBuilder, PropertyModel, Shell, StateStore, Tone,
+    TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{COMMAND_CLEAR_OUTPUT, MENU_TOOLS, VIEW_OUTPUT},
 };
 use retrowork_testkit::{
@@ -1764,9 +1764,7 @@ fn rust_sources_highlight_while_typing_incomplete_code_and_unicode(cx: &mut Test
     let large = "fn item() -> u32 { 1 }\n".repeat(12_000);
     fs::write(&notes, "fn main() {}\n").unwrap();
     fs::write(&main, &large).unwrap();
-    let mut platform = Platform::builder()
-        .module(retrowork_editor::EditorModule)
-        .build();
+    let mut platform = build_platform(&Options::default());
     for path in [&notes, &main] {
         platform.shell_mut().open_document(
             retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
@@ -2577,13 +2575,7 @@ fn rust_platform(folder: &Path) -> (Platform, String) {
     let workspace = folder.join("workspace");
     copy_dir(fixture, &workspace);
     let main = workspace.join("app/src/main.rs").display().to_string();
-    let mut platform = Platform::builder()
-        .module(retrowork_editor::EditorModule)
-        .module(retrowork_projects::ProjectsModule::default())
-        .module(retrowork_cargo::CargoModule)
-        .module(retrowork_language_server::LanguageServerModule)
-        .module(retrowork_rust::RustModule)
-        .build();
+    let mut platform = rust_modules().build();
     assert!(platform.modules().iter().all(|module| module.is_active()));
     platform.shell_mut().open_document(
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
@@ -2593,6 +2585,15 @@ fn rust_platform(folder: &Path) -> (Platform, String) {
         .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
         .unwrap();
     (platform, main)
+}
+
+fn rust_modules() -> PlatformBuilder {
+    Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_cargo::CargoModule)
+        .module(retrowork_language_server::LanguageServerModule)
+        .module(retrowork_rust::RustModule)
 }
 
 #[gpui::test]
@@ -3247,10 +3248,15 @@ fn the_theme_font_and_tab_width_settings_apply_to_open_editors_without_restart(
 
 /// A platform whose only source document is `path`.
 fn platform_with_source(path: &Path) -> Platform {
-    let mut platform = Platform::builder()
+    let platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
         .module(LogsModule)
         .build();
+    open_test_source(platform, path)
+}
+
+/// Opens the source before the test launches the window.
+fn open_test_source(mut platform: Platform, path: &Path) -> Platform {
     platform.shell_mut().open_document(
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         path.to_str().unwrap(),
@@ -3297,7 +3303,11 @@ fn dropped_find_navigation_leaves_the_match_unchanged(cx: &mut TestAppContext) {
 fn palette_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
     let path = folder.join("main.rs");
     fs::write(&path, "fn main() {}\n").unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let platform = build_platform(&Options {
+        samples: true,
+        ..Options::default()
+    });
+    let mut driver = Headless::launch(cx, open_test_source(platform, &path));
     Ui::new(&mut driver)
         .expect_text_contains("doc.source", "fn main()")
         .unwrap();
@@ -3368,11 +3378,87 @@ fn line_commands_and_bracket_matching_work_by_keyboard_and_pointer(cx: &mut Test
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("main.rs");
     fs::write(&path, "fn main() {}\n").unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let platform = open_test_source(build_platform(&Options::default()), &path);
+    let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
     ui.expect_text_contains("doc.source", "fn main()").unwrap();
     scenarios::edit_lines(&mut ui).unwrap();
     scenarios::type_rust_and_match_brackets(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn sample_language_pairs_and_comments_through_editor_input(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(scenarios::SAMPLE_SOURCE);
+    fs::write(&path, "start").unwrap();
+    let platform = open_test_source(
+        build_platform(&Options {
+            samples: true,
+            ..Options::default()
+        }),
+        &path,
+    );
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::type_sample_language(&mut ui).unwrap();
+    scenarios::comment_sample_language(&mut ui).unwrap();
+    ui.press("ctrl-shift-c").unwrap();
+    ui.expect_text("doc.source", "<item>").unwrap();
+}
+
+struct RustAliasAdapter;
+
+impl Module for RustAliasAdapter {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(
+            "test.rust-alias",
+            "Rust alias",
+            semver::Version::new(0, 1, 0),
+        )
+        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
+        .depends_on(Dependency::literal(retrowork_rust::MODULE_ID, "^0.1"))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        use retrowork_editor::{SourceLanguage, SourceLanguages};
+        cx.require_service::<SourceLanguages>()?.register(
+            cx,
+            SourceLanguage {
+                name: "rs",
+                extensions: &["other"],
+                line_comment: Some("#"),
+                closing_pairs: &[],
+                match_brackets: false,
+            },
+        )
+    }
+}
+
+#[gpui::test]
+fn rust_pairing_survives_switching_to_a_file_claimed_by_an_alias(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("main.rs");
+    let other = directory.path().join("notes.other");
+    fs::write(&main, "fn main").unwrap();
+    fs::write(&other, "notes").unwrap();
+    let platform = rust_modules().module(RustAliasAdapter).build();
+    let platform = open_test_source(open_test_source(platform, &other), &main);
+    let main_tab = format!("doc.tab.projects.source:{}", main.display());
+    let other_tab = format!("doc.tab.projects.source:{}", other.display());
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.language", "rust").unwrap();
+    ui.click(&other_tab).unwrap();
+    ui.expect_text("doc.source", "notes").unwrap();
+    ui.click(&main_tab).unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("end").unwrap();
+    ui.type_text("(").unwrap();
+    ui.expect_text("doc.source", "fn main()").unwrap();
+    ui.click(&other_tab).unwrap();
+    ui.expect_text("doc.language", "").unwrap();
 }
 
 /// Selects the first of three Rust lines, which reads `text`, with Shift+Down

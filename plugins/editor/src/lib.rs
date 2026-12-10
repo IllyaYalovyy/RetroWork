@@ -28,7 +28,7 @@
 //!   **Delete Line**, with the shortcuts of NetBeans. Each acts on the cursor
 //!   line or on every selected line, as one edit that one undo reverts, and
 //!   only on a source that accepts edits. Toggle Comment also needs a
-//!   language whose line-comment token is known, which is `//` for Rust;
+//!   language that contributes a line-comment token;
 //! - **Cut**, **Copy** and **Paste** in the editor's context menu. They ask
 //!   the editor component to do what its own Ctrl+X, Ctrl+C and Ctrl+V do.
 //!   Cut and Copy need selected text, which the front end reports with
@@ -54,6 +54,8 @@
 //! Other modules need only [`open_source`] and a dependency on [`MODULE_ID`].
 //! One that must load a file before it knows the place calls
 //! [`open_source_file`] and then [`reveal_source`].
+//! Language adapters register file extensions and editing rules with
+//! [`SourceLanguages`].
 
 mod commands;
 mod document;
@@ -75,6 +77,7 @@ use retrowork_platform::{
 use semver::Version;
 
 pub use formatting::{FormatReply, FormatResult, SaveFormatter, SaveFormatters};
+pub use retrowork_platform::{ClosingPair, SourceLanguage, SourceLanguages};
 
 /// Module id that modules opening source documents depend on.
 pub const MODULE_ID: &str = "retrowork.editor";
@@ -218,11 +221,13 @@ impl Module for EditorModule {
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.provide(Rc::new(SaveFormatters::new(cx.module().clone())))?;
+        let languages = Rc::new(SourceLanguages::new(cx.module().clone()));
+        cx.provide(Rc::clone(&languages))?;
         let style_of = settings::EditorSettings::register(cx)?.style_of();
         let history = Rc::new(history::History::default());
         cx.observe_documents(history.clone());
         let factory = Rc::new(
-            document::SourceFactory::new(style_of, Rc::clone(&history))
+            document::SourceFactory::new(style_of, Rc::clone(&history), Rc::clone(&languages))
                 .map_err(|error| ActivationError::new(error.to_string()))?,
         );
         cx.manage(factory.clone());
@@ -266,7 +271,7 @@ impl Module for EditorModule {
         }
         register_history(cx, history)?;
         register_search(cx)?;
-        register_line_commands(cx)?;
+        register_line_commands(cx, &languages)?;
         register_clipboard(cx)?;
         let items = [
             (
@@ -433,8 +438,12 @@ fn register_clipboard(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
 type Resolve = fn(&Shell) -> Result<LineCommand, String>;
 
 /// Adds the line commands to the Edit menu after the search commands.
-fn register_line_commands(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-    let commands: [(&str, &str, &str, &str, i32, Resolve); 7] = [
+fn register_line_commands(
+    cx: &mut ActivationContext<'_>,
+    languages: &Rc<SourceLanguages>,
+) -> Result<(), ActivationError> {
+    type ResolveLine = fn(&Shell, &SourceLanguages) -> Result<LineCommand, String>;
+    let commands: [(&str, &str, &str, &str, i32, ResolveLine); 7] = [
         (
             COMMAND_TOGGLE_COMMENT,
             "toggle-comment",
@@ -449,7 +458,7 @@ fn register_line_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activati
             "Indent",
             "alt-shift-right",
             50,
-            |shell| commands::line_edit(shell, LineCommand::Indent),
+            |shell, _| commands::line_edit(shell, LineCommand::Indent),
         ),
         (
             COMMAND_OUTDENT,
@@ -457,7 +466,7 @@ fn register_line_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activati
             "Outdent",
             "alt-shift-left",
             60,
-            |shell| commands::line_edit(shell, LineCommand::Outdent),
+            |shell, _| commands::line_edit(shell, LineCommand::Outdent),
         ),
         (
             COMMAND_DUPLICATE_LINE,
@@ -465,7 +474,7 @@ fn register_line_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activati
             "Duplicate Line",
             "ctrl-shift-down",
             70,
-            |shell| commands::line_edit(shell, LineCommand::Edit(LineEdit::Duplicate)),
+            |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::Duplicate)),
         ),
         (
             COMMAND_MOVE_LINE_UP,
@@ -473,7 +482,7 @@ fn register_line_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activati
             "Move Line Up",
             "alt-shift-up",
             80,
-            |shell| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveUp)),
+            |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveUp)),
         ),
         (
             COMMAND_MOVE_LINE_DOWN,
@@ -481,7 +490,7 @@ fn register_line_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activati
             "Move Line Down",
             "alt-shift-down",
             90,
-            |shell| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveDown)),
+            |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveDown)),
         ),
         (
             COMMAND_DELETE_LINE,
@@ -489,16 +498,18 @@ fn register_line_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activati
             "Delete Line",
             "ctrl-e",
             100,
-            |shell| commands::line_edit(shell, LineCommand::Edit(LineEdit::Delete)),
+            |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::Delete)),
         ),
     ];
     for (id, item, title, key, order, resolve) in commands {
         let command = CommandId::literal(id);
+        let languages = Rc::clone(languages);
+        let available = Rc::clone(&languages);
         cx.register_command(
             CommandDefinition::new(command.clone(), title, move |cx| {
-                commands::run_line_command(cx, resolve)
+                commands::run_line_command(cx, |shell| resolve(shell, &languages))
             })
-            .available_when(move |shell, _, _| resolve(shell).map(|_| ())),
+            .available_when(move |shell, _, _| resolve(shell, &available).map(|_| ())),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_EDIT),

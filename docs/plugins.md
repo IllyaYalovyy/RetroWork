@@ -242,6 +242,44 @@ editing session with `DocumentSession::set_diagnostics`. The editor underlines
 them and Problems lists them; `DocumentSession::cursor` is where the editor's
 cursor is.
 
+## Source editor language (bundled module)
+
+1. Implement `retrowork_platform::Module` and declare a dependency on
+   `retrowork_editor::MODULE_ID` in its manifest.
+2. In `activate`, get `retrowork_editor::SourceLanguages` with
+   `cx.require_service()` and call `languages.register(cx, rules)?` with
+   a `SourceLanguage`. Give it a unique lowercase name and one or more
+   exact file extensions without dots. Set `line_comment` to the token
+   Toggle Comment inserts and removes, or `None` to leave that command
+   unavailable. Each `ClosingPair` specifies an opener and closer. Use
+   `code_only` to suppress pairing in strings and comments when a grammar
+   supplies syntax context. An empty list disables automatic pairing for
+   the language. Leave `match_brackets` off unless Rust-style bracket
+   matching also fits the language.
+3. Add the module to the application builder. The demo adds
+   `apps/demo/src/language_sample.rs` with `--samples`. Open an `example.rws`
+   file, type `<` at the end of a line to get `<>`, and use Edit →
+   Toggle Comment or Ctrl+Shift+C to add or remove `#` on selected lines.
+
+The Editor resolves the rules from the current file path, including after
+Save As or reopening a saved tab. An unclaimed extension uses plain text.
+Duplicate names or extensions fail registration. Registrations commit with their
+module and are removed at platform shutdown. `SourceLanguages::get`,
+`for_path` and `contributor` expose the committed rules and their owner.
+
+Use a canonical grammar name such as `rust` to select highlighting already
+compiled into the application. The `text` name is reserved for plain text.
+Editor component aliases such as `rs` are rejected because they share the
+canonical language's editing configuration. A unique name without a compiled
+grammar still supports recognition, comments and pairing. Workbench uses the
+generic component settings for structural brackets and Enter indentation on
+registered languages. For language-server features, also register a
+`ServerSpec` as described above. The server
+executable can be installed independently. Adding or changing a language
+registration, adding an adapter or compiling a new highlighting grammar
+requires a custom application build. The demo's `--samples` flag activates
+the bundled example in an existing build.
+
 ## Bundled module
 
 A Rust crate implementing `retrowork_platform::Module`, compiled into the

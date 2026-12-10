@@ -25,7 +25,8 @@ use gpui::component::{
     },
 };
 use retrowork_platform::{
-    DocumentId, Indentation, Reveal, Severity, SourceModel, TextPoint,
+    DocumentId, Indentation, Reveal, Severity, SourceLanguage, SourceLanguages, SourceModel,
+    TextPoint,
     brackets::{MAX_SCANNED_BYTES, matching_bracket},
     document_session::{
         Diagnostic, DocumentSession, SemanticColor, SemanticHighlighting, SemanticKind, SourceEdit,
@@ -41,6 +42,7 @@ pub(super) struct SourceEditor {
     read_only: bool,
     text: Arc<str>,
     language: Option<&'static str>,
+    match_brackets: bool,
     reveal: Option<Reveal>,
     /// The indentation the editor was last given.
     indentation: Option<Indentation>,
@@ -215,6 +217,7 @@ impl Workbench {
                 read_only: false,
                 text: Arc::from(""),
                 language: None,
+                match_brackets: false,
                 reveal: None,
                 indentation: None,
                 replacements: 0,
@@ -241,11 +244,17 @@ impl Workbench {
             editor.indentation = Some(model.style.indentation);
         }
         if editor.language != model.language {
+            let rules = model
+                .language
+                .and_then(|name| self.platform.services().get::<SourceLanguages>()?.get(name));
+            if let Some(rules) = &rules {
+                configure_language(rules, cx);
+            }
             editor.input.update(cx, |input, cx| {
                 input.set_highlighter(model.language.unwrap_or_default(), cx)
             });
             editor.language = model.language;
-            // The same text and cursor may now be, or no longer be, Rust.
+            editor.match_brackets = rules.is_some_and(|rules| rules.match_brackets);
             editor.brackets.cursor = None;
         }
         if !Arc::ptr_eq(&editor.text, &model.text) {
@@ -318,7 +327,7 @@ impl Workbench {
                 None
             }
         };
-        let matched = editor.show_brackets(model.language, cx);
+        let matched = editor.show_brackets(cx);
         let state = editor.input.read(cx);
         let cursor = state.cursor();
         if let Some(caret) = state.range_to_bounds(&(cursor..cursor)) {
@@ -530,18 +539,18 @@ impl SourceEditor {
         });
     }
 
-    /// Marks the bracket at the cursor and its partner in Rust sources, and
+    /// Marks the bracket at the cursor and its partner when enabled, and
     /// returns their `line:column` places, or an empty string when the cursor
     /// is not at a matched bracket. The pair is looked for again only after the
     /// cursor or the text moved.
-    fn show_brackets(&mut self, language: Option<&str>, cx: &mut Context<Workbench>) -> String {
+    fn show_brackets(&mut self, cx: &mut Context<Workbench>) -> String {
         let state = self.input.read(cx);
         let cursor = state.cursor();
         if self.brackets.cursor != Some(cursor) {
             self.brackets.cursor = Some(cursor);
             let pair = match state.text() {
                 // Nothing is copied unless a bracket is next to the cursor.
-                text if language == Some("rust")
+                text if self.match_brackets
                     && text.len() <= MAX_SCANNED_BYTES
                     && next_to_bracket(text, cursor) =>
                 {
@@ -672,25 +681,18 @@ impl SourceEditor {
     }
 }
 
-/// Sets how the editor closes brackets and quotes in Rust.
-///
-/// Parentheses, square and curly brackets and double quotes are closed in code
-/// when the next character is a closer, a separator, a blank or the end, and
-/// typing the closer then steps over it. Single quotes are not paired: in Rust
-/// they mostly begin a lifetime or a label, and pairing them there would
-/// insert a stray quote.
-pub(super) fn configure_rust(cx: &mut App) {
-    let pair = |open, close| {
-        AutoClosingPair::new(open, close).not_in([SyntaxContext::String, SyntaxContext::Comment])
-    };
-    let pairs = [
-        pair("(", ")"),
-        pair("[", "]"),
-        pair("{", "}"),
-        pair("\"", "\""),
-    ];
+/// Applies contributed pairs through the editor component's language settings.
+fn configure_language(language: &SourceLanguage, cx: &mut App) {
+    let pairs = language.closing_pairs.iter().map(|pair| {
+        let closing = AutoClosingPair::new(pair.open, pair.close);
+        if pair.code_only {
+            closing.not_in([SyntaxContext::String, SyntaxContext::Comment])
+        } else {
+            closing
+        }
+    });
     set_language_config(
-        "rust",
+        language.name,
         LanguageConfig::default().auto_closing_pairs(pairs),
         cx,
     );
@@ -1106,6 +1108,18 @@ mod tests {
             )
         }
         fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            let languages = Rc::new(SourceLanguages::new(cx.module().clone()));
+            languages.register(
+                cx,
+                SourceLanguage {
+                    name: "rust",
+                    extensions: &["rs"],
+                    line_comment: None,
+                    closing_pairs: &[],
+                    match_brackets: true,
+                },
+            )?;
+            cx.provide(languages)?;
             cx.document_factory(
                 DocumentKind::literal("test.switchable"),
                 Rc::new(self.clone()),

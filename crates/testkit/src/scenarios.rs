@@ -223,6 +223,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: SAMPLE_LANGUAGE,
+        proves: "opens a sample script in the native file picker, types paired delimiters, toggles a selection's comments, and saves the edited script",
+        run: edit_sample_language,
+        native_only: true,
+    },
+    Scenario {
         name: "rust-syntax-highlighting",
         proves: "Rust sources are coloured by syntax, recoloured as incomplete code is typed, and plain text stays uncoloured",
         run: rust_syntax_highlighting,
@@ -4263,6 +4269,56 @@ pub fn edit_lines(ui: &mut Ui<'_>) -> Outcome {
     move_lines(ui)?;
     comment_selected_lines(ui)?;
     duplicate_and_delete_lines(ui)
+}
+
+/// Edits a script whose language comes from the optional sample module.
+pub const SAMPLE_LANGUAGE: &str = "sample-language";
+/// Drops the Toggle Comment shortcut while the sample selection has focus.
+pub const DROPPED_SAMPLE_COMMENT: &str = "dropped-sample-comment-shortcut";
+/// File opened through the system picker in the sample language scenario.
+pub const SAMPLE_SOURCE: &str = "example.rws";
+
+/// Opens and prepares the sample script for Toggle Comment with working input.
+pub fn prepare_sample_language(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("ctrl-alt-o")?;
+    ui.choose_file(Some(SAMPLE_SOURCE))?;
+    type_sample_language(ui)
+}
+
+/// Changes an open sample script and selects the result.
+pub fn type_sample_language(ui: &mut Ui<'_>) -> Outcome {
+    ui.expect_text("doc.language", "sample-script")?;
+    ui.expect_text("doc.source", "start")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.expect_text("doc.selection", "start")?;
+    ui.press("backspace")?;
+    ui.type_text("<")?;
+    ui.expect_text("doc.source", "<>")?;
+    ui.type_text("item")?;
+    ui.type_text(">")?;
+    ui.expect_text("doc.source", "<item>")?;
+    ui.expect_text_contains("doc.position", "Col 7")?;
+    ui.press("ctrl-a")?;
+    ui.expect_text("doc.selection", "<item>")
+}
+
+/// Comments the selected sample script with the editor shortcut.
+pub fn comment_sample_language(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("ctrl-shift-c")?;
+    ui.expect_text("doc.source", "# <item>")
+}
+
+fn edit_sample_language(ui: &mut Ui<'_>) -> Outcome {
+    prepare_sample_language(ui)?;
+    ui.checkpoint("script-paired")?;
+    comment_sample_language(ui)?;
+    ui.checkpoint("script-commented")?;
+    choose_edit(ui, "toggle-comment")?;
+    ui.expect_text("doc.source", "<item>")?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.expect_file(SAMPLE_SOURCE, "<item>")
 }
 
 /// Types a small Rust function and checks what the brackets, quotes and Enter

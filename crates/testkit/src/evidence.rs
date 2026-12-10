@@ -603,6 +603,12 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "line-editing",
     },
     Subject {
+        scenario: crate::scenarios::SAMPLE_LANGUAGE,
+        control: crate::scenarios::DROPPED_SAMPLE_COMMENT,
+        checkpoints: &["script-paired", "script-commented", "final"],
+        prefix: "sample-language",
+    },
+    Subject {
         scenario: "dock-layout-controls",
         control: "dropped-pointer-resizing-docks",
         checkpoints: &[
@@ -788,7 +794,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &["rust-macro-expansion"];
+pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::SAMPLE_LANGUAGE];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
