@@ -14,8 +14,8 @@ use lsp_types::{
     request::{DocumentDiagnosticRequest, DocumentSymbolRequest, GotoDefinition, Request as _},
 };
 use retrowork_language_server::{
-    Encoding, FlatDocumentSymbols, LanguageServers, Navigation, RequestError, RequestHandle,
-    SourceRead, SourceReader, SourceSnapshots, WorkspaceAnalysis, file_uri, path_of,
+    Encoding, LanguageServers, Navigation, RequestError, RequestHandle, SourceRead, SourceReader,
+    SourceSnapshots, WorkspaceAnalysis, document_symbol_page, file_uri, path_of,
 };
 use retrowork_platform::{ActivationContext, ActivationError, DocumentObserver, Shell, TreeNode};
 use retrowork_projects::{ProjectWorkspace, SourceLink, SourceTreeTarget, TargetSourceTree};
@@ -337,6 +337,7 @@ fn unavailable(reason: &str) -> Rc<TargetSourceTree> {
     message(&format!("Analysis unavailable: {reason}"))
 }
 
+#[derive(Debug)]
 struct Failure {
     reason: String,
     retry: bool,
@@ -402,84 +403,13 @@ impl Page {
     }
 
     fn decode_symbols(&self, value: Value) -> Result<Vec<DocumentSymbol>, Failure> {
-        if value.is_object() {
-            return self.flat_symbols(decode(value)?);
-        }
-        let symbols = decode::<Option<Vec<DocumentSymbol>>>(value)?.unwrap_or_default();
-        Ok(self.symbols(symbols))
-    }
-
-    fn flat_symbols(&self, flat: FlatDocumentSymbols) -> Result<Vec<DocumentSymbol>, Failure> {
-        let symbols = flat.flat_document_symbols;
-        let mut children = vec![Vec::new(); symbols.len()];
-        let mut roots = Vec::new();
-        let mut anchor = None;
-        for (index, symbol) in symbols.iter().enumerate() {
-            match symbol.parent {
-                Some(parent) if parent < index => children[parent].push(index),
-                Some(_) => return Err(Failure::permanent("invalid document symbol parent")),
-                None => roots.push(index),
-            }
-            if self.anchor.as_ref().is_some_and(|(position, name)| {
-                *position == symbol.selection_range.start && *name == symbol.name
-            }) {
-                anchor = Some(index);
-            }
-        }
-        let indices = if self.anchor.is_some() {
-            anchor
-                .map(|index| children[index].as_slice())
-                .unwrap_or_default()
-        } else {
-            roots.as_slice()
-        };
-        fn nested(
-            symbols: &[retrowork_language_server::FlatDocumentSymbol],
-            children: &[Vec<usize>],
-            indices: &[usize],
-            remaining: usize,
-        ) -> Vec<DocumentSymbol> {
-            if remaining == 0 {
-                return Vec::new();
-            }
-            indices
-                .iter()
-                .map(|&index| {
-                    let symbol = &symbols[index];
-                    #[allow(deprecated)]
-                    DocumentSymbol {
-                        name: symbol.name.clone(),
-                        detail: None,
-                        kind: symbol.kind,
-                        tags: None,
-                        deprecated: None,
-                        range: symbol.range,
-                        selection_range: symbol.selection_range,
-                        children: Some(nested(symbols, children, &children[index], remaining - 1)),
-                    }
-                })
-                .collect()
-        }
         // One extra level supplies the declarations used to build continuation rows.
-        Ok(nested(&symbols, &children, indices, MAX_DEPTH + 1))
-    }
-
-    fn symbols(&self, symbols: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
-        if let Some((anchor, name)) = &self.anchor {
-            let mut pending = symbols;
-            while let Some(symbol) = pending.pop() {
-                let children = symbol.children.unwrap_or_default();
-                if symbol.selection_range.start == *anchor && symbol.name == *name {
-                    return children;
-                }
-                if symbol.range.start <= *anchor && *anchor < symbol.range.end {
-                    pending.extend(children);
-                }
-            }
-            Vec::new()
-        } else {
-            symbols
-        }
+        let anchor = self
+            .anchor
+            .as_ref()
+            .map(|(position, name)| (*position, name.as_str()));
+        document_symbol_page(value, anchor, MAX_DEPTH + 1)
+            .map_err(|error| Failure::permanent(format!("invalid rust-analyzer response: {error}")))
     }
 }
 
@@ -974,12 +904,12 @@ mod tests {
             for index in (0..DEPTH).rev() {
                 children = vec![symbol(index, children)];
             }
-            serde_json::from_value(Value::Array(children)).unwrap()
+            Value::Array(children)
         };
         let mut page = test_page();
         page.inactive = true;
         for first in (0..DEPTH).step_by(MAX_DEPTH) {
-            let children = page.symbols(symbols());
+            let children = page.decode_symbols(symbols()).unwrap();
             let mut job = Job::default();
             job.add(page, None, children, &[]);
             let count = MAX_DEPTH.min(DEPTH - first);

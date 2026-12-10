@@ -5,8 +5,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+rust-version = "1.98"
+
+[[bin]]
+name = "retrowork-module-analysis"
+path = "src/bin/module_analysis.rs"
+test = false
 
 [dependencies]
+# These crates share rust-analyzer's internal data types and version together.
+ra_ap_hir = "=0.0.370"
+ra_ap_hir_def = "=0.0.370"
+ra_ap_ide_db = "=0.0.370"
+ra_ap_load-cargo = "=0.0.370"
+ra_ap_project_model = "=0.0.370"
+ra_ap_syntax = "=0.0.370"
+ra_ap_vfs = "=0.0.370"
 retrowork-editor = { workspace = true }
 lsp-types = { workspace = true }
 retrowork-cargo = { workspace = true }

@@ -169,6 +169,7 @@ add_file 644 "$stage/demo-licenses.html" "$share/third-party-licenses.html"
 add_file 644 "$stage/external-sample-licenses.html" "$share/sample-plugin-licenses.html"
 add_file 644 "$root/LICENSE" "$share/LICENSE"
 add_file 644 "$root/scripts/retrowork.svg" "$icon"
+add_file 755 "$build/retrowork-module-analysis" "$share/retrowork-module-analysis"
 for name in api auth kernel; do
     path=sample-workspace/data/$name.log
     add_file 644 "$root/packages/$path" "$packages/$path"
@@ -266,7 +267,7 @@ if [[ $action == install ]]; then
             [[ -s $output ]] || fail "cargo-about produced no inventory for $manifest"
         done
         cargo build --locked --release --target "$host" --target-dir "$root/target" \
-            -p retrowork-demo -p retrowork-plugin-sample
+            -p retrowork-demo -p retrowork-plugin-sample -p retrowork-rust
     )
     version=$("$build/retrowork" --version)
     [[ $version == *$'\nBuild profile: release\n'"Target: $host"$'\n'* ]] ||

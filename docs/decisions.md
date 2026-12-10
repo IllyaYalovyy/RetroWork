@@ -1347,13 +1347,40 @@ unavailable until rust-analyzer can supply the selected context from Cargo.
 Disabled external descendants remain unavailable in configurations where
 rust-analyzer supplies no relationship.
 
+The Rust plugin also exposes `ModuleAnalysis` for target-scoped queries on
+saved source. Use the rust-analyzer 0.0.370 Cargo loader, project model, HIR,
+syntax and VFS together so the snapshot uses Cargo's resolved graph and
+rust-analyzer's module resolution. Existing
+URI-scoped LSP requests cannot select a crate in that graph. Select the Cargo
+member and target by manifest, name, kind and root. Start at its HIR crate
+root, follow each parent declaration to its HIR child, and take navigation
+locations from that child. This also distinguishes multiple inclusions within
+the same target. The source syntax supplies declarations omitted by cfg, and
+the owning module's unconfigured diagnostics supply their inactive labels.
+
+The loader release requires Rust 1.98. The crate graph records the Cargo
+target kind, which distinguishes a library and binary with the same name and
+root file.
+
+The snapshot lives in a child process started through the platform runner.
+The child environment selects the workspace Cargo and rustc executables
+before the loader chooses its tools. Project build environment variables are
+excluded from the worker and its tool processes. The platform's bounded JSON
+framing reports oversized replies as query errors and keeps the snapshot
+available. The loader resolves offline with an
+existing lockfile, reads saved files and leaves build scripts and procedural
+macros disabled. Call from a background thread and reuse the snapshot for
+related requests. The live Projects tree still
+uses the editor's language server for its unsaved-text behavior.
+
 Hierarchical symbol replies can exceed the default serde_json recursion limit
 before a module page can be rendered. The LSP transport retains its
 256-container limit for recursive JSON decoding. For deeper document-symbol
 replies, serde_json borrows the raw result and validates its syntax. The
 transport walks array boundaries once, and serde_json decodes shallow symbol
 records with parent indices. The framed byte limit bounds the work and the
-number of owned records. Module browsing uses those indices to
-build the requested pages. An overdeep reply outside that symbol format
+number of owned records. The shared symbol decoder uses those indices to
+build module pages and supply depths for Outline and navigation. An overdeep
+reply outside that symbol format
 fails its own request and leaves the connection open. This uses the
 existing serde_json dependency and requires no extra decoder library.

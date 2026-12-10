@@ -11,3 +11,6 @@ accepted = [
     "MPL-2.0",
 ]
 ignore-dev-dependencies = true
+
+[rustc_apfloat]
+accepted = ["Apache-2.0 WITH LLVM-exception"]

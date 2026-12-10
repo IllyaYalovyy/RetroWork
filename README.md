@@ -27,7 +27,7 @@ Licensed under Apache-2.0 ([LICENSE](LICENSE)).
 Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 [Platform support](#platform-support)).
 
-- Rust stable (1.95 or newer; tested with Rust and Cargo 1.100.0), with `rustfmt`, `clippy` and
+- Rust stable (1.98 or newer; tested with Rust and Cargo 1.100.0), with `rustfmt`, `clippy` and
   `rust-analyzer` (`rustup component add rust-analyzer`; the Rust module runs it and
   its tests need it). The tested rust-analyzer version is 1.100.0.
 - GDB 18.1, including its Debug Adapter Protocol (DAP) interpreter, is the
@@ -179,11 +179,11 @@ Pass `--prefix /absolute/path` to choose another prefix and run
 `PREFIX/bin/retrowork` directly or add its `bin` directory to PATH.
 
 The script builds for the host in Cargo's release profile and installs the
-`retrowork` binary, desktop launcher, icon, sample packages and third-party
-crate license inventories. Find
+`retrowork` binary, Rust module analysis worker, desktop launcher, icon,
+sample packages and third-party crate license inventories. Find
 `third-party-licenses.html` and `sample-plugin-licenses.html` in
-`PREFIX/share/retrowork`. Linux desktops discover the launcher when
-`PREFIX/share` is on the XDG data search path.
+`PREFIX/share/retrowork`, alongside `retrowork-module-analysis`. Linux
+desktops discover the launcher when `PREFIX/share` is on the XDG data search path.
 RetroWork uses the system graphics stack and external development tools.
 The script provides a source-based local installation without an updater
 or distribution package.

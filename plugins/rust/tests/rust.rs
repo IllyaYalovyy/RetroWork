@@ -30,9 +30,9 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
-    ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope,
+    ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope, SourceTreeTarget,
 };
-use retrowork_rust::{RustModule, cargo_root, rust_analyzer};
+use retrowork_rust::{ModuleAnalysis, ModuleDeclaration, RustModule, cargo_root, rust_analyzer};
 use serde_json::{Value, json};
 
 /// A Cargo package with one library source.
@@ -4335,6 +4335,27 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
             assert!(has(&platform, &last, &format!("level_{}", depth - 1)));
         }
     }
+    open(&mut platform, &root.join("src/main.rs"));
+    platform
+        .execute(&CommandId::literal("language-server.show-outline"), None)
+        .unwrap();
+    let outline = ViewId::literal("language-server.outline");
+    let deepest = format!("level_{}", depth - 1);
+    settle(
+        &mut platform,
+        "Outline shows the recovered deep symbols",
+        |p| {
+            let Some(ViewContent::Tree(tree)) = p.view_content(&outline) else {
+                return false;
+            };
+            let rows = tree.visible();
+            rows.iter()
+                .any(|(level, row)| *level == depth - 1 && row.label == deepest)
+                && rows
+                    .iter()
+                    .any(|(level, row)| *level == 0 && row.label == "ordinary")
+        },
+    );
     assert_eq!(servers.servers()[0].restarts, restarts);
     assert_eq!(state(&platform), Some(ServerState::Ready));
     drop(platform);
@@ -4372,6 +4393,511 @@ features = ["enabled/extra"]
 "#,
     )
     .unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum SharedSource {
+    Root,
+    Child,
+    RootAndChild,
+}
+
+impl SharedSource {
+    fn crate_file(self, package: &str) -> String {
+        match self {
+            Self::Root => "shared.rs".into(),
+            Self::RootAndChild if package == "enabled" => "shared.rs".into(),
+            _ => format!("{package}.rs"),
+        }
+    }
+}
+
+fn shared_module_fixture(root: &Path, topology: SharedSource) {
+    shared_source_workspace(root, |package| topology.crate_file(package));
+    for package in ["enabled", "disabled"] {
+        let file = topology.crate_file(package);
+        if file != "shared.rs" {
+            fs::write(
+                root.join("src").join(file),
+                "#[path = \"shared.rs\"]\nmod shared;\n",
+            )
+            .unwrap();
+        }
+    }
+    fs::write(
+        root.join("src/shared.rs"),
+        r#"#[cfg(feature = "extra")]
+#[path = "with.rs"]
+mod with_extra;
+#[cfg(not(feature = "extra"))]
+#[path = "without.rs"]
+mod without_extra;
+#[cfg_attr(feature = "extra", path = "with.rs")]
+#[cfg_attr(not(feature = "extra"), path = "without.rs")]
+mod chosen;
+/* 🦀 */ mod local { mod inner {} }
+mod missing;
+#[path = "gated_file.rs"]
+mod gated_file;
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/with.rs"), "mod enabled_leaf {}\n").unwrap();
+    fs::write(root.join("src/without.rs"), "\nmod disabled_leaf {}\n").unwrap();
+    fs::write(
+        root.join("src/gated_file.rs"),
+        "#![cfg(feature = \"extra\")]\nmod gated_leaf {}\n",
+    )
+    .unwrap();
+}
+
+fn assert_module_position(location: &lsp_types::Location, file: &Path, line: u32, col: u32) {
+    assert_eq!(
+        location.uri,
+        retrowork_language_server::file_uri(file).unwrap()
+    );
+    assert_eq!(location.range.start, lsp_types::Position::new(line, col));
+}
+
+fn selected_module_definitions(
+    worker: &Path,
+    root: &Path,
+    topology: SharedSource,
+    configuration: &retrowork_projects::BuildConfiguration,
+) -> Value {
+    let mut analysis = ModuleAnalysis::load(worker, root, Some(configuration)).unwrap();
+    let shared = root.join("src/shared.rs");
+    let mut recorded = serde_json::Map::new();
+    for (package, extra, implementation, leaf, leaf_line) in [
+        ("enabled", true, "with.rs", "enabled_leaf", 0),
+        ("disabled", false, "without.rs", "disabled_leaf", 1),
+    ] {
+        let target = SourceTreeTarget {
+            unit: package.into(),
+            target: format!("lib:{package}"),
+            source: root.join("src").join(topology.crate_file(package)),
+        };
+        let mut path = Vec::new();
+        if target.source != shared {
+            let parents = analysis.children(&target, &[]).unwrap();
+            let [parent] = parents.as_slice() else {
+                panic!("{parents:?}")
+            };
+            assert_eq!(parent.name, "shared");
+            assert_module_position(&parent.declaration, &target.source, 1, 4);
+            assert_module_position(parent.definition.as_ref().unwrap(), &shared, 0, 0);
+            path.push(parent.declaration.clone());
+        }
+        let rows = analysis.children(&target, &path).unwrap();
+        let [with, without, chosen, local, missing, gated] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        for (row, name, active, line) in [
+            (with, "with_extra", extra, 2),
+            (without, "without_extra", !extra, 5),
+        ] {
+            assert_eq!(row.name, name);
+            assert_eq!(row.inactive, !active);
+            assert_module_position(&row.declaration, &shared, line, 4);
+            assert_eq!(row.definition.is_some(), active);
+            if let Some(definition) = &row.definition {
+                assert_module_position(definition, &root.join("src").join(implementation), 0, 0);
+            }
+        }
+        assert_eq!(chosen.name, "chosen");
+        assert!(!chosen.inactive);
+        assert_module_position(
+            chosen.definition.as_ref().unwrap(),
+            &root.join("src").join(implementation),
+            0,
+            0,
+        );
+        assert_eq!(local.name, "local");
+        assert_module_position(local.definition.as_ref().unwrap(), &shared, 9, 13);
+        assert_eq!(missing.name, "missing");
+        assert!(!missing.inactive && missing.definition.is_none());
+        assert_eq!(gated.name, "gated_file");
+        assert_module_position(&gated.declaration, &shared, 12, 4);
+        assert_eq!(gated.inactive, !extra);
+        assert_eq!(gated.definition.is_some(), extra);
+        if let Some(definition) = &gated.definition {
+            assert_module_position(definition, &root.join("src/gated_file.rs"), 0, 0);
+        }
+        for row in [if extra { without } else { with }, missing] {
+            let mut unavailable = path.clone();
+            unavailable.push(row.declaration.clone());
+            assert!(analysis.children(&target, &unavailable).is_err());
+        }
+        let mut local_path = path.clone();
+        local_path.push(local.declaration.clone());
+        let inner = analysis.children(&target, &local_path).unwrap();
+        let [inner] = inner.as_slice() else {
+            panic!("{inner:?}")
+        };
+        assert_eq!(inner.name, "inner");
+        assert_module_position(inner.definition.as_ref().unwrap(), &shared, 9, 25);
+        path.push(chosen.declaration.clone());
+        let leaves = analysis.children(&target, &path).unwrap();
+        let [child] = leaves.as_slice() else {
+            panic!("{leaves:?}")
+        };
+        assert_eq!(child.name, leaf);
+        assert_module_position(
+            child.definition.as_ref().unwrap(),
+            &root.join("src").join(implementation),
+            leaf_line,
+            4,
+        );
+        recorded.insert(
+            package.into(),
+            json!({
+                "target": &target.target,
+                "root": &target.source,
+                "declarations": rows.iter().map(recorded_module).collect::<Vec<_>>(),
+                "chosen_child": recorded_module(child),
+            }),
+        );
+    }
+    Value::Object(recorded)
+}
+
+fn module_analysis_worker() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_retrowork-module-analysis"))
+}
+
+fn recorded_module(row: &ModuleDeclaration) -> Value {
+    json!({
+        "name": row.name,
+        "inactive": row.inactive,
+        "declaration": row.declaration,
+        "definition": row.definition,
+    })
+}
+
+fn workspace_probe(
+    platform: &mut Platform,
+    root: &Path,
+    method: &str,
+    params: Value,
+) -> Result<Value, RequestError> {
+    let servers = platform.services().get::<LanguageServers>().unwrap();
+    let analysis = servers.workspace_analysis("rust-analyzer", root, platform.shell())?;
+    let answer = Rc::new(RefCell::new(None));
+    let response = answer.clone();
+    servers.workspace_probe(
+        analysis,
+        platform.shell(),
+        method,
+        params,
+        move |result, _| {
+            response.replace(Some(result));
+        },
+    )?;
+    settle(platform, method, |_| answer.borrow().is_some());
+    answer.take().unwrap()
+}
+
+fn extra_configuration() -> retrowork_projects::BuildConfiguration {
+    retrowork_projects::BuildConfiguration {
+        name: "Extra".into(),
+        settings: serde_json::from_value(json!({"features": ["enabled/extra"]})).unwrap(),
+        environment: Default::default(),
+    }
+}
+
+#[test]
+fn target_module_query_distinguishes_shared_roots_and_records_the_uri_result() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    shared_module_fixture(&root, SharedSource::Root);
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
+            Some(&json!({"name": "Extra"})),
+        )
+        .unwrap();
+    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
+    let configuration = projects.build_configuration_for_root(&root).unwrap();
+    let selected = selected_module_definitions(
+        module_analysis_worker(),
+        &root,
+        SharedSource::Root,
+        &configuration,
+    );
+
+    assert!(platform.shell().documents().is_empty());
+    let shared = retrowork_language_server::file_uri(&root.join("src/shared.rs")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = workspace_probe(
+            &mut platform,
+            &root,
+            "rust-analyzer/analyzerStatus",
+            json!({"textDocument": {"uri": shared}}),
+        );
+        if status
+            .as_ref()
+            .ok()
+            .and_then(Value::as_str)
+            .is_some_and(|status| {
+                status
+                    .lines()
+                    .skip_while(|line| !line.starts_with("Crates for file "))
+                    .take_while(|line| !line.starts_with("Version:"))
+                    .filter(|line| line.starts_with("Crate: "))
+                    .count()
+                    == 2
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the shared URI never reported both crates"
+        );
+        platform.wait(Duration::from_millis(100));
+        platform.pump();
+    }
+    let params = json!({"textDocument": {"uri": shared}, "position": {"line": 8, "character": 4}});
+    let response = workspace_probe(
+        &mut platform,
+        &root,
+        "textDocument/definition",
+        params.clone(),
+    )
+    .unwrap();
+    let definitions: Vec<lsp_types::LocationLink> =
+        serde_json::from_value(response.clone()).unwrap();
+    let [definition] = definitions.as_slice() else {
+        panic!("{definitions:?}")
+    };
+    assert_eq!(
+        definition.target_selection_range.start,
+        lsp_types::Position::new(0, 0)
+    );
+    let chosen_uri = |package: &str| &selected[package]["declarations"][2]["definition"]["uri"];
+    assert_ne!(chosen_uri("enabled"), chosen_uri("disabled"));
+    assert!(
+        ["enabled", "disabled"]
+            .into_iter()
+            .any(|package| chosen_uri(package) == definition.target_uri.as_str())
+    );
+    let diagnostics = workspace_probe(
+        &mut platform,
+        &root,
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": shared}}),
+    )
+    .unwrap();
+    let inactive: Vec<_> = diagnostics["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["code"] == "inactive_code")
+        .map(|item| &item["range"])
+        .collect();
+    let branch_inactive: Vec<_> = inactive
+        .iter()
+        .filter(|range| range["start"]["line"] == 0 || range["start"]["line"] == 3)
+        .collect();
+    assert_eq!(branch_inactive.len(), 1, "{inactive:?}");
+    if let Some(directory) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+        fs::write(
+            PathBuf::from(directory).join("cargo-target-module-regression.json"),
+            serde_json::to_vec_pretty(&json!({
+                "build_configuration": configuration.settings,
+                "target_queries": selected,
+                "crates_for_shared_file": 2,
+                "uri_query": {"method": "textDocument/definition", "params": params, "result": response},
+                "uri_inactive_ranges": inactive,
+            })).unwrap(),
+        ).unwrap();
+    }
+}
+
+#[test]
+fn target_module_query_distinguishes_shared_children() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    shared_module_fixture(&root, SharedSource::Child);
+    selected_module_definitions(
+        module_analysis_worker(),
+        &root,
+        SharedSource::Child,
+        &extra_configuration(),
+    );
+}
+
+#[test]
+fn target_module_query_distinguishes_a_root_used_as_a_child() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    shared_module_fixture(&root, SharedSource::RootAndChild);
+    selected_module_definitions(
+        module_analysis_worker(),
+        &root,
+        SharedSource::RootAndChild,
+        &extra_configuration(),
+    );
+}
+
+#[test]
+fn target_module_query_can_continue_after_an_oversized_reply() {
+    use std::fmt::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut root = directory.path().canonicalize().unwrap();
+    // Each declaration has two URIs. A long workspace path keeps the fixture
+    // source small while its real JSON reply exceeds the transport limit.
+    for _ in 0..7 {
+        root.push("s".repeat(220));
+    }
+    fs::create_dir_all(&root).unwrap();
+    shared_module_fixture(&root, SharedSource::Child);
+    let target = |package: &str| SourceTreeTarget {
+        unit: package.into(),
+        target: format!("lib:{package}"),
+        source: root.join("src").join(format!("{package}.rs")),
+    };
+    let large = target("enabled");
+    let small = target("disabled");
+    let mut source = String::new();
+    for index in 0..5500 {
+        writeln!(source, "mod item_{index} {{}}").unwrap();
+    }
+    fs::write(&large.source, source).unwrap();
+    let mut analysis = ModuleAnalysis::load(module_analysis_worker(), &root, None).unwrap();
+
+    let error = analysis.children(&large, &[]).unwrap_err();
+    assert_eq!(error, "JSON frame exceeds the limit of 16777216 bytes");
+    let declarations = analysis.children(&small, &[]).unwrap();
+    let [shared] = declarations.as_slice() else {
+        panic!("{declarations:?}")
+    };
+    assert_eq!(shared.name, "shared");
+    assert_module_position(
+        shared.definition.as_ref().unwrap(),
+        &root.join("src/shared.rs"),
+        0,
+        0,
+    );
+}
+
+#[test]
+fn target_module_query_uses_the_workspace_toolchain_and_preserves_the_lockfile() {
+    const CHILD: &str = "RETROWORK_TEST_MODULE_CARGO";
+    const PRELOAD: &str = "RETROWORK_TEST_PROJECT_PRELOAD";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let tools = root.join("bin");
+        fs::create_dir(&tools).unwrap();
+        let selected = retrowork_cargo::Toolchain::probe(
+            &root,
+            &retrowork_platform::task::Cancellation::default(),
+        )
+        .analysis_command(ProcessSpec::new("cargo", &root))
+        .unwrap();
+        let guard = "#!/bin/sh\n\
+            if [ \"${LD_PRELOAD-}\" = \"$RETROWORK_TEST_PROJECT_PRELOAD\" ]; then exit 77; fi\n";
+        let cargo = tools.join("cargo");
+        fs::write(
+            &cargo,
+            format!("{guard}\
+             if [ \"${{RUSTUP_TOOLCHAIN-}}\" = retrowork-test-unavailable-toolchain ]; then exit 76; fi\n\
+             printf '%s\\n' \"$*\" >> \"$RETROWORK_TEST_CARGO_LOG\"\n\
+             exec \"$RETROWORK_TEST_REAL_CARGO\" \"$@\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let worker = tools.join("module-analysis");
+        fs::write(
+            &worker,
+            format!("{guard}exec \"$RETROWORK_TEST_REAL_MODULE_WORKER\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&selected.env["RUSTC"], tools.join("rustc")).unwrap();
+        let log = root.join("cargo-invocations");
+        let mut child = ProcessSpec::new(std::env::current_exe().unwrap().to_str().unwrap(), &root)
+            .args([
+                "--exact",
+                "target_module_query_uses_the_workspace_toolchain_and_preserves_the_lockfile",
+            ]);
+        for (name, value) in [
+            (CHILD, "1".to_owned()),
+            ("PATH", tools.to_str().unwrap().to_owned()),
+            (
+                "CARGO",
+                root.join("unavailable-cargo").to_str().unwrap().to_owned(),
+            ),
+            ("RETROWORK_TEST_REAL_CARGO", selected.env["CARGO"].clone()),
+            ("RETROWORK_TEST_CARGO_LOG", log.to_str().unwrap().to_owned()),
+            (
+                "RETROWORK_TEST_REAL_MODULE_WORKER",
+                module_analysis_worker().to_str().unwrap().to_owned(),
+            ),
+            (
+                PRELOAD,
+                root.join("project-preload.so").to_str().unwrap().to_owned(),
+            ),
+        ] {
+            child.env.insert(name.into(), value);
+        }
+        let result =
+            retrowork_platform::task::capture(&child, 64 * 1024, Duration::from_secs(60)).unwrap();
+        assert!(
+            result.outcome.succeeded(),
+            "{}\n{}",
+            result.stdout,
+            result.stderr
+        );
+        let invocations = fs::read_to_string(log).unwrap();
+        assert!(
+            invocations.lines().any(|line| line.starts_with("metadata ")
+                && line.contains("--locked")
+                && line.contains("--offline")),
+            "{invocations}"
+        );
+        if let Some(directory) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+            fs::write(
+                PathBuf::from(directory).join("cargo-snapshot-selected-executable.txt"),
+                invocations,
+            )
+            .unwrap();
+        }
+        return;
+    }
+
+    let worker = std::env::current_dir().unwrap().join("bin/module-analysis");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    shared_module_fixture(&root, SharedSource::Root);
+    let lockfile = root.join("Cargo.lock");
+    let saved = fs::read(&lockfile).unwrap();
+    fs::remove_file(&lockfile).unwrap();
+    let mut configuration = extra_configuration();
+    configuration.environment.insert(
+        "RUSTUP_TOOLCHAIN".into(),
+        "retrowork-test-unavailable-toolchain".into(),
+    );
+    configuration
+        .environment
+        .insert("LD_PRELOAD".into(), std::env::var(PRELOAD).unwrap());
+    let error = ModuleAnalysis::load(&worker, &root, Some(&configuration))
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("--locked") && error.contains("Cargo.lock"),
+        "{error}"
+    );
+    assert!(!lockfile.exists());
+
+    fs::write(&lockfile, &saved).unwrap();
+    selected_module_definitions(&worker, &root, SharedSource::Root, &configuration);
+    assert_eq!(fs::read(lockfile).unwrap(), saved);
 }
 
 #[test]

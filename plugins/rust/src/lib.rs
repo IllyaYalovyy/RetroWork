@@ -15,6 +15,7 @@
 //! checks on save use the Cargo module's compiler diagnostics.
 
 mod debugger;
+mod module_analysis;
 mod modules;
 mod policy;
 mod runnables;
@@ -36,6 +37,8 @@ use retrowork_projects::{BuildConfiguration, ProjectWorkspace};
 use save_checks::SaveChecks;
 use semver::Version;
 use serde_json::{Value, json};
+
+pub use module_analysis::{ModuleAnalysis, ModuleDeclaration, run_module_analysis};
 
 /// Module id of the Rust module.
 pub const MODULE_ID: &str = "retrowork.rust";
@@ -102,21 +105,7 @@ fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
                     cargo["sysroot"] = Value::Null;
                 }
                 if let Some(environment) = cargo["extraEnv"].as_object_mut() {
-                    environment.retain(|key, _| {
-                        !matches!(
-                            key.as_str(),
-                            "PATH"
-                                | "RUSTUP_TOOLCHAIN"
-                                | "RUSTUP_TOOLCHAIN_SOURCE"
-                                | "RUSTUP_HOME"
-                                | "RUSTUP_AUTO_INSTALL"
-                                | "RUST_SRC_PATH"
-                                | "CARGO"
-                                | "RUSTC"
-                                | "RUSTFMT"
-                                | "RUSTDOC"
-                        )
-                    });
+                    environment.retain(|key, _| !workspace_tool_variable(key));
                     // Keep Cargo's real cache and config out of the analyzer's
                     // proxy lookup, but available to the commands it runs.
                     environment
@@ -134,6 +123,22 @@ fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
                        then use Tools > Restart Language Servers."
             .into(),
     }
+}
+
+fn workspace_tool_variable(key: &str) -> bool {
+    matches!(
+        key,
+        "PATH"
+            | "RUSTUP_TOOLCHAIN"
+            | "RUSTUP_TOOLCHAIN_SOURCE"
+            | "RUSTUP_HOME"
+            | "RUSTUP_AUTO_INSTALL"
+            | "RUST_SRC_PATH"
+            | "CARGO"
+            | "RUSTC"
+            | "RUSTFMT"
+            | "RUSTDOC"
+    )
 }
 
 fn resolve_analyzer(

@@ -203,10 +203,16 @@ impl Toolchain {
 
     /// Pins analyzer launch and records the source tree that it may load.
     pub fn analyzer(&self, root: &Path) -> Result<ProcessSpec, String> {
-        let mut spec = self.pin(ProcessSpec::new("rust-analyzer", root))?;
+        let mut spec = self.analysis_command(ProcessSpec::new("rust-analyzer", root))?;
         // The analyzer looks in CARGO_HOME/bin before using the pinned CARGO.
         // Its workspace commands receive the original Cargo home separately.
         spec.tool_path_env = Some("CARGO_HOME".into());
+        Ok(spec)
+    }
+
+    /// Pins a workspace analysis command and the Cargo and Rust tools it invokes.
+    pub fn analysis_command(&self, spec: ProcessSpec) -> Result<ProcessSpec, String> {
+        let mut spec = self.pin(spec)?;
         for (variable, program) in [
             ("CARGO", "cargo"),
             ("RUSTC", "rustc"),

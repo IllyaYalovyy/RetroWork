@@ -54,6 +54,9 @@ pub const MODULE_ID: &str = "retrowork.cargo";
 /// The program run for every Cargo action.
 const CARGO: &str = "cargo";
 
+/// Resolve from the local Cargo cache without creating or changing a lockfile.
+pub const LOCKED_METADATA_ARGS: [&str; 2] = ["--offline", "--locked"];
+
 /// Asks Cargo for the canonical workspace folder of the manifest in
 /// `package`. Runs on a worker. Does not resolve dependencies or build code.
 pub fn workspace_root(package: &Path, cancellation: &Cancellation) -> Result<PathBuf, String> {
@@ -570,7 +573,7 @@ impl ProjectProvider for CargoProvider {
         let result = if project.root.join("Cargo.lock").is_file() {
             let checkouts = caches.as_ref().map(|[_, checkouts]| checkouts.as_path());
             invocation.args.retain(|arg| arg != "--no-deps");
-            query(&invocation.args(["--offline", "--locked"]))
+            query(&invocation.args(LOCKED_METADATA_ARGS))
                 .and_then(|output| metadata::read(&output))
                 .and_then(|metadata| metadata::resolve(project, metadata, checkouts))
         } else {
