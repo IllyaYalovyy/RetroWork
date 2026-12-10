@@ -229,11 +229,13 @@ impl Navigation {
             (Seen::Open(..), Some(point), _) => {
                 retrowork_editor::open_source(shell, &found.file, point);
             }
-            (Seen::Closed(_), _, Some(loaded)) if found.matches(&loaded.text) => {
+            (Seen::Closed(_) | Seen::Normalized(_), _, Some(loaded))
+                if found.matches(&loaded.text) =>
+            {
                 let point = found.point_in(&loaded.text);
                 retrowork_editor::open_source(shell, &found.file, point);
             }
-            (Seen::Closed(_), _, Some(_)) => shell.set_status(refusal),
+            (Seen::Closed(_) | Seen::Normalized(_), _, Some(_)) => shell.set_status(refusal),
             _ => {
                 *self.opening.borrow_mut() = Some(PendingJump {
                     sequence: self.jump_sequence.get(),
@@ -1021,6 +1023,34 @@ fn source_reveal(shell: &Shell, file: &Path) -> Option<Reveal> {
 
 /// A server location bound to the text that supplied its coordinates.
 pub struct SourceLocation(Found);
+
+impl SourceLocation {
+    /// Binds UTF-16 coordinates to the source text, with CRLF normalized to LF.
+    /// An open document must match the digest before its revision can be used.
+    pub fn from_digest(
+        shell: &Shell,
+        file: PathBuf,
+        position: Position,
+        digest: String,
+    ) -> Option<Self> {
+        let seen = if let Some((id, session)) = crate::found::open_session(shell, &file) {
+            if found::normalized_digest(&session.text()) != digest {
+                return None;
+            }
+            Seen::Open(id, session.revision())
+        } else {
+            Seen::Normalized(digest)
+        };
+        Some(Self(Found {
+            name: String::new(),
+            kind: String::new(),
+            file,
+            position,
+            encoding: Encoding::Utf16,
+            seen,
+        }))
+    }
+}
 
 /// Reads adapter destinations using the navigation file worker.
 pub struct SourceReader {

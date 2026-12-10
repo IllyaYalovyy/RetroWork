@@ -1,6 +1,7 @@
 //! Source module queries against a snapshot of rust-analyzer's Cargo model.
 
 use std::{
+    collections::BTreeMap,
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -30,11 +31,13 @@ pub struct ModuleDeclaration {
     pub declaration: Location,
     /// Whether the selected crate's configuration disables the declaration.
     pub inactive: bool,
+    /// Whether this declaration can supply direct module declarations.
+    pub may_have_children: bool,
     /// Source destination in UTF-16 coordinates, when resolved.
     pub definition: Option<Location>,
 }
 
-/// The source of an inactive external declaration and its direct declarations.
+/// The source of an inactive declaration and its direct declarations.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InactiveModuleSource {
     /// The inactive declaration and its resolved source, if any.
@@ -52,22 +55,31 @@ struct Query {
     unit: String,
     target: String,
     source: PathBuf,
-    declarations: Vec<Location>,
+    declarations: Vec<Declaration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Declaration {
+    pub location: Location,
+    pub utf32: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Request {
     Children(Query),
     InactiveSource(Query),
+    OverlayChunk(PathBuf, String),
+    OverlaysReady,
+    Digests(Vec<PathBuf>),
 }
 
 impl Query {
-    fn new(target: &SourceTreeTarget, path: &[Location]) -> Self {
+    fn new(target: &SourceTreeTarget, path: Vec<Declaration>) -> Self {
         Self {
             unit: target.unit.clone(),
             target: target.target.clone(),
             source: target.source.clone(),
-            declarations: path.to_vec(),
+            declarations: path,
         }
     }
 }
@@ -106,6 +118,22 @@ impl ModuleAnalysis {
         root: &Path,
         configuration: Option<&BuildConfiguration>,
     ) -> Result<Self, String> {
+        Self::load_managed(
+            worker,
+            root,
+            configuration,
+            &Cancellation::default(),
+            |_| {},
+        )
+    }
+
+    pub(super) fn load_managed(
+        worker: &Path,
+        root: &Path,
+        configuration: Option<&BuildConfiguration>,
+        cancellation: &Cancellation,
+        started: impl FnOnce(&Process),
+    ) -> Result<Self, String> {
         let root = root
             .canonicalize()
             .map_err(|error| format!("Cannot open {}: {error}", root.display()))?;
@@ -119,13 +147,17 @@ impl ModuleAnalysis {
             .map(CargoSettings::of)
             .transpose()?
             .unwrap_or_default();
-        let toolchain = Toolchain::probe(&root, &Cancellation::default());
+        let toolchain = Toolchain::probe(&root, cancellation);
+        if cancellation.is_cancelled() {
+            return Err("Module analysis was cancelled".into());
+        }
         let cargo = toolchain.analysis_command(ProcessSpec::new("cargo", &root))?;
         let mut spec = ProcessSpec::new(program, root);
         spec.env_remove = cargo.env_remove;
         // The loader reads CARGO and RUSTC from its own process environment.
         spec.env = cargo.env;
         let (process, mut input, output) = Process::start(&spec)?;
+        started(&process);
         let (exchanges, requests) = mpsc::sync_channel::<Exchange>(1);
         thread::Builder::new()
             .name("module-analysis-io".into())
@@ -168,23 +200,59 @@ impl ModuleAnalysis {
         target: &SourceTreeTarget,
         path: &[Location],
     ) -> Result<Vec<ModuleDeclaration>, String> {
-        self.exchange(&Request::Children(Query::new(target, path)))
+        self.scoped_children(target, utf16_path(path))
     }
 
-    /// Resolves the source of an inactive external declaration using the
+    /// Resolves the source of an inactive declaration using the
     /// selected target's path attributes. The cfg gate can be on the
     /// declaration, in the implementation file, or on the crate root.
     /// The final path location identifies the declaration. Earlier locations
     /// identify its owning module as in [`Self::children`]. An unresolved
     /// declaration has no source or children.
-    /// Returns an error if the path does not identify an inactive external
+    /// Returns an error if the path does not identify an inactive
     /// declaration in the selected target or if the worker fails.
     pub fn inactive_source(
         &mut self,
         target: &SourceTreeTarget,
         path: &[Location],
     ) -> Result<InactiveModuleSource, String> {
+        self.scoped_inactive(target, utf16_path(path))
+    }
+
+    pub(super) fn scoped_children(
+        &self,
+        target: &SourceTreeTarget,
+        path: Vec<Declaration>,
+    ) -> Result<Vec<ModuleDeclaration>, String> {
+        self.exchange(&Request::Children(Query::new(target, path)))
+    }
+
+    pub(super) fn scoped_inactive(
+        &self,
+        target: &SourceTreeTarget,
+        path: Vec<Declaration>,
+    ) -> Result<InactiveModuleSource, String> {
         self.exchange(&Request::InactiveSource(Query::new(target, path)))
+    }
+
+    pub(super) fn overlays(&mut self, text: &BTreeMap<PathBuf, String>) -> Result<(), String> {
+        // A JSON string can expand a source byte into six escaped bytes.
+        const CHUNK_BYTES: usize = MESSAGE_LIMIT / 8;
+        for (path, source) in text {
+            let mut remaining = source.as_str();
+            while remaining.len() > CHUNK_BYTES {
+                let end = remaining.floor_char_boundary(CHUNK_BYTES);
+                let (chunk, rest) = remaining.split_at(end);
+                self.exchange::<()>(&Request::OverlayChunk(path.clone(), chunk.into()))?;
+                remaining = rest;
+            }
+            self.exchange::<()>(&Request::OverlayChunk(path.clone(), remaining.into()))?;
+        }
+        self.exchange(&Request::OverlaysReady)
+    }
+
+    pub(super) fn digests(&self, files: Vec<PathBuf>) -> Result<BTreeMap<PathBuf, String>, String> {
+        self.exchange(&Request::Digests(files))
     }
 
     fn exchange<T: DeserializeOwned>(&self, request: &impl Serialize) -> Result<T, String> {
@@ -221,6 +289,16 @@ impl ModuleAnalysis {
     }
 }
 
+fn utf16_path(path: &[Location]) -> Vec<Declaration> {
+    path.iter()
+        .cloned()
+        .map(|location| Declaration {
+            location,
+            utf32: false,
+        })
+        .collect()
+}
+
 fn respond(output: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     match framing::write_with_limit(output, value, MESSAGE_LIMIT) {
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
@@ -239,16 +317,34 @@ pub fn run_module_analysis() -> io::Result<()> {
     let Some(settings) = framing::read_with_limit(&mut input, MESSAGE_LIMIT)? else {
         return Ok(());
     };
-    let snapshot = match Snapshot::load(settings) {
+    let mut snapshot = match Snapshot::load(settings) {
         Ok(snapshot) => snapshot,
         Err(error) => return respond(&mut output, &Err::<(), _>(error)),
     };
     respond(&mut output, &Ok::<_, String>(()))?;
+    let mut overlays = BTreeMap::<PathBuf, String>::new();
     while let Some(request) = framing::read_with_limit(&mut input, MESSAGE_LIMIT)? {
         match request {
+            Request::OverlayChunk(path, text) => {
+                overlays.entry(path).or_default().push_str(&text);
+                respond(&mut output, &Ok::<_, String>(()))?;
+            }
+            Request::OverlaysReady => {
+                snapshot.overlays(std::mem::take(&mut overlays));
+                respond(&mut output, &Ok::<_, String>(()))?;
+            }
+            _ if !overlays.is_empty() => {
+                respond(
+                    &mut output,
+                    &Err::<(), _>("Source revision upload is incomplete"),
+                )?;
+            }
             Request::Children(query) => respond(&mut output, &snapshot.children(query))?,
             Request::InactiveSource(query) => {
                 respond(&mut output, &snapshot.inactive_source(query))?;
+            }
+            Request::Digests(files) => {
+                respond(&mut output, &Ok::<_, String>(snapshot.digests(files)))?
             }
         }
     }

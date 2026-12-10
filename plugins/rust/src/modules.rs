@@ -9,18 +9,28 @@ use std::{
 };
 
 use lsp_types::{
-    Diagnostic, DocumentSymbol, GotoDefinitionResponse, NumberOrString, Position, Range,
+    Diagnostic, DocumentSymbol, GotoDefinitionResponse, Location, NumberOrString, Position, Range,
     SymbolKind, Uri,
     request::{DocumentDiagnosticRequest, DocumentSymbolRequest, GotoDefinition, Request as _},
 };
 use retrowork_language_server::{
-    Encoding, LanguageServers, Navigation, RequestError, RequestHandle, SourceRead, SourceReader,
-    SourceSnapshots, WorkspaceAnalysis, document_symbol_page, file_uri, path_of,
+    Encoding, LanguageServers, Navigation, RequestError, RequestHandle, SourceLocation, SourceRead,
+    SourceReader, SourceSnapshots, WorkspaceAnalysis, document_symbol_page, file_uri, path_of,
 };
-use retrowork_platform::{ActivationContext, ActivationError, DocumentObserver, Shell, TreeNode};
-use retrowork_projects::{ProjectWorkspace, SourceLink, SourceTreeTarget, TargetSourceTree};
+use retrowork_platform::{
+    ActivationContext, ActivationError, DocumentObserver, ModuleResource, Shell, ShutdownWorker,
+    TreeNode,
+};
+use retrowork_projects::{
+    BuildConfiguration, ProjectWorkspace, SourceLink, SourceTreeTarget, TargetSourceTree,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+mod queries;
+
+use crate::module_analysis::Declaration;
+use queries::{Queries, Query, QueryKind};
 
 const SERVER: &str = "rust-analyzer";
 const CRATE_CONTEXT: &str = "rust-analyzer/analyzerStatus";
@@ -37,6 +47,8 @@ struct Entry {
     analysis: Option<WorkspaceAnalysis>,
     job: Option<Job>,
     pending: Option<(RequestHandle, Response)>,
+    scoped: Option<queries::Pending>,
+    configuration: Option<BuildConfiguration>,
     next: Option<Step>,
     read: Option<SourceRead>,
     page: Rc<RefCell<Option<Page>>>,
@@ -64,6 +76,8 @@ impl Entry {
             analysis: analysis.ok(),
             job: None,
             pending: None,
+            scoped: None,
+            configuration: None,
             next: None,
             read: None,
             page: Rc::default(),
@@ -87,8 +101,16 @@ impl Entry {
 
     fn start(&mut self, page: Page) {
         self.current_page = Some(page.clone());
-        self.next = Some(Step::CrateContext(page));
-        self.job = Some(Job::default());
+        self.next = Some(match page.scoped {
+            Some(kind) => Step::Scoped(File { page, parent: None }, kind),
+            None => Step::CrateContext(page),
+        });
+        self.job = Some(Job {
+            encoding: self
+                .analysis
+                .map_or(Encoding::Utf16, |analysis| analysis.encoding),
+            ..Job::default()
+        });
         self.retry = None;
     }
 
@@ -103,6 +125,7 @@ impl Entry {
 
     fn cancel(&mut self, servers: &LanguageServers) {
         self.read = None;
+        self.scoped = None;
         if let Some((request, _)) = self.pending.take() {
             servers.cancel(&request);
         }
@@ -118,7 +141,14 @@ impl Entry {
         }
     }
 
-    fn advance(&mut self, modules: &Modules, shell: &Shell, root: &Path, reading: bool) {
+    fn advance(
+        &mut self,
+        modules: &Modules,
+        shell: &Shell,
+        root: &Path,
+        target: &SourceTreeTarget,
+        reading: bool,
+    ) {
         let servers = &modules.servers;
         let (Some(job), Some(analysis)) = (&mut self.job, self.analysis) else {
             return;
@@ -138,6 +168,19 @@ impl Entry {
                 return;
             }
         }
+        if let Some(pending) = &self.scoped {
+            let Some(result) = pending.lock().unwrap().take() else {
+                return;
+            };
+            self.scoped = None;
+            let Some(Step::Scoped(file, kind)) = self.next.take() else {
+                unreachable!("pending Cargo module query");
+            };
+            if let Err(error) = job.apply_scoped(file, kind, result) {
+                self.fail(error);
+                return;
+            }
+        }
         if self.next.is_none() {
             self.next = job.steps.pop();
         }
@@ -150,14 +193,14 @@ impl Entry {
                     .cloned()
                 {
                     self.follow(page);
-                    self.advance(modules, shell, root, reading);
+                    self.advance(modules, shell, root, target, reading);
                     return;
                 }
                 self.restoring.clear();
                 if !self.route.is_empty() {
                     let page = Page::root(crate_uri.clone());
                     self.follow(page);
-                    self.advance(modules, shell, root, reading);
+                    self.advance(modules, shell, root, target, reading);
                     return;
                 }
             }
@@ -165,6 +208,7 @@ impl Entry {
                 root,
                 encoding: analysis.encoding,
                 sources: &job.sources,
+                digests: &job.digests,
                 navigation: &modules.navigation,
                 page: &self.page,
                 crate_uri,
@@ -177,14 +221,32 @@ impl Entry {
                 let root_page = Page::root(links.crate_uri.clone());
                 self.restoring.clear();
                 self.follow(root_page);
-                self.advance(modules, shell, root, reading);
+                self.advance(modules, shell, root, target, reading);
             } else {
                 self.tree = Rc::new(job.finish(links, continuation));
                 self.job = None;
             }
             return;
         };
-        if let Step::Symbols(file) = step
+        if let Step::Scoped(file, kind) = step {
+            let query = Query {
+                root: root.to_owned(),
+                target: target.clone(),
+                revision: analysis,
+                configuration: self.configuration.clone(),
+                kind: *kind,
+                path: file.page.path.clone(),
+            };
+            match modules.queries.borrow_mut().submit(query, shell) {
+                Ok(pending) => self.scoped = Some(pending),
+                Err(error) => self.fail(Failure {
+                    reason: error,
+                    retry: true,
+                }),
+            }
+            return;
+        }
+        if let Step::Symbols(file) | Step::Context(file) = step
             && let Some(path) = path_of(&file.page.uri)
             && !job.sources.contains(&path)
         {
@@ -223,6 +285,18 @@ struct Modules {
     entries: RefCell<BTreeMap<Key, Entry>>,
     navigation: Rc<Navigation>,
     reader: SourceReader,
+    queries: RefCell<Queries>,
+}
+
+impl ModuleResource for Modules {
+    fn shutdown(&self) {
+        drop(self.begin_shutdown());
+    }
+
+    fn begin_shutdown(&self) -> Option<ShutdownWorker> {
+        self.entries.borrow_mut().clear();
+        self.queries.borrow_mut().shutdown()
+    }
 }
 
 impl DocumentObserver for Modules {
@@ -238,7 +312,7 @@ impl DocumentObserver for Modules {
         });
         let mut busy = entries
             .values()
-            .filter(|entry| entry.pending.is_some())
+            .filter(|entry| entry.pending.is_some() || entry.scoped.is_some())
             .count();
         let mut reads = entries
             .values()
@@ -246,12 +320,16 @@ impl DocumentObserver for Modules {
             .count();
         for (root, target) in selected {
             let analysis = self.servers.workspace_analysis(SERVER, &root, shell);
+            let configuration = self.projects.build_configuration_for_root(&root);
             let entry = entries
                 .entry((root.clone(), target.clone()))
                 .or_insert_with(|| Entry::new(analysis.clone(), &target.source, VecDeque::new()));
-            busy -= usize::from(entry.pending.is_some());
+            busy -= usize::from(entry.pending.is_some() || entry.scoped.is_some());
             reads -= usize::from(entry.read.is_some());
-            if analysis.is_err() || entry.analysis != analysis.as_ref().ok().copied() {
+            if analysis.is_err()
+                || entry.analysis != analysis.as_ref().ok().copied()
+                || entry.configuration != configuration
+            {
                 entry.cancel(&self.servers);
                 let resume = entry
                     .route
@@ -260,6 +338,7 @@ impl DocumentObserver for Modules {
                     .cloned()
                     .collect();
                 *entry = Entry::new(analysis, &target.source, resume);
+                entry.configuration = configuration;
             } else {
                 let selected = entry.page.take();
                 if let Some(page) = selected {
@@ -272,10 +351,13 @@ impl DocumentObserver for Modules {
                     entry.start(page);
                 }
             }
-            if entry.pending.is_some() || (entry.job.is_some() && busy < MAX_BUSY_TARGETS) {
-                entry.advance(self, shell, &root, reads > 0);
+            if entry.pending.is_some()
+                || entry.scoped.is_some()
+                || (entry.job.is_some() && busy < MAX_BUSY_TARGETS)
+            {
+                entry.advance(self, shell, &root, &target, reads > 0);
             }
-            busy += usize::from(entry.pending.is_some());
+            busy += usize::from(entry.pending.is_some() || entry.scoped.is_some());
             reads += usize::from(entry.read.is_some());
             if let (Some(analysis), Some(when)) = (entry.analysis, entry.retry) {
                 self.servers.wake_workspace_at(analysis, when);
@@ -295,6 +377,9 @@ pub(super) fn contribute(
         entries: RefCell::default(),
         navigation: cx.require_service()?,
         reader: SourceReader::new(cx.inbox()),
+        queries: RefCell::new(
+            Queries::new(cx.inbox()).map_err(|error| ActivationError::new(error.to_string()))?,
+        ),
     });
     let cache = Rc::downgrade(&modules);
     projects.register_source_trees(
@@ -316,6 +401,7 @@ pub(super) fn contribute(
                 .unwrap_or_else(|| message("Reading modules…"))
         }),
     )?;
+    cx.manage(modules.clone());
     cx.observe_documents(modules);
     Ok(())
 }
@@ -377,7 +463,8 @@ struct Page {
     anchor: Option<(Position, String)>,
     start: usize,
     inactive: bool,
-    origin: Vec<(Uri, Position, String)>,
+    path: Vec<Declaration>,
+    scoped: Option<QueryKind>,
 }
 
 impl Page {
@@ -387,19 +474,21 @@ impl Page {
             anchor: None,
             start: 0,
             inactive: false,
-            origin: Vec::new(),
+            path: Vec::new(),
+            scoped: None,
         }
     }
 
     fn is_continuation(&self, crate_uri: &Uri) -> bool {
-        &self.uri != crate_uri || self.anchor.is_some() || self.start > 0
+        &self.uri != crate_uri || !self.path.is_empty() || self.start > 0
     }
 
     fn same_destination(&self, other: &Self) -> bool {
         self.uri == other.uri
             && self.anchor == other.anchor
             && self.start == other.start
-            && self.origin == other.origin
+            && self.path == other.path
+            && self.scoped == other.scoped
     }
 
     fn decode_symbols(&self, value: Value) -> Result<Vec<DocumentSymbol>, Failure> {
@@ -419,6 +508,7 @@ enum Step {
     Symbols(File),
     Diagnostics(File, Vec<DocumentSymbol>),
     Definition(usize),
+    Scoped(File, QueryKind),
 }
 
 impl Step {
@@ -437,6 +527,7 @@ impl Step {
                 DocumentDiagnosticRequest::METHOD,
                 json!({ "textDocument": { "uri": file.page.uri } }),
             ),
+            Self::Scoped(..) => unreachable!("Cargo module queries use the snapshot worker"),
             Self::Definition(index) => {
                 let node = &job.nodes[*index];
                 (
@@ -460,21 +551,26 @@ struct Node {
     name: String,
     declaration: Uri,
     position: Position,
+    path: Vec<Declaration>,
     parent: Option<usize>,
     inactive: bool,
     depth: usize,
     children: Vec<usize>,
     definition: Option<(Uri, Position)>,
     context_error: Option<String>,
+    scoped: bool,
 }
 
 /// Collects a bounded traversal. A definition cannot revisit a file along
 /// its declaration's ancestry.
 #[derive(Default)]
 struct Job {
+    encoding: Encoding,
     crate_file: Option<u32>,
     sources: SourceSnapshots,
+    digests: BTreeMap<PathBuf, String>,
     more: BTreeMap<Option<usize>, Page>,
+    inactive_fallback: BTreeMap<usize, (Page, Vec<DocumentSymbol>)>,
     steps: Vec<Step>,
     nodes: Vec<Node>,
     roots: Vec<usize>,
@@ -485,7 +581,17 @@ impl Job {
         match step {
             Step::CrateContext(page) => {
                 let status: String = decode(value)?;
-                let (file_id, root_id) = reported_context(&status)?;
+                let (file_id, root_id) = match reported_context(&status) {
+                    Ok(context) => context,
+                    Err(error) if error.reason == SHARED_CONTEXT => {
+                        self.steps.push(Step::Scoped(
+                            File { page, parent: None },
+                            QueryKind::Children,
+                        ));
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
                 if file_id != root_id {
                     return Err(Failure::permanent(
                         "rust-analyzer did not identify this file as the crate root",
@@ -513,6 +619,9 @@ impl Job {
                 });
                 match (context, file.parent) {
                     (Ok(()), _) => self.steps.push(Step::Symbols(file)),
+                    (Err(failure), _) if failure.reason == SHARED_CONTEXT => {
+                        self.steps.push(Step::Scoped(file, QueryKind::Children));
+                    }
                     (Err(failure), Some(parent)) => {
                         self.nodes[parent].context_error = Some(failure.reason);
                     }
@@ -554,6 +663,103 @@ impl Job {
                 self.add(file.page, file.parent, symbols, &inactive);
             }
             Step::Definition(index) => self.define(index, decode(value)?),
+            Step::Scoped(..) => unreachable!("Cargo module queries return typed answers"),
+        }
+        Ok(())
+    }
+
+    fn apply_scoped(
+        &mut self,
+        file: File,
+        kind: QueryKind,
+        answer: Result<queries::Answer, String>,
+    ) -> Result<(), Failure> {
+        let File { mut page, parent } = file;
+        let fallback = parent.and_then(|parent| self.inactive_fallback.remove(&parent));
+        if let Some((fallback_page, symbols)) = fallback
+            && answer
+                .as_ref()
+                .map_or(true, |answer| answer.declarations.is_empty())
+        {
+            self.add(fallback_page, parent, symbols, &[]);
+            return Ok(());
+        }
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) => {
+                if let Some(parent) = parent {
+                    self.nodes[parent].context_error = Some(error);
+                    return Ok(());
+                }
+                return Err(Failure {
+                    reason: error,
+                    retry: true,
+                });
+            }
+        };
+        page.scoped = Some(kind);
+        self.digests.extend(answer.digests);
+        let depth = parent.map_or(0, |index| self.nodes[index].depth + 1);
+        for (offset, module) in answer.declarations.into_iter().skip(page.start).enumerate() {
+            if depth >= MAX_DEPTH || self.nodes.len() >= MAX_MODULES {
+                self.more.insert(
+                    parent,
+                    Page {
+                        start: page.start + offset,
+                        ..page
+                    },
+                );
+                break;
+            }
+            let index = self.nodes.len();
+            let mut path = page.path.clone();
+            path.push(Declaration {
+                location: module.declaration.clone(),
+                utf32: false,
+            });
+            let destination = module
+                .definition
+                .as_ref()
+                .filter(|location| location.uri != module.declaration.uri);
+            let definition =
+                destination.map(|location| (location.uri.clone(), location.range.start));
+            let inactive = kind == QueryKind::Inactive || module.inactive;
+            self.nodes.push(Node {
+                name: module.name,
+                declaration: module.declaration.uri.clone(),
+                position: module.declaration.range.start,
+                path: path.clone(),
+                parent,
+                inactive,
+                depth,
+                children: Vec::new(),
+                definition: if inactive { None } else { definition },
+                context_error: None,
+                scoped: true,
+            });
+            match parent {
+                Some(parent) => self.nodes[parent].children.push(index),
+                None => self.roots.push(index),
+            }
+            if module.may_have_children && (inactive || module.definition.is_some()) {
+                let next = if inactive {
+                    QueryKind::Inactive
+                } else {
+                    QueryKind::Children
+                };
+                let uri =
+                    destination.map_or(module.declaration.uri, |location| location.uri.clone());
+                self.steps.push(Step::Scoped(
+                    File {
+                        page: Page {
+                            path,
+                            ..Page::root(uri)
+                        },
+                        parent: Some(index),
+                    },
+                    next,
+                ));
+            }
         }
         Ok(())
     }
@@ -577,7 +783,6 @@ impl Job {
                     parent,
                     Page {
                         start: page.start + offset,
-                        origin: self.declaration_path(parent),
                         ..page
                     },
                 );
@@ -586,53 +791,59 @@ impl Job {
             let position = symbol.selection_range.start;
             let disabled = page.inactive || position_is_inactive(inactive, position);
             let index = self.nodes.len();
+            let mut path = page.path.clone();
+            path.push(Declaration {
+                location: Location::new(page.uri.clone(), symbol.selection_range),
+                utf32: self.encoding == Encoding::Utf32,
+            });
             self.nodes.push(Node {
                 name: symbol.name,
                 declaration: page.uri.clone(),
                 position,
+                path: path.clone(),
                 parent,
                 inactive: disabled,
                 depth,
                 children: Vec::new(),
                 definition: None,
                 context_error: None,
+                scoped: false,
             });
             match parent {
                 Some(parent) => self.nodes[parent].children.push(index),
                 None => self.roots.push(index),
             }
             let children = symbol.children.unwrap_or_default();
-            if !disabled
-                && !children
-                    .iter()
-                    .any(|child| child.kind == SymbolKind::MODULE)
-            {
-                self.steps.push(Step::Definition(index));
+            let child_page = Page {
+                uri: page.uri.clone(),
+                anchor: Some((position, self.nodes[index].name.clone())),
+                start: 0,
+                inactive: disabled,
+                path,
+                scoped: None,
+            };
+            if disabled && !page.inactive {
+                self.steps.push(Step::Scoped(
+                    File {
+                        page: child_page.clone(),
+                        parent: Some(index),
+                    },
+                    QueryKind::Inactive,
+                ));
+                if !children.is_empty() {
+                    self.inactive_fallback.insert(index, (child_page, children));
+                }
+            } else {
+                if !disabled
+                    && !children
+                        .iter()
+                        .any(|child| child.kind == SymbolKind::MODULE)
+                {
+                    self.steps.push(Step::Definition(index));
+                }
+                self.add(child_page, Some(index), children, inactive);
             }
-            self.add(
-                Page {
-                    uri: page.uri.clone(),
-                    anchor: Some((position, self.nodes[index].name.clone())),
-                    start: 0,
-                    inactive: disabled,
-                    origin: Vec::new(),
-                },
-                Some(index),
-                children,
-                inactive,
-            );
         }
-    }
-
-    fn declaration_path(&self, mut parent: Option<usize>) -> Vec<(Uri, Position, String)> {
-        let mut path = Vec::new();
-        while let Some(index) = parent {
-            let node = &self.nodes[index];
-            path.push((node.declaration.clone(), node.position, node.name.clone()));
-            parent = node.parent;
-        }
-        path.reverse();
-        path
     }
 
     fn define(&mut self, index: usize, response: Option<GotoDefinitionResponse>) {
@@ -668,7 +879,10 @@ impl Job {
         }
         self.nodes[index].definition = Some((uri.clone(), position));
         self.steps.push(Step::Context(File {
-            page: Page::root(uri),
+            page: Page {
+                path: self.nodes[index].path.clone(),
+                ..Page::root(uri)
+            },
             parent: Some(index),
         }));
     }
@@ -713,17 +927,39 @@ impl Job {
                 *occurrence += 1;
                 let id = format!("{prefix}/{}:{}", node.name, occurrence);
                 let (uri, position) = node.destination();
-                if let Some(location) = path_of(uri)
-                    .and_then(|file| links.sources.location(&file, position, links.encoding))
-                {
+                if let Some(file) = path_of(uri) {
                     let root = links.root.to_owned();
                     let navigation = Rc::clone(links.navigation);
-                    targets.insert(
-                        id.clone(),
-                        Rc::new(move |shell| {
-                            navigation.open_location(&location, &root, shell);
-                        }),
-                    );
+                    if node.scoped {
+                        if let Some(digest) = links.digests.get(&file).cloned() {
+                            targets.insert(
+                                id.clone(),
+                                Rc::new(move |shell| {
+                                    if let Some(location) = SourceLocation::from_digest(
+                                        shell,
+                                        file.clone(),
+                                        position,
+                                        digest.clone(),
+                                    ) {
+                                        navigation.open_location(&location, &root, shell);
+                                    } else {
+                                        shell.set_status(
+                                            "The module source changed. Reopen the module tree.",
+                                        );
+                                    }
+                                }),
+                            );
+                        }
+                    } else if let Some(location) =
+                        links.sources.location(&file, position, links.encoding)
+                    {
+                        targets.insert(
+                            id.clone(),
+                            Rc::new(move |shell| {
+                                navigation.open_location(&location, &root, shell);
+                            }),
+                        );
+                    }
                 }
                 let mut children = self.rows(Some(index), &id, links, targets);
                 if let Some(reason) = &node.context_error {
@@ -776,6 +1012,7 @@ struct Links<'a> {
     root: &'a Path,
     encoding: Encoding,
     sources: &'a SourceSnapshots,
+    digests: &'a BTreeMap<PathBuf, String>,
     navigation: &'a Rc<Navigation>,
     page: &'a Rc<RefCell<Option<Page>>>,
     crate_uri: &'a Uri,
@@ -806,6 +1043,8 @@ impl Links<'_> {
     }
 }
 
+const SHARED_CONTEXT: &str = "rust-analyzer cannot select a crate for this shared module";
+
 /// Verifies that the file has exactly one crate context and returns the
 /// server's file identifiers for the queried file and its crate root.
 fn reported_context(status: &str) -> Result<(u32, u32), Failure> {
@@ -829,9 +1068,7 @@ fn reported_context(status: &str) -> Result<(u32, u32), Failure> {
     }
     match (crates, file, root) {
         (1, Some(file), Some(root)) => Ok((file, root)),
-        (2.., _, _) => Err(Failure::permanent(
-            "rust-analyzer cannot select a crate for this shared module",
-        )),
+        (2.., _, _) => Err(Failure::permanent(SHARED_CONTEXT)),
         _ => Err(Failure {
             reason: "rust-analyzer did not identify a crate for this module".into(),
             retry: true,

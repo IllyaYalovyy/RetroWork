@@ -4069,7 +4069,44 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         "leaf (inactive)"
     ));
     assert!(has(&platform, &disabled, "disabled_file (inactive)"));
-    assert!(!has(&platform, &hidden_child, "hidden_child"));
+    settle(
+        &mut platform,
+        "the inactive file contributes its children",
+        |p| has(p, &hidden_child, "hidden_child (inactive)"),
+    );
+    toggle(&mut platform, &disabled);
+    platform
+        .view_event(&target, ViewEvent::TreeActivate(hidden_child.clone()))
+        .unwrap();
+    settle(
+        &mut platform,
+        "the inactive child opens its own declaration",
+        |p| {
+            p.shell().active_document().is_some_and(|doc| {
+                doc.backing_file()
+                    .is_some_and(|path| path.ends_with("src/disabled_file.rs"))
+                    && matches!(doc.provider.content(p.shell()), ViewContent::Source(source)
+                    if source.reveal.is_some_and(|jump| jump.point == TextPoint::new(1, 9)))
+            })
+        },
+    );
+    fs::create_dir(root.join("src/disabled_file")).unwrap();
+    fs::write(
+        root.join("src/disabled_file/another.rs"),
+        "pub mod grandchild {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/disabled_file.rs"),
+        "pub mod hidden_child {}\npub mod another;\n",
+    )
+    .unwrap();
+    let grandchild = format!("{disabled}/another:1/grandchild:1");
+    settle(
+        &mut platform,
+        "inactivity also reaches nested external files",
+        |p| has(p, &grandchild, "grandchild (inactive)"),
+    );
     assert!(has(
         &platform,
         &format!("{LIB}/mod/default_branch:1"),
@@ -4221,7 +4258,7 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         "the default cfg restores the inactive declaration",
         |p| has(p, &disabled, "disabled_file (inactive)"),
     );
-    assert!(!has(&platform, &hidden_child, "hidden_child"));
+    assert!(has(&platform, &hidden_child, "hidden_child (inactive)"));
     platform
         .view_event(&target, ViewEvent::TreeActivate(disabled.clone()))
         .unwrap();
@@ -4449,7 +4486,7 @@ mod gated_file;
 "#,
     )
     .unwrap();
-    fs::write(root.join("src/with.rs"), "mod enabled_leaf {}\n").unwrap();
+    fs::write(root.join("src/with.rs"), "mod enabled_leaf {}\r\n").unwrap();
     fs::write(root.join("src/without.rs"), "\nmod disabled_leaf {}\n").unwrap();
     fs::write(
         root.join("src/gated_file.rs"),
@@ -5207,15 +5244,24 @@ fn target_module_query_uses_the_workspace_toolchain_and_preserves_the_lockfile()
 }
 
 #[test]
-fn shared_crate_roots_keep_distinct_targets_and_explain_ambiguous_cfg() {
+fn projects_resolves_distinct_shared_crate_roots() {
+    projects_shared_modules(SharedSource::Root);
+}
+
+#[test]
+fn projects_resolves_distinct_shared_children() {
+    projects_shared_modules(SharedSource::Child);
+}
+
+#[test]
+fn projects_resolves_a_shared_root_and_child() {
+    projects_shared_modules(SharedSource::RootAndChild);
+}
+
+fn projects_shared_modules(topology: SharedSource) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    shared_source_workspace(&root, |_| "lib.rs".into());
-    fs::write(
-        root.join("src/lib.rs"),
-        "#[cfg(feature = \"extra\")]\nmod with_extra {}\n",
-    )
-    .unwrap();
+    shared_module_fixture(&root, topology);
     let mut platform = platform();
     open_project(&mut platform, &root);
     platform
@@ -5226,60 +5272,164 @@ fn shared_crate_roots_keep_distinct_targets_and_explain_ambiguous_cfg() {
         .unwrap();
     let id = ViewId::literal(retrowork_projects::VIEW_TREE);
     let view = ViewTarget::View(id.clone());
-    for node in [
-        "p1/source-trees",
-        "p1/source-trees/target:enabled:lib:enabled",
-        "p1/source-trees/target:disabled:lib:disabled",
-    ] {
-        platform
-            .view_event(&view, ViewEvent::TreeToggle(node.into()))
+    let toggle = |p: &mut Platform, row: &str| {
+        p.view_event(&view, ViewEvent::TreeToggle(row.to_owned()))
             .unwrap();
-    }
-    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
-    let targets: Vec<_> = projects
-        .expanded_source_trees("cargo")
-        .into_iter()
-        .map(|(_, target)| (target.unit, target.target, target.source))
-        .collect();
-    assert_eq!(
-        targets,
-        vec![
-            (
-                "disabled".into(),
-                "lib:disabled".into(),
-                root.join("src/lib.rs"),
-            ),
-            (
-                "enabled".into(),
-                "lib:enabled".into(),
-                root.join("src/lib.rs"),
-            ),
-        ]
-    );
-    for unit in ["enabled", "disabled"] {
-        let branch = format!("p1/source-trees/target:{unit}:lib:{unit}");
+    };
+    let open = |p: &mut Platform, row: &str| {
+        p.view_event(&view, ViewEvent::TreeActivate(row.to_owned()))
+            .unwrap();
+    };
+    let row = |p: &Platform, name: &str, label: &str| {
+        let Some(ViewContent::Tree(tree)) = p.view_content(&id) else {
+            panic!("expected Projects tree");
+        };
+        tree.visible()
+            .iter()
+            .any(|(_, node)| node.id == name && node.label == label)
+    };
+    let opens_at = |p: &Platform, file: &str, point| {
+        p.shell().active_document().is_some_and(|doc| {
+            doc.backing_file().is_some_and(|path| path.ends_with(file))
+                && matches!(doc.provider.content(p.shell()), ViewContent::Source(source)
+                    if source.reveal.is_some_and(|jump| jump.point == point))
+        })
+    };
+    toggle(&mut platform, "p1/source-trees");
+    let mut parents = Vec::new();
+    for (package, extra, implementation) in [
+        ("enabled", true, "src/with.rs"),
+        ("disabled", false, "src/without.rs"),
+    ] {
+        let branch = format!("p1/source-trees/target:{package}:lib:{package}");
+        toggle(&mut platform, &branch);
+        let mut parent = format!("{branch}/mod");
+        if topology.crate_file(package) != "shared.rs" {
+            parent.push_str("/shared:1");
+            settle(&mut platform, "the shared child is available", |p| {
+                row(p, &parent, "shared")
+            });
+            open(&mut platform, &parent);
+            settle(
+                &mut platform,
+                "the shared parent opens its implementation",
+                |p| opens_at(p, "src/shared.rs", TextPoint::new(1, 1)),
+            );
+            toggle(&mut platform, &parent);
+        }
+        settle(&mut platform, "the rows use their target's features", |p| {
+            row(
+                p,
+                &format!("{parent}/with_extra:1"),
+                if extra {
+                    "with_extra"
+                } else {
+                    "with_extra (inactive)"
+                },
+            ) && row(
+                p,
+                &format!("{parent}/without_extra:1"),
+                if extra {
+                    "without_extra (inactive)"
+                } else {
+                    "without_extra"
+                },
+            ) && row(p, &format!("{parent}/chosen:1"), "chosen")
+        });
+        open(&mut platform, &format!("{parent}/chosen:1"));
         settle(
             &mut platform,
-            "both shared crate roots are ambiguous",
+            "chosen opens the target's implementation",
+            |p| opens_at(p, implementation, TextPoint::new(1, 1)),
+        );
+        parents.push((parent, implementation));
+    }
+
+    let shared = root.join("src/shared.rs");
+    open(&mut platform, &format!("{}/missing:1", parents[0].0));
+    settle(&mut platform, "the shared declaration opens", |p| {
+        opens_at(p, "src/shared.rs", TextPoint::new(11, 5))
+    });
+    let doc = platform.shell().active_document().unwrap().id;
+    let saved = fs::read_to_string(&shared).unwrap();
+    edit_policy_source(&mut platform, doc, "mod transient {}");
+    edit_policy_source(
+        &mut platform,
+        doc,
+        &format!("/* 🦀 */ mod unsaved {{}}\n{saved}"),
+    );
+    for (parent, implementation) in &parents {
+        let unsaved = format!("{parent}/unsaved:1");
+        settle(
+            &mut platform,
+            "both targets see the unsaved shared file",
+            |p| row(p, &unsaved, "unsaved"),
+        );
+        assert!(!row(
+            &platform,
+            &format!("{parent}/transient:1"),
+            "transient"
+        ));
+        open(&mut platform, &unsaved);
+        settle(
+            &mut platform,
+            "the unsaved module uses the editor's revision",
+            |p| opens_at(p, "src/shared.rs", TextPoint::new(1, 13)),
+        );
+        open(&mut platform, &format!("{parent}/chosen:1"));
+        settle(
+            &mut platform,
+            "the edited shared file keeps its target context",
+            |p| opens_at(p, implementation, TextPoint::new(1, 1)),
+        );
+    }
+    if matches!(topology, SharedSource::Root) {
+        const BRANCH: &str = "p1/source-trees/target:enabled:lib:enabled";
+        let mut source = saved.clone();
+        for level in 0..8 {
+            source.push_str(&format!("mod level_{level} {{\n"));
+        }
+        source.push_str(&"}\n".repeat(8));
+        edit_policy_source(&mut platform, doc, &source);
+        let mut owner = format!("{BRANCH}/mod");
+        for level in 0..6 {
+            let name = format!("level_{level}");
+            owner.push_str(&format!("/{name}:1"));
+            settle(&mut platform, "the shared module page is available", |p| {
+                row(p, &owner, &name)
+            });
+            toggle(&mut platform, &owner);
+        }
+        open(&mut platform, &format!("{owner}/more"));
+        let first = format!("{BRANCH}/mod/level_6:1");
+        settle(
+            &mut platform,
+            "the shared target continues below its declaration path",
+            |p| row(p, &first, "level_6"),
+        );
+        source = source.replace("mod level_6 {", "mod refreshed {}\nmod level_6 {");
+        source.push_str("mod after_page_edit {}\n");
+        edit_policy_source(&mut platform, doc, &source);
+        settle(
+            &mut platform,
+            "the shared continuation is replayed after editing",
+            |p| row(p, &format!("{BRANCH}/mod/refreshed:1"), "refreshed"),
+        );
+        open(&mut platform, &format!("{BRANCH}/back"));
+        settle(
+            &mut platform,
+            "returning to the shared root shows the edit",
             |p| {
-                project_row_contains(
+                row(
                     p,
-                    &id,
-                    &format!("{branch}/status"),
-                    "cannot select a crate for this shared module",
+                    &format!("{BRANCH}/mod/after_page_edit:1"),
+                    "after_page_edit",
                 )
             },
         );
-        assert!(!project_row_contains(
-            &platform,
-            &id,
-            &format!("{branch}/mod/with_extra:1"),
-            "with_extra",
-        ));
     }
-    platform
-        .view_event(&view, ViewEvent::TreeActivate("p1/file:Cargo.toml".into()))
-        .unwrap();
+    assert_eq!(fs::read_to_string(&shared).unwrap(), saved);
+    open(&mut platform, "p1/file:Cargo.toml");
     assert_eq!(
         platform
             .shell()
@@ -5287,23 +5437,25 @@ fn shared_crate_roots_keep_distinct_targets_and_explain_ambiguous_cfg() {
             .and_then(|doc| doc.backing_file()),
         Some(root.join("Cargo.toml").as_path())
     );
+    edit_policy_source(&mut platform, doc, "mod shutting_down {}");
+    platform
+        .begin_shutdown()
+        .unwrap()
+        .shutdown(Duration::from_secs(5))
+        .unwrap();
 }
 
 #[test]
-fn shared_external_modules_report_ambiguous_analysis_in_both_crates() {
+fn projects_refreshes_scoped_modules_after_a_multi_frame_unsaved_revision() {
+    const BRANCH: &str = "p1/source-trees/target:enabled:lib:enabled";
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    shared_source_workspace(&root, |package| format!("{package}.rs"));
-    for package in ["enabled", "disabled"] {
-        fs::write(
-            root.join(format!("src/{package}.rs")),
-            "#[path = \"shared.rs\"]\nmod shared;\nmod independent {}\n",
-        )
-        .unwrap();
-    }
-    fs::write(root.join("src/shared.rs"),
-        "#[cfg(feature = \"extra\")] mod with_extra {}\n#[cfg(not(feature = \"extra\"))] mod without_extra {}\n").unwrap();
+    shared_module_fixture(&root, SharedSource::Root);
     let mut platform = platform();
+    let files = ["a.rs", "b.rs", "c.rs", "shared.rs", "with.rs"];
+    for file in &files[..3] {
+        fs::write(root.join("src").join(file), "").unwrap();
+    }
     open_project(&mut platform, &root);
     platform
         .execute(
@@ -5311,144 +5463,139 @@ fn shared_external_modules_report_ambiguous_analysis_in_both_crates() {
             Some(&json!({"name":"Extra"})),
         )
         .unwrap();
-    let id = ViewId::literal(retrowork_projects::VIEW_TREE);
-    let view = ViewTarget::View(id.clone());
-    platform
-        .view_event(&view, ViewEvent::TreeToggle("p1/source-trees".into()))
-        .unwrap();
-    let targets = ["enabled", "disabled"]
-        .map(|package| format!("p1/source-trees/target:{package}:lib:{package}"));
-    for target in &targets {
-        platform
-            .view_event(&view, ViewEvent::TreeToggle(target.clone()))
-            .unwrap();
-    }
-    for target in targets {
-        let shared = format!("{target}/mod/shared:1");
-        settle(&mut platform, "the unambiguous sibling is shown", |p| {
-            project_row_contains(
-                p,
-                &id,
-                &format!("{target}/mod/independent:1"),
-                "independent",
-            )
-        });
-        platform
-            .view_event(&view, ViewEvent::TreeToggle(shared.clone()))
-            .unwrap();
-        settle(
-            &mut platform,
-            "the server reports both crate contexts",
-            |p| {
-                project_row_contains(
-                    p,
-                    &id,
-                    &format!("{shared}/status"),
-                    "cannot select a crate for this shared module",
-                )
-            },
+
+    let mut docs = Vec::new();
+    for file in files {
+        let path = root.join("src").join(file);
+        platform.shell_mut().open_document(
+            DocumentKind::literal(DOCUMENT_SOURCE),
+            path.to_str().unwrap(),
         );
-        assert!(!project_row_contains(
-            &platform,
-            &id,
-            &format!("{shared}/with_extra:1"),
-            "with_extra"
-        ));
-        assert!(!project_row_contains(
-            &platform,
-            &id,
-            &format!("{shared}/without_extra:1"),
-            "without_extra"
-        ));
+        platform
+            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+            .unwrap();
+        settle(&mut platform, "the overlay editor loads", |p| {
+            p.shell().active_document().is_some_and(|doc| {
+                doc.backing_file() == Some(path.as_path()) && doc.provider.session().is_some()
+            })
+        });
+        docs.push((platform.shell().active_document().unwrap().id, path));
     }
-}
 
-fn project_row_contains(platform: &Platform, view: &ViewId, row: &str, label: &str) -> bool {
-    let Some(ViewContent::Tree(tree)) = platform.view_content(view) else {
-        panic!("expected Projects tree")
-    };
-    tree.visible()
-        .iter()
-        .any(|(_, node)| node.id == row && node.label.contains(label))
-}
-
-#[test]
-fn shared_root_and_child_report_ambiguous_analysis_in_both_crates() {
-    const ENABLED: &str = "p1/source-trees/target:enabled:lib:enabled";
-    const CHILD: &str = "p1/source-trees/target:disabled:lib:disabled/mod/shared:1";
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    shared_source_workspace(&root, |package| format!("{package}.rs"));
-    fs::write(
-        root.join("src/enabled.rs"),
-        r#"#[cfg(feature = "extra")] mod with_extra {}
-#[cfg(not(feature = "extra"))] mod without_extra {}
-"#,
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/disabled.rs"),
-        r#"#[path = "enabled.rs"] mod shared;
-mod independent {}
-"#,
-    )
-    .unwrap();
-    let mut platform = platform();
-    open_project(&mut platform, &root);
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
-            Some(&json!({"name":"Extra"})),
-        )
-        .unwrap();
+    let padding = " ".repeat(3 * 1024 * 1024 + 512 * 1024);
+    for (doc, path) in docs {
+        let saved = fs::read_to_string(&path).unwrap();
+        edit_policy_source(
+            &mut platform,
+            doc,
+            &format!("{saved}\n/*{padding}*/\nmod unsaved_marker {{}}\n"),
+        );
+    }
     let id = ViewId::literal(retrowork_projects::VIEW_TREE);
     let view = ViewTarget::View(id.clone());
-    for node in [
-        "p1/source-trees",
-        ENABLED,
-        "p1/source-trees/target:disabled:lib:disabled",
-    ] {
+    for node in ["p1/source-trees", BRANCH] {
         platform
             .view_event(&view, ViewEvent::TreeToggle(node.into()))
             .unwrap();
     }
-    let ambiguous = |p: &Platform, branch: &str| {
-        project_row_contains(
-            p,
-            &id,
-            &format!("{branch}/status"),
-            "cannot select a crate for this shared module",
-        )
+    settle(
+        &mut platform,
+        "both ends of the dirty revision appear in the scoped hierarchy",
+        |p| {
+            let Some(ViewContent::Tree(tree)) = p.view_content(&id) else {
+                return false;
+            };
+            let Some(target) = tree
+                .visible()
+                .into_iter()
+                .find_map(|(_, row)| (row.id == BRANCH).then_some(row))
+            else {
+                return false;
+            };
+            target
+                .children
+                .iter()
+                .any(|row| row.id == format!("{BRANCH}/mod/unsaved_marker:1"))
+                && target.children.iter().any(|row| {
+                    row.id == format!("{BRANCH}/mod/chosen:1")
+                        && row
+                            .children
+                            .iter()
+                            .any(|child| child.label == "unsaved_marker")
+                })
+        },
+    );
+}
+
+#[test]
+fn projects_reuses_scoped_workers_across_two_expanded_workspaces() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let roots = [
+        first.path().canonicalize().unwrap(),
+        second.path().canonicalize().unwrap(),
+    ];
+    let mut platform = platform();
+    let id = ViewId::literal(retrowork_projects::VIEW_TREE);
+    let view = ViewTarget::View(id.clone());
+    let toggle = |p: &mut Platform, node: String| {
+        p.view_event(&view, ViewEvent::TreeToggle(node)).unwrap();
     };
-    settle(
-        &mut platform,
-        "analysis reports two contexts for the root",
-        |p| ambiguous(p, ENABLED),
-    );
-    settle(&mut platform, "the unambiguous sibling is shown", |p| {
-        project_row_contains(
-            p,
-            &id,
-            "p1/source-trees/target:disabled:lib:disabled/mod/independent:1",
-            "independent",
-        )
-    });
-    platform
-        .view_event(&view, ViewEvent::TreeToggle(CHILD.into()))
-        .unwrap();
-    settle(
-        &mut platform,
-        "analysis reports two contexts for the child",
-        |p| ambiguous(p, CHILD),
-    );
-    for parent in [format!("{ENABLED}/mod"), CHILD.into()] {
-        for module in ["with_extra", "without_extra"] {
-            assert!(!project_row_contains(
-                &platform,
-                &id,
-                &format!("{parent}/{module}:1"),
-                module,
-            ));
-        }
+    let wait_for_target = |p: &mut Platform, branch: &str| {
+        let chosen = format!("{branch}/mod/chosen:1");
+        settle(p, "the scoped target shows its chosen module", |p| {
+            matches!(p.view_content(&id), Some(ViewContent::Tree(tree))
+                if tree.visible().iter().any(|(_, row)| row.id == chosen))
+        });
+    };
+    let worker = |root: &Path| {
+        processes_in(root).into_iter().find(|process| {
+            fs::read_link(process.join("exe"))
+                .ok()
+                .and_then(|exe| {
+                    exe.file_name()
+                        .map(|name| name == "retrowork-module-analysis")
+                })
+                .unwrap_or(false)
+        })
+    };
+    for (index, root) in roots.iter().enumerate() {
+        shared_module_fixture(root, SharedSource::Root);
+        open_project(&mut platform, root);
+        platform
+            .execute(
+                &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
+                Some(&json!({"name":"Extra"})),
+            )
+            .unwrap();
+        let prefix = format!("p{}/source-trees", index + 1);
+        toggle(&mut platform, prefix);
     }
+    let servers = platform.services().get::<LanguageServers>().unwrap();
+    settle(&mut platform, "both workspace servers have loaded", |p| {
+        roots.iter().all(|root| {
+            servers
+                .workspace_analysis("rust-analyzer", root, p.shell())
+                .is_ok()
+        })
+    });
+    let mut workers = Vec::new();
+    for (index, root) in roots.iter().enumerate() {
+        let branch = format!("p{}/source-trees/target:enabled:lib:enabled", index + 1);
+        toggle(&mut platform, branch.clone());
+        wait_for_target(&mut platform, &branch);
+        workers.push(worker(root).unwrap());
+    }
+    let other = "p1/source-trees/target:disabled:lib:disabled";
+    toggle(&mut platform, other.into());
+    wait_for_target(&mut platform, other);
+    for (root, process) in roots.iter().zip(&workers) {
+        assert_eq!(worker(root).as_ref(), Some(process));
+    }
+    platform
+        .begin_shutdown()
+        .unwrap()
+        .shutdown(Duration::from_secs(5))
+        .unwrap();
+    assert!(workers.iter().all(|process| !process.exists()));
 }

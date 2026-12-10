@@ -2,13 +2,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use lsp_types::{Location, Position, Range};
 use ra_ap_hir::{Crate, Module, ModuleId, ModuleSource};
-use ra_ap_hir_def::nameres::diagnostics::DefDiagnosticKind;
-use ra_ap_ide_db::{FileId, RootDatabase, base_db, line_index, line_index::WideEncoding};
+use ra_ap_hir_def::nameres::{WrittenModuleSource, diagnostics::DefDiagnosticKind};
+use ra_ap_ide_db::{
+    FileId, RootDatabase, base_db, base_db::SourceDatabase, line_index, line_index::WideEncoding,
+};
 use ra_ap_load_cargo::{LoadCargoConfig, ProcMacroServerChoice, load_workspace};
 use ra_ap_project_model::{
     CargoConfig, CargoFeatures, CargoWorkspace, ManifestPath, ProjectManifest, ProjectWorkspace,
@@ -18,12 +20,12 @@ use ra_ap_syntax::{
     AstNode, SyntaxKind, TextRange,
     ast::{self, HasModuleItem, HasName},
 };
-use ra_ap_vfs::{AbsPathBuf, Vfs};
+use ra_ap_vfs::{AbsPathBuf, LineEndings, Vfs, VfsPath};
 use retrowork_cargo::{CargoSettings, LOCKED_METADATA_ARGS};
-use retrowork_language_server::file_uri;
+use retrowork_language_server::{file_uri, path_of};
 use retrowork_projects::SourceTreeTarget;
 
-use super::{InactiveModuleSource, ModuleDeclaration, Query};
+use super::{Declaration, InactiveModuleSource, ModuleDeclaration, Query};
 
 /// The Cargo-loaded HIR and file identities owned by the worker.
 pub(super) struct Snapshot {
@@ -84,70 +86,153 @@ impl Snapshot {
         self.declarations(self.module(&query)?)
     }
 
-    pub(super) fn inactive_source(&self, mut query: Query) -> Result<InactiveModuleSource, String> {
-        let location = query
-            .declarations
-            .pop()
-            .ok_or("Expected an external module declaration")?;
-        let owner = self.module(&query)?;
-        let mut declaration = self
-            .declarations(owner)?
+    pub(super) fn overlays(&mut self, text: BTreeMap<PathBuf, String>) {
+        for (path, text) in text {
+            // Open files outside the loaded Cargo graph do not participate.
+            if let Some(file) = self.file(&path) {
+                self.db.set_file_text(file, &LineEndings::normalize(text).0);
+            }
+        }
+    }
+
+    pub(super) fn digests(&self, files: Vec<PathBuf>) -> BTreeMap<PathBuf, String> {
+        files
             .into_iter()
-            .find(|item| item.inactive && item.declaration == location)
-            .ok_or("Expected an inactive declaration in the owning module")?;
-        let source = owner.definition_source(&self.db);
-        let file = source
-            .file_id
-            .file_id()
-            .ok_or("Module has no source file")?;
-        let file = file.file_id(&self.db);
-        let item = module_items(source.value)
+            .filter_map(|path| {
+                let file = self.file(&path)?;
+                let text = self.db.file_text(file).text(&self.db);
+                let digest = retrowork_platform::document_file::digest(&text.as_ref().into());
+                Some((path, digest))
+            })
+            .collect()
+    }
+
+    fn file(&self, path: &Path) -> Option<FileId> {
+        let path = AbsPathBuf::try_from(path.to_str()?).ok()?;
+        self.vfs.file_id(&VfsPath::from(path)).map(|(file, _)| file)
+    }
+
+    pub(super) fn inactive_source(&self, query: Query) -> Result<InactiveModuleSource, String> {
+        let mut owner = self.root(&query)?;
+        let mut written = None;
+        for (index, element) in query.declarations.iter().enumerate() {
+            let location = self.utf16(element)?;
+            let next = if let Some(source) = written.as_ref() {
+                let item = self.written_item(source, &location)?;
+                let declaration = self
+                    .written_declaration(source, &item)
+                    .ok_or("Expected a declaration in the inactive module")?;
+                let next = source.child_source(&self.db, &item);
+                (declaration, next)
+            } else {
+                let declaration = self
+                    .declarations(owner)?
+                    .into_iter()
+                    .find(|row| row.declaration == location)
+                    .ok_or("Expected a declaration in the owning module")?;
+                if !declaration.inactive {
+                    owner = self.active_child(owner, &location)?;
+                    continue;
+                }
+                let source = owner.definition_source(&self.db);
+                let file = source
+                    .file_id
+                    .file_id()
+                    .ok_or("Module has no source file")?;
+                let item = self.find_item(file.file_id(&self.db), source.value, &location)?;
+                let id = ModuleId::from(owner);
+                let next = id
+                    .def_map(&self.db)
+                    .written_module_source(&self.db, id, &item);
+                (declaration, next)
+            };
+            let (mut declaration, source) = next;
+            declaration.definition = source.as_ref().and_then(|source| {
+                if source.inline.is_some() {
+                    Some(location)
+                } else {
+                    self.location(source.file.file_id(&self.db), TextRange::empty(0.into()))
+                }
+            });
+            if index + 1 == query.declarations.len() {
+                let children = source
+                    .as_ref()
+                    .map_or_else(Vec::new, |source| self.written_declarations(source));
+                return Ok(InactiveModuleSource {
+                    declaration,
+                    children,
+                });
+            }
+            written = Some(source.ok_or("Inactive module has no resolved source")?);
+        }
+        Err("Expected an inactive declaration in the owning module".into())
+    }
+
+    fn written_syntax(&self, source: &WrittenModuleSource) -> ModuleSource {
+        source.inline.clone().map_or_else(
+            || ModuleSource::SourceFile(source.file.parse(&self.db).tree()),
+            ModuleSource::Module,
+        )
+    }
+
+    fn written_item(
+        &self,
+        source: &WrittenModuleSource,
+        location: &Location,
+    ) -> Result<ast::Module, String> {
+        self.find_item(
+            source.file.file_id(&self.db),
+            self.written_syntax(source),
+            location,
+        )
+    }
+
+    fn find_item(
+        &self,
+        file: FileId,
+        source: ModuleSource,
+        location: &Location,
+    ) -> Result<ast::Module, String> {
+        module_items(source)
             .find(|item| {
                 item.name()
                     .and_then(|name| self.location(file, name.syntax().text_range()))
                     .as_ref()
-                    == Some(&location)
+                    == Some(location)
             })
-            .filter(|item| item.semicolon_token().is_some())
-            .ok_or("Expected an external module declaration")?;
+            .ok_or_else(|| "Expected a source module declaration".into())
+    }
 
-        let id = ModuleId::from(owner);
-        let Some(source) = id
-            .def_map(&self.db)
-            .external_module_source(&self.db, id, &item)
-        else {
-            return Ok(InactiveModuleSource {
-                declaration,
-                children: Vec::new(),
-            });
-        };
+    fn written_declarations(&self, source: &WrittenModuleSource) -> Vec<ModuleDeclaration> {
+        module_items(self.written_syntax(source))
+            .filter_map(|item| self.written_declaration(source, &item))
+            .collect()
+    }
+
+    fn written_declaration(
+        &self,
+        source: &WrittenModuleSource,
+        item: &ast::Module,
+    ) -> Option<ModuleDeclaration> {
+        let name = item.name()?;
         let file = source.file.file_id(&self.db);
-        declaration.definition = self.location(file, TextRange::empty(0.into()));
-        let children = module_items(ModuleSource::SourceFile(source.file.parse(&self.db).tree()))
-            .filter_map(|item| {
-                let name = item.name()?;
-                let declaration = self.location(file, name.syntax().text_range())?;
-                let definition = source
-                    .child_definition(&self.db, &item)
-                    .and_then(|definition| {
-                        let file = definition.file_id.file_id()?.file_id(&self.db);
-                        self.location(file, definition.value)
-                    });
-                Some(ModuleDeclaration {
-                    name: name.syntax().text().to_string(),
-                    declaration,
-                    inactive: true,
-                    definition,
-                })
-            })
-            .collect();
-        Ok(InactiveModuleSource {
+        let declaration = self.location(file, name.syntax().text_range())?;
+        let definition = source
+            .child_definition(&self.db, item)
+            .and_then(|definition| {
+                let file = definition.file_id.file_id()?.file_id(&self.db);
+                self.location(file, definition.value)
+            });
+        Some(ModuleDeclaration {
+            name: name.syntax().text().to_string(),
             declaration,
-            children,
+            inactive: true,
+            may_have_children: may_have_children(item),
+            definition,
         })
     }
 
-    fn module(&self, query: &Query) -> Result<Module, String> {
+    fn root(&self, query: &Query) -> Result<Module, String> {
         let target = SourceTreeTarget {
             unit: query.unit.clone(),
             target: query.target.clone(),
@@ -156,19 +241,54 @@ impl Snapshot {
         if !target.target.starts_with("lib:") && !target.target.starts_with("bin:") {
             return Err(format!("Unsupported Cargo target {}", target.target));
         }
-        let krate = self
-            .targets
+        self.targets
             .get(&target)
-            .ok_or_else(|| format!("Unknown Cargo target {} {}", target.unit, target.target))?;
-        let mut module = krate.root_module(&self.db);
+            .map(|krate| krate.root_module(&self.db))
+            .ok_or_else(|| format!("Unknown Cargo target {} {}", target.unit, target.target))
+    }
+
+    fn active_child(&self, parent: Module, declaration: &Location) -> Result<Module, String> {
+        parent
+            .children(&self.db)
+            .find(|&child| self.declaration(child).as_ref() == Some(declaration))
+            .filter(|&child| self.definition(child).is_some())
+            .ok_or_else(|| "Module declaration has no resolved child in this Cargo target".into())
+    }
+
+    fn module(&self, query: &Query) -> Result<Module, String> {
+        let mut module = self.root(query)?;
         for declaration in &query.declarations {
-            module = module
-                .children(&self.db)
-                .find(|&child| self.declaration(child).as_ref() == Some(declaration))
-                .filter(|&child| self.definition(child).is_some())
-                .ok_or("Module declaration has no resolved child in this Cargo target")?;
+            module = self.active_child(module, &self.utf16(declaration)?)?;
         }
         Ok(module)
+    }
+
+    fn utf16(&self, declaration: &Declaration) -> Result<Location, String> {
+        let location = &declaration.location;
+        if !declaration.utf32 {
+            return Ok(location.clone());
+        }
+        let convert = || {
+            let file = self.file(&path_of(&location.uri)?)?;
+            let index = line_index(&self.db, file);
+            let position = |pos: Position| {
+                let wide = line_index::WideLineCol {
+                    line: pos.line,
+                    col: pos.character,
+                };
+                let col = index.to_utf8(WideEncoding::Utf32, wide)?;
+                let wide = index.to_wide(WideEncoding::Utf16, col)?;
+                Some(Position::new(wide.line, wide.col))
+            };
+            Some(Location::new(
+                location.uri.clone(),
+                Range::new(
+                    position(location.range.start)?,
+                    position(location.range.end)?,
+                ),
+            ))
+        };
+        convert().ok_or_else(|| "Module declaration has invalid source coordinates".into())
     }
 
     fn declarations(&self, module: Module) -> Result<Vec<ModuleDeclaration>, String> {
@@ -215,6 +335,7 @@ impl Snapshot {
                     name: name.syntax().text().to_string(),
                     declaration,
                     inactive,
+                    may_have_children: may_have_children(&item),
                     definition,
                 })
             })
@@ -254,6 +375,13 @@ impl Snapshot {
             Range::new(position(range.start())?, position(range.end())?),
         ))
     }
+}
+
+fn may_have_children(item: &ast::Module) -> bool {
+    item.semicolon_token().is_some()
+        || module_items(ModuleSource::Module(item.clone()))
+            .next()
+            .is_some()
 }
 
 fn module_items(source: ModuleSource) -> impl Iterator<Item = ast::Module> {

@@ -90,7 +90,7 @@ use crate::{
 };
 
 pub use self::path_resolution::ResolvePathResultPrefixInfo;
-pub use self::source_resolution::ExternalModuleSource;
+pub use self::source_resolution::WrittenModuleSource;
 
 #[cfg(test)]
 thread_local! {

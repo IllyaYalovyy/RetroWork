@@ -1646,7 +1646,22 @@ fn rust_module_tree(ui: &mut Ui<'_>) -> Outcome {
     ui.double_click(&leaf)?;
     expect_module_source(ui, "lib.rs", "pub mod leaf", "Ln 12, Col 13")?;
     reveal_project_item(ui, &inactive)?;
-    ui.double_click(&inactive)?;
+    ui.click(&inactive)?;
+    let hidden = format!("{inactive}/hidden_child:1");
+    expect_label(ui, &hidden, "hidden_child (inactive)")?;
+    reveal_project_item(ui, &hidden)?;
+    ui.double_click(&hidden)?;
+    expect_module_source(
+        ui,
+        "disabled_file.rs",
+        "pub mod hidden_child",
+        "Ln 1, Col 9",
+    )?;
+    ui.checkpoint("inactive-external-child")?;
+    reveal_project_item(ui, &inactive)?;
+    ui.click(&inactive)?;
+    ui.right_click(&inactive)?;
+    choose_context(ui, PROJECT_MENU, "open", "projects.open-item")?;
     expect_module_source(ui, "lib.rs", "pub mod disabled_file;", "Ln 16, Col 9")?;
     ui.checkpoint("inactive-module-declaration")?;
 

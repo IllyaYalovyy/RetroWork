@@ -1012,13 +1012,19 @@ per page. A continuation opens the remaining siblings or children, and
 at the selected crate root and replays continuation links using freshly resolved
 declarations. If a link is gone, the tree returns to the crate root, even if
 another target still includes its destination file. Each tree is keyed by its
-Cargo package and target. Before asking for symbols or cfg diagnostics for a
-file, the plugin verifies that rust-analyzer reports a single crate context
-with the selected root. Shared roots, shared children, and a file used as
-both a root and a child can report ambiguous analysis. The Projects file
-groups have an independent data source. Inactive external declarations
-have no resolved children in the current analysis. Source symbols also omit
-declarations that exist only after macro expansion.
+Cargo package and target. The live server supplies symbols, diagnostics and
+links for files with a verified crate context. For a shared file or
+cfg-disabled declaration, a background worker uses rust-analyzer's Cargo and
+HIR APIs with the selected target and declaration path. The dispatcher keeps
+the two most recently used workspace snapshots. It transfers unsaved buffers
+in bounded frames and waits for the worker to acknowledge the complete
+revision before querying it. The worker returns UTF-16 ranges and digests of
+the source it examined, which navigation checks against the editor or disk.
+Revisions supersede pending work. The worker requires an existing lockfile
+and offline Cargo metadata and leaves build scripts and procedural macros
+disabled. If scoped analysis is unavailable, the branch explains the
+failure. File groups have an independent data source, and the module tree
+covers declarations in source.
 
 After the editor publishes a successful save and delivers its baseline, the
 platform notifies document observers. The Rust plugin matches Rust sources

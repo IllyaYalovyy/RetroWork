@@ -347,13 +347,13 @@ closed may require a new measurement.
   and build dependencies and expands the locked graph as requested.
   **More dependencies** continues lists that reach the tree’s rendering limits.
 - **Modules** opens a rust-analyzer tree for each Cargo library and binary.
-  Inline modules and active external modules, including `mod.rs` and `#[path]`,
-  appear in their source hierarchy. Opening a row jumps to its declaration or
-  implementation. The tree follows unsaved edits and build configuration changes.
-  Inactive declarations are marked and inactive external modules only link to
-  their declarations. Projects reports ambiguous analysis where rust-analyzer
-  cannot select a crate context for a shared file, including a crate root used
-  as an external module in another crate.
+  Inline and external declarations appear in their source hierarchy, including
+  `mod.rs` and `#[path]`. The tree follows unsaved edits and build configuration
+  changes. Shared files use the selected target's cfg settings and paths.
+  Inactive rows are marked and still open their declarations. For an inactive
+  external declaration the tree shows the descendants resolved by the worker.
+  That worker requires an offline Cargo graph with an existing lockfile and
+  leaves build scripts and procedural macros disabled.
   **More modules…** continues a large or deep tree.
   Macro-only modules are outside this view. The project's
   file groups remain usable while analysis is unavailable.

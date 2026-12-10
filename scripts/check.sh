@@ -110,6 +110,7 @@ bash scripts/prereqs.sh ui
 step "Focused native tests: real executable, real window, XTEST input"
 cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-testkit
 cargo build --locked -p retrowork-language-server --bin retrowork-fake-language-server
+cargo build --locked -p retrowork-rust --bin retrowork-module-analysis
 focused_native focused-native-plugin-view native-plugin-view custom-control-updated
 focused_native focused-session-restore session-restore-across-restart restored
 focused_native focused-session-positive-only session-restore-across-restart restored --skip-negative-controls

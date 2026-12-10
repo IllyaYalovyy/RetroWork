@@ -716,14 +716,17 @@ Expand **Modules** in Projects and choose a library or binary to browse its
 source-declared Rust modules. Double-click a leaf or use **Open** in a module's
 context menu to jump to its Rust declaration or implementation file.
 rust-analyzer follows the active Cargo build configuration and unsaved Rust
-edits. Inactive declarations are marked **(inactive)**. An inactive external
-module opens at its declaration because rust-analyzer does not resolve its file
-in that configuration. The tree covers source declarations, including
-`#[path]` and `mod.rs`, and omits modules generated only by macro expansion.
-When a file belongs to multiple crates, Projects shows where rust-analyzer
-cannot select a target's cfg context. This includes files used as the root of
-one crate and an external module of another. The file
-groups still open shared sources.
+edits. Inactive declarations are marked **(inactive)**. Expand an inactive
+external module to browse the descendants rust-analyzer resolves for it.
+Opening the inactive parent still jumps to its declaration. A file shared by
+several targets uses the selected target's cfg settings and module paths.
+The tree covers source declarations, including `#[path]` and `mod.rs`.
+Macro-only modules are outside this view. Resolving shared files and inactive
+descendants requires the module analysis worker and a Cargo workspace that
+can load offline with its lockfile. The worker leaves build scripts and
+procedural macros disabled. Installed builds include the worker. In a
+development checkout, build it with
+`cargo build -p retrowork-rust --bin retrowork-module-analysis`.
 **More modules…** opens a continuation when a tree reaches a page limit.
 The file groups remain available when analysis is loading or unavailable.
 

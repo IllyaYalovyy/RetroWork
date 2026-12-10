@@ -1334,18 +1334,13 @@ nor parent navigation links it. `textDocument/documentLink` is unsupported
 in the tested server. The active `renamed` module returned links in both
 directions in the same probe.
 
-The explicit graphs work when the caller already knows the resolved crates
-and their configurations. RetroWork's Cargo target metadata supplies target
-identity and source paths. It has no verified export of the analyzer's
-complete Cargo graph, including target cfg, build script output and
-proc-macro data. Keep a single workspace analysis and verify each file
-through its `Crates for file` status section. Require a single context at the
-Cargo root, then require the same analyzer root file ID for external modules.
-Rows with more than one context explain the ambiguity, and an external
-declaration still opens. Shared-source hierarchies and cfg labels remain
-unavailable until rust-analyzer can supply the selected context from Cargo.
-Disabled external descendants remain unavailable in configurations where
-rust-analyzer supplies no relationship.
+The explicit graphs depend on the caller knowing the resolved crates and
+their configurations. Use live LSP queries where the file has one verified
+context for the selected crate. Fall back to the Cargo-loaded rust-analyzer
+worker for ambiguous files and inactive declarations. The target's manifest,
+kind, name and root identify the crate. A location path identifies each
+intermediate declaration, so the same file can appear in different module
+contexts without reusing another target's cfg results.
 
 The Rust plugin also exposes `ModuleAnalysis` for target-scoped queries on
 saved source. Use the rust-analyzer 0.0.370 Cargo loader, project model, HIR,
@@ -1367,21 +1362,20 @@ The child environment selects the workspace Cargo and rustc executables
 before the loader chooses its tools. Project build environment variables are
 excluded from the worker and its tool processes. The platform's bounded JSON
 framing reports oversized replies as query errors and keeps the snapshot
-available. The loader resolves offline with an
-existing lockfile, reads saved files and leaves build scripts and procedural
-macros disabled. Call from a background thread and reuse the snapshot for
-related requests. The live Projects tree still
-uses the editor's language server for its unsaved-text behavior.
+available. The loader resolves offline with an existing lockfile, reads saved
+files and leaves build scripts and procedural macros disabled. Projects
+submits queries off the UI thread and reuses the snapshot for the same
+workspace revision. Unsaved Rust buffers overlay the worker's source text.
+Navigation validates UTF-16 positions against digests from that text.
+Stale replies are discarded on edits and configuration changes.
 
-The saved-source worker queries inactive external declarations by location
-through a local patch to `ra_ap_hir_def` 0.0.370. The crate's collector keeps
-the directory context for the owning module, including a cfg-disabled crate
-root. The source query evaluates `cfg_attr` with the selected crate's options
-and returns the module resolver's file and directory context directly. It can
-read a file gated by inner cfg, and a same-named macro expansion can coexist
-with the queried declaration. The snapshot is read-only during the query.
-The worker records both the original declaration and its returned children
-as inactive. A missing implementation has no source location or children.
+The worker queries inactive declarations by location through the local
+`ra_ap_hir_def` patch. The collector retains the owning module's directory
+context, and the source query uses the selected crate's cfg options to
+resolve `cfg_attr` and paths. The query carries that directory context
+through inactive inline and external descendants. All descendants inherit
+the parent's inactivity. A missing implementation supplies no descendants.
+Selecting the inactive parent still opens its declaration.
 
 The vendored crate is the crates.io release with checksum
 `e8b4029053fb96a1ca75904353dc5f74b7a4e5867a4a87c9b2ac9d6f6bd1105f`

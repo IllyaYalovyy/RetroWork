@@ -789,6 +789,12 @@ impl Process {
         self.group.finish();
     }
 
+    /// Signals the tool's process group without waiting. The owner still
+    /// reaps the process by dropping its last handle or calling `kill`.
+    pub fn request_kill(&self) {
+        self.group.signal(Signal::KILL);
+    }
+
     /// Requests teardown without waiting for the Linux supervisor.
     pub(crate) fn stop_debugger(&self) {
         if self.group.adapter_status.is_some() {
