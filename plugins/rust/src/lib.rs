@@ -38,7 +38,9 @@ use save_checks::SaveChecks;
 use semver::Version;
 use serde_json::{Value, json};
 
-pub use module_analysis::{ModuleAnalysis, ModuleDeclaration, run_module_analysis};
+pub use module_analysis::{
+    InactiveModuleSource, ModuleAnalysis, ModuleDeclaration, run_module_analysis,
+};
 
 /// Module id of the Rust module.
 pub const MODULE_ID: &str = "retrowork.rust";

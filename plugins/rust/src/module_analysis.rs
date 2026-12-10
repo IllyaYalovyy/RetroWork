@@ -30,8 +30,17 @@ pub struct ModuleDeclaration {
     pub declaration: Location,
     /// Whether the selected crate's configuration disables the declaration.
     pub inactive: bool,
-    /// Definition in UTF-16 coordinates, when the declaration resolves.
+    /// Source destination in UTF-16 coordinates, when resolved.
     pub definition: Option<Location>,
+}
+
+/// The source of an inactive external declaration and its direct declarations.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InactiveModuleSource {
+    /// The inactive declaration and its resolved source, if any.
+    pub declaration: ModuleDeclaration,
+    /// Direct declarations in the resolved file, all inactive through the parent.
+    pub children: Vec<ModuleDeclaration>,
 }
 
 const MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
@@ -39,11 +48,28 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const EXIT_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Serialize, Deserialize)]
-struct Children {
+struct Query {
     unit: String,
     target: String,
     source: PathBuf,
     declarations: Vec<Location>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Request {
+    Children(Query),
+    InactiveSource(Query),
+}
+
+impl Query {
+    fn new(target: &SourceTreeTarget, path: &[Location]) -> Self {
+        Self {
+            unit: target.unit.clone(),
+            target: target.target.clone(),
+            source: target.source.clone(),
+            declarations: path.to_vec(),
+        }
+    }
 }
 
 struct Exchange {
@@ -142,12 +168,23 @@ impl ModuleAnalysis {
         target: &SourceTreeTarget,
         path: &[Location],
     ) -> Result<Vec<ModuleDeclaration>, String> {
-        self.exchange(&Children {
-            unit: target.unit.clone(),
-            target: target.target.clone(),
-            source: target.source.clone(),
-            declarations: path.to_vec(),
-        })
+        self.exchange(&Request::Children(Query::new(target, path)))
+    }
+
+    /// Resolves the source of an inactive external declaration using the
+    /// selected target's path attributes. The cfg gate can be on the
+    /// declaration, in the implementation file, or on the crate root.
+    /// The final path location identifies the declaration. Earlier locations
+    /// identify its owning module as in [`Self::children`]. An unresolved
+    /// declaration has no source or children.
+    /// Returns an error if the path does not identify an inactive external
+    /// declaration in the selected target or if the worker fails.
+    pub fn inactive_source(
+        &mut self,
+        target: &SourceTreeTarget,
+        path: &[Location],
+    ) -> Result<InactiveModuleSource, String> {
+        self.exchange(&Request::InactiveSource(Query::new(target, path)))
     }
 
     fn exchange<T: DeserializeOwned>(&self, request: &impl Serialize) -> Result<T, String> {
@@ -208,7 +245,12 @@ pub fn run_module_analysis() -> io::Result<()> {
     };
     respond(&mut output, &Ok::<_, String>(()))?;
     while let Some(request) = framing::read_with_limit(&mut input, MESSAGE_LIMIT)? {
-        respond(&mut output, &snapshot.children(request))?;
+        match request {
+            Request::Children(query) => respond(&mut output, &snapshot.children(query))?,
+            Request::InactiveSource(query) => {
+                respond(&mut output, &snapshot.inactive_source(query))?;
+            }
+        }
     }
     Ok(())
 }

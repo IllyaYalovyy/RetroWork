@@ -7,7 +7,7 @@
 # Scope: this does not measure the GPUI workbench, the demo executable or the
 # test kit; those are covered by the headless and native UI suites instead.
 # The scripted language server used by the language-server tests is a test
-# program and is left out.
+# program and is left out, as is the third-party rust-analyzer dependency.
 #
 # Fails when cargo-llvm-cov is missing or coverage is below the floor.
 set -euo pipefail
@@ -34,7 +34,7 @@ packages=()
 for name in "${covered[@]}"; do
     packages+=(-p "$name")
 done
-readonly excluded='plugins/language-server/fake-server/'
+readonly excluded='plugins/language-server/fake-server/|vendor/ra_ap_hir_def/'
 
 mkdir -p target/coverage
 cargo llvm-cov --locked "${packages[@]}" --ignore-filename-regex "$excluded" \

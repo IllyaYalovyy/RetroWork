@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use lsp_types::{Position, Range};
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
@@ -32,7 +33,9 @@ use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
     ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope, SourceTreeTarget,
 };
-use retrowork_rust::{ModuleAnalysis, ModuleDeclaration, RustModule, cargo_root, rust_analyzer};
+use retrowork_rust::{
+    InactiveModuleSource, ModuleAnalysis, ModuleDeclaration, RustModule, cargo_root, rust_analyzer,
+};
 use serde_json::{Value, json};
 
 /// A Cargo package with one library source.
@@ -3969,14 +3972,7 @@ while True:
     ));
 }
 
-#[test]
-fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
-    const GROUP: &str = "p1/source-trees";
-    const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
-    const BIN: &str = "p1/source-trees/target:module-tree:bin:module-tree";
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
+fn copy_module_tree_fixture(root: &Path) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/module-tree");
     for file in [
         "Cargo.toml",
@@ -3993,6 +3989,17 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::copy(fixture.join(file), path).unwrap();
     }
+}
+
+#[test]
+fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
+    const GROUP: &str = "p1/source-trees";
+    const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
+    const BIN: &str = "p1/source-trees/target:module-tree:bin:module-tree";
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    copy_module_tree_fixture(&root);
     let mut platform = platform();
     open_project(&mut platform, &root);
     let view = ViewId::literal(retrowork_projects::VIEW_TREE);
@@ -4520,8 +4527,34 @@ fn selected_module_definitions(
         assert_module_position(&gated.declaration, &shared, 12, 4);
         assert_eq!(gated.inactive, !extra);
         assert_eq!(gated.definition.is_some(), extra);
+        let gated_file = root.join("src/gated_file.rs");
         if let Some(definition) = &gated.definition {
-            assert_module_position(definition, &root.join("src/gated_file.rs"), 0, 0);
+            assert_module_position(definition, &gated_file, 0, 0);
+        } else {
+            let original = fs::read(&gated_file).unwrap();
+            let mut gated_path = path.clone();
+            gated_path.push(gated.declaration.clone());
+            let source = analysis.inactive_source(&target, &gated_path).unwrap();
+            assert_eq!(source.declaration.declaration, gated.declaration);
+            assert!(source.declaration.inactive);
+            assert_module_position(
+                source.declaration.definition.as_ref().unwrap(),
+                &gated_file,
+                0,
+                0,
+            );
+            let [leaf] = source.children.as_slice() else {
+                panic!("{source:?}");
+            };
+            assert_eq!(leaf.name, "gated_leaf");
+            assert!(leaf.inactive);
+            assert_module_position(&leaf.declaration, &gated_file, 1, 4);
+            assert_eq!(analysis.children(&target, &path).unwrap(), rows);
+            assert_eq!(
+                analysis.inactive_source(&target, &gated_path).unwrap(),
+                source
+            );
+            assert_eq!(fs::read(&gated_file).unwrap(), original);
         }
         for row in [if extra { without } else { with }, missing] {
             let mut unavailable = path.clone();
@@ -4563,6 +4596,279 @@ fn selected_module_definitions(
 
 fn module_analysis_worker() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_retrowork-module-analysis"))
+}
+
+fn module_tree_library(root: &Path) -> SourceTreeTarget {
+    SourceTreeTarget {
+        unit: "module-tree".into(),
+        target: "lib:module_tree".into(),
+        source: root.join("src/lib.rs"),
+    }
+}
+
+#[test]
+fn inactive_external_module_source_repeats_in_a_fresh_worker() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    copy_module_tree_fixture(&root);
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
+    let configuration = projects.build_configuration_for_root(&root).unwrap();
+    assert_eq!(configuration.name, "Default");
+    let target = module_tree_library(&root);
+    let before = fs::read(&target.source).unwrap();
+
+    let probe = || -> InactiveModuleSource {
+        let mut analysis =
+            ModuleAnalysis::load(module_analysis_worker(), &root, Some(&configuration)).unwrap();
+        let declarations = analysis.children(&target, &[]).unwrap();
+        let row = declarations
+            .iter()
+            .find(|row| row.name == "disabled_file")
+            .unwrap();
+        assert!(row.inactive && row.definition.is_none());
+        let query = std::slice::from_ref(&row.declaration);
+        let result = analysis.inactive_source(&target, query).unwrap();
+        assert_eq!(analysis.children(&target, &[]).unwrap(), declarations);
+        assert_eq!(analysis.inactive_source(&target, query).unwrap(), result);
+        result
+    };
+    let first = probe();
+    let fresh = probe();
+    assert_eq!(first, fresh);
+    assert_eq!(fs::read(&target.source).unwrap(), before);
+    assert_eq!(first.declaration.name, "disabled_file");
+    assert!(first.declaration.inactive);
+    assert_module_position(&first.declaration.declaration, &target.source, 15, 8);
+    assert_eq!(
+        first.declaration.declaration.range.end,
+        Position::new(15, 21)
+    );
+    let source = first.declaration.definition.as_ref().unwrap();
+    let file = root.join("src/disabled_file.rs");
+    assert_module_position(source, &file, 0, 0);
+    assert_eq!(source.range, Range::default());
+    let [child] = first.children.as_slice() else {
+        panic!("{:?}", first.children);
+    };
+    assert_eq!(child.name, "hidden_child");
+    assert!(child.inactive);
+    assert_module_position(&child.declaration, &file, 0, 8);
+    assert_eq!(child.declaration.range.end, Position::new(0, 20));
+
+    if let Some(directory) = std::env::var_os("KTASK_ARTIFACT_DIR") {
+        let version = include_str!("../Cargo.toml")
+            .lines()
+            .find_map(|line| line.strip_prefix("ra_ap_hir_def = \"=")?.strip_suffix('"'))
+            .unwrap();
+        fs::write(
+            PathBuf::from(directory).join("inactive-module-source.json"),
+            serde_json::to_vec_pretty(&json!({
+                "resolver": {
+                    "crate": "ra_ap_hir_def",
+                    "version": version,
+                    "integration": "module collector",
+                },
+                "selected_configuration": {
+                    "name": configuration.name,
+                    "settings": configuration.settings,
+                },
+                "target": target.target,
+                "fixture": "fixtures/projects/module-tree",
+                "coordinates": "zero-based UTF-16",
+                "declaration": first.declaration.declaration,
+                "initial_session": first,
+                "fresh_session": fresh,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn inactive_external_module_source_uses_the_owning_modules_selected_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    copy_module_tree_fixture(&root);
+    let target = module_tree_library(&root);
+    fs::write(&target.source, "mod branch;\n").unwrap();
+    fs::write(
+        root.join("src/branch.rs"),
+        r#"#[path = "choices"]
+mod owner {
+    #[cfg_attr(all(), cfg(any()), cfg_attr(feature = "extra", path = "extra.rs"))]
+    #[cfg_attr(not(feature = "extra"), path = "default.rs")]
+    mod pick;
+    #[path = "other.rs"]
+    mod pick;
+    #[cfg(any())]
+    #[path = "absent.rs"]
+    mod missing;
+}
+"#,
+    )
+    .unwrap();
+    let choices = root.join("src/choices");
+    fs::create_dir(&choices).unwrap();
+    for name in ["default", "extra", "other", "missing"] {
+        let gate = if name == "extra" {
+            "#![cfg(any())]\n"
+        } else {
+            ""
+        };
+        fs::write(
+            choices.join(format!("{name}.rs")),
+            format!("{gate}mod {name}_leaf {{}}\n"),
+        )
+        .unwrap();
+    }
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
+    for (configuration, expected) in [("Default", "default"), ("Extra", "extra")] {
+        platform
+            .execute(
+                &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
+                Some(&json!({ "name": configuration })),
+            )
+            .unwrap();
+        let selected = projects.build_configuration_for_root(&root).unwrap();
+        assert_eq!(selected.name, configuration);
+        let mut analysis =
+            ModuleAnalysis::load(module_analysis_worker(), &root, Some(&selected)).unwrap();
+        let [branch]: [ModuleDeclaration; 1] =
+            analysis.children(&target, &[]).unwrap().try_into().unwrap();
+        let [owner]: [ModuleDeclaration; 1] = analysis
+            .children(&target, std::slice::from_ref(&branch.declaration))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut path = vec![branch.declaration, owner.declaration];
+        let rows = analysis.children(&target, &path).unwrap();
+        let [inactive, active, missing] = rows.as_slice() else {
+            panic!("{rows:?}");
+        };
+        assert_eq!(inactive.name, "pick");
+        assert_eq!(active.name, "pick");
+        assert!(inactive.inactive && inactive.definition.is_none() && !active.inactive);
+        assert_module_position(
+            active.definition.as_ref().unwrap(),
+            &choices.join("other.rs"),
+            0,
+            0,
+        );
+        path.push(inactive.declaration.clone());
+        let result = analysis.inactive_source(&target, &path).unwrap();
+        assert!(result.declaration.inactive);
+        let file = choices.join(format!("{expected}.rs"));
+        assert_module_position(result.declaration.definition.as_ref().unwrap(), &file, 0, 0);
+        let [leaf] = result.children.as_slice() else {
+            panic!("{result:?}");
+        };
+        assert_eq!(leaf.name, format!("{expected}_leaf"));
+        assert!(leaf.inactive);
+        assert_module_position(&leaf.declaration, &file, u32::from(expected == "extra"), 4);
+
+        *path.last_mut().unwrap() = missing.declaration.clone();
+        let result = analysis.inactive_source(&target, &path).unwrap();
+        assert_eq!(result.declaration, *missing);
+        assert!(missing.inactive && missing.definition.is_none() && result.children.is_empty());
+        *path.last_mut().unwrap() = active.declaration.clone();
+        assert!(analysis.inactive_source(&target, &path).is_err());
+        path.pop();
+        assert_eq!(analysis.children(&target, &path).unwrap(), rows);
+    }
+}
+
+#[test]
+fn inactive_external_module_source_ignores_a_same_named_macro_expansion() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    copy_module_tree_fixture(&root);
+    let target = module_tree_library(&root);
+    fs::write(
+        &target.source,
+        r#"#[cfg(any())]
+mod pick;
+macro_rules! generate { () => { mod pick {} } }
+generate!();
+"#,
+    )
+    .unwrap();
+    let file = root.join("src/pick.rs");
+    fs::write(&file, "pub mod picked_leaf {}\n").unwrap();
+    let mut analysis = ModuleAnalysis::load(module_analysis_worker(), &root, None).unwrap();
+    let rows = analysis.children(&target, &[]).unwrap();
+    let [pick] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    assert!(pick.inactive && pick.definition.is_none());
+    let path = std::slice::from_ref(&pick.declaration);
+    let source = analysis.inactive_source(&target, path).unwrap();
+    assert_eq!(source.declaration.declaration, pick.declaration);
+    assert!(source.declaration.inactive);
+    assert_module_position(source.declaration.definition.as_ref().unwrap(), &file, 0, 0);
+    let [leaf] = source.children.as_slice() else {
+        panic!("{source:?}");
+    };
+    assert_eq!(leaf.name, "picked_leaf");
+    assert!(leaf.inactive);
+    assert_module_position(&leaf.declaration, &file, 0, 8);
+    assert_eq!(analysis.children(&target, &[]).unwrap(), rows);
+}
+
+#[test]
+fn inactive_external_module_source_resolves_below_a_cfg_disabled_crate_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    copy_module_tree_fixture(&root);
+    let target = module_tree_library(&root);
+    fs::write(
+        &target.source,
+        "#![cfg(feature = \"extra\")]\npub mod engine;\n",
+    )
+    .unwrap();
+    let engine = root.join("src/engine.rs");
+    fs::write(&engine, "pub mod piston;\n").unwrap();
+    let piston = root.join("src/engine/piston.rs");
+    fs::create_dir(piston.parent().unwrap()).unwrap();
+    fs::write(&piston, "").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
+    let configuration = projects.build_configuration_for_root(&root).unwrap();
+    assert_eq!(configuration.name, "Default");
+    let mut analysis =
+        ModuleAnalysis::load(module_analysis_worker(), &root, Some(&configuration)).unwrap();
+
+    let rows = analysis.children(&target, &[]).unwrap();
+    let [declaration] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(declaration.name, "engine");
+    assert_module_position(&declaration.declaration, &target.source, 1, 8);
+    assert!(declaration.inactive && declaration.definition.is_none());
+    let path = std::slice::from_ref(&declaration.declaration);
+    let source = analysis.inactive_source(&target, path).unwrap();
+    assert_eq!(source.declaration.declaration, declaration.declaration);
+    assert!(source.declaration.inactive);
+    assert_module_position(
+        source.declaration.definition.as_ref().unwrap(),
+        &engine,
+        0,
+        0,
+    );
+    let [child] = source.children.as_slice() else {
+        panic!("{source:?}");
+    };
+    assert_eq!(child.name, "piston");
+    assert!(child.inactive);
+    assert_module_position(&child.declaration, &engine, 0, 8);
+    assert_module_position(child.definition.as_ref().unwrap(), &piston, 0, 0);
+    assert_eq!(analysis.children(&target, &[]).unwrap(), rows);
+    assert_eq!(analysis.inactive_source(&target, path).unwrap(), source);
 }
 
 fn recorded_module(row: &ModuleDeclaration) -> Value {

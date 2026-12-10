@@ -17,8 +17,12 @@ members = [
     "plugins/projects",
     "plugins/rust",
 ]
-# Test projects opened by the Cargo tests; never built as part of this workspace.
-exclude = ["fixtures"]
+# Test projects and third-party sources are outside the workspace.
+exclude = ["fixtures", "vendor/ra_ap_hir_def"]
+
+[patch.crates-io]
+# Exposes the collector's module-source resolution for cfg-disabled declarations.
+ra_ap_hir_def = { path = "vendor/ra_ap_hir_def" }
 
 [workspace.package]
 version = "0.1.0"

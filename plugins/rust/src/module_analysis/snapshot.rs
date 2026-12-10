@@ -23,7 +23,7 @@ use retrowork_cargo::{CargoSettings, LOCKED_METADATA_ARGS};
 use retrowork_language_server::file_uri;
 use retrowork_projects::SourceTreeTarget;
 
-use super::{Children, ModuleDeclaration};
+use super::{InactiveModuleSource, ModuleDeclaration, Query};
 
 /// The Cargo-loaded HIR and file identities owned by the worker.
 pub(super) struct Snapshot {
@@ -80,11 +80,78 @@ impl Snapshot {
         Ok(Self { db, vfs, targets })
     }
 
-    pub(super) fn children(&self, query: Children) -> Result<Vec<ModuleDeclaration>, String> {
+    pub(super) fn children(&self, query: Query) -> Result<Vec<ModuleDeclaration>, String> {
+        self.declarations(self.module(&query)?)
+    }
+
+    pub(super) fn inactive_source(&self, mut query: Query) -> Result<InactiveModuleSource, String> {
+        let location = query
+            .declarations
+            .pop()
+            .ok_or("Expected an external module declaration")?;
+        let owner = self.module(&query)?;
+        let mut declaration = self
+            .declarations(owner)?
+            .into_iter()
+            .find(|item| item.inactive && item.declaration == location)
+            .ok_or("Expected an inactive declaration in the owning module")?;
+        let source = owner.definition_source(&self.db);
+        let file = source
+            .file_id
+            .file_id()
+            .ok_or("Module has no source file")?;
+        let file = file.file_id(&self.db);
+        let item = module_items(source.value)
+            .find(|item| {
+                item.name()
+                    .and_then(|name| self.location(file, name.syntax().text_range()))
+                    .as_ref()
+                    == Some(&location)
+            })
+            .filter(|item| item.semicolon_token().is_some())
+            .ok_or("Expected an external module declaration")?;
+
+        let id = ModuleId::from(owner);
+        let Some(source) = id
+            .def_map(&self.db)
+            .external_module_source(&self.db, id, &item)
+        else {
+            return Ok(InactiveModuleSource {
+                declaration,
+                children: Vec::new(),
+            });
+        };
+        let file = source.file.file_id(&self.db);
+        declaration.definition = self.location(file, TextRange::empty(0.into()));
+        let children = module_items(ModuleSource::SourceFile(source.file.parse(&self.db).tree()))
+            .filter_map(|item| {
+                let name = item.name()?;
+                let declaration = self.location(file, name.syntax().text_range())?;
+                let definition = source
+                    .child_definition(&self.db, &item)
+                    .and_then(|definition| {
+                        let file = definition.file_id.file_id()?.file_id(&self.db);
+                        self.location(file, definition.value)
+                    });
+                Some(ModuleDeclaration {
+                    name: name.syntax().text().to_string(),
+                    declaration,
+                    inactive: true,
+                    definition,
+                })
+            })
+            .collect();
+        Ok(InactiveModuleSource {
+            declaration,
+            children,
+        })
+    }
+
+    fn module(&self, query: &Query) -> Result<Module, String> {
         let target = SourceTreeTarget {
-            unit: query.unit,
-            target: query.target,
-            source: query.source,
+            unit: query.unit.clone(),
+            target: query.target.clone(),
+            source: query.source.clone(),
         };
         if !target.target.starts_with("lib:") && !target.target.starts_with("bin:") {
             return Err(format!("Unsupported Cargo target {}", target.target));
@@ -101,7 +168,7 @@ impl Snapshot {
                 .filter(|&child| self.definition(child).is_some())
                 .ok_or("Module declaration has no resolved child in this Cargo target")?;
         }
-        self.declarations(module)
+        Ok(module)
     }
 
     fn declarations(&self, module: Module) -> Result<Vec<ModuleDeclaration>, String> {
@@ -127,16 +194,6 @@ impl Snapshot {
                 }
             }
         }
-        let items = match source.value {
-            ModuleSource::SourceFile(file) => file.items(),
-            ModuleSource::Module(module) => {
-                let Some(items) = module.item_list() else {
-                    return Ok(Vec::new());
-                };
-                items.items()
-            }
-            ModuleSource::BlockExpr(_) => return Ok(Vec::new()),
-        };
         let children: BTreeMap<_, _> = module
             .children(&self.db)
             .filter_map(|child| {
@@ -145,11 +202,8 @@ impl Snapshot {
                     .then_some((source.value.syntax().text_range().start(), child))
             })
             .collect();
-        Ok(items
+        Ok(module_items(source.value)
             .filter_map(|item| {
-                let ast::Item::Module(item) = item else {
-                    return None;
-                };
                 let name = item.name()?;
                 let declaration = self.location(file, name.syntax().text_range())?;
                 let start = item.syntax().text_range().start();
@@ -200,6 +254,18 @@ impl Snapshot {
             Range::new(position(range.start())?, position(range.end())?),
         ))
     }
+}
+
+fn module_items(source: ModuleSource) -> impl Iterator<Item = ast::Module> {
+    let items = match source {
+        ModuleSource::SourceFile(file) => Some(file.items()),
+        ModuleSource::Module(module) => module.item_list().map(|list| list.items()),
+        ModuleSource::BlockExpr(_) => None,
+    };
+    items.into_iter().flatten().filter_map(|item| match item {
+        ast::Item::Module(module) => Some(module),
+        _ => None,
+    })
 }
 
 fn cargo_config(settings: CargoSettings) -> CargoConfig {

@@ -1373,6 +1373,26 @@ macros disabled. Call from a background thread and reuse the snapshot for
 related requests. The live Projects tree still
 uses the editor's language server for its unsaved-text behavior.
 
+The saved-source worker queries inactive external declarations by location
+through a local patch to `ra_ap_hir_def` 0.0.370. The crate's collector keeps
+the directory context for the owning module, including a cfg-disabled crate
+root. The source query evaluates `cfg_attr` with the selected crate's options
+and returns the module resolver's file and directory context directly. It can
+read a file gated by inner cfg, and a same-named macro expansion can coexist
+with the queried declaration. The snapshot is read-only during the query.
+The worker records both the original declaration and its returned children
+as inactive. A missing implementation has no source location or children.
+
+The vendored crate is the crates.io release with checksum
+`e8b4029053fb96a1ca75904353dc5f74b7a4e5867a4a87c9b2ac9d6f6bd1105f`
+before the local collector and attribute changes. Cargo uses this patch
+throughout the analyzer dependency graph so the analyzer crates share the
+same module types. The coverage gate still measures RetroWork's own crates.
+
+The probe in `inactive-module-source.json` records the version and ranges
+from two fresh worker processes under Default.
+[rust-analyzer module resolver](https://rust-lang.github.io/rust-analyzer/src/hir_def/nameres/mod_resolution.rs.html)
+
 Hierarchical symbol replies can exceed the default serde_json recursion limit
 before a module page can be rendered. The LSP transport retains its
 256-container limit for recursive JSON decoding. For deeper document-symbol
