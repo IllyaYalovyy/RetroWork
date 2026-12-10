@@ -451,6 +451,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_MACRO_EXPANSION,
+        proves: "Code > Expand Macro and its shortcut show recursive Rust expansion in an isolated, read-only tab; source edits mark it stale, Find File excludes it, and unavailable expansions explain why",
+        run: rust_macro_expansion,
+        native_only: true,
+    },
+    Scenario {
         name: RUST_OUTLINE,
         proves: "the Outline menu, shortcut, dock tab and symbol rows work with real input; nested symbols follow unsaved text and tab changes, and caret motion updates the highlight",
         run: rust_outline,
@@ -1540,6 +1546,141 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     ui.click(&symbol)?;
     ui.expect_text_contains("doc.position", "Ln 2, Col 4")?;
     ui.checkpoint("symbol-opened")
+}
+
+/// Expands macros using the real rust-analyzer.
+pub const RUST_MACRO_EXPANSION: &str = "rust-macro-expansion";
+/// Drops the Expand Macro menu item click after opening the menu.
+pub const DROPPED_MACRO_EXPANSION: &str = "dropped-expand-macro-menu-item";
+const EXPANSION_KIND: &str = "rust.macro-expansion";
+const MACRO_SOURCE_PATH: &str = "fixtures/rust-policy/src/lib.rs";
+const MACRO_SOURCE: &str = "macro_rules! inner { ($n:literal) => { pub const EXPANDED_VALUE: u32 = $n; } }\n\
+     macro_rules! outer { ($n:literal) => { inner!($n); } }\n\
+     outer!(42);\n\
+     generated_macro::generate!();\n\
+     fn ordinary() {}\n\
+     const ANALYSIS_PROBE: u8 = \"wrong\";\n";
+
+/// Opens the nested macro fixture and edits the call without saving it.
+pub fn prepare_macro_expansion(ui: &mut Ui<'_>) -> Outcome {
+    wait_for_policy_fixture(ui)?;
+    ui.change_file(MACRO_SOURCE_PATH, FileChange::Write(MACRO_SOURCE))?;
+    ui.double_click(&project_node("target:rust-policy:lib:rust_policy"))?;
+    ui.expect_text_contains("doc.source", "macro_rules! inner")?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_text_contains("doc.diagnostics", "6:")?;
+        ui.expect_text(ANALYSIS_STATUS, "rust-policy: Analysis ready")
+    })?;
+    go_to(ui, "3:10", "Ln 3, Col 10", "outer!(42);")?;
+    ui.press("backspace")?;
+    ui.type_text("3")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    go_to(ui, "3:2", "Ln 3, Col 2", "outer!(43);")?;
+    ui.click("menu.code")
+}
+
+/// Operates the already-open Code menu and proves the click reached the action.
+pub fn choose_macro_expansion(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click("menu.code.expand-macro")?;
+    ui.expect_trace(mark, &[("ui.activate", "menu.code.expand-macro")])?;
+    expect_macro_expansion(ui).map(drop)
+}
+
+fn expect_macro_expansion(ui: &mut Ui<'_>) -> Outcome<(String, String)> {
+    let (tab, title) = selected_document(ui, EXPANSION_KIND)?;
+    if !title.contains("Expansion of outer!") || !title.ends_with("src/lib.rs:3") {
+        return Err(format!("Unexpected macro expansion title: {title}"));
+    }
+    ui.expect_text_contains("doc.source", "pub const EXPANDED_VALUE")?;
+    ui.expect_text_contains("doc.source", "43")?;
+    ui.expect_text("doc.language", "rust")?;
+    ui.expect_text("doc.save-state", "Macro expansion · Read-only")?;
+    Ok((tab, title))
+}
+
+fn rust_macro_expansion(ui: &mut Ui<'_>) -> Outcome {
+    prepare_macro_expansion(ui)?;
+    choose_macro_expansion(ui)?;
+    let (expansion, _) = expect_macro_expansion(ui)?;
+    ui.expect_painted("doc.source", "Rust keywords", true, keyword_colour)?;
+    ui.checkpoint("expanded")?;
+
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("misdirected edit")?;
+    ui.press("ctrl-s")?;
+    ui.press("ctrl-shift-s")?;
+    ui.press("ctrl-home")?;
+    expect_macro_expansion(ui)?;
+    ui.click("menu.file")?;
+    for item in ["save", "save-as"] {
+        expect_disabled(ui, "menu.file", item, "This document is not a source file")?;
+    }
+    ui.press("escape")?;
+    ui.expect_file(MACRO_SOURCE_PATH, MACRO_SOURCE)?;
+    ui.checkpoint("read-only")?;
+
+    ui.press("ctrl-p")?;
+    find_files(ui, "outer!", 0)?;
+    ui.checkpoint("file-finder")?;
+    ui.press("ctrl-w")?;
+
+    let source = source_tabs(ui)?
+        .into_iter()
+        .find(|tab| tab.ends_with("src/lib.rs"))
+        .ok_or("The originating Rust source tab disappeared")?;
+    ui.click(&source)?;
+    go_to(ui, "5:4", "Ln 5, Col 4", "fn ordinary() {}")?;
+    ui.press("end")?;
+    ui.type_text(" // changed")?;
+    ui.expect_text_contains("doc.source", "// changed")?;
+    ui.click(&expansion)?;
+    ui.expect_text("doc.save-state", "Stale macro expansion · Read-only")?;
+    ui.expect_text_contains("doc.source", "pub const EXPANDED_VALUE")?;
+    ui.checkpoint("stale")?;
+    ui.click(&format!("{expansion}.close"))?;
+    ui.expect_absent(&expansion)?;
+
+    ui.click(&source)?;
+    go_to(ui, "5:5", "Ln 5, Col 5", "fn ordinary() {} // changed")?;
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-alt-m")?;
+    ui.expect_trace(mark, &[("ui.activate", "key.ctrl-alt-m")])?;
+    ui.expect_text_contains("status.message", "No macro expansion at the cursor")?;
+    ui.expect_absent(&expansion)?;
+    ui.checkpoint("no-macro")?;
+
+    go_to(ui, "4:20", "Ln 4, Col 20", "generated_macro::generate!();")?;
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-alt-m")?;
+    ui.expect_trace(mark, &[("ui.activate", "key.ctrl-alt-m")])?;
+    ui.expect_text_contains("status.message", "Expansion had errors:")?;
+    ui.expect_text_contains(
+        "status.message",
+        "Procedural macros are disabled by project policy",
+    )?;
+    let (report, title) = selected_document(ui, EXPANSION_KIND)?;
+    if !title.contains("rust-analyzer macro report for generate!")
+        || !title.ends_with("src/lib.rs:4")
+    {
+        return Err(format!("Unexpected macro report title: {title}"));
+    }
+    ui.expect_text_contains(
+        "doc.save-state",
+        "May contain diagnostics and generated Rust",
+    )?;
+    ui.expect_text("doc.language", "")?;
+    ui.expect_text_contains("doc.source", "Expansion had errors:")?;
+    ui.checkpoint("policy-disabled")?;
+    ui.click(&format!("{report}.close"))?;
+    ui.expect_absent(&report)?;
+    ui.expect_selected(&source, true)?;
+
+    go_to(ui, "3:2", "Ln 3, Col 2", "outer!(43);")?;
+    ui.press("ctrl-alt-m")?;
+    expect_macro_expansion(ui)?;
+    ui.checkpoint("shortcut")
 }
 
 /// Browses the module tree of closed library and binary sources.

@@ -471,7 +471,12 @@ pub trait ViewProvider {
         Some(Ok(()))
     }
 
-    /// State to persist across restarts, for documents. `None` persists nothing.
+    /// Whether this document should reopen with the session.
+    fn reopen_with_session(&self) -> bool {
+        true
+    }
+
+    /// Extra state to persist across restarts for a document that reopens.
     fn persisted_state(&self) -> Option<Value> {
         None
     }

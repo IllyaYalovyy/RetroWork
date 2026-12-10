@@ -270,6 +270,16 @@ closed may require a new measurement.
   growing versions, and are restarted from Tools > Restart Language Servers.
   Queues and waiting requests are bounded; crashes, start failures and stuck
   servers are reported with the reason and the way to recover.
+- **Code > Expand Macro** (Ctrl+Alt+M) displays rust-analyzer's recursive
+  expansion at the caret, including from unsaved Rust source. Each result is
+  a Rust syntax-highlighted snapshot named for the macro and source location.
+  The read-only tab has no save, file-search entry or session restore.
+  An edited, moved or closed source marks it stale. Rerun from the source
+  to refresh. Unavailable expansions report the reason, including the effect
+  of the project policy for procedural macros. A null server reply can also
+  mean the call is unresolved or unsupported. When expansion reports errors,
+  a read-only plain-text tab shows the full rust-analyzer report, including
+  any partial Rust and diagnostics.
 - **Run > Rust Project Settings** shows the active Cargo project's build-script,
   procedural-macro and check-on-save policy. All start off, and permission to
   run project code is confirmed and stored locally for the workspace. Macros

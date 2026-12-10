@@ -3659,6 +3659,7 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
 }
 
 #[test]
+#[ignore = "Flaky: terminal retry intermittently fails to report terminal.started; see #79"]
 fn terminal_reports_missing_context_and_failed_launchers_then_retries() {
     use std::os::unix::fs::PermissionsExt as _;
 

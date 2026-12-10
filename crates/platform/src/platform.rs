@@ -934,20 +934,27 @@ impl Platform {
 
     /// The state that would be written by a save right now.
     pub fn persisted_state(&self) -> PersistedState {
+        let active = self.shell.active_document_index();
+        let mut active_document = None;
+        let mut documents = Vec::new();
+        for (index, document) in self.shell.documents().iter().enumerate() {
+            if !document.provider.reopen_with_session() {
+                continue;
+            }
+            if active == Some(index) {
+                active_document = Some(documents.len());
+            }
+            documents.push(PersistedDocument {
+                kind: document.kind.to_string(),
+                resource: document.resource.clone(),
+                opened_paths: saved_open_paths(document),
+                state: document.provider.persisted_state(),
+            });
+        }
         PersistedState {
             schema: STATE_SCHEMA_VERSION,
-            documents: self
-                .shell
-                .documents()
-                .iter()
-                .map(|document| PersistedDocument {
-                    kind: document.kind.to_string(),
-                    resource: document.resource.clone(),
-                    opened_paths: saved_open_paths(document),
-                    state: document.provider.persisted_state(),
-                })
-                .collect(),
-            active_document: self.shell.active_document_index(),
+            documents,
+            active_document,
             active_views: [ViewLocation::Left, ViewLocation::Bottom]
                 .into_iter()
                 .filter_map(|location| {

@@ -1747,6 +1747,229 @@ fn edit_policy_source(platform: &mut Platform, document: DocumentId, text: &str)
         .unwrap();
 }
 
+#[test]
+fn macro_expansion_retries_after_edits_and_keeps_snapshots_out_of_session_state() {
+    const TEXT: &str = "macro_rules! inner { () => { pub const EXPANDED: u8 = 42; } }\n\
+                        macro_rules! outer { () => { inner!(); } }\n\
+                        outer!();\n\
+                        generated_macro::generate!();\n\
+                        fn ordinary() -> u32 { from_macro() }\n\
+                        const ANALYSIS_PROBE: u8 = \"wrong\";\n\
+                        macro_rules! strict { (EXPECTED) => {} }\n\
+                        macro_rules! partial { () => { pub const RETAINED: u8 = 1; strict!(); } }\n\
+                        partial!();\n\
+                        generated_macro::panic_report!();\n";
+    let fixture = policy_fixture();
+    let macros = fixture.path().join("generated-macro/src/lib.rs");
+    fs::write(
+        &macros,
+        fs::read_to_string(&macros).unwrap()
+            + r#"
+#[proc_macro]
+pub fn panic_report(_: TokenStream) -> TokenStream {
+    panic!(
+        "invalid input\n\nconst EXAMPLE: u8 = 7;{}\nend of panic report",
+        "\nreport detail".repeat(10_001),
+    );
+}
+"#,
+    )
+    .unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, fixture.path());
+    let (document, session) = open_policy_source(&mut platform, fixture.path());
+    edit_policy_source(&mut platform, document, TEXT);
+    let servers = platform.services().get::<LanguageServers>().unwrap();
+    let await_analysis = |platform: &mut Platform, line| {
+        settle(
+            platform,
+            "rust-analyzer diagnostics for the edited source",
+            |_| {
+                session
+                    .analysis_diagnostics()
+                    .iter()
+                    .any(|diag| diag.start.line == line)
+                    && servers
+                        .analysis_epoch(document, "rust-analyzer/expandMacro")
+                        .is_ok()
+            },
+        );
+    };
+    await_analysis(&mut platform, 6);
+    let expand = |platform: &mut Platform| {
+        platform
+            .execute(&CommandId::literal("rust.expand-macro"), None)
+            .unwrap();
+    };
+    let status = |platform: &Platform, text: &str| platform.shell().status().contains(text);
+
+    session.set_cursor(TextPoint::new(3, 2));
+    expand(&mut platform);
+    // Move the type error so its new diagnostic proves the server saw this edit.
+    let changed = TEXT
+        .replace("42", "43")
+        .replace("const ANALYSIS_PROBE", "\nconst ANALYSIS_PROBE");
+    edit_policy_source(&mut platform, document, &changed);
+    settle(
+        &mut platform,
+        "the interrupted request is discarded",
+        |platform| status(platform, "Source or project policy changed"),
+    );
+    assert_eq!(platform.shell().documents().len(), 1);
+
+    await_analysis(&mut platform, 7);
+    let expand_at = |platform: &mut Platform, point| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            session.set_cursor(point);
+            expand(platform);
+            settle(platform, "the expansion finishes", |platform| {
+                !status(platform, "Expanding macro with rust-analyzer")
+            });
+            if !status(platform, "did not answer rust-analyzer/expandMacro within") {
+                break;
+            }
+            // The server can run rustfmt for this request. Retry only when the
+            // client reports its deadline expired, as the action asks users to do.
+            assert!(Instant::now() < deadline, "{}", platform.shell().status());
+        }
+    };
+    session.set_cursor(TextPoint::new(5, 5));
+    expand(&mut platform);
+    expand_at(&mut platform, TextPoint::new(3, 2));
+    assert_eq!(
+        platform.shell().documents().len(),
+        2,
+        "{}",
+        platform.shell().status()
+    );
+    let expansion = platform.shell().active_document().unwrap();
+    let snapshot = expansion.id;
+    assert!(expansion.title.contains("outer!"));
+    assert!(expansion.title.ends_with("src/lib.rs:3"));
+    assert!(expansion.backing_file().is_none());
+    assert!(expansion.provider.analysis_session().is_none());
+    let content = |platform: &Platform| {
+        let shell = platform.shell();
+        let ViewContent::Source(model) = shell.document(snapshot).unwrap().provider.content(shell)
+        else {
+            panic!("expected highlighted source");
+        };
+        model
+    };
+    let model = content(&platform);
+    assert!(model.text.contains("pub const EXPANDED"));
+    assert!(model.text.contains("43"));
+    assert!(!model.text.contains("inner!"));
+    assert!(model.editing.is_none());
+    assert_eq!(model.language, Some("rust"));
+    assert_eq!(model.message, "Macro expansion · Read-only");
+    assert_eq!(platform.persisted_state().documents.len(), 1);
+    assert_eq!(platform.persisted_state().active_document, None);
+    assert!(
+        platform
+            .command_disabled_reason(&CommandId::literal(retrowork_editor::COMMAND_SAVE_AS), None)
+            .is_some()
+    );
+
+    platform.activate_document(document);
+    edit_policy_source(&mut platform, document, TEXT);
+    assert_eq!(
+        content(&platform).message,
+        "Stale macro expansion · Read-only"
+    );
+    assert_eq!(content(&platform).text, model.text);
+    await_analysis(&mut platform, 6);
+    edit_policy_source(&mut platform, document, &changed);
+    assert_eq!(
+        content(&platform).message,
+        "Stale macro expansion · Read-only"
+    );
+
+    await_analysis(&mut platform, 7);
+    session.set_cursor(TextPoint::new(5, 5));
+    expand(&mut platform);
+    settle(&mut platform, "the non-macro explanation", |platform| {
+        status(platform, "No macro expansion at the cursor")
+    });
+    session.set_cursor(TextPoint::new(4, 20));
+    expand(&mut platform);
+    settle(&mut platform, "the policy explanation", |platform| {
+        status(platform, "Expansion had errors:")
+            && status(platform, "Procedural macros are disabled by project policy")
+    });
+    assert_eq!(platform.shell().documents().len(), 3);
+
+    let expand_with_report = |platform: &mut Platform, point: TextPoint, name| {
+        platform.activate_document(document);
+        let before = platform.shell().documents().len();
+        expand_at(platform, point);
+        let shell = platform.shell();
+        assert_eq!(shell.documents().len(), before + 1, "{}", shell.status());
+        let tab = shell.active_document().unwrap();
+        assert!(
+            tab.title
+                .starts_with(&format!("rust-analyzer macro report for {name} · ")),
+            "{}",
+            tab.title
+        );
+        assert!(
+            tab.title.ends_with(&format!("src/lib.rs:{}", point.line)),
+            "{}",
+            tab.title
+        );
+        let ViewContent::Source(model) = tab.provider.content(shell) else {
+            panic!("expected a plain-text macro report");
+        };
+        assert!(model.editing.is_none());
+        assert_eq!(model.language, None);
+        assert_eq!(
+            model.message,
+            "Macro report · Read-only · May contain diagnostics and generated Rust"
+        );
+        model.text
+    };
+    let report = expand_with_report(&mut platform, TextPoint::new(10, 2), "partial!");
+    assert!(
+        report.contains("expected ident") && report.contains("EXPECTED"),
+        "{report}"
+    );
+    assert!(report.contains("pub const RETAINED"), "{report}");
+
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "proc-macros");
+    activate_policy(&mut platform, "enable");
+    assert_eq!(
+        policy_row(&platform, "proc-macros").as_deref(),
+        Some("Procedural macros · On")
+    );
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !hover(&mut platform, document, 24)
+        .is_some_and(|value| value.to_string().contains("fn from_macro"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "procedural macro did not resolve"
+        );
+        platform.wait(Duration::from_millis(50));
+        platform.pump();
+    }
+    settle(
+        &mut platform,
+        "rust-analyzer is ready for expansion",
+        |_| {
+            servers
+                .analysis_epoch(document, "rust-analyzer/expandMacro")
+                .is_ok()
+        },
+    );
+    let report = expand_with_report(&mut platform, TextPoint::new(11, 19), "panic_report!");
+    assert!(report.starts_with("Expansion had errors:"));
+    assert!(report.contains("invalid input\n\nconst EXAMPLE: u8 = 7;"));
+    assert_eq!(report.matches("\nreport detail").count(), 10_001);
+    assert!(report.trim_end().ends_with("end of panic report"));
+}
+
 fn save_policy_source(
     platform: &mut Platform,
     document: DocumentId,

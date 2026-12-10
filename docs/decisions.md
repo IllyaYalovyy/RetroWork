@@ -1398,3 +1398,11 @@ build module pages and supply depths for Outline and navigation. An overdeep
 reply outside that symbol format
 fails its own request and leaves the connection open. This uses the
 existing serde_json dependency and requires no extra decoder library.
+
+## Macro expansion
+
+Use the installed rust-analyzer's [Expand Macro request](https://rust-analyzer.github.io/book/contributing/lsp-extensions.html#expand-macro)
+through the existing Language Servers client. The server already owns the
+Cargo configuration, unsaved text and procedural macro policy. A separate
+Cargo expansion command would use a build and its project-code permissions.
+Reuse the editor's read-only Tree-sitter rendering for the output.

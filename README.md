@@ -103,6 +103,16 @@ In **File > Settings**, open the user or project settings file and set
 `editor.semantic-highlighting = false` to use syntax colors alone. The editor
 status line reports when semantic highlighting reaches its file or token limit.
 
+Place the cursor on a Rust macro call and choose **Code > Expand Macro**
+(Ctrl+Alt+M) to see rust-analyzer's recursive expansion in a read-only Rust tab.
+The title names the macro and the source location. Editing or closing the
+source marks the snapshot stale. Expansion tabs cannot be saved, found with
+**Find File**, or reopened after restart. Run the command again from the source
+for a fresh snapshot. Procedural macro expansion follows the workspace's Rust
+project policy. The action reports when rust-analyzer cannot expand the call.
+When rust-analyzer reports expansion errors, a read-only plain-text report
+tab shows the full reply, including any partial Rust and diagnostics.
+
 **Run > Test with Coverage** measures the selected Cargo workspace or
 package, or the active run configuration when one is selected. Open a file
 from the Coverage dock to see its measured lines in the gutter. Use

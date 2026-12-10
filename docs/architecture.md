@@ -993,6 +993,25 @@ the retained tabs have all closed, a fresh file open can start analysis
 again, even if it arrived during shutdown. On restart or rapid reopening
 the client waits for the old process to be reaped before starting another.
 
+The Rust plugin sends `rust-analyzer/expandMacro` through Language Servers
+using the negotiated caret position and synchronized source revision.
+rust-analyzer performs recursive expansion with the existing project settings.
+A newer invocation cancels the pending request. A reply for changed source
+or policy is discarded, and switching tabs before delivery leaves focus where
+the user put it. A successful reply opens an immutable source model with Rust
+syntax highlighting, a title naming the macro and its call site, and no file
+or editing session. File Finder indexes project files, so it does not offer
+these snapshots. The platform excludes their tabs from session restore. A
+snapshot becomes stale when the origin's revision or path changes or its tab
+closes. Changes elsewhere in the project can affect future expansion without
+changing that marker. The extension reports null results and errors, and the
+Rust plugin presents an error reply intact in the same read-only document
+view, labeled as a rust-analyzer report and shown as plain text. The server
+sends diagnostics and any generated Rust as one string, and a diagnostic can
+itself contain Rust examples.
+The status message includes the effective procedural macro policy when
+applicable.
+
 Projects contributes a collapsed **Modules** group when the Rust plugin
 registers a source-tree provider for Cargo. Each expanded target starts or
 reuses the project's server without opening an editor tab. The Rust plugin
