@@ -1585,9 +1585,12 @@ applies nothing.
 A `notify` watcher on the folder that holds each file, or on its nearest
 existing ancestor while that folder is missing, reacts to events that can
 change a file or one of its folders: creation, modification, removal, a closed
-write, and lost events. Opening and reading are ignored, so the reads that
-follow a change cause no further reads. Events only set a pending flag and post
-one completion; it moves the watches to the folders that exist now, then
+write, and lost events. For settings reached through symbolic links, the
+watcher uses the resolved directory paths for both watch registration and
+event matching. It also watches the directory containing each link in the
+path so replacing a link refreshes the target. Opening and reading are
+ignored, so reads do not cause further notifications. Events set a pending
+flag and post one completion; it moves the watches to the folders that exist now, then
 rereads the files on the UI thread, so a burst of events costs one read and a
 folder created, removed or recreated while running is followed. The watches
 are placed before the files are read, at start-up and on a project switch, so
@@ -1612,6 +1615,40 @@ changed by editing the file. Nothing writes setting values programmatically.
 The layout does not expose its search field, so the automation probe for it
 covers the sidebar header that holds the field; the field's text is not
 reported.
+
+## Command keymap
+
+Plugins contribute commands and default chords through the platform. The
+workbench builds one effective map for its two supported GPUI scopes.
+`Input && mode == editor` matches source editor focus. The Workbench root
+predicate excludes that editor scope so removing a binding in the editor
+cannot fall through to its Workbench default. The same resolved table feeds
+GPUI dispatch, menus, shortcut tracing and the Keyboard Shortcuts document.
+The palette also lists argument sets supplied by effective shortcuts in its
+opening context.
+
+The settings watcher also follows the optional user `keymap.toml` beside
+`settings.toml`. It follows links in the keymap path, including links to
+directories and missing targets. The workbench reads the file on startup and
+after a watcher notification delivered through the platform inbox. Reads are
+limited to 64 KiB, and unchanged contents skip rebuilding. Each non-comment line is parsed
+as a TOML assignment with a context and quoted command ID. A valid assignment
+replaces that command's bindings for the context, or removes them if its
+value is `false`. Invalid assignments report path and line and leave other
+assignments in effect. A read failure keeps the previous map until another
+notification, and a missing file restores the defaults.
+
+The workbench builds the replacement map before swapping its command bindings
+on the UI thread. GPUI's whole-map reset preserves other actions by carrying
+their bindings forward. Chords in the same scope shared by distinct commands
+are listed in the shortcuts view, and conflicts involving a user binding also
+appear in Output. User bindings take precedence over defaults, and the last
+one in the file takes precedence when user bindings conflict. An unavailable
+command yields to another available command that shares its chord.
+
+The map covers registered platform commands. GPUI widget actions and the
+context-menu opener actions keep their library and workbench bindings.
+There are two fixed scopes, one keystroke per binding and one user file.
 
 ## Persistence
 

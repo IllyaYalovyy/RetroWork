@@ -13,8 +13,10 @@
 //! with the platform's view models.
 
 pub mod automation;
+mod keymap;
 pub mod semantics;
 pub mod settings_view;
+mod shortcuts_view;
 mod theme;
 mod workbench;
 

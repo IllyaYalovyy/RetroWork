@@ -10,6 +10,7 @@
 
 use std::{
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -279,10 +280,21 @@ impl UiDriver for Headless {
 
     fn change_file(&mut self, path: &str, change: FileChange<'_>) -> Outcome {
         let folder = self.files.as_ref().ok_or("no private fixture directory")?;
-        let FileChange::Write(contents) = change else {
-            return Err("the headless driver only supports fixture writes".into());
-        };
-        fs::write(folder.join(path), contents).map_err(|error| error.to_string())
+        let path = folder.join(path);
+        match change {
+            FileChange::Write(contents) => fs::write(path, contents),
+            FileChange::Replace(contents) => tempfile::NamedTempFile::new_in(
+                path.parent().expect("fixture file"),
+            )
+            .and_then(|mut file| {
+                file.write_all(contents.as_bytes())?;
+                file.persist(path)?;
+                Ok(())
+            }),
+            FileChange::Remove => fs::remove_file(path),
+            FileChange::Rename(destination) => fs::rename(path, folder.join(destination)),
+        }
+        .map_err(|error| error.to_string())
     }
 
     fn read_file(&mut self, path: &str) -> Outcome<String> {
@@ -351,6 +363,18 @@ fn run(name: &str, driver: &mut dyn UiDriver) -> Outcome {
 }
 
 fn pass(name: &str, cx: &mut TestAppContext) {
+    if name == scenarios::KEYBOARD_SHORTCUTS {
+        cx.background_executor.allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let platform = build_platform(&Options {
+            settings: Some(fixture.path().join("config/settings.toml")),
+            ..Options::default()
+        });
+        let mut driver = Headless::launch(cx, platform);
+        driver.files = Some(fixture.path().to_owned());
+        run(name, &mut driver).unwrap();
+        return;
+    }
     if name == scenarios::EXTERNAL_TERMINAL {
         cx.background_executor.allow_parking();
         let fixture = tempfile::tempdir().unwrap();
@@ -465,6 +489,7 @@ macro_rules! scenario_tests {
 }
 
 scenario_tests! {
+    keyboard_shortcuts => "keyboard-shortcuts",
     external_terminal => "external-terminal",
     native_plugin_view => "native-plugin-view",
     tree_selection_opens_log => "tree-selection-opens-log",
@@ -3393,6 +3418,129 @@ fn top_components_requires_an_active_log_in_the_menu_and_palette(cx: &mut TestAp
     let platform = demo_platform(packages.path(), None);
     let mut driver = Headless::launch(cx, open_test_source(platform, &source));
     scenarios::top_components_availability(&mut Ui::new(&mut driver)).unwrap();
+}
+
+struct ShortcutFixture;
+
+impl Module for ShortcutFixture {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(
+            "test.shortcut",
+            "Shortcut Fixture",
+            semver::Version::new(1, 0, 0),
+        )
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.register_command(
+            retrowork_platform::CommandDefinition::new(
+                CommandId::literal("test.shortcut-variant"),
+                "Shortcut Variant",
+                |cx| {
+                    let message = cx.string_arg("message")?.to_owned();
+                    cx.shell.set_status(message);
+                    Ok(())
+                },
+            )
+            .requires_arguments(),
+        )?;
+        cx.status_menu(MenuId::literal(MENU_TOOLS), |_| {
+            Some("Shortcut tools".into())
+        })
+    }
+}
+
+#[gpui::test]
+fn shortcut_menu_scope_and_palette_arguments_follow_the_effective_map(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source.txt");
+    fs::write(&source, "Some text").unwrap();
+    fs::write(
+        fixture.path().join("keymap.toml"),
+        r#"workbench."workbench.show-shortcuts" = "f01"
+editor."workbench.show-shortcuts" = false
+workbench."test.shortcut-variant" = { key = "f8", args = { message = "Arguments received" } }
+workbench."test.shortcut-variant" = "f9"
+"#,
+    )
+    .unwrap();
+    let platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(ShortcutFixture)
+        .user_settings(fixture.path().join("settings.toml"))
+        .build();
+    let mut driver = Headless::launch(cx, open_test_source(platform, &source));
+    let mut ui = Ui::new(&mut driver);
+
+    ui.click("doc.source").unwrap();
+    ui.expect_focused("doc.source").unwrap();
+    ui.click("status.item.0").unwrap();
+    ui.wait_for("the Editor menu without a shortcut", |snapshot| {
+        snapshot
+            .find("menu.tools.keyboard-shortcuts")
+            .is_some_and(|item| item.value.is_none())
+    })
+    .unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_focused("doc.source").unwrap();
+
+    ui.click("menu.tools").unwrap();
+    ui.click("menu.tools.keyboard-shortcuts").unwrap();
+    ui.expect_text_contains("doc.keymap-problem.0", "keymap.toml:1:")
+        .unwrap();
+    ui.expect_text_contains("doc.keymap-problem.0", "f01")
+        .unwrap();
+    ui.expect_text_contains("doc.keymap-problem.1", "keymap.toml:4:")
+        .unwrap();
+    ui.expect_text_contains("doc.keymap-problem.1", "requires arguments")
+        .unwrap();
+    ui.click("status.item.0").unwrap();
+    ui.expect_text("menu.tools.keyboard-shortcuts", "Ctrl+Alt+Shift+K")
+        .unwrap();
+    ui.press("escape").unwrap();
+
+    let mark = ui.trace_mark().unwrap();
+    ui.press("f8").unwrap();
+    ui.expect_trace(mark, &[("command.executed", "test.shortcut-variant")])
+        .unwrap();
+    ui.expect_text("status.message", "Arguments received")
+        .unwrap();
+    ui.press("ctrl-shift-p").unwrap();
+    ui.expect_focused("palette.query").unwrap();
+    ui.type_text("Shortcut Variant").unwrap();
+    ui.expect_text("palette.item.test.shortcut-variant", "F8")
+        .unwrap();
+    let mark = ui.trace_mark().unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_trace(mark, &[("command.executed", "test.shortcut-variant")])
+        .unwrap();
+}
+
+#[gpui::test]
+fn open_keymap_refuses_a_non_utf8_path_without_opening_a_lossy_alias(cx: &mut TestAppContext) {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    cx.background_executor.allow_parking();
+    let fixture = tempfile::tempdir().unwrap();
+    let config = fixture.path().join(OsStr::from_bytes(b"config-\xff"));
+    let alias = fixture.path().join("config-\u{fffd}");
+    fs::create_dir(&alias).unwrap();
+    fs::write(alias.join("keymap.toml"), "# wrong file").unwrap();
+    let platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .user_settings(config.join("settings.toml"))
+        .build();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.press("ctrl-alt-shift-k").unwrap();
+    ui.click("doc.open-keymap").unwrap();
+    ui.expect_text_contains("status.message", "the editor requires a UTF-8 path")
+        .unwrap();
+    assert!(scenarios::source_tabs(&mut ui).unwrap().is_empty());
+    assert!(!config.exists());
 }
 
 #[gpui::test]

@@ -33,13 +33,13 @@
 //! [`ActivationContext::setting`]: crate::ActivationContext::setting
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     fmt,
     fs::{self, OpenOptions},
     io::{self, Read as _, Write as _},
     os::unix::fs::OpenOptionsExt as _,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
@@ -323,6 +323,8 @@ impl Inner {
 pub struct Settings {
     inner: RefCell<Inner>,
     watch: RefCell<Option<Watch>>,
+    user_files: RefCell<Vec<PathBuf>>,
+    file_watch_revision: Cell<u64>,
 }
 
 impl Settings {
@@ -339,6 +341,8 @@ impl Settings {
                 ..Inner::default()
             }),
             watch: RefCell::new(None),
+            user_files: RefCell::new(Vec::new()),
+            file_watch_revision: Cell::new(0),
         }
     }
 
@@ -460,6 +464,22 @@ impl Settings {
         for source in [SettingSource::User, SettingSource::Project] {
             self.load(source, shell, true);
         }
+        self.file_watch_revision
+            .set(self.file_watch_revision.get() + 1);
+    }
+
+    /// Watches a file beside the user settings file. Register its basename
+    /// during activation, before the settings watcher starts.
+    pub fn watch_user_file(&self, name: &str) -> Option<PathBuf> {
+        let file = self.file(SettingSource::User)?.with_file_name(name);
+        self.user_files.borrow_mut().push(file.clone());
+        Some(file)
+    }
+
+    /// Changes after each watched-file notification is delivered. Callers
+    /// should compare the contents of their own file before applying changes.
+    pub fn file_watch_revision(&self) -> u64 {
+        self.file_watch_revision.get()
     }
 
     /// The file of `source`, if there is one. The default has none.
@@ -635,16 +655,35 @@ impl Settings {
         }
     }
 
+    fn watched_entries(&self) -> Vec<PathBuf> {
+        let mut entries = Vec::new();
+        for file in [SettingSource::User, SettingSource::Project]
+            .into_iter()
+            .filter_map(|source| self.file(source))
+            .chain(self.user_files.borrow().iter().cloned())
+        {
+            watch_entries(file, &mut entries);
+        }
+        entries.sort();
+        entries.dedup();
+        entries
+    }
+
     /// Watches the folders that hold the files, or their nearest existing
     /// ancestors.
     fn rewatch(&self, shell: &mut Shell) {
-        let files: Vec<PathBuf> = [SettingSource::User, SettingSource::Project]
-            .into_iter()
-            .filter_map(|source| self.file(source))
-            .collect();
-        let errors = (self.watch.borrow_mut().as_mut())
-            .map(|watch| watch.follow(files))
-            .unwrap_or_default();
+        let mut watch = self.watch.borrow_mut();
+        let Some(watch) = watch.as_mut() else {
+            return;
+        };
+        let files = self.watched_entries();
+        let mut errors = watch.follow(files.clone());
+        // A link could have changed before its directory was first watched.
+        // Any later replacement is covered by the watch we just placed.
+        let current = self.watched_entries();
+        if current != files {
+            errors = watch.follow(current);
+        }
         for error in errors {
             shell.output().append(
                 format!("Settings files are not watched for changes: {error}"),
@@ -685,33 +724,9 @@ fn read_table(file: &Path) -> Result<Option<toml::Table>, Vec<SettingProblem>> {
             reason,
         }]
     };
-    // Opening without blocking keeps a FIFO with no writer from stopping
-    // the UI thread; only a regular file is then read.
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(file);
-    let opened = match opened {
-        Ok(opened) => opened,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(problem(format!("cannot be read: {error}"))),
+    let Some(text) = read_config_text(file, MAX_SETTINGS_BYTES).map_err(problem)? else {
+        return Ok(None);
     };
-    match opened.metadata() {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err(problem("cannot be read: it is not a regular file".into())),
-        Err(error) => return Err(problem(format!("cannot be read: {error}"))),
-    }
-    let mut text = String::new();
-    opened
-        .take(MAX_SETTINGS_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|error| problem(format!("cannot be read: {error}")))?;
-    if text.len() as u64 > MAX_SETTINGS_BYTES {
-        return Err(problem(format!(
-            "is larger than {} KiB",
-            MAX_SETTINGS_BYTES / 1024
-        )));
-    }
     text.parse::<toml::Table>().map(Some).map_err(|error| {
         let line = error
             .span()
@@ -721,6 +736,76 @@ fn read_table(file: &Path) -> Result<Option<toml::Table>, Vec<SettingProblem>> {
             None => error.message().to_owned(),
         })
     })
+}
+
+/// Reads a UTF-8 configuration file up to `max_bytes`. Missing files return
+/// `None`. Opening a FIFO or other special file does not block the caller.
+pub fn read_config_text(file: &Path, max_bytes: u64) -> Result<Option<String>, String> {
+    // Opening without blocking keeps a FIFO with no writer from stopping
+    // the UI thread; only a regular file is then read.
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(file);
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot be read: {error}")),
+    };
+    match opened.metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err("cannot be read: it is not a regular file".into()),
+        Err(error) => return Err(format!("cannot be read: {error}")),
+    }
+    let mut text = String::new();
+    opened
+        .take(max_bytes.saturating_add(1))
+        .read_to_string(&mut text)
+        .map_err(|error| format!("cannot be read: {error}"))?;
+    if text.len() as u64 > max_bytes {
+        return Err(format!("is larger than {} KiB", max_bytes / 1024));
+    }
+    Ok(Some(text))
+}
+
+/// Records the link entries and the final file under their physical
+/// parents. If a path is missing, watch for its first missing entry so
+/// creating it can advance the watch. Bound traversal through link cycles.
+fn watch_entries(mut path: PathBuf, entries: &mut Vec<PathBuf>) {
+    'links: for _ in 0..=40 {
+        let mut resolved = PathBuf::new();
+        let mut components = path.components();
+        while let Some(component) = components.next() {
+            match component {
+                Component::ParentDir => {
+                    resolved.pop();
+                    continue;
+                }
+                Component::Normal(_) => resolved.push(component),
+                _ => {
+                    resolved.push(component);
+                    continue;
+                }
+            }
+            let Ok(metadata) = resolved.symlink_metadata() else {
+                break;
+            };
+            if metadata.is_symlink() {
+                entries.push(resolved.clone());
+                let Ok(target) = fs::read_link(&resolved) else {
+                    return;
+                };
+                resolved.pop();
+                path = resolved.join(target).join(components.as_path());
+                continue 'links;
+            }
+            if !metadata.is_dir() {
+                break;
+            }
+        }
+        entries.push(resolved);
+        return;
+    }
 }
 
 /// A watch of the folders holding the settings files, or of their nearest
@@ -764,6 +849,11 @@ impl Watch {
             superseded,
             errors,
         } = place(&files, |folder| {
+            // A folder can become a link after resolving the settings path.
+            // Let placement fall back to its parent until we resolve again.
+            if folder.canonicalize().as_deref().ok() != Some(folder) {
+                return Err(notify::Error::path_not_found().add_path(folder.to_owned()));
+            }
             watcher.watch(folder, RecursiveMode::NonRecursive)
         });
         let mut unneeded: Vec<&PathBuf> = (self.folders.iter().chain(&superseded))

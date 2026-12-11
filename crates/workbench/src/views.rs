@@ -262,6 +262,7 @@ impl Module for WorkbenchModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let renderers = Rc::new(ViewRenderers::default());
         crate::settings_view::contribute(cx, &renderers)?;
+        crate::shortcuts_view::contribute(cx, &renderers)?;
         let theme = crate::theme::register_setting(cx)?;
         cx.provide(Rc::new(theme))?;
         cx.provide(renderers)

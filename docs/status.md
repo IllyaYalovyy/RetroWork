@@ -646,6 +646,31 @@ closed may require a new measurement.
   must fail it. The settings code is in the line-coverage scope of the
   platform. No performance run was made.
 
+### Keyboard shortcuts
+
+Tools > Keyboard Shortcuts (Ctrl+Alt+Shift+K) lists every registered command
+with its Workbench and Editor bindings and their sources. Search by command
+name, ID or key. Open Keymap File creates and opens the user `keymap.toml`
+beside the settings file when its path is UTF-8. A saved or externally
+replaced file takes effect without restarting, including edits to the target
+of a symbolic link. Removing the file restores the NetBeans-style defaults.
+Use one assignment per line, such as
+`editor."workbench.show-settings" = "ctrl-alt-shift-y"`, or `false` to remove
+a binding. Errors identify the file and line while other entries still
+apply. Conflicts name the commands and scope. Menu hints follow the effective
+binding for their context.
+
+The user file accepts single keystrokes and is limited to 64 KiB. Workbench
+and Editor scopes cover contributed commands. Project-specific maps, key
+sequences, and shortcuts internal to widgets are outside this feature. An
+unreadable file leaves the previous bindings in effect until the next change.
+
+The `keyboard-shortcuts` scenario runs through headless GPUI and native
+XTEST. It exercises the menu, default and edited shortcuts, search, and the
+file button. It checks warnings, context isolation, menu hints and recovery
+after an oversized replacement. The native runner saves screenshots, state
+snapshots and traces and drops the opening shortcut in its negative control.
+
 ### Editor and appearance
 
 - **Settings.** `editor.font-family` (empty: the theme's monospace font),

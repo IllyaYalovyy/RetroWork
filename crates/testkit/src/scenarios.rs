@@ -21,6 +21,7 @@ mod dependency_changes;
 mod everyday;
 mod git;
 mod git_sync;
+mod shortcuts;
 mod terminal;
 pub use cargo_actions::{
     CARGO_ACTIONS, DROPPED_CARGO_CHECK, choose_cargo_check, prepare_cargo_check,
@@ -51,6 +52,7 @@ pub use git::{
 pub use git_sync::{
     DROPPED_BRANCH_PICKER, GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync,
 };
+pub use shortcuts::{DROPPED_SHORTCUT, KEYBOARD_SHORTCUTS, open_by_shortcut};
 pub use terminal::*;
 
 /// One user workflow.
@@ -132,6 +134,12 @@ pub const DROPPED_ATTACH: &str = "dropped-attach-enter";
 
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: KEYBOARD_SHORTCUTS,
+        proves: "opens and searches Keyboard Shortcuts, edits the keymap, verifies contextual dispatch, warnings and menu hints, and retries after an unreadable replacement",
+        run: shortcuts::run,
+        native_only: false,
+    },
     Scenario {
         name: TEST_COVERAGE,
         proves: "measures workspace, package and configured tests, opens measured source, navigates uncovered lines, marks edits stale, clears results and retries after cancellation and failure",

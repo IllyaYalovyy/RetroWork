@@ -40,6 +40,7 @@ impl Workbench {
         if let Some(previous) = self.return_focus.take() {
             previous.focus(window, cx);
         }
+        let scope = Scope::focused(window);
         self.dialog_open = true;
         (self.platform.shell_mut().trace_mut()).record("dialog.opened", DIALOG);
         let state = cx.new(|cx| CommandState::new(window, cx));
@@ -48,7 +49,9 @@ impl Workbench {
         let frame = Rc::clone(&self.frame);
         let automation = self.automation_enabled;
         window.open_dialog(cx, move |dialog, window, cx| {
-            let palette = owner.update(cx, |this, cx| this.render_palette(&state, window, cx));
+            let palette = owner.update(cx, |this, cx| {
+                this.render_palette(&state, scope, window, cx)
+            });
             let dismissed = owner.clone();
             dialog
                 .w(px(680.))
@@ -77,10 +80,11 @@ impl Workbench {
     fn render_palette(
         &mut self,
         state: &Entity<CommandState>,
+        scope: Scope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let commands = self.platform.palette_commands();
+        let commands = self.keymap.palette_commands(scope, &self.platform);
         let total = commands.len();
         let query = state.read(cx).query(cx);
         let rows: Rc<Vec<PaletteCommand>> = Rc::new(

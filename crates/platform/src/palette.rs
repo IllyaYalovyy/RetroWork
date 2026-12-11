@@ -126,7 +126,7 @@ impl Listing<'_> {
         self.entries.push(PaletteCommand {
             id: self.unused_id(command, proposed),
             command: command.clone(),
-            chord: contributions.chord_for(command, args.as_ref()).cloned(),
+            chord: None,
             args,
             path,
             title: spec.title.clone(),
@@ -141,6 +141,20 @@ impl Platform {
     /// the menus offer, in menu order, then what context menus, the toolbar
     /// and shortcuts add to that, then the commands nothing offers.
     pub fn palette_commands(&self) -> Vec<PaletteCommand> {
+        self.palette_commands_with_bindings(
+            self.contributions()
+                .key_bindings()
+                .iter()
+                .map(|binding| (&binding.command, binding.args.as_ref(), &binding.chord)),
+        )
+    }
+
+    /// Lists the palette entries for the supplied shortcuts in application
+    /// order. The last shortcut for a command and arguments supplies its hint.
+    pub fn palette_commands_with_bindings<'a>(
+        &self,
+        bindings: impl IntoIterator<Item = (&'a CommandId, Option<&'a Value>, &'a KeyChord)>,
+    ) -> Vec<PaletteCommand> {
         let contributions = self.contributions();
         let mut listing = Listing {
             platform: self,
@@ -168,9 +182,16 @@ impl Platform {
             let path = format!("Toolbar{SEPARATOR}{}", item.title);
             listing.offer(&item.command, item.args.as_ref(), path);
         }
-        for binding in contributions.key_bindings() {
-            if let Some(spec) = contributions.command(&binding.command) {
-                listing.offer(&binding.command, binding.args.as_ref(), spec.title.clone());
+        for (command, args, chord) in bindings {
+            if let Some(spec) = contributions.command(command) {
+                listing.offer(command, args, spec.title.clone());
+                if let Some(entry) = listing
+                    .entries
+                    .iter_mut()
+                    .find(|entry| &entry.command == command && entry.args.as_ref() == args)
+                {
+                    entry.chord = Some(chord.clone());
+                }
             }
         }
         for spec in contributions.commands() {

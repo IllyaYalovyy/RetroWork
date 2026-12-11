@@ -347,10 +347,10 @@ impl KeyChord {
                 return Err(KeyChordError::RepeatedModifier(modifier.to_owned()));
             }
         }
-        let is_function_key = key
-            .strip_prefix('f')
-            .and_then(|number| number.parse::<u8>().ok())
-            .is_some_and(|number| (1..=12).contains(&number));
+        let is_function_key = matches!(
+            key.as_bytes(),
+            [b'f', b'1'..=b'9'] | [b'f', b'1', b'0'..=b'2']
+        );
         let is_character = key.len() == 1
             && key
                 .chars()
@@ -430,7 +430,7 @@ impl Contributions {
     }
 
     /// Whether `command` was registered as failing without arguments.
-    pub(crate) fn requires_arguments(&self, command: &CommandId) -> bool {
+    pub fn requires_arguments(&self, command: &CommandId) -> bool {
         self.commands
             .get(command)
             .is_some_and(|command| command.requires_arguments)

@@ -790,6 +790,138 @@ fn settings_that_need_a_restart_take_effect_at_the_next_start_and_not_from_proje
     assert_eq!((entry.source, entry.pending), (SettingSource::User, None));
 }
 
+fn watch_keymap() -> TestModule {
+    module("watch-keymap", |cx| {
+        cx.require_service::<retrowork_platform::Settings>()?
+            .watch_user_file("keymap.toml")
+            .expect("configured user directory");
+        Ok(())
+    })
+}
+
+/// Drains earlier notifications so only a new change can advance the watcher.
+fn wait_for_keymap_change(platform: &mut Platform, change: impl FnOnce()) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while platform.wait(Duration::from_millis(300)) {
+        platform.pump();
+        assert!(
+            Instant::now() < deadline,
+            "earlier watch events did not settle"
+        );
+    }
+    let settings = platform.settings();
+    let revision = settings.file_watch_revision();
+    change();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while settings.file_watch_revision() == revision {
+        assert!(Instant::now() < deadline, "keymap change did not arrive");
+        platform.wait(Duration::from_millis(50));
+        platform.pump();
+    }
+}
+
+fn replace_link(link: &Path, target: impl AsRef<Path>) {
+    let replacement = link.with_extension("replacement");
+    std::os::unix::fs::symlink(target, &replacement).unwrap();
+    fs::rename(replacement, link).unwrap();
+}
+
+#[test]
+fn watched_user_file_follows_replaced_links_and_recreated_targets() {
+    let folder = tempfile::tempdir().unwrap();
+    let config = folder.path().join("config");
+    let dotfiles = folder.path().join("dotfiles");
+    let other = folder.path().join("other");
+    for directory in [&config, &dotfiles, &other] {
+        fs::create_dir(directory).unwrap();
+    }
+    let keymap = config.join("keymap.toml");
+    let first = dotfiles.join("first.toml");
+    let second = dotfiles.join("second.toml");
+    let next = other.join("next.toml");
+    fs::write(&first, "# first").unwrap();
+    fs::write(&second, "# second").unwrap();
+    replace_link(&keymap, "../dotfiles/first.toml");
+    let mut platform = Platform::builder()
+        .user_settings(config.join("settings.toml"))
+        .module(watch_keymap())
+        .build();
+
+    wait_for_keymap_change(&mut platform, || {
+        let save = dotfiles.join("saving");
+        fs::write(&save, "# updated").unwrap();
+        fs::rename(&save, &first).unwrap();
+    });
+    assert_eq!(fs::read_to_string(&keymap).unwrap(), "# updated");
+
+    wait_for_keymap_change(&mut platform, || replace_link(&keymap, &second));
+    assert_eq!(fs::read_to_string(&keymap).unwrap(), "# second");
+    wait_for_keymap_change(&mut platform, || {
+        fs::write(&second, "# second edited").unwrap()
+    });
+    assert_eq!(fs::read_to_string(&keymap).unwrap(), "# second edited");
+
+    wait_for_keymap_change(&mut platform, || {
+        replace_link(&keymap, "../other/next.toml")
+    });
+    wait_for_keymap_change(&mut platform, || fs::write(&next, "# reappeared").unwrap());
+    assert_eq!(fs::read_to_string(&keymap).unwrap(), "# reappeared");
+}
+
+#[test]
+fn watched_user_file_follows_a_switched_profile_directory() {
+    let folder = tempfile::tempdir().unwrap();
+    let profiles = folder.path().join("profiles");
+    let first = profiles.join("a");
+    let second = profiles.join("b");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(first.join("keys.toml"), "# profile A").unwrap();
+    let next = second.join("keys.toml");
+    fs::write(&next, "# profile B").unwrap();
+    let current = profiles.join("current");
+    replace_link(&current, "a");
+    let keymap = folder.path().join("keymap.toml");
+    replace_link(&keymap, current.join("keys.toml"));
+    let mut platform = Platform::builder()
+        .user_settings(folder.path().join("settings.toml"))
+        .module(watch_keymap())
+        .build();
+
+    wait_for_keymap_change(&mut platform, || replace_link(&current, "b"));
+    assert!(first.is_dir());
+    assert_eq!(fs::read_to_string(&keymap).unwrap(), "# profile B");
+    wait_for_keymap_change(&mut platform, || {
+        fs::write(&next, "# profile B edited").unwrap()
+    });
+    assert_eq!(fs::read_to_string(&keymap).unwrap(), "# profile B edited");
+}
+
+#[test]
+fn user_settings_reload_through_a_linked_config_directory_without_a_keymap() {
+    let folder = tempfile::tempdir().unwrap();
+    let real = folder.path().join("dotfiles");
+    fs::create_dir(&real).unwrap();
+    let config = folder.path().join("config");
+    replace_link(&config, &real);
+    let (sample, handles) = sample();
+    let platform = Platform::builder()
+        .user_settings(config.join("settings.toml"))
+        .module(sample)
+        .module(watch_keymap())
+        .build();
+    let mut fixture = Fixture {
+        folder,
+        platform,
+        handles,
+    };
+    assert!(!config.join("keymap.toml").exists());
+    fs::write(fixture.user_file(), "[sample]\nlimit = 37\n").unwrap();
+    fixture.pump_until("the settings edit through the config link", |fixture| {
+        fixture.limit() == 37
+    });
+}
+
 #[test]
 fn a_fifo_as_settings_file_does_not_block_start_up() {
     let folder = tempfile::tempdir().unwrap();

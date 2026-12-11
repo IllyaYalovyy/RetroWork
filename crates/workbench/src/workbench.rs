@@ -29,10 +29,9 @@ use futures::StreamExt as _;
 use gpui::{
     Action, AnyElement, AnyWindowHandle, App, AppContext as _, ClickEvent, Context, DispatchPhase,
     Div, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    KeyBinding, KeyBindingContextPredicate, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, WindowOptions, canvas,
+    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render,
+    ScrollHandle, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, UniformListScrollHandle, Window, WindowOptions, canvas,
     component::{
         Sizable as _, Theme, ThemeMode, WindowExt as _,
         input::{Input, InputEvent, InputState},
@@ -43,13 +42,14 @@ use gpui::{
     px, uniform_list,
 };
 use retrowork_platform::{
-    CommandId, DockLayout, FocusTarget, InputModel, MenuId, Platform, PropertyModel, Setting,
-    TableModel, TextLine, TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewTarget, core::COMMAND_EXIT,
+    CommandId, DockLayout, FocusTarget, InputModel, KeyChord, MenuId, Platform, PropertyModel,
+    Setting, TableModel, TextLine, TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewTarget, core::COMMAND_EXIT,
 };
 use serde_json::Value;
 
 use crate::{
+    keymap::{Keymap, Scope},
     semantics::{Probe, Role, SharedFrame, UiSnapshot},
     theme::{self, ThemeChoice, *},
 };
@@ -63,11 +63,6 @@ const QUIT_LAUNCH_STATUS: &str = "Stopping a launching plugin before exit";
 /// Key context of the workbench root. Module key bindings are bound in it.
 pub const KEY_CONTEXT: &str = "Workbench";
 
-/// Key context of a code editor. Module key bindings are bound in it too, so
-/// they win over the editor component's own keys for the same chord: Alt+Shift
-/// with an arrow key moves lines instead of selecting words or adding a cursor.
-const EDITOR_KEY_CONTEXT: &str = "Input && mode == editor";
-
 /// GPUI action carrying a platform command. Key bindings contributed by
 /// modules dispatch this through GPUI's keymap.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -75,6 +70,8 @@ const EDITOR_KEY_CONTEXT: &str = "Input && mode == editor";
 pub struct RunCommand {
     pub command: CommandId,
     pub args: Option<Value>,
+    pub(crate) chord: KeyChord,
+    pub(crate) scope: Scope,
 }
 
 /// Initialises GPUI Kit and the workbench theme. Call once per application.
@@ -144,6 +141,7 @@ fn chord_text(keystroke: &Keystroke) -> String {
 /// events; it holds no feature logic of its own.
 pub struct Workbench {
     pub(crate) platform: Platform,
+    keymap: Rc<Keymap>,
     focus: FocusHandle,
     active_document: Option<retrowork_platform::DocumentId>,
     /// Protects newly requested focus until layout has registered its control.
@@ -153,6 +151,7 @@ pub struct Workbench {
     dialog_open: bool,
     open_menu: Option<MenuId>,
     menu_from_status: bool,
+    menu_scope: Scope,
     /// What had the keyboard when the open menu was opened.
     focus_before_menu: Option<FocusHandle>,
     /// Where the command now running from a menu should find the keyboard
@@ -201,44 +200,8 @@ impl Workbench {
     /// key input in the trace, and runs background completions when the
     /// platform's inbox wakes it.
     pub fn new(platform: Platform, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let contexts: Vec<_> = [KEY_CONTEXT, EDITOR_KEY_CONTEXT]
-            .into_iter()
-            .map(|context| {
-                Rc::new(
-                    KeyBindingContextPredicate::parse(context)
-                        .expect("the key context is a valid name"),
-                )
-            })
-            .collect();
-        let mut bindings = Vec::new();
-        for binding in platform.contributions().key_bindings() {
-            let action = RunCommand {
-                command: binding.command.clone(),
-                args: binding.args.clone(),
-            };
-            for context in &contexts {
-                match KeyBinding::load(
-                    binding.chord.as_str(),
-                    Box::new(action.clone()),
-                    Some(Rc::clone(context)),
-                    false,
-                    None,
-                    cx,
-                ) {
-                    Ok(loaded) => bindings.push(loaded),
-                    // The platform validated the chord; say so if GPUI disagrees
-                    // rather than dropping the shortcut silently.
-                    Err(error) => platform.shell().output().append(
-                        format!(
-                            "Shortcut `{}` of `{}` is not usable: {error}",
-                            binding.chord, binding.owner
-                        ),
-                        Tone::Warning,
-                    ),
-                }
-            }
-        }
-        cx.bind_keys(bindings);
+        let keymap = platform.services().get::<Keymap>().unwrap_or_default();
+        keymap.reload(&platform, cx);
 
         let filter_input = cx.new(|cx| InputState::new(window, cx));
         let filter_edits = cx.subscribe_in(
@@ -367,12 +330,14 @@ impl Workbench {
                 .active_document()
                 .map(|document| document.id),
             platform,
+            keymap,
             focus,
             focus_requested_frame: None,
             path_prompt: None,
             dialog_open: false,
             open_menu: None,
             menu_from_status: false,
+            menu_scope: Scope::Workbench,
             focus_before_menu: None,
             return_focus: None,
             context_menu: None,
@@ -496,35 +461,12 @@ impl Workbench {
         if self.path_prompt.is_some() || self.dialog_open {
             return;
         }
-        if self.yields_chord(action) {
+        if self.keymap.yields_to_available(action, &self.platform) {
             cx.propagate();
             return;
         }
-        let shortcut = self
-            .platform
-            .contributions()
-            .chord_for(&action.command, action.args.as_ref())
-            .map(|chord| format!("key.{chord}"));
-        if let Some(shortcut) = shortcut {
-            self.activated(&shortcut);
-        }
+        self.activated(&format!("key.{}", action.chord));
         self.execute(&action.command, action.args.as_ref(), window, cx);
-    }
-
-    /// Whether `action` cannot run now while a command sharing its chord can.
-    /// The key press then goes on to that command's binding.
-    fn yields_chord(&self, action: &RunCommand) -> bool {
-        let args = action.args.as_ref();
-        let unavailable = |command: &CommandId, args| {
-            self.platform
-                .command_disabled_reason(command, args)
-                .is_some()
-        };
-        unavailable(&action.command, args)
-            && (self.platform.contributions())
-                .shared_bindings(&action.command, args)
-                .into_iter()
-                .any(|other| !unavailable(&other.command, other.args.as_ref()))
     }
 
     /// Records that the user operated a contributed control. The UI coverage
@@ -575,10 +517,10 @@ impl Workbench {
             );
         }
         controls.extend(
-            contributions
-                .key_bindings()
-                .iter()
-                .map(|binding| format!("key.{}", binding.chord)),
+            self.keymap
+                .chords()
+                .into_iter()
+                .map(|chord| format!("key.{chord}")),
         );
         if !contributions.menu_contexts().is_empty() {
             controls.extend(context_menu::CONTEXT_MENU_KEYS.map(|key| format!("key.{key}")));
@@ -715,6 +657,7 @@ impl Workbench {
     /// Applies what the platform asked of the front end after any change.
     pub(crate) fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_theme(Some(window), cx);
+        self.keymap.reload(&self.platform, cx);
         if self.dialog_open {
             cx.notify();
             return;

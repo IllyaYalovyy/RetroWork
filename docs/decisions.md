@@ -594,6 +594,18 @@ has no earlier valid values, so an invalid one applies nothing. Files are read
 on the UI thread, bounded to 1 MiB, and only if they are regular files. While a
 settings folder is missing, its nearest existing ancestor is watched.
 
+## Keyboard shortcuts
+
+Use GPUI's existing key bindings and context predicates for command dispatch.
+It already resolves focus, key precedence and action propagation, including
+the editor's widget bindings. Use the workspace's `toml` crate for the user
+map because the settings files already use it and it handles TOML syntax and
+types. Parsing each single-line assignment with that crate allows recovery
+after a syntax error. A whole-file parse would reject subsequent valid
+entries. Reuse the settings watcher and bounded file reader to handle atomic
+replacement, deletion and re-creation without introducing a second watcher.
+The existing XTEST runner and GPUI test platform drive the same scenario.
+
 ## Editor and appearance settings
 
 Status: implemented, 2026-11-22.

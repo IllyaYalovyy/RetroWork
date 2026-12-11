@@ -13,7 +13,7 @@
 
 use super::*;
 use gpui::{
-    DismissEvent, Point, WeakEntity, anchored,
+    DismissEvent, KeyBinding, Point, WeakEntity, anchored,
     component::menu::{PopupMenu, PopupMenuItem},
     deferred,
 };
@@ -40,7 +40,7 @@ pub(super) struct ShownContextMenu {
     /// What had the keyboard when the menu opened.
     pub(super) previous: FocusHandle,
     context: MenuContext,
-    reasons: Vec<Option<String>>,
+    hints: Vec<(Option<String>, String)>,
     _dismissed: Subscription,
 }
 
@@ -238,7 +238,10 @@ impl Workbench {
         let previous = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
         let context_focus = previous.clone();
-        let reasons = rows.iter().map(|row| row.disabled.clone()).collect();
+        let hints = rows
+            .iter()
+            .map(|row| (row.disabled.clone(), row.chord.clone()))
+            .collect();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let menu = menu.action_context(context_focus).min_w(px(230.));
             let mut last_owner: Option<ModuleId> = None;
@@ -266,7 +269,7 @@ impl Workbench {
             id,
             previous,
             context,
-            reasons,
+            hints,
             _dismissed: dismissed,
         });
         cx.notify();
@@ -281,15 +284,11 @@ impl Workbench {
         let Some(shown) = &self.context_menu else {
             return;
         };
-        let items = self
-            .platform
-            .contributions()
-            .context_menu_items(&shown.context);
-        let current = items.into_iter().map(|item| {
-            self.platform
-                .command_disabled_reason(&item.command, item.args.as_ref())
-        });
-        if current.ne(shown.reasons.iter().cloned()) {
+        let current = self
+            .context_rows(&shown.context, None)
+            .into_iter()
+            .map(|row| (row.disabled, row.chord));
+        if current.ne(shown.hints.iter().cloned()) {
             let shown = self.context_menu.take().expect("open popup");
             self.platform
                 .shell_mut()
@@ -306,11 +305,18 @@ impl Workbench {
     ) -> Vec<ContextRow> {
         let contributions = self.platform.contributions();
         let name = context.name();
+        let scope = if *context == MenuContext::Editor {
+            Scope::Editor
+        } else {
+            Scope::Workbench
+        };
         (contributions.context_menu_items(context).into_iter())
             .map(|item| ContextRow {
                 id: format!("context.{name}.{}", item.id),
                 title: item.title.clone(),
-                chord: (contributions.chord_for(&item.command, item.args.as_ref()))
+                chord: self
+                    .keymap
+                    .chord(scope, &item.command, item.args.as_ref())
                     .map(|chord| chord.display())
                     .unwrap_or_default(),
                 command: item.command.clone(),

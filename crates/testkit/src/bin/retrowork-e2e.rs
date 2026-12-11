@@ -2853,6 +2853,11 @@ fn run_negative_controls(
             "settings-precedence-and-live-reload",
         ),
         (
+            scenarios::DROPPED_SHORTCUT,
+            Fault::DropKeyboard,
+            scenarios::KEYBOARD_SHORTCUTS,
+        ),
+        (
             "dropped-keyboard-indenting-and-theming",
             Fault::DropKeyboard,
             "editor-and-appearance-settings",
@@ -3000,6 +3005,7 @@ fn run_negative_controls(
                     let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
                     let mut ui = Ui::new(&mut broken);
                     match (scenario, main) {
+                        (scenarios::KEYBOARD_SHORTCUTS, _) => scenarios::open_by_shortcut(&mut ui),
                         (scenarios::DEBUG_TEST_ATTACH, _) => scenarios::attach_selected_process(&mut ui),
                         (scenarios::CARGO_ACTIONS, _) => scenarios::choose_cargo_check(&mut ui),
                         (scenarios::TEST_COVERAGE, _) => scenarios::choose_coverage(&mut ui),
@@ -3112,6 +3118,7 @@ fn run_negative_controls(
                             "timed out waiting for `doc.source` to read \"[editor]\""
                         }
                         scenarios::DROPPED_ATTACH => "trace has no `ui.key_down enter`",
+                        scenarios::DROPPED_SHORTCUT => "trace has no `ui.activate key.ctrl-alt-shift-k`",
                         scenarios::DROPPED_CARGO_CHECK => "trace has no `ui.activate menu.run.cargo.check`",
                         scenarios::DROPPED_COVERAGE => "trace has no `ui.activate menu.run.cargo.coverage`",
                         scenarios::DROPPED_DEPENDENCY_CONFIRM => {

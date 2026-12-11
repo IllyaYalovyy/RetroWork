@@ -68,13 +68,7 @@ impl Workbench {
             .px_1()
             .border_b_1()
             .border_color(border_light())
-            // The press that opens a menu takes the keyboard; note what had
-            // it before, for the command palette to return it there.
-            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                if this.open_menu.is_none() {
-                    this.focus_before_menu = window.focused(cx);
-                }
-            }))
+            .capture_any_mouse_down(cx.listener(Self::remember_menu_focus))
             .children(menus.into_iter().map(|(id, title)| {
                 let open = self.open_menu.as_ref() == Some(&id);
                 let element_id = format!("menu.{id}");
@@ -132,14 +126,20 @@ impl Workbench {
     }
 
     /// The open menu's popup over a backdrop that swallows outside clicks.
-    fn render_open_menu(&self, left: f32, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_open_menu(
+        &self,
+        left: f32,
+        scope: Scope,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let menu = self.open_menu.clone()?;
         let contributions = self.platform.contributions();
         let mut rows = Vec::new();
         for item in contributions.menu_items(&menu) {
             let element_id = format!("menu.{menu}.{}", item.id);
-            let chord = contributions
-                .chord_for(&item.command, item.args.as_ref())
+            let chord = self
+                .keymap
+                .chord(scope, &item.command, item.args.as_ref())
                 .map(|chord| chord.display())
                 .unwrap_or_default();
             let (command, args) = (item.command.clone(), item.args.clone());
@@ -186,18 +186,24 @@ impl Workbench {
             );
             for (id, choice) in choice_ids(&choices).into_iter().zip(choices) {
                 let mark = if choice.selected { "✓" } else { " " };
-                rows.push(self.menu_row(
-                    MenuRow {
-                        element_id: format!("{element_id}.{id}"),
-                        control: element_id.clone(),
-                        title: format!("{mark}  {}", choice.label),
-                        chord: String::new(),
-                        command: command.clone(),
-                        args: Some(choice.args),
-                        disabled: disabled.clone(),
-                    },
-                    cx,
-                ));
+                rows.push(
+                    self.menu_row(
+                        MenuRow {
+                            element_id: format!("{element_id}.{id}"),
+                            control: element_id.clone(),
+                            title: format!("{mark}  {}", choice.label),
+                            chord: self
+                                .keymap
+                                .chord(scope, &command, Some(&choice.args))
+                                .map(|chord| chord.display())
+                                .unwrap_or_default(),
+                            command: command.clone(),
+                            args: Some(choice.args),
+                            disabled: disabled.clone(),
+                        },
+                        cx,
+                    ),
+                );
             }
         }
         Some(
@@ -215,8 +221,11 @@ impl Workbench {
                 .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
                         this.open_menu = None;
+                        if let Some(previous) = this.focus_before_menu.take() {
+                            previous.focus(window, cx);
+                        }
                         cx.notify();
                     }),
                 )
@@ -253,8 +262,13 @@ impl Workbench {
             args,
             disabled,
         } = row;
+        let mut probe =
+            Probe::new(&element_id, Role::MenuItem, &title).disabled_reason(disabled.clone());
+        if !chord.is_empty() {
+            probe = probe.value(&chord);
+        }
         div()
-            .id(eid(element_id.clone()))
+            .id(eid(element_id))
             .relative()
             .h(px(24.))
             .px_3()
@@ -283,13 +297,9 @@ impl Workbench {
                     .text_color(text_muted())
                     .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
             })
-            .child(title.clone())
+            .child(title)
             .child(div().text_color(text_muted()).child(chord))
-            .child(
-                Probe::new(element_id, Role::MenuItem, title)
-                    .disabled_reason(disabled)
-                    .element(&self.frame),
-            )
+            .child(probe.element(&self.frame))
             .into_any_element()
     }
 
@@ -666,6 +676,19 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// Captures the menu's source context before mouse-down can move focus.
+    fn remember_menu_focus(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_menu.is_none() {
+            self.focus_before_menu = window.focused(cx);
+            self.menu_scope = Scope::focused(window);
+        }
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.platform.shell().status().to_owned();
         let items = self
@@ -715,9 +738,9 @@ impl Workbench {
                     .when_some(menu.cloned(), |item, menu| {
                         item.cursor_pointer()
                             .hover(|style| style.bg(hover()))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            .capture_any_mouse_down(cx.listener(Self::remember_menu_focus))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.activated(&format!("status.menu.{menu}"));
-                                this.focus_before_menu = window.focused(cx);
                                 this.menu_from_status = true;
                                 this.open_menu = Some(menu.clone());
                                 cx.notify();
@@ -946,8 +969,11 @@ impl Render for Workbench {
                 .absolute()
                 .size_0(),
             )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.open_menu.take().is_some() {
+                    if let Some(previous) = this.focus_before_menu.take() {
+                        previous.focus(window, cx);
+                    }
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -963,7 +989,7 @@ impl Render for Workbench {
             .child(self.render_toolbar(cx))
             .child(dock_area)
             .child(self.render_status_bar(cx))
-            .children(self.render_open_menu(menu_left, cx))
+            .children(self.render_open_menu(menu_left, self.menu_scope, cx))
             .children(self.render_context_menu())
             .when(self.automation_enabled, |element| {
                 element.child(crate::semantics::frame_marker(&self.frame))

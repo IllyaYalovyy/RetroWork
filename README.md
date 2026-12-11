@@ -889,6 +889,40 @@ refused. Your own saves are not reported as changes. Read-only files follow the
 disk too. Watching ends when the tab closes. If the system cannot watch a file,
 Output says so and that file is not monitored.
 
+## Keyboard shortcuts
+
+Open **Tools > Keyboard Shortcuts** with the menu or **Ctrl+Alt+Shift+K**.
+Filter by command name, command ID, or key. The Workbench and Editor columns
+show the binding and whether it came from the defaults or your keymap.
+**Open Keymap File** opens `keymap.toml` beside your user settings file and
+creates it if missing. Save to apply changes immediately. If the keymap is a
+symbolic link, edits to its target also apply. Opening in the editor requires
+a UTF-8 path.
+
+Use one TOML assignment per line with a quoted command ID. Use `workbench`
+for focus outside the source editor and `editor` for focus inside it.
+
+```toml
+workbench."workbench.show-settings" = "ctrl-alt-shift-y"
+editor."workbench.show-settings" = false
+```
+
+A key replaces the command's bindings in that context. Use `false` to remove
+them. The last valid assignment for a command and context wins. The view
+shows invalid lines with their file and line number, and conflicting keys
+with the names of the commands. Menus show the binding for the context in
+which they were opened. Deleting the file restores the NetBeans-style
+defaults.
+
+The keymap is user-wide and limited to 64 KiB. It accepts one keystroke per
+binding, using Ctrl or Alt with a key, or a function key spelled `f1` through
+`f12`. Widget shortcuts and context-menu opener keys are outside the command
+keymap.
+Commands that require arguments use their contributed default arguments when
+there is a single set. Supply arguments explicitly with
+`{ key = "ctrl-alt-shift-y", args = { name = "example" } }` when the command
+has no single default set.
+
 ## Check
 
 | Command | What it runs |
