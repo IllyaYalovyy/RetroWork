@@ -1812,22 +1812,13 @@ impl App<'_> {
     /// The GPU adapter the application's window reports, as one line, or
     /// `unknown: <reason>` when it reports none.
     pub fn renderer(&mut self) -> String {
-        match self.automation.request(&Request::Renderer) {
-            Ok(Response::Renderer {
-                renderer: Some(info),
-            }) => format!(
-                "{} ({}, {}){}",
-                info.device,
-                info.driver,
-                info.driver_info,
-                if info.software { ", software" } else { "" }
-            ),
-            Ok(Response::Renderer { renderer: None }) => {
-                "unknown: the renderer reported no adapter".to_owned()
-            }
-            Ok(other) => format!("unknown: unexpected answer {other:?}"),
-            Err(error) => format!("unknown: {error}"),
-        }
+        self.require_renderer()
+            .unwrap_or_else(|error| format!("unknown: {error}"))
+    }
+
+    /// Returns the window's GPU adapter or fails if it cannot be identified.
+    pub fn require_renderer(&mut self) -> Outcome<String> {
+        renderer_description(self.automation.request(&Request::Renderer)?)
     }
 
     /// Ids of every control the application's modules contributed.
@@ -1836,6 +1827,22 @@ impl App<'_> {
             Response::Inventory { controls } => Ok(controls),
             other => Err(format!("unexpected automation answer: {other:?}")),
         }
+    }
+}
+
+fn renderer_description(response: Response) -> Outcome<String> {
+    match response {
+        Response::Renderer {
+            renderer: Some(info),
+        } if !info.device.trim().is_empty() => Ok(format!(
+            "{} ({}, {}){}",
+            info.device,
+            info.driver,
+            info.driver_info,
+            if info.software { ", software" } else { "" }
+        )),
+        Response::Renderer { .. } => Err("the renderer reported no adapter".into()),
+        other => Err(format!("unexpected answer {other:?}")),
     }
 }
 
@@ -1902,9 +1909,30 @@ pub fn recovered_texts(state: &Path) -> Outcome<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{location_entry_has_focus, location_entry_has_text};
+    use retrowork_workbench::automation::RendererInfo;
+
+    use super::{
+        Response, location_entry_has_focus, location_entry_has_text, renderer_description,
+    };
 
     const WIDTH: u16 = 120;
+
+    #[test]
+    fn renderer_description_requires_an_identified_adapter() {
+        assert!(renderer_description(Response::Renderer { renderer: None }).is_err());
+        let response = Response::Renderer {
+            renderer: Some(RendererInfo {
+                device: "llvmpipe".into(),
+                driver: "mesa".into(),
+                driver_info: "test".into(),
+                software: true,
+            }),
+        };
+        assert_eq!(
+            renderer_description(response).unwrap(),
+            "llvmpipe (mesa, test), software"
+        );
+    }
 
     /// A grey chooser whose row 8 is painted with `ring`, when given.
     fn capture(ring: Option<[u8; 3]>) -> Vec<u8> {

@@ -1547,6 +1547,7 @@ fn analysis_takes_features_target_and_environment_from_the_build_configuration()
     let defaults = retrowork_rust::analysis_options(None);
     assert_eq!(defaults["cargo"]["features"], json!([]));
     assert_eq!(defaults["cargo"]["target"], Value::Null);
+    assert_eq!(defaults["cachePriming"]["enable"], false);
     let unreadable = configuration(json!({ "unknown": 1 }));
     assert_eq!(
         retrowork_rust::analysis_options(Some(&unreadable))["cargo"]["features"],

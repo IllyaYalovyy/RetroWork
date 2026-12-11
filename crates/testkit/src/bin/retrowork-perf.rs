@@ -12,6 +12,7 @@
 //!   out-of-process plugin protocol, cold and warm;
 //! - discovering a generated 40-package Cargo workspace, without and with
 //!   the window, and streaming 100,000 lines of tool output.
+//! - typing and explicit Rust completion during indexing and after warm-up.
 //!
 //! Window timings end when the automation socket reports the expected state
 //! in the elements registered while a frame was prepared (layout and
@@ -55,6 +56,9 @@ use retrowork_testkit::{
 use retrowork_workbench::semantics::UiSnapshot;
 use serde::Serialize;
 use serde_json::{Value, json};
+
+#[path = "retrowork-perf/rust_editor.rs"]
+mod rust_editor;
 
 const USAGE: &str = "\
 Measures an optimized build of RetroWork against the budgets in perf/budgets.toml.
@@ -239,6 +243,8 @@ fn run(budgets_path: &Path, artifacts: &Path, samples: &Path) -> Outcome<bool> {
     measure_processing(&log, &mut metrics);
     println!("  measuring project discovery and tool output");
     measure_projects(&projects.join(LARGE_WORKSPACE), &mut metrics)?;
+    println!("  measuring Rust editor input and completion");
+    let rust_editor = rust_editor::measure(&server, &setup, &artifacts, &mut metrics)?;
     println!("  measuring platform and plugin overhead");
     measure_platform_and_plugins(&packages, &plugin, &log, &mut metrics)?;
     println!("  measuring the deliberately slow plugin");
@@ -282,6 +288,7 @@ fn run(budgets_path: &Path, artifacts: &Path, samples: &Path) -> Outcome<bool> {
             "large_log_bytes": log.len(),
             "plugin_exported_records": PLUGIN_EXPORTED_RECORDS,
             "build_profile": "release",
+            "rust_editor": rust_editor,
         }),
         verdicts,
         negative_control: NegativeControl {
@@ -383,11 +390,21 @@ fn timed(
     input: impl FnOnce(&mut App<'_>) -> Outcome,
     condition: impl Fn(&UiSnapshot) -> bool,
 ) -> Outcome<f64> {
+    timed_frame(app, input, condition).map(|(elapsed, _)| elapsed)
+}
+
+/// Returns the first matching frame along with its observed latency.
+fn timed_frame(
+    app: &mut App<'_>,
+    input: impl FnOnce(&mut App<'_>) -> Outcome,
+    condition: impl Fn(&UiSnapshot) -> bool,
+) -> Outcome<(f64, UiSnapshot)> {
     let started = Instant::now();
     input(app)?;
     loop {
-        if condition(&app.snapshot()?) {
-            return Ok(millis(started.elapsed()));
+        let snapshot = app.snapshot()?;
+        if condition(&snapshot) {
+            return Ok((millis(started.elapsed()), snapshot));
         }
         if started.elapsed() > GIVE_UP {
             return Err(format!("no response within {GIVE_UP:?}"));
@@ -398,14 +415,26 @@ fn timed(
 
 /// Waits without timing, for preconditions.
 fn settle(app: &mut App<'_>, what: &str, condition: impl Fn(&UiSnapshot) -> bool) -> Outcome {
+    settle_frame(app, what, condition).map(drop)
+}
+
+/// Returns the frame that establishes an untimed precondition.
+fn settle_frame(
+    app: &mut App<'_>,
+    what: &str,
+    condition: impl Fn(&UiSnapshot) -> bool,
+) -> Outcome<UiSnapshot> {
     let started = Instant::now();
-    while !condition(&app.snapshot()?) {
+    loop {
+        let snapshot = app.snapshot()?;
+        if condition(&snapshot) {
+            return Ok(snapshot);
+        }
         if started.elapsed() > GIVE_UP {
             return Err(format!("timed out waiting for {what}"));
         }
         thread::sleep(Duration::from_millis(5));
     }
-    Ok(())
 }
 
 fn center(app: &mut App<'_>, id: &str) -> Outcome<(f32, f32)> {

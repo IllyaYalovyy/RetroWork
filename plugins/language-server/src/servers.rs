@@ -1843,6 +1843,8 @@ impl LanguageServers {
                     );
                 }
                 Event::Progress(params) => {
+                    let lsp_types::ProgressParamsValue::WorkDone(progress) = &params.value;
+                    let transition = !matches!(progress, lsp_types::WorkDoneProgress::Report(_));
                     let was_active = server.progress.is_active();
                     let text = server.progress.update(params);
                     let active = server.progress.is_active();
@@ -1851,6 +1853,12 @@ impl LanguageServers {
                         server.analysis_cycle += 1;
                     }
                     server.record(&text);
+                    if transition {
+                        cx.shell.trace_mut().record(
+                            "language-server.progress",
+                            format!("{}: {text}", server.label()),
+                        );
+                    }
                     if server.state == ServerState::Ready && active {
                         server.note_work();
                     }

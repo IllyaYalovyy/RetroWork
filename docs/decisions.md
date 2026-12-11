@@ -1433,3 +1433,16 @@ through the existing Language Servers client. The server already owns the
 Cargo configuration, unsaved text and procedural macro policy. A separate
 Cargo expansion command would use a build and its project-code permissions.
 Reuse the editor's read-only Tree-sitter rendering for the output.
+## Rust editor performance workload
+
+Reuse rust-analyzer's cache priming and standard LSP work-done notifications
+to identify the indexing interval. The Rust plugin keeps cache priming off by
+default and the runner enables it in its isolated user settings. The client
+already specifies this option in initialization, which takes precedence over
+rust-analyzer's own user configuration.
+[rust-analyzer configuration](https://rust-analyzer.github.io/book/configuration.html)
+
+Reuse the native XTEST driver, prepared-frame automation and performance
+budget code. The fixture extends the generated Cargo workspace with Rust
+modules and a local dependency to exercise a cross-crate completion.
+

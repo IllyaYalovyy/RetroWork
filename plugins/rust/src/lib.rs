@@ -33,7 +33,8 @@ use retrowork_cargo::{CargoSettings, Toolchain, locate_workspace, workspace_root
 use retrowork_editor::{ClosingPair, SourceLanguage, SourceLanguages};
 use retrowork_language_server::{LanguageServers, ResolvedWorkspace, ServerSpec};
 use retrowork_platform::{
-    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, task::ProcessSpec,
+    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, SettingDefinition,
+    task::ProcessSpec,
 };
 use retrowork_projects::{BuildConfiguration, ProjectWorkspace};
 use save_checks::SaveChecks;
@@ -69,10 +70,14 @@ const fn pair(open: &'static str, close: &'static str) -> ClosingPair {
 /// features, target triple and environment. Without a configuration, or
 /// with unreadable Cargo settings, Cargo's defaults apply.
 pub fn analysis_options(configuration: Option<&BuildConfiguration>) -> Value {
-    options(configuration, Policy::default())
+    options(configuration, Policy::default(), false)
 }
 
-fn options(configuration: Option<&BuildConfiguration>, policy: Policy) -> Value {
+fn options(
+    configuration: Option<&BuildConfiguration>,
+    policy: Policy,
+    prime_caches: bool,
+) -> Value {
     let settings = configuration
         .and_then(|configuration| CargoSettings::of(configuration).ok())
         .unwrap_or_default();
@@ -95,7 +100,7 @@ fn options(configuration: Option<&BuildConfiguration>, policy: Policy) -> Value 
         "rustfmt": { "rangeFormatting": { "enable": true } },
         "files": { "watcher": "server" },
         "checkOnSave": false,
-        "cachePriming": { "enable": false },
+        "cachePriming": { "enable": prime_caches },
     })
 }
 
@@ -232,6 +237,14 @@ impl Module for RustModule {
         cx.manage(checks.clone());
         cx.observe_documents(checks.clone());
         let projects = Rc::downgrade(&workspace);
+        let prime_caches = cx.setting(
+            SettingDefinition::new(
+                "rust.prime-analysis-caches",
+                false,
+                "Index the workspace in the background after rust-analyzer starts.",
+            )
+            .user_only(),
+        )?;
         let mut analyzer = server(move |root| {
             let Some(projects) = projects.upgrade() else {
                 return analysis_options(None);
@@ -239,6 +252,7 @@ impl Module for RustModule {
             options(
                 projects.build_configuration_for_root(root).as_ref(),
                 Policy::at(&projects, root),
+                prime_caches.get(),
             )
         });
         let projects = Rc::downgrade(&workspace);

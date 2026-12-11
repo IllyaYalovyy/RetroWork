@@ -1,6 +1,6 @@
 # Quality gates
 
-Performance testing is suspended until exclusive host access is available. `bash scripts/check.sh` runs all other gates; `cargo run --release -p retrowork-testkit --bin retrowork-perf` remains available for explicitly requested exclusive-host runs with unchanged budgets.
+Performance testing is suspended until exclusive host access is available. `bash scripts/check.sh` runs the other gates. The manual runner preserves the existing budgets.
 
 `bash scripts/check.sh` runs every gate in order and stops at the first failure. There
 is no CI; the gate is run locally. A missing tool, display or driver fails
@@ -92,6 +92,8 @@ average and the workload parameters.
 | `project_discovery_40_units` | `cargo metadata` of a generated 40-package workspace and parsing it, no window |
 | `project_open_to_tree` | XTEST Enter in the project field until a prepared frame shows all 40 packages |
 | `task_output_100k_lines` | the task runner streaming 100,000 lines through the Cargo provider's interpretation, no window |
+| `rust_typing_indexing`, `rust_typing_warm` | XTEST `w` until the Rust editor reports the exact changed source line and caret column |
+| `rust_completion_indexing`, `rust_completion_warm` | XTEST Ctrl+Space until the selected Assistance view reports a visible `retrowork_perf_answer` candidate from a sibling crate |
 
 **What the window timings mean.** Each starts when the X input is sent and
 ends when the automation socket, polled every millisecond, reports the
@@ -102,14 +104,12 @@ interval and at least one observation round trip, and they exclude painting,
 GPU work and presentation. They are neither the latency a user sees nor a
 bound on it.
 
-**What the budgets are.** Coarse regression baselines for this machine, not
-product latency or startup targets. Budgets live in `perf/budgets.toml`,
-each with the measurements it was derived from. They were set from three
-runs on a shared laptop (load average 7.5 to 17 on 8 CPUs) at about 1.5 to 2
-times the worst observed value, so they catch regressions of that size, not
-small ones. The runner never edits budgets; change one only by hand with new
-evidence in its `basis`. Product targets need presentation-level
-measurement, which this gate does not have.
+**What the budgets are.** Each budget in `perf/budgets.toml` records its
+basis. The original regression limits are about 1.5 to 2 times the worst
+value from three runs on a shared laptop (load average 7.5 to 17 on 8 CPUs).
+The Rust editor limits are predeclared acceptance ceilings. Update budgets
+by hand with new evidence in the `basis` field. Product latency and startup
+targets need presentation-level measurement.
 
 The negative control measures a process plugin that sleeps 300 ms before
 every reply against the `plugin_round_trip` budget; the gate fails unless it
@@ -120,6 +120,51 @@ The project metrics were added with the Cargo workflow from three runs on
 2026-11-18 (load average 26.5, 9.2 and 7.3); the earlier budgets were not
 changed. Real Cargo builds are not timed: their cost belongs to Cargo and
 the fixture, not to RetroWork.
+
+### Rust editor measurements
+
+Run these commands only for an explicitly authorized exclusive-host run. Use
+the native UI prerequisites from [Testing](testing.md) and an installed
+Cargo toolchain with rust-analyzer and Rust standard library sources.
+
+```bash
+cargo build --release --locked -p retrowork-demo -p retrowork-plugin-sample
+cargo run --release --locked -p retrowork-testkit --bin retrowork-perf
+```
+
+The Rust fixture has 40 packages and 2,040 Rust files. Each package has 48
+generated modules and the completion probe uses one local path dependency.
+The report includes the measured fixture byte count, workspace Cargo, rustc
+and rust-analyzer versions, and the renderer for the Rust window. It also
+records host load, CPU count, memory, kernel, display and build profile.
+The Rust workload requires the resolved analyzer's standard library sources
+and an identified window adapter before collecting samples.
+
+The fixture enables rust-analyzer cache priming for its test instance. For
+each action, the runner discards the first cycle and records ten cycles.
+Every cycle restarts rust-analyzer with the open probe and waits for its
+reported `Indexing` phase. Each restart gets a single measured input while
+indexing. The status and the ordered work-done and input events must prove
+that indexing was active at dispatch. It may finish before the result frame.
+The new process resets analyzer caches and uses the host's existing disk caches.
+
+After indexing, the runner restores the probe by undoing typing or hiding
+Assistance and refocusing the original prefix. One warm-up action on that
+same server is discarded before the warm measurement. Each warm dispatch
+requires 250 ms of reported readiness without a work-done transition and
+the result frame must still report readiness. A missing phase, key event,
+expected result or sample fails the run. The first recorded sample for each
+metric saves its exact semantic frames and ordered events alongside a
+screenshot taken after the endpoint in `target/perf/rust-editor`.
+
+The four Rust limits are acceptance ceilings chosen before the exclusive-host
+run. Typing uses the existing keyboard response envelope with a larger
+outlier allowance during indexing. Completion adds time for cross-crate
+analysis and rendering the Assistance view, with extra headroom during
+indexing. Compare the indexing and warm distributions in
+`target/perf/report.json` and inspect the recorded phases and rendering
+conditions when explaining a slow sample. The numbers include observation
+overhead and stop at the prepared frame.
 
 Not measured yet: presented-frame latency, frame times while scrolling,
 Build Output while a tool floods it in the window, rendering cost on a

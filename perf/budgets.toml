@@ -104,3 +104,24 @@ limits = { p50 = 800, p90 = 1000 }
 unit = "milliseconds"
 basis = "task runner streaming 100,000 lines from seq through the Cargo provider's interpretation, no window; p50 477/657/1272, p90 521/729/1758"
 limits = { p50 = 2000, p90 = 3000 }
+
+# Acceptance ceilings set before any exclusive-host measurements.
+[metric.rust_typing_indexing]
+unit = "milliseconds"
+basis = "One local edit should stay within the existing keyboard response envelope even with rust-analyzer indexing in another process."
+limits = { p50 = 100, p90 = 200, max = 350 }
+
+[metric.rust_typing_warm]
+unit = "milliseconds"
+basis = "A local edit without indexing uses the existing keyboard response envelope, with an outlier ceiling below a quarter second."
+limits = { p50 = 100, p90 = 200, max = 240 }
+
+[metric.rust_completion_indexing]
+unit = "milliseconds"
+basis = "One cross-crate lookup and dock render share resources with indexing. A half-second tail allows contention while catching multi-second stalls."
+limits = { p50 = 250, p90 = 500, max = 1000 }
+
+[metric.rust_completion_warm]
+unit = "milliseconds"
+basis = "A repeated cross-crate lookup adds one language-server round trip and a dock render to the existing key response path."
+limits = { p50 = 150, p90 = 300, max = 500 }

@@ -5612,6 +5612,13 @@ fn progress_names_the_project_and_empty_answers_during_work_are_incomplete() {
         "the server reported completion",
         |platform| status(platform).as_deref() == Some("project: Analysis ready"),
     );
+    let trace = platform.shell().trace().since(0);
+    let transitions: Vec<_> = trace
+        .iter()
+        .filter(|event| event.kind == "language-server.progress")
+        .map(|event| event.detail.rsplit_once(": Progress ").unwrap().1)
+        .collect();
+    assert_eq!(transitions, ["began: Indexing", "ended: Indexing"]);
     execute(&mut platform, COMMAND_DEFINITION);
     settle(&mut platform, "a complete empty answer", |platform| {
         platform.shell().status().starts_with("No definition")
