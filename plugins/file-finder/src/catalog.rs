@@ -451,13 +451,6 @@ impl Tree {
         }
     }
 
-    fn is_generated(&self, relative: &Path) -> bool {
-        self.project
-            .generated
-            .iter()
-            .any(|path| relative.starts_with(path))
-    }
-
     /// The files at or under `relative`.
     fn below<'a>(&'a self, relative: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
         self.files
@@ -505,7 +498,7 @@ fn admit(
 
 /// Offers one file to the matcher unless it is generated and generated files are hidden.
 fn inject(injector: &Injector<Candidate>, include_generated: bool, tree: &Tree, relative: &Path) {
-    let generated = tree.is_generated(relative);
+    let generated = tree.project.is_generated(relative);
     if generated && !include_generated {
         return;
     }

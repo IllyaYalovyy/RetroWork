@@ -56,6 +56,14 @@ closed may require a new measurement.
 
 ## Current behavior
 
+- Projects, Git Changes, project text search results and Find File show
+  built-in icons next to row labels. A line at the left edge marks the active
+  project even when a child row is selected. Health warnings stay in the
+  label, and Git status remains visible when a path is shortened. Changed
+  and deleted files keep their generated-source icon under configured roots.
+  Inclusion in search and Find File still follows those views' settings.
+  Unrecognized kinds use a generic icon. There is one icon for ordinary
+  files across extensions.
 - Projects labels modified, added, deleted, untracked, conflicted and ignored
   paths. Deleted paths appear under the project root. The active project's
   branch or detached commit appears in the status bar. View > Git Changes

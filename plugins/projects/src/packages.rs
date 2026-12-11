@@ -20,6 +20,8 @@ pub(super) fn units(project: &Project, collapsed: &BTreeSet<String>) -> Vec<Tree
         .iter()
         .map(|unit| {
             let mut children = unit.targets.iter().map(|target| TreeNode {
+                status: None,
+                kind: Some(RowKind::Target),
                 id: target_node(&unit.id, target),
                 label: format!("{} {}", target.kind.label(), target.name),
                 is_folder: false,
@@ -77,7 +79,11 @@ pub(super) fn units(project: &Project, collapsed: &BTreeSet<String>) -> Vec<Tree
             } else {
                 rows.extend(children);
             }
-            folder(unit_node(&unit.id), label, true, rows)
+            TreeNode {
+                status: None,
+                kind: Some(RowKind::Package),
+                ..folder(unit_node(&unit.id), label, true, rows)
+            }
         })
         .collect()
 }
@@ -96,6 +102,8 @@ fn group_name(kind: &TargetKind) -> &str {
 
 fn folder(id: String, label: String, expanded: bool, children: Vec<TreeNode>) -> TreeNode {
     TreeNode {
+        status: None,
+        kind: Some(RowKind::Folder),
         id,
         label,
         is_folder: true,
@@ -181,6 +189,8 @@ impl<'a> Rows<'a, '_> {
                 ancestors.pop();
             }
             rows.push(TreeNode {
+                status: None,
+                kind: Some(RowKind::Package),
                 id,
                 label,
                 is_folder: next.is_some(),
@@ -194,6 +204,8 @@ impl<'a> Rows<'a, '_> {
 
 fn link(id: String, label: &str) -> TreeNode {
     TreeNode {
+        status: None,
+        kind: None,
         id,
         label: label.into(),
         is_folder: false,

@@ -18,8 +18,8 @@ use retrowork_language_server::{
     SourceReader, SourceSnapshots, WorkspaceAnalysis, document_symbol_page, file_uri, path_of,
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, DocumentObserver, ModuleResource, Shell, ShutdownWorker,
-    TreeNode,
+    ActivationContext, ActivationError, DocumentObserver, ModuleResource, RowKind, Shell,
+    ShutdownWorker, TreeNode,
 };
 use retrowork_projects::{
     BuildConfiguration, ProjectWorkspace, SourceLink, SourceTreeTarget, TargetSourceTree,
@@ -409,6 +409,8 @@ pub(super) fn contribute(
 fn message(label: &str) -> Rc<TargetSourceTree> {
     Rc::new(TargetSourceTree {
         rows: vec![TreeNode {
+            status: None,
+            kind: None,
             id: "status".into(),
             label: label.into(),
             is_folder: false,
@@ -964,6 +966,8 @@ impl Job {
                 let mut children = self.rows(Some(index), &id, links, targets);
                 if let Some(reason) = &node.context_error {
                     children.push(TreeNode {
+                        status: None,
+                        kind: None,
                         id: format!("{id}/status"),
                         label: format!("Analysis unavailable: {reason}"),
                         is_folder: false,
@@ -972,6 +976,8 @@ impl Job {
                     });
                 }
                 TreeNode {
+                    status: None,
+                    kind: Some(RowKind::Module),
                     is_folder: !children.is_empty(),
                     children,
                     id,
@@ -1034,6 +1040,8 @@ impl Links<'_> {
             }),
         );
         TreeNode {
+            status: None,
+            kind: None,
             id: id.into(),
             label: label.into(),
             is_folder: false,

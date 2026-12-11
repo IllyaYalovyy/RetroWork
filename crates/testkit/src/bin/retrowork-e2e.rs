@@ -803,6 +803,25 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
+        scenarios::PROJECT_ROW_ICONS => {
+            let workspace = directory.join("fixtures/module-tree");
+            let alpha = directory.join("fixtures/finder-alpha");
+            let git = directory.join("git-project");
+            scenarios::seed_row_icons_git(&git)?;
+            let unhealthy = directory.join("unhealthy-project");
+            io(
+                fs::create_dir_all(unhealthy.join(".retrowork")),
+                "create project fixture",
+            )?;
+            io(
+                fs::write(unhealthy.join(".retrowork/project.toml"), "[invalid"),
+                "write invalid project configuration",
+            )?;
+            let open = serde_json::json!([
+                { "root": workspace }, { "root": alpha }, { "root": git }, { "root": unhealthy },
+            ]);
+            (workspace, open)
+        }
         scenarios::GIT_SYNC => {
             scenarios::seed_git_sync(directory)?;
             let workspace = directory.join("sync-project");
@@ -890,6 +909,11 @@ fn launch_shared_app<'a>(
     if scenario == scenarios::DEBUG_RUST {
         let mut layout = retrowork_platform::DockLayout::default();
         layout.bottom.size = 320.;
+        saved["layout"] = serde_json::to_value(layout).map_err(|error| error.to_string())?;
+    }
+    if scenario == scenarios::PROJECT_ROW_ICONS {
+        let mut layout = retrowork_platform::DockLayout::default();
+        layout.left.size = 330.;
         saved["layout"] = serde_json::to_value(layout).map_err(|error| error.to_string())?;
     }
     io(
@@ -2773,6 +2797,11 @@ fn run_negative_controls(
             scenarios::GIT_REVIEW,
         ),
         (
+            scenarios::DROPPED_ROW_ICONS,
+            Fault::DropKeyboard,
+            scenarios::PROJECT_ROW_ICONS,
+        ),
+        (
             scenarios::DROPPED_GIT_COMMIT,
             Fault::DropPointer,
             scenarios::GIT_REVIEW,
@@ -3016,6 +3045,7 @@ fn run_negative_controls(
                         (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_CHANGES => {
                             scenarios::open_git_changes(&mut ui)
                         }
+                        (scenarios::PROJECT_ROW_ICONS, _) => scenarios::open_git_changes(&mut ui),
                         (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_COMMIT => {
                             scenarios::click_git_commit(&mut ui)
                         }
@@ -3130,7 +3160,7 @@ fn run_negative_controls(
                         scenarios::DROPPED_CARGO_CREATION => {
                             "trace has no `ui.activate view.cargo.new-project.input.binary`"
                         }
-                        scenarios::DROPPED_GIT_CHANGES => {
+                        scenarios::DROPPED_GIT_CHANGES | scenarios::DROPPED_ROW_ICONS => {
                             "trace has no `ui.activate key.ctrl-alt-g`"
                         }
                         scenarios::DROPPED_GIT_COMMIT => {

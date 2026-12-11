@@ -532,6 +532,13 @@ fn ignore_rules_and_generated_policy_decide_what_is_listed() {
         .position(|r| r.cells[0].ends_with("model.rs"))
         .unwrap();
     assert_eq!(shown.rows[model].cells[2], "Generated");
+    assert_eq!(
+        shown.rows[model].kind,
+        Some(retrowork_platform::RowKind::GeneratedSource)
+    );
+    assert!(shown.rows.iter().any(|row| {
+        row.cells[0] == "src/main.rs" && row.kind == Some(retrowork_platform::RowKind::File)
+    }));
     assert_eq!(shown.rows[model].tone, retrowork_platform::Tone::Muted);
     command(&mut platform, "finder.generated").unwrap();
     until(&mut platform, document, |t| t.rows.len() == 2);

@@ -271,7 +271,12 @@ impl Git {
     }
 
     /// Labels visible paths and lists tracked deletions after their disk rows disappear.
-    pub(crate) fn decorate(&self, project: &Path, nodes: &mut Vec<TreeNode>) {
+    pub(crate) fn decorate(
+        &self,
+        project: &Path,
+        generated: &[PathBuf],
+        nodes: &mut Vec<TreeNode>,
+    ) {
         let repos = self.repositories.borrow();
         let Some((root, status)) = repos.worktree_for_project(project) else {
             return;
@@ -297,7 +302,7 @@ impl Git {
                         })
                     });
                 if let Some(kind) = kind {
-                    node.label.push_str(&format!(" [{}]", kind.label()));
+                    node.status = Some(format!("[{}]", kind.label()));
                 }
             }
             for child in &mut node.children {
@@ -312,8 +317,10 @@ impl Git {
                 || (file.staged == Some(Kind::Deleted) && file.unstaged.is_none());
             let path = relative.strip_prefix(prefix).ok()?;
             deleted.then(|| TreeNode {
+                status: Some("[Deleted]".into()),
+                kind: Some(navigation::file_kind(generated, path)),
                 id: format!("{DELETED}{}", navigation::file_id(path)),
-                label: format!("{} [Deleted]", path.display()),
+                label: path.display().to_string(),
                 is_folder: false,
                 expanded: false,
                 children: Vec::new(),
@@ -600,7 +607,10 @@ impl ViewProvider for Git {
     fn content(&self, shell: &Shell) -> ViewContent {
         let repos = self.repositories.borrow();
         let selection = self.selection.borrow();
-        let folder = |id: String, label: String, children| TreeNode {
+        let projects = self.workspace.open_projects();
+        let folder = |kind, id: String, label: String, children| TreeNode {
+            status: None,
+            kind: Some(kind),
             expanded: !selection.collapsed.contains(&id),
             id,
             label,
@@ -612,23 +622,30 @@ impl ViewProvider for Git {
             let key = navigation::file_id(root);
             let (label, children) = match status {
                 Ok(status) => {
+                    let generated: Vec<_> = projects
+                        .iter()
+                        .filter_map(|project| {
+                            let (worktree, _) = repos.worktree_for_project(&project.root)?;
+                            let prefix = project.root.strip_prefix(root).ok()?;
+                            (worktree == root).then_some((project, prefix))
+                        })
+                        .flat_map(|(project, prefix)| {
+                            project.generated.iter().map(|path| prefix.join(path))
+                        })
+                        .collect();
                     let group = |title: &str, staged: bool| {
                         let mut children = changed_files(status, staged)
                             .map(|(relative, kind)| TreeNode {
+                                status: Some(format!("[{}]", kind.label())),
+                                kind: Some(navigation::file_kind(&generated, relative)),
                                 id: change_row_id(title, &key, relative),
                                 label: status.files[relative]
                                     .renamed_from
                                     .as_ref()
                                     .filter(|_| kind == Kind::Renamed)
                                     .map_or_else(
-                                        || format!("{} [{}]", relative.display(), kind.label()),
-                                        |old| {
-                                            format!(
-                                                "{} → {} [Renamed]",
-                                                old.display(),
-                                                relative.display()
-                                            )
-                                        },
+                                        || relative.display().to_string(),
+                                        |old| format!("{} → {}", old.display(), relative.display()),
                                     ),
                                 is_folder: false,
                                 expanded: false,
@@ -642,7 +659,7 @@ impl ViewProvider for Git {
                         } else {
                             title.into()
                         };
-                        folder(format!("{title}:{key}"), label, children)
+                        folder(RowKind::Folder, format!("{title}:{key}"), label, children)
                     };
                     let suffix = if status.limited {
                         " (status limit reached)"
@@ -656,11 +673,17 @@ impl ViewProvider for Git {
                 }
                 Err(error) => (format!("{} · Git: {error}", root.display()), Vec::new()),
             };
-            roots.push(folder(format!("repo:{key}"), label, children));
+            roots.push(folder(
+                RowKind::Repository,
+                format!("repo:{key}"),
+                label,
+                children,
+            ));
         }
         for (project, result) in &repos.projects {
             if let Err(error) = result {
                 roots.push(folder(
+                    RowKind::Repository,
                     format!("error:{}", navigation::file_id(project)),
                     format!("{} · Git: {error}", project.display()),
                     Vec::new(),
@@ -807,7 +830,7 @@ mod tests {
         staged
             .children
             .iter()
-            .find(|row| row.label.starts_with(&format!("{} [", file.display())))
+            .find(|row| row.label == file.to_string_lossy())
             .unwrap()
             .id
             .clone()
@@ -882,6 +905,65 @@ mod tests {
                 ViewEvent::TreeSelect(change_row_id(group, &navigation::file_id(root), path)),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn nested_project_keeps_the_generated_kind_after_git_reports_deletion() {
+        use config::{Group, LogicalRoot, ProjectConfig};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("nested");
+        let relative = "generated/model.rs";
+        let path = project.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        ProjectConfig::new(
+            "nested".into(),
+            "projects.files".into(),
+            vec![LogicalRoot {
+                group: Group::Generated,
+                path: "generated".into(),
+            }],
+        )
+        .create(&project)
+        .unwrap();
+        fs::write(&path, "baseline\n").unwrap();
+        init(&root);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "Track generated source"]);
+
+        let mut platform = platform();
+        platform
+            .execute(
+                &CommandId::literal(COMMAND_OPEN),
+                Some(&serde_json::json!({ "directory": project })),
+            )
+            .unwrap();
+        let service = platform.services().get::<Git>().unwrap();
+        await_git(&mut platform, |_| service.workspace.project().is_some());
+
+        let change = |platform: &Platform, view, label: &str, status: &str| {
+            let ViewContent::Tree(tree) = platform.view_content(&ViewId::literal(view)).unwrap()
+            else {
+                panic!("expected a tree")
+            };
+            assert!(tree.visible().iter().any(|(_, row)| {
+                row.label == label
+                    && row.status.as_deref() == Some(status)
+                    && row.kind == Some(RowKind::GeneratedSource)
+            }));
+        };
+
+        fs::write(&path, "changed\n").unwrap();
+        *service.repositories.borrow_mut() =
+            Arc::new(Repositories::read(std::slice::from_ref(&project)));
+        change(&platform, VIEW, "nested/generated/model.rs", "[Modified]");
+
+        fs::remove_file(&path).unwrap();
+        *service.repositories.borrow_mut() = Arc::new(Repositories::read(&[project]));
+        change(&platform, VIEW, "nested/generated/model.rs", "[Deleted]");
+        change(&platform, VIEW_TREE, relative, "[Deleted]");
     }
 
     #[test]
@@ -1692,6 +1774,8 @@ mod tests {
         std::fs::remove_file(&removed).unwrap();
         *git_service.repositories.borrow_mut() = Arc::new(Repositories::read(&projects));
         let leaf = |path: &str| TreeNode {
+            status: None,
+            kind: None,
             id: navigation::file_id(Path::new(path)),
             label: "file.txt".into(),
             is_folder: false,
@@ -1700,19 +1784,20 @@ mod tests {
         };
         let mut outer = vec![leaf("nested/file.txt")];
         let mut inner = vec![leaf("file.txt")];
-        git_service.decorate(&root, &mut outer);
-        git_service.decorate(&nested, &mut inner);
+        git_service.decorate(&root, &[PathBuf::from("nested")], &mut outer);
+        git_service.decorate(&nested, &[], &mut inner);
+        assert_eq!(outer[1].kind, Some(RowKind::GeneratedSource));
         assert_eq!(
             outer
                 .iter()
-                .map(|node| node.label.as_str())
+                .map(TreeNode::display_label)
                 .collect::<Vec<_>>(),
             ["file.txt [Added]", "nested/parent-only.txt [Deleted]"]
         );
         assert_eq!(
             inner
                 .iter()
-                .map(|node| node.label.as_str())
+                .map(TreeNode::display_label)
                 .collect::<Vec<_>>(),
             ["file.txt"]
         );

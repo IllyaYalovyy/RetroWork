@@ -4,14 +4,34 @@ use crate::{
     Workbench,
     semantics::{Control, SharedFrame},
 };
-use gpui::{AnyElement, App, Context, FocusHandle, IntoElement, WeakEntity, Window};
+use gpui::{
+    AnyElement, App, Context, FocusHandle, IntoElement, Styled, WeakEntity, Window,
+    assets::IconName, component::Icon, px,
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, Module, ModuleId, ModuleManifest, NativeModel, NativeValue,
-    Registry, ViewEvent, ViewTarget,
+    Registry, RowKind, ViewEvent, ViewTarget,
 };
 use std::{collections::HashMap, marker::PhantomData, rc::Rc};
 
 pub use crate::workbench::edit_preview::workspace_diff;
+
+/// Draws a row's kind in the label's text color using the bundled icon catalog.
+pub fn row_icon(kind: RowKind) -> Icon {
+    let name = match kind {
+        RowKind::Project { .. } => IconName::Briefcase,
+        RowKind::Package => IconName::Package,
+        RowKind::Target => IconName::Target,
+        RowKind::Module => IconName::Blocks,
+        RowKind::Folder => IconName::Folder,
+        RowKind::GeneratedSource => IconName::Sparkles,
+        RowKind::File => IconName::FileText,
+        RowKind::Repository => IconName::GitBranch,
+        RowKind::Match => IconName::Search,
+        _ => IconName::File,
+    };
+    Icon::new(name).size(px(14.))
+}
 
 /// Module that owns the native renderer registry.
 pub const MODULE_ID: &str = "retrowork.workbench";

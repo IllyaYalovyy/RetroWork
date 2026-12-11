@@ -1283,6 +1283,8 @@ impl ViewProvider for AssistView {
             return ViewContent::EditPreview(preview.edit.preview());
         }
         let leaf = |id: String, label: String| TreeNode {
+            status: None,
+            kind: None,
             id,
             label,
             children: Vec::new(),
@@ -1299,6 +1301,8 @@ impl ViewProvider for AssistView {
             Vec::new()
         } else {
             vec![TreeNode {
+                status: None,
+                kind: None,
                 id: "summary".into(),
                 label: shown.summary.clone(),
                 children: lines.chain(choices).collect(),

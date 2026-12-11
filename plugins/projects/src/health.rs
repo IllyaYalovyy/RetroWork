@@ -187,6 +187,8 @@ impl ViewProvider for HealthView {
             .flat_map(|entry| {
                 [
                     TreeNode {
+                        status: None,
+                        kind: None,
                         id: entry.id.clone(),
                         label: entry.title,
                         is_folder: false,
@@ -194,6 +196,8 @@ impl ViewProvider for HealthView {
                         children: vec![],
                     },
                     TreeNode {
+                        status: None,
+                        kind: None,
                         id: format!("{}/action", entry.id),
                         label: format!("↻ {}", entry.action),
                         is_folder: false,
@@ -211,6 +215,8 @@ impl ViewProvider for HealthView {
                     .iter()
                     .enumerate()
                     .map(|(index, detail)| TreeNode {
+                        status: None,
+                        kind: None,
                         id: format!("discovery-detail-{}-{index}", failure.generation),
                         label: format!("{} · {detail}", failure.name()),
                         is_folder: false,
@@ -233,6 +239,8 @@ impl ViewProvider for HealthView {
                     .into_iter()
                     .enumerate()
                     .map(|(index, detail)| TreeNode {
+                        status: None,
+                        kind: None,
                         id: format!("details-{}-{index}", session.id),
                         label: format!("{} · {detail}", project.name),
                         is_folder: false,

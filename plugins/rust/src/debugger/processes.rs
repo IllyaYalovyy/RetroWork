@@ -97,6 +97,7 @@ impl Processes {
                 .map(|&index| {
                     let entry = &self.all[index];
                     TableRow {
+                        kind: None,
                         cells: vec![entry.name.clone(), entry.pid.to_string()],
                         tone: Tone::Normal,
                     }

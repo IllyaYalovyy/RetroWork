@@ -97,6 +97,7 @@ impl Inspection {
 
 fn row(kind: &str, name: &str, location: String, tone: Tone) -> TableRow {
     TableRow {
+        kind: None,
         cells: vec![kind.into(), bounded(name), location],
         tone,
     }
@@ -251,6 +252,8 @@ impl Values {
 
 pub(super) fn leaf(id: impl Into<String>, label: impl Into<String>) -> TreeNode {
     TreeNode {
+        status: None,
+        kind: None,
         id: id.into(),
         label: label.into(),
         children: Vec::new(),

@@ -3973,6 +3973,8 @@ struct ContextTree(Rc<ContextSelection>);
 impl ViewProvider for ContextTree {
     fn content(&self, _: &Shell) -> ViewContent {
         let leaf = |id: &str| retrowork_platform::TreeNode {
+            status: None,
+            kind: None,
             id: id.into(),
             label: format!("Node {id}"),
             children: Vec::new(),
@@ -4003,6 +4005,7 @@ struct ContextList(Rc<ContextSelection>);
 impl ViewProvider for ContextList {
     fn content(&self, _: &Shell) -> ViewContent {
         let row = |text: &str| retrowork_platform::TableRow {
+            kind: None,
             cells: vec![text.into()],
             tone: Tone::Normal,
         };

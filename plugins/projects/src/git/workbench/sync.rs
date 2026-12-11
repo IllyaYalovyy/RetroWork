@@ -835,6 +835,8 @@ impl ViewProvider for SyncView {
             .by_ref()
             .take(MAX_MATCHES)
             .map(|branch| TreeNode {
+                status: None,
+                kind: None,
                 id: branch.reference.clone(),
                 label: branch.label.clone(),
                 is_folder: false,

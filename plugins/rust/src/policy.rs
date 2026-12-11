@@ -78,6 +78,8 @@ struct PolicyView {
 
 fn leaf(id: &str, label: impl Into<String>) -> TreeNode {
     TreeNode {
+        status: None,
+        kind: None,
         id: id.into(),
         label: label.into(),
         children: Vec::new(),

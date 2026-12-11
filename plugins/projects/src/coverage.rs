@@ -77,6 +77,7 @@ impl Measuring {
                     count: measured,
                 } = file.counts;
                 let mut row = TableRow {
+                    kind: None,
                     cells: vec![
                         file.path
                             .strip_prefix(root)

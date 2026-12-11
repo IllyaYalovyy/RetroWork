@@ -102,6 +102,11 @@ impl Navigation {
                 continue;
             }
             groups.entry(root.group).or_default().push(TreeNode {
+                status: None,
+                kind: Some(path_kind(
+                    is_folder,
+                    under_generated_root(&navigation.generated, &root.path),
+                )),
                 id,
                 label: root.path.display().to_string(),
                 is_folder,
@@ -112,6 +117,8 @@ impl Navigation {
         navigation.roots = groups
             .into_iter()
             .map(|(group, children)| TreeNode {
+                status: None,
+                kind: Some(path_kind(true, group == Group::Generated)),
                 id: format!("group:{}", group.title()),
                 label: group.title().into(),
                 children,
@@ -246,9 +253,21 @@ impl Navigation {
     }
 
     fn install_children(&mut self, id: &str, children: Vec<(TreeNode, PathBuf)>) {
+        let has_generated = !self.generated.is_empty();
+        let generated_parent = has_generated
+            && self
+                .row(id)
+                .is_some_and(|node| node.kind == Some(RowKind::GeneratedSource));
         let nodes: Vec<_> = children
             .into_iter()
-            .map(|(node, path)| {
+            .map(|(mut node, path)| {
+                if generated_parent
+                    || (has_generated
+                        && file_id_path(&node.id)
+                            .is_some_and(|path| under_generated_root(&self.generated, &path)))
+                {
+                    node.kind = Some(RowKind::GeneratedSource);
+                }
                 self.paths.insert(node.id.clone(), path);
                 node
             })
@@ -354,6 +373,8 @@ fn read_children(root: &Path, path: &Path) -> Result<Vec<(TreeNode, PathBuf)>, S
         let path = entry.path();
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
         let node = TreeNode {
+            status: None,
+            kind: Some(path_kind(kind.is_dir(), false)),
             id: file_id(relative),
             label: entry.file_name().to_string_lossy().into(),
             children: vec![],
@@ -364,4 +385,22 @@ fn read_children(root: &Path, path: &Path) -> Result<Vec<(TreeNode, PathBuf)>, S
     }
     children.sort_by(|a, b| (!a.0.is_folder, &a.0.label).cmp(&(!b.0.is_folder, &b.0.label)));
     Ok(children)
+}
+
+fn path_kind(directory: bool, generated: bool) -> RowKind {
+    if generated {
+        RowKind::GeneratedSource
+    } else if directory {
+        RowKind::Folder
+    } else {
+        RowKind::File
+    }
+}
+
+pub(super) fn under_generated_root(roots: &[PathBuf], relative: &Path) -> bool {
+    roots.iter().any(|root| relative.starts_with(root))
+}
+
+pub(super) fn file_kind(roots: &[PathBuf], relative: &Path) -> RowKind {
+    path_kind(false, under_generated_root(roots, relative))
 }

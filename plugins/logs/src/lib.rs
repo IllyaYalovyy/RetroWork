@@ -213,6 +213,7 @@ impl LogDocument {
             .map(|&index| {
                 let record = &state.records[index];
                 TableRow {
+                    kind: None,
                     cells: vec![
                         record.line.to_string(),
                         record.timestamp.clone(),
@@ -377,6 +378,8 @@ impl ViewProvider for SourcesView {
         let roots = groups
             .into_iter()
             .map(|group| TreeNode {
+                status: None,
+                kind: None,
                 id: format!("{GROUP_PREFIX}{group}"),
                 label: group.to_owned(),
                 is_folder: true,
@@ -386,6 +389,8 @@ impl ViewProvider for SourcesView {
                     .iter()
                     .filter(|source| source.group == group)
                     .map(|source| TreeNode {
+                        status: None,
+                        kind: None,
                         id: format!("{SOURCE_PREFIX}{}", source.id),
                         label: source.title.clone(),
                         is_folder: false,

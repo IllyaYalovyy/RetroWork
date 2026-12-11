@@ -47,7 +47,7 @@ pub use everyday::{
 pub use git::{
     DROPPED_GIT_CHANGES, DROPPED_GIT_COMMIT, DROPPED_GIT_REVIEW, GIT_REVIEW, click_git_commit,
     commit_everyday, expect_git_commit_undelivered, git_fixture, next_git_change, open_git_changes,
-    prepare_git_commit, prepare_git_review, review_git_changes, seed_git,
+    prepare_git_commit, prepare_git_review, review_git_changes, seed_git, seed_row_icons_git,
 };
 pub use git_sync::{
     DROPPED_BRANCH_PICKER, GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync,
@@ -99,6 +99,11 @@ pub const DROPPED_FILE_RENAME: &str = "dropped-pointer-confirming-file-rename";
 
 /// Creates Cargo packages through the workbench and system chooser.
 pub const CARGO_CREATION: &str = "create-cargo-projects";
+
+/// Opens icon-bearing rows in Projects, Changes, Find File and Search Results.
+pub const PROJECT_ROW_ICONS: &str = "project-row-icons";
+/// Drops the shortcut leading to the icon-bearing Git Changes rows.
+pub const DROPPED_ROW_ICONS: &str = "dropped-row-icons-changes-shortcut";
 /// Drops the click on Binary after the new project form is filled.
 pub const DROPPED_CARGO_CREATION: &str = "dropped-pointer-choosing-binary";
 const CARGO_CREATION_NAME: &str = "view.cargo.new-project.input";
@@ -134,6 +139,12 @@ pub const DROPPED_ATTACH: &str = "dropped-attach-enter";
 
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: PROJECT_ROW_ICONS,
+        proves: "shows project, package, target, module, folder, generated-source and file icons during pointer navigation and keyboard search; shows the active project, warning and Git marks",
+        run: project_row_icons,
+        native_only: true,
+    },
     Scenario {
         name: KEYBOARD_SHORTCUTS,
         proves: "opens and searches Keyboard Shortcuts, edits the keymap, verifies contextual dispatch, warnings and menu hints, and retries after an unreadable replacement",
@@ -7464,8 +7475,129 @@ fn file_finder_search_and_open(ui: &mut Ui<'_>) -> Outcome {
     search_and_open_files(ui)
 }
 
+fn project_row_icons(ui: &mut Ui<'_>) -> Outcome {
+    expect_restored_projects(
+        ui,
+        "Restored 3 projects; 1 could not be reopened (see Output)",
+    )?;
+    open_git_changes(ui)?;
+    let modified = git::git_row(ui, &format!(":file:{}", git::LONG_GENERATED_FILE))?;
+    expect_label(
+        ui,
+        &modified,
+        &format!("{} [Modified]", git::LONG_GENERATED_FILE),
+    )?;
+    let deleted = git::git_row(ui, &format!(":file:{}", git::REMOVED_GENERATED_FILE))?;
+    expect_label(
+        ui,
+        &deleted,
+        &format!("{} [Deleted]", git::REMOVED_GENERATED_FILE),
+    )?;
+    ui.click(&modified)?;
+    ui.expect_selected(&modified, true)?;
+    ui.checkpoint("changes-icons")?;
+
+    prepare_module_tree(ui)?;
+    expand_module_tree(ui)?;
+    let bin = project_node(BIN_MODULES);
+    reveal_project_item(ui, &bin)?;
+    ui.click(&bin)?;
+    let executable = format!("{bin}/mod/executable:1");
+    reveal_project_item(ui, &executable)?;
+    ui.double_click(&executable)?;
+    expect_module_source(ui, "main.rs", "mod executable {", "Ln 1, Col 5")?;
+    ui.checkpoint("project-and-module-icons")?;
+    let module_project = project_node("project");
+    reveal_project_item(ui, &module_project)?;
+    ui.click(&module_project)?;
+
+    let git_src = "view.projects.tree.node.p3/file:src";
+    reveal_project_item(ui, git_src)?;
+    ui.click(git_src)?;
+    let git_note = format!("{git_src}/note.txt");
+    expect_label(ui, &git_note, "note.txt [Modified]")?;
+    let git_generated = "view.projects.tree.node.p3/file:generated";
+    reveal_project_item(ui, git_generated)?;
+    ui.click(git_generated)?;
+    let modified = format!(
+        "view.projects.tree.node.p3/file:{}",
+        git::LONG_GENERATED_FILE
+    );
+    reveal_project_item(ui, &modified)?;
+    let filename = Path::new(git::LONG_GENERATED_FILE)
+        .file_name()
+        .expect("the generated fixture has a filename")
+        .to_string_lossy();
+    expect_label(ui, &modified, &format!("{filename} [Modified]"))?;
+    let deleted = format!(
+        "view.projects.tree.node.p3/git-deleted:file:{}",
+        git::REMOVED_GENERATED_FILE
+    );
+    reveal_project_item(ui, &deleted)?;
+    expect_label(
+        ui,
+        &deleted,
+        &format!("{} [Deleted]", git::REMOVED_GENERATED_FILE),
+    )?;
+    let generated = "view.projects.tree.node.p2/file:generated";
+    reveal_project_item(ui, generated)?;
+    ui.click(generated)?;
+    ui.expect_text(generated, "expanded")?;
+    let schema = format!("{generated}/schema.rs");
+    reveal_project_item(ui, &schema)?;
+    let warning = ui.wait_for("a project with failed discovery", |snapshot| {
+        snapshot
+            .with_prefix("view.projects.tree.node.discovery-")
+            .iter()
+            .any(|row| row.label.starts_with("⚠ unhealthy-project"))
+    })?;
+    let warning = &warning.with_prefix("view.projects.tree.node.discovery-")[0].id;
+    reveal_project_item(ui, warning)?;
+    ui.checkpoint("active-project-and-warning")?;
+
+    ui.press("ctrl-p")?;
+    ui.expect_focused("doc.filter")?;
+    find_files(ui, "reader alpha", 1)?;
+    ui.checkpoint("finder-file-icon")?;
+    find_files(ui, "schema", 0)?;
+    ui.press("ctrl-shift-g")?;
+    ui.expect_text_contains("doc.row.0", "Generated")?;
+    ui.checkpoint("finder-generated-icon")?;
+    ui.click("doc.row.0")?;
+    ui.expect_selected("doc.row.0", true)?;
+    ui.click("doc.filter")?;
+    ui.expect_focused("doc.filter")?;
+    let mark = ui.trace_mark()?;
+    ui.press("enter")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.key_down", "enter"),
+            ("document.opened", "/finder-alpha/generated/schema.rs"),
+        ],
+    )?;
+    ui.expect_text_contains("doc.source", "generated source")?;
+
+    open_project_text_search(ui)?;
+    ui.type_text("source")?;
+    ui.click("doc.project-search.generated")?;
+    ui.click(SEARCH_START)?;
+    ui.expect_text_contains(SEARCH_SUMMARY, "Search complete · 2 matches in 2 files")?;
+    ui.expect_text_contains("doc.project-search.file.0", "alpha /")?;
+    ui.checkpoint("search-result-icons")?;
+    let results = ui.expect_count("doc.project-search.match.", 2)?;
+    let reader = results
+        .with_prefix("doc.project-search.match.")
+        .into_iter()
+        .find(|row| row.label.ends_with("alpha source"))
+        .ok_or("missing match in reader.rs")?;
+    ui.click(&reader.id)?;
+    ui.expect_text_contains("doc.source", "alpha source")
+}
+
 /// Search Results coverage with native keyboard and pointer input.
 pub const PROJECT_TEXT_SEARCH: &str = "project-text-search";
+
 /// Drops the shortcut after the search fixture projects are open.
 pub const DROPPED_PROJECT_SEARCH: &str = "dropped-project-search-shortcut";
 /// Native preview, confirmation and undo for project replacements.

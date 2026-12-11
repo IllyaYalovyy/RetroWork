@@ -80,9 +80,10 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, SessionState,
-    Settings, Shell, TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint, Tone,
-    TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, RowKind,
+    SessionState, Settings, Shell, TableColumn, TableModel, TableRow, TextLine, TextModel,
+    TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewProvider,
     core::MENU_FILE,
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
@@ -388,6 +389,13 @@ pub struct OpenProject {
     pub generated: Vec<PathBuf>,
     /// Nested directories belonging to dependencies outside the workspace.
     pub dependencies: Vec<PathBuf>,
+}
+
+impl OpenProject {
+    /// Whether a path relative to the project is at or under a generated root.
+    pub fn is_generated(&self, relative: &Path) -> bool {
+        navigation::under_generated_root(&self.generated, relative)
+    }
 }
 
 /// Observes changes of the build configuration in effect.

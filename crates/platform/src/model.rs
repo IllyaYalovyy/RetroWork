@@ -106,17 +106,57 @@ pub struct Reveal {
     pub serial: u64,
 }
 
+/// What a labeled row represents, independent of its controls and artwork.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RowKind {
+    /// A kind with no specific presentation.
+    Unknown,
+    /// An open or failed project. The active project supplies build and run context.
+    Project { active: bool },
+    /// A build package or dependency.
+    Package,
+    /// A build target.
+    Target,
+    /// A source module.
+    Module,
+    /// A directory or a group of related rows.
+    Folder,
+    /// A configured generated-source group, directory or file.
+    GeneratedSource,
+    /// A file.
+    File,
+    /// A Git worktree.
+    Repository,
+    /// A text search match.
+    Match,
+}
+
 /// A node of a [`TreeModel`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeNode {
     /// Stable id, unique within the tree. Used for events and automation.
     pub id: String,
     pub label: String,
+    /// A short status mark beside the label that stays visible when the label is shortened.
+    pub status: Option<String>,
+    /// Kind to show beside the label, if this tree uses icons.
+    pub kind: Option<RowKind>,
     pub children: Vec<TreeNode>,
     /// Whether the row toggles its children instead of activating the item.
     pub is_folder: bool,
     /// Whether the children are visible, including under selectable rows.
     pub expanded: bool,
+}
+
+impl TreeNode {
+    /// The full row text for tooltips and accessibility.
+    pub fn display_label(&self) -> String {
+        match &self.status {
+            Some(status) => format!("{} {status}", self.label),
+            None => self.label.clone(),
+        }
+    }
 }
 
 /// Content of a tree view: folders and leaves.
@@ -187,6 +227,8 @@ pub struct TableColumn {
 pub struct TableRow {
     pub cells: Vec<String>,
     pub tone: Tone,
+    /// Kind to show beside the first cell's label, if this row uses an icon.
+    pub kind: Option<RowKind>,
 }
 
 /// A text filter shown above a table and owned by the provider.
@@ -500,6 +542,8 @@ mod tests {
 
     fn leaf(id: &str) -> TreeNode {
         TreeNode {
+            status: None,
+            kind: None,
             id: id.into(),
             label: id.into(),
             children: vec![],
@@ -510,6 +554,8 @@ mod tests {
 
     fn folder(id: &str, expanded: bool, children: Vec<TreeNode>) -> TreeNode {
         TreeNode {
+            status: None,
+            kind: None,
             id: id.into(),
             label: id.into(),
             children,

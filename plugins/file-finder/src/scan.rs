@@ -13,7 +13,7 @@ use ignore::{
 };
 use retrowork_editor::MAX_SOURCE_BYTES;
 use retrowork_platform::{
-    TextPoint,
+    RowKind, TextPoint,
     document_file::{DocumentFile, FileError, SearchFileVersion},
     text_search::expand_captures,
     workspace_edit::ScannedFile,
@@ -82,6 +82,8 @@ pub struct FileHits {
     pub root: PathBuf,
     pub project: String,
     pub path: PathBuf,
+    /// How the project classifies this file.
+    pub kind: RowKind,
     pub hits: Vec<Hit>,
     pub(crate) replacement: Option<ReplaceFile>,
 }
@@ -100,12 +102,8 @@ impl ProjectScan {
             catalog::excluded(name)
                 || (!extra && matches!(name.to_str(), Some("vendor" | "node_modules")))
         }) && (extra
-            || !self
-                .project
-                .generated
-                .iter()
-                .chain(&self.libraries)
-                .any(|path| relative.starts_with(path)))
+            || (!self.project.is_generated(relative)
+                && !self.libraries.iter().any(|path| relative.starts_with(path))))
     }
 }
 
@@ -556,6 +554,14 @@ impl<F: FnMut(Update)> Output<F> {
                 root: project.root.clone(),
                 project: project.name.clone(),
                 path: path.to_owned(),
+                kind: if path
+                    .strip_prefix(&project.root)
+                    .is_ok_and(|path| project.is_generated(path))
+                {
+                    RowKind::GeneratedSource
+                } else {
+                    RowKind::File
+                },
                 hits,
                 replacement,
             }));
@@ -796,6 +802,7 @@ mod tests {
         assert_eq!(limit, None);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, root.join("src/regular.rs"));
+        assert_eq!(files[0].kind, RowKind::File);
         assert_eq!(
             files[0]
                 .hits
@@ -827,6 +834,9 @@ mod tests {
                 "vendor/library.rs"
             ]
         );
+        assert!(files.iter().any(|file| {
+            file.path.ends_with("generated/schema.rs") && file.kind == RowKind::GeneratedSource
+        }));
     }
 
     #[test]

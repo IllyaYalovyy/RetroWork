@@ -415,6 +415,20 @@ A front end:
   the workbench's tab elements and their semantic ids); the selected tab is
   scrolled into view when the selection changes.
 
+Projects and Git Changes supply a semantic `RowKind` on tree nodes. The
+Projects provider marks the active root and supplies a generic kind for rows
+without a recognized classification. Rust supplies the module kind for the
+source trees it contributes. Find File supplies a kind for the first cell
+of its result rows, and project text search supplies a kind for each file
+header. The workbench and the native search renderer use the same mapping
+to GPUI Component icons. An unknown kind draws a generic file outline. A line
+at the left edge of the active project row remains visible when another row
+is selected.
+The label retains health warnings. Git status has its own space beside the
+path, so a shortened path keeps its status visible. Git rows use the
+configured generated roots, including when a file is deleted from disk.
+Icons do not inspect file extensions or change row events.
+
 ## Workbench and test observation
 
 Each drawn control registers a semantic element: a stable id, its role,

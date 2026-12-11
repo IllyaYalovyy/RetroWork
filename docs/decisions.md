@@ -417,12 +417,18 @@ much older than the snapshot the components need.
   for screenshots.
 
 **Used from the kit.** The text input (`Input`, `InputState`) for the filter
-field, the theme, and the default `gpui::assets::Assets` icon bundle. The
+field, the theme, and the `gpui::assets::AllAssets` icon bundle. The
 application registers the bundle at startup so component controls can load
 their icons, including the command palette's search icon. Menus, tabs, tree,
 table and docks are drawn by the workbench with plain GPUI elements, because
 each needs a stable semantic id and a NetBeans-like look. Replacing them
 with kit components later is possible.
+
+Projects, Git Changes, Search Results and Find File use the pinned
+`gpui-component` 0.10.0 `Icon` component. The existing kit's Lucide catalog
+has dedicated package, target, module and generated-source glyphs beyond
+the default component bundle. Registering the full kit catalog also
+supplies the controls' existing icons through the same asset source.
 
 **Accepted risks.**
 

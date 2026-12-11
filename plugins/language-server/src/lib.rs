@@ -657,6 +657,7 @@ impl ViewProvider for ServersView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         let rows: Vec<TableRow> = (self.servers.servers().into_iter())
             .map(|server| TableRow {
+                kind: None,
                 tone: match server.state {
                     ServerState::Starting => Tone::Muted,
                     ServerState::Ready => Tone::Normal,

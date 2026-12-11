@@ -817,6 +817,7 @@ mod tests {
                 root: root.to_owned(),
                 project: "project".into(),
                 path: root.join(name),
+                kind: retrowork_platform::RowKind::File,
                 hits: vec![Hit {
                     point: TextPoint::default(),
                     preview: name.into(),

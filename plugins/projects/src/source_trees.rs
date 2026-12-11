@@ -92,6 +92,7 @@ impl ProjectWorkspace {
                         Vec::new()
                     };
                     folder(
+                        RowKind::Target,
                         id,
                         format!("{} · {} {}", unit.name, target.kind.label(), target.name),
                         children,
@@ -101,7 +102,12 @@ impl ProjectWorkspace {
         } else {
             Vec::new()
         };
-        Some(folder(GROUP.into(), "Modules".into(), children))
+        Some(folder(
+            RowKind::Folder,
+            GROUP.into(),
+            "Modules".into(),
+            children,
+        ))
     }
 
     pub(super) fn source_tree_scope(&self, project: &Project, local: &str) -> Option<Scope> {
@@ -197,8 +203,10 @@ pub(super) fn is_source_tree(local: &str) -> bool {
     local == GROUP || local.starts_with(PREFIX)
 }
 
-fn folder(id: String, label: String, children: Vec<TreeNode>) -> TreeNode {
+fn folder(kind: RowKind, id: String, label: String, children: Vec<TreeNode>) -> TreeNode {
     TreeNode {
+        status: None,
+        kind: Some(kind),
         id,
         label,
         is_folder: true,

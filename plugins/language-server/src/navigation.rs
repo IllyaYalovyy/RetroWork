@@ -1208,6 +1208,7 @@ impl ViewProvider for LocationsView {
                     Tone::Muted
                 };
                 TableRow {
+                    kind: None,
                     cells: vec![found.name.clone(), found.kind.clone(), location],
                     tone,
                 }

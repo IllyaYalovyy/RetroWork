@@ -212,7 +212,7 @@ impl Workbench {
 }
 
 fn tree_item(node: &retrowork_platform::TreeNode) -> TreeItem {
-    let mut item = TreeItem::new(node.id.clone(), node.label.clone())
+    let mut item = TreeItem::new(node.id.clone(), node.display_label())
         .children(node.children.iter().map(tree_item))
         .expanded(node.expanded);
     if node.is_folder && node.children.is_empty() {

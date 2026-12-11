@@ -25,6 +25,8 @@ fn key(name: &str) -> String {
 
 fn leaf(id: String, label: String) -> TreeNode {
     TreeNode {
+        status: None,
+        kind: None,
         id,
         label,
         children: Vec::new(),
@@ -144,6 +146,8 @@ impl ConfigurationsView {
     fn folder(&self, id: String, label: String, open: bool, children: Vec<TreeNode>) -> TreeNode {
         let expanded = open != self.toggled.borrow().contains(&id);
         TreeNode {
+            status: None,
+            kind: None,
             id,
             label,
             children,

@@ -1,8 +1,9 @@
 //! Native and built-in view content.
 
 use super::*;
+use crate::views::row_icon;
 use gpui::component::{Sizable as _, button::Button};
-use retrowork_platform::MenuContext;
+use retrowork_platform::{MenuContext, RowKind};
 
 impl Workbench {
     pub(in crate::workbench) fn render_content(
@@ -203,6 +204,7 @@ impl Workbench {
             let (node_id, is_folder) = (node.id.clone(), node.is_folder);
             let target = target.clone();
             let clicked = context.clone();
+            let label = node.display_label();
             let marker = match (node.is_folder, node.expanded) {
                 (true, true) => "▾",
                 (true, false) => "▸",
@@ -224,6 +226,20 @@ impl Workbench {
                         this.hover(|style| style.bg(hover()))
                     }
                 })
+                .when(
+                    node.kind == Some(RowKind::Project { active: true }),
+                    |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(3.))
+                                .bg(if selected { selection_text() } else { accent() }),
+                        )
+                    },
+                )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if let Some(context) = &clicked {
                         this.pointed_at(context, window, cx);
@@ -248,13 +264,19 @@ impl Workbench {
                     )
                 })
                 .child(div().w(px(12.)).flex_none().child(marker))
+                .children(node.kind.map(row_icon))
                 .tooltip({
-                    let label = node.label.clone();
+                    let label = label.clone();
                     move |window, cx| Tooltip::new(label.clone()).build(window, cx)
                 })
-                .child(node.label.clone())
+                .child(div().min_w_0().truncate().child(node.label.clone()))
+                .children(
+                    node.status
+                        .iter()
+                        .map(|status| div().flex_none().child(status.clone())),
+                )
                 .child(
-                    Probe::new(element_id, Role::TreeItem, node.label.clone())
+                    Probe::new(element_id, Role::TreeItem, label)
                         .selected(selected)
                         .value(match (node.is_folder, node.expanded) {
                             (true, true) => "expanded",
@@ -431,12 +453,20 @@ impl Workbench {
                                         ),
                                     )
                                 })
-                                .children(
-                                    row.cells
-                                        .iter()
-                                        .zip(widths.iter())
-                                        .map(|(text, width)| cell(*width).child(text.clone())),
-                                )
+                                .children(row.cells.iter().zip(widths.iter()).enumerate().map(
+                                    |(column, (text, width))| {
+                                        let cell = cell(*width);
+                                        match (column, row.kind) {
+                                            (0, Some(kind)) => cell
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(row_icon(kind))
+                                                .child(div().truncate().child(text.clone())),
+                                            _ => cell.child(text.clone()),
+                                        }
+                                    },
+                                ))
                                 .child(
                                     Probe::new(
                                         element_id,

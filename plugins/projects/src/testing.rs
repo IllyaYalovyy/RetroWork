@@ -683,6 +683,8 @@ impl TestRun {
     /// opens that place.
     pub(crate) fn tree(&self, root: &Path) -> Vec<TreeNode> {
         let leaf = |id: String, label: String| TreeNode {
+            status: None,
+            kind: None,
             id,
             label,
             children: Vec::new(),
@@ -691,6 +693,8 @@ impl TestRun {
         };
         let finished = self.outcome.is_some();
         let mut roots = vec![TreeNode {
+            status: None,
+            kind: None,
             id: "run".into(),
             label: self.summary(),
             children: vec![leaf("command".into(), self.command.clone())],
@@ -734,6 +738,8 @@ impl TestRun {
                 }
                 let failed = case.state == TestState::Done(TestOutcome::Failed);
                 TreeNode {
+                    status: None,
+                    kind: None,
                     expanded: failed != self.toggled.contains(&id),
                     is_folder: !children.is_empty(),
                     children,
@@ -742,6 +748,8 @@ impl TestRun {
                 }
             });
             roots.push(TreeNode {
+                status: None,
+                kind: None,
                 expanded: !self.toggled.contains(&id),
                 id,
                 label,

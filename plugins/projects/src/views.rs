@@ -12,6 +12,7 @@ impl ViewProvider for TreeView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         let state = self.0.state.borrow();
         fn qualify(node: &mut TreeNode, session: &Session) {
+            node.kind.get_or_insert(RowKind::Unknown);
             node.expanded = if navigation::is_file_id(&node.id)
                 || packages::starts_collapsed(&node.id)
                 || source_trees::is_source_tree(&node.id)
@@ -40,9 +41,12 @@ impl ViewProvider for TreeView {
                     .and_then(|page| page.rows(project, &session.collapsed))
                     .unwrap_or_else(|| packages::units(project, &session.collapsed));
                 let mut children = session.navigation.roots.clone();
-                self.1.decorate(&project.root, &mut children);
+                self.1
+                    .decorate(&project.root, &session.navigation.generated, &mut children);
                 if !project.units.is_empty() {
                     children.push(TreeNode {
+                        status: None,
+                        kind: Some(RowKind::Folder),
                         id: "targets".into(),
                         label: if session.dependency_page.is_some() {
                             "Dependencies"
@@ -59,6 +63,10 @@ impl ViewProvider for TreeView {
                 }
                 children.extend(self.0.source_tree_group(project, session));
                 let mut root = TreeNode {
+                    status: None,
+                    kind: Some(RowKind::Project {
+                        active: session.id == state.active.id,
+                    }),
                     id: PROJECT_NODE.into(),
                     label: format!(
                         "{} ({})",
@@ -100,6 +108,8 @@ impl ViewProvider for TreeView {
                         })
                 })
                 .map(|failure| TreeNode {
+                    status: None,
+                    kind: Some(RowKind::Project { active: false }),
                     id: format!("discovery-{}", failure.generation),
                     label: format!("⚠ {} (discovery failed)", failure.name()),
                     is_folder: false,
@@ -298,6 +308,7 @@ impl ViewProvider for ProblemsView {
         };
         let rows = (self.problems(shell).into_iter())
             .map(|Problem { diagnostic, source }| TableRow {
+                kind: None,
                 tone: diagnostic.severity.tone(),
                 cells: vec![
                     diagnostic.severity.label().to_owned(),

@@ -914,13 +914,11 @@ impl<'a> App<'a> {
                 pixels.as_chunks::<4>().0.iter().step_by(16).collect();
             Ok((colours.len() > 8).then_some(()))
         })?;
+        self.wait_for_steady_chooser(dialog)?;
         if let Some(path) = path.filter(|_| kind == "folder") {
             self.enter_folder(dialog, mark, path)?;
-        } else {
-            self.wait_for_steady_chooser(dialog)?;
-            if let Some(path) = path {
-                self.enter_path(dialog, mark, path)?;
-            }
+        } else if let Some(path) = path {
+            self.enter_path(dialog, mark, path)?;
         }
         let file = format!("system-picker-{mark}.png");
         self.save_dialog_view(dialog, &file)?;
@@ -950,8 +948,8 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    /// Waits for the GTK location field to take focus, then types the full path.
-    /// Retries replace the field's contents, including any partially delivered text.
+    /// Types and verifies the full path, then checks that Open can accept it.
+    /// A retry leaves Recent if it disabled Open and replaces the location text.
     fn enter_folder(&mut self, dialog: xproto::Window, trace: u64, path: &str) -> Outcome {
         let expected = self.evidence.join(path);
         let expected = expected.to_str().ok_or("folder path is not UTF-8")?;
@@ -967,7 +965,9 @@ impl<'a> App<'a> {
                 self.key("ctrl-a")?;
                 self.text(expected)?;
                 self.key("ctrl-a")?;
-                if let Some(location) = self.read_folder_selection(primary, Path::new(expected))? {
+                if let Some(location) = self.read_folder_selection(primary, Path::new(expected))?
+                    && self.folder_accept_enabled(dialog)?
+                {
                     let file = format!("system-picker-{trace}-location.json");
                     text(fs::write(
                         self.evidence.join(&file),
@@ -982,20 +982,25 @@ impl<'a> App<'a> {
             self.screenshots.push(file);
         }
         Err(format!(
-            "the system chooser did not show the exact folder `{expected}` after {PICKER_ATTEMPTS} attempts; see system-picker-{trace}-entry-{PICKER_ATTEMPTS}.png"
+            "the system chooser did not show the exact folder `{expected}` with Open enabled after {PICKER_ATTEMPTS} attempts; see system-picker-{trace}-entry-{PICKER_ATTEMPTS}.png"
         ))
+    }
+
+    fn folder_accept_enabled(&self, dialog: xproto::Window) -> Outcome<bool> {
+        let (width, height, pixels) = self.drawable_pixels(dialog)?;
+        Ok(folder_open_enabled(&pixels, width, height))
     }
 
     /// Ctrl+L toggles the location field. Send it only when focus is absent,
     /// then wait for GTK to paint the focused field before sending text.
     fn focus_folder_location(&mut self, dialog: xproto::Window) -> Outcome<bool> {
-        let enabled = |app: &Self| -> Outcome<Option<()>> {
-            let (width, height, pixels) = app.drawable_pixels(dialog)?;
-            Ok(folder_open_enabled(&pixels, width, height).then_some(()))
-        };
-        if enabled(self)?.is_none() {
+        if !self.folder_accept_enabled(dialog)? {
             self.key("alt-home")?;
-            if poll_until(Instant::now() + FOLDER_INPUT_PATIENCE, || enabled(self))?.is_none() {
+            if poll_until(Instant::now() + FOLDER_INPUT_PATIENCE, || {
+                Ok(self.folder_accept_enabled(dialog)?.then_some(()))
+            })?
+            .is_none()
+            {
                 return Ok(false);
             }
         }

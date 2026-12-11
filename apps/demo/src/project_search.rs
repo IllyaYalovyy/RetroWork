@@ -18,10 +18,12 @@ use gpui::{
 use retrowork_file_finder::project_search::{
     FIELD_BYTES, FIELD_LIMIT_MESSAGE, FileHits, Review, SearchEvent, SearchOptions, SearchResults,
 };
-use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
+use retrowork_platform::{
+    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, RowKind,
+};
 use retrowork_workbench::{
     semantics::{Control, Role},
-    views::{ViewContext, ViewRenderer, ViewRenderers, workspace_diff},
+    views::{ViewContext, ViewRenderer, ViewRenderers, row_icon, workspace_diff},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -750,6 +752,7 @@ fn results(
                         .w_full()
                         .flex()
                         .items_center()
+                        .gap_1()
                         .px_2()
                         .overflow_hidden()
                         .whitespace_nowrap();
@@ -768,6 +771,7 @@ fn results(
                             .pl_4()
                             .cursor_pointer()
                             .hover(|style| style.bg(hover))
+                            .child(row_icon(RowKind::Match))
                             .child(label.clone())
                             .child(observer.observe(Control::new(id, Role::Row, label)))
                             .on_click(move |_, window, app| send(&event, window, app))
@@ -776,6 +780,7 @@ fn results(
                         let path = file.path.strip_prefix(&file.root).unwrap_or(&file.path);
                         let label = format!("{} / {}", file.project, path.display());
                         base.bg(app.theme().secondary)
+                            .child(row_icon(file.kind))
                             .child(label.clone())
                             .child(observer.observe(Control::new(
                                 format!("project-search.file.{index}"),

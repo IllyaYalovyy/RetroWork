@@ -90,6 +90,14 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    manifest or restore the tool in the project's toolchain, then use the
    reported Reload or Restart action.
 
+Projects, Git Changes, Search Results and Find File show icons beside their
+row labels. Projects uses distinct icons for projects, packages, targets,
+modules, folders, generated sources and files. A line at the left edge marks
+the active project. Git status stays visible beside shortened paths.
+Generated-source icons follow the project's configured roots, even for
+deleted files shown by Git.
+The same file icon is used across file extensions.
+
 Local builds and tests use Cargo, including its dependency resolution, build
 scripts and procedural macros. rust-analyzer can also run project code during
 analysis when enabled through the Rust project policy and confirmed for that

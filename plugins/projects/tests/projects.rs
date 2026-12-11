@@ -12,8 +12,8 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, MenuContext, Module,
-    ModuleManifest, Platform, SourceModel, TableModel, TextModel, TextPoint, Tone, TreeModel,
-    ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget, document_session,
+    ModuleManifest, Platform, RowKind, SourceModel, TableModel, TextModel, TextPoint, Tone,
+    TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget, document_session,
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
@@ -1959,11 +1959,49 @@ fn open_projects_lists_every_session_with_its_declared_generated_paths() {
     )
     .create(second.path())
     .unwrap();
+    fs::create_dir_all(second.path().join("gen/api")).unwrap();
+    fs::write(second.path().join("gen/api/model.rs"), "").unwrap();
     let mut platform = platform();
     assert!(workspace(&platform).open_projects().is_empty());
     open(&mut platform, first.path());
     open(&mut platform, second.path());
+    let active = |p: &Platform| {
+        tree(p)
+            .roots
+            .into_iter()
+            .find(|node| node.kind == Some(RowKind::Project { active: true }))
+            .unwrap()
+            .id
+    };
+    assert_eq!(active(&platform), "p2/project");
+    platform
+        .view_event(
+            &view(VIEW_TREE),
+            ViewEvent::TreeToggle("p2/file:gen/api".into()),
+        )
+        .unwrap();
+    let generated = |p: &Platform, id: &str| {
+        tree(p)
+            .visible()
+            .iter()
+            .any(|(_, node)| node.id == id && node.kind == Some(RowKind::GeneratedSource))
+    };
+    settle(&mut platform, "the generated file is classified", |p| {
+        generated(p, "p2/file:gen/api/model.rs")
+    });
+    fs::rename(
+        second.path().join("gen/api/model.rs"),
+        second.path().join("gen/api/schema.rs"),
+    )
+    .unwrap();
+    execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
+    settle(
+        &mut platform,
+        "the reread keeps the generated file kind",
+        |p| generated(p, "p2/file:gen/api/schema.rs"),
+    );
     view_select(&mut platform, "p1/project");
+    assert_eq!(active(&platform), "p1/project");
 
     let open = workspace(&platform).open_projects();
     let names: Vec<_> = open.iter().map(|project| project.name.as_str()).collect();

@@ -37,8 +37,9 @@ use finder::{Finder, Results};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, DocumentFactory, DocumentKind, FilterModel, FocusTarget, MenuId, Module,
-    ModuleManifest, ModuleResource, OpenedDocument, Setting, SettingDefinition, Shell, TableColumn,
-    TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewProvider, core::MENU_TOOLS,
+    ModuleManifest, ModuleResource, OpenedDocument, RowKind, Setting, SettingDefinition, Shell,
+    TableColumn, TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewProvider,
+    core::MENU_TOOLS,
 };
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
@@ -452,6 +453,11 @@ impl DocumentFactory for Search {
 
 fn row(file: &Candidate) -> TableRow {
     TableRow {
+        kind: Some(if file.generated {
+            RowKind::GeneratedSource
+        } else {
+            RowKind::File
+        }),
         cells: vec![
             file.relative.display().to_string(),
             file.project.to_string(),
