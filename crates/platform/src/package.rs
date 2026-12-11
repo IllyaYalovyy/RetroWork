@@ -130,10 +130,11 @@ fn default_timeout_ms() -> u64 {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RawCommand {
     id: CommandId,
     title: String,
+    requires_document: Option<external::RequiredDocument>,
 }
 
 /// A package loaded from disk, ready to be registered as a module.
@@ -238,7 +239,13 @@ impl Module for Package {
                 Duration::from_millis(process.timeout_ms),
             ));
             for command in &self.commands {
-                external::register_command(cx, &host, &command.id, &command.title)?;
+                external::register_command(
+                    cx,
+                    &host,
+                    &command.id,
+                    &command.title,
+                    command.requires_document.clone(),
+                )?;
             }
             cx.manage(host);
         }

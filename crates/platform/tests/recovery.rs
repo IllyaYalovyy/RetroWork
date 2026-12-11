@@ -203,12 +203,7 @@ fn open(platform: &mut Platform, resource: &str) -> retrowork_platform::Document
     platform
         .shell_mut()
         .open_document(DocumentKind::literal(KIND), resource);
-    platform
-        .execute(
-            &retrowork_platform::CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-            None,
-        )
-        .unwrap();
+    platform.flush_requests().unwrap();
     platform.shell().active_document().unwrap().id
 }
 
@@ -1456,12 +1451,7 @@ fn commit_two_edits_with_an_omitted_draft(platform: &mut Platform, root: &Path, 
     };
     let mut edit = edit;
     edit.apply(platform.shell_mut()).unwrap();
-    platform
-        .execute(
-            &retrowork_platform::CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-            None,
-        )
-        .unwrap();
+    platform.flush_requests().unwrap();
     flush(platform);
     let journals = fs::read_dir(root.join("state"))
         .unwrap()
@@ -1679,14 +1669,7 @@ fn workspace_edit_disk_journals_retire_with_an_unrelated_oversized_draft() {
         checked_edit(&platform, &[(&first, &text), (&second, &text)])
             .apply(platform.shell_mut())
             .unwrap();
-        platform
-            .execute(
-                &retrowork_platform::CommandId::literal(
-                    retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-                ),
-                None,
-            )
-            .unwrap();
+        platform.flush_requests().unwrap();
         flush(&platform);
         assert!(!fs::read_dir(fixture.state()).unwrap().any(|entry| {
             entry

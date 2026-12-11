@@ -441,8 +441,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.shutdown.is_some() {
-            // Only a repeated request to quit is still heard.
-            if command.as_str() == COMMAND_EXIT && !self.dialog_open {
+            if self.can_repeat_quit(command) {
                 self.begin_quit(window, cx);
             }
             return;
@@ -452,6 +451,11 @@ impl Workbench {
         let _ = self.platform.execute(command, args);
         self.after_change(window, cx);
         self.return_focus = None;
+    }
+
+    /// A repeated Exit request can still end the wait for shutdown.
+    fn can_repeat_quit(&self, command: &CommandId) -> bool {
+        self.shutdown.is_some() && !self.dialog_open && command.as_str() == COMMAND_EXIT
     }
 
     /// Routes view input to its provider and refreshes the window. Returns
@@ -715,6 +719,7 @@ impl Workbench {
             cx.notify();
             return;
         }
+        self.dismiss_stale_context_menu(window, cx);
         if self.platform.shell().quit_requested() {
             // Only the user's own repeated request ends a wait under way.
             if self.shutdown.is_none() {

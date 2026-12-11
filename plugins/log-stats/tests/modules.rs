@@ -386,7 +386,21 @@ fn the_palette_offers_log_commands_only_while_a_log_is_active() {
     select_source(&mut platform, "web");
     // Set Filter still needs a query, which nothing here gives.
     let needs_query = Some("Needs arguments, which a menu item or control gives".to_owned());
+    let clear = [
+        None,
+        Some("The log filter is already clear".to_owned()),
+        None,
+        None,
+        needs_query.clone(),
+    ];
+    assert_eq!(reasons(&platform), clear);
+
+    set_filter(&mut platform, "level:error").unwrap();
     assert_eq!(reasons(&platform), [None, None, None, None, needs_query]);
+    platform
+        .execute(&command(COMMAND_FILTER_CLEAR), None)
+        .unwrap();
+    assert_eq!(reasons(&platform), clear);
 }
 
 #[test]

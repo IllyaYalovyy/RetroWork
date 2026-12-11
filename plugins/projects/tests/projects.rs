@@ -753,11 +753,7 @@ fn diagnostics_of_open_documents_follow_the_task_problems_and_open_their_place()
     let mut sessions = Vec::new();
     for path in [directory.path().join("tool.src"), outside.clone()] {
         retrowork_editor::open_source(platform.shell_mut(), &path, TextPoint::default());
-        execute(
-            &mut platform,
-            retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-        )
-        .unwrap();
+        platform.flush_requests().unwrap();
         let id = platform.shell().active_document().unwrap().id;
         settle(&mut platform, "the source loads", |platform| {
             platform
@@ -1192,8 +1188,18 @@ fn two_projects_keep_task_output_and_selection_with_their_owner() {
     let first = project("sleep 0.2; echo first-project");
     let second = project("echo second-project");
     let mut platform = platform();
+    let close = command(COMMAND_CLOSE);
+    assert_eq!(
+        platform.command_disabled_reason(&close, None).as_deref(),
+        Some("no project is open")
+    );
     open(&mut platform, first.path());
     execute(&mut platform, COMMAND_BUILD).unwrap();
+    assert_eq!(
+        platform.command_disabled_reason(&close, None).as_deref(),
+        Some("stop this project's task before closing it")
+    );
+    assert!(platform.execute(&close, None).is_err());
     open(&mut platform, second.path());
     assert_eq!(tree(&platform).roots.len(), 2);
     assert!(lines(&platform).is_empty());
@@ -1210,7 +1216,8 @@ fn two_projects_keep_task_output_and_selection_with_their_owner() {
     execute(&mut platform, COMMAND_BUILD).unwrap();
     finish(&mut platform);
     assert!(lines(&platform).iter().any(|line| line == "second-project"));
-    execute(&mut platform, retrowork_projects::COMMAND_CLOSE).unwrap();
+    assert_eq!(platform.command_disabled_reason(&close, None), None);
+    platform.execute(&close, None).unwrap();
     assert_eq!(tree(&platform).roots.len(), 1);
     assert_eq!(workspace(&platform).project().unwrap().root, first.path());
     assert!(lines(&platform).iter().any(|line| line == "first-project"));
@@ -2729,6 +2736,11 @@ fn run_arguments_are_committed_in_order_and_a_failed_save_requires_retry() {
     let mark = platform.shell().trace().last_seq();
     type_into(&mut platform, item, "first").unwrap();
     type_into(&mut platform, item, "second").unwrap();
+    let close = command(COMMAND_CLOSE);
+    assert_eq!(
+        platform.command_disabled_reason(&close, None).as_deref(),
+        Some("Saving run arguments…")
+    );
     assert!(
         execute(&mut platform, COMMAND_RUN)
             .unwrap_err()
@@ -2752,6 +2764,7 @@ fn run_arguments_are_committed_in_order_and_a_failed_save_requires_retry() {
             == 2
     });
     let saved = shared_file(directory.path());
+    assert_eq!(platform.command_disabled_reason(&close, None), None);
     assert!(
         saved.contains("second") && !saved.contains("first"),
         "{saved}"
@@ -3937,7 +3950,7 @@ fn retry_restored_symlink(retry_before_configured: bool) {
 
 fn editor_session(platform: &mut Platform, path: &Path) -> document_session::DocumentSession {
     retrowork_editor::open_source_file(platform.shell_mut(), path);
-    execute(platform, retrowork_platform::core::COMMAND_CLEAR_OUTPUT).unwrap();
+    platform.flush_requests().unwrap();
     let id = platform.shell().active_document().unwrap().id;
     let session = |platform: &Platform| platform.shell().document(id).unwrap().provider.session();
     settle(platform, "the source loads", |platform| {
@@ -4407,11 +4420,7 @@ target = "bin:obsolete"
     finish(&mut platform);
 
     execute(&mut platform, COMMAND_CLOSE).unwrap();
-    execute(
-        &mut platform,
-        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-    )
-    .unwrap();
+    platform.shell().output().clear();
     open(&mut platform, directory.path());
     assert!(choices(&platform, COMMAND_SELECT_RUN).contains(&("Stable".into(), true)));
     assert!(

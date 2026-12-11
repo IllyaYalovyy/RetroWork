@@ -897,12 +897,7 @@ fn relative_cargo_home_protects_workspace_caches_without_a_lockfile() {
         );
         assert_eq!(platform.shell().dependency_workspace(file), None);
         retrowork_editor::open_source_file(platform.shell_mut(), file);
-        platform
-            .execute(
-                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-                None,
-            )
-            .unwrap();
+        platform.flush_requests().unwrap();
         settle(
             &mut platform,
             "the cached source loads read-only",
@@ -948,12 +943,7 @@ fn promoting_a_dependency_restores_editing_in_its_existing_tab() {
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
 
     retrowork_editor::open_source_file(platform.shell_mut(), &read_only);
-    platform
-        .execute(
-            &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-            None,
-        )
-        .unwrap();
+    platform.flush_requests().unwrap();
     let protected_tab = platform.shell().active_document().unwrap().id;
     let analysis = |platform: &Platform| {
         platform
@@ -1759,12 +1749,7 @@ fn source_session(
     path: &Path,
 ) -> retrowork_platform::document_session::DocumentSession {
     retrowork_editor::open_source_file(platform.shell_mut(), path);
-    platform
-        .execute(
-            &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-            None,
-        )
-        .unwrap();
+    platform.flush_requests().unwrap();
     let id = platform.shell().active_document().unwrap().id;
     let session = |platform: &Platform| platform.shell().document(id).unwrap().provider.session();
     settle(

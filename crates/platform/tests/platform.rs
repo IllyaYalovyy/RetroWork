@@ -671,6 +671,15 @@ fn open_documents(platform: &Platform) -> Vec<(String, String)> {
 #[test]
 fn documents_open_once_and_core_commands_act_on_them() {
     let mut platform = notes_platform(None);
+    let close = command(COMMAND_CLOSE_DOCUMENT);
+    assert_eq!(
+        platform.command_disabled_reason(&close, None).as_deref(),
+        Some("No document to close")
+    );
+    assert_eq!(
+        platform.execute(&close, None),
+        Err(CommandError::failed("No document to close"))
+    );
     open(&mut platform, "a").unwrap();
     open(&mut platform, "b").unwrap();
     open(&mut platform, "a").unwrap();
@@ -683,15 +692,24 @@ fn documents_open_once_and_core_commands_act_on_them() {
     );
     assert_eq!(platform.shell().documents().len(), 2);
 
-    platform
-        .execute(&command(COMMAND_CLOSE_DOCUMENT), None)
+    let active = platform.shell().active_document().unwrap().id;
+    let change = platform
+        .shell_mut()
+        .reserve_resource(active, "renamed".into(), "Renamed".into(), None)
         .unwrap();
+    assert_eq!(
+        platform.command_disabled_reason(&close, None).as_deref(),
+        Some("A destination change is still running")
+    );
+    assert!(platform.execute(&close, None).is_err());
+    assert_eq!(platform.shell().active_document().unwrap().id, active);
+    platform.shell_mut().finish_resource_change(change, false);
+    assert_eq!(platform.command_disabled_reason(&close, None), None);
+    platform.execute(&close, None).unwrap();
     assert_eq!(platform.shell().active_document().unwrap().title, "B");
     assert_eq!(platform.shell().status(), "Closed A");
 
-    platform
-        .execute(&command(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.shell().output().clear();
     assert!(output(&platform).is_empty());
     platform
         .execute(&command(COMMAND_LIST_MODULES), None)
@@ -703,6 +721,18 @@ fn documents_open_once_and_core_commands_act_on_them() {
             "  retrowork.core 0.1.0 [bundled] active",
             "  notes 1.0.0 [bundled] active",
         ]
+    );
+    let clear = command(COMMAND_CLEAR_OUTPUT);
+    assert_eq!(platform.command_disabled_reason(&clear, None), None);
+    platform.execute(&clear, None).unwrap();
+    assert_eq!(
+        platform.command_disabled_reason(&clear, None).as_deref(),
+        Some("Output is already empty")
+    );
+    platform.shell_mut().run_command(clear, None);
+    assert_eq!(
+        platform.flush_requests(),
+        Err(CommandError::failed("Output is already empty"))
     );
 
     assert!(!platform.shell().quit_requested());
@@ -894,9 +924,7 @@ fn module_sessions_come_back_and_unreadable_documents_are_named() {
                 .iter()
                 .any(|event| event.kind == "state.document_skipped" && event.detail == "gone-a")
         );
-        platform
-            .execute(&command(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
         platform
             .persistence()
             .unwrap()
@@ -1436,16 +1464,12 @@ fn documents_open_once_per_identity_and_default_identity_is_the_resource() {
         platform
             .shell_mut()
             .open_document(DocumentKind::literal(kind), resource);
-        platform
-            .execute(&command(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
     }
     platform
         .shell_mut()
         .open_document(DocumentKind::literal("aliases.doc"), "unnameable");
-    let error = platform
-        .execute(&command(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap_err();
+    let error = platform.flush_requests().unwrap_err();
     assert!(error.to_string().contains("no key"));
     let opened: Vec<_> = platform
         .shell()

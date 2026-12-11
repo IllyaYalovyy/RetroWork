@@ -17,7 +17,6 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
     DocumentId, DocumentKind, MenuId, Module, ModuleManifest, OpenedDocument, Platform, Shell,
     TextModel, TextPoint, ViewContent, ViewEvent, ViewProvider, ViewTarget,
-    core::COMMAND_CLEAR_OUTPUT,
 };
 
 /// A kind of document that is not a source, such as a file search.
@@ -91,7 +90,7 @@ impl App {
     /// Ends the turn: carries out queued requests, waits for the active
     /// source to load and shows the cursor it asks for.
     fn turn(&mut self) {
-        self.execute(COMMAND_CLEAR_OUTPUT).unwrap();
+        self.platform.flush_requests().unwrap();
         self.show();
     }
 
@@ -404,7 +403,7 @@ fn nothing_is_recorded_before_a_source_has_shown_its_cursor() {
     let path = app.path("b.src");
     // Both requests run before the front end ever draws b.src.
     open_source(app.platform.shell_mut(), &path, TextPoint::new(9, 1));
-    app.execute(COMMAND_CLEAR_OUTPUT).unwrap();
+    app.platform.flush_requests().unwrap();
     let c = app.path("c.src");
     open_source(app.platform.shell_mut(), &c, TextPoint::new(9, 1));
     app.turn();

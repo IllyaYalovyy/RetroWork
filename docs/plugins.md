@@ -70,7 +70,11 @@ timeout-ms = 5000                     # per request, from submission to reply
 [[command]]
 id = "sample.top-components.run"
 title = "Top Components"
+requires-document = { kind = "logs.source", reason = "Open a log to show its top components" }
 ```
+
+Set `requires-document` when a command needs a specific active document kind.
+The workbench shows the supplied reason and refuses the command before it sends a request.
 
 The executable is started on first use and speaks **protocol version 0**
 (experimental, will change) on stdin and stdout, one JSON object per line:

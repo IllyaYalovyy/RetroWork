@@ -433,6 +433,20 @@ impl Platform {
         &mut self.shell
     }
 
+    /// Carries out requests queued through the shell and schedules session persistence.
+    /// Returns and reports the first failure, discarding the remaining requests.
+    pub fn flush_requests(&mut self) -> Result<(), CommandError> {
+        if self.shutting_down.get() {
+            return Err(CommandError::failed("platform is shutting down"));
+        }
+        let result = self.drain_requests();
+        if let Err(error) = &result {
+            self.report_failure("Shell request failed", error);
+        }
+        self.save_if_changed();
+        result
+    }
+
     fn report_modules(&mut self) {
         for report in &self.modules {
             match &report.state {

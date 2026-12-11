@@ -33,7 +33,7 @@ use retrowork_platform::{
     core::{COMMAND_CLEAR_OUTPUT, MENU_TOOLS, VIEW_OUTPUT},
 };
 use retrowork_testkit::{
-    driver::{Outcome, Ui, UiDriver},
+    driver::{FileChange, Outcome, Ui, UiDriver},
     sabotage::{Fault, Sabotage},
     scenarios::{self, SOURCE_AUTH, TAB_API, TAB_AUTH},
 };
@@ -277,6 +277,14 @@ impl UiDriver for Headless {
         Ok(())
     }
 
+    fn change_file(&mut self, path: &str, change: FileChange<'_>) -> Outcome {
+        let folder = self.files.as_ref().ok_or("no private fixture directory")?;
+        let FileChange::Write(contents) = change else {
+            return Err("the headless driver only supports fixture writes".into());
+        };
+        fs::write(folder.join(path), contents).map_err(|error| error.to_string())
+    }
+
     fn read_file(&mut self, path: &str) -> Outcome<String> {
         let folder = self.files.as_ref().ok_or("no private fixture directory")?;
         fs::read_to_string(folder.join(path)).map_err(|error| error.to_string())
@@ -483,9 +491,7 @@ fn source_gutter_toggles_with_pointer_input_and_tracks_undo(cx: &mut TestAppCont
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         source.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
 
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
@@ -520,9 +526,7 @@ fn undo_gutter_edit_run(cx: &mut TestAppContext, key: &str, initial_tail: &str) 
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         source.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
 
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
@@ -1733,9 +1737,7 @@ fn a_menu_item_contributed_for_the_earlier_save_command_still_saves(cx: &mut Tes
         retrowork_platform::DocumentKind::literal("projects.source"),
         path.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
     ui.expect_text("doc.source", "original").unwrap();
@@ -1770,9 +1772,7 @@ fn rust_sources_highlight_while_typing_incomplete_code_and_unicode(cx: &mut Test
             retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
             path.to_str().unwrap(),
         );
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
     }
     let notes_tab = format!("doc.tab.projects.source:{}", notes.display());
     let main_tab = format!("doc.tab.projects.source:{}", main.display());
@@ -1830,9 +1830,7 @@ fn save_all_operates_background_source_tabs_without_switching_them(cx: &mut Test
             retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
             path.to_str().unwrap(),
         );
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
     }
     let first_tab = format!("doc.tab.projects.source:{}", first.display());
     let second_tab = format!("doc.tab.projects.source:{}", second.display());
@@ -1878,9 +1876,7 @@ fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppCont
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         original.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let mut driver = Headless::launch(cx, platform);
     scenarios::replace_source_text(&mut Ui::new(&mut driver), "mine").unwrap();
     let ask = |driver: &mut Headless| {
@@ -1956,9 +1952,7 @@ fn save_as_confirms_a_write_only_target(cx: &mut TestAppContext) {
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         original.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
     scenarios::replace_source_text(&mut ui, "mine").unwrap();
@@ -2004,9 +1998,7 @@ fn save_as_refuses_a_writable_file_open_in_the_log_viewer(cx: &mut TestAppContex
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         original.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
     ui.click(SOURCE_AUTH).unwrap();
@@ -2092,9 +2084,7 @@ fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mu
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let tab = format!("doc.tab.projects.source:{}", path.display());
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
@@ -2148,9 +2138,7 @@ fn interrupted_session(path: &Path, state: &Path, text: &str) {
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let id = platform.shell().active_document().unwrap().id;
     let session = loop {
         if let Some(ViewContent::Source(model)) = platform.document_content(id)
@@ -2471,9 +2459,7 @@ fn missing_server_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     Headless::launch(cx, platform)
 }
 
@@ -2581,9 +2567,7 @@ fn rust_platform(folder: &Path) -> (Platform, String) {
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         &main,
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     (platform, main)
 }
 
@@ -3017,6 +3001,18 @@ fn cursor_menu_and_cross_project_rerun_use_the_workbench_controls(cx: &mut TestA
 }
 
 #[gpui::test]
+fn project_popup_dismisses_when_its_task_finishes(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let (platform, _) = rust_platform(&folder.path().join("fixtures"));
+    let mut window = Headless::launch(cx, platform);
+    window.files = Some(folder.path().to_owned());
+    let mut ui = Ui::new(&mut window);
+    scenarios::open_workspace_main(&mut ui).unwrap();
+    scenarios::close_running_project_reason(&mut ui).unwrap();
+}
+
+#[gpui::test]
 fn cargo_actions_are_configured_and_tests_inspected_through_the_controls(cx: &mut TestAppContext) {
     // Cargo builds and runs the fixture's tests in real processes.
     cx.background_executor.allow_parking();
@@ -3063,9 +3059,7 @@ fn commands_act_on_the_cursor_the_editor_shows(cx: &mut TestAppContext) {
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
     ui.expect_text("doc.source", "fn main() {}").unwrap();
@@ -3101,9 +3095,7 @@ fn editing_platform(settings: &Path, files: &[&Path]) -> Platform {
             retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
             path.to_str().unwrap(),
         );
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
     }
     platform
 }
@@ -3261,9 +3253,7 @@ fn open_test_source(mut platform: Platform, path: &Path) -> Platform {
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     platform
 }
 
@@ -3312,6 +3302,35 @@ fn palette_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
         .expect_text_contains("doc.source", "fn main()")
         .unwrap();
     driver
+}
+
+#[gpui::test]
+fn close_commands_are_disabled_in_an_empty_workbench(cx: &mut TestAppContext) {
+    let packages = sample_packages();
+    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
+    let mut ui = Ui::new(&mut driver);
+    scenarios::close_commands_without_a_target(&mut ui).unwrap();
+    scenarios::commands_without_output_or_source(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn top_components_requires_an_active_log_in_the_menu_and_palette(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let packages = sample_packages();
+    let package = packages.path().join("sample-top-components");
+    fs::create_dir(&package).unwrap();
+    fs::copy(
+        packages_dir().join("sample-top-components/package.toml"),
+        package.join("package.toml"),
+    )
+    .unwrap();
+    // Availability only needs the package to activate. No process is invoked.
+    fs::copy("/bin/true", package.join("retrowork-plugin-sample")).unwrap();
+    let source = packages.path().join("main.rs");
+    fs::write(&source, "fn main() {}\n").unwrap();
+    let platform = demo_platform(packages.path(), None);
+    let mut driver = Headless::launch(cx, open_test_source(platform, &source));
+    scenarios::top_components_availability(&mut Ui::new(&mut driver)).unwrap();
 }
 
 #[gpui::test]
@@ -3877,6 +3896,8 @@ fn use_context_menus(ui: &mut Ui<'_>) -> Outcome {
     if item.disabled_reason.as_deref() != Some("b is not allowed") {
         return Err(format!("`{WHICH}` is not disabled for `b`: {item:?}"));
     }
+    let reason = ui.visible(&format!("{WHICH}.reason"))?;
+    assert_eq!(reason.label, "b is not allowed");
     let mark = ui.trace_mark()?;
     ui.press("escape")?;
     ui.expect_absent(ITEMS_MENU)?;
@@ -3931,11 +3952,9 @@ fn use_context_menus(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn context_window(cx: &mut TestAppContext) -> Headless {
-    let mut platform = Platform::builder().module(ContextPlugin).build();
+    let platform = Platform::builder().module(ContextPlugin).build();
     assert!(platform.modules().iter().all(|module| module.is_active()));
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.shell().output().clear();
     Headless::launch(cx, platform)
 }
 

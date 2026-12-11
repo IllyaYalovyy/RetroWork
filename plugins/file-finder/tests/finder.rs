@@ -10,7 +10,7 @@ use std::{
 use retrowork_file_finder::project_search::{
     COMMAND_REPLACE, COMMAND_UNDO_REPLACE, SearchEvent, SearchOptions, SearchResults,
 };
-use retrowork_file_finder::{COMMAND_FIND, FileFinderModule};
+use retrowork_file_finder::{COMMAND_FIND, COMMAND_NEXT, FileFinderModule};
 use retrowork_platform::{
     CommandId, DocumentId, NativeValue, Platform, TableModel, ViewContent, ViewEvent, ViewId,
     ViewTarget,
@@ -135,6 +135,11 @@ fn replacement_skips_unwritable_and_stale_files_and_undo_refuses_a_partial_resto
     permissions.set_readonly(true);
     fs::set_permissions(&readonly, permissions).unwrap();
     let mut platform = platform();
+    let undo = CommandId::literal(COMMAND_UNDO_REPLACE);
+    assert_eq!(
+        platform.command_disabled_reason(&undo, None).as_deref(),
+        Some("There is no project replacement to undo")
+    );
     open_project(&mut platform, &root);
     retrowork_editor::open_source_file(platform.shell_mut(), &open);
     settle(&mut platform, "the source is open", |platform| {
@@ -202,7 +207,12 @@ fn replacement_skips_unwritable_and_stale_files_and_undo_refuses_a_partial_resto
     }
 
     fs::write(&other, "external").unwrap();
+    assert_eq!(platform.command_disabled_reason(&undo, None), None);
     command(&mut platform, COMMAND_UNDO_REPLACE).unwrap();
+    assert_eq!(
+        platform.command_disabled_reason(&undo, None).as_deref(),
+        Some("A project replacement is in progress")
+    );
     settle(&mut platform, "undo refused", |platform| {
         platform
             .shell()
@@ -214,6 +224,7 @@ fn replacement_skips_unwritable_and_stale_files_and_undo_refuses_a_partial_resto
     assert_eq!(fs::read_to_string(&other).unwrap(), "external");
     assert_eq!(session.text().to_string(), "draft 30-old\r\n");
     fs::write(&other, "10-old 20-old\r\n").unwrap();
+    assert_eq!(platform.command_disabled_reason(&undo, None), None);
     command(&mut platform, COMMAND_UNDO_REPLACE).unwrap();
     settle(
         &mut platform,
@@ -647,6 +658,11 @@ fn closing_a_project_removes_its_files_and_blocks_stale_opens() {
     // Beta is the active project; closing it leaves the list on screen until
     // the next render, but its file must not open.
     command(&mut platform, "projects.close").unwrap();
+    let open = CommandId::literal("finder.open");
+    assert_eq!(
+        platform.command_disabled_reason(&open, None).as_deref(),
+        Some("Search results changed; select again")
+    );
     let error = command(&mut platform, "finder.open").unwrap_err();
     assert!(error.to_string().contains("select again"), "{error}");
     let left = until(&mut platform, document, |t| t.rows.len() == 1);
@@ -655,6 +671,10 @@ fn closing_a_project_removes_its_files_and_blocks_stale_opens() {
 
     // A file that was already being checked when its project closed stays closed.
     command(&mut platform, "finder.open").unwrap();
+    assert_eq!(
+        platform.command_disabled_reason(&open, None).as_deref(),
+        Some("Another file is still opening")
+    );
     command(&mut platform, "projects.close").unwrap();
     settle(&mut platform, "the late answer is refused", |platform| {
         platform.shell().status().contains("was closed")
@@ -692,22 +712,51 @@ fn keyboard_commands_move_the_selection_within_the_results() {
         write(root.path(), name);
     }
     let mut platform = platform();
+    let reason =
+        |platform: &Platform, id| platform.command_disabled_reason(&CommandId::literal(id), None);
+    for id in ["finder.open", "finder.next", "finder.previous"] {
+        assert_eq!(
+            reason(&platform, id).as_deref(),
+            Some("Switch to Find File first")
+        );
+    }
+    assert_eq!(
+        reason(&platform, "finder.refresh").as_deref(),
+        Some("Open Find File first")
+    );
     open_project(&mut platform, root.path());
     let document = finder(&mut platform);
     until(&mut platform, document, |t| t.rows.len() == 3);
     let selected = |platform: &Platform| table(platform, document).selected;
     assert_eq!(selected(&platform), Some(0));
-    command(&mut platform, "finder.previous").unwrap();
+    assert_eq!(
+        reason(&platform, "finder.previous").as_deref(),
+        Some("There is no previous file result")
+    );
+    assert!(command(&mut platform, "finder.previous").is_err());
     assert_eq!(selected(&platform), Some(0));
+    assert_eq!(reason(&platform, "finder.next"), None);
     command(&mut platform, "finder.next").unwrap();
     command(&mut platform, "finder.next").unwrap();
-    command(&mut platform, "finder.next").unwrap();
+    assert_eq!(
+        reason(&platform, "finder.next").as_deref(),
+        Some("There is no next file result")
+    );
+    assert!(command(&mut platform, "finder.next").is_err());
     assert_eq!(selected(&platform), Some(2));
     command(&mut platform, "finder.previous").unwrap();
     assert_eq!(selected(&platform), Some(1));
     query(&mut platform, document, "c.rs");
     until(&mut platform, document, |t| t.rows.len() == 1);
     assert_eq!(selected(&platform), Some(0));
+    query(&mut platform, document, "no-such-file");
+    until(&mut platform, document, |t| t.summary.starts_with("0 of "));
+    for id in ["finder.open", "finder.next", "finder.previous"] {
+        assert_eq!(
+            reason(&platform, id).as_deref(),
+            Some("There are no file results")
+        );
+    }
 }
 
 #[test]
@@ -804,8 +853,18 @@ fn the_result_limit_setting_lists_fewer_files_as_soon_as_it_changes() {
         "{}",
         limited.summary
     );
-    for _ in 0..3 {
-        command(&mut platform, "finder.next").unwrap();
+    let next = CommandId::literal(COMMAND_NEXT);
+    platform.execute(&next, None).unwrap();
+    let reason = "There is no next file result";
+    assert_eq!(
+        platform.command_disabled_reason(&next, None).as_deref(),
+        Some(reason)
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            platform.execute(&next, None),
+            Err(retrowork_platform::CommandError::failed(reason))
+        );
     }
     assert_eq!(table(&platform, document).selected, Some(1));
 

@@ -2069,15 +2069,7 @@ mod tests {
                 retrowork_platform::DocumentKind::literal(DOCUMENT_SOURCE),
                 path.to_str().unwrap(),
             );
-            // Running any command lets the platform process the open request.
-            platform
-                .execute(
-                    &retrowork_platform::CommandId::literal(
-                        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-                    ),
-                    None,
-                )
-                .unwrap();
+            platform.flush_requests().unwrap();
         }
         assert_eq!(documents.borrow().len(), paths.len());
         let pending = watches.pending();

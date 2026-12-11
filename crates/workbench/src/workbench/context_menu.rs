@@ -39,6 +39,8 @@ pub(super) struct ShownContextMenu {
     pub(super) id: String,
     /// What had the keyboard when the menu opened.
     pub(super) previous: FocusHandle,
+    context: MenuContext,
+    reasons: Vec<Option<String>>,
     _dismissed: Subscription,
 }
 
@@ -236,6 +238,7 @@ impl Workbench {
         let previous = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
         let context_focus = previous.clone();
+        let reasons = rows.iter().map(|row| row.disabled.clone()).collect();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let menu = menu.action_context(context_focus).min_w(px(230.));
             let mut last_owner: Option<ModuleId> = None;
@@ -262,9 +265,38 @@ impl Workbench {
             position,
             id,
             previous,
+            context,
+            reasons,
             _dismissed: dismissed,
         });
         cx.notify();
+    }
+
+    /// Dismisses a popup whose commands no longer have the reasons it shows.
+    pub(super) fn dismiss_stale_context_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shown) = &self.context_menu else {
+            return;
+        };
+        let items = self
+            .platform
+            .contributions()
+            .context_menu_items(&shown.context);
+        let current = items.into_iter().map(|item| {
+            self.platform
+                .command_disabled_reason(&item.command, item.args.as_ref())
+        });
+        if current.ne(shown.reasons.iter().cloned()) {
+            let shown = self.context_menu.take().expect("open popup");
+            self.platform
+                .shell_mut()
+                .trace_mut()
+                .record("context_menu.closed", shown.id);
+            shown.previous.focus(window, cx);
+        }
     }
 
     fn context_rows(
@@ -310,8 +342,8 @@ impl Workbench {
 }
 
 impl ContextRow {
-    /// The popup menu item: title, shortcut and automation probe. Clicking or
-    /// confirming it records the control as operated and runs the command.
+    /// Shows the title, shortcut and any disabled reason. An enabled item runs
+    /// its command when clicked or confirmed.
     fn item(self, owner: WeakEntity<Workbench>, frame: SharedFrame) -> PopupMenuItem {
         let ContextRow {
             id,
@@ -332,7 +364,21 @@ impl ContextRow {
                 .flex()
                 .justify_between()
                 .gap_6()
+                .items_center()
                 .child(title.clone())
+                .when_some(disabled.clone(), |row, reason| {
+                    row.child(
+                        div()
+                            .relative()
+                            .text_xs()
+                            .text_color(text_muted())
+                            .child(reason.clone())
+                            .child(
+                                Probe::new(format!("{id}.reason"), Role::Text, reason)
+                                    .element(&frame),
+                            ),
+                    )
+                })
                 .child(div().text_color(text_muted()).child(chord.clone()))
                 .child(
                     Probe::new(id.clone(), Role::MenuItem, title.clone())

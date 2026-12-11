@@ -1108,35 +1108,39 @@ impl Module for ProjectsModule {
             None,
             1,
         )?;
-        cx.command(CommandId::literal(COMMAND_CLOSE), "Close Project", {
-            let workspace = workspace.clone();
-            move |cx| {
-                let mut state = workspace.state.borrow_mut();
-                state
-                    .active
-                    .argument_saves
-                    .idle()
-                    .map_err(CommandError::Failed)?;
-                if state.active.task.is_some() {
-                    return Err(CommandError::failed(
-                        "stop this project's task before closing it",
-                    ));
+        let closing = workspace.clone();
+        cx.register_command(
+            CommandDefinition::new(CommandId::literal(COMMAND_CLOSE), "Close Project", {
+                let workspace = workspace.clone();
+                move |cx| {
+                    let mut state = workspace.state.borrow_mut();
+                    state
+                        .active
+                        .refresh
+                        .report_unfinished_creations("the workspace was closed", cx);
+                    state.active = state
+                        .others
+                        .pop_first()
+                        .map(|(_, session)| session)
+                        .unwrap_or_default();
+                    drop(state);
+                    cx.shell.set_status("Project closed");
+                    workspace.configurations_changed(cx);
+                    Ok(())
                 }
-                state
-                    .active
-                    .refresh
-                    .report_unfinished_creations("the workspace was closed", cx);
-                state.active = state
-                    .others
-                    .pop_first()
-                    .map(|(_, session)| session)
-                    .unwrap_or_default();
-                drop(state);
-                cx.shell.set_status("Project closed");
-                workspace.configurations_changed(cx);
+            })
+            .available_when(move |_, _, _| {
+                let state = closing.state.borrow();
+                if state.active.current.is_none() {
+                    return Err("no project is open".into());
+                }
+                state.active.argument_saves.idle()?;
+                if state.active.task.is_some() {
+                    return Err("stop this project's task before closing it".into());
+                }
                 Ok(())
-            }
-        })?;
+            }),
+        )?;
         cx.menu_item(
             MenuId::literal(MENU_FILE),
             "close-project",

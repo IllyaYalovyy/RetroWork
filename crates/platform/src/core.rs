@@ -7,7 +7,7 @@ use semver::Version;
 
 use crate::{
     activation::ActivationContext,
-    command::CommandError,
+    command::{CommandDefinition, CommandError},
     contribution::ViewLocation,
     id::{CommandId, MenuId, ViewId},
     layout::DockLayout,
@@ -141,21 +141,32 @@ impl Module for CoreModule {
         )?;
         cx.key_binding("ctrl-q", CommandId::literal(COMMAND_EXIT), None)?;
 
-        cx.command(
-            CommandId::literal(COMMAND_CLOSE_DOCUMENT),
-            "Close Document",
-            |cx| {
-                match cx.shell.active_document_index() {
-                    Some(index) => {
-                        let title = cx.shell.documents()[index].title.clone();
-                        if cx.shell.close_document(index) {
-                            cx.shell.set_status(format!("Closed {title}"));
-                        }
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_CLOSE_DOCUMENT),
+                "Close Document",
+                |cx| {
+                    let index = cx
+                        .shell
+                        .active_document_index()
+                        .ok_or_else(|| CommandError::failed("No document to close"))?;
+                    let title = cx.shell.documents()[index].title.clone();
+                    if cx.shell.close_document(index) {
+                        cx.shell.set_status(format!("Closed {title}"));
                     }
-                    None => cx.shell.set_status("No document to close"),
+                    Ok(())
+                },
+            )
+            .available_when(|shell, _, _| {
+                let index = shell
+                    .active_document_index()
+                    .ok_or("No document to close")?;
+                match shell.document_can_close(index) {
+                    Err(crate::CloseError::Blocked(reason)) => Err(reason),
+                    // Close can still ask the user to discard unsaved edits.
+                    Ok(()) | Err(crate::CloseError::Unsaved { .. }) => Ok(()),
                 }
-                Ok(())
-            },
+            }),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_FILE),
@@ -181,14 +192,22 @@ impl Module for CoreModule {
         )?;
         cx.key_binding("ctrl-4", CommandId::literal(COMMAND_SHOW_OUTPUT), None)?;
 
-        cx.command(
-            CommandId::literal(COMMAND_CLEAR_OUTPUT),
-            "Clear Output",
-            |cx| {
-                cx.shell.output().clear();
-                cx.shell.set_status("Output cleared");
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_CLEAR_OUTPUT),
+                "Clear Output",
+                |cx| {
+                    cx.shell.output().clear();
+                    cx.shell.set_status("Output cleared");
+                    Ok(())
+                },
+            )
+            .available_when(|shell, _, _| {
+                if shell.output().lines().is_empty() {
+                    return Err("Output is already empty".into());
+                }
                 Ok(())
-            },
+            }),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_VIEW),

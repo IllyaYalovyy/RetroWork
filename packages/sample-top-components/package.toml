@@ -14,6 +14,7 @@ timeout-ms = 5000
 [[command]]
 id = "sample.top-components.run"
 title = "Top Components"
+requires-document = { kind = "logs.source", reason = "Open a log to show its top components" }
 
 [[menu-item]]
 menu = "tools"

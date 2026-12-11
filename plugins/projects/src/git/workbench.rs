@@ -861,12 +861,7 @@ mod tests {
         retrowork_platform::document_session::DocumentSession,
     ) {
         retrowork_editor::open_source_file(platform.shell_mut(), path);
-        platform
-            .execute(
-                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-                None,
-            )
-            .unwrap();
+        platform.flush_requests().unwrap();
         await_git(platform, |platform| {
             platform
                 .shell()
@@ -1532,12 +1527,7 @@ mod tests {
         *git_service.repositories.borrow_mut() =
             Arc::new(Repositories::read(std::slice::from_ref(&root)));
         retrowork_editor::open_source_file(platform.shell_mut(), &path);
-        platform
-            .execute(
-                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-                None,
-            )
-            .unwrap();
+        platform.flush_requests().unwrap();
         let original = platform.shell().active_document().unwrap().id;
 
         let staged = staged_row(&platform, &root, Path::new("source.txt"));
@@ -1637,12 +1627,7 @@ mod tests {
         std::fs::write(&target, "outside\n").unwrap();
 
         let mut platform = platform();
-        let dispatch = |platform: &mut Platform| {
-            platform.execute(
-                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-                None,
-            )
-        };
+        let dispatch = |platform: &mut Platform| platform.flush_requests();
         open_working_file(platform.shell_mut(), &file).unwrap();
         std::fs::rename(&file, &parked).unwrap();
         std::os::unix::fs::symlink(&target, &file).unwrap();

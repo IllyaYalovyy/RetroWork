@@ -755,7 +755,8 @@ impl Shell {
     }
 
     /// Prevents closing while a worker owns the destination, even if the text is unchanged.
-    fn document_can_close(&self, index: usize) -> Result<(), crate::CloseError> {
+    /// Returns the current close blocker for a valid document index, if any.
+    pub(crate) fn document_can_close(&self, index: usize) -> Result<(), crate::CloseError> {
         if self
             .resource_changes
             .contains_key(&self.documents[index].id)

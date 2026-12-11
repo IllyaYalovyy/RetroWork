@@ -1294,8 +1294,7 @@ mod tests {
     use retrowork_editor::{COMMAND_SAVE_AS, DOCUMENT_SOURCE, EditorModule};
     use retrowork_platform::document_file;
     use retrowork_platform::{
-        CommandId, DocumentKind, Platform, ViewTarget, core::COMMAND_CLEAR_OUTPUT,
-        document_session::SourceEvent,
+        CommandId, DocumentKind, Platform, ViewTarget, document_session::SourceEvent,
     };
     use ropey::Rope;
     use serde_json::json;
@@ -1327,9 +1326,7 @@ mod tests {
             DocumentKind::literal(DOCUMENT_SOURCE),
             file.display().to_string(),
         );
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
         settle(&mut platform, "the file loads", |platform| {
             Loaded::find(platform.shell(), &file).is_some()
         });
@@ -1353,9 +1350,7 @@ mod tests {
         reveal(platform.shell_mut(), loaded, file, point, REFUSAL);
         let status = platform.shell().status().to_owned();
         // Requests the move made take effect after the turn.
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
         status
     }
 
@@ -1375,9 +1370,7 @@ mod tests {
             DocumentKind::literal(DOCUMENT_SOURCE),
             main.display().to_string(),
         );
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
         settle(&mut platform, "the origin loads", |platform| {
             open_session(platform.shell(), &main).is_some()
         });
@@ -1406,9 +1399,7 @@ mod tests {
         navigation.open_location(&location, lib.parent().unwrap(), platform.shell_mut());
         assert!(navigation.opening.borrow().is_some());
         fs::write(&lib, "// added above the result\npub fn greet() {}\n").unwrap();
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
         settle(
             &mut platform,
             "the stale destination is refused",
@@ -1435,9 +1426,7 @@ mod tests {
             assert!(navigation.opening.borrow().is_some());
             let point = TextPoint::new(1, 2);
             jump(platform.shell_mut(), &lib, point);
-            platform
-                .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-                .unwrap();
+            platform.flush_requests().unwrap();
             settle(
                 &mut platform,
                 "the load finished and obsolete jump was dropped",
@@ -1459,8 +1448,7 @@ mod tests {
         fs::remove_file(&lib).unwrap();
         let navigation = platform.services().get::<Navigation>().unwrap();
         navigation.open_location(&location, lib.parent().unwrap(), platform.shell_mut());
-        let command = CommandId::literal(COMMAND_CLEAR_OUTPUT);
-        platform.execute(&command, None).unwrap();
+        platform.flush_requests().unwrap();
         let id = source_document(platform.shell(), &lib).unwrap().id;
         assert_eq!(
             navigation.opening.borrow().as_ref().unwrap().document,
@@ -1474,7 +1462,7 @@ mod tests {
             DocumentKind::literal(DOCUMENT_SOURCE),
             lib.display().to_string(),
         );
-        platform.execute(&command, None).unwrap();
+        platform.flush_requests().unwrap();
         settle(&mut platform, "the new source tab loads", |p| {
             Loaded::find(p.shell(), &lib).is_some()
         });
@@ -1561,9 +1549,7 @@ mod tests {
             DocumentKind::literal(DOCUMENT_SOURCE),
             main.display().to_string(),
         );
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
         settle(&mut platform, "the origin loads", |platform| {
             open_session(platform.shell(), &main).is_some()
         });
@@ -1650,7 +1636,14 @@ mod tests {
         controlled.wait_for_looks(1);
         // The UI goes on while the worker looks at the link.
         platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
+            .shell()
+            .output()
+            .append("Before clearing", Tone::Normal);
+        platform
+            .execute(
+                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
+                None,
+            )
             .unwrap();
         assert_eq!(platform.shell().status(), "Output cleared");
         assert_eq!(platform.shell().documents().len(), 1, "nothing opened yet");
@@ -1758,9 +1751,7 @@ mod tests {
             DocumentKind::literal(DOCUMENT_SOURCE),
             lib.display().to_string(),
         );
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
         settle(&mut platform, "the target loads", |platform| {
             open_session(platform.shell(), &lib).is_some()
         });

@@ -779,6 +779,7 @@ impl Module for LogsModule {
         )?;
 
         let cleared = Rc::clone(&workspace);
+        let log = Rc::clone(&workspace);
         cx.register_command(
             CommandDefinition::new(
                 CommandId::literal(COMMAND_FILTER_CLEAR),
@@ -790,7 +791,15 @@ impl Module for LogsModule {
                     Ok(())
                 },
             )
-            .available_when(workspace.needs_active_log()),
+            .available_when(move |shell, _, _| {
+                let document = log
+                    .require_active(shell)
+                    .map_err(|error| error.to_string())?;
+                if document.state.borrow().filter.is_empty() {
+                    return Err("The log filter is already clear".into());
+                }
+                Ok(())
+            }),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_FILTERS),
@@ -855,6 +864,64 @@ impl Module for LogsModule {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn log_commands_follow_the_active_tab_and_filter() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("test.log");
+        fs::write(&path, "first\nsecond\n").unwrap();
+        let mut platform = retrowork_platform::Platform::builder()
+            .module(LogsModule)
+            .build();
+        let workspace = platform.services().get::<LogWorkspace>().unwrap();
+        workspace.state.borrow_mut().sources.push(LogSource {
+            id: "test".into(),
+            title: "Test".into(),
+            group: "Test".into(),
+            path,
+            owner: ModuleId::literal(MODULE_ID),
+        });
+        let clear = CommandId::literal(COMMAND_FILTER_CLEAR);
+        let reload = CommandId::literal(COMMAND_RELOAD);
+        let no_log = Some("no log is open; select one in Sources first");
+        for command in [&clear, &reload] {
+            assert_eq!(
+                platform.command_disabled_reason(command, None).as_deref(),
+                no_log
+            );
+        }
+        platform
+            .shell_mut()
+            .open_document(DocumentKind::literal(DOCUMENT_KIND), "test");
+        let close = CommandId::literal(retrowork_platform::core::COMMAND_CLOSE_DOCUMENT);
+        platform.flush_requests().unwrap();
+        assert_eq!(platform.command_disabled_reason(&reload, None), None);
+        platform.execute(&reload, None).unwrap();
+        let document = workspace.document("test").unwrap();
+        assert_eq!(
+            platform.command_disabled_reason(&clear, None).as_deref(),
+            Some("The log filter is already clear")
+        );
+        let id = platform.shell().active_document().unwrap().id;
+        platform
+            .view_event(
+                &retrowork_platform::ViewTarget::Document(id),
+                ViewEvent::FilterChanged("second".into()),
+            )
+            .unwrap();
+        assert_eq!(platform.command_disabled_reason(&clear, None), None);
+        platform.execute(&clear, None).unwrap();
+        assert!(document.filter().is_empty());
+        assert_eq!(
+            platform.command_disabled_reason(&clear, None).as_deref(),
+            Some("The log filter is already clear")
+        );
+        platform.execute(&close, None).unwrap();
+        assert_eq!(
+            platform.command_disabled_reason(&reload, None).as_deref(),
+            no_log
+        );
+    }
 
     #[derive(Clone)]
     struct RetargetingFactory {
@@ -939,10 +1006,7 @@ mod tests {
             platform
                 .shell_mut()
                 .open_document(DocumentKind::literal(DOCUMENT_KIND), resource);
-            platform.execute(
-                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-                None,
-            )
+            platform.flush_requests()
         };
         open(&mut platform, "other").unwrap();
         let other = platform.shell().active_document().unwrap().id;

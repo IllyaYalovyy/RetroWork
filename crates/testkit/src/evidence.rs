@@ -661,15 +661,23 @@ pub const SUBJECTS: &[Subject] = &[
         scenario: "command-palette",
         control: "misaimed-pointer-in-the-command-palette",
         checkpoints: &[
+            "unavailable-close-menu",
+            "unavailable-macro-palette",
+            "empty-output-palette",
+            "empty-output-shortcut",
+            "close-project-blocked",
+            "close-project-ready",
             "all-commands",
             "fuzzy-filtered",
             "ran-in-the-editor",
             "opened-by-menu",
             "unavailable-command",
             "log-command-refused",
+            "unavailable-finder-menu",
             "pasted-at-the-cursor",
             "command-took-the-focus",
             "no-match",
+            "unavailable-process-command",
             "final",
         ],
         prefix: "command-palette",
@@ -794,7 +802,7 @@ pub const SUBJECTS: &[Subject] = &[
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[crate::scenarios::SAMPLE_LANGUAGE];
+pub const UNDER_REVIEW: &[&str] = &["command-palette"];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

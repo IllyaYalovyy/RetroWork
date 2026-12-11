@@ -25,7 +25,6 @@ use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, DocumentId, DocumentKind, Module,
     ModuleManifest, Platform, Severity, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
-    core::COMMAND_CLEAR_OUTPUT,
     document_session::{DocumentSession, SourceEvent},
     task::{Captured, OutputLine, ProcessSpec},
 };
@@ -343,9 +342,7 @@ fn rust_analyzer_follows_unsaved_edits_across_a_restart_and_exits_at_shutdown() 
         DocumentKind::literal(DOCUMENT_SOURCE),
         root.join("src/lib.rs").to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::new(COMMAND_CLEAR_OUTPUT).unwrap(), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let id = platform.shell().active_document().unwrap().id;
     ready(&mut platform);
     assert_eq!(symbols(&mut platform, id), ["existing"]);
@@ -572,9 +569,7 @@ fn rust_analyzer_diagnostics_and_navigation_cross_packages() {
         DocumentKind::literal(DOCUMENT_SOURCE),
         main.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::new(COMMAND_CLEAR_OUTPUT).unwrap(), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let (id, _) = active(&platform);
     ready(&mut platform);
 
@@ -1201,9 +1196,7 @@ fn open(platform: &mut Platform, path: &Path) -> DocumentId {
         DocumentKind::literal(DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::new(COMMAND_CLEAR_OUTPUT).unwrap(), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let (id, _) = active(platform);
     settle(platform, "the document loads", |platform| {
         active(platform).1.is_some()
@@ -1722,9 +1715,7 @@ fn open_policy_source(platform: &mut Platform, root: &Path) -> (DocumentId, Docu
         DocumentKind::literal(DOCUMENT_SOURCE),
         root.join("src/lib.rs").to_str().unwrap(),
     );
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     settle(platform, "the source is loaded", |platform| {
         platform
             .shell()
@@ -1776,6 +1767,13 @@ pub fn panic_report(_: TokenStream) -> TokenStream {
     )
     .unwrap();
     let mut platform = platform();
+    let expand_macro = CommandId::literal("rust.expand-macro");
+    assert_eq!(
+        platform
+            .command_disabled_reason(&expand_macro, None)
+            .as_deref(),
+        Some("Open a Rust source file to expand a macro")
+    );
     open_project(&mut platform, fixture.path());
     let (document, session) = open_policy_source(&mut platform, fixture.path());
     edit_policy_source(&mut platform, document, TEXT);
@@ -1796,6 +1794,7 @@ pub fn panic_report(_: TokenStream) -> TokenStream {
         );
     };
     await_analysis(&mut platform, 6);
+    assert_eq!(platform.command_disabled_reason(&expand_macro, None), None);
     let expand = |platform: &mut Platform| {
         platform
             .execute(&CommandId::literal("rust.expand-macro"), None)
@@ -5694,9 +5693,7 @@ fn projects_refreshes_scoped_modules_after_a_multi_frame_unsaved_revision() {
             DocumentKind::literal(DOCUMENT_SOURCE),
             path.to_str().unwrap(),
         );
-        platform
-            .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-            .unwrap();
+        platform.flush_requests().unwrap();
         settle(&mut platform, "the overlay editor loads", |p| {
             p.shell().active_document().is_some_and(|doc| {
                 doc.backing_file() == Some(path.as_path()) && doc.provider.session().is_some()

@@ -35,10 +35,10 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use catalog::{Candidate, Limits};
 use finder::{Finder, Results};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
-    DocumentFactory, DocumentKind, FilterModel, FocusTarget, MenuId, Module, ModuleManifest,
-    ModuleResource, OpenedDocument, Setting, SettingDefinition, Shell, TableColumn, TableModel,
-    TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewProvider, core::MENU_TOOLS,
+    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
+    Dependency, DocumentFactory, DocumentKind, FilterModel, FocusTarget, MenuId, Module,
+    ModuleManifest, ModuleResource, OpenedDocument, Setting, SettingDefinition, Shell, TableColumn,
+    TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewProvider, core::MENU_TOOLS,
 };
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
@@ -141,8 +141,12 @@ impl Module for FileFinderModule {
         cx.provide(Rc::new(search.clone()))?;
         for (id, item, title, key) in COMMANDS {
             let command = CommandId::literal(id);
-            let search = search.clone();
-            cx.command(command.clone(), title, move |cx| search.run(id, cx))?;
+            let handler = search.clone();
+            let availability = search.clone();
+            cx.register_command(
+                CommandDefinition::new(command.clone(), title, move |cx| handler.run(id, cx))
+                    .available_when(move |shell, _, _| availability.available(id, shell)),
+            )?;
             cx.key_binding(key, command.clone(), None)?;
             cx.menu_item(MenuId::literal(MENU_TOOLS), item, title, command, None, 10)?;
         }
@@ -197,6 +201,38 @@ struct Inner {
 struct Search(Rc<Inner>);
 
 impl Search {
+    /// Only the result commands need the Find File tab to be active.
+    fn available(&self, command: &str, shell: &Shell) -> Result<(), String> {
+        let state = self.0.state.borrow();
+        match command {
+            COMMAND_REFRESH if state.finder.is_none() => return Err("Open Find File first".into()),
+            COMMAND_NEXT | COMMAND_PREVIOUS | COMMAND_OPEN => {}
+            _ => return Ok(()),
+        }
+        if shell
+            .active_document()
+            .is_none_or(|document| document.kind.as_str() != DOCUMENT_FINDER)
+        {
+            return Err("Switch to Find File first".into());
+        }
+        if state.rows.is_empty() {
+            return Err("There are no file results".into());
+        }
+        match command {
+            COMMAND_NEXT if state.selected >= state.rows.len() - 1 => {
+                Err("There is no next file result".into())
+            }
+            COMMAND_PREVIOUS if state.selected == 0 => {
+                Err("There is no previous file result".into())
+            }
+            COMMAND_OPEN => self
+                .selected_file(&state, shell)
+                .map(drop)
+                .map_err(str::to_owned),
+            _ => Ok(()),
+        }
+    }
+
     fn run(&self, command: &str, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         match command {
             COMMAND_FIND => self.find(cx),
@@ -305,39 +341,50 @@ impl Search {
                 .any(|project| *project.root == *candidate.root))
     }
 
-    /// Opens the selected match. The file is checked on a worker thread, and
-    /// the project is checked again when that answer arrives.
+    /// Checks the visible selection against the latest results and project set.
+    fn selected_file<'a>(
+        &self,
+        state: &'a State,
+        shell: &Shell,
+    ) -> Result<&'a Candidate, &'static str> {
+        let candidate = state
+            .results
+            .files
+            .get(..state.rows.len())
+            .and_then(|files| files.get(state.selected))
+            .ok_or("No file is selected")?;
+        if state.opening {
+            return Err("Another file is still opening");
+        }
+        let current = state
+            .finder
+            .as_ref()
+            .is_some_and(|finder| finder.contains(candidate));
+        if !current || !self.is_open(candidate, state.include_dependencies, shell) {
+            return Err("Search results changed; select again");
+        }
+        Ok(candidate)
+    }
+
+    /// Checks the selected file on a worker, then checks its project again on delivery.
     fn open_selected(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let candidate = {
             let mut state = self.0.state.borrow_mut();
-            let candidate = state
-                .results
-                .files
-                .get(state.selected)
-                .cloned()
-                .ok_or_else(|| CommandError::failed("No file is selected"))?;
-            if state.opening {
-                return Err(CommandError::failed("Another file is still opening"));
-            }
-            let current = state
-                .finder
-                .as_ref()
-                .is_some_and(|finder| finder.contains(&candidate));
-            if !current || !self.is_open(&candidate, state.include_dependencies, cx.shell) {
-                return Err(CommandError::failed("Search results changed; select again"));
-            }
+            let candidate = self
+                .selected_file(&state, cx.shell)
+                .map_err(CommandError::failed)?
+                .clone();
             state.opening = true;
             candidate
         };
         let inbox = cx.services.inbox();
-        let thread_candidate = candidate.clone();
         let spawned = std::thread::Builder::new()
             .name("file-finder-open".into())
             .spawn(move || {
-                let path = thread_candidate.canonical_path();
+                let path = candidate.canonical_path();
                 let _ = inbox.post_blocking(Box::new(move |cx| {
                     if let Some(search) = cx.services.get::<Search>() {
-                        search.opened(&thread_candidate, path, cx);
+                        search.opened(&candidate, path, cx);
                     }
                 }));
             });
@@ -521,7 +568,7 @@ impl ViewProvider for Search {
             }
             ViewEvent::RowSelect(index) => {
                 let mut state = self.0.state.borrow_mut();
-                if index < state.results.files.len() {
+                if index < state.rows.len() {
                     state.selected = index;
                 }
             }

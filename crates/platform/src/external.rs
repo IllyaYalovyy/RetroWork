@@ -74,9 +74,9 @@ use serde_json::{Value, json};
 use crate::{
     ShutdownWorker,
     activation::ActivationContext,
-    command::CommandContext,
+    command::{CommandContext, CommandDefinition},
     core::VIEW_OUTPUT,
-    id::{CommandId, ModuleId, ViewId},
+    id::{CommandId, DocumentKind, ModuleId, ViewId},
     model::Tone,
     module::ActivationError,
     services::ModuleResource,
@@ -720,19 +720,28 @@ pub(crate) fn resolve_program(package_dir: &Path, command: &str) -> Result<PathB
     }
 }
 
+/// An optional active document kind required by a process command.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RequiredDocument {
+    kind: DocumentKind,
+    reason: String,
+}
+
 /// Registers `command` so that invoking it asks the plugin behind `host`.
 pub(crate) fn register_command(
     cx: &mut ActivationContext<'_>,
     host: &Rc<ProcessHost>,
     command: &CommandId,
     title: &str,
+    required: Option<RequiredDocument>,
 ) -> Result<(), ActivationError> {
     let host = Rc::clone(host);
     let inbox = cx.inbox();
     let plugin = cx.module().clone();
     let id = command.clone();
     let title = title.to_owned();
-    cx.command(command.clone(), &title.clone(), move |cx| {
+    let mut definition = CommandDefinition::new(command.clone(), title.clone(), move |cx| {
         let document = cx.shell.active_document().map(|document| {
             json!({
                 "kind": document.kind.as_str(),
@@ -777,7 +786,20 @@ pub(crate) fn register_command(
                 }));
         });
         Ok(())
-    })
+    });
+    if let Some(required) = required {
+        definition = definition.available_when(move |shell, _, _| {
+            if shell
+                .active_document()
+                .is_some_and(|doc| doc.kind == required.kind)
+            {
+                Ok(())
+            } else {
+                Err(required.reason.clone())
+            }
+        });
+    }
+    cx.register_command(definition)
 }
 
 #[cfg(test)]

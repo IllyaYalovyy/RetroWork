@@ -654,9 +654,7 @@ fn save_all_keeps_other_folders_saving_when_a_background_file_conflicts() {
 #[test]
 fn save_all_reports_busy_destinations_and_still_admits_other_documents() {
     use retrowork_editor::{COMMAND_SAVE_ALL, COMMAND_SAVE_AS, DOCUMENT_SOURCE};
-    use retrowork_platform::{
-        DocumentKind, core::COMMAND_CLEAR_OUTPUT, document_session::SourceEvent,
-    };
+    use retrowork_platform::{DocumentKind, document_session::SourceEvent};
     let directory = sources();
     let mut platform = platform();
     let mut documents = Vec::new();
@@ -665,7 +663,7 @@ fn save_all_reports_busy_destinations_and_still_admits_other_documents() {
             DocumentKind::literal(DOCUMENT_SOURCE),
             directory.path().join(name).to_str().unwrap(),
         );
-        execute(&mut platform, COMMAND_CLEAR_OUTPUT).unwrap();
+        platform.flush_requests().unwrap();
         let id = platform.shell().active_document().unwrap().id;
         settle(
             &mut platform,
@@ -720,9 +718,7 @@ fn save_all_reports_busy_destinations_and_still_admits_other_documents() {
 #[test]
 fn reload_requires_current_consent_and_keeps_edits_after_failed_or_stale_reads() {
     use retrowork_editor::{COMMAND_RELOAD, COMMAND_SAVE, DOCUMENT_SOURCE};
-    use retrowork_platform::{
-        DocumentKind, core::COMMAND_CLEAR_OUTPUT, document_session::SourceEvent,
-    };
+    use retrowork_platform::{DocumentKind, document_session::SourceEvent};
     let directory = sources();
     let path = directory.path().join("tool.src");
     let mut platform = platform();
@@ -730,7 +726,7 @@ fn reload_requires_current_consent_and_keeps_edits_after_failed_or_stale_reads()
         DocumentKind::literal(DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
-    execute(&mut platform, COMMAND_CLEAR_OUTPUT).unwrap();
+    platform.flush_requests().unwrap();
     let id = platform.shell().active_document().unwrap().id;
     settle(
         &mut platform,
@@ -783,7 +779,7 @@ fn reload_requires_current_consent_and_keeps_edits_after_failed_or_stale_reads()
         DocumentKind::literal(DOCUMENT_SOURCE),
         directory.path().join("main.src").to_str().unwrap(),
     );
-    execute(&mut platform, COMMAND_CLEAR_OUTPUT).unwrap();
+    platform.flush_requests().unwrap();
     let other = platform.shell().active_document().unwrap().id;
     assert_ne!(other, id);
     platform.answer_confirmation(&request, true);
@@ -859,8 +855,7 @@ fn open_source(platform: &mut Platform, path: &Path) -> DocumentId {
         DocumentKind::literal(DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
-    // Running any command lets the platform process the open request.
-    execute(platform, retrowork_platform::core::COMMAND_CLEAR_OUTPUT).unwrap();
+    platform.flush_requests().unwrap();
     let id = platform.shell().active_document().unwrap().id;
     settle(
         platform,
@@ -1579,11 +1574,7 @@ fn aliases_of_a_file_with_an_unrepresentable_resolved_path_open_nothing() {
             DocumentKind::literal(DOCUMENT_SOURCE),
             root.join(name).to_str().unwrap(),
         );
-        let error = execute(
-            &mut platform,
-            retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-        )
-        .unwrap_err();
+        let error = platform.flush_requests().unwrap_err();
         assert!(error.to_string().contains("not valid UTF-8"), "{error}");
         assert!(platform.shell().documents().is_empty());
     }
@@ -1736,11 +1727,7 @@ fn a_deleted_draft_survives_restart_without_opening_the_recreated_file() {
         .unwrap()
         .apply(platform.shell_mut())
         .unwrap();
-    execute(
-        &mut platform,
-        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-    )
-    .unwrap();
+    platform.flush_requests().unwrap();
     end_session(platform);
     fs::write(&former, "recreated file").unwrap();
 
@@ -1867,11 +1854,7 @@ fn tabs_drafts_and_commands_saved_by_the_earlier_projects_editor_still_work() {
     platform
         .shell_mut()
         .open_document(DocumentKind::literal(KIND), tool.to_str().unwrap());
-    execute(
-        &mut platform,
-        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-    )
-    .unwrap();
+    platform.flush_requests().unwrap();
     let id = platform.shell().active_document().unwrap().id;
     settle(
         &mut platform,
@@ -2182,11 +2165,7 @@ fn opened_sources_have_their_session_before_they_are_drawn() {
             directory.path().join(name).to_str().unwrap(),
         );
     }
-    execute(
-        &mut platform,
-        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-    )
-    .unwrap();
+    platform.flush_requests().unwrap();
     // Only the platform's own turns run here; no document is drawn.
     settle(&mut platform, "both sessions exist", |platform| {
         platform
@@ -2496,11 +2475,7 @@ fn search_commands_refuse_a_document_that_is_not_a_source() {
     platform
         .shell_mut()
         .open_document(DocumentKind::literal("test.notes"), "notes");
-    execute(
-        &mut platform,
-        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-    )
-    .unwrap();
+    platform.flush_requests().unwrap();
     for id in [COMMAND_FIND, COMMAND_REPLACE, COMMAND_GO_TO_LINE] {
         let reason = platform.command_disabled_reason(&command(id), None);
         assert_eq!(
@@ -2519,11 +2494,7 @@ fn search_commands_wait_while_a_source_loads() {
         DocumentKind::literal(DOCUMENT_SOURCE),
         directory.path().join("main.src").to_str().unwrap(),
     );
-    execute(
-        &mut platform,
-        retrowork_platform::core::COMMAND_CLEAR_OUTPUT,
-    )
-    .unwrap();
+    platform.flush_requests().unwrap();
     // The file may have loaded already; while it has not, the reason says so.
     if let Some(reason) = platform.command_disabled_reason(&command(COMMAND_FIND), None) {
         assert_eq!(reason, "Source is not loaded");

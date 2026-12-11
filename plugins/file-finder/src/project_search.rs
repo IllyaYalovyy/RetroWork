@@ -3,9 +3,9 @@
 use crate::replace::{Pending, Replace, SessionVersions};
 use crate::scan::{self, Counts, Job, Limit, ProjectScan, Update};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
-    DocumentKind, MenuId, ModuleResource, NativeModel, NativeValue, OpenedDocument, Shell,
-    TextPoint, ViewContent, ViewEvent, ViewProvider,
+    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
+    DocumentFactory, DocumentKind, MenuId, ModuleResource, NativeModel, NativeValue,
+    OpenedDocument, Shell, TextPoint, ViewContent, ViewEvent, ViewProvider,
     workspace_edit::{DiskCompletion, EditError, WorkspaceEdit},
 };
 use retrowork_projects::ProjectWorkspace;
@@ -171,9 +171,22 @@ pub(super) fn contribute(
         )?;
     }
     let undo = CommandId::literal(COMMAND_UNDO_REPLACE);
-    cx.command(undo.clone(), "Undo Project Replacement", move |cx| {
-        search.undo(cx)
-    })?;
+    let availability = search.clone();
+    cx.register_command(
+        CommandDefinition::new(undo.clone(), "Undo Project Replacement", move |cx| {
+            search.undo(cx)
+        })
+        .available_when(move |_, _, _| {
+            let state = availability.0.state.borrow();
+            if state.replace.running() {
+                return Err("A project replacement is in progress".into());
+            }
+            if state.replace.last.is_none() {
+                return Err("There is no project replacement to undo".into());
+            }
+            Ok(())
+        }),
+    )?;
     cx.menu_item(
         MenuId::literal(retrowork_editor::MENU_EDIT),
         "undo-project-replacement",
@@ -508,9 +521,6 @@ impl Search {
     fn undo(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let edit = {
             let mut state = self.0.state.borrow_mut();
-            if state.replace.running() {
-                return Err(CommandError::failed("A project replacement is in progress"));
-            }
             let edit =
                 state.replace.last.take().ok_or_else(|| {
                     CommandError::failed("There is no project replacement to undo")

@@ -27,7 +27,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind,
     FocusTarget, MenuId, Module, ModuleManifest, Platform, TableModel, TextPoint, ViewContent,
     ViewEvent, ViewId, ViewTarget,
-    core::{COMMAND_CLEAR_OUTPUT, COMMAND_TOGGLE_BOTTOM_DOCK},
+    core::COMMAND_TOGGLE_BOTTOM_DOCK,
     document_session::{DocumentSession, SourceEvent},
     task::Cancellation,
 };
@@ -309,7 +309,7 @@ fn open(platform: &mut Platform, path: &Path) -> DocumentId {
         DocumentKind::literal(DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
-    execute(platform, COMMAND_CLEAR_OUTPUT);
+    platform.flush_requests().unwrap();
     let id = platform.shell().active_document().unwrap().id;
     settle(platform, "the document loaded", |platform| {
         session(platform, id).is_some()
@@ -1471,7 +1471,7 @@ fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
 
     fs::write(&settings, "[editor]\nsemantic-highlighting = false\n").unwrap();
     platform.settings().reload(platform.shell_mut());
-    execute(&mut platform, COMMAND_CLEAR_OUTPUT);
+    platform.flush_requests().unwrap();
     assert!(reopened_session.semantic_highlighting().is_none());
     edit(&mut platform, reopened, "More");
     let analysis_epoch = servers(&platform)
@@ -1493,7 +1493,7 @@ fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
 
     fs::write(&settings, "[editor]\nsemantic-highlighting = true\n").unwrap();
     platform.settings().reload(platform.shell_mut());
-    execute(&mut platform, COMMAND_CLEAR_OUTPUT);
+    platform.flush_requests().unwrap();
     let enabled = wait_request(&mut platform, 5);
     reply(&mut platform, reopened, &enabled, json!([0, 0, 4, 0, 0]));
     assert!(matches!(
@@ -4161,9 +4161,11 @@ fn a_paused_disk_edit_keeps_input_live_and_rolls_back_after_a_late_buffer_edit()
             DocumentKind::literal(DOCUMENT_SOURCE),
             second.to_str().unwrap(),
         );
-        let blocked = run(&mut pair.platform, COMMAND_CLEAR_OUTPUT).unwrap_err();
+        let blocked = pair.platform.flush_requests().unwrap_err();
         assert!(
-            blocked.contains("A workspace edit is in progress"),
+            blocked
+                .to_string()
+                .contains("A workspace edit is in progress"),
             "{blocked}"
         );
         assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());

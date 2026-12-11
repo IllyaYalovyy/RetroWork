@@ -109,34 +109,37 @@ impl Expansions {
             .is_some_and(|project| Policy::at(&self.projects, &project.root).proc_macros)
     }
 
-    fn expand(self: &Rc<Self>, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let doc = cx
-            .shell
+    /// Finds the loaded source and analyzer position needed to submit an expansion.
+    fn target(&self, shell: &Shell) -> Result<(Origin, lsp_types::Position), String> {
+        let doc = shell
             .active_document()
             .filter(|doc| {
                 doc.backing_file()
                     .is_some_and(|path| path.extension().is_some_and(|ext| ext == "rs"))
             })
-            .ok_or_else(|| CommandError::failed("Open a Rust source file to expand a macro"))?;
+            .ok_or("Open a Rust source file to expand a macro")?;
         let session = doc
             .provider
             .analysis_session()
-            .ok_or_else(|| CommandError::failed("Wait for the Rust source to load"))?;
+            .ok_or("Wait for the Rust source to load")?;
         self.servers
             .analysis_epoch(doc.id, METHOD)
-            .map_err(|error| CommandError::failed(error.to_string()))?;
+            .map_err(|error| error.to_string())?;
         let (_, position) = self
             .servers
-            .document_position(cx.shell, doc.id)
-            .ok_or_else(|| {
-                CommandError::failed("rust-analyzer has no position for this document")
-            })?;
+            .document_position(shell, doc.id)
+            .ok_or("rust-analyzer has no position for this document")?;
         let origin = Origin {
             document: doc.id,
             path: session.path(),
             revision: session.revision(),
             point: session.cursor(),
         };
+        Ok((origin, position))
+    }
+
+    fn expand(self: &Rc<Self>, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let (origin, position) = self.target(cx.shell).map_err(CommandError::failed)?;
         let proc_macros = self.proc_macros(&origin.path);
         if let Some(previous) = self.pending.take() {
             self.servers.cancel(&previous);
@@ -275,11 +278,13 @@ pub(super) fn contribute(
     });
     cx.document_factory(DocumentKind::literal(KIND), expansions.clone())?;
     let command = CommandId::literal(COMMAND);
-    cx.register_command(CommandDefinition::new(
-        command.clone(),
-        "Expand Macro",
-        move |cx| expansions.expand(cx),
-    ))?;
+    let availability = expansions.clone();
+    cx.register_command(
+        CommandDefinition::new(command.clone(), "Expand Macro", move |cx| {
+            expansions.expand(cx)
+        })
+        .available_when(move |shell, _, _| availability.target(shell).map(drop)),
+    )?;
     cx.menu_item(
         MenuId::literal(MENU_CODE),
         "expand-macro",

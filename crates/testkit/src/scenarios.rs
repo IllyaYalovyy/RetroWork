@@ -566,7 +566,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "command-palette",
-        proves: "Ctrl+Shift+P and View > Command Palette… list every command with its menu path and shortcut; typing filters them by fuzzy match; Enter and a click run the entry where the user was, with the editor's selection and cursor; arrow keys move the highlight; a command that cannot run is shown with its reason and is refused by Enter and click; Escape and a click outside close the palette without running anything and give the keyboard back to the editor or find field that had it; a log command is refused while a source is active; the shortcut replaces an open context menu; a command that asks for focus gets it",
+        proves: "Ctrl+Shift+P and View > Command Palette… list every command with its menu path and shortcut; typing filters them by fuzzy match; Enter and a click run the entry where the user was, with the editor's selection and cursor; arrow keys move the highlight; a command that cannot run is shown with its reason and is refused by Enter and click; Escape and a click outside close the palette without running anything and give the keyboard back to the editor or find field that had it; Close and Close Project explain why they are disabled in an empty workbench; log and Find File commands show their reasons in menus and the palette while a source is active; the shortcut replaces an open context menu; a command that asks for focus gets it",
         run: command_palette,
         native_only: true,
     },
@@ -3933,33 +3933,161 @@ fn refuse_unavailable_command(ui: &mut Ui<'_>) -> Outcome {
     }
     ui.expect_text_contains("status.message", "Copy cannot run: Select the text")?;
     escape_palette(ui, "doc.source")?;
-    refuse_log_command(ui)
+    refuse_commands_without_their_tab(ui)
 }
 
-/// With a source active, not a log, Clear Filter is listed with its reason
-/// and Enter leaves the palette open.
-fn refuse_log_command(ui: &mut Ui<'_>) -> Outcome {
+/// Checks matching disabled reasons in the menu and palette while a source is active.
+fn refuse_commands_without_their_tab(ui: &mut Ui<'_>) -> Outcome {
     const NO_LOG: &str = "no log is open; select one in Sources first";
-    search_palette(ui, "clear filter")?;
-    let clear = palette_item("logs.filter.clear");
-    expect_first_match(
-        ui,
-        "logs.filter.clear",
-        "Filters › Clear Filter",
-        "Ctrl+Alt+F",
-    )?;
-    let reason = ui.visible(&clear)?.disabled_reason;
-    if reason.as_deref() != Some(NO_LOG) {
-        return Err(format!("`{clear}` is disabled with {reason:?}"));
+    const NO_FINDER: &str = "Switch to Find File first";
+    for (menu, item, command, query, path, chord, reason) in [
+        (
+            "filters",
+            "clear",
+            "logs.filter.clear",
+            "clear filter",
+            "Filters › Clear Filter",
+            "Ctrl+Alt+F",
+            NO_LOG,
+        ),
+        (
+            "view",
+            "reload-log",
+            "logs.reload",
+            "reload log",
+            "View › Reload Log",
+            "F5",
+            NO_LOG,
+        ),
+        (
+            "tools",
+            "open-selected-file",
+            "finder.open",
+            "open selected file",
+            "Tools › Open Selected File",
+            "Ctrl+Enter",
+            NO_FINDER,
+        ),
+        (
+            "tools",
+            "next-result",
+            "finder.next",
+            "next result",
+            "Tools › Next Result",
+            "Alt+Down",
+            NO_FINDER,
+        ),
+    ] {
+        let row = format!("menu.{menu}.{item}");
+        ui.click(&format!("menu.{menu}"))?;
+        expect_disabled_reason(ui, &row, reason)?;
+        if command == "finder.next" {
+            ui.checkpoint("unavailable-finder-menu")?;
+        }
+        ui.press("escape")?;
+        ui.expect_absent(&row)?;
+        ui.click("doc.source")?;
+        ui.expect_focused("doc.source")?;
+        search_palette(ui, query)?;
+        expect_first_match(ui, command, path, chord)?;
+        let entry = palette_item(command);
+        expect_disabled_reason(ui, &entry, reason)?;
+        if command == "logs.filter.clear" {
+            ui.checkpoint("log-command-refused")?;
+        }
+        let mark = ui.trace_mark()?;
+        ui.press("enter")?;
+        ui.expect_trace(mark, &[("palette.refused", &entry)])?;
+        ui.expect_no_trace(mark, "command.executed")?;
+        ui.expect_focused(PALETTE_QUERY)?;
+        ui.expect_text_contains("status.message", &format!("cannot run: {reason}"))?;
+        escape_palette(ui, "doc.source")?;
     }
-    ui.checkpoint("log-command-refused")?;
+    Ok(())
+}
+
+/// Checks the two File menu close commands before anything is open.
+pub fn close_commands_without_a_target(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("menu.file")?;
+    expect_disabled_reason(ui, "menu.file.close-document", "No document to close")?;
+    expect_disabled_reason(ui, "menu.file.close-project", "no project is open")?;
+    ui.checkpoint("unavailable-close-menu")?;
+    ui.press("escape")?;
+    ui.expect_absent("menu.file.close-document")?;
+    for (query, command, reason) in [
+        (
+            "close document",
+            "workbench.close-document",
+            "No document to close",
+        ),
+        ("close project", "projects.close", "no project is open"),
+    ] {
+        search_palette(ui, query)?;
+        let entry = palette_item(command);
+        expect_disabled_reason(ui, &entry, reason)?;
+        let mark = ui.trace_mark()?;
+        ui.click(&entry)?;
+        ui.expect_trace(mark, &[("palette.refused", &entry)])?;
+        ui.expect_no_trace(mark, "command.executed")?;
+        ui.expect_focused(PALETTE_QUERY)?;
+        ui.press("escape")?;
+        ui.expect_absent(PALETTE_QUERY)?;
+    }
+    Ok(())
+}
+
+fn expect_disabled_reason(ui: &mut Ui<'_>, id: &str, reason: &str) -> Outcome {
+    let shown = ui.visible(id)?.disabled_reason;
+    if shown.as_deref() == Some(reason) {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{id}` has disabled reason {shown:?}, expected {reason:?}"
+        ))
+    }
+}
+
+/// Checks commands that need output or a Rust source before a document opens.
+pub fn commands_without_output_or_source(ui: &mut Ui<'_>) -> Outcome {
+    const MACRO_REASON: &str = "Open a Rust source file to expand a macro";
+    ui.click("menu.code")?;
+    expect_disabled_reason(ui, "menu.code.expand-macro", MACRO_REASON)?;
+    ui.press("escape")?;
+    ui.expect_absent("menu.code.expand-macro")?;
+    search_palette(ui, "expand macro")?;
+    expect_disabled_reason(ui, &palette_item("rust.expand-macro"), MACRO_REASON)?;
+    ui.checkpoint("unavailable-macro-palette")?;
+    ui.press("escape")?;
+    ui.expect_absent(PALETTE_QUERY)?;
+
+    choose(ui, "help", "list-modules")?;
+    ui.expect_output_contains("active")?;
+    choose(ui, "view", "clear-output")?;
+    ui.expect_present("view.output.empty")?;
+    ui.click("menu.view")?;
+    expect_disabled_reason(ui, "menu.view.clear-output", "Output is already empty")?;
     let mark = ui.trace_mark()?;
-    ui.press("enter")?;
-    ui.expect_trace(mark, &[("palette.refused", &clear)])?;
+    ui.click("menu.view.clear-output")?;
+    ui.expect_absent("menu.view.clear-output")?;
     ui.expect_no_trace(mark, "command.executed")?;
-    ui.expect_focused(PALETTE_QUERY)?;
-    ui.expect_text_contains("status.message", &format!("cannot run: {NO_LOG}"))?;
-    escape_palette(ui, "doc.source")
+    ui.expect_present("view.output.empty")?;
+    search_palette(ui, "clear output")?;
+    expect_disabled_reason(ui, &palette_item("output.clear"), "Output is already empty")?;
+    ui.checkpoint("empty-output-palette")?;
+    ui.press("escape")?;
+    ui.expect_absent(PALETTE_QUERY)?;
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-l")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.ctrl-l"),
+            ("command.failed", "Output is already empty"),
+        ],
+    )?;
+    ui.expect_no_trace(mark, "command.executed")?;
+    ui.expect_text_contains("status.message", "Output is already empty")?;
+    ui.checkpoint("empty-output-shortcut")
 }
 
 /// Copy and Paste act on the selection and cursor the editor had before the
@@ -4064,8 +4192,51 @@ fn search_without_a_match(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn command_palette(ui: &mut Ui<'_>) -> Outcome {
+    close_commands_without_a_target(ui)?;
+    commands_without_output_or_source(ui)?;
     open_workspace_main(ui)?;
-    run_commands_from_the_palette(ui)
+    close_running_project_reason(ui)?;
+    select_workspace_main(ui)?;
+    run_commands_from_the_palette(ui)?;
+    top_components_availability(ui)
+}
+
+/// Checks the process command on a source tab and then on a log tab.
+pub fn top_components_availability(ui: &mut Ui<'_>) -> Outcome {
+    const COMMAND: &str = "sample.top-components.run";
+    const REASON: &str = "Open a log to show its top components";
+    const ROW: &str = "menu.tools.top-components";
+    ui.click("menu.tools")?;
+    expect_disabled_reason(ui, ROW, REASON)?;
+    ui.press("escape")?;
+    ui.expect_absent(ROW)?;
+    search_palette(ui, "top components")?;
+    let entry = palette_item(COMMAND);
+    expect_disabled_reason(ui, &entry, REASON)?;
+    ui.checkpoint("unavailable-process-command")?;
+    let mark = ui.trace_mark()?;
+    ui.click(&entry)?;
+    ui.expect_trace(mark, &[("palette.refused", &entry)])?;
+    ui.expect_no_trace(mark, "plugin.invoked")?;
+    ui.press("escape")?;
+    ui.expect_absent(PALETTE_QUERY)?;
+    ui.click("dock.left.tab.logs.sources")?;
+    open_auth(ui)?;
+    ui.click("menu.tools")?;
+    expect_enabled(ui, ROW)?;
+    ui.press("escape")?;
+    ui.expect_absent(ROW)?;
+    search_palette(ui, "top components")?;
+    expect_enabled(ui, &palette_item(COMMAND))?;
+    ui.press("escape")?;
+    ui.expect_absent(PALETTE_QUERY)
+}
+
+fn expect_enabled(ui: &mut Ui<'_>, id: &str) -> Outcome {
+    if let Some(reason) = ui.visible(id)?.disabled_reason {
+        return Err(format!("`{id}` is disabled because {reason}"));
+    }
+    Ok(())
 }
 
 /// The text the line commands start from.
@@ -6249,6 +6420,60 @@ fn project_cancel(ui: &mut Ui<'_>) -> Outcome {
         ui.click("menu.run.stop")
     })?;
     ui.checkpoint("stopped-by-menu")
+}
+
+/// Leaves the Projects popup open through a task completion, then opens it again.
+pub fn close_running_project_reason(ui: &mut Ui<'_>) -> Outcome {
+    const FIXTURE: &str = "fixtures/workspace/slow";
+    const WAIT_FOR_RELEASE: &str = r#"
+fn main() {
+    let release = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release-slow");
+    println!("waiting for release");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    while !release.exists() {
+        assert!(std::time::Instant::now() < deadline, "release was never sent");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+"#;
+    ui.change_file(
+        &format!("{FIXTURE}/src/main.rs"),
+        FileChange::Write(WAIT_FOR_RELEASE),
+    )?;
+    let slow = project_node("target:slow:bin:slow");
+    let project = project_node("project");
+    let close = context_item(PROJECT_MENU, "close-project");
+    let explanation = format!("{close}.reason");
+    ui.click(PROJECTS_TAB)?;
+    ui.press("ctrl-j")?;
+    ui.click(&slow)?;
+    ui.press("ctrl-j")?;
+    ui.press("f6")?;
+    expect_build_line(ui, "waiting for release")?;
+    ui.right_click(&project)?;
+    const REASON: &str = "stop this project's task before closing it";
+    expect_disabled_reason(ui, &close, REASON)?;
+    ui.visible(&explanation)?;
+    expect_label(ui, &explanation, REASON)?;
+    ui.checkpoint("close-project-blocked")?;
+
+    let mark = ui.trace_mark()?;
+    ui.change_file("fixtures/release-slow", FileChange::Write("ready"))?;
+    expect_task(ui, "Run bin slow: succeeded")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("task.finished", "Run bin slow: succeeded"),
+            ("context_menu.closed", PROJECT_MENU),
+        ],
+    )?;
+    ui.expect_absent(PROJECT_MENU)?;
+    ui.right_click(&project)?;
+    expect_enabled(ui, &close)?;
+    ui.expect_absent(&explanation)?;
+    ui.checkpoint("close-project-ready")?;
+    ui.press("escape")?;
+    ui.expect_absent(PROJECT_MENU)
 }
 
 /// The scenario called `name`.

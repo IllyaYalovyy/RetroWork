@@ -99,6 +99,14 @@ impl Workbench {
             }))
     }
 
+    /// Reports whether a menu action can run, including Exit during the shutdown wait.
+    fn menu_disabled_reason(&self, command: &CommandId, args: Option<&Value>) -> Option<String> {
+        if self.can_repeat_quit(command) {
+            return None;
+        }
+        self.platform.command_disabled_reason(command, args)
+    }
+
     /// The open menu's popup over a backdrop that swallows outside clicks.
     fn render_open_menu(&self, left: f32, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let menu = self.open_menu.clone()?;
@@ -111,9 +119,7 @@ impl Workbench {
                 .map(|chord| chord.display())
                 .unwrap_or_default();
             let (command, args) = (item.command.clone(), item.args.clone());
-            let disabled = self
-                .platform
-                .command_disabled_reason(&command, args.as_ref());
+            let disabled = self.menu_disabled_reason(&command, args.as_ref());
             if disabled.is_some() && self.platform.command_hidden_when_unavailable(&command) {
                 continue;
             }
@@ -237,6 +243,14 @@ impl Workbench {
             // survive until its click completes.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if this.menu_disabled_reason(&command, args.as_ref()).is_some() {
+                    this.open_menu = None;
+                    if let Some(previous) = this.focus_before_menu.take() {
+                        previous.focus(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 this.activated(&control);
                 this.execute(&command, args.as_ref(), window, cx);
             }))

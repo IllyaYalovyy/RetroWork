@@ -6,7 +6,6 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
     DocumentId, DocumentKind, GutterClick, GutterMark, MAX_GUTTER_MARKS, Module, ModuleManifest,
     OpenedDocument, Platform, Shell, TextModel, ViewContent, ViewProvider,
-    core::COMMAND_CLEAR_OUTPUT,
     document_file::DocumentFile,
     document_session::{DocumentSession, SourceEdit},
 };
@@ -137,9 +136,7 @@ fn open(platform: &mut Platform, path: &Path) -> (DocumentId, DocumentSession) {
     platform
         .shell_mut()
         .open_document(DocumentKind::literal(KIND), path.to_str().unwrap());
-    platform
-        .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-        .unwrap();
+    platform.flush_requests().unwrap();
     let document = platform.shell().active_document().unwrap();
     (document.id, document.provider.session().unwrap())
 }

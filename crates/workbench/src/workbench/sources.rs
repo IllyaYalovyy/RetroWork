@@ -720,7 +720,6 @@ mod tests {
     use retrowork_platform::{
         ActivationContext, ActivationError, CommandContext, CommandError, DocumentFactory,
         DocumentKind, Module, ModuleManifest, OpenedDocument, Shell, ViewProvider,
-        core::COMMAND_CLEAR_OUTPUT,
     };
 
     /// A read-only Rust document whose text keeps its identity between frames.
@@ -908,10 +907,7 @@ mod tests {
                     .platform
                     .shell_mut()
                     .open_document(DocumentKind::literal("test.editable"), "edit.txt");
-                workbench
-                    .platform
-                    .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-                    .unwrap();
+                workbench.platform.flush_requests().unwrap();
                 workbench.after_change(window, cx);
             })
         })
@@ -1160,10 +1156,7 @@ mod tests {
                 .platform
                 .shell_mut()
                 .open_document(DocumentKind::literal("test.switchable"), "any");
-            workbench
-                .platform
-                .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-                .unwrap();
+            workbench.platform.flush_requests().unwrap();
         });
         assert_eq!(pair(cx), None, "plain text has no brackets to match");
         language.set(Some("rust"));
@@ -1198,10 +1191,7 @@ mod tests {
                 .platform
                 .shell_mut()
                 .open_document(DocumentKind::literal("test.rust"), "main.rs");
-            workbench
-                .platform
-                .execute(&CommandId::literal(COMMAND_CLEAR_OUTPUT), None)
-                .unwrap();
+            workbench.platform.flush_requests().unwrap();
         });
         let (id, editor) = workbench.read_with(cx, |workbench, cx| {
             let (id, editor) = workbench.source_editors.iter().next().unwrap();
