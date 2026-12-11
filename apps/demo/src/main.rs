@@ -26,7 +26,8 @@ fn main() -> ExitCode {
         options.find_installed_samples(&executable);
     }
 
-    gpui::application().run(move |cx| {
+    let application = gpui::application().with_assets(gpui::assets::Assets);
+    application.run(move |cx| {
         retrowork_workbench::init(cx);
         let mut platform = build_platform(&options);
         if options.automation_socket.is_some()

@@ -417,10 +417,12 @@ much older than the snapshot the components need.
   for screenshots.
 
 **Used from the kit.** The text input (`Input`, `InputState`) for the filter
-field, and the theme. Menus, tabs, tree, table and docks are drawn by the
-workbench with plain GPUI elements, because each needs a stable semantic id
-and a NetBeans-like look; replacing them with kit components later is
-possible.
+field, the theme, and the default `gpui::assets::Assets` icon bundle. The
+application registers the bundle at startup so component controls can load
+their icons, including the command palette's search icon. Menus, tabs, tree,
+table and docks are drawn by the workbench with plain GPUI elements, because
+each needs a stable semantic id and a NetBeans-like look. Replacing them
+with kit components later is possible.
 
 **Accepted risks.**
 
