@@ -1,5 +1,7 @@
 //! Workbench layout and chrome.
 
+use std::collections::HashSet;
+
 use super::*;
 use gpui::component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, ResizableState,
@@ -12,6 +14,28 @@ use retrowork_platform::{Choice, DockLayout};
 mod components;
 mod content;
 pub(super) use components::{ComponentTable, ComponentTree};
+
+/// Keeps the first occurrence of each choice id and gives duplicates numbered
+/// suffixes that cannot take a later choice's original id.
+fn choice_ids(choices: &[Choice]) -> Vec<String> {
+    let reserved: HashSet<_> = choices.iter().map(|choice| choice.id.as_str()).collect();
+    let mut seen = HashSet::new();
+    let mut suffixes = 1_usize..;
+    choices
+        .iter()
+        .map(|choice| {
+            let id = choice.id.as_str();
+            if seen.insert(id) {
+                return id.to_owned();
+            }
+            suffixes
+                .by_ref()
+                .map(|suffix| format!("{id}#{suffix}"))
+                .find(|candidate| !reserved.contains(candidate.as_str()))
+                .expect("there are fewer choice ids than suffixes")
+        })
+        .collect()
+}
 
 /// What one clickable row of an open menu shows and runs.
 struct MenuRow {
@@ -160,11 +184,11 @@ impl Workbench {
                     )
                     .into_any_element(),
             );
-            for choice in choices {
+            for (id, choice) in choice_ids(&choices).into_iter().zip(choices) {
                 let mark = if choice.selected { "✓" } else { " " };
                 rows.push(self.menu_row(
                     MenuRow {
-                        element_id: format!("{element_id}.{}", choice.id),
+                        element_id: format!("{element_id}.{id}"),
                         control: element_id.clone(),
                         title: format!("{mark}  {}", choice.label),
                         chord: String::new(),
@@ -356,31 +380,34 @@ impl Workbench {
             .label(format!("{current} ▾"))
             .disabled(disabled.is_some())
             .dropdown_menu(move |menu, _, _| {
-                choices.iter().fold(menu, |menu, choice| {
-                    let id = format!("{control}.{}", choice.id);
-                    let label = choice.label.clone();
-                    let frame = Rc::clone(&frame);
-                    let (owner, command, args) =
-                        (owner.clone(), command.clone(), choice.args.clone());
-                    let control = control.clone();
-                    let selected = choice.selected;
-                    menu.item(
-                        PopupMenuItem::element(move |_, _| {
-                            div().relative().child(label.clone()).child(
-                                Probe::new(id.clone(), Role::MenuItem, label.clone())
-                                    .selected(selected)
-                                    .element(&frame),
-                            )
-                        })
-                        .checked(selected)
-                        .on_click(move |_, window, cx| {
-                            let _ = owner.update(cx, |this, cx| {
-                                this.activated(&control);
-                                this.execute(&command, Some(&args), window, cx);
-                            });
-                        }),
-                    )
-                })
+                choices
+                    .iter()
+                    .zip(choice_ids(&choices))
+                    .fold(menu, |menu, (choice, id)| {
+                        let id = format!("{control}.{id}");
+                        let label = choice.label.clone();
+                        let frame = Rc::clone(&frame);
+                        let (owner, command, args) =
+                            (owner.clone(), command.clone(), choice.args.clone());
+                        let control = control.clone();
+                        let selected = choice.selected;
+                        menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                div().relative().child(label.clone()).child(
+                                    Probe::new(id.clone(), Role::MenuItem, label.clone())
+                                        .selected(selected)
+                                        .element(&frame),
+                                )
+                            })
+                            .checked(selected)
+                            .on_click(move |_, window, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.activated(&control);
+                                    this.execute(&command, Some(&args), window, cx);
+                                });
+                            }),
+                        )
+                    })
             });
         div()
             .id(eid(format!("{element_id}.selector")))

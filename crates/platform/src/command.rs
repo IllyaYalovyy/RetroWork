@@ -158,7 +158,7 @@ pub type CommandAvailability =
 /// One value a command can run with, offered by a selector control.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
-    /// Stable among the command's choices; part of the control ids.
+    /// The stable, preferred id of the choice. Controls disambiguate duplicates.
     pub id: String,
     pub label: String,
     /// The arguments the command runs with when this is chosen.

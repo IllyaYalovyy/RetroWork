@@ -2983,6 +2983,68 @@ fn palette_rows_stay_distinct_for_a_configuration_named_like_a_choice(cx: &mut T
 }
 
 #[gpui::test]
+fn run_selectors_keep_duplicate_choice_ids_distinct(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut window = configured_cargo_window(
+        cx,
+        folder.path(),
+        r#"
+[[run]]
+name = "selected-target"
+unit = "app"
+target = "bin:app"
+
+[[run]]
+name = "selected-target#1"
+unit = "app"
+target = "bin:app"
+"#,
+    );
+    let mut ui = Ui::new(&mut window);
+    let selector = scenarios::RUN_SELECTOR;
+    ui.allowing(Duration::from_secs(600), |ui| {
+        ui.expect_text(selector, "Selected target")
+    })
+    .unwrap();
+
+    for (opener, control, choice, selected) in [
+        (
+            "menu.run",
+            "menu.run.run-configuration",
+            "selected-target#2",
+            "selected-target",
+        ),
+        (selector, selector, "selected-target", "Selected target"),
+    ] {
+        ui.click(opener).unwrap();
+        for (suffix, label) in [
+            ("selected-target", "Selected target"),
+            ("selected-target#2", "selected-target"),
+            ("selected-target#1", "selected-target#1"),
+        ] {
+            let row = format!("{control}.{suffix}");
+            let node = ui.visible(&row).unwrap();
+            assert_eq!(node.label.trim_start_matches('✓').trim(), label);
+        }
+        let mark = ui.trace_mark().unwrap();
+        ui.click(&format!("{control}.{choice}")).unwrap();
+        ui.expect_trace(
+            mark,
+            &[
+                ("ui.activate", control),
+                (
+                    "configuration.selected",
+                    &format!("Run configuration: {selected}"),
+                ),
+            ],
+        )
+        .unwrap();
+        ui.expect_text(selector, selected).unwrap();
+    }
+}
+
+#[gpui::test]
 fn cursor_menu_and_cross_project_rerun_use_the_workbench_controls(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
