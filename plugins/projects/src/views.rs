@@ -224,14 +224,47 @@ impl TreeView {
 pub(super) struct OutputView(pub(super) Rc<ProjectWorkspace>);
 
 impl ViewProvider for OutputView {
-    fn content(&self, _shell: &Shell) -> ViewContent {
-        ViewContent::Text(TextModel {
-            lines: Rc::clone(&self.0.state.borrow().active.output.lines),
-            empty_hint: "Build, run or test a project to see its output here.".to_owned(),
-            header: Some(self.0.header()),
-            selected: None,
-        })
+    fn content(&self, shell: &Shell) -> ViewContent {
+        let state = self.0.state.borrow();
+        let session = &state.active;
+        if session.shows_verification(shell, VIEW_OUTPUT)
+            && let Some((header, log)) = session.verification.shown_output()
+        {
+            return output(&log, header, "Cargo recorded no output for this result.");
+        }
+        let header = if let Some(running) = &session.task {
+            TextLine {
+                text: format!("{} {}: running", running.action.title, running.target),
+                tone: Tone::Info,
+            }
+        } else if let Some(last) = &session.last {
+            last.header(&session.problems)
+        } else {
+            TextLine {
+                text: "No task has run yet.".to_owned(),
+                tone: Tone::Muted,
+            }
+        };
+        output(
+            &session.output,
+            header,
+            "Build, run or test a project to see its output here.",
+        )
     }
+}
+
+fn output(log: &BoundedLog, mut header: TextLine, empty_hint: &str) -> ViewContent {
+    if log.dropped > 0 {
+        header
+            .text
+            .push_str(&format!(" ({} earlier lines not kept)", log.dropped));
+    }
+    ViewContent::Text(TextModel {
+        lines: Rc::clone(&log.lines),
+        empty_hint: empty_hint.to_owned(),
+        header: Some(header),
+        selected: None,
+    })
 }
 
 pub(super) struct ProblemsView(pub(super) Rc<ProjectWorkspace>);
@@ -251,8 +284,21 @@ impl ProblemsView {
     /// The diagnostics of the active project's last task, then those of every
     /// open document in tab order. Task rows come first so their indices stay
     /// put while documents open and close.
-    fn problems(&self, shell: &Shell) -> Vec<Problem> {
+    fn problems(&self, shell: &Shell) -> (Vec<Problem>, Option<String>) {
         let state = self.0.state.borrow();
+        if state.active.shows_verification(shell, VIEW_PROBLEMS)
+            && let Some((summary, source, diagnostics)) = state.active.verification.shown_problems()
+        {
+            let rows = diagnostics
+                .iter()
+                .cloned()
+                .map(|diagnostic| Problem {
+                    diagnostic,
+                    source: source.to_owned(),
+                })
+                .collect();
+            return (rows, Some(summary));
+        }
         let tool = match &state.active.current {
             Some(ProjectSession {
                 provider: Some(provider),
@@ -296,7 +342,7 @@ impl ProblemsView {
                     }),
             );
         }
-        problems
+        (problems, None)
     }
 }
 
@@ -306,51 +352,74 @@ impl ViewProvider for ProblemsView {
             Some(ProjectSession { project, .. }) => project.root.clone(),
             _ => PathBuf::new(),
         };
-        let rows = (self.problems(shell).into_iter())
-            .map(|Problem { diagnostic, source }| TableRow {
-                kind: None,
-                tone: diagnostic.severity.tone(),
-                cells: vec![
-                    diagnostic.severity.label().to_owned(),
-                    diagnostic.message,
-                    diagnostic
-                        .location
-                        .as_ref()
-                        .map(|location| Self::location_text(&root, location))
-                        .unwrap_or_default(),
-                    source,
-                ],
-            })
-            .collect();
-        let column = |title: &str, width: Option<f32>| TableColumn {
-            title: title.into(),
-            width,
-        };
-        ViewContent::Table(TableModel {
-            columns: vec![
-                column("Severity", Some(80.)),
-                column("Message", None),
-                column("Location", Some(260.)),
-                column("Source", Some(110.)),
-            ],
-            rows: Rc::new(rows),
-            selected: self.0.state.borrow().active.selected_problem,
-            filter: None,
-            summary: String::new(),
-        })
+        let (problems, summary) = self.problems(shell);
+        if let Some(summary) = summary {
+            ViewContent::ComponentTable(problem_table(problems, &root, None, summary))
+        } else {
+            ViewContent::Table(problem_table(
+                problems,
+                &root,
+                self.0.state.borrow().active.selected_problem,
+                String::new(),
+            ))
+        }
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let ViewEvent::RowSelect(row) = event {
-            let Some(problem) = self.problems(cx.shell).into_iter().nth(row) else {
+            let (problems, summary) = self.problems(cx.shell);
+            let Some(problem) = problems.into_iter().nth(row) else {
                 return Ok(());
             };
-            self.0.state.borrow_mut().active.selected_problem = Some(row);
+            if summary.is_none() {
+                self.0.state.borrow_mut().active.selected_problem = Some(row);
+            }
             if let Some(location) = problem.diagnostic.location {
                 let point = TextPoint::new(location.line, location.column);
                 retrowork_editor::open_source(cx.shell, &location.file, point);
             }
         }
         Ok(())
+    }
+}
+
+fn problem_table(
+    problems: impl IntoIterator<Item = Problem>,
+    root: &Path,
+    selected: Option<usize>,
+    summary: String,
+) -> TableModel {
+    let rows = problems
+        .into_iter()
+        .map(|Problem { diagnostic, source }| TableRow {
+            kind: None,
+            tone: diagnostic.severity.tone(),
+            cells: vec![
+                diagnostic.severity.label().to_owned(),
+                diagnostic.message,
+                diagnostic
+                    .location
+                    .as_ref()
+                    .map(|location| ProblemsView::location_text(root, location))
+                    .unwrap_or_default(),
+                source,
+            ],
+        })
+        .collect();
+    let column = |title: &str, width: Option<f32>| TableColumn {
+        title: title.into(),
+        width,
+    };
+    TableModel {
+        columns: vec![
+            column("Severity", Some(80.)),
+            column("Message", None),
+            column("Location", Some(260.)),
+            column("Source", Some(110.)),
+        ],
+        rows: Rc::new(rows),
+        selected,
+        filter: None,
+        summary,
     }
 }

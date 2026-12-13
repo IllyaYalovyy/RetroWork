@@ -23,6 +23,7 @@ mod git;
 mod git_sync;
 mod shortcuts;
 mod terminal;
+mod verification;
 pub use cargo_actions::{
     CARGO_ACTIONS, DROPPED_CARGO_CHECK, choose_cargo_check, prepare_cargo_check,
 };
@@ -54,6 +55,10 @@ pub use git_sync::{
 };
 pub use shortcuts::{DROPPED_SHORTCUT, KEYBOARD_SHORTCUTS, open_by_shortcut};
 pub use terminal::*;
+pub use verification::{
+    DROPPED_STATUS_RETRY, RUST_STATUS, finish_status, prepare_status_retry, retry_status_check,
+    seed_verification,
+};
 
 /// One user workflow.
 pub struct Scenario {
@@ -446,6 +451,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_STATUS,
+        proves: "The status bar identifies discovery, real rust-analyzer work and concurrent Cargo builds, separates compiler errors from an analyzer failure, and tracks a recheck and saved changes in the correct workspace.",
+        run: verification::rust_status,
+        native_only: false,
+    },
+    Scenario {
         name: LANGUAGE_HEALTH,
         proves: "Project Health reports discovery, build and analysis failures and their controls recover each one; the status bar shows progress and the Tools menu opens the active project's server stderr and trace",
         run: language_health,
@@ -600,7 +611,7 @@ pub const SCENARIOS: &[Scenario] = &[
 /// Native workflow for analysis progress, diagnostics and recovery.
 pub const LANGUAGE_HEALTH: &str = "language-server-progress-and-project-health";
 
-const ANALYSIS_STATUS: &str = "status.item.0";
+const ANALYSIS_STATUS: &str = "status.analysis";
 const HEALTH_TAB: &str = "dock.bottom.tab.projects.health";
 const LOG_TAB: &str = "dock.bottom.tab.language-server.log";
 const HEALTH_ENTRIES: &str = "view.projects.health.node.";

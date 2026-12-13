@@ -4,21 +4,87 @@ use super::*;
 use notify::{Event, EventKind, RecursiveMode};
 use std::{
     fs,
+    ops::ControlFlow,
     os::unix::fs::MetadataExt,
-    sync::{Mutex, mpsc},
+    sync::{Mutex, atomic::AtomicU16, mpsc},
     time::Instant,
 };
 
-const TREE: u8 = 1;
-const DISCOVER: u8 = 2;
-const ANALYSIS: u8 = 4;
-const REWATCH: u8 = 8;
-const MANUAL: u8 = 16;
-const FULL: u8 = TREE | DISCOVER | ANALYSIS;
+const TREE: u16 = 1;
+const DISCOVER: u16 = 2;
+const ANALYSIS: u16 = 4;
+const REWATCH: u16 = 8;
+const MANUAL: u16 = 16;
+const FULL: u16 = TREE | DISCOVER | ANALYSIS;
+const CARGO_INPUTS: u16 = 256;
 const DEBOUNCE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_WATCH_DIRECTORIES: usize = 1024;
 const MAX_WALK_ENTRIES: usize = 32_768;
+
+/// Records whether each examined directory is a Cargo package. Missing entries are unknown.
+pub(super) type CargoBoundaries = BTreeMap<PathBuf, bool>;
+
+/// The effect to apply once discovery knows whether a file belongs to this project.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CargoSourceChange {
+    Open,
+    Changed,
+    Saved,
+}
+
+/// Saves and other disk changes keep their original order through the ownership probe.
+#[derive(Default)]
+pub(super) struct PendingCargoSource {
+    pub(super) revision: u64,
+    pub(super) save_revision: u64,
+}
+
+pub(super) struct CargoDocument {
+    pub(super) owned: bool,
+    published: u64,
+}
+
+fn is_cargo_boundary(directory: &Path) -> bool {
+    // An unreadable manifest is a boundary until its ownership can be confirmed.
+    match fs::metadata(directory.join("Cargo.toml")) {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn read_cargo_boundaries(
+    directories: impl IntoIterator<Item = PathBuf>,
+    cancellation: &task::Cancellation,
+) -> CargoBoundaries {
+    let mut boundaries = CargoBoundaries::new();
+    for directory in directories {
+        if cancellation.is_cancelled() {
+            break;
+        }
+        let package = is_cargo_boundary(&directory);
+        boundaries.insert(directory, package);
+    }
+    boundaries
+}
+
+/// Finds Cargo boundaries during project discovery using the same bounded walk as the watcher.
+pub(super) fn cargo_package_boundaries(
+    project: &Project,
+    paths: &discovery::ProjectPaths,
+    cancellation: &task::Cancellation,
+) -> CargoBoundaries {
+    let workspace = WatchPaths::new(project, paths, None, &serde_json::Value::Null);
+    let mut packages = CargoBoundaries::new();
+    workspace.directories(MAX_WATCH_DIRECTORIES, &BTreeSet::new(), |path, _| {
+        if cancellation.is_cancelled() {
+            return ControlFlow::Break(());
+        }
+        packages.insert(path.to_owned(), is_cargo_boundary(path));
+        ControlFlow::Continue(true)
+    });
+    packages
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct WatchPaths {
@@ -75,7 +141,7 @@ impl WatchPaths {
         event: &notify::Result<Event>,
         provider: Option<&dyn ProjectProvider>,
         backing: &BTreeSet<PathBuf>,
-    ) -> u8 {
+    ) -> u16 {
         let Ok(event) = event else {
             return TREE | DISCOVER | REWATCH | WATCH_FAILED;
         };
@@ -153,7 +219,7 @@ impl WatchPaths {
         &self,
         limit: usize,
         backing: &BTreeSet<PathBuf>,
-        mut watch: impl FnMut(&Path, (u64, u64)) -> bool,
+        mut watch: impl FnMut(&Path, (u64, u64)) -> ControlFlow<(), bool>,
     ) -> (BTreeSet<PathBuf>, bool) {
         let roots = self
             .roots
@@ -192,7 +258,10 @@ impl WatchPaths {
             };
             let identity = (meta.dev(), meta.ino());
             found.insert(path.clone());
-            complete &= watch(&path, identity);
+            let ControlFlow::Continue(covered) = watch(&path, identity) else {
+                return (found, false);
+            };
+            complete &= covered;
             // A replacement between reading metadata and attaching the watch
             // must not make this walk look complete.
             if !fs::symlink_metadata(&path)
@@ -276,7 +345,7 @@ impl WatchPaths {
             .collect()
     }
 
-    fn poll(&self, previous: &mut BTreeMap<PathBuf, InputStamp>) -> u8 {
+    fn poll(&self, previous: &mut BTreeMap<PathBuf, InputStamp>) -> u16 {
         let current = self.input_stamps();
         let flags = if *previous == current {
             TREE | DISCOVER
@@ -397,7 +466,7 @@ impl Directories {
     ) -> bool {
         let (directories, complete) =
             paths.directories(MAX_WATCH_DIRECTORIES, backing, |path, identity| {
-                self.ensure(watcher, path, identity)
+                ControlFlow::Continue(self.ensure(watcher, path, identity))
             });
         self.registered.retain(|path, _| {
             if directories.contains(path) {
@@ -454,7 +523,7 @@ struct WatchSignals {
     paths: Mutex<WatchPaths>,
     backing: Mutex<BTreeSet<PathBuf>>,
     invalidated: Mutex<Invalidations>,
-    changes: AtomicU8,
+    changes: AtomicU16,
     #[cfg(test)]
     before_registration: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -557,7 +626,7 @@ impl Watch {
             paths: Mutex::new(paths),
             backing: Mutex::default(),
             invalidated: Mutex::default(),
-            changes: AtomicU8::new(0),
+            changes: AtomicU16::new(0),
             #[cfg(test)]
             before_registration: Mutex::default(),
         });
@@ -704,7 +773,7 @@ impl Watch {
         Ok(Self { signals, wake })
     }
 
-    fn request(&self, flags: u8) {
+    fn request(&self, flags: u16) {
         self.signals.changes.fetch_or(flags, Ordering::AcqRel);
         let _ = self.wake.try_send(());
     }
@@ -728,10 +797,10 @@ impl Drop for Watch {
     }
 }
 
-const DISPATCHED: u8 = 32;
-const STOPPED: u8 = 64;
-const WATCH_FAILED: u8 = 128;
-const WORK: u8 = FULL | MANUAL;
+const DISPATCHED: u16 = 32;
+const STOPPED: u16 = 64;
+const WATCH_FAILED: u16 = 128;
+const WORK: u16 = FULL | MANUAL | CARGO_INPUTS;
 
 /// Refresh work belongs to a session. Closing the session cancels its Cargo command.
 #[derive(Default)]
@@ -740,12 +809,22 @@ pub(super) struct Refresh {
     running: Option<task::Cancellation>,
     reload_pending: bool,
     published: u64,
+    pub(super) cargo_sources: BTreeMap<PathBuf, PendingCargoSource>,
+    /// Targeted ownership answers for documents still open in the editor.
+    pub(super) cargo_documents: BTreeMap<PathBuf, CargoDocument>,
+    pub(super) cargo_inputs_error: Option<String>,
     /// Generated packages awaiting a fresh provider model.
     created: Vec<PathBuf>,
     pub(super) error: Option<String>,
 }
 
 impl Refresh {
+    pub(super) fn has_current_cargo_document(&self, path: &Path) -> bool {
+        self.cargo_documents
+            .get(path)
+            .is_some_and(|document| document.published == self.published)
+    }
+
     /// Reports generated packages whose reload cannot finish.
     pub(super) fn report_unfinished_creations(
         &mut self,
@@ -821,7 +900,7 @@ pub(super) fn navigation(
 }
 
 impl State {
-    fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
+    pub(super) fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
         if self.active.id == id {
             Some(&mut self.active)
         } else {
@@ -1093,14 +1172,37 @@ impl ProjectWorkspace {
                 && (state.active.id != id || self.preparing.borrow().is_none())
         };
         if ready {
-            let flags = signals.changes.fetch_and(!WORK, Ordering::AcqRel) & WORK;
+            let work = if signals.changes.load(Ordering::Acquire) & CARGO_INPUTS != 0 {
+                CARGO_INPUTS
+            } else {
+                WORK & !CARGO_INPUTS
+            };
+            let flags = signals.changes.fetch_and(!work, Ordering::AcqRel) & work;
             if flags != 0 {
                 self.run_refresh(id, flags, cx);
             }
         }
     }
 
-    fn run_refresh(&self, id: u64, flags: u8, cx: &mut CommandContext<'_>) {
+    /// Resolves paths skipped by the bounded walk on the project's refresh worker.
+    pub(super) fn request_cargo_sources(&self, id: u64, cx: &mut CommandContext<'_>) {
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(session) = state.session_mut(id) else {
+                return;
+            };
+            if session.refresh.cargo_sources.is_empty() {
+                return;
+            }
+            if let Some(watch) = &session.refresh.watch {
+                watch.request(CARGO_INPUTS);
+                return;
+            }
+        }
+        self.run_refresh(id, CARGO_INPUTS, cx);
+    }
+
+    fn run_refresh(&self, id: u64, flags: u16, cx: &mut CommandContext<'_>) {
         let cancellation = task::Cancellation::default();
         let (
             project,
@@ -1111,6 +1213,7 @@ impl ProjectWorkspace {
             revision,
             published,
             previous_facts,
+            cargo_sources,
         ) = {
             let mut state = self.state.borrow_mut();
             let Some(session) = state.session_mut(id) else {
@@ -1123,6 +1226,20 @@ impl ProjectWorkspace {
                 return;
             }
             session.refresh.running = Some(cancellation.clone());
+            let cargo_sources = (flags == CARGO_INPUTS).then(|| {
+                let paths = session
+                    .refresh
+                    .cargo_sources
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let directories = paths
+                    .iter()
+                    .flat_map(|path| session.unscanned_cargo_parents(path))
+                    .map(Path::to_owned)
+                    .collect::<BTreeSet<_>>();
+                (paths, directories)
+            });
             (
                 current.project.clone(),
                 current.provider.clone(),
@@ -1132,6 +1249,7 @@ impl ProjectWorkspace {
                 session.manifest_revision,
                 session.refresh.published,
                 session.configured.facts.clone(),
+                cargo_sources,
             )
         };
         if flags & MANUAL != 0 {
@@ -1144,6 +1262,18 @@ impl ProjectWorkspace {
         let spawned = std::thread::Builder::new()
             .name("project-refresh".into())
             .spawn(move || {
+                if let Some((paths, directories)) = cargo_sources {
+                    let boundaries = read_cargo_boundaries(directories, &cancellation);
+                    if !cancellation.is_cancelled() {
+                        let _ = inbox.post_blocking(Box::new(move |cx| {
+                            if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+                                workspace
+                                    .finish_cargo_sources(id, published, paths, boundaries, cx);
+                            }
+                        }));
+                    }
+                    return;
+                }
                 let model = provider
                     .as_ref()
                     .filter(|_| flags & DISCOVER != 0)
@@ -1200,20 +1330,113 @@ impl ProjectWorkspace {
                 }));
             });
         if let Err(error) = spawned {
-            let mut state = self.state.borrow_mut();
-            if let Some(session) = state.session_mut(id) {
-                session.refresh.running = None;
-                let reason = format!("Cannot start project reload: {error}");
-                session.refresh.report_unfinished_creations(&reason, cx);
-                report_failure(session, reason, cx);
+            self.refresh_start_failed(id, flags, error, cx);
+        }
+    }
+
+    fn refresh_start_failed(
+        &self,
+        id: u64,
+        flags: u16,
+        error: std::io::Error,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let mut state = self.state.borrow_mut();
+        let Some(session) = state.session_mut(id) else {
+            return;
+        };
+        session.refresh.running = None;
+        if flags == CARGO_INPUTS {
+            let reason = format!("Cannot resolve saved Cargo inputs: {error}");
+            if session.refresh.cargo_inputs_error.as_ref() != Some(&reason) {
+                cx.shell.output().append(&reason, Tone::Warning);
             }
+            session.refresh.cargo_inputs_error = Some(reason);
+        } else {
+            let reason = format!("Cannot start project reload: {error}");
+            session.refresh.report_unfinished_creations(&reason, cx);
+            report_failure(session, reason, cx);
+        }
+    }
+
+    fn finish_cargo_sources(
+        &self,
+        id: u64,
+        published: u64,
+        paths: Vec<PathBuf>,
+        boundaries: CargoBoundaries,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let (resolution, reload) = {
+            let mut state = self.state.borrow_mut();
+            let Some(session) = state.session_mut(id) else {
+                return;
+            };
+            session.refresh.running = None;
+            if session.refresh.published != published {
+                // The launch path can publish a new package model during the probe.
+                drop(state);
+                self.request_cargo_sources(id, cx);
+                return;
+            }
+            let mut saved = 0;
+            let mut resolved_save = false;
+            for path in paths {
+                let Some(change) = session.refresh.cargo_sources.remove(&path) else {
+                    continue;
+                };
+                let Some(owned) = session.cargo_input_owner(&path, &boundaries) else {
+                    session.refresh.cargo_sources.insert(path, change);
+                    continue;
+                };
+                resolved_save |= change.save_revision != 0;
+                if cx.shell.documents().iter().any(|tab| {
+                    tab.backing_file() == Some(path.as_path())
+                        || tab.opened_paths().any(|alias| alias == path)
+                }) {
+                    session
+                        .refresh
+                        .cargo_documents
+                        .insert(path, CargoDocument { owned, published });
+                }
+                if owned {
+                    session.verification.changed_source_revision = session
+                        .verification
+                        .changed_source_revision
+                        .max(change.revision);
+                    saved = saved.max(change.save_revision);
+                }
+            }
+            session.refresh.cargo_inputs_error = None;
+            let resolution = resolved_save.then(|| {
+                (
+                    Arc::clone(&session.current.as_ref().expect("open project").project),
+                    (saved != 0).then_some(saved),
+                )
+            });
+            (
+                resolution,
+                std::mem::take(&mut session.refresh.reload_pending),
+            )
+        };
+        if let Some((project, revision)) = resolution {
+            cx.shell.trace_mut().record(
+                "project.cargo_save_resolved",
+                project.root.display().to_string(),
+            );
+            self.cargo_save_resolved(project, revision, cx);
+        }
+        if reload {
+            self.run_refresh(id, FULL | MANUAL, cx);
+        } else {
+            self.request_cargo_sources(id, cx);
         }
     }
 
     fn finish_project_refresh(
         &self,
         id: u64,
-        flags: u8,
+        flags: u16,
         result: Reconciled,
         cx: &mut CommandContext<'_>,
     ) {
@@ -1238,6 +1461,9 @@ impl ProjectWorkspace {
                 } else if !session.refresh.created.is_empty() {
                     drop(state);
                     self.run_refresh(id, FULL | MANUAL, cx);
+                } else {
+                    drop(state);
+                    self.request_cargo_sources(id, cx);
                 }
                 return;
             }
@@ -1344,6 +1570,7 @@ impl ProjectWorkspace {
             self.update_dependency_workspaces(cx);
             self.project_refreshed(&previous, &project, cx);
         }
+        self.request_cargo_sources(id, cx);
     }
 
     /// Observes successful discovery that may change workspace analysis.
@@ -1403,6 +1630,234 @@ pub(super) fn report_failure(session: &mut Session, reason: String, cx: &mut Com
 mod tests {
     use super::*;
     use notify::event::{Flag, ModifyKind, RenameMode};
+    use retrowork_platform::Platform;
+
+    struct CargoSourceTest(PathBuf);
+
+    impl Module for CargoSourceTest {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled(
+                "test.cargo-sources",
+                "Cargo Sources Test",
+                Version::new(1, 0, 0),
+            )
+            .depends_on(Dependency::literal(MODULE_ID, "^0.1"))
+        }
+
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            let workspace = cx.require_service::<ProjectWorkspace>()?;
+            let root = self.0.clone();
+            {
+                let mut state = workspace.state.borrow_mut();
+                state.active.current = Some(ProjectSession {
+                    project: Arc::new(Project {
+                        workspace: None,
+                        provider: "cargo".into(),
+                        name: "sample".into(),
+                        root: root.clone(),
+                        units: Vec::new(),
+                    }),
+                    provider: None,
+                });
+                // Keep the ownership worker queued until the test releases it.
+                state.active.refresh.running = Some(task::Cancellation::default());
+            }
+            workspace.observe_cargo_saves(
+                cx,
+                Rc::new(|_, revision, cx| {
+                    if let Some(revision) = revision {
+                        cx.shell
+                            .trace_mut()
+                            .record("test.owned-cargo-save", revision.to_string());
+                    }
+                }),
+            )?;
+            let projects = Rc::clone(&workspace);
+            cx.command(
+                CommandId::literal("test.complete-cargo-check"),
+                "Complete Cargo Check",
+                move |cx| {
+                    let run = projects
+                        .begin_save_check(&root, "cargo check", None)
+                        .unwrap();
+                    let outcome = if cx.args == Some(&serde_json::json!("cancel")) {
+                        VerificationOutcome::Cancelled
+                    } else {
+                        VerificationOutcome::Passed
+                    };
+                    assert!(projects.finish_verification(
+                        run,
+                        outcome,
+                        [],
+                        CompilerInputs::default()
+                    ));
+                    Ok(())
+                },
+            )?;
+            let projects = Rc::clone(&workspace);
+            cx.command(
+                CommandId::literal("test.release-cargo-probe"),
+                "Release Cargo Probe",
+                move |cx| {
+                    let id = {
+                        let mut state = projects.state.borrow_mut();
+                        state.active.refresh.running = None;
+                        state.active.id
+                    };
+                    projects.request_cargo_sources(id, cx);
+                    Ok(())
+                },
+            )?;
+            cx.command(
+                CommandId::literal("test.fail-cargo-probe"),
+                "Fail Cargo Probe",
+                move |cx| {
+                    let id = workspace.state.borrow().active.id;
+                    workspace.refresh_start_failed(
+                        id,
+                        CARGO_INPUTS,
+                        std::io::Error::other("worker unavailable"),
+                        cx,
+                    );
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    fn queue_cargo_save(root: &Path) -> Platform {
+        let path = root.join("unscanned/source.rs");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, "// original\n").unwrap();
+        let mut platform = Platform::builder()
+            .module(retrowork_editor::EditorModule)
+            .module(ProjectsModule::default())
+            .module(CargoSourceTest(root.to_owned()))
+            .build();
+        platform
+            .execute(&CommandId::literal("test.complete-cargo-check"), None)
+            .unwrap();
+        fs::write(&path, "// changed\n").unwrap();
+        platform.shell_mut().document_save_finished(path, true);
+        platform.flush_requests().unwrap();
+        assert!(cargo_test_status(&platform, "source ownership pending"));
+        platform
+    }
+
+    fn cargo_test_status(platform: &Platform, text: &str) -> bool {
+        platform
+            .contributions()
+            .status_items(platform.shell())
+            .any(|label| label.starts_with("Cargo:") && label.contains(text))
+    }
+
+    fn wait_for_owned_save(platform: &mut Platform) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !platform
+            .shell()
+            .trace()
+            .since(0)
+            .iter()
+            .any(|event| event.kind == "test.owned-cargo-save" && event.detail == "1")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the unresolved save was not delivered"
+            );
+            platform.wait(Duration::from_millis(20));
+            platform.pump();
+        }
+    }
+
+    #[test]
+    fn a_check_started_after_a_queued_save_stays_current_when_ownership_resolves() {
+        let root = tempfile::tempdir().unwrap();
+        let mut platform = queue_cargo_save(root.path());
+        platform
+            .execute(&CommandId::literal("test.complete-cargo-check"), None)
+            .unwrap();
+        assert!(cargo_test_status(&platform, "source ownership pending"));
+        platform
+            .execute(&CommandId::literal("test.release-cargo-probe"), None)
+            .unwrap();
+        wait_for_owned_save(&mut platform);
+        assert!(cargo_test_status(&platform, "Check passed"));
+        assert!(!cargo_test_status(&platform, "source ownership pending"));
+        assert!(!cargo_test_status(&platform, "saved sources changed"));
+    }
+
+    #[test]
+    fn a_probe_start_failure_preserves_the_save_for_reload() {
+        check_ownership_failure_recovery(false);
+    }
+
+    #[test]
+    fn a_lookup_failure_after_a_cancelled_check_opens_its_reload_action() {
+        check_ownership_failure_recovery(true);
+    }
+
+    fn check_ownership_failure_recovery(cancel_check: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let mut platform = queue_cargo_save(root.path());
+        if cancel_check {
+            platform
+                .execute(
+                    &CommandId::literal("test.complete-cargo-check"),
+                    Some(&serde_json::json!("cancel")),
+                )
+                .unwrap();
+            assert!(cargo_test_status(&platform, "Check cancelled"));
+        }
+        platform
+            .execute(&CommandId::literal("test.fail-cargo-probe"), None)
+            .unwrap();
+        assert!(cargo_test_status(
+            &platform,
+            "Cargo: Source ownership lookup failed"
+        ));
+        assert!(
+            !platform
+                .shell()
+                .trace()
+                .since(0)
+                .iter()
+                .any(|event| event.kind == "test.owned-cargo-save")
+        );
+        platform
+            .execute(&CommandId::literal("projects.show-cargo-status"), None)
+            .unwrap();
+        assert_eq!(
+            platform.shell().active_view(ViewLocation::Bottom),
+            Some(&ViewId::literal(VIEW_HEALTH))
+        );
+        let health = ViewId::literal(VIEW_HEALTH);
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&health) else {
+            panic!("expected Project Health");
+        };
+        let failure = tree
+            .roots
+            .iter()
+            .find(|row| row.label.contains("worker unavailable"))
+            .unwrap();
+        let action = format!("{}/action", failure.id);
+        assert!(
+            tree.roots
+                .iter()
+                .any(|row| row.id == action && row.label.contains("Reload Project"))
+        );
+        platform
+            .view_event(
+                &retrowork_platform::ViewTarget::View(health),
+                ViewEvent::TreeActivate(action),
+            )
+            .unwrap();
+        wait_for_owned_save(&mut platform);
+        assert!(!cargo_test_status(
+            &platform,
+            "Source ownership lookup failed"
+        ));
+        assert!(cargo_test_status(&platform, "saved sources changed"));
+    }
 
     struct WatchTestProvider;
 
@@ -1498,6 +1953,22 @@ mod tests {
                 }),
             )
         }
+    }
+
+    #[test]
+    fn stopping_boundary_discovery_ends_the_walk_before_visiting_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        fs::create_dir(root.join("child")).unwrap();
+        let workspace = WatchPaths {
+            roots: BTreeSet::from([root.clone()]),
+            files: BTreeSet::new(),
+            output: BTreeSet::new(),
+        };
+        let (directories, complete) =
+            workspace.directories(2, &BTreeSet::new(), |_, _| ControlFlow::Break(()));
+        assert_eq!(directories, BTreeSet::from([root]));
+        assert!(!complete);
     }
 
     #[test]
@@ -1850,7 +2321,11 @@ mod tests {
             files: BTreeSet::from([config.clone()]),
             output: BTreeSet::from([root.join("target")]),
         };
-        assert!(!paths.directories(1, &BTreeSet::new(), |_, _| true).1);
+        assert!(
+            !paths
+                .directories(1, &BTreeSet::new(), |_, _| ControlFlow::Continue(true))
+                .1
+        );
         let mut stamps = paths.input_stamps();
         let mut watcher = RecordingWatcher {
             fail: failed.clone(),

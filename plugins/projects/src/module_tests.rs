@@ -12,6 +12,7 @@ use super::*;
 pub(super) struct Runner {
     pub(super) generation: u64,
     pub(super) testing: bool,
+    pub(super) verifying: bool,
     pub(super) project: Arc<Project>,
     pub(super) provider: Arc<dyn ProjectProvider>,
     pub(super) inbox: Inbox,
@@ -36,12 +37,14 @@ impl Runner {
     ) -> Result<TaskHandle, String> {
         let test_records =
             self.testing && listing.is_none() && self.provider.reports_test_executables();
-        let limit = if test_records || debug.is_some() || documentation.is_some() {
+        let limit = if self.verifying || test_records || debug.is_some() || documentation.is_some()
+        {
             task::MAX_STDOUT_RECORD_BYTES
         } else {
             task::MAX_LINE_BYTES
         };
         let mut artifact = Ok(None);
+        let mut dependencies = DependencyFiles::default();
         let mut index = None;
         let runner = self.clone();
         task::spawn_with_stdout_limit(spec, limit, move |event| {
@@ -53,6 +56,9 @@ impl Runner {
                         .iter()
                         .filter(|line| listing.as_mut().is_none_or(|list| list.keep_line(line)))
                         .map(|line| {
+                            if runner.verifying {
+                                runner.provider.collect_dependency_files(&runner.project, line, &mut dependencies);
+                            }
                             if index.is_none() && let Some(scope) = &documentation {
                                 index = runner.provider.documentation_index(&runner.project, scope, line);
                             }
@@ -83,6 +89,11 @@ impl Runner {
                         .take()
                         .filter(|_| outcome.succeeded())
                         .map(|read| read()),
+                    inputs: if outcome.succeeded() {
+                        std::mem::take(&mut dependencies).read(&runner.project.root)
+                    } else {
+                        CompilerInputs::default()
+                    },
                     outcome,
                     duration,
                 },

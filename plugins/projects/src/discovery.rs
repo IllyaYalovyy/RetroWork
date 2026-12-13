@@ -10,6 +10,8 @@ pub(super) type PathBindings = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
 pub(super) struct ProjectPaths {
     pub manifests: PathBindings,
     pub targets: PathBindings,
+    /// Package boundaries discovered on the worker, including nested projects outside membership.
+    pub cargo_boundaries: refresh::CargoBoundaries,
 }
 
 /// Validated project data ready to become a workspace session.
@@ -111,6 +113,9 @@ pub(super) fn discover_project(
         let backing = retrowork_platform::document_file::identity(&path);
         paths.manifests.entry(backing).or_default().insert(path);
     }
+    if project.provider == "cargo" {
+        paths.cargo_boundaries = refresh::cargo_package_boundaries(&project, &paths, cancellation);
+    }
     Ok((project, paths))
 }
 
@@ -183,6 +188,7 @@ impl ProjectWorkspace {
             state.open_error = None;
             state.pending = Some(Discovery {
                 generation,
+                directory: directory.clone(),
                 retry,
                 created,
                 cancellation: cancellation.clone(),

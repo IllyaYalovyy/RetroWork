@@ -5717,8 +5717,14 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
 
     let indexing = Project::new();
     let broken = Project::new();
+    let ready = Project::new();
+    fs::write(ready.file("loaded"), "").unwrap();
     fs::write(broken.file("broken-lookup"), "").unwrap();
-    for (project, name) in [(&indexing, "Indexing project"), (&broken, "Broken project")] {
+    for (project, name) in [
+        (&indexing, "Indexing project"),
+        (&broken, "Broken project"),
+        (&ready, "Ready project"),
+    ] {
         ProjectConfig::new(name.into(), "projects.files".into(), vec![])
             .create(&project.root())
             .unwrap();
@@ -5762,6 +5768,18 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
     settle(&mut platform, "the first project indexes", |p| {
         status(p, "Indexing project: Indexing 42% · workspace crates")
     });
+    open_project(&mut platform, &ready);
+    open(&mut platform, &ready.file("main.fake"));
+    settle(
+        &mut platform,
+        "the active project stays visible during another project's work",
+        |p| {
+            status(
+                p,
+                "Ready project: Analysis ready | Indexing project: Indexing 42% · workspace crates",
+            )
+        },
+    );
     open_project(&mut platform, &broken);
     let broken_document = open(&mut platform, &broken.file("main.fake"));
     let assert_recovery = |p: &Platform| {
@@ -5785,7 +5803,7 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
         |p| {
             status(
                 p,
-                "Indexing project: Indexing 42% · workspace crates | Broken project: Analysis unavailable · Project Health",
+                "Broken project: Analysis unavailable · Project Health | Indexing project: Indexing 42% · workspace crates",
             )
         },
     );
@@ -6055,6 +6073,56 @@ fn interactive_timeout_cancels_and_restart_accepts_only_the_new_process_answer()
             .all(|tab| { tab.backing_file() != Some(project.file("stale.fake").as_path()) })
     );
     assert_eq!(processes(&project.received()).len(), 2);
+}
+
+#[test]
+fn analyzer_health_and_quiescence_are_persistent_and_recover() {
+    let project = Project::new();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    let report = |platform: &Platform, health, quiescent, message| {
+        servers(platform)
+            .request(
+                platform.shell(),
+                id,
+                "fake/server-status",
+                |_| json!({ "health": health, "quiescent": quiescent, "message": message }),
+                |_, _| {},
+            )
+            .unwrap();
+    };
+    let status_is = |platform: &Platform, text: &str, reason: Option<&str>, spinning: bool| {
+        platform
+            .contributions()
+            .status_entries(platform.shell())
+            .any(|(id, label, _)| {
+                id == Some("status.analysis")
+                    && label.text.contains(text)
+                    && label.detail.as_deref() == reason
+                    && label.spinning == spinning
+            })
+    };
+    assert!(project.received().iter().any(|message| {
+        message["method"] == "initialize"
+            && message["params"]["capabilities"]["experimental"]["serverStatusNotification"] == true
+    }));
+    report(&platform, "warning", false, Some("a dependency is missing"));
+    settle(&mut platform, "partial analysis with work remaining", |p| {
+        status_is(
+            p,
+            "Partial analysis · Indexing Rust",
+            Some("a dependency is missing"),
+            true,
+        )
+    });
+    report(&platform, "error", true, Some("invalid manifest"));
+    settle(&mut platform, "failed analysis with no pending work", |p| {
+        status_is(p, "Analysis unavailable", Some("invalid manifest"), false)
+    });
+    report(&platform, "ok", true, None);
+    settle(&mut platform, "healthy and idle analysis", |p| {
+        status_is(p, "Analysis ready", None, false)
+    });
 }
 
 #[test]

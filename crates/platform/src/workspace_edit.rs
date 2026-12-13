@@ -976,6 +976,17 @@ impl WorkspaceEdit {
             for (change, image) in self.changes.iter_mut().zip(moved_text) {
                 change.replace_open(forward, image.as_ref(), published, shell);
             }
+            if !published.files.is_empty() {
+                shell
+                    .requests
+                    .push_back(crate::shell::ShellRequest::WorkspaceFilesEdited(
+                        published
+                            .files
+                            .iter()
+                            .map(|(path, _)| path.clone())
+                            .collect(),
+                    ));
+            }
         }
         commit
     }

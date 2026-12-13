@@ -739,6 +739,14 @@ fn launch_shared_app<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match scenario {
+        scenarios::RUST_STATUS => {
+            scenarios::seed_verification(directory)?;
+            return App::launch_configured(server, setup, &state, directory, "app", |command| {
+                command
+                    .env_remove("RUSTUP_TOOLCHAIN")
+                    .env_remove("RUSTUP_TOOLCHAIN_SOURCE");
+            });
+        }
         scenarios::SAMPLE_LANGUAGE => {
             io(
                 fs::create_dir_all(directory),
@@ -3280,6 +3288,11 @@ fn run_negative_controls(
             Fault::DropPointer,
         ),
         (
+            &STATUS_RETRY_CONTROL,
+            scenarios::DROPPED_STATUS_RETRY,
+            Fault::DropPointer,
+        ),
+        (
             &LANGUAGE_HEALTH_CONTROL,
             "dropped-pointer-opening-language-server-log",
             Fault::DropPointer,
@@ -3561,6 +3574,14 @@ const LANGUAGE_HEALTH_CONTROL: SourceControl = SourceControl {
     steps: scenarios::open_language_server_log,
 };
 
+/// Drops the Check now click after a compiler error in the second workspace.
+const STATUS_RETRY_CONTROL: SourceControl = SourceControl {
+    scenario: scenarios::RUST_STATUS,
+    named: &["status.check-now"],
+    prepare: scenarios::prepare_status_retry,
+    steps: scenarios::retry_status_check,
+};
+
 /// Opens a source, prepares it with working input, then runs the control's
 /// steps with broken input. Only a failure that names one of the control's
 /// parts counts.
@@ -3582,7 +3603,7 @@ fn source_control(
                 scenarios::open_health_main(&mut ui)?;
             } else if scenario == scenarios::PROJECT_TOOLCHAIN {
                 scenarios::select_workspace_main(&mut ui)?;
-            } else {
+            } else if scenario != scenarios::RUST_STATUS {
                 scenarios::open_workspace_main(&mut ui)?;
             }
             (control.prepare)(&mut ui)?;

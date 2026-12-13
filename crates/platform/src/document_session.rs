@@ -501,7 +501,7 @@ impl DocumentSession {
                 } else {
                     let text = file.text();
                     match self.reload(file, self.revision()) {
-                        Ok(()) => return Observed::Refreshed(text),
+                        Ok(_) => return Observed::Refreshed(text),
                         Err(reason) => ExternalChange::Unreadable(reason),
                     }
                 }
@@ -564,8 +564,9 @@ impl DocumentSession {
     /// Installs a worker-loaded baseline only if the path and edit revision still match.
     /// Rejects concurrent saves and read-only replacements, except that a clean
     /// dependency can refresh its inspection text. Failure retains all state.
-    /// The caller must obtain consent before replacing unsaved edits.
-    pub fn reload(&self, file: DocumentFile, revision: u64) -> Result<(), String> {
+    /// The caller must obtain consent before replacing unsaved edits. Returns
+    /// whether the saved contents changed.
+    pub fn reload(&self, file: DocumentFile, revision: u64) -> Result<bool, String> {
         if self.status().saving {
             return Err("A save is still running".into());
         }
@@ -582,6 +583,7 @@ impl DocumentSession {
             return Err("File became read-only; current edits were kept".into());
         }
         let text = Rope::from(file.text().as_ref());
+        let changed = state.saved != text;
         state.revision = state
             .revision
             .checked_add(1)
@@ -597,7 +599,7 @@ impl DocumentSession {
         state.dirty = false;
         state.stale_baseline = None;
         state.baseline.fetch_add(1, Ordering::Release);
-        Ok(())
+        Ok(changed)
     }
 
     /// The last successfully saved path, without filesystem I/O.

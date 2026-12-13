@@ -18,7 +18,8 @@ use crate::{
     command::{CommandContext, CommandError, CommandSpec},
     contribution::{
         ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
-        MenuContext, MenuItem, MenuSpec, SessionState, ToolbarItem, ViewLocation, ViewSpec,
+        MenuContext, MenuItem, MenuSpec, SessionState, StatusAction, StatusItem, StatusLabel,
+        ToolbarItem, ViewLocation, ViewSpec,
     },
     core::CORE_MODULE_ID,
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
@@ -480,7 +481,7 @@ impl<'a> ActivationContext<'a> {
 
     /// Adds text beside the transient status message. Return `None` to hide it.
     pub fn status_item(&mut self, text: impl Fn(&crate::Shell) -> Option<String> + 'static) {
-        self.staged.status_items.push((Rc::new(text), None));
+        self.status_indicator(None, None, move |shell| text(shell).map(StatusLabel::new));
     }
 
     /// Adds a status indicator that opens an already registered menu.
@@ -493,8 +494,24 @@ impl<'a> ActivationContext<'a> {
         if !self.menu_exists(&menu) {
             return Err(ActivationError::new(format!("unknown menu `{menu}`")));
         }
-        self.staged.status_items.push((Rc::new(text), Some(menu)));
+        self.status_indicator(None, Some(StatusAction::Menu(menu)), move |shell| {
+            text(shell).map(StatusLabel::new)
+        });
         Ok(())
+    }
+
+    /// Adds a status indicator with a stable control id. Return `None` to hide it.
+    pub fn status_indicator(
+        &mut self,
+        id: Option<&'static str>,
+        action: Option<StatusAction>,
+        label: impl Fn(&crate::Shell) -> Option<StatusLabel> + 'static,
+    ) {
+        self.staged.status_items.push(StatusItem {
+            id,
+            label: Rc::new(label),
+            action,
+        });
     }
 
     /// Calls `observer` after every turn of the platform, so it can follow

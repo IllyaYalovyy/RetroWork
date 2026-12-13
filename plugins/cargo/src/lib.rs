@@ -42,8 +42,8 @@ use retrowork_platform::{
     },
 };
 use retrowork_projects::{
-    ActionId, BuildConfiguration, Diagnostic, Interpretation, Location, Project, ProjectProvider,
-    ProjectRegistry, Request, Scope, SettingField, Severity, Target, TargetKind,
+    ActionId, BuildConfiguration, DependencyFiles, Diagnostic, Interpretation, Location, Project,
+    ProjectProvider, ProjectRegistry, Request, Scope, SettingField, Severity, Target, TargetKind,
 };
 use semver::Version;
 use serde_json::Value;
@@ -206,7 +206,7 @@ fn compiler_diagnostic(
         .get("file_name")
         .and_then(Value::as_str)
         .map(|file| Location {
-            file: project.root.join(file),
+            file: retrowork_platform::document_file::identity(&project.root.join(file)),
             line: number("line_start"),
             column: number("column_start"),
         });
@@ -243,6 +243,58 @@ pub fn check_diagnostic(
         return None;
     }
     compiler_diagnostic(project, event.get("message")?)
+}
+
+/// Collects the dep-info paths for Cargo artifacts belonging to discovered packages.
+pub fn collect_dependency_files(project: &Project, line: &OutputLine, files: &mut DependencyFiles) {
+    if line.stream != Stream::Stdout || !line.text.contains("\"compiler-artifact\"") {
+        return;
+    }
+    if line.truncated {
+        files.mark_incomplete();
+        return;
+    }
+    let Ok(artifact) = serde_json::from_str::<Value>(&line.text) else {
+        files.mark_incomplete();
+        return;
+    };
+    if artifact["reason"] != "compiler-artifact"
+        || !artifact["manifest_path"].as_str().is_some_and(|manifest| {
+            project
+                .units
+                .iter()
+                .any(|unit| unit.manifest == Path::new(manifest))
+        })
+    {
+        return;
+    }
+    let mut candidates = Vec::new();
+    for filename in artifact["filenames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let path = Path::new(filename);
+        if !path.is_absolute() {
+            continue;
+        }
+        candidates.push(path.with_extension("d"));
+        // A library artifact has a lib prefix and the rustc dep-info beside it does not.
+        if path.extension().is_some_and(|extension| {
+            matches!(
+                extension.to_str(),
+                Some("rmeta" | "rlib" | "so" | "dylib" | "dll" | "a")
+            )
+        }) && let Some(stem) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.strip_prefix("lib"))
+        {
+            candidates.push(path.with_file_name(format!("{stem}.d")));
+        }
+    }
+    files.insert(candidates);
 }
 
 /// The Cargo command used by an automatic check.
@@ -700,6 +752,9 @@ impl ProjectProvider for CargoProvider {
             Some(build) => CargoSettings::of(build)?,
             None => CargoSettings::default(),
         };
+        if *action == ActionId::BUILD || action.as_str() == CHECK {
+            settings.check_verification_scope()?;
+        }
         let debug = action.is_debug();
         let debug_test = *action == ActionId::DEBUG_TEST;
         let subcommand = match action.as_str() {
@@ -725,7 +780,9 @@ impl ProjectProvider for CargoProvider {
             vec![subcommand.to_owned()]
         };
         match scope {
-            Scope::Project if coverage => args.push("--workspace".into()),
+            Scope::Project if coverage || action.as_str() == CHECK => {
+                args.push("--workspace".into())
+            }
             Scope::Project => {}
             Scope::Unit(unit) => {
                 args.extend(["-p".to_owned(), unit.clone()]);
@@ -878,6 +935,15 @@ impl ProjectProvider for CargoProvider {
             items.extend(test_output::event(project, line).map(Interpretation::Test));
         }
         items
+    }
+
+    fn collect_dependency_files(
+        &self,
+        project: &Project,
+        line: &OutputLine,
+        files: &mut DependencyFiles,
+    ) {
+        collect_dependency_files(project, line, files);
     }
 
     fn reports_test_executables(&self) -> bool {
@@ -1930,12 +1996,34 @@ mod tests {
     }
 
     #[test]
+    fn verification_commands_refuse_scope_overrides_from_the_configuration() {
+        for action in [ActionId::BUILD, ActionId::new(CHECK).unwrap()] {
+            for options in [
+                json!(["--exclude", "member_b"]),
+                json!(["-qpmember_b"]),
+                json!(["--bin=other"]),
+            ] {
+                let build = configuration(json!({ "cargo-arguments": options }));
+                let error = plan(&action, &Scope::Project, &[], Some(&build)).unwrap_err();
+                assert!(error.contains("changes the verification scope"), "{error}");
+            }
+            let build = configuration(json!({ "cargo-arguments": ["--offline", "-j2"] }));
+            assert!(plan(&action, &Scope::Project, &[], Some(&build)).is_ok());
+        }
+    }
+
+    #[test]
     fn project_actions_use_cargos_supported_scope_and_options() {
         for (id, command) in [(CHECK, "check"), (CLIPPY, "clippy")] {
             let action = ActionId::new(id).unwrap();
+            let prefix = if id == CHECK {
+                vec![command, "--workspace", "--message-format=json"]
+            } else {
+                vec![command, "--message-format=json"]
+            };
             assert_eq!(
-                &args(action.clone(), Scope::Project).unwrap()[..2],
-                [command, "--message-format=json"]
+                &args(action.clone(), Scope::Project).unwrap()[..prefix.len()],
+                prefix
             );
             assert_eq!(
                 &args(action.clone(), Scope::Unit("app".into())).unwrap()[..3],

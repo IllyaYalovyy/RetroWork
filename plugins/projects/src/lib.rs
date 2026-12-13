@@ -39,6 +39,7 @@ mod configuration_view;
 pub mod configurations;
 mod configured;
 mod coverage;
+mod dep_info;
 mod dependencies;
 mod discovery;
 mod git;
@@ -54,14 +55,17 @@ mod session;
 mod source_trees;
 mod terminal;
 mod testing;
+mod verification;
 mod views;
 pub use configurations::RunConfiguration;
 pub use coverage::{CoverageCounts, CoverageFile, CoverageRead, CoverageReport};
+pub use dep_info::{CompilerInputs, DependencyFiles};
 pub use dependencies::DependencyPackage;
 pub use health::ProjectIssue;
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
 pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree};
+pub use verification::{CargoOutput, VerificationOutcome, VerificationRun};
 use views::{OutputView, ProblemsView, TreeView};
 #[cfg(test)]
 use {actions::summary, discovery::resolve_directory};
@@ -159,7 +163,7 @@ pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Output lines of the current or last task, keeping the newest
 /// [`MAX_OUTPUT_LINES`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BoundedLog {
     lines: Rc<Vec<TextLine>>,
     dropped: usize,
@@ -178,6 +182,21 @@ impl BoundedLog {
 
     fn clear(&mut self) {
         *self = Self::default();
+    }
+}
+
+fn tool_command_line(tool: &str, toolchain: &str, process: &task::ProcessSpec) -> TextLine {
+    let prefix = if process.path_tools.is_empty() {
+        String::new()
+    } else {
+        format!("{} · ", actions::PRIVATE_TOOL_PATH_NOTE)
+    };
+    TextLine {
+        text: format!(
+            "{tool} · {toolchain} · {prefix}> {}",
+            process.command_line()
+        ),
+        tone: Tone::Muted,
     }
 }
 
@@ -202,6 +221,7 @@ struct RunningTask {
     action: &'static ActionDefinition,
     target: String,
     build: Option<actions::Launch>,
+    verification: Option<(VerificationRun, CargoOutput)>,
     batches: Option<module_tests::BatchRun>,
     debug: Option<(DebugProgram, DebugReady)>,
     manifest_edit: Option<Arc<()>>,
@@ -214,6 +234,7 @@ struct TaskResult {
     action: &'static ActionDefinition,
     target: String,
     outcome: TaskOutcome,
+    verification: Option<VerificationOutcome>,
     duration: Duration,
 }
 
@@ -226,6 +247,7 @@ struct ProjectSession {
 /// One admitted discovery operation, independent of the current project.
 struct Discovery {
     generation: u64,
+    directory: PathBuf,
     /// The failure this operation replaces on completion, even if its path changes.
     retry: Option<u64>,
     /// The directory was just generated, so discovery failure must report that separately.
@@ -273,6 +295,7 @@ struct Session {
     scope: Scope,
     task: Option<RunningTask>,
     last: Option<TaskResult>,
+    verification: verification::Verification,
     documentation_index: Option<PathBuf>,
     coverage: Option<coverage::Completed>,
     measuring: Option<coverage::Measuring>,
@@ -319,6 +342,22 @@ struct State {
     recent: Vec<PathBuf>,
 }
 impl State {
+    fn session_for_root(&self, root: &Path) -> Option<&Session> {
+        std::iter::once(&self.active)
+            .chain(self.others.values())
+            .find(|session| {
+                session
+                    .current
+                    .as_ref()
+                    .is_some_and(|open| open.project.root == root)
+            })
+    }
+
+    fn session_for_root_mut(&mut self, root: &Path) -> Option<&mut Session> {
+        let id = self.session_for_root(root)?.id;
+        self.session_mut(id)
+    }
+
     fn session(&self, id: u64) -> Option<&Session> {
         if self.active.id == id {
             Some(&self.active)
@@ -356,6 +395,7 @@ impl Default for Session {
             scope: Scope::Project,
             task: None,
             last: None,
+            verification: verification::Verification::default(),
             documentation_index: None,
             coverage: None,
             measuring: None,
@@ -400,6 +440,7 @@ impl OpenProject {
 
 /// Observes changes of the build configuration in effect.
 type ConfigurationObserver = Rc<dyn Fn(&mut CommandContext<'_>)>;
+type CargoSaveObserver = Rc<dyn Fn(Arc<Project>, Option<u64>, &mut CommandContext<'_>)>;
 
 /// Service: the open project, the running task and their results.
 pub struct ProjectWorkspace {
@@ -414,6 +455,7 @@ pub struct ProjectWorkspace {
     local_state: Option<PathBuf>,
     observers: retrowork_platform::Registry<ConfigurationObserver>,
     refresh_observers: retrowork_platform::Registry<RefreshObserver>,
+    cargo_save_observers: retrowork_platform::Registry<CargoSaveObserver>,
     health: retrowork_platform::Registry<health::IssueProvider>,
     source_trees: retrowork_platform::Registry<SourceTrees>,
     coverage_editor: RefCell<coverage::Editor>,
@@ -446,6 +488,7 @@ impl ProjectWorkspace {
             local_state,
             observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             refresh_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            cargo_save_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             health: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             source_trees: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
@@ -524,15 +567,7 @@ impl ProjectWorkspace {
         toolchain: &str,
         process: &retrowork_platform::task::ProcessSpec,
     ) {
-        let prefix = if process.path_tools.is_empty() {
-            String::new()
-        } else {
-            format!("{} · ", actions::PRIVATE_TOOL_PATH_NOTE)
-        };
-        let command = format!(
-            "{tool} · {toolchain} · {prefix}> {}",
-            process.command_line()
-        );
+        let command = tool_command_line(tool, toolchain, process);
         let mut state = self.state.borrow_mut();
         let State { active, others, .. } = &mut *state;
         if let Some(session) = std::iter::once(active)
@@ -547,18 +582,12 @@ impl ProjectWorkspace {
             if session
                 .tool_commands
                 .get(tool)
-                .is_some_and(|line| line.text == command)
+                .is_some_and(|line| line.text == command.text)
             {
                 return;
             }
-            session.output.push(command.clone(), Tone::Muted);
-            session.tool_commands.insert(
-                tool,
-                TextLine {
-                    text: command,
-                    tone: Tone::Muted,
-                },
-            );
+            session.output.push(command.text.clone(), command.tone);
+            session.tool_commands.insert(tool, command);
         }
     }
 
@@ -569,17 +598,7 @@ impl ProjectWorkspace {
         source: &'static str,
         diagnostics: Vec<Diagnostic>,
     ) {
-        let mut state = self.state.borrow_mut();
-        let State { active, others, .. } = &mut *state;
-        if let Some(session) = std::iter::once(active)
-            .chain(others.values_mut())
-            .find(|session| {
-                session
-                    .current
-                    .as_ref()
-                    .is_some_and(|current| current.project.root == root)
-            })
-        {
+        if let Some(session) = self.state.borrow_mut().session_for_root_mut(root) {
             session.background_problems = Some((source, diagnostics));
             session.selected_problem = None;
         }
@@ -970,6 +989,7 @@ enum Update {
         artifact: Result<Option<PathBuf>, String>,
         index: Option<PathBuf>,
         coverage: Option<Result<CoverageReport, String>>,
+        inputs: CompilerInputs,
     },
 }
 
@@ -1116,6 +1136,7 @@ impl Module for ProjectsModule {
             None,
             1,
         )?;
+        verification::contribute(cx, &workspace)?;
         let closing = workspace.clone();
         cx.register_command(
             CommandDefinition::new(CommandId::literal(COMMAND_CLOSE), "Close Project", {
@@ -1543,6 +1564,7 @@ mod tests {
             action: &STANDARD_ACTIONS[0],
             target: "app".into(),
             outcome,
+            verification: None,
             duration: Duration::from_millis(1250),
         }
     }
@@ -1553,6 +1575,13 @@ mod tests {
             message: "m".into(),
             location: None,
         }
+    }
+
+    #[test]
+    fn incomplete_cargo_verification_overrides_a_successful_exit_in_the_summary() {
+        let mut result = result(TaskOutcome::Exited(0));
+        result.verification = Some(VerificationOutcome::Incomplete);
+        assert_eq!(summary(&result, &[]), "Build app: incomplete after 1.2 s");
     }
 
     #[test]

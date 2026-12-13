@@ -60,6 +60,10 @@ impl Progress {
         self.0.last().map(Work::label)
     }
 
+    pub(crate) fn has_percentage(&self) -> bool {
+        self.0.last().is_some_and(|work| work.percentage.is_some())
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         !self.0.is_empty()
     }

@@ -736,6 +736,11 @@ impl SourceFactory {
                                 broadcast(ReadFinished, cx);
                                 return;
                             };
+                            if let Some(document) = cx.shell.document(id) {
+                                let provider = document.provider.clone();
+                                let _ = provider
+                                    .handle(ViewEvent::Native(NativeValue::new(ReadFinished)), cx);
+                            }
                             if let Some(document) = cx.shell.document(id)
                                 && let ViewContent::Source(model) =
                                     document.provider.content(cx.shell)
@@ -1057,7 +1062,7 @@ impl SourceDocument {
 impl SourceDocument {
     /// Installs a finished read: the first load creates the editing session,
     /// a reload replaces its baseline. Does nothing while the read is pending.
-    fn apply_delivery(&self, shell: &Shell) {
+    fn apply_delivery(&self, shell: &Shell) -> Option<PathBuf> {
         if let Some(result) = self.delivery.lock().unwrap().take() {
             self.indentation.take();
             if let Some(revision) = self.reload_revision.take() {
@@ -1069,13 +1074,16 @@ impl SourceDocument {
                     .expect("reload owns an editing session");
                 let result = result.and_then(|file| {
                     let text = file.text();
-                    session.reload(file, revision)?;
+                    let changed = session.reload(file, revision)?;
                     *self.text.borrow_mut() = text;
                     self.reveal.set(None);
-                    Ok(())
+                    Ok(changed)
                 });
                 match result {
-                    Ok(()) => self.hint.borrow_mut().clear(),
+                    Ok(changed) => {
+                        self.hint.borrow_mut().clear();
+                        return changed.then(|| session.path());
+                    }
                     Err(error) => {
                         let message =
                             format!("Cannot reload {}: {error}", session.path().display());
@@ -1117,12 +1125,15 @@ impl SourceDocument {
                 }
             }
         }
+        None
     }
 }
 
 impl ViewProvider for SourceDocument {
     fn content(&self, shell: &Shell) -> ViewContent {
-        self.apply_delivery(shell);
+        if self.reload_revision.get().is_none() {
+            self.apply_delivery(shell);
+        }
         self.apply_recovery(shell);
         self.watch_file(shell);
         let lines = Arc::clone(&self.text.borrow());
@@ -1230,7 +1241,9 @@ impl ViewProvider for SourceDocument {
                 return Ok(());
             }
             if event.get::<ReadFinished>().is_some() {
-                self.apply_delivery(cx.shell);
+                if let Some(path) = self.apply_delivery(cx.shell) {
+                    cx.shell.document_reloaded(path);
+                }
                 return Ok(());
             }
             if let Some(event) = event.get::<PathEvent>() {
@@ -1515,6 +1528,9 @@ impl SourceDocument {
             }
             Observed::Stale => return self.monitor.recheck(),
             Observed::Refreshed(text) => {
+                if self.editing.borrow().is_some() {
+                    cx.shell.document_reloaded(observation.path);
+                }
                 *self.text.borrow_mut() = text;
                 self.reveal.set(None);
                 (

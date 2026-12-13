@@ -128,6 +128,8 @@ pub(crate) enum Event {
     Deadline,
     /// A work-done progress update from the server.
     Progress(ProgressParams),
+    /// Rust analysis health and background work state.
+    AnalyzerStatus(AnalyzerStatus),
     /// The server invalidated previously returned semantic tokens.
     SemanticRefresh,
     /// A server log or trace message, cut before delivery.
@@ -135,6 +137,21 @@ pub(crate) enum Event {
     /// The server's output ended and its process group was stopped. The text
     /// says how it ended, with its last error output.
     Exited { reason: String, stderr: Vec<String> },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AnalyzerHealth {
+    Ok,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AnalyzerStatus {
+    pub health: AnalyzerHealth,
+    pub quiescent: bool,
+    pub message: Option<String>,
 }
 
 /// Why [`Connection::send`] did not queue a message.
@@ -440,6 +457,11 @@ fn notification_event(notification: Notification) -> Option<Event> {
             return None;
         }
         return Some(Event::Progress(params));
+    }
+    if notification.method == "experimental/serverStatus" {
+        let mut status: AnalyzerStatus = notification.extract("experimental/serverStatus").ok()?;
+        status.message = status.message.as_deref().map(short_text);
+        return Some(Event::AnalyzerStatus(status));
     }
     let trace = match notification.method.as_str() {
         LogTrace::METHOD => {

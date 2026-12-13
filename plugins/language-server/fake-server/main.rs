@@ -403,6 +403,13 @@ fn main() {
                     progress(request.params);
                     send(Response::new_ok(request.id, Value::Null));
                 }
+                "fake/server-status" => {
+                    send(Notification::new(
+                        "experimental/serverStatus".into(),
+                        request.params,
+                    ));
+                    send(Response::new_ok(request.id, Value::Null));
+                }
                 "fake/semantic-refresh" => {
                     send(Request::new(
                         RequestId::from("semantic-refresh".to_owned()),

@@ -419,6 +419,7 @@ pub const SUBJECTS: &[Subject] = &[
             "project-deleted",
             "saved-edit",
             "ordinary-gutter",
+            "dock-tab-navigation",
             "staged-hunk",
             "confirm-discard-hunk",
             "commit-hook-failed",
@@ -819,14 +820,53 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "rust-outline",
     },
+    Subject {
+        scenario: crate::scenarios::RUST_STATUS,
+        control: crate::scenarios::DROPPED_STATUS_RETRY,
+        checkpoints: &[
+            "discovering",
+            "unchecked",
+            "indexing-and-building",
+            "analyzer-stopped",
+            "checking",
+            "compiler-error-dock-closed",
+            "compiler-error",
+            "retained-compiler-error",
+            "live-problems",
+            "rechecked",
+            "configuration-changed",
+            "clean-build-output",
+            "automatic-check-result",
+            "completion-unsaved",
+            "external-reload-stale",
+            "final",
+        ],
+        prefix: "rust-status",
+    },
 ];
 
-/// The scenarios of [`SUBJECTS`] whose files are exported for review.
+/// Selects evidence from one scenario after the gate verifies it in full.
+pub struct Review<'a> {
+    pub scenario: &'a str,
+    /// Checkpoint names to export. An empty list exports the whole scenario.
+    pub checkpoints: &'a [&'a str],
+}
+
+/// The scenarios of [`SUBJECTS`] whose evidence is exported for review.
 ///
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[&str] = &[];
+pub const UNDER_REVIEW: &[Review<'_>] = &[
+    Review {
+        scenario: crate::scenarios::RUST_STATUS,
+        checkpoints: &[],
+    },
+    Review {
+        scenario: crate::scenarios::GIT_REVIEW,
+        checkpoints: &["dock-tab-navigation"],
+    },
+];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -858,7 +898,7 @@ pub struct Export {
 pub fn collect(
     e2e: &Path,
     coverage: &Path,
-    under_review: &[&str],
+    under_review: &[Review<'_>],
 ) -> Result<Vec<Export>, Vec<String>> {
     let mut problems = Vec::new();
     let mut files = Vec::new();
@@ -875,15 +915,41 @@ pub fn collect(
         name: "e2e-report.json".into(),
     });
 
-    for name in under_review {
-        if !SUBJECTS.iter().any(|subject| subject.scenario == *name) {
-            problems.push(format!("{name} is under review but is not a subject"));
+    for review in under_review {
+        if !SUBJECTS
+            .iter()
+            .any(|subject| subject.scenario == review.scenario)
+        {
+            problems.push(format!(
+                "{} is under review but is not a subject",
+                review.scenario
+            ));
         }
     }
     for subject in SUBJECTS {
         let mut subject_files = Vec::new();
         collect_subject(&report, e2e, subject, &mut subject_files, &mut problems);
-        if under_review.contains(&subject.scenario) {
+        if let Some(review) = under_review
+            .iter()
+            .find(|review| review.scenario == subject.scenario)
+        {
+            if !review.checkpoints.is_empty() {
+                let prefixes: Vec<_> = review
+                    .checkpoints
+                    .iter()
+                    .map(|name| format!("-{name}."))
+                    .collect();
+                for (name, prefix) in review.checkpoints.iter().zip(&prefixes) {
+                    if !subject_files.iter().any(|file| file.name.contains(prefix)) {
+                        problems.push(format!(
+                            "{} has no review evidence for `{name}`",
+                            subject.scenario
+                        ));
+                    }
+                }
+                subject_files
+                    .retain(|file| prefixes.iter().any(|prefix| file.name.contains(prefix)));
+            }
             files.append(&mut subject_files);
         }
     }
@@ -1506,7 +1572,13 @@ mod tests {
         collect(
             &directory.path().join("e2e"),
             &directory.path().join("summary.txt"),
-            under_review,
+            &under_review
+                .iter()
+                .map(|scenario| Review {
+                    scenario,
+                    checkpoints: &[],
+                })
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -1589,8 +1661,7 @@ mod tests {
         names
     }
 
-    /// The files one subject exports: its checkpoints of 3 parts, the
-    /// chooser screenshot and the control's 3 parts.
+    /// The files one subject exports, including ancillary controls and chooser evidence.
     fn exported_by(subject: &Subject) -> usize {
         let disclosure = usize::from(subject.scenario == LANGUAGE_EDIT_PREVIEW);
         let style = usize::from(subject.scenario == crate::scenarios::RUST_FORMATTING);
@@ -1668,7 +1739,42 @@ mod tests {
             problems,
             ["no-such-scenario is under review but is not a subject"]
         );
-        check_reviewing(&bundle(), UNDER_REVIEW).expect("the review list names subjects");
+    }
+
+    #[test]
+    fn git_review_exports_the_dock_navigation_screenshot_state_and_trace() {
+        let directory = bundle();
+        let files = collect(
+            &directory.path().join("e2e"),
+            &directory.path().join("summary.txt"),
+            UNDER_REVIEW,
+        )
+        .unwrap();
+        let mut git: Vec<_> = files
+            .iter()
+            .filter_map(|file| file.name.strip_prefix("git-review-"))
+            .map(|name| &name[3..])
+            .collect();
+        git.sort_unstable();
+        assert_eq!(
+            git,
+            [
+                "dock-tab-navigation.png",
+                "dock-tab-navigation.snapshot.json",
+                "dock-tab-navigation.trace.json",
+            ]
+        );
+        let all_git = check_reviewing(&directory, &[crate::scenarios::GIT_REVIEW]).unwrap();
+        assert!(
+            all_git
+                .iter()
+                .any(|file| file.name.ends_with("-staged-hunk.png"))
+        );
+        assert!(
+            all_git
+                .iter()
+                .any(|file| file.name.ends_with("-commit-created.trace.json"))
+        );
     }
 
     #[test]

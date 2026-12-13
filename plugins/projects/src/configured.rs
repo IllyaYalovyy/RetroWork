@@ -134,14 +134,7 @@ impl ProjectWorkspace {
     /// Returns an extension's local setting for an open project at exactly `root`.
     pub fn local_setting(&self, root: &Path, key: &str) -> Option<String> {
         let state = self.state.borrow();
-        let session = std::iter::once(&state.active)
-            .chain(state.others.values())
-            .find(|session| {
-                session
-                    .current
-                    .as_ref()
-                    .is_some_and(|current| current.project.root == root)
-            })?;
+        let session = state.session_for_root(root)?;
         session.configured.local.extensions.get(key).cloned()
     }
 

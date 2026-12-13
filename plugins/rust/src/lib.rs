@@ -235,7 +235,6 @@ impl Module for RustModule {
         let checks = Rc::new(SaveChecks::new(Rc::clone(&workspace), cx.inbox()));
         cx.provide(Rc::clone(&checks))?;
         cx.manage(checks.clone());
-        cx.observe_documents(checks.clone());
         let projects = Rc::downgrade(&workspace);
         let prime_caches = cx.setting(
             SettingDefinition::new(
@@ -301,9 +300,9 @@ impl Module for RustModule {
                     if server.root != root {
                         return None;
                     }
-                    let retrowork_language_server::ServerState::Failed(reason) = server.state
-                    else {
-                        return None;
+                    let reason = match server.state {
+                        retrowork_language_server::ServerState::Failed(reason) => reason,
+                        _ => server.warning?,
                     };
                     Some(retrowork_projects::ProjectIssue {
                         component: format!("Language Server ({})", server.name),
@@ -331,6 +330,15 @@ impl Module for RustModule {
                 .collect()
         })?;
         let projects = Rc::downgrade(&workspace);
+        let saves = Rc::downgrade(&checks);
+        workspace.observe_cargo_saves(
+            cx,
+            Rc::new(move |project, revision, cx| {
+                if let Some(checks) = saves.upgrade() {
+                    checks.saved_sources_resolved(project, revision, cx.shell);
+                }
+            }),
+        )?;
         let checks = Rc::downgrade(&checks);
         let analysis = Rc::clone(&servers);
         workspace.observe_refresh(

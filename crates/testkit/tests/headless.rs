@@ -363,6 +363,47 @@ fn run(name: &str, driver: &mut dyn UiDriver) -> Outcome {
 }
 
 fn pass(name: &str, cx: &mut TestAppContext) {
+    if name == scenarios::RUST_STATUS {
+        if std::env::var_os("RUSTUP_TOOLCHAIN").is_some() {
+            // Let rustup read the private toolchain paths from the two projects.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "rust_and_cargo_status", "--nocapture"])
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env_remove("RUSTUP_TOOLCHAIN_SOURCE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        cx.background_executor.allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        // Native evidence can be written beneath the repository's Cargo workspace.
+        fs::write(fixture.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        scenarios::seed_verification(fixture.path()).unwrap();
+        let platform = build_platform(&Options {
+            state_dir: Some(fixture.path().join("state")),
+            settings: Some(fixture.path().join("config/settings.toml")),
+            ..Options::default()
+        });
+        let mut driver = Headless::launch(cx, platform);
+        driver.files = Some(fixture.path().to_owned());
+        scenarios::prepare_status_retry(&mut Ui::new(&mut driver)).unwrap();
+        {
+            let mut broken =
+                Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(150));
+            expect_failure(
+                scenarios::retry_status_check(&mut Ui::new(&mut broken)),
+                "status.check-now",
+            );
+        }
+        let mut ui = Ui::new(&mut driver);
+        ui.expect_text("status.workspace", "Workspace: verify-beta")
+            .unwrap();
+        ui.expect_text("status.cargo", "Cargo: Check source errors")
+            .unwrap();
+        scenarios::finish_status(&mut ui).unwrap();
+        return;
+    }
     if name == scenarios::KEYBOARD_SHORTCUTS {
         cx.background_executor.allow_parking();
         let fixture = tempfile::tempdir().unwrap();
@@ -489,6 +530,7 @@ macro_rules! scenario_tests {
 }
 
 scenario_tests! {
+    rust_and_cargo_status => "rust-and-cargo-status",
     keyboard_shortcuts => "keyboard-shortcuts",
     external_terminal => "external-terminal",
     native_plugin_view => "native-plugin-view",

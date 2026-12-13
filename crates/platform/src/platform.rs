@@ -577,6 +577,32 @@ impl Platform {
                 return Err(CommandError::RunawayChain(MAX_CHAINED_REQUESTS));
             }
             match request {
+                ShellRequest::WorkspaceFilesEdited(paths) => {
+                    for (owner, observer) in &self.contributions.document_observers {
+                        observer.workspace_files_edited(
+                            &paths,
+                            &mut CommandContext {
+                                shell: &mut self.shell,
+                                services: self.services.access(Some(owner)),
+                                args: None,
+                            },
+                        );
+                    }
+                }
+                ShellRequest::DocumentsReloaded(paths) => {
+                    for path in &paths {
+                        for (owner, observer) in &self.contributions.document_observers {
+                            observer.document_reloaded(
+                                path,
+                                &mut CommandContext {
+                                    shell: &mut self.shell,
+                                    services: self.services.access(Some(owner)),
+                                    args: None,
+                                },
+                            );
+                        }
+                    }
+                }
                 ShellRequest::DocumentSaveFinished {
                     path,
                     aliases,
@@ -636,8 +662,8 @@ impl Platform {
                         )?;
                     }
                 }
-                ShellRequest::ShowView(view) => {
-                    if !self.activate_view(&view) {
+                ShellRequest::ShowView(view, context) => {
+                    if !self.activate_view_with_context(&view, context) {
                         return Err(CommandError::Failed(format!("unknown view `{view}`")));
                     }
                 }
@@ -857,6 +883,14 @@ impl Platform {
     /// Brings a docked view to the front of its dock. Returns `false` for an
     /// unknown view.
     pub fn activate_view(&mut self, view: &ViewId) -> bool {
+        self.activate_view_with_context(view, None)
+    }
+
+    fn activate_view_with_context(
+        &mut self,
+        view: &ViewId,
+        context: Option<crate::NativeValue>,
+    ) -> bool {
         if self.shutting_down.get() {
             return false;
         }
@@ -865,6 +899,7 @@ impl Platform {
         };
         self.shell.set_active_view(location, view.clone());
         self.shell.set_dock_visible(location, true);
+        self.shell.set_view_context(location, context);
         self.save_if_changed();
         true
     }

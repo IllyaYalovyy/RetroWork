@@ -229,6 +229,16 @@ impl ProjectWorkspace {
             None => Arguments::default(),
         };
         let scope = self.state.borrow().active.scope.clone();
+        self.start_on_scope(action, scope, arguments, cx)
+    }
+
+    pub(super) fn start_on_scope(
+        &self,
+        action: &ActionId,
+        scope: Scope,
+        arguments: Vec<String>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         let launch = Launch {
             scope,
             base: arguments.clone(),
@@ -559,6 +569,7 @@ impl ProjectWorkspace {
             None => configured.active_build(),
         };
         Ok(RequestedAction {
+            session: Some(session.id),
             project: Arc::clone(&current.project),
             provider: Arc::clone(provider),
             definition,
@@ -715,6 +726,7 @@ impl ProjectWorkspace {
         let runner = module_tests::Runner {
             generation,
             testing,
+            verifying: verification::cargo_action(&project.provider, action.as_str()).is_some(),
             inbox: cx.services.inbox(),
             project: project.clone(),
             provider: requested.provider.clone(),
@@ -748,6 +760,7 @@ impl ProjectWorkspace {
         let is_listing = listing.is_some();
         let command_line = process.command_line();
         let shown = shown_command(&process, &project.root, local);
+        let verification = self.begin_action_verification(&requested, &launch.scope);
         let handle = runner
             .spawn_with_artifact(
                 &process,
@@ -763,6 +776,9 @@ impl ProjectWorkspace {
             )
             .map_err(|reason| {
                 self.record_build_failure(action, launch, reason.clone());
+                if let Some(token) = verification {
+                    self.discard_verification(token);
+                }
                 CommandError::Failed(reason)
             })?;
 
@@ -854,6 +870,7 @@ impl ProjectWorkspace {
             action: definition,
             target,
             build: build_launch,
+            verification: verification.map(|token| (token, CargoOutput::default())),
             batches,
             debug: debug_environment
                 .zip(requested.debug.clone())
@@ -917,6 +934,17 @@ impl ProjectWorkspace {
             .filter(|run| run.generation == generation);
         match update {
             Update::Output { lines, batch } => {
+                if let Some((token, output)) = session
+                    .task
+                    .as_mut()
+                    .and_then(|task| task.verification.as_mut())
+                {
+                    for line in &batch.lines {
+                        if let Some(progress) = output.observe(line) {
+                            session.verification.progress(*token, progress);
+                        }
+                    }
+                }
                 for line in lines {
                     if let Some(run) = tests.as_mut().filter(|run| !run.program) {
                         run.read(&line);
@@ -925,6 +953,13 @@ impl ProjectWorkspace {
                         match item {
                             Interpretation::Line { text, tone } => session.output.push(text, tone),
                             Interpretation::Diagnostic(diagnostic) => {
+                                if let Some((token, _)) = session
+                                    .task
+                                    .as_ref()
+                                    .and_then(|task| task.verification.as_ref())
+                                {
+                                    session.verification.source_error(*token, &diagnostic);
+                                }
                                 session.problems.push(diagnostic);
                             }
                             Interpretation::Test(_) => {}
@@ -941,6 +976,7 @@ impl ProjectWorkspace {
                 artifact,
                 index,
                 coverage,
+                inputs,
             } => {
                 let Some(mut running) = session.task.take() else {
                     return;
@@ -1016,13 +1052,48 @@ impl ProjectWorkspace {
                         }
                     }
                 }
+                let verification = running.verification.map(|(token, output)| {
+                    let source_errors = session.problems.iter().any(|problem| {
+                        problem.severity == Severity::Error && problem.location.is_some()
+                    });
+                    let verdict = if running.stopped {
+                        VerificationOutcome::Cancelled
+                    } else {
+                        output.verdict(&outcome, source_errors)
+                    };
+                    (token, verdict)
+                });
                 let result = TaskResult {
                     action: running.action,
                     target: running.target,
                     outcome,
+                    verification: verification.as_ref().map(|(_, verdict)| verdict.clone()),
                     duration,
                 };
-                let summary = summary(&result, &session.problems);
+                let header = result.header(&session.problems);
+                let summary = header.text.clone();
+                if let Some((token, verdict)) = verification {
+                    if verdict == VerificationOutcome::Incomplete {
+                        session.output.push(
+                            "Cargo did not report a complete result for this invocation.".into(),
+                            Tone::Warning,
+                        );
+                    }
+                    let explanation = match verdict {
+                        VerificationOutcome::SourceErrors => Some(
+                            verification::Explanation::problems("Cargo", &session.problems),
+                        ),
+                        VerificationOutcome::Passed
+                        | VerificationOutcome::Incomplete
+                        | VerificationOutcome::Cancelled => {
+                            Some(verification::Explanation::Output(session.output.clone()))
+                        }
+                        _ => None,
+                    };
+                    session
+                        .verification
+                        .finish(token, verdict, explanation, inputs);
+                }
                 if result.outcome.succeeded()
                     && !running.stopped
                     && let Some(index) = index
@@ -1035,8 +1106,14 @@ impl ProjectWorkspace {
                 }
                 if let Some(launch) = running.build
                     && result.outcome != TaskOutcome::Cancelled
+                    && result.verification != Some(VerificationOutcome::Cancelled)
                 {
-                    session.build_failure = (!result.outcome.succeeded()).then(|| {
+                    let succeeded = result.outcome.succeeded()
+                        && result
+                            .verification
+                            .as_ref()
+                            .is_none_or(|verdict| matches!(verdict, VerificationOutcome::Passed));
+                    session.build_failure = (!succeeded).then(|| {
                         let mut reason = summary.clone();
                         if let Some(error) = session
                             .problems
@@ -1087,10 +1164,11 @@ impl ProjectWorkspace {
     }
 
     pub(super) fn stop(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        if self.preparing.borrow_mut().take().is_some() {
+        if let Some(pending) = self.preparing.borrow_mut().take() {
+            self.cancel_preparation(&pending);
             cx.shell
                 .trace_mut()
-                .record("launch.cancelled", "waiting for saves");
+                .record("launch.cancelled", pending.preparation_stage());
             cx.shell
                 .set_status("Launch cancelled. Writes already requested will finish.");
             return Ok(());
@@ -1129,38 +1207,6 @@ impl ProjectWorkspace {
         Ok(())
     }
 
-    pub(super) fn header(&self) -> TextLine {
-        let state = self.state.borrow();
-        let mut line = if let Some(running) = &state.active.task {
-            TextLine {
-                text: format!("{} {}: running", running.action.title, running.target),
-                tone: Tone::Info,
-            }
-        } else if let Some(last) = &state.active.last {
-            let tone = match last.outcome {
-                TaskOutcome::Exited(0) => Tone::Info,
-                TaskOutcome::Cancelled => Tone::Warning,
-                _ => Tone::Error,
-            };
-            TextLine {
-                text: summary(last, &state.active.problems),
-                tone,
-            }
-        } else {
-            TextLine {
-                text: "No task has run yet.".to_owned(),
-                tone: Tone::Muted,
-            }
-        };
-        if state.active.output.dropped > 0 {
-            line.text.push_str(&format!(
-                " ({} earlier lines not kept)",
-                state.active.output.dropped
-            ));
-        }
-        line
-    }
-
     /// Returns the index reported by the active project's last successful task.
     pub(super) fn documentation_index(&self) -> Result<PathBuf, String> {
         self.state
@@ -1189,12 +1235,13 @@ impl ProjectWorkspace {
 /// The workspace and configuration captured before any save or refresh.
 #[derive(Clone)]
 pub(super) struct RequestedAction {
+    pub(super) session: Option<u64>,
     pub(super) project: Arc<Project>,
     pub(super) provider: Arc<dyn ProjectProvider>,
     pub(super) definition: &'static ActionDefinition,
     /// The saved definition when preparing the launch, including arguments.
     stored_run: Option<RunConfiguration>,
-    build: Option<BuildConfiguration>,
+    pub(super) build: Option<BuildConfiguration>,
     directory: Option<PathBuf>,
     environment: BTreeMap<String, String>,
     local: BTreeSet<String>,
@@ -1209,6 +1256,7 @@ impl RequestedAction {
         definition: &'static ActionDefinition,
     ) -> Result<Self, CommandError> {
         Ok(Self {
+            session: None,
             project: current.project.clone(),
             provider: current
                 .provider
@@ -1368,14 +1416,38 @@ pub(super) fn shown_command(
     parts.join(" ")
 }
 
-/// One line describing how a task ended, e.g.
-/// `Build app: failed (exit code 101) after 1.2 s; 2 errors, 1 warning`.
+impl TaskResult {
+    pub(super) fn header(&self, problems: &[Diagnostic]) -> TextLine {
+        let tone = match &self.verification {
+            Some(VerificationOutcome::Passed) => Tone::Info,
+            Some(VerificationOutcome::Incomplete | VerificationOutcome::Cancelled) => Tone::Warning,
+            Some(_) => Tone::Error,
+            None => match self.outcome {
+                TaskOutcome::Exited(0) => Tone::Info,
+                TaskOutcome::Cancelled => Tone::Warning,
+                _ => Tone::Error,
+            },
+        };
+        TextLine {
+            text: summary(self, problems),
+            tone,
+        }
+    }
+}
+
+/// Describes how a task ended and includes its diagnostic counts.
 pub(super) fn summary(result: &TaskResult, problems: &[Diagnostic]) -> String {
-    let state = match &result.outcome {
-        TaskOutcome::Exited(0) => "succeeded".to_owned(),
-        TaskOutcome::Exited(code) => format!("failed (exit code {code})"),
-        TaskOutcome::Signalled(signal) => format!("failed (signal {signal})"),
-        TaskOutcome::Cancelled => "cancelled".to_owned(),
+    let state = match (&result.verification, &result.outcome) {
+        (Some(VerificationOutcome::Incomplete), _) => "incomplete".to_owned(),
+        (Some(VerificationOutcome::Cancelled), _) | (_, TaskOutcome::Cancelled) => {
+            "cancelled".to_owned()
+        }
+        (Some(VerificationOutcome::SourceErrors), TaskOutcome::Exited(0)) => {
+            "failed (source errors)".to_owned()
+        }
+        (_, TaskOutcome::Exited(0)) => "succeeded".to_owned(),
+        (_, TaskOutcome::Exited(code)) => format!("failed (exit code {code})"),
+        (_, TaskOutcome::Signalled(signal)) => format!("failed (signal {signal})"),
     };
     let mut text = format!(
         "{} {}: {state} after {:.1} s",

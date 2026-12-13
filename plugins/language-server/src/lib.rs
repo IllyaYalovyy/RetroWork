@@ -68,8 +68,9 @@ use files::FileWorker;
 use navigation::{LocationsView, Query};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, TableColumn, TableModel,
-    TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_TOOLS,
+    Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, StatusAction, TableColumn,
+    TableModel, TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    core::MENU_TOOLS,
 };
 use semver::Version;
 use serde_json::Value;
@@ -264,7 +265,22 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     semantic::contribute(cx, &servers)?;
     outline::contribute(cx, Rc::clone(&servers))?;
     let status = Rc::clone(&servers);
-    cx.status_item(move |shell| status.status_text(shell));
+    let show = CommandId::literal("language-server.show-status");
+    let shown = Rc::clone(&servers);
+    cx.command(show.clone(), "Show Analysis Status", move |cx| {
+        cx.shell
+            .show_view(ViewId::literal(if shown.has_active_project() {
+                "projects.health"
+            } else {
+                VIEW_SERVERS
+            }));
+        Ok(())
+    })?;
+    cx.status_indicator(
+        Some("status.analysis"),
+        Some(StatusAction::Command(show)),
+        move |shell| status.status_label(shell),
+    );
     cx.view(
         ViewId::literal(VIEW_LOG),
         "Language Server Log",

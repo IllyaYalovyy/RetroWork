@@ -104,6 +104,12 @@ enum Recovery {
         import: bool,
     },
     Build(u64),
+    Verify {
+        session: u64,
+        action: ActionId,
+        scope: Scope,
+    },
+    SaveCheck(u64, PathBuf),
     Reload(u64),
     Command(CommandId, serde_json::Value),
 }
@@ -158,12 +164,54 @@ impl HealthView {
                     recovery: Recovery::Reload(session.id),
                 });
             }
+            if let Some(reason) = &session.refresh.cargo_inputs_error {
+                entries.push(Entry {
+                    id: format!("cargo-inputs-{}", session.id),
+                    title: format!("{} · {reason}", project.name),
+                    action: "Reload Project".into(),
+                    recovery: Recovery::Reload(session.id),
+                });
+            }
             if let Some((_, reason)) = &session.build_failure {
                 entries.push(Entry {
                     id: format!("build-{}", session.id),
                     title: format!("{} · Build: {reason}", project.name),
                     action: "Retry Build".into(),
                     recovery: Recovery::Build(session.id),
+                });
+            }
+            if let Some((tool, reason, scope, automatic)) =
+                session.verification.integration_failure()
+                && (tool != "cargo build" || session.build_failure.is_none())
+            {
+                let (action, recovery) = if automatic {
+                    (
+                        "Retry Save Check",
+                        Recovery::SaveCheck(session.id, project.root.clone()),
+                    )
+                } else {
+                    let (label, action) = if tool == "cargo build" {
+                        ("Retry Build", ActionId::BUILD)
+                    } else {
+                        (
+                            "Retry Check",
+                            ActionId::new("cargo.check").expect("valid Cargo action"),
+                        )
+                    };
+                    (
+                        label,
+                        Recovery::Verify {
+                            session: session.id,
+                            action,
+                            scope: scope.clone(),
+                        },
+                    )
+                };
+                entries.push(Entry {
+                    id: format!("cargo-verification-{}", session.id),
+                    title: format!("{} · {tool}: {reason}", project.name),
+                    action: action.into(),
+                    recovery,
                 });
             }
             for issue in workspace.issues(&project.root) {
@@ -291,6 +339,24 @@ impl ViewProvider for HealthView {
                 };
                 self.0.follow_project_settings(cx);
                 self.0.build(launch, cx)
+            }
+            Recovery::Verify {
+                session,
+                action,
+                scope,
+            } => {
+                self.0.state.borrow_mut().activate(session)?;
+                self.0.follow_project_settings(cx);
+                self.0.start_on_scope(&action, scope, Vec::new(), cx)
+            }
+            Recovery::SaveCheck(session, root) => {
+                self.0.state.borrow_mut().activate(session)?;
+                self.0.follow_project_settings(cx);
+                cx.shell.run_command(
+                    CommandId::literal("rust.retry-save-check"),
+                    Some(serde_json::json!({ "root": root })),
+                );
+                Ok(())
             }
             Recovery::Command(command, args) => {
                 cx.shell.run_command(command, Some(args));

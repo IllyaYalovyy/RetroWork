@@ -81,8 +81,8 @@ pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
 pub use command::{Choice, CommandContext, CommandDefinition, CommandError, CommandSpec};
 pub use contribution::{
     ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
-    MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, ToolbarItem, ViewLocation,
-    ViewSpec,
+    MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,
+    ToolbarItem, ViewLocation, ViewSpec,
 };
 pub use gutter::{
     GutterClick, GutterMark, MAX_GUTTER_MARKS, MAX_GUTTER_SNAPSHOT_MARKS, PlacedGutterMark,

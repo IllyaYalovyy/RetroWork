@@ -10,13 +10,18 @@ use retrowork_cargo::CheckTool;
 use retrowork_language_server::{COMMAND_RESTART_SERVER, LanguageServers};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    MenuId, Shell, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    MenuId, Shell, StatusAction, StatusLabel, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewProvider,
 };
 use retrowork_projects::{MENU_RUN, ProjectWorkspace};
 use serde::{Deserialize, Serialize};
 
+use crate::save_checks::SaveChecks;
+
 pub(crate) const COMMAND_POLICY: &str = "rust.project-policy";
 pub(crate) const VIEW_POLICY: &str = "rust.project-policy";
+const ENABLE_CHECKS: &str = "rust.enable-checks-on-save";
+pub(crate) const RETRY_CHECK: &str = "rust.retry-save-check";
 
 /// The settings only affect this Cargo workspace on this machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -119,6 +124,16 @@ impl PolicyView {
                 CommandId::literal(COMMAND_RESTART_SERVER),
                 Some(serde_json::json!({ "root": root, "name": "rust-analyzer" })),
             );
+        }
+        if before.check != policy.check
+            && policy.check != Check::Off
+            && let Some(project) = self
+                .workspace
+                .project()
+                .filter(|project| project.root == root)
+            && let Some(checks) = cx.services.get::<SaveChecks>()
+        {
+            checks.check_saved(project, cx.shell);
         }
         cx.shell
             .trace_mut()
@@ -273,6 +288,54 @@ pub(crate) fn contribute(
         view.clone(),
     )?;
     let command = CommandId::literal(COMMAND_POLICY);
+    let policy_view = Rc::clone(&view);
+    let enable = CommandId::literal(ENABLE_CHECKS);
+    cx.command(enable.clone(), "Enable checks on save", move |cx| {
+        policy_view.confirmation.take();
+        policy_view.selected.take();
+        policy_view.activate("check-cargo", cx)?;
+        cx.shell.show_view(ViewId::literal(VIEW_POLICY));
+        Ok(())
+    })?;
+    let projects = Rc::clone(workspace);
+    cx.status_indicator(
+        Some("status.enable-checks"),
+        Some(StatusAction::Command(enable)),
+        move |_| {
+            let project = projects
+                .project()
+                .filter(|project| project.provider == "cargo")?;
+            (Policy::at(&projects, &project.root).check == Check::Off)
+                .then(|| StatusLabel::new("Enable checks on save"))
+        },
+    );
+    let projects = Rc::clone(workspace);
+    cx.command(
+        CommandId::literal(RETRY_CHECK),
+        "Retry Save Check",
+        move |cx| {
+            let root: PathBuf = serde_json::from_value(
+                cx.args
+                    .and_then(|args| args.get("root"))
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+            .map_err(|error| CommandError::InvalidArguments(error.to_string()))?;
+            let project = projects
+                .project()
+                .filter(|project| project.root == root)
+                .ok_or_else(|| CommandError::failed("the active project changed"))?;
+            if Policy::at(&projects, &root).check == Check::Off {
+                return Err(CommandError::failed("checks on save are disabled"));
+            }
+            let checks = cx
+                .services
+                .get::<SaveChecks>()
+                .ok_or_else(|| CommandError::failed("save checks are unavailable"))?;
+            checks.check_saved(project, cx.shell);
+            Ok(())
+        },
+    )?;
     cx.register_command(
         CommandDefinition::new(command.clone(), "Rust Project Settings…", move |cx| {
             view.confirmation.take();

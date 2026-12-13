@@ -2,7 +2,11 @@
 
 use std::collections::VecDeque;
 
-use super::{actions::*, *};
+use super::{
+    actions::*,
+    refresh::{CargoBoundaries, CargoSourceChange},
+    *,
+};
 use retrowork_platform::{
     Document, DocumentId, DocumentObserver, Question,
     document_session::{DocumentSession, SaveStatus, SourceEvent},
@@ -28,6 +32,26 @@ pub(super) struct PendingLaunch {
     waiting: BTreeMap<PathBuf, DocumentId>,
     refresh: Option<Refresh>,
     manifest_phase: bool,
+}
+
+impl PendingLaunch {
+    pub(super) fn origin(&self) -> Option<u64> {
+        self.requested.session
+    }
+
+    pub(super) fn verification(&self) -> Option<verification::VerificationRequest> {
+        self.requested.verification(&self.launch.scope)
+    }
+
+    pub(super) fn preparation_stage(&self) -> &'static str {
+        if self.refresh.is_some() {
+            "refreshing Cargo metadata"
+        } else if !self.waiting.is_empty() {
+            "waiting for saves"
+        } else {
+            "checking workspace paths"
+        }
+    }
 }
 
 /// Cancels discovery when Stop, shutdown or a failed save drops the request.
@@ -219,7 +243,21 @@ impl ProjectWorkspace {
             refresh: None,
             manifest_phase: true,
         };
+        let verification = pending.verification();
         self.resolve_aliases(pending, AliasStep::Select, cx)
+            .inspect_err(|error| self.launch_failed(verification, error))
+    }
+
+    fn launch_failed(
+        &self,
+        request: Option<verification::VerificationRequest>,
+        error: &CommandError,
+    ) {
+        self.record_verification(
+            request,
+            VerificationOutcome::LaunchFailed(error.to_string()),
+            None,
+        );
     }
 
     /// Obtains consent for manifests first, then for sources in the refreshed workspace.
@@ -323,22 +361,26 @@ impl ProjectWorkspace {
                 .services
                 .get::<ProjectWorkspace>()
                 .ok_or_else(|| CommandError::failed("Projects is unavailable"))?;
-            workspace
-                .available_on(&pending.action, &pending.launch.scope)
-                .map_err(CommandError::failed)?;
-            let mut pending = pending;
-            for (id, mut source) in selected {
-                let tab = cx.shell.document(id);
-                let status = source.check(cx.shell, tab)?;
-                if status.saving {
-                    source.waited = true;
-                    pending.waiting.insert(save_path(cx.shell, id, &source), id);
-                } else if status.dirty {
-                    pending.queued.push_back(id);
+            let verification = pending.verification();
+            (|| {
+                workspace
+                    .available_on(&pending.action, &pending.launch.scope)
+                    .map_err(CommandError::failed)?;
+                let mut pending = pending;
+                for (id, mut source) in selected {
+                    let tab = cx.shell.document(id);
+                    let status = source.check(cx.shell, tab)?;
+                    if status.saving {
+                        source.waited = true;
+                        pending.waiting.insert(save_path(cx.shell, id, &source), id);
+                    } else if status.dirty {
+                        pending.queued.push_back(id);
+                    }
+                    pending.sources.insert(id, source);
                 }
-                pending.sources.insert(id, source);
-            }
-            workspace.advance_launch(pending, cx)
+                workspace.advance_launch(pending, cx)
+            })()
+            .inspect_err(|error| workspace.launch_failed(verification, error))
         })
         .map_err(CommandError::failed)?;
         cx.shell.set_status(title);
@@ -634,6 +676,7 @@ impl ProjectWorkspace {
         }) else {
             return;
         };
+        let verification = pending.verification();
         let finish = || {
             self.check_origin(&pending)?;
             let previous = pending.requested.project.clone();
@@ -670,6 +713,7 @@ impl ProjectWorkspace {
             self.resolve_aliases(pending, AliasStep::Select, cx)
         };
         if let Err(error) = finish() {
+            self.launch_failed(verification, &error);
             report_blocked(error, cx);
         }
     }
@@ -764,6 +808,7 @@ impl ProjectWorkspace {
             return;
         };
         pending.refresh = None;
+        let verification = pending.verification();
         let result = (|| {
             self.check_origin(&pending)?;
             let checked = checked.map_err(CommandError::failed)?;
@@ -813,6 +858,7 @@ impl ProjectWorkspace {
             self.after_aliases(pending, step, &aliases, checked.eligible.as_ref(), cx)
         })();
         if let Err(error) = result {
+            self.launch_failed(verification, &error);
             report_blocked(error, cx);
         }
     }
@@ -1008,7 +1054,7 @@ fn save_path(shell: &Shell, id: DocumentId, source: &SourceRevision) -> PathBuf 
 }
 
 /// Matches workspace contents, including external member roots and target sources.
-fn ownership(project: &Project, path: &Path) -> Option<usize> {
+pub(super) fn ownership(project: &Project, path: &Path) -> Option<usize> {
     std::iter::once(project.root.as_path())
         .chain(
             project
@@ -1027,6 +1073,212 @@ fn ownership(project: &Project, path: &Path) -> Option<usize> {
                 .map(|_| path.components().count()),
         )
         .max()
+}
+
+impl Session {
+    fn declares_cargo_input(&self, path: &Path) -> bool {
+        self.paths.targets.contains_key(path) || self.paths.manifests.contains_key(path)
+    }
+
+    fn cargo_package_root(&self, path: &Path, include_workspace: bool) -> Option<&Path> {
+        let project = &self.current.as_ref()?.project;
+        project
+            .units
+            .iter()
+            .filter_map(|unit| unit.manifest.parent())
+            .chain(include_workspace.then_some(project.root.as_path()))
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+    }
+
+    fn is_cargo(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|open| open.project.provider == "cargo")
+    }
+
+    fn cargo_input_root(&self, path: &Path) -> Option<&Path> {
+        let unknown_inputs = self.verification.inputs_may_be_missing();
+        if !unknown_inputs && !verification::is_cargo_input(path) {
+            return None;
+        }
+        let include_workspace =
+            unknown_inputs || path.extension().is_none_or(|extension| extension != "rs");
+        let root = self.cargo_package_root(path, include_workspace)?;
+        let relative = path.strip_prefix(root).expect("path is in package");
+        (!relative.starts_with("target")
+            && !relative
+                .components()
+                .any(|part| matches!(part.as_os_str().to_str(), Some(".git" | ".retrowork"))))
+        .then_some(root)
+    }
+
+    fn cargo_parents<'a>(path: &'a Path, root: &'a Path) -> impl Iterator<Item = &'a Path> {
+        path.ancestors()
+            .skip(1)
+            .take_while(move |folder| *folder != root && folder.starts_with(root))
+    }
+
+    pub(super) fn unscanned_cargo_parents<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> impl Iterator<Item = &'a Path> {
+        self.cargo_input_root(path)
+            .into_iter()
+            .flat_map(move |root| Self::cargo_parents(path, root))
+            .filter(|folder| !self.paths.cargo_boundaries.contains_key(*folder))
+    }
+
+    /// Known declarations and compiler inputs override package ancestry. Every intervening
+    /// directory must be accounted for before ancestry alone establishes ownership.
+    pub(super) fn cargo_input_owner(&self, path: &Path, probed: &CargoBoundaries) -> Option<bool> {
+        if !self.is_cargo() {
+            return Some(false);
+        }
+        if self.declares_cargo_input(path) || self.verification.contains_input(path) {
+            return Some(true);
+        }
+        let Some(root) = self.cargo_input_root(path) else {
+            return Some(false);
+        };
+        let mut known = true;
+        for folder in Self::cargo_parents(path, root) {
+            match probed
+                .get(folder)
+                .or_else(|| self.paths.cargo_boundaries.get(folder))
+            {
+                Some(true) => return Some(false),
+                Some(false) => {}
+                None => known = false,
+            }
+        }
+        known.then_some(true)
+    }
+
+    /// Uses only published discovery and compiler evidence.
+    pub(super) fn owns_cargo_input(&self, path: &Path) -> bool {
+        self.cargo_input_owner(path, &CargoBoundaries::new())
+            .or_else(|| {
+                self.refresh
+                    .cargo_documents
+                    .get(path)
+                    .map(|document| document.owned)
+            })
+            == Some(true)
+    }
+}
+
+impl ProjectWorkspace {
+    /// Finds open Cargo projects already known to own this input or its verified aliases.
+    pub fn cargo_projects_for_source(&self, path: &Path, aliases: &[PathBuf]) -> Vec<Arc<Project>> {
+        let state = self.state.borrow();
+        std::iter::once(&state.active)
+            .chain(state.others.values())
+            .filter(|session| {
+                std::iter::once(path)
+                    .chain(aliases.iter().map(PathBuf::as_path))
+                    .any(|file| session.owns_cargo_input(file))
+            })
+            .filter_map(|session| session.current.as_ref())
+            .map(|open| Arc::clone(&open.project))
+            .collect()
+    }
+
+    /// Reports the latest owned save's original revision, if any, after resolving ownership.
+    pub fn observe_cargo_saves(
+        &self,
+        cx: &mut ActivationContext<'_>,
+        observer: CargoSaveObserver,
+    ) -> Result<(), ActivationError> {
+        self.cargo_save_observers
+            .register(cx, &format!("cargo-save:{}", cx.module()), observer)
+    }
+
+    pub(super) fn cargo_save_resolved(
+        &self,
+        project: Arc<Project>,
+        revision: Option<u64>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        for observer in self.cargo_save_observers.values() {
+            observer(Arc::clone(&project), revision, cx);
+        }
+    }
+
+    fn update_cargo_sources<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a Path> + Clone,
+        change: CargoSourceChange,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let (saved, pending) = {
+            let mut state = self.state.borrow_mut();
+            let State { active, others, .. } = &mut *state;
+            let mut saved = Vec::new();
+            let mut pending = Vec::new();
+            for session in std::iter::once(active).chain(others.values_mut()) {
+                let mut uncertain = Vec::new();
+                let owned = paths.clone().into_iter().any(|path| {
+                    match session.cargo_input_owner(path, &CargoBoundaries::new()) {
+                        Some(owned) => owned && change != CargoSourceChange::Open,
+                        None => {
+                            uncertain.push(path);
+                            false
+                        }
+                    }
+                });
+                let revision =
+                    if change != CargoSourceChange::Open && (owned || !uncertain.is_empty()) {
+                        session.verification.source_revision += 1;
+                        session.verification.source_revision
+                    } else {
+                        0
+                    };
+                if owned {
+                    session.verification.changed_source_revision = revision;
+                    if change == CargoSourceChange::Saved {
+                        saved.push((
+                            Arc::clone(&session.current.as_ref().expect("open project").project),
+                            revision,
+                        ));
+                    }
+                    continue;
+                }
+                let mut queued = false;
+                for path in uncertain {
+                    if change == CargoSourceChange::Open
+                        && session.refresh.has_current_cargo_document(path)
+                    {
+                        continue;
+                    }
+                    let pending = session
+                        .refresh
+                        .cargo_sources
+                        .entry(path.to_owned())
+                        .or_insert_with(|| {
+                            queued = true;
+                            Default::default()
+                        });
+                    if revision != 0 {
+                        pending.revision = revision;
+                    }
+                    if change == CargoSourceChange::Saved {
+                        pending.save_revision = revision;
+                    }
+                }
+                if queued || (revision != 0 && session.refresh.cargo_inputs_error.is_some()) {
+                    pending.push(session.id);
+                }
+            }
+            (saved, pending)
+        };
+        for (project, revision) in saved {
+            self.cargo_save_resolved(project, Some(revision), cx);
+        }
+        for id in pending {
+            self.request_cargo_sources(id, cx);
+        }
+    }
 }
 
 /// Whether the path can affect this project's discovered model.
@@ -1053,6 +1305,54 @@ fn report_blocked(error: CommandError, cx: &mut CommandContext<'_>) {
 impl DocumentObserver for ProjectWorkspace {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         self.update_coverage(cx);
+
+        {
+            let state = self.state.borrow();
+            if !std::iter::once(&state.active)
+                .chain(state.others.values())
+                .any(Session::is_cargo)
+            {
+                return;
+            }
+        }
+        let paths: BTreeSet<_> = cx
+            .shell
+            .documents()
+            .iter()
+            .flat_map(|tab| {
+                tab.backing_file()
+                    .into_iter()
+                    .chain(tab.opened_paths())
+                    .map(Path::to_owned)
+            })
+            .collect();
+        {
+            let mut state = self.state.borrow_mut();
+            let State { active, others, .. } = &mut *state;
+            for session in std::iter::once(active).chain(others.values_mut()) {
+                session
+                    .refresh
+                    .cargo_documents
+                    .retain(|path, _| paths.contains(path));
+            }
+        }
+        self.update_cargo_sources(
+            paths.iter().map(PathBuf::as_path),
+            CargoSourceChange::Open,
+            cx,
+        );
+    }
+
+    fn document_reloaded(&self, path: &Path, cx: &mut CommandContext<'_>) {
+        self.update_cargo_sources([path], CargoSourceChange::Changed, cx);
+    }
+
+    fn workspace_files_edited(&self, paths: &[PathBuf], cx: &mut CommandContext<'_>) {
+        self.update_cargo_sources(
+            paths.iter().map(PathBuf::as_path),
+            CargoSourceChange::Changed,
+            cx,
+        );
     }
 
     fn document_save_finished(
@@ -1063,6 +1363,11 @@ impl DocumentObserver for ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) {
         if succeeded {
+            self.update_cargo_sources(
+                std::iter::once(path).chain(aliases.iter().map(PathBuf::as_path)),
+                CargoSourceChange::Saved,
+                cx,
+            );
             let mut state = self.state.borrow_mut();
             let State { active, others, .. } = &mut *state;
             for session in std::iter::once(active).chain(others.values_mut()) {
@@ -1098,6 +1403,7 @@ impl DocumentObserver for ProjectWorkspace {
         else {
             return;
         };
+        let verification = pending.verification();
         let id = pending.waiting.remove(path).expect("matched completion");
         let result = (|| {
             let source = &pending.sources[&id];
@@ -1110,6 +1416,7 @@ impl DocumentObserver for ProjectWorkspace {
             self.advance_launch(pending, cx)
         })();
         if let Err(error) = result {
+            self.launch_failed(verification, &error);
             report_blocked(error, cx);
         }
     }

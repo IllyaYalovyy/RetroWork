@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    CommandContext, CommandError,
+    CommandContext, CommandError, NativeValue,
     contribution::ViewLocation,
     document_file::FileIdentity,
     id::{CommandId, DocumentKind, ModuleId, ViewId},
@@ -123,6 +123,8 @@ pub(crate) enum ShellRequest {
         aliases: Vec<PathBuf>,
         succeeded: bool,
     },
+    DocumentsReloaded(BTreeSet<PathBuf>),
+    WorkspaceFilesEdited(Vec<PathBuf>),
     ConfirmedAction(Option<ModuleId>, ConfirmedAction),
     DocumentEvent {
         document: DocumentId,
@@ -134,7 +136,7 @@ pub(crate) enum ShellRequest {
         event: Option<ViewEvent>,
         expected_path: Option<PathBuf>,
     },
-    ShowView(ViewId),
+    ShowView(ViewId, Option<NativeValue>),
     RunCommand {
         command: CommandId,
         args: Option<Value>,
@@ -355,6 +357,7 @@ pub struct Shell {
     active_document: Option<usize>,
     comparison: Option<(DocumentId, crate::ComparisonModel)>,
     active_views: BTreeMap<ViewLocation, ViewId>,
+    view_contexts: BTreeMap<ViewLocation, NativeValue>,
     dock_display_revisions: BTreeMap<ViewLocation, u64>,
     layout: DockLayout,
     status: String,
@@ -396,6 +399,7 @@ impl Default for Shell {
             active_document: None,
             comparison: None,
             active_views: BTreeMap::new(),
+            view_contexts: BTreeMap::new(),
             dock_display_revisions: BTreeMap::new(),
             layout: DockLayout::default(),
             status: "Ready".to_owned(),
@@ -421,6 +425,16 @@ fn owns_dependency(sources: &BTreeMap<PathBuf, Vec<PathBuf>>, file: &Path, root:
 }
 
 impl Shell {
+    /// Announces that a document has adopted changed contents from disk.
+    pub fn document_reloaded(&mut self, path: PathBuf) {
+        if let Some(ShellRequest::DocumentsReloaded(paths)) = self.requests.back_mut() {
+            paths.insert(path);
+        } else {
+            self.requests
+                .push_back(ShellRequest::DocumentsReloaded(BTreeSet::from([path])));
+        }
+    }
+
     /// Announces a successful write to observers after the handler returns.
     pub fn document_saved(&mut self, path: PathBuf) {
         self.document_save_finished(path, true);
@@ -1158,7 +1172,33 @@ impl Shell {
     /// Brings a docked view to the front, or opens a dialog view, once the
     /// current handler returns.
     pub fn show_view(&mut self, view: ViewId) {
-        self.requests.push_back(ShellRequest::ShowView(view));
+        self.requests.push_back(ShellRequest::ShowView(view, None));
+    }
+
+    /// Opens a view with temporary context. Ordinary activation or hiding the dock clears it.
+    pub fn show_view_with_context(&mut self, view: ViewId, context: NativeValue) {
+        self.requests
+            .push_back(ShellRequest::ShowView(view, Some(context)));
+    }
+
+    /// Returns the context supplied when this currently displayed view was opened.
+    pub fn view_context<T: 'static>(&self, location: ViewLocation, view: &str) -> Option<&T> {
+        if self.active_view(location)?.as_str() != view {
+            return None;
+        }
+        self.view_contexts.get(&location)?.get()
+    }
+
+    pub(crate) fn set_view_context(
+        &mut self,
+        location: ViewLocation,
+        context: Option<NativeValue>,
+    ) {
+        if let Some(context) = context {
+            self.view_contexts.insert(location, context);
+        } else {
+            self.view_contexts.remove(&location);
+        }
     }
 
     /// Runs another command once the current handler returns.
@@ -1189,6 +1229,7 @@ impl Shell {
         if self.active_views.get(&location) != Some(&view) {
             self.trace.record("view.activated", view.as_str());
             self.active_views.insert(location, view);
+            self.view_contexts.remove(&location);
             if self.layout.dock(location).is_some() {
                 *self.dock_display_revisions.entry(location).or_default() += 1;
             }
@@ -1207,6 +1248,7 @@ impl Shell {
                 let visible = |layout: &DockLayout| layout.dock(location).map(|dock| dock.visible);
                 if visible(&self.layout) != visible(&layout) {
                     *self.dock_display_revisions.entry(location).or_default() += 1;
+                    self.view_contexts.remove(&location);
                 }
             }
             self.layout = layout;
@@ -1232,6 +1274,7 @@ impl Shell {
 
     /// Closes the dialog that shows a view, if one is open.
     pub fn close_dialog(&mut self) {
+        self.view_contexts.remove(&ViewLocation::Dialog);
         if let Some(view) = self.active_views.remove(&ViewLocation::Dialog) {
             self.trace.record("view.closed", view.as_str());
         }
@@ -1347,6 +1390,26 @@ mod tests {
         shell.set_dock_visible(bottom, false);
         shell.set_layout(DockLayout::default());
         assert_eq!(shell.dock_display_revision(bottom), shown + 4);
+    }
+
+    #[test]
+    fn a_view_context_expires_when_the_dock_changes_views_or_is_hidden() {
+        let mut shell = Shell::default();
+        let dock = ViewLocation::Bottom;
+        let view = ViewId::literal("test.result");
+        shell.set_active_view(dock, view.clone());
+        shell.set_view_context(dock, Some(NativeValue::new(42_u64)));
+        shell.set_dock_size(dock, 240.);
+        assert_eq!(shell.view_context::<u64>(dock, view.as_str()), Some(&42));
+
+        shell.set_active_view(dock, ViewId::literal("test.other"));
+        shell.set_active_view(dock, view.clone());
+        assert_eq!(shell.view_context::<u64>(dock, view.as_str()), None);
+
+        shell.set_view_context(dock, Some(NativeValue::new(43_u64)));
+        shell.set_dock_visible(dock, false);
+        shell.set_dock_visible(dock, true);
+        assert_eq!(shell.view_context::<u64>(dock, view.as_str()), None);
     }
 
     struct Blank;

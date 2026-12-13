@@ -485,6 +485,15 @@ pub trait ProjectProvider: Send + Sync {
     /// several items, e.g. a diagnostic and the lines that render it.
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation>;
 
+    /// Records dependency lists identified in a successful compilation's tool output.
+    fn collect_dependency_files(
+        &self,
+        _project: &Project,
+        _line: &OutputLine,
+        _files: &mut crate::DependencyFiles,
+    ) {
+    }
+
     /// Whether tests report executable identities in stdout records that may
     /// exceed the ordinary line limit. The provider bounds any rendered text.
     fn reports_test_executables(&self) -> bool {

@@ -30,7 +30,8 @@ use lsp_types::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Document, DocumentId, DocumentObserver,
-    Inbox, ModuleResource, OutputLog, Registry, Severity, Shell, TextLine, TextModel, Tone,
+    Inbox, ModuleResource, OutputLog, Registry, Severity, Shell, StatusLabel, TextLine, TextModel,
+    Tone,
     document_session::{Diagnostic, DocumentSession},
     task::ProcessSpec,
 };
@@ -38,7 +39,9 @@ use serde_json::Value;
 
 use crate::{
     ServerSpec,
-    connection::{Connection, Event, Outgoing, Refused, short_text},
+    connection::{
+        AnalyzerHealth, AnalyzerStatus, Connection, Event, Outgoing, Refused, short_text,
+    },
     edits::{Known, KnownDocument},
     progress::Progress,
     roots::{Candidate, Roots},
@@ -103,6 +106,8 @@ pub struct ServerStatus {
     /// The folder the server analyses.
     pub root: PathBuf,
     pub state: ServerState,
+    /// Reduced analysis capability and the reason reported by the running server.
+    pub warning: Option<String>,
     /// Open documents the current process knows about.
     pub documents: usize,
     /// How many times the server was restarted.
@@ -271,6 +276,7 @@ struct Server {
     /// Last interactive timeout on this process, with the time it was reported.
     timeout: Option<(Instant, String)>,
     progress: Progress,
+    analyzer_status: Option<AnalyzerStatus>,
     /// Counts transitions from idle to active work within this process.
     analysis_cycle: u64,
     /// Invalidates semantic colors without invalidating other analysis results.
@@ -555,6 +561,27 @@ impl Server {
         }
     }
 
+    fn analyzer_issue(&self) -> Option<(bool, String)> {
+        let status = self.analyzer_status.as_ref()?;
+        let (fatal, fallback) = match status.health {
+            AnalyzerHealth::Ok => return None,
+            AnalyzerHealth::Warning => (false, "Rust analysis is partially available"),
+            AnalyzerHealth::Error => (true, "Rust analysis is unavailable"),
+        };
+        Some((
+            fatal,
+            status.message.clone().unwrap_or_else(|| fallback.into()),
+        ))
+    }
+
+    fn indexing(&self) -> bool {
+        self.progress.is_active()
+            || self
+                .analyzer_status
+                .as_ref()
+                .is_some_and(|status| !status.quiescent)
+    }
+
     fn not_ready(&self) -> RequestError {
         match &self.state {
             ServerState::Starting => RequestError::Loading(self.spec.name.clone()),
@@ -717,9 +744,8 @@ impl LanguageServers {
             .collect()
     }
 
-    /// Shows work for the active project first. If it has no active work, show
-    /// the work of another open project or the active standalone file.
-    pub(crate) fn status_text(&self, shell: &Shell) -> Option<String> {
+    /// Shows the active analysis state first, followed by work in another project.
+    pub(crate) fn status_label(&self, shell: &Shell) -> Option<StatusLabel> {
         let projects = self.projects();
         let state = self.state.borrow();
         let candidate = shell
@@ -745,61 +771,116 @@ impl LanguageServers {
                 })
         };
         let active = active_server(&state, shell, &projects);
-        let busy = |server: &&Server| {
+        let background = state.servers.iter().find(|server| {
             !server.retiring
-                && (server.state == ServerState::Starting || server.progress.is_active())
-        };
-        let working = active
-            .filter(busy)
-            .or_else(|| state.servers.iter().find(busy));
-        let server = if working.is_some() {
-            working
-        } else if failed_name.is_some() {
-            return failed_name;
-        } else {
-            active
-        };
-        let Some(server) = server else {
-            let tab = shell.active_document()?;
-            let tracked = state.documents.get(&tab.id)?;
-            let candidate = tracked.candidate.as_ref()?;
-            if !state.roots.is_pending(candidate) {
-                return None;
+                && active.is_none_or(|active| !std::ptr::eq(active, *server))
+                && (server.state == ServerState::Starting || server.indexing())
+        });
+        let active_label = active.map(|server| Self::server_label(&projects, server));
+        let pending = candidate.is_some_and(|candidate| {
+            state.roots.is_pending(candidate)
+                && projects.first().is_none_or(|(root, _)| {
+                    owning_project(&state.open_projects, candidate.folder()) == Some(root.as_path())
+                })
+        });
+        let mut label = match (active_label, failed_name) {
+            (Some(mut label), Some(failure)) => {
+                label.text.push_str(" | ");
+                label.text.push_str(&failure);
+                label
             }
-            let name = match projects.first() {
-                Some((root, name)) if tracked.path.starts_with(root) => name.clone(),
-                Some(_) => return None,
-                None => folder_name(candidate.folder()),
-            };
-            return Some(format!("{name}: Loading analysis…"));
-        };
-        let project = project_name(&projects, &server.root);
-        let detail = match server.status() {
-            ServerState::Starting => "Loading analysis…".into(),
-            ServerState::Failed(_) => {
-                let action = if project.is_some() {
-                    "Project Health"
+            (Some(label), None) => label,
+            (None, Some(failure)) => StatusLabel::new(failure),
+            (None, None) => {
+                let name = projects
+                    .first()
+                    .map(|(_, name)| name.clone())
+                    .or_else(|| candidate.map(|candidate| folder_name(candidate.folder())));
+                if let Some(name) = name {
+                    let mut label = StatusLabel::new(if pending {
+                        format!("{name}: Discovering Rust workspace")
+                    } else {
+                        format!("{name}: Rust analysis idle")
+                    });
+                    label.spinning = pending;
+                    label
                 } else {
-                    "Restart Language Servers"
-                };
-                let status = server
-                    .progress
-                    .current()
-                    .unwrap_or_else(|| "Analysis unavailable".into());
-                format!("{status} · {action}")
+                    return background.map(|server| Self::server_label(&projects, server));
+                }
             }
-            ServerState::Ready => server
-                .progress
-                .current()
-                .unwrap_or_else(|| "Analysis ready".into()),
         };
-        let name = project.map_or_else(|| folder_name(&server.root), str::to_owned);
-        let mut status = format!("{name}: {detail}");
-        if let Some(failure) = failed_name {
-            status.push_str(" | ");
-            status.push_str(&failure);
+        if let Some(server) = background {
+            let work = Self::server_label(&projects, server);
+            label.text.push_str(" | ");
+            label.text.push_str(&work.text);
+            let mut detail = label.text.clone();
+            for reason in [label.detail.take(), work.detail].into_iter().flatten() {
+                detail.push('\n');
+                detail.push_str(&reason);
+            }
+            label.detail = Some(detail);
+            label.spinning |= work.spinning;
         }
-        Some(status)
+        Some(label)
+    }
+
+    fn server_label(projects: &[(PathBuf, String)], server: &Server) -> StatusLabel {
+        let project = project_name(projects, &server.root);
+        let destination = if project.is_some() {
+            "Project Health"
+        } else {
+            "Restart Language Servers"
+        };
+        let mut reason = None;
+        let mut spinning = false;
+        let mut detail = match server.status() {
+            ServerState::Starting => {
+                spinning = true;
+                "Starting analysis…".into()
+            }
+            ServerState::Failed(error) => {
+                reason = Some(error);
+                format!("Analysis unavailable · {destination}")
+            }
+            ServerState::Ready => {
+                spinning = server.indexing() && !server.progress.has_percentage();
+                server.progress.current().unwrap_or_else(|| {
+                    if spinning {
+                        "Indexing Rust".into()
+                    } else {
+                        "Analysis ready".into()
+                    }
+                })
+            }
+        };
+        if let Some((fatal, message)) = server.analyzer_issue() {
+            reason.get_or_insert(message);
+            let health = if fatal {
+                "Analysis unavailable"
+            } else {
+                "Partial analysis"
+            };
+            detail = if server.indexing() {
+                format!("{health} · {detail}")
+            } else {
+                format!("{health} · {destination}")
+            };
+        } else if reason.is_none() {
+            reason = server
+                .analyzer_status
+                .as_ref()
+                .and_then(|status| status.message.clone());
+        }
+        let name = project.map_or_else(|| folder_name(&server.root), str::to_owned);
+        StatusLabel {
+            text: format!("{name}: {detail}"),
+            detail: reason,
+            spinning,
+        }
+    }
+
+    pub(crate) fn has_active_project(&self) -> bool {
+        !self.projects().is_empty()
     }
 
     pub(crate) fn has_log(&self, shell: &Shell) -> bool {
@@ -864,7 +945,15 @@ impl LanguageServers {
             .map(|(index, server)| ServerStatus {
                 name: server.spec.name.clone(),
                 root: server.root.clone(),
-                state: server.status(),
+                state: match server.analyzer_issue() {
+                    Some((true, reason)) if server.state == ServerState::Ready => {
+                        ServerState::Failed(reason)
+                    }
+                    _ => server.status(),
+                },
+                warning: server
+                    .analyzer_issue()
+                    .and_then(|(fatal, reason)| (!fatal).then_some(reason)),
                 documents: if server.stopping {
                     0
                 } else {
@@ -1863,6 +1952,13 @@ impl LanguageServers {
                         server.note_work();
                     }
                 }
+                Event::AnalyzerStatus(status) => {
+                    server.record(&format!(
+                        "Analysis health: {:?}, quiescent: {}",
+                        status.health, status.quiescent
+                    ));
+                    server.analyzer_status = Some(status);
+                }
                 Event::SemanticRefresh => server.semantic_refreshes += 1,
                 Event::Trace(text) => server.record(&text),
                 Event::Diagnostics(params) => {
@@ -2227,6 +2323,7 @@ impl LanguageServers {
             overlay: None,
             timeout: None,
             progress: Progress::default(),
+            analyzer_status: None,
             analysis_cycle: 0,
             semantic_refreshes: 0,
             source_changes: 0,
@@ -2435,6 +2532,7 @@ fn stop(server: &mut Server, reason: &str) -> Vec<Finished> {
         server.stopping = true;
     }
     server.progress = Progress::default();
+    server.analyzer_status = None;
     server.observer_wake = None;
     server.timeout = None;
     server
@@ -2640,6 +2738,7 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
         initialization_options: Some(options),
         trace: Some(lsp_types::TraceValue::Messages),
         capabilities: ClientCapabilities {
+            experimental: Some(serde_json::json!({ "serverStatusNotification": true })),
             window: Some(lsp_types::WindowClientCapabilities {
                 work_done_progress: Some(true),
                 ..Default::default()

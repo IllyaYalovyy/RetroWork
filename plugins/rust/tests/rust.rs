@@ -867,13 +867,22 @@ fn open_project_with_running_analysis(edit_config: bool) {
         .unwrap();
 
     let initial = Arc::new(OnceLock::new());
+    let observed = Arc::clone(&initial);
     let mut platform = Platform::builder()
         .module(EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
-        .module(StartupCargo {
-            initial: Arc::clone(&initial),
-            edit_config,
-        })
+        .module(DiscoveryCargo(Arc::new(move |project| {
+            observed.get_or_init(|| {
+                if edit_config {
+                    fs::write(
+                        project.root.join(".cargo/config.toml"),
+                        "[build]\nincremental = false\n",
+                    )
+                    .unwrap();
+                }
+                project.clone()
+            });
+        })))
         .module(LanguageServerModule)
         .module(RustModule)
         .build();
@@ -909,14 +918,11 @@ fn open_project_with_running_analysis(edit_config: bool) {
     assert_eq!(symbols(&mut platform, document), ["existing"]);
 }
 
-/// Edits a Cargo input during opening, between sampling inputs and starting watches.
+/// Lets tests coordinate with Cargo discovery after it has read the package boundaries.
 #[derive(Clone)]
-struct StartupCargo {
-    initial: Arc<OnceLock<Project>>,
-    edit_config: bool,
-}
+struct DiscoveryCargo(Arc<dyn Fn(&Project) + Send + Sync>);
 
-impl Module for StartupCargo {
+impl Module for DiscoveryCargo {
     fn manifest(&self) -> ModuleManifest {
         CargoModule.manifest()
     }
@@ -927,7 +933,7 @@ impl Module for StartupCargo {
     }
 }
 
-impl ProjectProvider for StartupCargo {
+impl ProjectProvider for DiscoveryCargo {
     fn id(&self) -> &'static str {
         CargoProvider.id()
     }
@@ -953,16 +959,7 @@ impl ProjectProvider for StartupCargo {
         project: &Project,
         query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
     ) -> Result<Value, String> {
-        self.initial.get_or_init(|| {
-            if self.edit_config {
-                fs::write(
-                    project.root.join(".cargo/config.toml"),
-                    "[build]\nincremental = false\n",
-                )
-                .unwrap();
-            }
-            project.clone()
-        });
+        (self.0)(project);
         CargoProvider.configuration_facts(project, query)
     }
 
@@ -1659,6 +1656,7 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
 
 const POLICY_VIEW: &str = "rust.project-policy";
 const FIXTURE: &str = "../../fixtures/projects/rust-policy";
+const CARGO_CHECK: &str = "projects.action.cargo.check";
 
 fn policy_fixture() -> tempfile::TempDir {
     let folder = tempfile::tempdir().unwrap();
@@ -2117,20 +2115,806 @@ fn policy_consent_is_local_and_generated_rust_resolves_after_restart() {
 fn check_reports_when_the_diagnostic_limit_omits_records() {
     let fixture = policy_fixture();
     let root = fixture.path().canonicalize().unwrap();
+    let dependency = root.join("warning-dependency");
+    fs::create_dir_all(dependency.join("src")).unwrap();
+    fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = \"warning-dependency\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let warnings = (0..1_001)
+        .map(|i| format!("let unused_{i} = 0;\n"))
+        .collect::<String>();
+    fs::write(
+        dependency.join("src/lib.rs"),
+        format!("pub fn warnings() {{\n{warnings}}}\n"),
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let config = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{config}\nwarning-dependency = {{ path = \"warning-dependency\" }}\n"),
+    )
+    .unwrap();
     let mut platform = platform();
     open_project(&mut platform, &root);
     open_policy(&mut platform);
     let (document, session) = open_policy_source(&mut platform, &root);
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        "compile_error!(\"test error\");\n",
+    );
     activate_policy(&mut platform, "check-cargo");
     activate_policy(&mut platform, "enable");
-    let source = "compile_error!(\"test error\");\n".repeat(1_001);
-    save_policy_source(&mut platform, document, &session, &source);
     checked(&mut platform, "cargo check", "more than 1000 diagnostics");
     assert!(
         problem_rows(&platform)
             .iter()
             .any(|row| row[1] == "test error" && row[3] == "cargo check")
     );
+    assert!(cargo_status(&platform, "Check source errors"));
+    let result = cargo_result(&mut platform, retrowork_projects::VIEW_PROBLEMS);
+    let ViewContent::ComponentTable(table) = result else {
+        panic!("expected retained diagnostics in Problems");
+    };
+    assert!(table.rows.iter().any(|row| row.cells[1] == "test error"));
+}
+
+fn cargo_status(platform: &Platform, text: &str) -> bool {
+    platform
+        .contributions()
+        .status_items(platform.shell())
+        .any(|label| label.starts_with("Cargo:") && label.contains(text))
+}
+
+fn cargo_result(platform: &mut Platform, view: &'static str) -> ViewContent {
+    let view = ViewId::literal(view);
+    platform
+        .execute(&CommandId::literal("projects.show-cargo-status"), None)
+        .unwrap();
+    assert_eq!(
+        platform
+            .shell()
+            .active_view(retrowork_platform::ViewLocation::Bottom),
+        Some(&view)
+    );
+    platform.view_content(&view).unwrap()
+}
+
+#[test]
+fn a_closed_workspace_edit_qualifies_the_last_success_after_commit_and_undo() {
+    use retrowork_platform::workspace_edit::{FileImage, Target, WorkspaceEdit};
+
+    let folder = cursor_package("pub fn original() {}\n");
+    let root = folder.path().canonicalize().unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let check = CommandId::literal(CARGO_CHECK);
+    platform.execute(&check, None).unwrap();
+    settle(&mut platform, "the original saved sources pass", |p| {
+        cargo_status(p, "Check passed")
+    });
+    let source = root.join("src/lib.rs");
+    let change = Target::capture(platform.shell(), source.clone(), 1024)
+        .unwrap()
+        .change(
+            Some(FileImage::new("pub fn changed() {}\n".into())),
+            None,
+            None,
+        )
+        .unwrap();
+    let mut edit = WorkspaceEdit::new(vec![change]).unwrap();
+    edit.apply(platform.shell_mut()).unwrap();
+    platform.flush_requests().unwrap();
+    assert!(cargo_status(&platform, "saved sources changed"));
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "pub fn changed() {}\n"
+    );
+
+    platform.execute(&check, None).unwrap();
+    settle(&mut platform, "the new saved sources pass", |p| {
+        cargo_status(p, "Cargo: Check passed") && !cargo_status(p, "saved sources changed")
+    });
+    edit.undo(platform.shell_mut()).unwrap();
+    platform.flush_requests().unwrap();
+    assert!(cargo_status(&platform, "saved sources changed"));
+}
+
+#[test]
+fn saving_an_included_file_qualifies_the_preceding_check_and_refreshes_automatic_checks() {
+    let folder =
+        cursor_package("pub const DATA: &[u8; 3] = include_bytes!(\"payload file.txt\");\n");
+    let root = folder.path().canonicalize().unwrap();
+    let payload = root.join("src/payload file.txt");
+    fs::write(&payload, "abc").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    platform
+        .execute(&CommandId::literal(CARGO_CHECK), None)
+        .unwrap();
+    settle(
+        &mut platform,
+        "the checked target includes the three-byte payload",
+        |p| cargo_status(p, "Check passed"),
+    );
+    let document = open(&mut platform, &payload);
+    let session = platform
+        .shell()
+        .document(document)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    edit_policy_source(&mut platform, document, "abcd");
+    assert!(cargo_status(&platform, "unsaved changes"));
+    save_policy_source(&mut platform, document, &session, "abcd");
+    assert!(cargo_status(&platform, "saved sources changed"));
+
+    save_policy_source(&mut platform, document, &session, "abc");
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    settle(
+        &mut platform,
+        "the automatic check records its inputs",
+        |p| {
+            cargo_status(p, "Check passed")
+                && cargo_status(p, "all targets")
+                && !cargo_status(p, "saved sources changed")
+        },
+    );
+    save_policy_source(&mut platform, document, &session, "abcd");
+    checked(&mut platform, "cargo check", "mismatched types");
+    assert!(cargo_status(&platform, "Check source errors"));
+    save_policy_source(&mut platform, document, &session, "abc");
+    settle(
+        &mut platform,
+        "the corrected included file is checked",
+        |p| cargo_status(p, "Cargo: Check passed") && !cargo_status(p, "saved sources changed"),
+    );
+}
+
+#[test]
+fn saving_only_an_included_file_recovers_from_the_first_failed_check() {
+    let folder = cursor_package("pub const DATA: &[u8; 3] = include_bytes!(\"payload.txt\");\n");
+    let root = folder.path().canonicalize().unwrap();
+    let payload = root.join("src/payload.txt");
+    fs::write(&payload, "abcd").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    checked(&mut platform, "cargo check", "mismatched types");
+    assert!(cargo_status(&platform, "Cargo: Check source errors"));
+
+    let document = open(&mut platform, &payload);
+    let session = active(&platform).1.unwrap();
+    save_policy_source(&mut platform, document, &session, "abc");
+    settle(
+        &mut platform,
+        "the correction alone triggers a passing check",
+        |p| cargo_status(p, "Cargo: Check passed"),
+    );
+}
+
+#[test]
+fn saving_a_diagnosed_external_module_retries_after_an_independent_target_passes() {
+    let folder = tempfile::tempdir().unwrap();
+    let parent = folder.path().canonicalize().unwrap();
+    let root = parent.join("app");
+    fs::create_dir_all(root.join(".retrowork")).unwrap();
+    fs::write(
+        root.join(".retrowork/project.toml"),
+        "version = 1\nname = \"app\"\nprovider = \"cargo\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [[bin]]\nname = \"app\"\npath = \"../shared.rs\"\n\
+         [[bin]]\nname = \"independent\"\npath = \"independent.rs\"\n",
+    )
+    .unwrap();
+    fs::write(parent.join("shared.rs"), "mod helper;\nfn main() {}\n").unwrap();
+    fs::write(root.join("independent.rs"), "fn main() {}\n").unwrap();
+    let helper = parent.join("helper.rs");
+    fs::write(&helper, "const _: u8 = \"wrong\";\n").unwrap();
+
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    checked(&mut platform, "cargo check", "mismatched types");
+    assert!(
+        problem_rows(&platform)
+            .iter()
+            .any(|row| row[2].contains("helper.rs"))
+    );
+    assert!(cargo_status(&platform, "Cargo: Check source errors"));
+
+    let workspace = platform.services().get::<ProjectWorkspace>().unwrap();
+    workspace
+        .set_scope(Scope::Target {
+            unit: "app".into(),
+            target: "bin:independent".into(),
+        })
+        .unwrap();
+    platform
+        .execute(&CommandId::literal(CARGO_CHECK), None)
+        .unwrap();
+    settle(&mut platform, "the independent binary passes", |p| {
+        cargo_status(p, "Check passed · app · bin independent")
+    });
+    assert!(!cargo_status(&platform, "Check source errors"));
+
+    let document = open(&mut platform, &helper);
+    let session = active(&platform).1.unwrap();
+    save_policy_source(&mut platform, document, &session, "const _: u8 = 42;\n");
+    settle(
+        &mut platform,
+        "the external module correction is checked",
+        |p| {
+            cargo_status(p, "Check passed · app workspace, all targets")
+                && !cargo_status(p, "saved sources changed")
+        },
+    );
+}
+
+#[test]
+fn saves_beyond_the_discovery_limit_resolve_the_nested_package_before_checking() {
+    let folder = cursor_package("");
+    let root = folder.path().canonicalize().unwrap();
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{original}\n[workspace]\nexclude = [\"deep/excluded\"]\n"),
+    )
+    .unwrap();
+    // The bounded breadth-first walk cannot enqueue grandchildren when this layer fills its queue.
+    for index in 0..1_024 {
+        fs::create_dir(root.join(format!("sibling-{index}"))).unwrap();
+    }
+    let excluded = root.join("deep/excluded");
+    fs::create_dir_all(excluded.join("src")).unwrap();
+    fs::write(
+        excluded.join("Cargo.toml"),
+        "[package]\nname = \"excluded\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let foreign = excluded.join("src/lib.rs");
+    fs::write(&foreign, "").unwrap();
+    let unlisted = root.join("deep/outer/unlisted.rs");
+    fs::create_dir_all(unlisted.parent().unwrap()).unwrap();
+    fs::write(&unlisted, "").unwrap();
+
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    settle(&mut platform, "the outer package is checked", |p| {
+        cargo_status(p, "Cargo: Check passed")
+    });
+
+    let document = open(&mut platform, &foreign);
+    let session = active(&platform).1.unwrap();
+    edit_policy_source(&mut platform, document, "const _: u8 = \"wrong\";\n");
+    assert!(!cargo_status(&platform, "unsaved changes"));
+    let mark = platform.shell().trace().last_seq();
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        "const _: u8 = \"wrong\";\n",
+    );
+    settle(
+        &mut platform,
+        "the save is resolved against the excluded package",
+        |p| {
+            p.shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "project.cargo_save_resolved")
+        },
+    );
+    assert!(cargo_status(&platform, "Cargo: Check passed"));
+    assert!(!cargo_status(&platform, "saved sources changed"));
+    assert!(
+        !platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .any(|event| event.kind == "rust.check.started")
+    );
+
+    let document = open(&mut platform, &unlisted);
+    let session = active(&platform).1.unwrap();
+    edit_policy_source(&mut platform, document, "// within the outer package\n");
+    settle(
+        &mut platform,
+        "the unscanned outer input qualifies the result",
+        |p| cargo_status(p, "unsaved changes"),
+    );
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_RELOAD),
+            None,
+        )
+        .unwrap();
+    settle(
+        &mut platform,
+        "an unchanged discovery reloads the workspace",
+        |p| {
+            assert!(
+                cargo_status(p, "unsaved changes"),
+                "dirty qualification disappeared during reload"
+            );
+            p.shell().status().starts_with("Reloaded ")
+        },
+    );
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        "// within the outer package\n",
+    );
+    settle(&mut platform, "the outer save triggers a recheck", |p| {
+        let events = p.shell().trace().since(mark);
+        events
+            .iter()
+            .any(|event| event.kind == "rust.check.published")
+            && cargo_status(p, "Cargo: Check passed")
+            && !cargo_status(p, "saved sources changed")
+    });
+    assert_eq!(
+        platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .filter(|event| event.kind == "rust.check.started")
+            .count(),
+        1
+    );
+}
+
+fn package_with_capped_inputs(module_attribute: &str) -> tempfile::TempDir {
+    use std::fmt::Write as _;
+
+    let folder = cursor_package("");
+    let root = folder.path().canonicalize().unwrap();
+    let sources = root.join("src");
+    let mut rust = format!("{module_attribute}\nmod assets {{\n");
+    for index in 0..8_200 {
+        let name = format!("p{index:04}.txt");
+        fs::write(sources.join(&name), "a").unwrap();
+        writeln!(rust, "const _: &[u8; 1] = include_bytes!(\"{name}\");").unwrap();
+    }
+    rust.push_str("}\n");
+    fs::write(sources.join("lib.rs"), rust).unwrap();
+    folder
+}
+
+fn cargo_inputs_incomplete(platform: &Platform) -> bool {
+    platform
+        .contributions()
+        .status_entries(platform.shell())
+        .any(|(id, label, _)| {
+            id == Some("status.cargo")
+                && label
+                    .detail
+                    .is_some_and(|detail| detail.contains("input list is incomplete"))
+        })
+}
+
+#[test]
+fn an_included_file_beyond_the_input_limit_still_qualifies_and_refreshes_a_check() {
+    let folder = package_with_capped_inputs("");
+    let root = folder.path().canonicalize().unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    settle(
+        &mut platform,
+        "Cargo checks the target with a capped input list",
+        |p| cargo_status(p, "Cargo: Check passed"),
+    );
+    assert!(cargo_inputs_incomplete(&platform));
+
+    let document = open(&mut platform, &root.join("src/p8199.txt"));
+    let session = active(&platform).1.unwrap();
+    edit_policy_source(&mut platform, document, "ab");
+    assert!(cargo_status(&platform, "unsaved changes"));
+    save_policy_source(&mut platform, document, &session, "ab");
+    assert!(cargo_status(&platform, "saved sources changed"));
+    checked(&mut platform, "cargo check", "mismatched types");
+}
+
+#[test]
+fn a_complete_automatic_check_cannot_hide_omitted_foreground_inputs() {
+    let folder = package_with_capped_inputs("#[cfg(not(debug_assertions))]");
+    let root = folder.path().canonicalize().unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    settle(&mut platform, "the automatic Debug check passes", |p| {
+        cargo_status(p, "Check passed") && cargo_status(p, "all targets · Debug")
+    });
+    assert!(!cargo_inputs_incomplete(&platform));
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
+            Some(&json!({"name": "Release"})),
+        )
+        .unwrap();
+    platform
+        .execute(&CommandId::literal(CARGO_CHECK), None)
+        .unwrap();
+    settle(&mut platform, "the foreground Release check passes", |p| {
+        cargo_status(p, "Cargo: Check passed") && cargo_status(p, "workspace · Release")
+    });
+    assert!(cargo_inputs_incomplete(&platform));
+    let document = open(&mut platform, &root.join("src/p8199.txt"));
+    let session = active(&platform).1.unwrap();
+    edit_policy_source(&mut platform, document, "ab");
+    assert!(cargo_status(&platform, "unsaved changes"));
+    save_policy_source(&mut platform, document, &session, "ab");
+    assert!(cargo_status(&platform, "saved sources changed"));
+    checked(&mut platform, "cargo check", "mismatched types");
+}
+
+#[test]
+fn changing_profiles_checks_saves_of_newly_enabled_inputs() {
+    let folder = cursor_package(
+        "#[cfg(not(debug_assertions))]\nconst _: &[u8; 1] = include_bytes!(\"payload.txt\");\n",
+    );
+    let root = folder.path().canonicalize().unwrap();
+    let asset = root.join("src/payload.txt");
+    fs::write(&asset, "a").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    settle(&mut platform, "the automatic Debug check passes", |p| {
+        cargo_status(p, "Cargo: Check passed")
+    });
+    assert!(!cargo_inputs_incomplete(&platform));
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
+            Some(&json!({"name": "Release"})),
+        )
+        .unwrap();
+    let document = open(&mut platform, &asset);
+    let session = active(&platform).1.unwrap();
+    save_policy_source(&mut platform, document, &session, "ab");
+    checked(&mut platform, "cargo check", "mismatched types");
+    assert!(cargo_status(&platform, "Cargo: Check source errors"));
+}
+
+#[test]
+fn a_cancelled_check_preparation_explains_the_launch_that_never_started() {
+    let folder = cursor_package("pub fn original() {}\n");
+    let root = folder.path().canonicalize().unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    platform
+        .execute(&CommandId::literal(retrowork_projects::COMMAND_BUILD), None)
+        .unwrap();
+    settle(&mut platform, "the build passes", |p| {
+        cargo_status(p, "Build passed")
+    });
+
+    let source = root.join("src/lib.rs");
+    let document = open(&mut platform, &source);
+    let session = platform
+        .shell()
+        .document(document)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    session.edit("pub fn saved_first() {}\n".into());
+    let save = session.save().unwrap();
+    session.edit("pub fn saved_on_retry() {}\n".into());
+    let check = CommandId::literal(CARGO_CHECK);
+    platform.execute(&check, None).unwrap();
+    settle(&mut platform, "the launch asks to save", |p| {
+        p.shell().status().starts_with("Save files before")
+    });
+    let question = platform.shell_mut().take_confirmation().unwrap();
+    platform.answer_confirmation(&question, true);
+    settle(&mut platform, "the launch is waiting for saves", |p| {
+        p.shell().status().starts_with("Waiting for files")
+    });
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal(retrowork_projects::COMMAND_STOP), None)
+        .unwrap();
+    assert!(cargo_status(&platform, "Check cancelled"));
+    let ViewContent::Text(result) = cargo_result(&mut platform, retrowork_projects::VIEW_OUTPUT)
+    else {
+        panic!("expected cancelled preparation output");
+    };
+    assert!(
+        result
+            .header
+            .unwrap()
+            .text
+            .starts_with("Check cancelled · sample")
+    );
+    assert!(result.lines.iter().any(|line| line.text == "Launch stopped while waiting for saves. Cargo never started."));
+    let view = ViewId::literal(retrowork_projects::VIEW_OUTPUT);
+    assert!(platform.activate_view(&view));
+    let Some(ViewContent::Text(live)) = platform.view_content(&view) else {
+        panic!("expected live Build Output after opening its tab");
+    };
+    assert!(live.header.unwrap().text.contains("Build"));
+
+    let completed = save.run();
+    assert!(completed.succeeded());
+    drop(completed);
+    platform.shell_mut().document_save_finished(source, true);
+    platform.flush_requests().unwrap();
+    assert!(
+        !platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .any(|event| event.kind == "task.started")
+    );
+
+    platform.execute(&check, None).unwrap();
+    settle(&mut platform, "the retry asks to save", |p| {
+        p.shell().status().starts_with("Save files before")
+    });
+    let question = platform.shell_mut().take_confirmation().unwrap();
+    platform.answer_confirmation(&question, true);
+    settle(&mut platform, "the retry passes", |p| {
+        cargo_status(p, "Check passed")
+    });
+    assert!(!cargo_status(&platform, "Check cancelled"));
+}
+
+#[test]
+fn an_unresolved_save_releases_cargo_for_another_workspace() {
+    use std::sync::{Mutex, mpsc};
+
+    let first = cursor_package("");
+    let second = cursor_package("");
+    let (entered, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(DiscoveryCargo(Arc::new(move |project| {
+            if fs::remove_file(project.root.join(".retrowork/hold-refresh")).is_ok() {
+                entered.send(()).unwrap();
+                let _ = resume.lock().unwrap().recv_timeout(Duration::from_secs(90));
+            }
+        })))
+        .module(LanguageServerModule)
+        .module(RustModule)
+        .build();
+    open_project(&mut platform, second.path());
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    settle(&mut platform, "the second workspace passes", |p| {
+        cargo_status(p, "Cargo: Check passed")
+    });
+
+    open_project(&mut platform, first.path());
+    fs::write(first.path().join(".retrowork/hold-refresh"), "").unwrap();
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_RELOAD),
+            None,
+        )
+        .unwrap();
+    settle(
+        &mut platform,
+        "the first workspace holds its discovery worker",
+        |_| started.try_recv().is_ok(),
+    );
+    let nested = first.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(
+        nested.join("Cargo.toml"),
+        "[package]\nname='nested'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    let source = nested.join("lib.rs");
+    fs::write(&source, "").unwrap();
+    open_policy(&mut platform);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    fs::write(&source, "// saved during the check\n").unwrap();
+    platform.shell_mut().document_save_finished(source, true);
+    platform.flush_requests().unwrap();
+    settle(
+        &mut platform,
+        "the first check exits with an unresolved save",
+        |p| cargo_status(p, "awaiting source ownership"),
+    );
+    assert!(!cargo_status(&platform, "Check passed"));
+
+    open_project(&mut platform, second.path());
+    let (doc, session) = open_policy_source(&mut platform, second.path());
+    save_policy_source(
+        &mut platform,
+        doc,
+        &session,
+        "compile_error!(\"second workspace\");",
+    );
+    checked(&mut platform, "cargo check", "second workspace");
+    assert!(cargo_status(&platform, "Cargo: Check source errors"));
+    save_policy_source(&mut platform, doc, &session, "pub fn corrected() {}\n");
+    settle(
+        &mut platform,
+        "the second workspace passes its recheck",
+        |p| cargo_status(p, "Cargo: Check passed") && !cargo_status(p, "saved sources changed"),
+    );
+
+    open_project(&mut platform, first.path());
+    assert!(cargo_status(&platform, "awaiting source ownership"));
+    assert!(!cargo_status(&platform, "Check passed"));
+    let mark = platform.shell().trace().last_seq();
+    release.send(()).unwrap();
+    settle(
+        &mut platform,
+        "the nested package save releases the original verdict",
+        |p| cargo_status(p, "Cargo: Check passed"),
+    );
+    let events = platform.shell().trace().since(mark);
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "rust.check.published")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == "rust.check.started")
+    );
+}
+
+#[test]
+fn saving_a_shared_target_checks_both_projects_but_an_excluded_package_checks_neither() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().canonicalize().unwrap();
+    let first = parent.join("first");
+    let second = parent.join("second");
+    for (root, name) in [(&first, "first"), (&second, "second")] {
+        fs::create_dir_all(root.join(".retrowork")).unwrap();
+        fs::write(
+            root.join(".retrowork/project.toml"),
+            format!("version = 1\nname = \"{name}\"\nprovider = \"cargo\"\n"),
+        )
+        .unwrap();
+        fs::write(root.join("Cargo.toml"), format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[[bin]]\nname = \"{name}\"\npath = \"../shared.rs\"\n[workspace]\nexclude = [\"excluded\"]\n"
+        )).unwrap();
+    }
+    let excluded = first.join("excluded");
+    fs::create_dir_all(excluded.join("src")).unwrap();
+    fs::write(
+        excluded.join("Cargo.toml"),
+        "[package]\nname = \"excluded\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let foreign = excluded.join("src/lib.rs");
+    fs::write(&foreign, "pub fn excluded() {}\n").unwrap();
+    let shared = parent.join("shared.rs");
+    fs::write(&shared, "fn main() {}\n").unwrap();
+    let mut platform = platform();
+    let publications = |p: &Platform| {
+        p.shell()
+            .trace()
+            .since(0)
+            .iter()
+            .filter(|event| event.kind == "rust.check.published")
+            .count()
+    };
+    for (index, root) in [&first, &second].into_iter().enumerate() {
+        open_project(&mut platform, root);
+        open_policy(&mut platform);
+        activate_policy(&mut platform, "check-cargo");
+        activate_policy(&mut platform, "enable");
+        settle(
+            &mut platform,
+            "the initial saved sources are checked",
+            |p| publications(p) == index + 1,
+        );
+    }
+    let workspace = platform.services().get::<ProjectWorkspace>().unwrap();
+    assert!(
+        workspace
+            .cargo_projects_for_source(&foreign, &[])
+            .is_empty()
+    );
+    assert_eq!(workspace.cargo_projects_for_source(&shared, &[]).len(), 2);
+    let save = |platform: &mut Platform, file: &Path, text: &str| {
+        let document = open(platform, file);
+        let session = platform
+            .shell()
+            .document(document)
+            .unwrap()
+            .provider
+            .session()
+            .unwrap();
+        save_policy_source(platform, document, &session, text);
+    };
+    let mark = platform.shell().trace().last_seq();
+    open_project(&mut platform, &first);
+    let document = open(&mut platform, &foreign);
+    let session = platform
+        .shell()
+        .document(document)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    edit_policy_source(&mut platform, document, "pub fn excluded() {} // edited\n");
+    assert!(cargo_status(&platform, "Cargo: Check passed"));
+    // Rendering uses the published discovery state before the next watcher update.
+    let manifest = excluded.join("Cargo.toml");
+    let original = fs::read(&manifest).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    assert!(!cargo_status(&platform, "unsaved changes"));
+    fs::write(&manifest, original).unwrap();
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        "pub fn excluded() {} // edited\n",
+    );
+    assert!(!cargo_status(&platform, "saved sources changed"));
+    assert!(
+        !platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .any(|event| event.kind == "rust.check.started")
+    );
+    save(
+        &mut platform,
+        &shared,
+        "fn main() { let _x: u8 = \"wrong\"; }\n",
+    );
+    settle(
+        &mut platform,
+        "both projects finish checking the shared target",
+        |p| publications(p) == 4,
+    );
+    assert_eq!(
+        platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .filter(|event| event.kind == "rust.check.started")
+            .count(),
+        2
+    );
+    assert!(cargo_status(&platform, "Check source errors"));
 }
 
 fn problem_rows(platform: &Platform) -> Vec<Vec<String>> {
@@ -2198,12 +2982,6 @@ fn check_on_save_replaces_results_and_respects_the_selected_tool() {
 
     activate_policy(&mut platform, "check-cargo");
     activate_policy(&mut platform, "enable");
-    save_policy_source(
-        &mut platform,
-        document,
-        &session,
-        &format!("{broken}// save again\n"),
-    );
     checked(&mut platform, "cargo check", "mismatched types");
     assert_eq!(starts(&platform), 1);
     assert_eq!(
@@ -2269,7 +3047,7 @@ fn check_on_save_replaces_results_and_respects_the_selected_tool() {
     checked(
         &mut platform,
         "cargo clippy",
-        "Check results are incomplete",
+        "Cargo diagnostics are incomplete",
     );
     assert!(
         session
@@ -2310,11 +3088,12 @@ fn saving_a_sibling_workspace_member_marks_its_editor_until_checks_are_disabled(
     .unwrap();
     fs::write(
         member.join("Cargo.toml"),
-        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2024\"\nworkspace = \"../workspace\"\n",
+        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2024\"\nworkspace = \"../workspace\"\n\n[[bin]]\nname = \"external\"\npath = \"../external.rs\"\n",
     ).unwrap();
     let file = member.join("src/lib.rs");
     fs::write(&file, "pub const VALUE: u8 = 42;\n").unwrap();
 
+    fs::write(root.with_file_name("external.rs"), "fn main() {}\n").unwrap();
     let mut platform = platform();
     open_project(&mut platform, &root);
     let workspace = platform.services().get::<ProjectWorkspace>().unwrap();
@@ -2348,6 +3127,69 @@ fn saving_a_sibling_workspace_member_marks_its_editor_until_checks_are_disabled(
     activate_policy(&mut platform, "check-off");
     assert!(
         !session
+            .diagnostics()
+            .iter()
+            .any(|mark| mark.source == "cargo check")
+    );
+    assert!(
+        !problem_rows(&platform)
+            .iter()
+            .any(|row| row[3] == "cargo check")
+    );
+
+    // Cargo must compile the library before it reaches the external binary.
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        "pub const VALUE: u8 = 42;\n",
+    );
+    let external = root.with_file_name("external.rs");
+    let external_source = "fn main() { let _value: u8 = \"external check\"; }\n";
+    platform.shell_mut().open_document(
+        DocumentKind::literal(DOCUMENT_SOURCE),
+        external.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+    settle(&mut platform, "the external target is open", |p| {
+        p.shell()
+            .active_document()
+            .is_some_and(|tab| tab.provider.session().is_some())
+    });
+    let tab = platform.shell().active_document().unwrap();
+    let id = tab.id;
+    let external_session = tab.provider.session().unwrap();
+    assert_eq!(
+        workspace
+            .cargo_projects_for_source(&external, &[])
+            .iter()
+            .map(|project| &project.root)
+            .collect::<Vec<_>>(),
+        [&root]
+    );
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    save_policy_source(&mut platform, id, &external_session, external_source);
+    settle(
+        &mut platform,
+        "the saved external target is checked by its workspace",
+        |p| {
+            problem_rows(p).iter().any(|row| {
+                row[1].contains("mismatched types")
+                    && row[2].contains("external.rs")
+                    && row[3] == "cargo check"
+            })
+        },
+    );
+    assert!(
+        external_session
+            .diagnostics()
+            .iter()
+            .any(|mark| mark.source == "cargo check")
+    );
+    activate_policy(&mut platform, "check-off");
+    assert!(
+        !external_session
             .diagnostics()
             .iter()
             .any(|mark| mark.source == "cargo check")
@@ -2409,11 +3251,19 @@ fn completed_save_checks_reuse_artifacts_until_disabled_or_closed() {
     let runs = || fs::read_to_string(root.join("build-script-runs")).unwrap();
     activate_policy(&mut platform, "check-cargo");
     activate_policy(&mut platform, "enable");
-    check(&mut platform, "first save");
+    settle(&mut platform, "the initial check publishes", |platform| {
+        platform
+            .shell()
+            .trace()
+            .since(0)
+            .iter()
+            .any(|event| event.kind == "rust.check.published")
+    });
     let first = runs();
     let output = Path::new(first.trim());
     assert!(output.join("generated.rs").is_file());
 
+    check(&mut platform, "first save");
     check(&mut platform, "second save");
     assert_eq!(runs(), first, "the unchanged build script ran again");
     assert!(output.join("generated.rs").is_file());
@@ -2424,9 +3274,21 @@ fn completed_save_checks_reuse_artifacts_until_disabled_or_closed() {
         |_| !output.exists(),
     );
 
+    let mark = platform.shell().trace().last_seq();
     activate_policy(&mut platform, "check-cargo");
     activate_policy(&mut platform, "enable");
-    check(&mut platform, "save after re-enabling");
+    settle(
+        &mut platform,
+        "re-enabled checks run on the saved sources",
+        |platform| {
+            platform
+                .shell()
+                .trace()
+                .since(mark)
+                .iter()
+                .any(|event| event.kind == "rust.check.published")
+        },
+    );
     let all = runs();
     let new_output = Path::new(all.strip_prefix(&first).unwrap().trim());
     assert_ne!(new_output, output);
@@ -2505,6 +3367,13 @@ if [ "$1" = check ] && [ -e hold-check ]; then
     wait "$child"
     exit $?
 fi
+if [ "$1" = check ] && [ -e hold-after-error ]; then
+    trap '' TERM
+    "$REAL_CARGO" "$@"
+    result=$?
+    while [ -e hold-after-error ]; do sleep 0.03; done
+    exit "$result"
+fi
 exec "$REAL_CARGO" "$@"
 "#,
     )
@@ -2542,8 +3411,6 @@ exec "$REAL_CARGO" "$@"
     open_project(&mut platform, &root);
     open_policy(&mut platform);
     let (document, session) = open_policy_source(&mut platform, &root);
-    activate_policy(&mut platform, "check-cargo");
-    activate_policy(&mut platform, "enable");
     let original = session.text().to_string();
     let trace = |platform: &Platform, kind: &str| {
         platform
@@ -2562,6 +3429,8 @@ exec "$REAL_CARGO" "$@"
         &session,
         &format!("{original}\n// first check\n"),
     );
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
     settle(
         &mut platform,
         "the check holding its build directory lock",
@@ -2628,6 +3497,12 @@ exec "$REAL_CARGO" "$@"
     let pid = fs::read_to_string(root.join("held-check-pid")).unwrap();
     let leader = Path::new("/proc").join(pid.trim());
     activate_policy(&mut platform, "check-off");
+    let cancelled = |p: &Platform| {
+        p.contributions().status_items(p.shell()).any(|label| {
+            label.starts_with("Cargo: Check cancelled") && label.contains("Last Build passed")
+        })
+    };
+    assert!(cancelled(&platform));
     assert!(leader.is_dir());
     assert!(directories[0].is_dir());
     fs::remove_file(root.join("hold-check")).unwrap();
@@ -2637,7 +3512,55 @@ exec "$REAL_CARGO" "$@"
         |_| !directories[0].exists(),
     );
     assert!(!leader.exists());
+    assert!(cancelled(&platform));
     assert_eq!(trace(&platform, "rust.check.published").len(), 1);
+
+    save_policy_source(&mut platform, document, &session, &original);
+    activate_policy(&mut platform, "check-cargo");
+    activate_policy(&mut platform, "enable");
+    settle(&mut platform, "the corrected saved sources pass", |p| {
+        cargo_status(p, "Cargo: Check passed")
+    });
+    let gate = root.join("hold-after-error");
+    fs::write(&gate, "").unwrap();
+    save_policy_source(
+        &mut platform,
+        document,
+        &session,
+        &format!("{original}\ncompile_error!(\"obsolete check\");\n"),
+    );
+    settle(
+        &mut platform,
+        "the still-running check reports its error",
+        |p| cargo_status(p, "Check source errors · Checking"),
+    );
+    assert!(matches!(
+        cargo_result(&mut platform, retrowork_projects::VIEW_PROBLEMS),
+        ViewContent::ComponentTable(_)
+    ));
+    let started = trace(&platform, "rust.check.started").len();
+    // Deliver the save without pumping the inbox that will reap the cancelled check.
+    session.edit(original.as_str().into());
+    let completed = session.save().unwrap().run();
+    assert!(completed.succeeded());
+    drop(completed);
+    platform
+        .shell_mut()
+        .document_save_finished(session.path(), true);
+    platform.flush_requests().unwrap();
+    assert_eq!(trace(&platform, "rust.check.started").len(), started);
+    assert!(!cargo_status(&platform, "Check source errors"));
+    let _ = cargo_result(&mut platform, retrowork_projects::VIEW_OUTPUT);
+    fs::remove_file(gate).unwrap();
+    settle(
+        &mut platform,
+        "the queued correction passes after cleanup",
+        |p| {
+            trace(p, "rust.check.started").len() == started + 1
+                && cargo_status(p, "Cargo: Check passed")
+                && !cargo_status(p, "saved sources changed")
+        },
+    );
 }
 
 /// A standalone Cargo project for cursor actions.

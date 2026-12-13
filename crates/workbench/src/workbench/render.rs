@@ -4,13 +4,15 @@ use std::collections::HashSet;
 
 use super::*;
 use gpui::component::{
-    ActiveTheme as _, Disableable as _, ElementExt as _, ResizableState,
+    ActiveTheme as _, Disableable as _, ElementExt as _, ResizableState, Size,
     button::Button,
     h_resizable,
     menu::{DropdownMenu as _, PopupMenuItem},
-    resizable_panel, v_resizable,
+    resizable_panel,
+    spinner::Spinner,
+    v_resizable,
 };
-use retrowork_platform::{Choice, DockLayout};
+use retrowork_platform::{Choice, DockLayout, StatusAction};
 mod components;
 mod content;
 pub(super) use components::{ComponentTable, ComponentTree};
@@ -690,6 +692,7 @@ impl Workbench {
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::component::Sizable as _;
         let status = self.platform.shell().status().to_owned();
         let items = self
             .platform
@@ -712,43 +715,67 @@ impl Workbench {
             .px_2()
             .border_t_1()
             .border_color(border())
+            .children(items.enumerate().map(|(index, (id, label, action))| {
+                let id = id.map_or_else(|| format!("status.item.{index}"), str::to_owned);
+                let text = label.text;
+                let (title, role) = match action {
+                    Some(StatusAction::Menu(_)) => (format!("{text} ▾"), Role::Menu),
+                    Some(StatusAction::Command(_)) => (text.clone(), Role::Button),
+                    None => (text.clone(), Role::Text),
+                };
+                let tooltip = label.detail.unwrap_or_else(|| text.clone());
+                div()
+                    .id(eid(id.clone()))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .max_w(gpui::relative(0.43))
+                    .min_w_0()
+                    .px_1()
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .when_some(action.cloned(), |item, action| {
+                        let item = item.cursor_pointer().hover(|style| style.bg(hover()));
+                        match action {
+                            StatusAction::Menu(menu) => item
+                                .capture_any_mouse_down(cx.listener(Self::remember_menu_focus))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.activated(&format!("status.menu.{menu}"));
+                                    this.menu_from_status = true;
+                                    this.open_menu = Some(menu.clone());
+                                    cx.notify();
+                                })),
+                            StatusAction::Command(command) => {
+                                let control = id.clone();
+                                item.on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        this.activated(&control);
+                                        this.execute(&command, None, window, cx);
+                                    },
+                                ))
+                            }
+                        }
+                    })
+                    .when(label.spinning, |item| {
+                        item.child(
+                            div()
+                                .flex_none()
+                                .child(Spinner::new().with_size(Size::XSmall)),
+                        )
+                    })
+                    .child(div().min_w_0().truncate().child(title))
+                    .child(Probe::new(id, role, text).element(&self.frame))
+            }))
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_w_0()
+                    .px_1()
                     .truncate()
                     .child(status.clone())
                     .child(Probe::new("status.message", Role::Text, status).element(&self.frame)),
             )
-            .children(items.enumerate().map(|(index, (text, menu))| {
-                let id = format!("status.item.{index}");
-                let (title, role) = if menu.is_some() {
-                    (format!("{text} ▾"), Role::Menu)
-                } else {
-                    (text.clone(), Role::Text)
-                };
-                div()
-                    .id(eid(id.clone()))
-                    .relative()
-                    .max_w(gpui::relative(0.48))
-                    .min_w_0()
-                    .pl_3()
-                    .truncate()
-                    .when_some(menu.cloned(), |item, menu| {
-                        item.cursor_pointer()
-                            .hover(|style| style.bg(hover()))
-                            .capture_any_mouse_down(cx.listener(Self::remember_menu_focus))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.activated(&format!("status.menu.{menu}"));
-                                this.menu_from_status = true;
-                                this.open_menu = Some(menu.clone());
-                                cx.notify();
-                            }))
-                    })
-                    .child(title)
-                    .child(Probe::new(id, role, text).element(&self.frame))
-            }))
             .child(
                 div()
                     .relative()

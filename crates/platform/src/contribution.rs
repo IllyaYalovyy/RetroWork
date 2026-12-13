@@ -271,6 +271,12 @@ pub trait DocumentObserver {
     /// Receives a successful save after the saved path and baseline are installed.
     fn document_saved(&self, _path: &std::path::Path, _cx: &mut CommandContext<'_>) {}
 
+    /// Receives a changed on-disk baseline after the document adopts it.
+    fn document_reloaded(&self, _path: &std::path::Path, _cx: &mut CommandContext<'_>) {}
+
+    /// Receives disk paths once a workspace edit commits its writes.
+    fn workspace_files_edited(&self, _paths: &[std::path::PathBuf], _cx: &mut CommandContext<'_>) {}
+
     /// Receives a save result on the UI thread. On success, `aliases` are the
     /// paths the writer verified to name the same backing file.
     fn document_save_finished(
@@ -398,7 +404,39 @@ impl fmt::Display for KeyChord {
     }
 }
 
-pub(crate) type StatusItem = (Rc<dyn Fn(&Shell) -> Option<String>>, Option<MenuId>);
+/// A visible status label and its optional hover detail.
+pub struct StatusLabel {
+    pub text: String,
+    pub detail: Option<String>,
+    /// The named operation is waiting and has no determinate progress.
+    pub spinning: bool,
+}
+
+impl StatusLabel {
+    /// A label with no separate detail or animation.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            detail: None,
+            spinning: false,
+        }
+    }
+}
+
+/// The control opened by clicking a status label.
+#[derive(Clone)]
+pub enum StatusAction {
+    Menu(MenuId),
+    Command(CommandId),
+}
+
+type StatusText = dyn Fn(&Shell) -> Option<StatusLabel>;
+
+pub(crate) struct StatusItem {
+    pub id: Option<&'static str>,
+    pub label: Rc<StatusText>,
+    pub action: Option<StatusAction>,
+}
 
 /// Everything active modules have contributed.
 #[derive(Default)]
@@ -529,17 +567,18 @@ impl Contributions {
 
     /// Text supplied by active modules for the status bar, in activation order.
     pub fn status_items<'a>(&'a self, shell: &'a Shell) -> impl Iterator<Item = String> + 'a {
-        self.status_entries(shell).map(|(text, _)| text)
+        self.status_entries(shell).map(|(_, label, _)| label.text)
     }
 
-    /// Visible status text and the menu, if any, that clicking it opens.
+    /// Visible status labels and their optional controls, in activation order.
     pub fn status_entries<'a>(
         &'a self,
         shell: &'a Shell,
-    ) -> impl Iterator<Item = (String, Option<&'a MenuId>)> + 'a {
+    ) -> impl Iterator<Item = (Option<&'static str>, StatusLabel, Option<&'a StatusAction>)> + 'a
+    {
         self.status_items
             .iter()
-            .filter_map(move |(text, menu)| Some((text(shell)?, menu.as_ref())))
+            .filter_map(move |item| Some((item.id, (item.label)(shell)?, item.action.as_ref())))
     }
 
     /// Moves everything from `staged` into `self`. The caller has already

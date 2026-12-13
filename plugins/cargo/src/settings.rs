@@ -88,6 +88,42 @@ impl CargoSettings {
         options
     }
 
+    /// Prevents extra Cargo arguments from changing the verification scope selected in Projects.
+    pub(crate) fn check_verification_scope(&self) -> Result<(), String> {
+        let selection = self.cargo_arguments.iter().find(|argument| {
+            let name = argument
+                .split_once('=')
+                .map_or(argument.as_str(), |(name, _)| name);
+            matches!(
+                name,
+                "--workspace"
+                    | "--all"
+                    | "--exclude"
+                    | "--package"
+                    | "--lib"
+                    | "--bin"
+                    | "--bins"
+                    | "--example"
+                    | "--examples"
+                    | "--test"
+                    | "--tests"
+                    | "--bench"
+                    | "--benches"
+                    | "--all-targets"
+            ) || argument
+                .strip_prefix('-')
+                .filter(|flags| !flags.starts_with('-'))
+                .and_then(|flags| flags.chars().find(|flag| SHORT_WITH_VALUE.contains(flag)))
+                == Some('p')
+        });
+        match selection {
+            Some(option) => Err(format!(
+                "Cargo argument `{option}` changes the verification scope. Select the workspace, package or target in Projects instead."
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Keeps artifact location, resolution and preview options for a clean across all profiles.
     pub(crate) fn clean_options(&self) -> Result<Vec<String>, String> {
         let mut options = Vec::new();

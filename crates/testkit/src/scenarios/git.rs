@@ -252,15 +252,15 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     gutter(ui, 9, "Git: Added relative to index")?;
     ui.checkpoint("ordinary-gutter")?;
 
-    ui.click("dock.bottom.tab.output")?;
+    super::reach_dock_tab(ui, "bottom", super::BOTTOM_OUTPUT)?;
     ui.click("menu.view")?;
     let mark = ui.trace_mark()?;
     ui.click("menu.view.git-changes")?;
     ui.expect_trace(mark, &[("ui.activate", "menu.view.git-changes")])?;
     ui.expect_selected(TAB, true)?;
-    ui.click("dock.bottom.tab.output")?;
-    ui.click(TAB)?;
-    ui.expect_selected(TAB, true)
+    super::reach_dock_tab(ui, "bottom", super::BOTTOM_OUTPUT)?;
+    super::reach_dock_tab(ui, "bottom", TAB)?;
+    ui.checkpoint("dock-tab-navigation")
 }
 
 /// Enters a valid commit draft before testing delivery of the button click.

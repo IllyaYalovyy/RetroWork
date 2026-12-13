@@ -1,4 +1,4 @@
-//! A single running Cargo check and a replaceable pending request.
+//! Runs one Cargo save check at a time and coalesces requests per workspace.
 
 use std::{
     cell::RefCell,
@@ -9,16 +9,18 @@ use std::{
     thread,
 };
 
-use retrowork_cargo::{CheckTool, check_diagnostic};
+use retrowork_cargo::{CheckTool, check_diagnostic, collect_dependency_files};
 use retrowork_platform::{
-    CommandContext, DocumentId, DocumentObserver, Inbox, ModuleResource, Severity, Shell,
-    TextPoint, Tone,
+    CommandContext, DocumentId, Inbox, ModuleResource, Severity, Shell, TextPoint, Tone,
     document_session::{Diagnostic as EditorDiagnostic, DocumentSession},
     task::{self, Stream, TaskEvent, TaskHandle, TaskOutcome},
 };
-use retrowork_projects::{BuildConfiguration, Diagnostic, Project, ProjectWorkspace};
+use retrowork_projects::{
+    BuildConfiguration, CargoOutput, CompilerInputs, DependencyFiles, Diagnostic, Project,
+    ProjectWorkspace, VerificationOutcome, VerificationRun,
+};
 
-use crate::{cargo_root, policy::Policy};
+use crate::policy::Policy;
 
 const MAX_DIAGNOSTICS: usize = 1_000;
 
@@ -66,11 +68,43 @@ impl Stamp {
     }
 }
 
-struct Running {
+/// The project, configuration and editor baselines captured when Cargo starts.
+struct Check {
     request: Request,
-    handle: TaskHandle,
     stamps: BTreeMap<DocumentId, Stamp>,
+    verification: VerificationRun,
+}
+
+impl Check {
+    fn cancel_if_settings_changed(&self, workspace: &ProjectWorkspace) -> bool {
+        let current = Settings::at(workspace, &self.request.project.root);
+        if current.as_ref() == Some(&self.request.settings) {
+            return false;
+        }
+        if current.is_some_and(|settings| settings.tool != self.request.settings.tool) {
+            workspace.discard_verification(self.verification);
+        } else {
+            workspace.finish_verification(
+                self.verification,
+                VerificationOutcome::Cancelled,
+                [],
+                CompilerInputs::default(),
+            );
+        }
+        true
+    }
+}
+
+struct Running {
+    check: Check,
+    handle: TaskHandle,
     superseded: bool,
+}
+
+struct CheckResult {
+    verdict: VerificationOutcome,
+    diagnostics: Vec<(Diagnostic, Option<TextPoint>)>,
+    inputs: CompilerInputs,
 }
 
 impl Running {
@@ -80,7 +114,7 @@ impl Running {
             self.handle.cancel();
             shell.trace_mut().record(
                 "rust.check.cancelled",
-                self.request.project.root.display().to_string(),
+                self.check.request.project.root.display().to_string(),
             );
         }
     }
@@ -89,7 +123,9 @@ impl Running {
 #[derive(Default)]
 struct State {
     running: Option<Running>,
-    pending: Option<Request>,
+    pending: BTreeMap<PathBuf, Request>,
+    /// Cargo has exited, but a later save might invalidate its result.
+    awaiting_ownership: BTreeMap<PathBuf, (Check, CheckResult)>,
     published: BTreeMap<PathBuf, Published>,
     /// Private Cargo artifacts retained while each project's checks are enabled.
     artifacts: BTreeMap<PathBuf, Arc<Artifacts>>,
@@ -164,13 +200,16 @@ impl SaveChecks {
     pub(crate) fn configurations_changed(&self, cx: &mut CommandContext<'_>) {
         let mut state = self.state.borrow_mut();
         if let Some(running) = &mut state.running
-            && !running.request.still_enabled(&self.workspace)
+            && running.check.cancel_if_settings_changed(&self.workspace)
         {
             running.cancel(cx.shell);
         }
         state
+            .awaiting_ownership
+            .retain(|_, (check, _)| !check.cancel_if_settings_changed(&self.workspace));
+        state
             .pending
-            .take_if(|request| !request.still_enabled(&self.workspace));
+            .retain(|_, request| request.still_enabled(&self.workspace));
         state
             .artifacts
             .retain(|root, _| Policy::at(&self.workspace, root).check.tool().is_some());
@@ -179,8 +218,7 @@ impl SaveChecks {
             if current.as_ref() == Some(&result.settings) {
                 return true;
             }
-            self.workspace
-                .set_background_problems(root, result.settings.tool.label(), Vec::new());
+            self.workspace.invalidate_save_check(root);
             for (id, session) in documents(cx.shell) {
                 if result.marked.contains(&id) {
                     session.set_saved_diagnostics(Vec::new());
@@ -190,9 +228,11 @@ impl SaveChecks {
         });
     }
 
-    fn project_for(&self, path: &Path) -> Option<Arc<Project>> {
+    fn owns(&self, root: &Path, path: &Path) -> bool {
         self.workspace
-            .project_for_package("cargo", &cargo_root(path)?)
+            .cargo_projects_for_source(path, &[])
+            .iter()
+            .any(|project| project.root == root)
     }
 
     fn artifacts(&self, root: &Path) -> Result<Arc<Artifacts>, String> {
@@ -229,6 +269,13 @@ impl SaveChecks {
     fn start(&self, request: Request, shell: &mut Shell) {
         let project = Arc::clone(&request.project);
         let tool = request.settings.tool;
+        let Some(verification) = self.workspace.begin_save_check(
+            &project.root,
+            tool.label(),
+            request.settings.build.clone(),
+        ) else {
+            return;
+        };
         let inbox = self.inbox.clone();
         let launched = (|| {
             let directory = self.artifacts(&project.root)?;
@@ -243,50 +290,87 @@ impl SaveChecks {
                 directory.path(),
             )?;
             if let Some(toolchain) = toolchain {
-                self.workspace.record_tool_command(
-                    &project.root,
-                    tool.label(),
-                    &toolchain.summary(),
-                    &spec,
-                );
+                self.workspace
+                    .record_save_check_command(verification, &toolchain.summary(), &spec);
             }
             // Retain the directory until Cargo is reaped even if checking is disabled.
             let mut artifacts = Some(directory);
             let mut diagnostics = Vec::new();
             let mut truncated = false;
             let mut omitted = false;
+            let mut source_errors = false;
             let mut stderr = None;
             let mut error = None;
+            let mut output = CargoOutput::default();
+            let mut dependencies = DependencyFiles::default();
             task::spawn_with_stdout_limit(&spec, task::MAX_STDOUT_RECORD_BYTES, move |event| {
                 match event {
                     TaskEvent::Output(batch) => {
+                        let mut progress = None;
+                        let mut reported_error = None;
                         for line in batch.lines {
+                            if let Some(reported) = output.observe(&line) {
+                                progress = Some(reported);
+                            }
                             if line.stream == Stream::Stderr && !line.text.is_empty() {
                                 if line.text.starts_with("error:") {
                                     error = Some(line.text.clone());
                                 }
                                 stderr = Some(line.text);
                             } else if line.stream == Stream::Stdout {
-                                truncated |= line.truncated;
-                                if !omitted
-                                    && let Some((mut diagnostic, end)) =
+                                collect_dependency_files(&project, &line, &mut dependencies);
+                                truncated |= line.truncated
+                                    && !line.text.starts_with("{\"reason\":\"compiler-artifact\"");
+                                if (!omitted || !source_errors)
+                                    && let Some((diagnostic, end)) =
                                         check_diagnostic(&project, &line)
                                 {
+                                    let first_source_error = !source_errors
+                                        && diagnostic.severity == Severity::Error
+                                        && diagnostic.location.is_some();
+                                    source_errors |= first_source_error;
                                     if diagnostics.len() == MAX_DIAGNOSTICS {
                                         omitted = true;
-                                        continue;
+                                        if !first_source_error {
+                                            continue;
+                                        }
+                                        diagnostics.pop();
                                     }
-                                    if let Some(location) = &mut diagnostic.location
-                                        && let Ok(file) = location.file.canonicalize()
-                                    {
-                                        location.file = file;
+                                    if first_source_error {
+                                        reported_error = Some(diagnostic.clone());
                                     }
                                     diagnostics.push((diagnostic, end));
                                 }
                             }
                         }
+                        if progress.is_some() || reported_error.is_some() {
+                            let _ = inbox.post_blocking(Box::new(move |cx| {
+                                if let Some(checks) = cx.services.get::<SaveChecks>()
+                                    && checks.state.borrow().running.as_ref().is_some_and(|run| {
+                                        !run.superseded && run.check.verification == verification
+                                    })
+                                {
+                                    if let Some(progress) = progress {
+                                        checks
+                                            .workspace
+                                            .verification_progress(verification, progress);
+                                    }
+                                    if let Some(error) = reported_error {
+                                        checks
+                                            .workspace
+                                            .verification_source_error(verification, error);
+                                    }
+                                }
+                            }));
+                        }
                     }
                     TaskEvent::Finished { outcome, .. } => {
+                        let verdict = output.verdict(&outcome, source_errors);
+                        let inputs = if verdict == VerificationOutcome::Passed {
+                            std::mem::take(&mut dependencies).read(&project.root)
+                        } else {
+                            CompilerInputs::default()
+                        };
                         // Finished is delivered after process-group cleanup, including cancellation.
                         drop(artifacts.take());
                         let mut diagnostics = std::mem::take(&mut diagnostics);
@@ -305,20 +389,28 @@ impl SaveChecks {
                         if truncated {
                             diagnostics.push((Diagnostic {
                             severity: Severity::Warning,
-                            message: "Check results are incomplete because a Cargo output record exceeded the size limit.".into(),
+                            message: "Cargo diagnostics are incomplete because a Cargo output record exceeded the size limit.".into(),
                             location: None,
                         }, None));
                         }
                         if omitted {
                             diagnostics.push((Diagnostic {
                                 severity: Severity::Warning,
-                                message: format!("Check results are incomplete because Cargo reported more than {MAX_DIAGNOSTICS} diagnostics."),
+                                message: format!("Cargo diagnostics are incomplete because Cargo reported more than {MAX_DIAGNOSTICS} diagnostics."),
                                 location: None,
                             }, None));
                         }
                         let _ = inbox.post_blocking(Box::new(move |cx| {
                             if let Some(checks) = cx.services.get::<SaveChecks>() {
-                                checks.finished(diagnostics, cx.shell);
+                                checks.finished(
+                                    verification,
+                                    CheckResult {
+                                        verdict,
+                                        diagnostics,
+                                        inputs,
+                                    },
+                                    cx.shell,
+                                );
                             }
                         }));
                     }
@@ -328,22 +420,30 @@ impl SaveChecks {
         let stamps = documents(shell)
             .filter_map(|(id, session)| {
                 let stamp = Stamp::of(&session)?;
-                self.project_for(&stamp.path)
-                    .filter(|project| project.root == request.project.root)
-                    .map(|_| (id, stamp))
+                self.owns(&request.project.root, &stamp.path)
+                    .then_some((id, stamp))
             })
             .collect();
         match launched {
             Ok(handle) => {
                 shell.trace_mut().record("rust.check.started", tool.label());
                 self.state.borrow_mut().running = Some(Running {
-                    request,
+                    check: Check {
+                        request,
+                        stamps,
+                        verification,
+                    },
                     handle,
-                    stamps,
                     superseded: false,
                 });
             }
             Err(error) => {
+                self.workspace.finish_verification(
+                    verification,
+                    VerificationOutcome::LaunchFailed(error.clone()),
+                    [],
+                    CompilerInputs::default(),
+                );
                 shell
                     .output()
                     .append(format!("{}: {error}", tool.label()), Tone::Error);
@@ -357,17 +457,103 @@ impl SaveChecks {
         }
     }
 
-    fn finished(&self, diagnostics: Vec<(Diagnostic, Option<TextPoint>)>, shell: &mut Shell) {
-        let Some(running) = self.state.borrow_mut().running.take() else {
+    fn finished(&self, verification: VerificationRun, result: CheckResult, shell: &mut Shell) {
+        let Some(running) = self
+            .state
+            .borrow_mut()
+            .running
+            .take_if(|run| run.check.verification == verification)
+        else {
             return;
         };
-        if !running.superseded && running.request.still_enabled(&self.workspace) {
-            self.publish(&running.request, &running.stamps, diagnostics, shell);
+        if running.superseded {
+            self.workspace.discard_verification(verification);
+        } else {
+            self.complete_or_wait(running.check, result, shell);
         }
-        let pending = self.state.borrow_mut().pending.take();
-        if let Some(request) = pending.filter(|request| request.still_enabled(&self.workspace)) {
-            self.start(request, shell);
+        loop {
+            let pending = self.state.borrow_mut().pending.pop_first();
+            let Some((_, request)) = pending else { break };
+            if request.still_enabled(&self.workspace) {
+                self.start(request, shell);
+                if self.state.borrow().running.is_some() {
+                    break;
+                }
+            }
         }
+    }
+
+    fn complete_or_wait(&self, check: Check, result: CheckResult, shell: &mut Shell) {
+        if self.workspace.await_save_ownership(check.verification) {
+            self.state
+                .borrow_mut()
+                .awaiting_ownership
+                .insert(check.request.project.root.clone(), (check, result));
+            return;
+        }
+        let CheckResult {
+            verdict,
+            diagnostics,
+            inputs,
+        } = result;
+        if check.request.still_enabled(&self.workspace)
+            && self.workspace.finish_verification(
+                check.verification,
+                verdict,
+                diagnostics.iter().map(|(diagnostic, _)| diagnostic),
+                inputs,
+            )
+        {
+            self.publish(&check.request, &check.stamps, diagnostics, shell);
+        } else {
+            self.workspace.discard_verification(check.verification);
+        }
+    }
+
+    pub(crate) fn saved_sources_resolved(
+        &self,
+        project: Arc<Project>,
+        revision: Option<u64>,
+        shell: &mut Shell,
+    ) {
+        if revision
+            .is_some_and(|revision| !self.workspace.save_check_covers(&project.root, revision))
+        {
+            self.check_saved(project, shell);
+            return;
+        }
+        let held = self
+            .state
+            .borrow_mut()
+            .awaiting_ownership
+            .remove(&project.root);
+        if let Some((check, result)) = held {
+            self.complete_or_wait(check, result, shell);
+        }
+    }
+
+    /// Checks already saved sources after consent or an explicit retry.
+    pub(crate) fn check_saved(&self, project: Arc<Project>, shell: &mut Shell) {
+        let Some(settings) = Settings::at(&self.workspace, &project.root) else {
+            return;
+        };
+        let request = Request { project, settings };
+        {
+            let mut state = self.state.borrow_mut();
+            if let Some((check, _)) = state.awaiting_ownership.remove(&request.project.root) {
+                self.workspace.discard_verification(check.verification);
+            }
+            if let Some(running) = &mut state.running {
+                if running.check.request.project.root == request.project.root {
+                    self.workspace
+                        .discard_verification(running.check.verification);
+                    running.cancel(shell);
+                }
+                state.pending.insert(request.project.root.clone(), request);
+                return;
+            }
+        }
+        self.start(request, shell);
     }
 
     fn publish(
@@ -405,10 +591,7 @@ impl SaveChecks {
         let mut marked = HashSet::new();
         for (id, session) in documents(shell) {
             let path = session.path();
-            if self
-                .project_for(&path)
-                .is_some_and(|project| project.root == *root)
-            {
+            if self.owns(root, &path) {
                 let marks = match (stamps.get(&id), Stamp::of(&session)) {
                     (Some(before), Some(after)) if *before == after => {
                         by_file.get(path.as_path()).cloned().unwrap_or_default()
@@ -436,34 +619,6 @@ impl SaveChecks {
             },
         );
         shell.trace_mut().record("rust.check.published", source);
-    }
-}
-
-impl DocumentObserver for SaveChecks {
-    fn documents_changed(&self, _: &Shell) {}
-
-    fn document_saved(&self, path: &Path, cx: &mut CommandContext<'_>) {
-        let is_manifest = path.file_name().is_some_and(|name| name == "Cargo.toml");
-        let is_rust = path.extension().is_some_and(|extension| extension == "rs");
-        if !(is_manifest || is_rust) {
-            return;
-        }
-        let Some(project) = self.project_for(path) else {
-            return;
-        };
-        let Some(settings) = Settings::at(&self.workspace, &project.root) else {
-            return;
-        };
-        let request = Request { project, settings };
-        {
-            let mut state = self.state.borrow_mut();
-            if let Some(running) = &mut state.running {
-                running.cancel(cx.shell);
-                state.pending = Some(request);
-                return;
-            }
-        }
-        self.start(request, cx.shell);
     }
 }
 
