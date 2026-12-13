@@ -22,6 +22,10 @@ Refactoring decisions: [foundation review](docs/refactoring-review.md).
 
 Licensed under Apache-2.0 ([LICENSE](LICENSE)).
 
+## Screenshot
+
+![RetroWork showing a Rust project tree, the source editor, and Cargo test results](docs/screenshots/rust-workbench.png)
+
 ## Requirements
 
 Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
