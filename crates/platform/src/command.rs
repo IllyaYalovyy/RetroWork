@@ -130,6 +130,10 @@ impl CommandContext<'_> {
 /// The code that runs when a command is executed.
 pub type CommandHandler = Rc<dyn Fn(&mut CommandContext<'_>) -> Result<(), CommandError>>;
 
+/// The command a source editor can invoke to follow a definition.
+/// With arguments, it looks up the supplied `TextPoint` in the active source.
+pub struct SourceDefinition(pub CommandId);
+
 /// Why a command, view event or document could not do what was asked.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CommandError {

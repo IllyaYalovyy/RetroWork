@@ -11,6 +11,7 @@
 //! whose text has since changed. Closing the document drops the editor and
 //! with it the parser, its tree and any pending parse.
 
+mod definition;
 mod gutter;
 
 use super::{find::SearchBar, *};
@@ -136,6 +137,21 @@ impl Workbench {
             return self.hint("source", "Source content requires a document");
         };
         let table_focus = self.focused_component_table(window, cx);
+        let definition = self
+            .platform
+            .shell()
+            .document(id)
+            .filter(|document| document.provider.analysis_session().is_some())
+            .and_then(|_| {
+                self.platform
+                    .services()
+                    .get::<retrowork_platform::SourceDefinition>()
+            });
+        let definition_hint = definition.as_ref().is_some_and(|definition| {
+            self.platform
+                .command_disabled_reason(&definition.0, None)
+                .is_none()
+        });
         self.source_editors
             .retain(|id, _| self.platform.shell().document(*id).is_some());
         let editor = self.source_editors.entry(id).or_insert_with(|| {
@@ -440,6 +456,7 @@ impl Workbench {
             state.line_height().map_or(0., f32::from)
         );
         let bar = bar.map(|view| Self::render_bar(&self.frame, view, window, cx));
+        let gesture = definition_hint.then(|| definition::affordance(&editor.input, &self.frame));
         div()
             .flex()
             .flex_col()
@@ -451,6 +468,12 @@ impl Workbench {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .when_some(definition, |div, definition| {
+                        div.capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
+                            this.follow_definition(id, &definition.0, event, window, cx);
+                        }))
+                        .on_modifiers_changed(|_, window, _| window.refresh())
+                    })
                     .child(
                         Editor::new(&editor.input)
                             .when(!model.style.font_family.is_empty(), |editor| {
@@ -476,6 +499,7 @@ impl Workbench {
                             .h(gpui::relative(1.)),
                     )
                     .children(gutter)
+                    .children(gesture)
                     .child(
                         Probe::new("doc.source", Role::TextField, "Source")
                             .value(current)
@@ -494,6 +518,13 @@ impl Workbench {
                         format!("{error}{semantic_status}")
                     } else {
                         status.clone()
+                    })
+                    .when(definition_hint, |div| {
+                        let hint = definition::hint(cx);
+                        div.child(format!(" · {hint}")).child(
+                            Probe::new("doc.definition-gesture", Role::Text, hint)
+                                .element(&self.frame),
+                        )
                     })
                     .child(Probe::new("doc.position", Role::Text, status).element(&self.frame))
                     .child(

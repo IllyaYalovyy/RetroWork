@@ -22,8 +22,8 @@ use std::{
 
 use gpui::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, KeyUpEvent, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
-    TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
+    ScrollEvent, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
 };
 use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
@@ -45,6 +45,7 @@ struct Headless {
     window: AnyWindowHandle,
     workbench: Entity<Workbench>,
     files: Option<PathBuf>,
+    modifiers: Modifiers,
 }
 
 impl Headless {
@@ -70,6 +71,7 @@ impl Headless {
             window,
             workbench,
             files: None,
+            modifiers: Modifiers::default(),
         }
     }
 
@@ -116,15 +118,30 @@ impl UiDriver for Headless {
             .read(|cx| workbench.read(cx).platform().shell().trace().since(after)))
     }
 
-    fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome {
-        let position = point(px(x), px(y));
-        let modifiers = Modifiers::default();
+    fn pointer_move(&mut self, (x, y): (f32, f32)) -> Outcome {
         self.frame();
         self.events().simulate_event(MouseMoveEvent {
-            position,
+            position: point(px(x), px(y)),
             pressed_button: None,
-            modifiers,
+            modifiers: self.modifiers,
         });
+        Ok(())
+    }
+
+    fn control_key(&mut self, held: bool) -> Outcome {
+        self.frame();
+        self.modifiers.control = held;
+        self.events().simulate_event(ModifiersChangedEvent {
+            modifiers: self.modifiers,
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome {
+        let position = point(px(x), px(y));
+        let modifiers = self.modifiers;
+        self.pointer_move((x, y))?;
         for click_count in 1..=count {
             self.frame();
             self.events().simulate_event(MouseDownEvent {
@@ -2621,14 +2638,23 @@ fn rust_window(cx: &mut TestAppContext, folder: &Path) -> (Headless, String) {
 }
 
 fn rust_platform(folder: &Path) -> (Platform, String) {
+    let workspace = copy_rust_workspace(folder);
+    open_rust_main(&workspace, rust_modules())
+}
+
+fn copy_rust_workspace(folder: &Path) -> PathBuf {
     let fixture = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/projects/workspace"
     ));
     let workspace = folder.join("workspace");
     copy_dir(fixture, &workspace);
+    workspace
+}
+
+fn open_rust_main(workspace: &Path, builder: PlatformBuilder) -> (Platform, String) {
     let main = workspace.join("app/src/main.rs").display().to_string();
-    let mut platform = rust_modules().build();
+    let mut platform = builder.build();
     assert!(platform.modules().iter().all(|module| module.is_active()));
     platform.shell_mut().open_document(
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
@@ -2661,6 +2687,37 @@ fn rust_analyzer_diagnostics_and_navigation_work_through_the_controls(cx: &mut T
         scenarios::diagnose_and_navigate_rust(&mut Ui::new(&mut broken), &main),
         "`doc.position` to contain \"Ln 2, Col 1\"",
     );
+}
+
+#[gpui::test]
+fn definition_navigation_uses_the_pointer_and_caret(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let files = folder.path().canonicalize().unwrap();
+    let workspace = copy_rust_workspace(&files);
+    scenarios::seed_definitions(&workspace).unwrap();
+    let config = files.join("config");
+    fs::create_dir(&config).unwrap();
+    let (platform, _) = open_rust_main(
+        &workspace,
+        rust_modules()
+            .module(retrowork_workbench::views::WorkbenchModule)
+            .user_settings(config.join("settings.toml")),
+    );
+    let mut driver = Headless::launch(cx, platform);
+    driver.files = Some(files);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::wait_for_rust_symbol_navigation(&mut ui).unwrap();
+    scenarios::exercise_definitions(&mut ui).unwrap();
+    let pointer = scenarios::prepare_definition_pointer(&mut ui).unwrap();
+    let mut broken = Sabotage::new(&mut driver, Fault::DropControl, Duration::from_millis(20));
+    expect_failure(
+        scenarios::follow_method_definition(&mut Ui::new(&mut broken), pointer),
+        "trace has no `ui.activate doc.definition-click`",
+    );
+    Ui::new(&mut driver)
+        .expect_text_contains("doc.position", "Ln 5, Col 38")
+        .unwrap();
 }
 
 #[gpui::test]

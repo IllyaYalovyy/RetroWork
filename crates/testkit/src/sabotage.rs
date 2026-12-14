@@ -22,6 +22,8 @@ pub enum Fault {
     DropKeyboard,
     /// Typed text is not delivered; key chords and system dialogs still are.
     DropTypedText,
+    /// The Control key is dropped, leaving the pointer action intact.
+    DropControl,
 }
 
 /// A driver that delivers input like `inner`, except for one [`Fault`].
@@ -65,6 +67,17 @@ impl UiDriver for Sabotage<'_> {
         self.inner.trace_since(after)
     }
 
+    fn pointer_move(&mut self, at: (f32, f32)) -> Outcome {
+        self.inner.pointer_move(at)
+    }
+
+    fn control_key(&mut self, held: bool) -> Outcome {
+        match self.fault {
+            Fault::DropKeyboard | Fault::DropControl => self.inject(),
+            _ => self.inner.control_key(held),
+        }
+    }
+
     fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome {
         match self.fault {
             Fault::DropPointer => self.inject(),
@@ -72,7 +85,7 @@ impl UiDriver for Sabotage<'_> {
                 self.injected = true;
                 self.inner.pointer_click(x + dx, y + dy, count)
             }
-            Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_click(x, y, count),
+            _ => self.inner.pointer_click(x, y, count),
         }
     }
 
@@ -83,7 +96,7 @@ impl UiDriver for Sabotage<'_> {
                 self.injected = true;
                 self.inner.pointer_right_click(x + dx, y + dy)
             }
-            Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_right_click(x, y),
+            _ => self.inner.pointer_right_click(x, y),
         }
     }
 
@@ -95,7 +108,7 @@ impl UiDriver for Sabotage<'_> {
                 self.inner
                     .pointer_drag((from.0 + dx, from.1 + dy), (to.0 + dx, to.1 + dy))
             }
-            Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_drag(from, to),
+            _ => self.inner.pointer_drag(from, to),
         }
     }
 
@@ -106,7 +119,7 @@ impl UiDriver for Sabotage<'_> {
                 self.injected = true;
                 self.inner.pointer_scroll((at.0 + dx, at.1 + dy), notches)
             }
-            Fault::DropKeyboard | Fault::DropTypedText => self.inner.pointer_scroll(at, notches),
+            _ => self.inner.pointer_scroll(at, notches),
         }
     }
 

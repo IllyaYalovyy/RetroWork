@@ -11,7 +11,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -174,6 +174,7 @@ struct PendingJump {
     found: Found,
     refusal: String,
     source: Option<Arc<Answer>>,
+    focus_editor: bool,
 }
 
 /// The searches of the application and their latest results.
@@ -220,20 +221,33 @@ impl Navigation {
     /// read. When it has loaded already, the jump names its place at once, so
     /// that a place left in the same file is remembered. The caller has
     /// already withdrawn the previous jump.
-    fn open(&self, found: &Found, refusal: String, source: Option<Arc<Answer>>, shell: &mut Shell) {
+    fn open(
+        &self,
+        found: &Found,
+        refusal: String,
+        source: Option<Arc<Answer>>,
+        definition: bool,
+        shell: &mut Shell,
+    ) {
         if let Some(answer) = &source {
             shell.use_dependency_workspace(&found.file, &answer.root);
         }
-        let loaded = Loaded::find(shell, &found.file);
-        match (&found.seen, found.point(shell), loaded) {
-            (Seen::Open(..), Some(point), _) => {
+        let open = |shell: &mut Shell, point| {
+            if definition {
+                retrowork_editor::open_search_match(shell, &found.file, point);
+                shell.request_focus(FocusTarget::DocumentEditor);
+            } else {
                 retrowork_editor::open_source(shell, &found.file, point);
             }
+        };
+        let loaded = Loaded::find(shell, &found.file);
+        match (&found.seen, found.point(shell), loaded) {
+            (Seen::Open(..), Some(point), _) => open(shell, point),
             (Seen::Closed(_) | Seen::Normalized(_), _, Some(loaded))
                 if found.matches(&loaded.text) =>
             {
                 let point = found.point_in(&loaded.text);
-                retrowork_editor::open_source(shell, &found.file, point);
+                open(shell, point);
             }
             (Seen::Closed(_) | Seen::Normalized(_), _, Some(_)) => shell.set_status(refusal),
             _ => {
@@ -244,6 +258,7 @@ impl Navigation {
                     found: found.clone(),
                     refusal,
                     source,
+                    focus_editor: definition,
                 });
                 retrowork_editor::open_source_file(shell, &found.file);
             }
@@ -263,7 +278,7 @@ impl Navigation {
             return;
         }
         shell.use_dependency_workspace(&found.file, root);
-        self.open(found, refusal, None, shell);
+        self.open(found, refusal, None, false, shell);
     }
 
     /// Why this search cannot run now, for command availability.
@@ -283,7 +298,8 @@ impl Navigation {
         serial
     }
 
-    /// Starts a search from the cursor, or focuses the workspace symbol field.
+    /// Starts a search from the cursor or a supplied definition position.
+    /// Workspace symbol search focuses its own field.
     pub(crate) fn search(
         self: &Rc<Self>,
         query: Query,
@@ -311,11 +327,17 @@ impl Navigation {
         if self.workspace.take().is_some() {
             *self.results.borrow_mut() = Results::default();
         }
+        let point = match cx.args.filter(|_| query == Query::Definition) {
+            Some(args) => serde_json::from_value::<TextPoint>(args.clone())
+                .map_err(|error| CommandError::InvalidArguments(error.to_string()))?,
+            None => session.cursor(),
+        };
         let subject = match query {
             Query::Symbols => file_name(&session.path()),
-            _ => text::word_at(&session.text(), session.cursor()),
+            _ => text::word_at(&session.text(), point),
         };
-        self.ask(self.begin_search(), query, document, session, subject, cx)
+        self.begin_search();
+        self.ask(query, document, session, point, subject, cx)
     }
 
     /// Discards old matches as soon as the text changes. The search stays on
@@ -338,7 +360,7 @@ impl Navigation {
                 search.text.trim().to_owned(),
             )
         };
-        let serial = self.begin_search();
+        self.begin_search();
         let query = Query::WorkspaceSymbols;
         *self.results.borrow_mut() = Results {
             query: Some(query),
@@ -360,7 +382,7 @@ impl Navigation {
                 session.path() == path && self.servers.generation(document) == generation
             });
         let result = match session {
-            Some(session) => self.ask(serial, query, document, session, subject, cx),
+            Some(session) => self.ask(query, document, session, TextPoint::default(), subject, cx),
             None => Err(CommandError::failed(
                 "The source or language server changed. Run Go to Symbol in Workspace again.",
             )),
@@ -375,20 +397,21 @@ impl Navigation {
     /// open targets before the server can answer.
     fn ask(
         self: &Rc<Self>,
-        serial: u64,
         query: Query,
         document: DocumentId,
         session: DocumentSession,
+        point: TextPoint,
         subject: String,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
+        let serial = self.serial.get();
         self.servers.documents_changed(cx.shell);
         let origin = session.path();
         let encoding = self.servers.encoding(document);
         let position = if query == Query::WorkspaceSymbols {
             Position::default()
         } else {
-            text::position(&session.text(), session.cursor(), encoding)
+            text::position(&session.text(), point, encoding)
         };
         let params_subject = subject.clone();
         let status = format!("{}: asking about `{subject}`…", query.title());
@@ -568,16 +591,32 @@ impl Navigation {
             self.report(query, &RequestError::Outdated.to_string(), cx);
             return;
         }
-        let found = answer.found(places, looks, open);
+        let mut found = answer.found(places, looks, open);
+        if query == Query::Definition {
+            let mut destinations = HashSet::new();
+            found.retain(|item| destinations.insert((item.file.clone(), item.position)));
+        }
         if matches!(
             query,
             Query::Definition | Query::Declaration | Query::TypeDefinition | Query::Implementations
-        ) && found.len() == 1
-            && found[0].is_current(cx.shell)
+        ) && let [destination] = found.as_slice()
         {
-            self.cancel_jump();
-            self.open(&found[0], outdated(&found[0], query), None, cx.shell);
-            return;
+            let refusal = outdated(destination, query);
+            if destination.is_current(cx.shell) {
+                self.cancel_jump();
+                self.open(
+                    destination,
+                    refusal,
+                    None,
+                    query == Query::Definition,
+                    cx.shell,
+                );
+                return;
+            }
+            if query == Query::Definition {
+                cx.shell.set_status(refusal);
+                return;
+            }
         }
         let summary = query.summary(found.len(), &answer.subject);
         cx.shell.set_status(&summary);
@@ -972,6 +1011,7 @@ impl DocumentObserver for Navigation {
         let sequence = jump.sequence;
         let previous_reveal = jump.previous_reveal;
         let source = jump.source.clone();
+        let focus_editor = jump.focus_editor;
         // The observer cannot move the cursor. Recheck the pending jump,
         // its origin if tracked, and the target when the inbox delivers it.
         let posted = self.inbox.try_post(Box::new(move |cx| {
@@ -990,7 +1030,9 @@ impl DocumentObserver for Navigation {
                 cx.shell.set_status(outdated_search(source.query));
                 return;
             }
-            reveal(cx.shell, &loaded, &file, point, &refusal)
+            if reveal(cx.shell, &loaded, &file, point, &refusal) && focus_editor {
+                cx.shell.request_focus(FocusTarget::DocumentEditor);
+            }
         }));
         // A full inbox leaves the result waiting for a later turn.
         if posted.is_err() {
@@ -1165,12 +1207,16 @@ fn reveal(
     file: &Path,
     point: Option<TextPoint>,
     refusal: &str,
-) {
+) -> bool {
     match point {
         Some(point) if loaded.is_current(shell, file) => {
-            retrowork_editor::reveal_source(shell, file, point)
+            retrowork_editor::reveal_source(shell, file, point);
+            true
         }
-        _ => shell.set_status(refusal),
+        _ => {
+            shell.set_status(refusal);
+            false
+        }
     }
 }
 
@@ -1282,8 +1328,13 @@ impl ViewProvider for LocationsView {
         if !found.is_current(cx.shell) {
             return Err(CommandError::failed(outdated(&found, query)));
         }
-        self.0
-            .open(&found, outdated(&found, query), source, cx.shell);
+        self.0.open(
+            &found,
+            outdated(&found, query),
+            source,
+            query == Query::Definition,
+            cx.shell,
+        );
         Ok(())
     }
 }
@@ -1807,26 +1858,17 @@ mod tests {
         });
         platform.activate_document(id);
         controlled.release();
-        settle(&mut platform, "the definition is listed", |platform| {
-            rows(platform) == 1
-        });
+        settle(
+            &mut platform,
+            "the stale definition is refused",
+            |platform| {
+                platform.shell().status()
+                    == "This result does not reflect the current text of lib.rs; run Go to Definition again"
+            },
+        );
+        assert_eq!(rows(&platform), 0);
         assert_eq!(reveal(&platform), shown, "the cursor did not move");
         assert_eq!(platform.shell().active_document().unwrap().id, id);
-        match platform.view_content(&ViewId::literal(VIEW_LOCATIONS)) {
-            Some(ViewContent::Table(table)) => {
-                assert_eq!(table.rows[0].cells[2], "lib.rs:1 (outdated)");
-            }
-            other => panic!("not a table: {other:?}"),
-        }
-        let selected = platform.view_event(
-            &ViewTarget::View(ViewId::literal(VIEW_LOCATIONS)),
-            ViewEvent::RowSelect(0),
-        );
-        assert_eq!(
-            selected.unwrap_err().to_string(),
-            "This result does not reflect the current text of lib.rs; run Go to Definition again"
-        );
-        assert_eq!(reveal(&platform), shown);
     }
 
     #[test]

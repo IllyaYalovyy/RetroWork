@@ -859,6 +859,7 @@ fn launch_shared_app<'a>(
         scenarios::PROJECT_REFRESH
         | scenarios::RUST_SEMANTIC_HIGHLIGHTING
         | scenarios::RUST_SYMBOL_NAVIGATION
+        | scenarios::RUST_DEFINITION
         | scenarios::RUST_OUTLINE
         | scenarios::RUST_COMPLETION_IMPORT
         | scenarios::RUST_EXTRACT_FUNCTION
@@ -1078,6 +1079,17 @@ unsafe fn read_counter(item: *const CounterValue) -> i32 {
 "#,
             ),
             "seed Rust semantic highlighting fixture",
+        )?;
+    }
+    if scenario == scenarios::RUST_DEFINITION {
+        copy_dir(&setup.fixtures.join("workspace"), &workspace)?;
+        io(
+            scenarios::seed_definitions(&workspace),
+            "seed Rust definitions",
+        )?;
+        io(
+            fs::create_dir_all(directory.join("config")),
+            "create definition scenario config directory",
         )?;
     }
     if !matches!(
@@ -2765,6 +2777,11 @@ fn run_negative_controls(
             scenarios::RUST_SYMBOL_NAVIGATION,
         ),
         (
+            scenarios::DROPPED_DEFINITION_CONTROL,
+            Fault::DropControl,
+            scenarios::RUST_DEFINITION,
+        ),
+        (
             scenarios::DROPPED_EDIT_DISCLOSURE,
             Fault::DropPointer,
             scenarios::LANGUAGE_EDIT_PREVIEW,
@@ -2960,6 +2977,14 @@ fn run_negative_controls(
                 if scenario == scenarios::RUST_SYMBOL_NAVIGATION {
                     scenarios::prepare_rust_symbol_navigation(&mut Ui::new(&mut app))?;
                 }
+                let definition_pointer = if scenario == scenarios::RUST_DEFINITION {
+                    let mut ui = Ui::new(&mut app);
+                    scenarios::select_workspace_main(&mut ui)?;
+                    scenarios::wait_for_rust_symbol_navigation(&mut ui)?;
+                    Some(scenarios::prepare_definition_pointer(&mut ui)?)
+                } else {
+                    None
+                };
                 if scenario == scenarios::RUST_SEMANTIC_HIGHLIGHTING {
                     scenarios::open_semantic_settings(&mut Ui::new(&mut app))?;
                 }
@@ -3076,6 +3101,9 @@ fn run_negative_controls(
                         (scenarios::RUST_OUTLINE, _) => scenarios::show_outline_shortcut(&mut ui),
                         (scenarios::RUST_SYMBOL_NAVIGATION, _) => {
                             scenarios::navigate_rust_symbols(&mut ui)
+                        }
+                        (scenarios::RUST_DEFINITION, _) => {
+                            scenarios::follow_method_definition(&mut ui, definition_pointer.expect("definition pointer prepared"))
                         }
                         (scenarios::RUST_SEMANTIC_HIGHLIGHTING, _) => {
                             scenarios::disable_light_semantic_colors(&mut ui)
@@ -3225,6 +3253,9 @@ fn run_negative_controls(
                         }
                         "dropped-keyboard-searching-rust-symbols" => {
                             "trace has no `ui.activate key.ctrl-t`"
+                        }
+                        scenarios::DROPPED_DEFINITION_CONTROL => {
+                            "trace has no `ui.activate doc.definition-click`"
                         }
                         "dropped-keyboard-navigating-rust" => {
                             "timed out waiting for `doc.position`"

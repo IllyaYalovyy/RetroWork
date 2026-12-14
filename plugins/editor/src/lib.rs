@@ -170,7 +170,7 @@ pub fn open_source(shell: &mut Shell, path: &Path, point: TextPoint) {
     send(shell, path, ViewEvent::Jump(Some(point)));
 }
 
-/// Jumps to a search result and records the previous source location, even on the same line.
+/// Jumps to a resolved location and records the previous source location, even on the same line.
 pub fn open_search_match(shell: &mut Shell, path: &Path, point: TextPoint) {
     shell.set_status(format!("Source: {}:{point}", path.display()));
     send(

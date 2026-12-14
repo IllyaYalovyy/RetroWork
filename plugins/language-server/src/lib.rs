@@ -68,9 +68,9 @@ use files::FileWorker;
 use navigation::{LocationsView, Query};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, StatusAction, TableColumn,
-    TableModel, TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
-    core::MENU_TOOLS,
+    Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, SourceDefinition, StatusAction,
+    TableColumn, TableModel, TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewProvider, core::MENU_TOOLS,
 };
 use semver::Version;
 use serde_json::Value;
@@ -413,6 +413,9 @@ fn activate_navigation(
     cx: &mut ActivationContext<'_>,
     navigation: Rc<Navigation>,
 ) -> Result<(), ActivationError> {
+    cx.provide(Rc::new(SourceDefinition(CommandId::literal(
+        COMMAND_DEFINITION,
+    ))))?;
     cx.view(
         ViewId::literal(VIEW_LOCATIONS),
         "Navigation",

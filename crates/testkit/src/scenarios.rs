@@ -16,6 +16,7 @@ use crate::driver::{FileChange, Outcome, Ui};
 mod cargo_actions;
 mod coverage;
 mod debug;
+mod definition;
 mod dependencies;
 mod dependency_changes;
 mod everyday;
@@ -31,6 +32,10 @@ pub use coverage::{DROPPED_COVERAGE, TEST_COVERAGE, choose_coverage, prepare_cov
 pub use debug::{
     attach_selected_process, click_debug_caller, prepare_attach_process, prepare_debug,
     prepare_debug_frame, toggle_debug_breakpoint,
+};
+pub use definition::{
+    DROPPED_DEFINITION_CONTROL, RUST_DEFINITION, exercise as exercise_definitions,
+    follow_method_definition, prepare_definition_pointer, seed_definitions,
 };
 pub use dependencies::{
     CARGO_DEPENDENCIES, DROPPED_DEPENDENCIES, expand_dependencies, open_dependencies,
@@ -472,6 +477,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "rust-analyzer-diagnostics-and-navigation",
         proves: "rust-analyzer errors are underlined and listed in Problems, and definitions, references and symbols open the right file and place by keyboard, menu and pointer; Alt+Left and Alt+Right return from a definition and a listed result; outdated results are refused",
         run: rust_analyzer_diagnostics_and_navigation,
+        native_only: true,
+    },
+    Scenario {
+        name: RUST_DEFINITION,
+        proves: "F12 resolves a shadowed binding at the caret and Ctrl+Click follows a receiver method under the pointer into a different crate, with editor focus, a modifier underline, and Back and Forward",
+        run: definition::run,
         native_only: true,
     },
     Scenario {

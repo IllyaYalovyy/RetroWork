@@ -315,6 +315,21 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "rust-navigation",
     },
     Subject {
+        scenario: crate::scenarios::RUST_DEFINITION,
+        control: crate::scenarios::DROPPED_DEFINITION_CONTROL,
+        checkpoints: &[
+            "plain-selection",
+            "shadowed-binding",
+            "definition-affordance",
+            "method-definition",
+            "definition-back",
+            "definition-forward",
+            "definition-unavailable",
+            "definition-rebound",
+        ],
+        prefix: "rust-definition",
+    },
+    Subject {
         scenario: crate::scenarios::RUST_SEMANTIC_HIGHLIGHTING,
         control: crate::scenarios::DROPPED_SEMANTIC_SETTING,
         checkpoints: &[
@@ -862,29 +877,10 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[
-    Review {
-        scenario: crate::scenarios::RUST_COMPLETION_IMPORT,
-        checkpoints: &[],
-    },
-    Review {
-        scenario: "rust-analyzer-assistance",
-        checkpoints: &[
-            "typing-asks-nothing",
-            "completions-listed",
-            "completion-over-selection",
-            "completion-applied",
-        ],
-    },
-    Review {
-        scenario: crate::scenarios::RUST_STATUS,
-        checkpoints: &["unrelated-check-held", "completion-unsaved"],
-    },
-    Review {
-        scenario: crate::scenarios::EVERYDAY_RUST,
-        checkpoints: &["import-completed"],
-    },
-];
+pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
+    scenario: crate::scenarios::RUST_DEFINITION,
+    checkpoints: &[],
+}];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

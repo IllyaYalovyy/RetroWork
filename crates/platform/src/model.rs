@@ -72,7 +72,9 @@ impl Severity {
 
 /// A place in a text. The line and the column count from 1; the column
 /// counts characters, not bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct TextPoint {
     pub line: usize,
     pub column: usize,

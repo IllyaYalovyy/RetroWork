@@ -28,6 +28,12 @@ pub trait UiDriver {
     /// Trace events newer than sequence number `after`.
     fn trace_since(&mut self, after: u64) -> Outcome<Vec<TraceEvent>>;
 
+    /// Moves the pointer without pressing a button.
+    fn pointer_move(&mut self, at: (f32, f32)) -> Outcome;
+
+    /// Presses or releases the Control modifier.
+    fn control_key(&mut self, held: bool) -> Outcome;
+
     /// Presses and releases the left button `count` times at a position in
     /// window-relative logical pixels.
     fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome;
@@ -278,6 +284,18 @@ impl<'a> Ui<'a> {
     /// Clicks a window position directly, for negative controls.
     pub fn click_at(&mut self, x: f32, y: f32) -> Outcome {
         self.driver.pointer_click(x, y, 1)
+    }
+
+    /// Moves the pointer with Control held for an interaction, then releases it.
+    pub fn with_control(
+        &mut self,
+        at: (f32, f32),
+        interact: impl FnOnce(&mut Self) -> Outcome,
+    ) -> Outcome {
+        self.driver.control_key(true)?;
+        let result = self.driver.pointer_move(at).and_then(|()| interact(self));
+        let release = self.driver.control_key(false);
+        result.and(release)
     }
 
     /// Drags from one window position to another, for edges that are not

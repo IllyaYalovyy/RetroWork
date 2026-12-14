@@ -78,7 +78,9 @@ pub mod workspace_edit;
 mod workspace_recovery;
 
 pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
-pub use command::{Choice, CommandContext, CommandDefinition, CommandError, CommandSpec};
+pub use command::{
+    Choice, CommandContext, CommandDefinition, CommandError, CommandSpec, SourceDefinition,
+};
 pub use contribution::{
     ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,

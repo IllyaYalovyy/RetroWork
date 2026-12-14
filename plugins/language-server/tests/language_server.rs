@@ -2878,16 +2878,28 @@ fn go_to_definition_opens_the_place_in_another_project() {
     );
     assert_eq!(servers(&platform).servers()[1].root, other);
 
-    // A definition in the open document moves its cursor in place.
+    // An explicit position asks about the pointer while leaving the cursor alone.
+    // Duplicate places still name a single definition.
+    let local = json!({ "uri": project.uri("main.fake"), "range": range(0, 1) });
     let answers = json!({
-        "textDocument/definition": { "uri": project.uri("main.fake"), "range": range(0, 1) },
+        "textDocument/definition": [local, local],
     });
     answering(&project, &answers);
     open(&mut platform, &project.file("main.fake"));
-    platform.execute(&definition, None).unwrap();
+    platform
+        .execute(&definition, Some(&json!({ "line": 1, "column": 8 })))
+        .unwrap();
+    assert_eq!(
+        session(&platform, id).unwrap().cursor(),
+        TextPoint::new(1, 14)
+    );
     settle(&mut platform, "the origin is revealed", |platform| {
         revealed(platform, id) == Some(TextPoint::new(1, 2))
     });
+    assert_eq!(
+        project.received_of("textDocument/definition")[1]["params"]["position"],
+        json!({ "line": 0, "character": 8 })
+    );
     assert_eq!(platform.shell().documents().len(), 2);
     assert_eq!(platform.shell().active_document().unwrap().id, id);
 
@@ -2905,11 +2917,25 @@ fn go_to_definition_opens_the_place_in_another_project() {
     });
     assert_eq!(locations(&platform).summary, "2 definitions of `greet`");
     assert_eq!(platform.shell().status(), "2 definitions of `greet`");
+    assert_eq!(
+        platform
+            .shell()
+            .active_view(retrowork_platform::ViewLocation::Bottom),
+        Some(&ViewId::literal(VIEW_LOCATIONS)),
+    );
+    select_location(&mut platform, 1).unwrap();
+    assert_eq!(platform.shell().active_document().unwrap().id, target);
+    assert_eq!(revealed(&platform, target), Some(TextPoint::new(2, 1)));
+
+    open(&mut platform, &project.file("main.fake"));
     answering(&project, &json!({}));
+    let output = platform.shell().output().lines().len();
     platform.execute(&definition, None).unwrap();
     settle(&mut platform, "nothing is found", |platform| {
         platform.shell().status() == "No definitions of `greet` found"
     });
+    assert_eq!(platform.shell().output().lines().len(), output);
+    assert!(locations(&platform).rows.is_empty());
 }
 
 #[test]
@@ -6129,7 +6155,12 @@ fn interactive_timeout_cancels_and_restart_accepts_only_the_new_process_answer()
 
     // A second search withdraws the first. The fake replies to the explicit
     // cancellation, with a location that would open a different document.
-    execute(&mut platform, COMMAND_DEFINITION);
+    platform
+        .execute(
+            &CommandId::literal(COMMAND_DEFINITION),
+            Some(&json!({"line": 1, "column": 4})),
+        )
+        .unwrap();
     settle_log(&mut platform, &project, "the first held request", |log| {
         log.iter()
             .any(|message| message["method"] == "textDocument/definition")
@@ -6171,6 +6202,14 @@ fn interactive_timeout_cancels_and_restart_accepts_only_the_new_process_answer()
         },
     );
     let definitions = project.received_of("textDocument/definition");
+    assert_eq!(
+        definitions[0]["params"]["position"],
+        json!({"line": 0, "character": 3})
+    );
+    assert_eq!(
+        definitions[1]["params"]["position"],
+        json!({"line": 0, "character": 0})
+    );
     let cancelled = project.received_of("$/cancelRequest");
     assert_eq!(cancelled[0]["params"]["id"], definitions[0]["id"]);
     assert_eq!(cancelled[1]["params"]["id"], definitions[1]["id"]);

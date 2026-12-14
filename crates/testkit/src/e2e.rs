@@ -1568,6 +1568,41 @@ impl UiDriver for App<'_> {
         }
     }
 
+    fn pointer_move(&mut self, (x, y): (f32, f32)) -> Outcome {
+        match self.input {
+            InputBackend::Injected => self
+                .automation
+                .request(&Request::Inject {
+                    event: InjectedInput::Move { x, y },
+                })
+                .map(drop),
+            InputBackend::XTest => {
+                let (x, y) = self.device(x, y);
+                self.server.fake(MOTION_NOTIFY_EVENT, 0, x, y)
+            }
+        }
+    }
+
+    fn control_key(&mut self, held: bool) -> Outcome {
+        match self.input {
+            InputBackend::Injected => self
+                .automation
+                .request(&Request::Inject {
+                    event: InjectedInput::Control { held },
+                })
+                .map(drop),
+            InputBackend::XTest => {
+                let (code, _) = self.server.keymap.lookup(KEYSYM_CONTROL)?;
+                let event = if held {
+                    KEY_PRESS_EVENT
+                } else {
+                    KEY_RELEASE_EVENT
+                };
+                self.server.fake(event, code, 0, 0)
+            }
+        }
+    }
+
     fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome {
         match self.input {
             InputBackend::Injected => self

@@ -34,8 +34,8 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     AnyWindowHandle, App, Context, Entity, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
-    Window, point, px,
+    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ScrollDelta, ScrollEvent, Window, point, px,
 };
 use retrowork_platform::TraceEvent;
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,10 @@ pub enum Request {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum InjectedInput {
+    /// Moves the pointer while preserving the current modifiers.
+    Move { x: f32, y: f32 },
+    /// Presses or releases Control.
+    Control { held: bool },
     /// Move, press and release the left button at a window position.
     Click { x: f32, y: f32, count: usize },
     /// Move, press and release the right button at a window position.
@@ -285,7 +289,7 @@ fn click(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let modifiers = Modifiers::default();
+    let modifiers = window.modifiers();
     window.dispatch_event(
         MouseMoveEvent {
             position,
@@ -323,6 +327,30 @@ fn click(
 /// Feeds `event` into the window's normal event dispatch.
 fn inject(event: InjectedInput, window: &mut Window, cx: &mut App) -> Result<(), String> {
     match event {
+        InjectedInput::Move { x, y } => {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(x), px(y)),
+                    pressed_button: None,
+                    modifiers: window.modifiers(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+        InjectedInput::Control { held } => {
+            window.dispatch_event(
+                ModifiersChangedEvent {
+                    modifiers: Modifiers {
+                        control: held,
+                        ..window.modifiers()
+                    },
+                    capslock: window.capslock(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
         InjectedInput::Click { x, y, count } => {
             click(MouseButton::Left, point(px(x), px(y)), count, window, cx)
         }
