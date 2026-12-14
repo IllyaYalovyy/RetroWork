@@ -8056,6 +8056,7 @@ dependencies = [
  "ignore",
  "lsp-server",
  "lsp-types",
+ "nucleo",
  "retrowork-editor",
  "retrowork-platform",
  "retrowork-projects",

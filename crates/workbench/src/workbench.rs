@@ -6,6 +6,7 @@
 //! [`ViewEvent`], and the next frame draws whatever the platform then reports.
 
 mod comparison;
+mod completion;
 mod confirm;
 mod context_menu;
 mod dialog_view;
@@ -273,11 +274,12 @@ impl Workbench {
         let this = cx.weak_entity();
         let keystrokes = cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle() == own_window {
-                let _ = this.update(cx, |this, _| {
+                let _ = this.update(cx, |this, cx| {
                     this.platform
                         .shell_mut()
                         .trace_mut()
                         .record("ui.key_down", chord_text(&event.keystroke));
+                    this.source_choice_key(&event.keystroke, window, cx);
                 });
             }
         });
@@ -662,6 +664,7 @@ impl Workbench {
             cx.notify();
             return;
         }
+        self.refresh_source_choices();
         self.dismiss_stale_context_menu(window, cx);
         if self.platform.shell().quit_requested() {
             // Only the user's own repeated request ends a wait under way.

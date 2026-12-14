@@ -352,6 +352,7 @@ pub const SUBJECTS: &[Subject] = &[
             "code-action-applied",
             "typing-asks-nothing",
             "completions-listed",
+            "completion-over-selection",
             "completion-applied",
             "final",
         ],
@@ -361,9 +362,12 @@ pub const SUBJECTS: &[Subject] = &[
         scenario: crate::scenarios::RUST_COMPLETION_IMPORT,
         control: crate::scenarios::DROPPED_COMPLETION_PICK,
         checkpoints: &[
+            "unsaved-dependency",
             "import-offered",
             "list-dismissed",
+            "keyboard-import-applied",
             "import-applied",
+            "import-source",
             "import-undone",
             "final",
         ],
@@ -837,6 +841,7 @@ pub const SUBJECTS: &[Subject] = &[
             "configuration-changed",
             "clean-build-output",
             "automatic-check-result",
+            "unrelated-check-held",
             "completion-unsaved",
             "external-reload-stale",
             "final",
@@ -859,12 +864,25 @@ pub struct Review<'a> {
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[
     Review {
-        scenario: crate::scenarios::RUST_STATUS,
+        scenario: crate::scenarios::RUST_COMPLETION_IMPORT,
         checkpoints: &[],
     },
     Review {
-        scenario: crate::scenarios::GIT_REVIEW,
-        checkpoints: &["dock-tab-navigation"],
+        scenario: "rust-analyzer-assistance",
+        checkpoints: &[
+            "typing-asks-nothing",
+            "completions-listed",
+            "completion-over-selection",
+            "completion-applied",
+        ],
+    },
+    Review {
+        scenario: crate::scenarios::RUST_STATUS,
+        checkpoints: &["unrelated-check-held", "completion-unsaved"],
+    },
+    Review {
+        scenario: crate::scenarios::EVERYDAY_RUST,
+        checkpoints: &["import-completed"],
     },
 ];
 
@@ -1747,7 +1765,10 @@ mod tests {
         let files = collect(
             &directory.path().join("e2e"),
             &directory.path().join("summary.txt"),
-            UNDER_REVIEW,
+            &[Review {
+                scenario: crate::scenarios::GIT_REVIEW,
+                checkpoints: &["dock-tab-navigation"],
+            }],
         )
         .unwrap();
         let mut git: Vec<_> = files

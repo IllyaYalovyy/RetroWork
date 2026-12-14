@@ -2694,6 +2694,40 @@ fn rust_analyzer_assistance_works_through_the_controls(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let (mut driver, _) = rust_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::prepare_rust_assistance(&mut ui).unwrap();
+    scenarios::complete_by_context_menu(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn completion_import_uses_the_source_list_and_detects_a_dropped_click(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let fixture = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/projects/workspace"
+    ));
+    copy_dir(fixture, &root.join("fixtures/workspace"));
+    let mut driver = Headless::launch(cx, rust_modules().build());
+    driver.files = Some(root);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::open_project(&mut ui, "workspace", "workspace").unwrap();
+    scenarios::rust_completion_import(&mut ui).unwrap();
+    scenarios::prepare_rust_completion_import(&mut ui).unwrap();
+    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(200));
+    expect_failure(
+        scenarios::accept_rust_completion_import(&mut Ui::new(&mut broken)),
+        "`status.message`",
+    );
+}
+
+#[gpui::test]
 fn project_replacement_preview_operates_the_checklist_and_diff(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();

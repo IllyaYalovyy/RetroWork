@@ -93,7 +93,7 @@ average and the workload parameters.
 | `project_open_to_tree` | XTEST Enter in the project field until a prepared frame shows all 40 packages |
 | `task_output_100k_lines` | the task runner streaming 100,000 lines through the Cargo provider's interpretation, no window |
 | `rust_typing_indexing`, `rust_typing_warm` | XTEST `w` until the Rust editor reports the exact changed source line and caret column |
-| `rust_completion_indexing`, `rust_completion_warm` | XTEST Ctrl+Space until the selected Assistance view reports a visible `retrowork_perf_answer` candidate from a sibling crate |
+| `rust_completion_indexing`, `rust_completion_warm` | XTEST Ctrl+Space until the caret list shows the exact `retrowork_perf_answer` candidate at the original probe source and caret |
 
 **What the window timings mean.** Each starts when the X input is sent and
 ends when the automation socket, polled every millisecond, reports the

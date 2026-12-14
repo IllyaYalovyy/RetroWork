@@ -15,14 +15,14 @@ use retrowork_testkit::{
     driver::{Outcome, UiDriver},
     e2e::{App, Setup, USER_SETTINGS, XServer},
     perf::{Samples, Unit},
-    scenarios::{ASSISTANCE_TAB, PROBLEMS_TAB},
+    scenarios::{COMPLETION_ROW, SOURCE_CHOICES},
 };
 use retrowork_workbench::semantics::UiSnapshot;
 use serde_json::{Value, json};
 
 use super::{
-    GIVE_UP, LARGE_WORKSPACE_UNITS, center, generate_workspace, io, record, selected, settle,
-    settle_frame, timed_frame,
+    GIVE_UP, LARGE_WORKSPACE_UNITS, center, generate_workspace, io, record, settle, settle_frame,
+    timed_frame,
 };
 
 const WORKSPACE: &str = "editor";
@@ -70,14 +70,16 @@ impl Action {
             Self::Type => source_at(snapshot, TYPED_LINE, TYPED_POSITION),
             Self::Complete => {
                 source_at(snapshot, SOURCE_LINE, POSITION)
-                    && selected(ASSISTANCE_TAB)(snapshot)
                     && snapshot
-                        .with_prefix("view.language-server.assist.node.")
-                        .iter()
-                        .any(|node| {
-                            node.visible.is_some()
-                                && node.label.split([' ', '(']).next() == Some(ANSWER)
-                        })
+                        .find("doc.caret")
+                        .is_some_and(|node| node.visible.is_some())
+                    && snapshot
+                        .find(SOURCE_CHOICES)
+                        .is_some_and(|node| node.visible.is_some())
+                    && snapshot.with_prefix(COMPLETION_ROW).iter().any(|node| {
+                        node.visible.is_some()
+                            && node.label.split([' ', '(']).next() == Some(ANSWER)
+                    })
             }
         }
     }
@@ -179,7 +181,7 @@ fn input_ready(snapshot: &UiSnapshot) -> bool {
     source_at(snapshot, SOURCE_LINE, POSITION)
         && snapshot.window_active
         && snapshot.find("doc.source").is_some_and(|node| node.focused)
-        && !selected(ASSISTANCE_TAB)(snapshot)
+        && snapshot.find(SOURCE_CHOICES).is_none()
 }
 
 fn click(app: &mut App<'_>, id: &str) -> Outcome {
@@ -189,7 +191,7 @@ fn click(app: &mut App<'_>, id: &str) -> Outcome {
 
 /// Hides any previous completion and returns the caret to the probe prefix.
 fn prepare(app: &mut App<'_>) -> Outcome {
-    click(app, PROBLEMS_TAB)?;
+    app.key("escape")?;
     click(app, "doc.source")?;
     app.key("ctrl-home")?;
     app.key("end")?;
@@ -606,11 +608,9 @@ mod tests {
             nodes: vec![
                 node("doc.source", TYPED_LINE),
                 node("doc.position", "Modified · Ln 1, Col 52 · Rust · Spaces: 4"),
-                node(ASSISTANCE_TAB, "Assistance"),
-                node(
-                    "view.language-server.assist.node.choice:0",
-                    "retrowork_perf_answer()",
-                ),
+                node("doc.caret", "Caret"),
+                node(SOURCE_CHOICES, "Completion"),
+                node(&format!("{COMPLETION_ROW}0"), "retrowork_perf_answer()"),
             ],
             marker: None,
             errors: vec![],
@@ -623,14 +623,22 @@ mod tests {
 
         snapshot.nodes[0].label = SOURCE_LINE.into();
         snapshot.nodes[1].label = "Saved · Ln 1, Col 52 · Rust · Spaces: 4".into();
-        assert!(!Action::Complete.answered(&snapshot));
-        snapshot.nodes[2].selected = true;
+        snapshot.nodes[0].focused = true;
+        assert!(!input_ready(&snapshot));
         snapshot.nodes[3].visible = None;
         assert!(!Action::Complete.answered(&snapshot));
         snapshot.nodes[3].visible = Some(bounds);
-        assert!(Action::Complete.answered(&snapshot));
-        snapshot.nodes[3].label = "retrowork_perf_answer_other()".into();
+        snapshot.nodes[4].visible = None;
         assert!(!Action::Complete.answered(&snapshot));
+        snapshot.nodes[4].visible = Some(bounds);
+        assert!(Action::Complete.answered(&snapshot));
+        snapshot.nodes[2].visible = None;
+        assert!(!Action::Complete.answered(&snapshot));
+        snapshot.nodes[2].visible = Some(bounds);
+        snapshot.nodes[4].label = "retrowork_perf_answer_other()".into();
+        assert!(!Action::Complete.answered(&snapshot));
+        snapshot.nodes.truncate(3);
+        assert!(input_ready(&snapshot));
     }
 
     #[test]

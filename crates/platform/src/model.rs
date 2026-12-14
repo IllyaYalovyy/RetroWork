@@ -8,12 +8,13 @@
 //! Row and line collections are reference counted: a provider builds them when
 //! its data changes and hands out cheap clones on every frame.
 
-use std::{rc::Rc, sync::Arc};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 use serde_json::Value;
 
 use crate::{
     command::{CommandContext, CommandError},
+    document_session::DocumentSession,
     shell::Shell,
 };
 
@@ -402,6 +403,58 @@ pub enum ViewContent {
     Text(TextModel),
     Source(SourceModel),
     Properties(PropertyModel),
+}
+
+/// Transient choices anchored to the caret of a source editor.
+#[derive(Debug)]
+pub struct SourceChoices {
+    /// View that handles interaction with the choices.
+    pub owner: crate::ViewId,
+    /// Document whose editor owns the list.
+    pub document: crate::DocumentId,
+    /// Text revision for which the choices are current.
+    pub revision: u64,
+    /// Caret position for which the choices are current.
+    pub point: TextPoint,
+    /// Nonempty selection at that caret, in UTF-8 bytes.
+    pub selection: Option<Range<usize>>,
+    /// Identifies the row contents so a click from an older frame is ignored.
+    pub presentation: u64,
+    /// Labels in display order. Empty while waiting for a reply.
+    pub rows: Vec<String>,
+    /// Index of the selected row, if any.
+    pub selected: Option<usize>,
+    /// Acceptance is waiting for edits from the provider.
+    pub applying: bool,
+}
+
+impl SourceChoices {
+    /// Whether these choices still belong to the given document and editor state.
+    pub fn matches_session(&self, document: crate::DocumentId, session: &DocumentSession) -> bool {
+        self.document == document
+            && self.revision == session.revision()
+            && self.point == session.cursor()
+            && self.selection == session.selection().filter(|range| !range.is_empty())
+    }
+}
+
+/// Input dispatched to the owner of the source choices.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceChoiceEvent {
+    /// The active document, text, caret or selection changed.
+    Refresh,
+    /// Move the selection down (`true`) or up (`false`).
+    Move(bool),
+    /// Accept a row from the given presentation.
+    Accept { presentation: u64, row: usize },
+    /// Close the choices and invalidate any pending answer.
+    Dismiss,
+}
+
+impl From<SourceChoiceEvent> for ViewEvent {
+    fn from(event: SourceChoiceEvent) -> Self {
+        Self::Native(crate::NativeValue::new(event))
+    }
 }
 
 /// A user interaction with a view, reported by the workbench.

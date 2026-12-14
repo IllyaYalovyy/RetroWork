@@ -19,7 +19,7 @@ use crate::{
     id::{CommandId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
     line_edit::LineCommand,
-    model::{TextLine, TextPoint, Tone, ViewEvent, ViewProvider},
+    model::{SourceChoices, TextLine, TextPoint, Tone, ViewEvent, ViewProvider},
 };
 
 pub(crate) const DETACHED_RESOURCE_PREFIX: &str = "retrowork:detached:";
@@ -356,6 +356,7 @@ pub struct Shell {
     documents: Vec<Document>,
     active_document: Option<usize>,
     comparison: Option<(DocumentId, crate::ComparisonModel)>,
+    source_choices: Option<SourceChoices>,
     active_views: BTreeMap<ViewLocation, ViewId>,
     view_contexts: BTreeMap<ViewLocation, NativeValue>,
     dock_display_revisions: BTreeMap<ViewLocation, u64>,
@@ -398,6 +399,7 @@ impl Default for Shell {
             documents: Vec::new(),
             active_document: None,
             comparison: None,
+            source_choices: None,
             active_views: BTreeMap::new(),
             view_contexts: BTreeMap::new(),
             dock_display_revisions: BTreeMap::new(),
@@ -1332,6 +1334,21 @@ impl Shell {
     /// Returns and clears the pending line command. Called by the front end.
     pub fn take_line_command(&mut self) -> Option<LineCommand> {
         self.line_command.take()
+    }
+
+    /// The list currently attached to a source editor, including pending replies.
+    pub fn source_choices(&self) -> Option<&SourceChoices> {
+        self.source_choices.as_ref()
+    }
+
+    /// Removes the current list so its owner can update it without copying rows.
+    pub fn take_source_choices(&mut self) -> Option<SourceChoices> {
+        self.source_choices.take()
+    }
+
+    /// Replaces or closes the transient list at the source caret.
+    pub fn set_source_choices(&mut self, choices: Option<SourceChoices>) {
+        self.source_choices = choices;
     }
 
     /// Records where the editor of `document` has its cursor, for commands

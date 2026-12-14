@@ -169,6 +169,21 @@ impl Workbench {
                             })
                             .collect();
                         let _ = this.platform.source_edits(id, &edits);
+                        if this
+                            .platform
+                            .shell()
+                            .source_choices()
+                            .is_some_and(|list| list.document == id)
+                            && let Some(editor) = this.source_editors.get(&id)
+                        {
+                            let state = editor.input.read(cx);
+                            report_selection(
+                                &mut this.platform,
+                                id,
+                                state,
+                                text_point_at(state.text(), state.cursor()),
+                            );
+                        }
                         this.after_change(window, cx);
                     }
                 },
@@ -200,6 +215,23 @@ impl Workbench {
                         state,
                         text_point_at(state.text(), state.cursor()),
                     );
+                    // A native edit may notify its new caret before the edit
+                    // batch reaches the session. Refresh from the edit handler
+                    // once the caret and session describe the same text.
+                    if this
+                        .platform
+                        .shell()
+                        .source_choices()
+                        .is_some_and(|list| list.document == id)
+                        && this
+                            .platform
+                            .shell()
+                            .document(id)
+                            .and_then(|document| document.provider.analysis_session())
+                            .is_some_and(|session| session.text() == *state.text())
+                    {
+                        this.refresh_source_choices();
+                    }
                     cx.notify();
                 }
                 if let Some(editor) = this.source_editors.get_mut(&id)

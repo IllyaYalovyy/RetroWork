@@ -54,7 +54,11 @@ pub fn seed_verification(directory: &Path) -> Outcome {
         &compiler,
         r#"#!/bin/sh
 case " $* " in
-    *" --crate-name verify_"*) while [ -f ".hold-${VERIFY_COMMAND}" ]; do sleep .05; done ;;
+    *" --crate-name verify_"*)
+        if [ -f ".hold-${VERIFY_COMMAND}" ]; then
+            printf "in compiler" > ".entered-${VERIFY_COMMAND}"
+            while [ -f ".hold-${VERIFY_COMMAND}" ]; do sleep .05; done
+        fi ;;
 esac
 exec "$@"
 "#,
@@ -382,20 +386,42 @@ pub fn finish_status(ui: &mut Ui<'_>) -> Outcome {
     ui.click("doc.source")?;
     ui.expect_focused("doc.source")?;
     close_bottom(ui)?;
+    ui.double_click("view.projects.tree.node.p1/target:verify-alpha:bin:verify-alpha")?;
+    ui.expect_text(WORKSPACE, "Workspace: verify-alpha")?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.build-configuration.Release")?;
+    ui.change_file(&format!("{FIRST}/.hold-check"), FileChange::Write(""))?;
+    ui.change_file(&format!("{FIRST}/.entered-check"), FileChange::Write(""))?;
+    let checking = ui.trace_mark()?;
+    ui.click(CHECK)?;
+    ui.expect_trace(
+        checking,
+        &[("ui.activate", CHECK), ("task.started", "check")],
+    )?;
+    ui.expect_text_contains(CARGO, "Checking")?;
+    ui.expect_file(&format!("{FIRST}/.entered-check"), "in compiler")?;
+    ui.checkpoint("unrelated-check-held")?;
+    ui.double_click("view.projects.tree.node.p2/target:verify-beta:bin:verify-beta")?;
+    ui.expect_text(WORKSPACE, "Workspace: verify-beta")?;
+    close_bottom(ui)?;
     let mark = ui.trace_mark()?;
     let prefix = "fn verify_completion() {} fn main() { verify_com";
     replace_source_text(ui, &format!("{prefix}(); }}"))?;
     super::place_cursor(ui, 1, prefix.len() + 1)?;
     let matches = |label: &str| label.starts_with("verify_completion");
     super::reveal_import_completion(ui, matches)?;
-    let completion = super::assistance_row(ui, matches)?;
-    ui.double_click(&completion)?;
+    ui.expect_selected(&format!("{}0", super::COMPLETION_ROW), true)?;
+    ui.press("enter")?;
+    ui.expect_trace(mark, &[("ui.key_down", "enter")])?;
     ui.expect_text_contains("doc.source", "fn main() { verify_completion()")?;
     ui.expect_text("doc.save-state", "Modified")?;
     ui.expect_text_contains(CARGO, "unsaved changes")?;
     ui.expect_file(SECOND_SOURCE, CLEAN)?;
     ui.expect_no_trace(mark, "rust.check.started")?;
+    ui.expect_no_trace(checking, "task.finished")?;
     ui.checkpoint("completion-unsaved")?;
+    ui.change_file(&format!("{FIRST}/.hold-check"), FileChange::Remove)?;
+    ui.expect_trace(checking, &[("task.finished", "Check bin verify-alpha")])?;
     ui.click("doc.source")?;
     ui.press("ctrl-s")?;
     ui.expect_text("doc.save-state", "Saved")?;

@@ -137,7 +137,7 @@ pub const COMMAND_REFERENCES: &str = "language-server.references";
 pub const COMMAND_SYMBOLS: &str = "language-server.symbols";
 
 /// Id of the Assistance view in the bottom dock, which shows documentation,
-/// signature help, completions and code actions, and takes the new name for
+/// signature help and code actions, and takes the new name for
 /// a rename.
 pub const VIEW_ASSIST: &str = "language-server.assist";
 

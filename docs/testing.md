@@ -267,12 +267,19 @@ presses Enter, expects both open files renamed, and takes the rename back in
 both with Code > Undo Language Edit. It lists the code actions for `main` with
 Alt+Enter and from the menu, double-clicks Generate a documentation template
 and undoes it with one Ctrl+Z. It then types half a name and checks that no
-command ran and no result was shown, lists completions with Ctrl+Space and from
-the menu, checks the text is unchanged, double-clicks `greeting`, types `(`
-and sees it land right after the inserted name, and undoes both. Checkpoints keep a screenshot, the semantic snapshot and the
-trace. With dropped keyboard input the headless run must fail at the first
-cursor check, and the native `dropped-keyboard-assisting-rust` control must be
-detected.
+command ran and no result was shown. It opens the caret list with Ctrl+Space,
+types and backspaces with the list open, then opens it from the Code menu.
+It clicks `greeting`, types `(` at the insertion caret, and undoes both edits.
+The dropped-keyboard control must fail at the first caret check on both drivers.
+
+The `rust-completion-import` scenario adds two types to the dependency's
+open buffer and verifies the file on disk is unchanged. It checks dismissal
+by Escape and outside click, arrow selection, Tab, one-click acceptance of a
+different row, caret placement and one undo per insertion and import. A dropped
+pointer control must leave the source unchanged. In `rust-and-cargo-status`,
+Enter accepts an unsaved-buffer suggestion while the other workspace's Cargo
+check is held inside its compiler wrapper. Native checkpoints retain the
+screenshots, semantic snapshots and event traces.
 
 ## Projects in UI tests
 

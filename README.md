@@ -68,7 +68,7 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    configuration. Cargo resolves the members and targets.
 2. Use **Ctrl+P** to find a source file by name or path. Press **F12** on a
    symbol to open its definition, including in another workspace crate.
-   Use **Ctrl+Space** for completion and double-click the desired suggestion.
+   Use **Ctrl+Space** for completion and click the desired suggestion once.
    To extract a function, select its source before requesting a code action.
    Use **F2** to preview and apply a symbol rename across files. **Code >
    Undo Language Edit** restores the preceding multi-file edit while the
@@ -701,11 +701,14 @@ gives session persistence up to ten minutes. Choosing Exit again skips the wait.
 Problems reports an incomplete result if Cargo exceeds the record size or
 diagnostic count limit.
 
-Language help appears only when you ask for it from the Code menu. Complete
-(`Ctrl+Space`), Signature Help (`Ctrl+Shift+Space`), Show Documentation
-(`Ctrl+Alt+D`) and Code Actions (`Alt+Enter`) show their answers in the
-*Assistance* view; nothing pops up while you type and nothing is inserted
-until you double-click a completion or code action. Rename Symbol (`F2`) asks
+**Complete** (`Ctrl+Space`) opens a list at the caret using the current open
+buffers. Type or press Backspace to refine it. Use the arrow keys to select
+a choice, then press Enter or Tab to accept it, or click a choice once.
+Escape or a click outside closes the list. One editor undo removes the
+insertion and any import it added. Signature Help (`Ctrl+Shift+Space`),
+Show Documentation (`Ctrl+Alt+D`) and Code Actions (`Alt+Enter`) show their
+answers in the *Assistance* view. Double-click a code action to apply it.
+Rename Symbol (`F2`) asks
 for the new name in that view. Edits to several files or any closed file show
 a line-by-line preview in *Assistance*. **Apply** makes the changes and
 **Cancel** discards the preview. Open files change in their editors and still

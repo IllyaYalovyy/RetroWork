@@ -7,6 +7,8 @@
 //! Edits to multiple files or closed files require confirmation. Undo Language
 //! Edit takes the last applied change back across every affected file.
 
+mod completion;
+
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -19,19 +21,18 @@ use std::{
 };
 
 use lsp_types::{
-    CodeActionContext, CodeActionKind, CodeActionParams, CodeActionTriggerKind, CompletionContext,
-    CompletionParams, CompletionTriggerKind, Diagnostic as ProtocolDiagnostic, DiagnosticSeverity,
-    HoverParams, Position, Range, RenameParams, SignatureHelpContext, SignatureHelpParams,
-    SignatureHelpTriggerKind, TextDocumentIdentifier, TextDocumentPositionParams,
+    CodeActionContext, CodeActionKind, CodeActionParams, CodeActionTriggerKind,
+    Diagnostic as ProtocolDiagnostic, DiagnosticSeverity, HoverParams, Position, Range,
+    RenameParams, SignatureHelpContext, SignatureHelpParams, SignatureHelpTriggerKind,
+    TextDocumentIdentifier, TextDocumentPositionParams,
     request::{
-        CodeActionRequest, Completion, HoverRequest, Rename, Request as _, ResolveCompletionItem,
-        SignatureHelpRequest,
+        CodeActionRequest, Completion, HoverRequest, Rename, Request as _, SignatureHelpRequest,
     },
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
     ModuleResource, Severity, Shell, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
-    ViewId, ViewLocation, ViewProvider,
+    ViewId, ViewProvider,
     document_session::{Diagnostic, DocumentSession},
     task::Cancellation,
     workspace_edit::{DiskCompletion, PreviewDecision, WorkspaceEdit},
@@ -104,15 +105,7 @@ impl Action {
             position: position(spot.point),
         };
         let value = match self {
-            Self::Complete => serde_json::to_value(CompletionParams {
-                text_document_position: at,
-                context: Some(CompletionContext {
-                    trigger_kind: CompletionTriggerKind::INVOKED,
-                    trigger_character: None,
-                }),
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-            }),
+            Self::Complete => unreachable!("completion builds its own parameters"),
             Self::Signature => serde_json::to_value(SignatureHelpParams {
                 text_document_position_params: at,
                 context: Some(SignatureHelpContext {
@@ -310,6 +303,7 @@ enum ImportProbe {
 pub(crate) struct Assist {
     servers: Rc<LanguageServers>,
     pending: RefCell<Option<RequestHandle>>,
+    completion: RefCell<completion::CompletionState>,
     imports: Rc<RefCell<Option<(ImportTarget, ImportProbe)>>>,
     shown: RefCell<Shown>,
     last_edit: RefCell<Option<Preview>>,
@@ -323,6 +317,7 @@ impl Assist {
         Self {
             servers,
             pending: RefCell::default(),
+            completion: RefCell::default(),
             imports: Rc::default(),
             shown: RefCell::default(),
             last_edit: RefCell::default(),
@@ -384,6 +379,10 @@ impl Assist {
         let (spot, session) = Spot::active(cx.shell)?;
         if action.needs_editable_source() && session.is_read_only() {
             return Err(CommandError::failed("Dependency source is read-only"));
+        }
+        self.dismiss_completion(cx.shell);
+        if action == Action::Complete {
+            return self.start_completion(spot, cx);
         }
         if action != Action::Rename {
             return self.ask(action, spot, "", cx);
@@ -475,35 +474,13 @@ impl Assist {
     fn send(
         self: &Rc<Self>,
         action: Action,
-        mut spot: Spot,
+        spot: Spot,
         name: &str,
         disk: DiskSnapshot,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let title = action.title();
-        let session = spot
-            .session(cx.shell)
-            .ok_or_else(|| CommandError::failed(format!("{title}: the text changed; ask again")))?;
-        let text = session.text();
-        // Bring the server up to date first, so what it knows is what is recorded.
-        self.servers.documents_changed(cx.shell);
-        spot.encoding = self.servers.encoding(spot.document);
-        let word_point = match (action, &spot.selection) {
-            (Action::CodeActions, Some(bytes)) => {
-                let start = text.floor_char_boundary(bytes.start.min(text.len()));
-                text::point_at(&text, start)
-            }
-            _ => spot.point,
-        };
-        let asked = Asked {
-            action,
-            known: self.servers.known(cx.shell, spot.document),
-            disk: Arc::new(disk),
-            generation: self.servers.generation(spot.document).unwrap_or_default(),
-            synchronized: BTreeSet::new(),
-            word: text::word_at(&text, word_point),
-            spot,
-        };
+        let (asked, session) = self.capture(action, spot, disk, cx.shell)?;
         let status = format!("{title}: asking about `{}`…", asked.word);
         let this = Rc::clone(self);
         let requested_name = name.to_owned();
@@ -526,6 +503,41 @@ impl Assist {
         *self.pending.borrow_mut() = Some(handle);
         cx.shell.set_status(status);
         Ok(())
+    }
+
+    /// Synchronizes the open buffers and records the server's edit baseline.
+    fn capture(
+        &self,
+        action: Action,
+        mut spot: Spot,
+        disk: DiskSnapshot,
+        shell: &Shell,
+    ) -> Result<(Asked, DocumentSession), CommandError> {
+        let title = action.title();
+        let session = spot
+            .session(shell)
+            .ok_or_else(|| CommandError::failed(format!("{title}: the text changed; ask again")))?;
+        let text = session.text();
+        // Bring the server up to date first, so what it knows is what is recorded.
+        self.servers.documents_changed(shell);
+        spot.encoding = self.servers.encoding(spot.document);
+        let word_point = match (action, &spot.selection) {
+            (Action::CodeActions, Some(bytes)) => {
+                let start = text.floor_char_boundary(bytes.start.min(text.len()));
+                text::point_at(&text, start)
+            }
+            _ => spot.point,
+        };
+        let asked = Asked {
+            action,
+            known: self.servers.known(shell, spot.document),
+            disk: Arc::new(disk),
+            generation: self.servers.generation(spot.document).unwrap_or_default(),
+            synchronized: BTreeSet::new(),
+            word: text::word_at(&text, word_point),
+            spot,
+        };
+        Ok((asked, session))
     }
 
     /// Uses the first answer only to find closed targets. The second answer
@@ -712,26 +724,12 @@ impl Assist {
                 shown.lines = answers::signatures(value)?;
                 shown.lines.len()
             }
-            Action::Complete | Action::CodeActions | Action::OrganizeImports => {
-                let session = spot
-                    .session(shell)
+            Action::CodeActions | Action::OrganizeImports => {
+                spot.session(shell)
                     .ok_or(RequestError::Outdated.to_string())?;
-                let Choices { choices, hidden } = if action == Action::Complete {
-                    answers::completions(
-                        value,
-                        &spot.path,
-                        &session.text(),
-                        spot.point,
-                        spot.encoding,
-                        self.servers
-                            .check(spot.document, ResolveCompletionItem::METHOD)
-                            .is_ok(),
-                    )?
-                } else {
-                    answers::code_actions(value, |kind| {
-                        action != Action::OrganizeImports || is_organize_imports(kind)
-                    })?
-                };
+                let Choices { choices, hidden } = answers::code_actions(value, |kind| {
+                    action != Action::OrganizeImports || is_organize_imports(kind)
+                })?;
                 shown.choices = choices;
                 let count = shown.choices.len();
                 if count == 0
@@ -748,7 +746,7 @@ impl Assist {
                 shown.asked = Some(asked);
                 return Ok(shown);
             }
-            Action::Rename => unreachable!("rename answers go through the retry handler"),
+            Action::Complete | Action::Rename => unreachable!("separate reply handler"),
         };
         if count == 0
             && let Some(message) = incomplete()
@@ -948,7 +946,7 @@ impl Assist {
 
     fn apply_choice(
         self: &Rc<Self>,
-        mut choice: Choice,
+        choice: Choice,
         asked: Asked,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
@@ -962,9 +960,6 @@ impl Assist {
             )));
         }
         self.cancel_requests();
-        if let Some(item) = choice.resolve.take() {
-            return self.resolve(asked, choice, item, cx);
-        }
         if !matches!(choice.files.as_slice(), [Operation::Edit(file)] if file.path == asked.spot.path)
             && self.retry(
                 asked.clone(),
@@ -982,58 +977,6 @@ impl Assist {
             return Ok(());
         }
         self.offer_choice(&asked, &choice, cx)
-    }
-
-    /// Resolves the selected item against the same server and document revision
-    /// that produced it. Dismissing the list invalidates the pending edit.
-    fn resolve(
-        self: &Rc<Self>,
-        asked: Asked,
-        mut choice: Choice,
-        item: Value,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        let document = asked.spot.document;
-        if asked.spot.session(cx.shell).is_none()
-            || self.servers.generation(document) != Some(asked.generation)
-        {
-            return Err(CommandError::failed(RequestError::Outdated.to_string()));
-        }
-        let status = format!("Complete: resolving `{}`…", choice.label);
-        let dock = ViewLocation::Bottom;
-        let display_revision = cx.shell.dock_display_revision(dock);
-        let this = Rc::clone(self);
-        let handle = self
-            .servers
-            .request(
-                cx.shell,
-                document,
-                ResolveCompletionItem::METHOD,
-                |_| item,
-                move |result, cx| {
-                    this.pending.take();
-                    if cx.shell.dock_display_revision(dock) != display_revision
-                        || !cx.shell.layout().bottom.visible
-                        || cx.shell.active_view(dock) != Some(&ViewId::literal(VIEW_ASSIST))
-                    {
-                        return;
-                    }
-                    let applied = result
-                        .map_err(|error| error.to_string())
-                        .and_then(|value| answers::resolved_completion(value, &mut choice))
-                        .and_then(|()| {
-                            this.offer_choice(&asked, &choice, cx)
-                                .map_err(|error| error.to_string())
-                        });
-                    if let Err(error) = applied {
-                        report(cx.shell, Action::Complete, &error);
-                    }
-                },
-            )
-            .map_err(|error| CommandError::failed(format!("Complete: {error}")))?;
-        *self.pending.borrow_mut() = Some(handle);
-        cx.shell.set_status(status);
-        Ok(())
     }
 
     fn offer_choice(
@@ -1208,6 +1151,7 @@ fn retry_import_probe() -> ImportProbe {
 
 impl ModuleResource for Assist {
     fn shutdown(&self) {
+        self.cancel_completion();
         self.withdraw();
         if let Some((_, ImportProbe::Pending(request))) = self.imports.borrow_mut().take() {
             self.servers.cancel(&request);
@@ -1313,7 +1257,7 @@ impl ViewProvider for AssistView {
         ViewContent::Tree(TreeModel {
             roots,
             selected: shown.selected.clone(),
-            empty_hint: "Use the Code menu on a source file. Double-click or press Enter on a completion or code action to apply it.".into(),
+            empty_hint: "Use the Code menu on a source file. Double-click or press Enter on a code action to apply it.".into(),
             input: shown.rename.is_some().then(|| InputModel {
                 revision: 0,
                 initial_text: String::new(),
@@ -1327,6 +1271,11 @@ impl ViewProvider for AssistView {
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         match event {
+            ViewEvent::Native(ref value)
+                if let Some(event) = value.get::<retrowork_platform::SourceChoiceEvent>() =>
+            {
+                self.0.completion_event(event.clone(), cx)
+            }
             ViewEvent::Native(value) => match value.get::<PreviewDecision>() {
                 Some(PreviewDecision::Apply) => self.0.confirm(cx),
                 Some(PreviewDecision::Cancel) => {

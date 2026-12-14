@@ -1304,6 +1304,23 @@ impl LanguageServers {
         {
             return Err(RequestError::Busy(server.spec.name.clone()));
         }
+        if method == lsp_types::request::Completion::METHOD {
+            for (&id, buffer) in documents
+                .iter()
+                .filter(|(_, buffer)| buffer.server == Some(index))
+            {
+                if let Some(session) = session_of(shell, id)
+                    && (buffer.generation != server.generation
+                        || buffer.revision != session.revision())
+                {
+                    return Err(if server.accepts.changes {
+                        RequestError::Busy(server.spec.name.clone())
+                    } else {
+                        RequestError::Outdated
+                    });
+                }
+            }
+        }
         let path = tracked.path.clone();
         let request = lsp_server::Request::new(
             RequestId::from(id),
@@ -2784,6 +2801,8 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                 completion: Some(CompletionClientCapabilities {
                     completion_item: Some(CompletionItemCapability {
                         snippet_support: Some(false),
+                        preselect_support: Some(true),
+                        insert_replace_support: Some(true),
                         documentation_format: Some(vec![MarkupKind::PlainText]),
                         resolve_support: Some(CompletionItemCapabilityResolveSupport {
                             // rust-analyzer only advertises resolve if documentation
@@ -2792,6 +2811,7 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                         }),
                         ..CompletionItemCapability::default()
                     }),
+                    context_support: Some(true),
                     ..CompletionClientCapabilities::default()
                 }),
                 hover: Some(HoverClientCapabilities {

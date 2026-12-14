@@ -512,7 +512,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: RUST_COMPLETION_IMPORT,
-        proves: "Ctrl+Space lists an out-of-scope type from rust-analyzer, dismissing the list leaves the source alone, and a double-click inserts the type and its import in one undo step",
+        proves: "Ctrl+Space lists types defined only in an unsaved dependency buffer; Escape and outside clicks dismiss, Tab and single click insert the type and its import, and one undo restores the source",
         run: rust_completion_import,
         native_only: true,
     },
@@ -2166,90 +2166,185 @@ pub fn navigate_rust_symbols(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("workspace-symbol-opened")
 }
 
-/// Native scenario for accepting a Rust completion that adds an import.
+/// Scenario for accepting a Rust completion that adds an import.
 pub const RUST_COMPLETION_IMPORT: &str = "rust-completion-import";
-/// Negative control that drops the double-click accepting the completion.
+/// Negative control that drops the click accepting the completion.
 pub const DROPPED_COMPLETION_PICK: &str = "dropped-pointer-accepting-rust-completion";
-const COMPLETION_SOURCE: &str =
-    "fn main() {\n    let _: Option<WorkspaceImportMar> = None;\n}\n\nmod inventory;\n";
+/// Workbench probe for the list at the caret.
+pub const SOURCE_CHOICES: &str = "source.choices";
+/// Prefix of the probes for visible completion rows.
+pub const COMPLETION_ROW: &str = "source.choices.row.";
+const COMPLETION_SOURCE: &str = "fn main() {\n    let _: Option<WorkspaceImportMar> = None;\n}\n";
+const COMPLETION_LINE_PREFIX: &str = "    let _: Option<";
+const IMPORT_TYPE: &str = "WorkspaceImportMarker";
+const OTHER_IMPORT_TYPE: &str = "WorkspaceImportMarkerExtra";
+const GREETER_LIB: &str = "fixtures/workspace/greeter/src/lib.rs";
 
-fn rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
+/// Drives the same import completion through keyboard and pointer input.
+pub fn rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
     prepare_rust_completion_import(ui)?;
+    ui.wait_for(
+        "completion immediately below the source caret",
+        |snapshot| {
+            snapshot
+                .find(SOURCE_CHOICES)
+                .zip(snapshot.find("doc.caret"))
+                .is_some_and(|(list, caret)| {
+                    (list.bounds.x - caret.bounds.x).abs() < 4.
+                        && (list.bounds.y - (caret.bounds.y + caret.bounds.height)).abs() < 4.
+                })
+        },
+    )?;
     ui.checkpoint("import-offered")?;
-    ui.press("ctrl-j")?;
-    ui.expect_absent("dock.bottom")?;
+    ui.press("escape")?;
+    ui.expect_absent(SOURCE_CHOICES)?;
+    request_rust_completion_import(ui)?;
+    ui.click("doc.position")?;
+    ui.expect_absent(SOURCE_CHOICES)?;
     expect_completion_source(ui, COMPLETION_SOURCE)?;
     ui.checkpoint("list-dismissed")?;
-    request_rust_completion_import(ui)?;
-    accept_rust_completion_import(ui)?;
-    ui.checkpoint("import-applied")?;
 
+    request_rust_completion_import(ui)?;
+    ui.expect_selected(&format!("{COMPLETION_ROW}0"), true)?;
+    ui.press("down")?;
+    ui.expect_selected(&format!("{COMPLETION_ROW}1"), true)?;
+    ui.press("up")?;
+    ui.expect_selected(&format!("{COMPLETION_ROW}0"), true)?;
+    let mark = ui.trace_mark()?;
+    ui.press("tab")?;
+    ui.expect_trace(mark, &[("ui.key_down", "tab")])?;
+    expect_import_at_caret(ui, IMPORT_TYPE)?;
+    ui.checkpoint("keyboard-import-applied")?;
+    expect_completion_source(ui, &imported_source(IMPORT_TYPE))?;
+    ui.press("ctrl-z")?;
+    expect_completion_source(ui, COMPLETION_SOURCE)?;
+
+    request_rust_completion_import(ui)?;
+    accept_import_by_pointer(ui)?;
+    ui.checkpoint("import-applied")?;
+    expect_completion_source(ui, &imported_source(OTHER_IMPORT_TYPE))?;
+    ui.checkpoint("import-source")?;
     let mark = ui.trace_mark()?;
     ui.press("ctrl-z")?;
     ui.expect_trace(mark, &[("ui.key_down", "ctrl-z")])?;
     expect_completion_source(ui, COMPLETION_SOURCE)?;
-    ui.checkpoint("import-undone")
+    ui.checkpoint("import-undone")?;
+
+    // Discard the library draft using editor undo, after proving it was never saved.
+    ui.double_click(&project_node("target:greeter:lib:greeter"))?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-end")?;
+    ui.press("home")?;
+    ui.press("shift-end")?;
+    ui.press("backspace")?;
+    ui.expect_text("doc.save-state", "Saved")
 }
 
-/// Opens a source file that needs a type from a sibling module and lists completions.
+/// Adds two public types in the open dependency buffer and asks from the app.
 pub fn prepare_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
-    ui.change_file(
-        "fixtures/workspace/app/src/inventory.rs",
-        FileChange::Write("pub struct WorkspaceImportMarker;\n"),
-    )?;
+    let library = ui.read_file(GREETER_LIB)?;
     ui.change_file(
         "fixtures/workspace/app/src/main.rs",
         FileChange::Write(COMPLETION_SOURCE),
     )?;
+    ui.double_click(&project_node("target:greeter:lib:greeter"))?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-end")?;
+    let added = format!("pub struct {IMPORT_TYPE}; pub struct {OTHER_IMPORT_TYPE};");
+    ui.type_text(&added)?;
+    ui.expect_text("doc.source", &added)?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.expect_file(GREETER_LIB, &library)?;
+    ui.checkpoint("unsaved-dependency")?;
     select_workspace_main(ui)?;
-    enlarge_bottom_dock(ui, 65.)?;
-    ui.click(LANGUAGE_SERVERS_TAB)?;
-    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
-        expect_rust_analyzer(ui, "Ready", "1", "0")
-    })?;
+    ui.expect_absent(SOURCE_CHOICES)?;
     request_rust_completion_import(ui)
 }
 
-fn is_import_completion(line: &str) -> bool {
-    line.starts_with("WorkspaceImportMarker") && line.contains("inventory")
+fn is_import_completion(label: &str, name: &str) -> bool {
+    label.split([' ', '(']).next() == Some(name) && label.contains("greeter")
 }
 
 fn request_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
-    place_cursor(ui, 2, 37)?;
-    reveal_import_completion(ui, is_import_completion)
+    place_cursor(
+        ui,
+        2,
+        COMPLETION_LINE_PREFIX.len() + "WorkspaceImportMar".len() + 1,
+    )?;
+    let complete = Control::new("ctrl-space", "complete", "complete");
+    assist_until(ui, &complete, true, |snapshot| {
+        snapshot
+            .find(&format!("{COMPLETION_ROW}0"))
+            .is_some_and(|node| {
+                node.visible.is_some() && is_import_completion(&node.label, IMPORT_TYPE)
+            })
+            && snapshot
+                .find(&format!("{COMPLETION_ROW}1"))
+                .is_some_and(|node| {
+                    node.visible.is_some() && is_import_completion(&node.label, OTHER_IMPORT_TYPE)
+                })
+    })
 }
 
 fn reveal_import_completion(ui: &mut Ui<'_>, matches: fn(&str) -> bool) -> Outcome {
     let complete = Control::new("ctrl-space", "complete", "complete");
     assist_until(ui, &complete, true, |snapshot| {
-        assistance(snapshot).into_iter().any(matches)
-    })?;
-    let row = assistance_row(ui, matches)?;
-    let area = ui.visible("dock.bottom")?.bounds.center();
-    for _ in 0..64 {
-        let snapshot = ui.wait_for("the import completion", |snapshot| {
-            snapshot.find(&row).is_some()
-        })?;
-        let target = snapshot.find(&row).expect("the completion was found");
-        if target.visible.is_some() {
-            return Ok(());
-        }
-        let notches = if target.bounds.y > area.1 { 1 } else { -1 };
-        ui.scroll_at(area, notches)?;
-    }
-    Err("the import completion did not scroll into view".into())
+        visible_completion(snapshot, matches).is_some()
+    })
 }
 
-/// Accepts the listed type and checks the exact source, including its import.
+fn visible_completion(snapshot: &UiSnapshot, matches: impl Fn(&str) -> bool) -> Option<&str> {
+    snapshot
+        .with_prefix(COMPLETION_ROW)
+        .into_iter()
+        .find(|node| node.visible.is_some() && matches(&node.label))
+        .map(|node| node.id.as_str())
+}
+
+fn greeting_completion(snapshot: &UiSnapshot) -> bool {
+    visible_completion(snapshot, |label| label.starts_with("greeting")).is_some()
+}
+
+fn completion_row(ui: &mut Ui<'_>, matches: impl Fn(&str) -> bool) -> Outcome<String> {
+    let snapshot = ui.wait_for("a visible completion choice", |snapshot| {
+        visible_completion(snapshot, &matches).is_some()
+    })?;
+    Ok(visible_completion(&snapshot, matches)
+        .expect("the matching row is visible")
+        .to_owned())
+}
+
+fn accept_import_by_pointer(ui: &mut Ui<'_>) -> Outcome {
+    let row = completion_row(ui, |label| is_import_completion(label, OTHER_IMPORT_TYPE))?;
+    ui.click(&row)?;
+    expect_import_at_caret(ui, OTHER_IMPORT_TYPE)
+}
+
+fn imported_source(name: &str) -> String {
+    format!(
+        "use greeter::{name};\n\n{}",
+        COMPLETION_SOURCE.replace("WorkspaceImportMar>", &format!("{name}>"))
+    )
+}
+
+fn expect_import_at_caret(ui: &mut Ui<'_>, name: &str) -> Outcome {
+    ui.expect_text_contains("status.message", &format!("Applied `{name}"))?;
+    ui.expect_absent(SOURCE_CHOICES)?;
+    ui.expect_focused("doc.source")?;
+    ui.expect_text_contains("doc.source", &format!("Option<{name}>"))?;
+    ui.expect_text_contains(
+        "doc.position",
+        &format!(
+            "Ln 4, Col {} ·",
+            COMPLETION_LINE_PREFIX.len() + name.len() + 1
+        ),
+    )
+}
+
+/// Accepts the row under the pointer and checks the exact source, including its import.
 pub fn accept_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
-    let row = assistance_row(ui, is_import_completion)?;
-    ui.double_click(&row)?;
-    ui.expect_text_contains("status.message", "Applied `WorkspaceImportMarker")?;
-    let expected = format!(
-        "use crate::inventory::WorkspaceImportMarker;\n\n{}",
-        COMPLETION_SOURCE.replace("WorkspaceImportMar>", "WorkspaceImportMarker>")
-    );
-    expect_completion_source(ui, &expected)
+    accept_import_by_pointer(ui)?;
+    expect_completion_source(ui, &imported_source(OTHER_IMPORT_TYPE))
 }
 
 fn expect_completion_source(ui: &mut Ui<'_>, expected: &str) -> Outcome {
@@ -2734,7 +2829,7 @@ fn rust_analyzer_assistance(ui: &mut Ui<'_>) -> Outcome {
 ///   one, and undoes it with one Ctrl+Z;
 /// - types half a name, sees that nothing is asked or shown, then lists its
 ///   completions with Ctrl+Space and from the menu and inserts one by
-///   double-clicking it, types `(` right after the inserted name, and undoes
+///   clicking it, types `(` right after the inserted name, and undoes
 ///   both.
 pub fn assist_rust(ui: &mut Ui<'_>) -> Outcome {
     prepare_rust_assistance(ui)?;
@@ -2842,19 +2937,31 @@ pub fn request_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(ASSISTANCE_TAB, false)?;
     ui.checkpoint("typing-asks-nothing")?;
 
-    let completed = |snapshot: &UiSnapshot| {
-        let lines = assistance(snapshot);
-        (lines.first()).is_some_and(|line| line.ends_with(" for `gre`"))
-            && lines.iter().any(|line| line.starts_with("greeting"))
-    };
+    ui.expect_absent(SOURCE_CHOICES)?;
     let complete = Control::new("ctrl-space", "complete", "complete");
-    assist_until(ui, &complete, true, completed)?;
+    assist_until(ui, &complete, true, greeting_completion)?;
     ui.checkpoint("completions-listed")?;
-    assist_until(ui, &complete, false, completed)?;
-    // Listing changed nothing in the text.
+    ui.type_text("e")?;
+    ui.expect_text_contains("doc.source", "greeter::gree")?;
+    ui.expect_present(SOURCE_CHOICES)?;
+    ui.press("backspace")?;
+    expect_line_without(ui, "greeter::gree")?;
+    ui.expect_text_contains("doc.source", "greeter::gre")?;
+    ui.expect_present(SOURCE_CHOICES)?;
+    ui.press("escape")?;
+    ui.expect_absent(SOURCE_CHOICES)?;
+    ui.press_repeatedly("left", 3)?;
+    ui.press_repeatedly("shift-right", 3)?;
+    ui.expect_text("doc.selection", "gre")?;
+    assist_until(ui, &complete, true, greeting_completion)?;
+    ui.expect_text("doc.selection", "gre")?;
+    ui.press("escape")?;
+    assist_until(ui, &complete, false, greeting_completion)?;
+    ui.expect_text("doc.selection", "gre")?;
+    ui.checkpoint("completion-over-selection")?;
     expect_line_without(ui, "greeting")?;
-    let row = assistance_row(ui, |line| line.starts_with("greeting"))?;
-    ui.double_click(&row)?;
+    let row = completion_row(ui, |label| label.starts_with("greeting"))?;
+    ui.click(&row)?;
     ui.expect_text_contains("doc.source", "greeter::greeting")?;
     ui.checkpoint("completion-applied")?;
     // The cursor is after the inserted name, so typing continues there.
@@ -3002,9 +3109,14 @@ fn assist_until_then(
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "rust-analyzer did not give the expected answer: {:?}, Assistance {:?}",
+                "rust-analyzer did not give the expected answer: {:?}, Assistance {:?}, completion {:?}",
                 snapshot.text("status.message"),
-                assistance(&snapshot)
+                assistance(&snapshot),
+                snapshot
+                    .with_prefix(COMPLETION_ROW)
+                    .iter()
+                    .map(|row| &row.label)
+                    .collect::<Vec<_>>()
             ));
         }
     }
@@ -8748,6 +8860,14 @@ fn right_click_text(ui: &mut Ui<'_>, point: (f32, f32), place: &str) -> Outcome 
     ui.expect_text_contains("doc.position", place)
 }
 
+/// Moves away before asking the language command to act at the right-click.
+fn ask_editor_context(ui: &mut Ui<'_>, point: (f32, f32), place: &str, item: &str) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-end")?;
+    right_click_text(ui, point, place)?;
+    choose_context(ui, EDITOR_MENU, item, &format!("language-server.{item}"))
+}
+
 fn context_menus(ui: &mut Ui<'_>) -> Outcome {
     let main = open_workspace_main(ui)?;
     project_context_menus(ui)?;
@@ -8973,16 +9093,9 @@ fn language_commands_by_context_menu(ui: &mut Ui<'_>, main_tab: &str) -> Outcome
     let argument = caret_at(ui, 2, 38)?;
     let main = caret_at(ui, 1, 4)?;
     let module = caret_at(ui, 2, 22)?;
-    let ask = |ui: &mut Ui<'_>, point, place: &str, item: &str| {
-        ui.click("doc.source")?;
-        ui.press("ctrl-end")?;
-        right_click_text(ui, point, place)?;
-        choose_context(ui, EDITOR_MENU, item, &format!("language-server.{item}"))
-    };
-
     until_answered(
         ui,
-        |ui| ask(ui, greeting, "Ln 2, Col 30", "definition"),
+        |ui| ask_editor_context(ui, greeting, "Ln 2, Col 30", "definition"),
         in_greeter,
     )?;
     ui.checkpoint("definition-by-context-menu")?;
@@ -8992,13 +9105,13 @@ fn language_commands_by_context_menu(ui: &mut Ui<'_>, main_tab: &str) -> Outcome
     };
     until_answered(
         ui,
-        |ui| ask(ui, greeting, "Ln 2, Col 30", "references"),
+        |ui| ask_editor_context(ui, greeting, "Ln 2, Col 30", "references"),
         |snapshot| has_row(snapshot, NAVIGATION_ROW, call),
     )?;
     let symbol = |cells: &str| cells == "main\tFunction\tapp/src/main.rs:1:4";
     until_answered(
         ui,
-        |ui| ask(ui, main, "Ln 1, Col 4", "symbols"),
+        |ui| ask_editor_context(ui, main, "Ln 1, Col 4", "symbols"),
         |snapshot| has_row(snapshot, NAVIGATION_ROW, symbol),
     )?;
     ui.checkpoint("navigation-by-context-menu")?;
@@ -9009,7 +9122,7 @@ fn language_commands_by_context_menu(ui: &mut Ui<'_>, main_tab: &str) -> Outcome
     };
     until_answered(
         ui,
-        |ui| ask(ui, greeting, "Ln 2, Col 30", "documentation"),
+        |ui| ask_editor_context(ui, greeting, "Ln 2, Col 30", "documentation"),
         documented,
     )?;
     // Inside a selection of `greeter::greeting` the caret stays at its end,
@@ -9039,38 +9152,18 @@ fn language_commands_by_context_menu(ui: &mut Ui<'_>, main_tab: &str) -> Outcome
     let signed = |snapshot: &UiSnapshot| assistance(snapshot).first() == Some(&"Signature help");
     until_answered(
         ui,
-        |ui| ask(ui, argument, "Ln 2, Col 38", "signature"),
+        |ui| ask_editor_context(ui, argument, "Ln 2, Col 38", "signature"),
         signed,
     )?;
     let template = |line: &&str| line.starts_with("Generate a documentation template");
     until_answered(
         ui,
-        |ui| ask(ui, main, "Ln 1, Col 4", "code-actions"),
+        |ui| ask_editor_context(ui, main, "Ln 1, Col 4", "code-actions"),
         |snapshot| assistance(snapshot).iter().any(template),
     )?;
     ui.checkpoint("assistance-by-context-menu")?;
 
-    // Completion of a half-typed name on a new line, which is removed again.
-    ui.click("doc.source")?;
-    caret_at(ui, 2, 1)?;
-    ui.press("end")?;
-    ui.press("enter")?;
-    ui.type_text("greeter::gre")?;
-    let typed = caret_point(ui)?;
-    let completed = |snapshot: &UiSnapshot| {
-        let lines = assistance(snapshot);
-        (lines.first()).is_some_and(|line| line.ends_with(" for `gre`"))
-            && lines.iter().any(|line| line.starts_with("greeting"))
-    };
-    until_answered(
-        ui,
-        |ui| ask(ui, typed, "Ln 3, Col 17", "complete"),
-        completed,
-    )?;
-    ui.click("doc.source")?;
-    caret_at(ui, 3, 1)?;
-    ui.press("ctrl-e")?;
-    ui.expect_text_contains("doc.source", "}")?;
+    complete_by_context_menu(ui)?;
 
     // A local variable typed after the opening brace of `main` is renamed,
     // and the rename taken back.
@@ -9082,7 +9175,7 @@ fn language_commands_by_context_menu(ui: &mut Ui<'_>, main_tab: &str) -> Outcome
     let renamed =
         |snapshot: &UiSnapshot| assistance(snapshot).first() == Some(&"Renamed `name` in 1 file");
     let rename = |ui: &mut Ui<'_>| {
-        ask(ui, name, "Ln 2, Col 10", "rename")?;
+        ask_editor_context(ui, name, "Ln 2, Col 10", "rename")?;
         ui.expect_focused(ASSISTANCE_INPUT)?;
         ui.press("ctrl-a")?;
         ui.type_text("who")?;
@@ -9097,6 +9190,27 @@ fn language_commands_by_context_menu(ui: &mut Ui<'_>, main_tab: &str) -> Outcome
     choose_context(ui, EDITOR_MENU, "undo-edit", "language-server.undo-edit")?;
     ui.expect_text_contains("doc.source", "let name = 1;")?;
     ui.checkpoint("rename-undone-by-context-menu")
+}
+
+/// Opens completion at the right-clicked prefix, then removes the test line.
+pub fn complete_by_context_menu(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("doc.source")?;
+    caret_at(ui, 2, 1)?;
+    ui.press("end")?;
+    ui.press("enter")?;
+    ui.type_text("greeter::gre")?;
+    let typed = caret_point(ui)?;
+    until_answered(
+        ui,
+        |ui| ask_editor_context(ui, typed, "Ln 3, Col 17", "complete"),
+        greeting_completion,
+    )?;
+    expect_line_without(ui, "greeting")?;
+    ui.click("doc.source")?;
+    ui.expect_absent(SOURCE_CHOICES)?;
+    caret_at(ui, 3, 1)?;
+    ui.press("ctrl-e")?;
+    ui.expect_text_contains("doc.source", "}")
 }
 
 /// Closes the project from the menu of its root node.

@@ -24,7 +24,8 @@ use retrowork_language_server::{
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, DocumentId, DocumentKind, Module,
-    ModuleManifest, Platform, Severity, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    ModuleManifest, Platform, Severity, SourceChoiceEvent, TextPoint, ViewContent, ViewEvent,
+    ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
     task::{Captured, OutputLine, ProcessSpec},
 };
@@ -1211,8 +1212,21 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
     let workspace = workspace();
     let root = fs::canonicalize(workspace.path()).unwrap();
     let mut platform = platform();
+    open_project(&mut platform, &root);
     let id = open(&mut platform, &root.join("app/src/main.rs"));
     ready(&mut platform);
+    let session = active(&platform).1.unwrap();
+    let servers = platform.services().get::<LanguageServers>().unwrap();
+    settle(
+        &mut platform,
+        "rust-analyzer has analyzed the workspace source",
+        |_| {
+            session.analysis_diagnostics().iter().any(|diagnostic| {
+                diagnostic.source == "rust-analyzer"
+                    && diagnostic.message.contains("unresolved module")
+            }) && servers.analysis_epoch(id, "textDocument/hover").is_ok()
+        },
+    );
 
     // `greeting` in the call on line 4.
     search(
@@ -1258,22 +1272,21 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
         id,
         COMMAND_COMPLETE,
         TextPoint::new(2, 17),
-        |platform| {
-            let shown = assistance(platform);
-            shown[0].contains(" for `gre`")
-                && (shown.iter()).any(|line| line.trim_start().starts_with("greeting"))
-        },
+        |platform| completion_labels(platform).any(|label| label.starts_with("greeting")),
     );
     assert_eq!(text(&platform, id), typed);
-    let row = (assistance(&platform).iter())
-        .position(|line| line.trim_start().starts_with("greeting"))
+    let list = platform.shell().source_choices().unwrap();
+    let row = list
+        .rows
+        .iter()
+        .position(|label| label.starts_with("greeting"))
         .unwrap();
-    platform
-        .view_event(
-            &ViewTarget::View(ViewId::literal(VIEW_ASSIST)),
-            ViewEvent::TreeActivate(format!("choice:{}", row - 1)),
-        )
-        .unwrap();
+    let presentation = list.presentation;
+    assistance_event(
+        &mut platform,
+        SourceChoiceEvent::Accept { presentation, row }.into(),
+    )
+    .unwrap();
     settle(
         &mut platform,
         "completion resolution finishes",
@@ -1285,6 +1298,72 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
         "completion status: {}",
         platform.shell().status()
     );
+}
+
+fn completion_labels(platform: &Platform) -> impl Iterator<Item = &str> {
+    platform
+        .shell()
+        .source_choices()
+        .into_iter()
+        .flat_map(|list| list.rows.iter().map(String::as_str))
+}
+
+#[test]
+fn rust_completion_uses_unsaved_cross_crate_types_and_expected_argument_order() {
+    const LIB: &str = "pub struct Chain<T>(pub T);
+impl<T> Chain<T> { pub fn unwrap(self) -> T { self.0 } }
+pub struct Left;
+pub struct Right;
+impl Left { pub fn probe_left(self) {} }
+impl Right { pub fn probe_right(self) {} }
+pub fn receiver() -> Chain<Left> { Chain(Left) }
+pub fn take(_: u8) {}
+";
+    let workspace = workspace();
+    let root = workspace.path().canonicalize().unwrap();
+    let main_path = root.join("app/src/main.rs");
+    let lib_path = root.join("greeter/src/lib.rs");
+    let receiver = "    greeter::receiver().unwrap().probe_";
+    let argument = "    greeter::take(pick_";
+    let app = format!(
+        "fn receiver() {{\n{receiver};\n}}\nfn arguments() {{\n    let pick_aa = 1u8;\n    let pick_bb = true;\n{argument});\n}}\nfn main() {{}}\n"
+    );
+    fs::write(&lib_path, LIB).unwrap();
+    fs::write(&main_path, &app).unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let lib = open(&mut platform, &lib_path);
+    let main = open(&mut platform, &main_path);
+    ready_roots(&mut platform, &[(&root, 2)]);
+    let request = |platform: &mut Platform, point, first: &str| {
+        assistance_event(platform, SourceChoiceEvent::Dismiss.into()).unwrap();
+        search(platform, main, COMMAND_COMPLETE, point, |platform| {
+            completion_labels(platform)
+                .next()
+                .is_some_and(|label| label.starts_with(first))
+        });
+    };
+    let method = TextPoint::new(2, receiver.len() + 1);
+    let arg = TextPoint::new(7, argument.len() + 1);
+    request(&mut platform, method, "probe_left");
+    assert!(!completion_labels(&platform).any(|label| label.starts_with("probe_right")));
+    request(&mut platform, arg, "pick_aa");
+    assert!(completion_labels(&platform).any(|label| label.starts_with("pick_bb")));
+    let changed = LIB
+        .replace("Chain<Left> { Chain(Left)", "Chain<Right> { Chain(Right)")
+        .replace("take(_: u8)", "take(_: bool)");
+    platform
+        .view_event(
+            &ViewTarget::Document(lib),
+            SourceEvent::Edited(changed.into()).into(),
+        )
+        .unwrap();
+    request(&mut platform, method, "probe_right");
+    assert!(!completion_labels(&platform).any(|label| label.starts_with("probe_left")));
+    request(&mut platform, arg, "pick_bb");
+    assert!(completion_labels(&platform).any(|label| label.starts_with("pick_aa")));
+    assert_eq!(fs::read_to_string(lib_path).unwrap(), LIB);
+    assert_eq!(text(&platform, main), app);
 }
 
 fn assistance_event(

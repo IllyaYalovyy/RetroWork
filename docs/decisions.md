@@ -1114,7 +1114,13 @@ walking each line prefix.
 Completion imports use the existing `lsp-types` capability and edit types
 and retain the server's completion payload in `serde_json` for the resolve
 request. The editor applies the insertion and import edits through the
-existing workspace edit transaction, so they share one undo step.
+existing workspace edit transaction, so they share one undo step. GPUI Kit's
+pinned `CompletionProvider` supplies and resolves items, but its completion menu
+accepts by calling the editor's insertion method directly. The workbench uses
+GPUI's existing `ListItem` and anchored popup so both kinds of acceptance go
+through the language plugin's validated transaction. The plugin uses Nucleo,
+already used by the command palette, to match all candidates before capping
+the list.
 
 Workspace edit recovery uses the existing owner-only, atomic JSON state
 store and session locks. The journal reuses SHA-256 and the staged

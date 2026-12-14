@@ -167,8 +167,8 @@ fn complete_type(ui: &mut Ui<'_>) -> Outcome {
     go_to_position(ui, "3:33", "Ln 3, Col 33")?;
     let matches = |line: &str| line.starts_with(TYPE) && line.contains("expectation");
     reveal_import_completion(ui, matches)?;
-    let row = assistance_row(ui, matches)?;
-    ui.double_click(&row)?;
+    let row = completion_row(ui, matches)?;
+    ui.click(&row)?;
     ui.expect_text_contains("status.message", "Applied `GreetingExpectation")?;
     let expected = format!(
         "{IMPORT}\n\n#[test]\nfn edited_greeting() {{\n    {COMPLETED_DECLARATION}\n    {ASSERTION}\n}}\n"
