@@ -1,12 +1,12 @@
 //! Resolves declarations and definitions with the owning Cargo crate.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use lsp_types::{Location, Position, Range};
-use ra_ap_hir::{Crate, Module, ModuleId, ModuleSource};
+use ra_ap_hir::{Crate, Module, ModuleId, ModuleSource, Semantics};
 use ra_ap_hir_def::nameres::{WrittenModuleSource, diagnostics::DefDiagnosticKind};
 use ra_ap_ide_db::{
     FileId, RootDatabase, base_db, base_db::SourceDatabase, line_index, line_index::WideEncoding,
@@ -25,7 +25,7 @@ use retrowork_cargo::{CargoSettings, LOCKED_METADATA_ARGS};
 use retrowork_language_server::{file_uri, path_of};
 use retrowork_projects::SourceTreeTarget;
 
-use super::{Declaration, InactiveModuleSource, ModuleDeclaration, Query};
+use super::{Declaration, InactiveModuleSource, ModuleDeclaration, Owners, Query};
 
 /// The Cargo-loaded HIR and file identities owned by the worker.
 pub(super) struct Snapshot {
@@ -104,6 +104,26 @@ impl Snapshot {
                 let digest = retrowork_platform::document_file::digest(&text.as_ref().into());
                 Some((path, digest))
             })
+            .collect()
+    }
+
+    pub(super) fn owners(&self, files: Vec<PathBuf>) -> Owners {
+        let semantics = Semantics::new(&self.db);
+        let mut diagnosed = HashMap::<_, Vec<_>>::new();
+        for path in files {
+            if let Some(file) = self.file(&path) {
+                let crates: HashSet<_> = semantics
+                    .file_to_module_defs(file)
+                    .map(|module| module.krate(&self.db))
+                    .collect();
+                for krate in crates {
+                    diagnosed.entry(krate).or_default().push(path.clone());
+                }
+            }
+        }
+        self.targets
+            .iter()
+            .filter_map(|(target, krate)| Some((target.clone(), diagnosed.get(krate)?.clone())))
             .collect()
     }
 
@@ -235,16 +255,28 @@ impl Snapshot {
     fn root(&self, query: &Query) -> Result<Module, String> {
         let target = SourceTreeTarget {
             unit: query.unit.clone(),
+            package_id: query.package_id.clone(),
             target: query.target.clone(),
-            source: query.source.clone(),
+            source: retrowork_platform::document_file::identity(&query.source),
         };
-        if !target.target.starts_with("lib:") && !target.target.starts_with("bin:") {
-            return Err(format!("Unsupported Cargo target {}", target.target));
-        }
-        self.targets
-            .get(&target)
+        let krate = if target.package_id.is_some() {
+            self.targets.get(&target)
+        } else {
+            self.targets.iter().find_map(|(candidate, krate)| {
+                (candidate.unit == target.unit
+                    && candidate.target == target.target
+                    && candidate.source == target.source)
+                    .then_some(krate)
+            })
+        };
+        krate
             .map(|krate| krate.root_module(&self.db))
-            .ok_or_else(|| format!("Unknown Cargo target {} {}", target.unit, target.target))
+            .ok_or_else(|| {
+                format!(
+                    "Unknown or inactive Cargo target {} {}",
+                    target.unit, target.target
+                )
+            })
     }
 
     fn active_child(&self, parent: Module, declaration: &Location) -> Result<Module, String> {
@@ -413,19 +445,24 @@ fn cargo_config(settings: CargoSettings) -> CargoConfig {
     }
 }
 
-fn member_manifests(cargo: &CargoWorkspace) -> BTreeMap<String, String> {
+fn member_manifests(cargo: &CargoWorkspace) -> BTreeMap<String, (String, String)> {
     cargo
         .packages()
         .map(|package| &cargo[package])
         .filter(|package| package.is_member)
-        .map(|package| (package.name.clone(), package.manifest.to_string()))
+        .map(|package| {
+            (
+                package.name.clone(),
+                (package.manifest.to_string(), package.id.repr.clone()),
+            )
+        })
         .collect()
 }
 
 fn cargo_target(
     db: &RootDatabase,
     vfs: &Vfs,
-    members: &BTreeMap<String, String>,
+    members: &BTreeMap<String, (String, String)>,
     krate: Crate,
 ) -> Option<SourceTreeTarget> {
     let base_db::CrateOrigin::Local {
@@ -438,18 +475,24 @@ fn cargo_target(
     let manifest = base_db::Crate::from(krate)
         .env(db)
         .get("CARGO_MANIFEST_PATH")?;
-    if members.get(package.as_str())? != &manifest {
+    let (member_manifest, package_id) = members.get(package.as_str())?;
+    if member_manifest != &manifest {
         return None;
     }
     let kind = match krate.target_kind(db) {
         base_db::TargetKind::Lib { .. } => "lib",
         base_db::TargetKind::Bin => "bin",
-        _ => return None,
+        base_db::TargetKind::Example => "example",
+        base_db::TargetKind::Test => "test",
+        base_db::TargetKind::Bench => "bench",
+        base_db::TargetKind::BuildScript => "build script",
+        base_db::TargetKind::Other => return None,
     };
     let name = krate.display_name(db)?;
     let path: &Path = vfs.file_path(krate.root_file(db)).as_path()?.as_ref();
     Some(SourceTreeTarget {
         unit: package.to_string(),
+        package_id: Some(package_id.clone()),
         target: format!("{kind}:{}", name.canonical_name()),
         source: path.canonicalize().ok()?,
     })

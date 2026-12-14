@@ -1367,13 +1367,15 @@ nor parent navigation links it. `textDocument/documentLink` is unsupported
 in the tested server. The active `renamed` module returned links in both
 directions in the same probe.
 
-The explicit graphs depend on the caller knowing the resolved crates and
-their configurations. Use live LSP queries where the file has one verified
-context for the selected crate. Fall back to the Cargo-loaded rust-analyzer
-worker for ambiguous files and inactive declarations. The target's manifest,
-kind, name and root identify the crate. A location path identifies each
-intermediate declaration, so the same file can appear in different module
-contexts without reusing another target's cfg results.
+Projects shows the package and target model from `cargo_metadata`. Binary module
+trees retain the live symbol traversal for deeply nested inline modules when
+rust-analyzer verifies the crate context. Other targets, ambiguous contexts and
+inactive declarations use the existing Cargo-loaded worker. Those queries carry Cargo's opaque package ID,
+the provider's target ID and the source path. The worker checks these against
+the crate graph loaded for the active build configuration. A location path
+identifies each intermediate declaration, so the same file can appear in
+different module contexts without sharing cfg results. Files reuses lazy
+project directory enumeration and the editor's file commands.
 
 The Rust plugin also exposes `ModuleAnalysis` for target-scoped queries on
 saved source. Use the rust-analyzer 0.0.370 Cargo loader, project model, HIR,

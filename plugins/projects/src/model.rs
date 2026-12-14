@@ -35,6 +35,8 @@ pub struct Project {
 /// Package membership and dependency information from the build tool.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceDetails {
+    /// Build tool package IDs, keyed by the stable unit IDs used in configurations.
+    pub package_ids: BTreeMap<String, String>,
     /// Units selected by default for workspace actions.
     pub default_members: BTreeSet<String>,
     /// Immediate dependencies of each workspace unit.

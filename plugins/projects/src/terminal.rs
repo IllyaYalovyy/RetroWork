@@ -50,14 +50,16 @@ pub(super) fn contribute(
         }),
     )?;
     cx.menu_item(menu, "open-in-terminal", TITLE, command.clone(), None, 2)?;
-    cx.context_menu_item(
-        context,
-        "open-in-terminal",
-        TITLE,
-        command.clone(),
-        Some(serde_json::json!({ "tree": true })),
-        6,
-    )?;
+    for context in [context, MenuContext::TreeNode(ViewId::literal(VIEW_FILES))] {
+        cx.context_menu_item(
+            context,
+            "open-in-terminal",
+            TITLE,
+            command.clone(),
+            Some(serde_json::json!({ "tree": true })),
+            6,
+        )?;
+    }
     cx.key_binding("alt-shift-t", command, None)
 }
 
@@ -78,7 +80,7 @@ fn terminal_directory(session: &Session, tree: bool) -> Result<&Path, String> {
         return Ok(path);
     }
     if tree && local != Some(PROJECT_NODE) {
-        return Err("Select a project or a directory in Projects".into());
+        return Err("Select a project or a directory".into());
     }
     Ok(&current.project.root)
 }

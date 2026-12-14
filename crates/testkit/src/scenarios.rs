@@ -493,7 +493,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: RUST_MODULE_TREE,
-        proves: "the Projects module tree browses library and binary targets, opens declarations and external files, labels inactive modules and follows unsaved edits through real input",
+        proves: "fresh Projects and Files views browse a Cargo workspace, open module declarations and ordinary files, show diagnostics in both trees, and run same-named binaries from the selected package",
         run: rust_module_tree,
         native_only: true,
     },
@@ -965,12 +965,15 @@ fn project_refresh(ui: &mut Ui<'_>) -> Outcome {
     choose_project_reload(ui)?;
     ui.checkpoint("manual-reload")?;
 
-    let source = project_node("file:app/src");
-    let added = project_node("file:app/src/refresh_added.rs");
-    let renamed = project_node("file:app/src/refresh_renamed.rs");
-    ui.click(&source)?;
-    ui.expect_present(&project_node("file:app/src/main.rs"))?;
+    browse_files(ui, "app/src")?;
+    let added = file_node("app/src/refresh_added.rs");
+    let renamed = file_node("app/src/refresh_renamed.rs");
+    ui.expect_present(&file_node("app/src/main.rs"))?;
+    ui.click(PROJECTS_TAB)?;
     let main = select_workspace_main(ui)?;
+    let target = project_node("target:app:bin:app");
+    ui.expect_selected(&target, true)?;
+    ui.click(FILES_TAB)?;
     ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")?;
     ui.change_file(
         "fixtures/workspace/app/src/refresh_added.rs",
@@ -983,9 +986,11 @@ fn project_refresh(ui: &mut Ui<'_>) -> Outcome {
     )?;
     ui.expect_present(&renamed)?;
     ui.expect_absent(&added)?;
-    ui.expect_selected(&project_node("target:app:bin:app"), true)?;
+    ui.click(PROJECTS_TAB)?;
+    ui.expect_selected(&target, true)?;
     ui.expect_selected(&format!("doc.tab.projects.source:{main}"), true)?;
     ui.checkpoint("renamed-source")?;
+    ui.click(FILES_TAB)?;
     ui.change_file(
         "fixtures/workspace/app/src/refresh_renamed.rs",
         FileChange::Remove,
@@ -993,7 +998,9 @@ fn project_refresh(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_absent(&renamed)?;
 
     let manifest = ui.read_file(REFRESH_MANIFEST)?;
-    ui.double_click(&project_node("file:Cargo.toml"))?;
+    browse_files(ui, ".")?;
+    reveal_project_item(ui, &file_node("Cargo.toml"))?;
+    ui.double_click(&file_node("Cargo.toml"))?;
     ui.expect_text_contains("doc.source", "[workspace]")?;
     ui.press("ctrl-home")?;
     ui.press("home")?;
@@ -1001,6 +1008,7 @@ fn project_refresh(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.press("ctrl-s")?;
     ui.expect_trace(mark, &[("project.refresh_failed", "cargo metadata")])?;
+    ui.click(PROJECTS_TAB)?;
     expect_label(ui, &project_node("project"), "⚠ workspace")?;
     ui.expect_present(&project_node("target:app:bin:app"))?;
     reach_dock_tab(ui, "bottom", HEALTH_TAB)?;
@@ -1161,8 +1169,8 @@ const RENAME_CONFIRM: &str = "dialog.rename-file.confirm";
 
 fn source_files(ui: &mut Ui<'_>) -> Outcome {
     open_project(ui, "workspace", "workspace")?;
-    ui.click(&project_node("file:app/src"))?;
-    ui.expect_present(&project_node("file:app/src/main.rs"))?;
+    browse_files(ui, "app/src")?;
+    ui.expect_present(&file_node("app/src/main.rs"))?;
 
     let mark = ui.trace_mark()?;
     ui.press("ctrl-n")?;
@@ -1170,6 +1178,10 @@ fn source_files(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_no_trace(mark, "file.created")?;
     ui.expect_count("doc.tab.projects.source:", 0)?;
     choose(ui, "file", "new-file")?;
+    ui.choose_save_path(None)?;
+    ui.expect_no_trace(mark, "file.created")?;
+    ui.right_click(&file_node("app/src"))?;
+    choose_context(ui, FILES_MENU, "new-file", "projects.new-file")?;
     ui.choose_save_path(Some(ADDED_MODULE))?;
     ui.expect_trace(
         mark,
@@ -1222,8 +1234,8 @@ fn source_files(ui: &mut Ui<'_>) -> Outcome {
     replace_source_text(ui, MOVED_MODULE_TEXT)?;
     const OCCUPIED_TEXT: &str = "// preserve this file\n";
     ui.change_file(OCCUPIED, FileChange::Write(OCCUPIED_TEXT))?;
-    ui.expect_present(&project_node("file:app/src/added_module.rs"))?;
-    enter_file_rename(ui, "file:app/src/added_module.rs", "occupied.rs")?;
+    ui.expect_present(&file_node("app/src/added_module.rs"))?;
+    enter_file_rename(ui, "app/src/added_module.rs", "occupied.rs")?;
     ui.click(RENAME_CONFIRM)?;
     ui.expect_text_contains("status.message", "Cannot rename")?;
     ui.expect_text_contains("status.message", "exists")?;
@@ -1233,7 +1245,7 @@ fn source_files(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_file(ADDED_MODULE, MODULE_TEXT)?;
     ui.checkpoint("collision-preserved")?;
 
-    enter_file_rename(ui, "file:app/src/added_module.rs", "moved_module.rs")?;
+    enter_file_rename(ui, "app/src/added_module.rs", "moved_module.rs")?;
     ui.checkpoint("rename-dialog")?;
     let mark = ui.trace_mark()?;
     ui.click("dialog.rename-file.cancel")?;
@@ -1245,7 +1257,7 @@ fn source_files(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_file(ADDED_MODULE, MODULE_TEXT)?;
     expect_missing_file(ui, MOVED_MODULE)?;
 
-    enter_file_rename(ui, "file:app/src/added_module.rs", "moved_module.rs")?;
+    enter_file_rename(ui, "app/src/added_module.rs", "moved_module.rs")?;
     confirm_file_rename(ui, MOVED_MODULE)?;
     let tab_prefix = added_tab
         .strip_suffix(ADDED_MODULE)
@@ -1255,8 +1267,8 @@ fn source_files(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_absent(&added_tab)?;
     ui.expect_text("doc.source", MOVED_MODULE_TEXT)?;
     ui.expect_text("doc.save-state", "Modified")?;
-    ui.expect_selected(&project_node("file:app/src/moved_module.rs"), true)?;
-    ui.expect_absent(&project_node("file:app/src/added_module.rs"))?;
+    ui.expect_selected(&file_node("app/src/moved_module.rs"), true)?;
+    ui.expect_absent(&file_node("app/src/added_module.rs"))?;
     expect_missing_file(ui, ADDED_MODULE)?;
     ui.expect_file(MOVED_MODULE, MODULE_TEXT)?;
     ui.checkpoint("renamed-dirty-tab")?;
@@ -1305,9 +1317,10 @@ fn navigate_to_module(ui: &mut Ui<'_>, target: &str) -> Outcome {
 }
 
 fn enter_file_rename(ui: &mut Ui<'_>, node: &str, name: &str) -> Outcome {
-    ui.click(PROJECTS_TAB)?;
-    ui.right_click(&project_node(node))?;
-    choose_context(ui, PROJECT_MENU, "rename-file", "projects.rename-file")?;
+    ui.click(FILES_TAB)?;
+    reveal_project_item(ui, &file_node(node))?;
+    ui.right_click(&file_node(node))?;
+    choose_context(ui, FILES_MENU, "rename-file", "projects.rename-file")?;
     ui.click(RENAME_NAME)?;
     ui.press("ctrl-a")?;
     ui.type_text(name)?;
@@ -1317,8 +1330,8 @@ fn enter_file_rename(ui: &mut Ui<'_>, node: &str, name: &str) -> Outcome {
 /// Prepares the rename dialog before faulting its confirmation click.
 pub fn prepare_file_rename_control(ui: &mut Ui<'_>) -> Outcome {
     open_project(ui, "workspace", "workspace")?;
-    ui.click(&project_node("file:app/src"))?;
-    enter_file_rename(ui, "file:app/src/main.rs", "moved_module.rs")
+    browse_files(ui, "app/src")?;
+    enter_file_rename(ui, "app/src/main.rs", "moved_module.rs")
 }
 
 /// Clicks the Rename button and requires a filesystem move in the trace.
@@ -1732,24 +1745,32 @@ fn rust_macro_expansion(ui: &mut Ui<'_>) -> Outcome {
 
 /// Browses the module tree of closed library and binary sources.
 pub const RUST_MODULE_TREE: &str = "rust-module-tree";
-/// Fault applied to the module tree's group disclosure.
-pub const DROPPED_MODULE_TREE: &str = "dropped-module-tree-disclosure";
-const MODULE_GROUP: &str = "source-trees";
+/// Misaims the pointer at the wrong row of the Projects tree.
+pub const MISAIMED_MODULE_TREE: &str = "misaimed-module-tree-disclosure";
+const MODULE_LIB: &str = "target:module-tree:lib:module_tree";
+const MODULE_BIN: &str = "target:module-tree:bin:module-tree";
 const LIB_MODULES: &str = "source-trees/target:module-tree:lib:module_tree";
 const BIN_MODULES: &str = "source-trees/target:module-tree:bin:module-tree";
 
 /// Positions the pointer target for the module tree disclosure.
 pub fn prepare_module_tree(ui: &mut Ui<'_>) -> Outcome {
     ui.click(PROJECTS_TAB)?;
-    reveal_project_item(ui, &project_node(MODULE_GROUP))
+    reveal_project_item(ui, &project_node(MODULE_LIB))
 }
 
-/// Expands Modules, proving the pointer event reached the project tree.
+/// Discloses the library, proving the pointer reached its crate row.
 pub fn expand_module_tree(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
-    ui.click(&project_node(MODULE_GROUP))?;
-    ui.expect_trace(mark, &[("project.source-tree-toggled", "p1/source-trees")])?;
-    ui.expect_text(&project_node(MODULE_GROUP), "expanded")
+    let row = project_node(MODULE_LIB);
+    ui.click(&format!("{row}.disclosure"))?;
+    ui.expect_trace(
+        mark,
+        &[(
+            "project.source-tree-toggled",
+            "p1/target:module-tree:lib:module_tree",
+        )],
+    )?;
+    ui.expect_text(&row, "expanded")
 }
 
 fn expect_module_source(ui: &mut Ui<'_>, file: &str, line: &str, position: &str) -> Outcome {
@@ -1771,21 +1792,40 @@ fn expect_module_source(ui: &mut Ui<'_>, file: &str, line: &str, position: &str)
 }
 
 fn rust_module_tree(ui: &mut Ui<'_>) -> Outcome {
-    prepare_module_tree(ui)?;
-    expand_module_tree(ui)?;
+    open_project(ui, "module-tree", "module-tree")?;
+    ui.expect_selected(PROJECTS_TAB, true)?;
+    ui.expect_absent(&project_node("group:Sources"))?;
+    ui.expect_absent(&project_node("source-trees"))?;
+    ui.expect_text(&project_node(MODULE_LIB), "collapsed")?;
+    ui.expect_present(&project_node("target:sibling:test:workspace"))?;
+    ui.expect_present(&project_node("target:sibling:example:demo"))?;
+    ui.expect_present(&project_node("target:sibling:bench:sample"))?;
+    ui.checkpoint("projects-default")?;
+    run_module_workspace_bins(ui)?;
+
+    browse_files(ui, ".")?;
+    let notes = file_node("workspace-notes.txt");
+    reveal_project_item(ui, &notes)?;
+    ui.double_click(&notes)?;
+    ui.expect_text_contains("doc.source", "Notes for the module workspace.")?;
+    ui.checkpoint("files-workspace")?;
+    ui.expect_present(&file_node(".gitignore"))?;
+    browse_files(ui, "target")?;
+    ui.expect_present(&file_node("target/debug"))?;
+    expect_files_first_diagnostic(ui)?;
+
     let lib = project_node(LIB_MODULES);
     let bin = project_node(BIN_MODULES);
-    reveal_project_item(ui, &bin)?;
-    ui.click(&bin)?;
+    let bin_disclosure = format!("{}.disclosure", project_node(MODULE_BIN));
+    reveal_project_item(ui, &project_node(MODULE_BIN))?;
+    ui.click(&bin_disclosure)?;
     let executable = format!("{bin}/mod/executable:1");
     reveal_project_item(ui, &executable)?;
     ui.double_click(&executable)?;
     expect_module_source(ui, "main.rs", "mod executable {", "Ln 1, Col 5")?;
     ui.checkpoint("binary-module-opened")?;
-    ui.click(&bin)?;
-
-    reveal_project_item(ui, &lib)?;
-    ui.click(&lib)?;
+    ui.click(&bin_disclosure)?;
+    expand_module_tree(ui)?;
     let module = |name: &str| format!("{lib}/mod/{name}:1");
     let inactive = module("disabled_file");
     expect_label(ui, &inactive, "disabled_file (inactive)")?;
@@ -1799,6 +1839,15 @@ fn rust_module_tree(ui: &mut Ui<'_>) -> Outcome {
     let renamed = module("renamed");
     reveal_project_item(ui, &renamed)?;
     ui.click(&renamed)?;
+    ui.right_click(&renamed)?;
+    choose_context(
+        ui,
+        PROJECT_MENU,
+        "open-declaration",
+        "projects.open-declaration",
+    )?;
+    expect_module_source(ui, "lib.rs", "pub mod renamed;", "Ln 8, Col 9")?;
+    ui.checkpoint("path-module-declaration")?;
     ui.right_click(&renamed)?;
     choose_context(ui, PROJECT_MENU, "open", "projects.open-item")?;
     expect_module_source(
@@ -1817,6 +1866,7 @@ fn rust_module_tree(ui: &mut Ui<'_>) -> Outcome {
         "pub mod inside",
         "Ln 1, Col 9",
     )?;
+    expect_module_diagnostic(ui, &renamed)?;
 
     let inline = module("inline");
     reveal_project_item(ui, &inline)?;
@@ -1865,6 +1915,126 @@ fn rust_module_tree(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("modules-after-unsaved-edit")
 }
 
+fn run_module_workspace_bins(ui: &mut Ui<'_>) -> Outcome {
+    for (package, output) in [
+        ("module-tree", "root package executable"),
+        ("sibling", "sibling package executable"),
+    ] {
+        let target = project_node(&format!("target:{package}:bin:module-tree"));
+        reveal_project_item(ui, &target)?;
+        ui.click(&target)?;
+        ui.expect_selected(&target, true)?;
+        let mark = ui.trace_mark()?;
+        ui.press("f6")?;
+        ui.expect_trace(
+            mark,
+            &[("ui.key_down", "f6"), ("command.executed", "projects.run")],
+        )?;
+        expect_task(ui, "Run bin module-tree: succeeded")?;
+        expect_build_line(ui, &format!("cargo run -p {package} --bin module-tree"))?;
+        expect_build_line(ui, output)?;
+    }
+    ui.checkpoint("scoped-cargo-run")
+}
+
+fn add_missing_module(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.type_text("mod missing;")?;
+    ui.press("enter")?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_text_contains("doc.diagnostics", "unresolved module")
+    })
+}
+
+fn remove_missing_module(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.press("shift-down")?;
+    ui.press("backspace")
+}
+
+fn expect_files_first_diagnostic(ui: &mut Ui<'_>) -> Outcome {
+    browse_files(ui, "src/alternate")?;
+    let file = file_node("src/alternate/implementation.rs");
+    reveal_project_item(ui, &file)?;
+    ui.double_click(&file)?;
+    expect_module_source(
+        ui,
+        "alternate/implementation.rs",
+        "pub mod inside",
+        "Ln 1, Col 1",
+    )?;
+    add_missing_module(ui)?;
+    expect_error_badge(ui, &file)?;
+    ui.checkpoint("files-first-diagnostic")?;
+
+    prepare_module_tree(ui)?;
+    ui.expect_text(&project_node(MODULE_LIB), "collapsed")?;
+    ui.expect_text(&project_node(MODULE_BIN), "collapsed")?;
+    expect_crate_diagnostic(ui)?;
+    ui.expect_text_contains("doc.diagnostics", "unresolved module")?;
+    ui.checkpoint("collapsed-crate-from-files")?;
+    remove_missing_module(ui)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.wait_for("the crate error to clear", |snapshot| {
+            snapshot
+                .find(&project_node(MODULE_LIB))
+                .is_some_and(|row| row.label == "lib module_tree")
+        })
+        .map(drop)
+    })
+}
+
+fn expect_crate_diagnostic(ui: &mut Ui<'_>) -> Outcome {
+    expect_error_badge(ui, &project_node(MODULE_LIB))?;
+    let binary = ui.visible(&project_node(MODULE_BIN))?;
+    if binary.label != "bin module-tree" {
+        return Err(format!(
+            "the unrelated binary has a diagnostic badge: {}",
+            binary.label
+        ));
+    }
+    Ok(())
+}
+
+fn expect_module_diagnostic(ui: &mut Ui<'_>, module: &str) -> Outcome {
+    let (document, _) = selected_document(ui, "projects.source")?;
+    add_missing_module(ui)?;
+    expect_error_badge(ui, module)?;
+    expect_error_badge(ui, &project_node(MODULE_LIB))?;
+    reveal_project_item(ui, &project_node(MODULE_LIB))?;
+    ui.click(&format!("{}.disclosure", project_node(MODULE_LIB)))?;
+    ui.expect_absent(module)?;
+    expect_crate_diagnostic(ui)?;
+    ui.checkpoint("crate-diagnostic")?;
+
+    browse_files(ui, "src")?;
+    expect_error_badge(ui, &file_node("src/alternate"))?;
+    browse_files(ui, "src/alternate")?;
+    let file = file_node("src/alternate/implementation.rs");
+    expect_error_badge(ui, &file)?;
+    reveal_project_item(ui, &file)?;
+    ui.double_click(&file)?;
+    ui.expect_selected(&document, true)?;
+    ui.expect_text("doc.save-state", "Modified")?;
+    ui.checkpoint("files-diagnostic")?;
+    remove_missing_module(ui)?;
+    prepare_module_tree(ui)?;
+    expand_module_tree(ui)
+}
+
+fn expect_error_badge(ui: &mut Ui<'_>, id: &str) -> Outcome {
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.wait_for(&format!("an error badge on `{id}`"), |snapshot| {
+            snapshot
+                .find(id)
+                .is_some_and(|node| node.label.ends_with(" [error]"))
+        })
+        .map(drop)
+    })
+}
+
 /// Crosses the row budget with a collapsed inactive subtree so the continuation
 /// stays reachable beside it in the Projects tree.
 fn page_rust_modules(ui: &mut Ui<'_>, nested: &str, inactive: &str) -> Outcome {
@@ -1910,7 +2080,8 @@ fn rust_outline(ui: &mut Ui<'_>) -> Outcome {
     ui.double_click(&project_node("target:greeter:lib:greeter"))?;
     ui.expect_text_contains("doc.source", "pub fn greeting")?;
     let (library, _) = selected_document(ui, "projects.source")?;
-    ui.double_click(&project_node("file:Cargo.toml"))?;
+    browse_files(ui, ".")?;
+    ui.double_click(&file_node("Cargo.toml"))?;
     ui.expect_text_contains("doc.source", "[workspace]")?;
     let (manifest, _) = selected_document(ui, "projects.source")?;
     ui.click(&main)?;
@@ -3209,6 +3380,36 @@ fn until_answered(
 
 /// Element id of the Projects tab in the left dock.
 pub const PROJECTS_TAB: &str = "dock.left.tab.projects.tree";
+/// Element id of the Files tab in the left dock.
+pub const FILES_TAB: &str = "dock.left.tab.projects.files";
+const FILES_MENU: &str = "context.tree.projects.files";
+
+/// Element id of a path in the first project's Files tree.
+pub fn file_node(path: &str) -> String {
+    format!("view.projects.files.node.p1/files/file:{path}")
+}
+
+/// Opens Files and discloses the path's directory ancestors as needed.
+fn browse_files(ui: &mut Ui<'_>, directory: &str) -> Outcome {
+    ui.click(FILES_TAB)?;
+    let ancestors: Vec<_> = Path::new(directory)
+        .ancestors()
+        .filter(|path| !path.as_os_str().is_empty() && *path != Path::new("."))
+        .collect();
+    for path in std::iter::once(Path::new(".")).chain(ancestors.into_iter().rev()) {
+        let row = file_node(&path.to_string_lossy());
+        reveal_project_item(ui, &row)?;
+        let snapshot = ui.wait_for("the directory disclosure", |snapshot| {
+            snapshot.text(&row).is_some()
+        })?;
+        if snapshot.text(&row) == Some("collapsed") {
+            ui.click(&row)?;
+            ui.expect_text(&row, "expanded")?;
+        }
+    }
+    Ok(())
+}
+
 /// Element id of the line that shows the state of the current task.
 pub const TASK_HEADER: &str = "view.projects.output.header";
 /// Element id of the Build Output tab in the bottom dock.
@@ -5172,14 +5373,15 @@ fn edit_cargo_test(ui: &mut Ui<'_>) -> Outcome {
     expect_label(ui, TEST_RUN, "Test test first: succeeded; 1 passed")?;
     test_item(ui, "passed  smoke")?;
 
-    ui.click(PROJECTS_TAB)?;
-    ui.double_click(&project_node("file:Cargo.toml"))?;
+    browse_files(ui, ".")?;
+    ui.double_click(&file_node("Cargo.toml"))?;
     ui.expect_text_contains("doc.source", "# Tests with the same name")?;
     ui.press("down")?;
     ui.expect_text("doc.source", "[workspace]")?;
     ui.press("end")?;
     ui.type_text(" # edited in RetroWork")?;
     ui.expect_text("doc.save-state", "Modified")?;
+    ui.click(PROJECTS_TAB)?;
     ui.double_click(&target)?;
     let original = ui.read_file(TEST_SOURCE)?;
     replace_cargo_test_line(ui, FAILING_TEST)?;
@@ -6214,8 +6416,9 @@ pub fn edit_workspace_configurations(ui: &mut Ui<'_>) -> Outcome {
         ],
     )?;
     ui.checkpoint("machine-environment-reached-program")?;
-    ui.click(PROJECTS_TAB)?;
-    ui.double_click(&project_node("file:.retrowork/project.toml"))?;
+    browse_files(ui, ".retrowork")?;
+    reveal_project_item(ui, &file_node(".retrowork/project.toml"))?;
+    ui.double_click(&file_node(".retrowork/project.toml"))?;
     ui.expect_text("doc.source", "version = 1")?;
     ui.click("doc.source")?;
     ui.press("ctrl-a")?;
@@ -6644,7 +6847,7 @@ fn open_auth(ui: &mut Ui<'_>) -> Outcome {
 fn tree_selection_opens_log(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text(
         "doc.empty",
-        "No document is open. Open one from Sources or Projects.",
+        "No document is open. Open one from Sources, Projects or Files.",
     )?;
     ui.expect_absent(TAB_AUTH)?;
     ui.checkpoint("start")?;
@@ -7395,8 +7598,13 @@ fn project_import_and_multiple_roots(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains("status.message", "Opened import-folder")?;
     ui.expect_present(&project_node("group:Sources"))?;
     ui.click(&project_node("file:src"))?;
-    ui.double_click(&project_node("file:src/example.txt"))?;
+    let example = project_node("file:src/example.txt");
+    ui.double_click(&example)?;
     ui.expect_text("doc.source", "A read-only document.")?;
+    ui.right_click(&example)?;
+    choose_context(ui, PROJECT_MENU, "rename-file", "projects.rename-file")?;
+    ui.click("dialog.rename-file.cancel")?;
+    ui.expect_absent(RENAME_CONFIRM)?;
     ui.click("doc.source")?;
     ui.press("ctrl-home")?;
     ui.type_text("unexpected")?;
@@ -7634,8 +7842,8 @@ fn project_row_icons(ui: &mut Ui<'_>) -> Outcome {
     prepare_module_tree(ui)?;
     expand_module_tree(ui)?;
     let bin = project_node(BIN_MODULES);
-    reveal_project_item(ui, &bin)?;
-    ui.click(&bin)?;
+    reveal_project_item(ui, &project_node(MODULE_BIN))?;
+    ui.click(&format!("{}.disclosure", project_node(MODULE_BIN)))?;
     let executable = format!("{bin}/mod/executable:1");
     reveal_project_item(ui, &executable)?;
     ui.double_click(&executable)?;
@@ -8942,9 +9150,9 @@ fn project_context_menus(ui: &mut Ui<'_>) -> Outcome {
     expect_task(ui, "Run bin app: succeeded")?;
     expect_build_line(ui, "Hello, RetroWork!")?;
 
-    ui.click(PROJECTS_TAB)?;
-    ui.right_click(&project_node("file:Cargo.toml"))?;
-    choose_context(ui, PROJECT_MENU, "open", "projects.open-item")?;
+    browse_files(ui, ".")?;
+    ui.right_click(&file_node("Cargo.toml"))?;
+    choose_context(ui, FILES_MENU, "open", "projects.open-item")?;
     let (_, title) = selected_document(ui, "projects.source")?;
     if title != "Cargo.toml" {
         return Err(format!("expected Cargo.toml to open, got {title:?}"));

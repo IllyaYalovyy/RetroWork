@@ -6,6 +6,30 @@ use std::{borrow::Cow, ffi::OsString, fmt::Write as _, os::unix::ffi::OsStringEx
 
 const FILE_ID: &str = "file:";
 const FILE_BYTES_ID: &str = "file-bytes:";
+const DISK_PREFIX: &str = "files/";
+pub(super) const DISK_ROOT: &str = "files/file:.";
+
+pub(super) fn is_disk_id(id: &str) -> bool {
+    id.starts_with(DISK_PREFIX)
+}
+
+pub(super) fn disk_id(path: &Path) -> String {
+    format!("{DISK_PREFIX}{}", file_id(path))
+}
+
+/// Older Cargo sessions saved physical file selections with Projects row IDs.
+pub(super) fn restored_id<'a>(project: &Project, selected: &'a str) -> Cow<'a, str> {
+    if project
+        .workspace
+        .as_ref()
+        .is_some_and(|ws| !ws.package_ids.is_empty())
+        && !is_disk_id(selected)
+        && let Some(path) = file_id_path(selected)
+    {
+        return Cow::Owned(disk_id(&path));
+    }
+    Cow::Borrowed(selected)
+}
 
 /// Identifies a relative path without folding raw filename bytes into display text.
 pub(super) fn file_id(path: &Path) -> String {
@@ -21,11 +45,13 @@ pub(super) fn file_id(path: &Path) -> String {
 
 /// Whether the row represents a path, whose children are loaded on expansion.
 pub(super) fn is_file_id(id: &str) -> bool {
+    let id = id.strip_prefix(DISK_PREFIX).unwrap_or(id);
     id.starts_with(FILE_ID) || id.starts_with(FILE_BYTES_ID)
 }
 
 /// Recovers a relative path from a saved row key.
 pub(super) fn file_id_path(id: &str) -> Option<Cow<'_, Path>> {
+    let id = id.strip_prefix(DISK_PREFIX).unwrap_or(id);
     if let Some(path) = id.strip_prefix(FILE_ID) {
         return Some(Cow::Borrowed(Path::new(path)));
     }
@@ -44,6 +70,7 @@ pub(super) fn file_id_path(id: &str) -> Option<Cow<'_, Path>> {
 #[derive(Default)]
 pub(super) struct Navigation {
     pub(super) roots: Vec<TreeNode>,
+    pub(super) files: Vec<TreeNode>,
     /// Logical mappings from the last configuration that loaded successfully.
     pub(super) logical_roots: Arc<[LogicalRoot]>,
     /// Roots, relative to the project, that the project declares as generated.
@@ -127,6 +154,22 @@ impl Navigation {
             })
             .collect();
         navigation.logical_roots = roots;
+        navigation.files.push(TreeNode {
+            status: None,
+            kind: Some(RowKind::Folder),
+            id: DISK_ROOT.into(),
+            label: directory
+                .file_name()
+                .unwrap_or(directory.as_os_str())
+                .to_string_lossy()
+                .into(),
+            is_folder: true,
+            expanded: false,
+            children: Vec::new(),
+        });
+        navigation
+            .paths
+            .insert(DISK_ROOT.into(), directory.to_owned());
         navigation
     }
     pub(super) fn contains(&self, id: &str) -> bool {
@@ -156,14 +199,21 @@ impl Navigation {
                 }
             })
         }
-        find(&self.roots, id)
+        find(
+            if is_disk_id(id) {
+                &self.files
+            } else {
+                &self.roots
+            },
+            id,
+        )
     }
 
     /// A rename must leave every configured file root pointing to an existing entry.
     /// Check the row ID as well as its target so a selected symlink root cannot
     /// turn into a rename of the regular file it points to.
     pub(super) fn rename_leaf(&self, id: &str) -> Result<PathBuf, String> {
-        let path = self.leaf(id).ok_or("Select a file in Projects")?;
+        let path = self.leaf(id).ok_or("Select a file")?;
         if self.mapped_files.contains(&path)
             || self
                 .roots
@@ -196,22 +246,28 @@ impl Navigation {
                 } else {
                     ancestor
                 };
-                file_id(name)
+                if is_disk_id(selected) {
+                    disk_id(name)
+                } else {
+                    file_id(name)
+                }
             })
             .collect();
         // The saved child path is canonical. Its configured root can use an alias.
-        let selected_path = root.join(relative);
-        directories.extend(
-            self.roots
-                .iter()
-                .flat_map(|group| &group.children)
-                .filter(|node| node.is_folder)
-                .filter_map(|node| {
-                    let target = self.paths.get(&node.id)?;
-                    (selected_path != *target && selected_path.starts_with(target))
-                        .then(|| node.id.clone())
-                }),
-        );
+        if !is_disk_id(selected) {
+            let selected_path = root.join(relative);
+            directories.extend(
+                self.roots
+                    .iter()
+                    .flat_map(|group| &group.children)
+                    .filter(|node| node.is_folder)
+                    .filter_map(|node| {
+                        let target = self.paths.get(&node.id)?;
+                        (selected_path != *target && selected_path.starts_with(target))
+                            .then(|| node.id.clone())
+                    }),
+            );
+        }
         self.reread(root, &directories);
     }
 
@@ -226,16 +282,18 @@ impl Navigation {
             .filter(|node| previous.contains(&node.id))
             .map(|node| node.id.clone())
             .collect();
-        let (encoded, plain) = previous
-            .iter()
-            .partition::<Vec<_>, _>(|id| id.starts_with(FILE_BYTES_ID));
+        let (encoded, plain) = previous.iter().partition::<Vec<_>, _>(|id| {
+            id.strip_prefix(DISK_PREFIX)
+                .unwrap_or(id)
+                .starts_with(FILE_BYTES_ID)
+        });
         for id in roots.iter().chain(plain).chain(encoded) {
             if self.paths.len() >= 20_000 {
                 break;
             }
             if !self.loaded.contains(id)
                 && let Some(path) = self.paths.get(id)
-                && let Ok(children) = read_children(root, path)
+                && let Ok(children) = read_children(root, path, is_disk_id(id))
             {
                 self.install_children(id, children);
             }
@@ -272,7 +330,12 @@ impl Navigation {
                 node
             })
             .collect();
-        Self::insert_children(&mut self.roots, id, &nodes);
+        let roots = if is_disk_id(id) {
+            &mut self.files
+        } else {
+            &mut self.roots
+        };
+        Self::insert_children(roots, id, &nodes);
         self.loaded.insert(id.to_owned());
     }
 
@@ -321,7 +384,7 @@ impl ProjectWorkspace {
         let spawned = std::thread::Builder::new()
             .name("project-files".into())
             .spawn(move || {
-                let result = read_children(&root, &path);
+                let result = read_children(&root, &path, is_disk_id(&id));
                 let _ = inbox.post_blocking(Box::new(move |cx| {
                     let Some(workspace) = cx.services.get::<ProjectWorkspace>() else {
                         return;
@@ -356,7 +419,7 @@ impl ProjectWorkspace {
     }
 }
 
-fn read_children(root: &Path, path: &Path) -> Result<Vec<(TreeNode, PathBuf)>, String> {
+fn read_children(root: &Path, path: &Path, disk: bool) -> Result<Vec<(TreeNode, PathBuf)>, String> {
     let mut children = Vec::new();
     for (index, entry) in std::fs::read_dir(path)
         .map_err(|e| e.to_string())?
@@ -375,7 +438,11 @@ fn read_children(root: &Path, path: &Path) -> Result<Vec<(TreeNode, PathBuf)>, S
         let node = TreeNode {
             status: None,
             kind: Some(path_kind(kind.is_dir(), false)),
-            id: file_id(relative),
+            id: if disk {
+                disk_id(relative)
+            } else {
+                file_id(relative)
+            },
             label: entry.file_name().to_string_lossy().into(),
             children: vec![],
             is_folder: kind.is_dir(),

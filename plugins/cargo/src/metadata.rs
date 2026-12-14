@@ -83,6 +83,9 @@ pub(super) fn workspace(directory: &Path, metadata: Metadata) -> Result<Project,
         .filter(|package| members.contains(&package.id))
     {
         let name = package.name.to_string();
+        details
+            .package_ids
+            .insert(name.clone(), package.id.repr.clone());
         if package.targets.is_empty() {
             return Err(format!("package `{name}` has no targets"));
         }

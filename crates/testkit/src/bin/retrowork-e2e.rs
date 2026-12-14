@@ -873,11 +873,6 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
-        scenarios::RUST_MODULE_TREE => {
-            let workspace = directory.join("fixtures/module-tree");
-            let open = serde_json::json!([{ "root": workspace }]);
-            (workspace, open)
-        }
         scenarios::DEBUG_TEST_ATTACH => {
             let workspace = directory.join("fixtures/debug-tests");
             let open = serde_json::json!([{ "root": workspace }]);
@@ -1558,6 +1553,7 @@ fn verify_terminal_lifetime(
         let mut ui = Ui::new(app);
         scenarios::open_terminal_context(&mut ui)?;
         scenarios::launch_from_terminal_context(&mut ui)?;
+        ui.click(scenarios::PROJECTS_TAB)?;
         ui.right_click(&scenarios::project_node("project"))?;
         ui.press("escape")?;
         scenarios::launch_terminal_shortcut(&mut ui)?;
@@ -1665,10 +1661,8 @@ fn run_source_files(
                     directory.join(scenarios::MOVED_MODULE).display()
                 );
                 ui.expect_selected(&tab, true)?;
-                ui.expect_selected(
-                    &scenarios::project_node("file:app/src/moved_module.rs"),
-                    true,
-                )?;
+                ui.click(scenarios::FILES_TAB)?;
+                ui.expect_selected(&scenarios::file_node("app/src/moved_module.rs"), true)?;
                 ui.expect_text("doc.source", scenarios::MOVED_MODULE_TEXT)?;
                 ui.expect_text("doc.save-state", "Saved")?;
                 if scenarios::source_tabs(ui)?.len() != 2 {
@@ -2413,9 +2407,8 @@ fn run_session(
                     .map_err(|tabs| format!("expected two source tabs, found {tabs:?}"))?;
                 ui.click(&main)?;
                 move_cursor(ui, 2, 9)?;
-                let project_files = scenarios::project_node("group:Project Files");
-                ui.click(&project_files)?;
-                ui.expect_text(&project_files, "collapsed")?;
+                ui.click(scenarios::FILES_TAB)?;
+                ui.expect_text(&scenarios::file_node("."), "collapsed")?;
                 scenarios::open_project(ui, "finder-alpha", "alpha")?;
                 ui.click("view.projects.tree.node.p2/file:src")?;
                 ui.double_click("view.projects.tree.node.p2/file:src/reader.rs")?;
@@ -2757,8 +2750,8 @@ fn run_negative_controls(
             scenarios::RUST_SEMANTIC_HIGHLIGHTING,
         ),
         (
-            scenarios::DROPPED_MODULE_TREE,
-            Fault::DropPointer,
+            scenarios::MISAIMED_MODULE_TREE,
+            Fault::MisaimPointer { dx: 0., dy: 24. },
             scenarios::RUST_MODULE_TREE,
         ),
         (
@@ -2960,7 +2953,9 @@ fn run_negative_controls(
                     .then(|| scenarios::open_workspace_main(&mut Ui::new(&mut app)))
                     .transpose()?;
                 if scenario == scenarios::RUST_MODULE_TREE {
-                    scenarios::prepare_module_tree(&mut Ui::new(&mut app))?;
+                    let mut ui = Ui::new(&mut app);
+                    scenarios::open_project(&mut ui, "module-tree", "module-tree")?;
+                    scenarios::prepare_module_tree(&mut ui)?;
                 }
                 if scenario == scenarios::RUST_MACRO_EXPANSION {
                     scenarios::prepare_macro_expansion(&mut Ui::new(&mut app))?;
@@ -3241,8 +3236,8 @@ fn run_negative_controls(
                         scenarios::DROPPED_COMPLETION_PICK => {
                             "timed out waiting for `status.message`"
                         }
-                        scenarios::DROPPED_MODULE_TREE => {
-                            "trace has no `project.source-tree-toggled p1/source-trees`"
+                        scenarios::MISAIMED_MODULE_TREE => {
+                            "trace has no `project.source-tree-toggled p1/target:module-tree:lib:module_tree`"
                         }
                         scenarios::DROPPED_MACRO_EXPANSION => {
                             "trace has no `ui.activate menu.code.expand-macro`"

@@ -22,15 +22,16 @@ use retrowork_platform::{
     ShutdownWorker, TreeNode,
 };
 use retrowork_projects::{
-    BuildConfiguration, ProjectWorkspace, SourceLink, SourceTreeTarget, TargetSourceTree,
+    BuildConfiguration, ProjectWorkspace, SourceLink, SourceTreeTarget, SourceTrees,
+    TargetSourceTree,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod queries;
 
-use crate::module_analysis::Declaration;
-use queries::{Queries, Query, QueryKind};
+use crate::module_analysis::{Declaration, Owners};
+use queries::{Pending, Queries, Query, QueryKind};
 
 const SERVER: &str = "rust-analyzer";
 const CRATE_CONTEXT: &str = "rust-analyzer/analyzerStatus";
@@ -47,7 +48,7 @@ struct Entry {
     analysis: Option<WorkspaceAnalysis>,
     job: Option<Job>,
     pending: Option<(RequestHandle, Response)>,
-    scoped: Option<queries::Pending>,
+    scoped: Option<Pending<queries::Answer>>,
     configuration: Option<BuildConfiguration>,
     next: Option<Step>,
     read: Option<SourceRead>,
@@ -57,6 +58,7 @@ struct Entry {
     restoring: VecDeque<Page>,
     retries_left: u8,
     crate_uri: Option<Uri>,
+    scoped_root: bool,
     retry: Option<Instant>,
     tree: Rc<TargetSourceTree>,
 }
@@ -64,14 +66,18 @@ struct Entry {
 impl Entry {
     fn new(
         analysis: Result<WorkspaceAnalysis, RequestError>,
-        source: &Path,
+        target: &SourceTreeTarget,
         resume: VecDeque<Page>,
     ) -> Self {
-        let tree = match &analysis {
-            Ok(_) => message("Reading modules…"),
-            Err(error) => unavailable(&error.to_string()),
+        let label = match &analysis {
+            Ok(_) => "Reading modules…".into(),
+            Err(error) => format!("Analysis unavailable: {error}"),
         };
-        let page = file_uri(source).map(Page::root);
+        let tree = message(label);
+        // The live binary traversal keeps paging through deep inline symbols
+        // beyond the resolved crate graph. Shared sources still use the worker.
+        let scoped_root = target.package_id.is_some() && !target.target.starts_with("bin:");
+        let page = file_uri(&target.source).map(|uri| Page::crate_root(uri, scoped_root));
         let mut entry = Self {
             analysis: analysis.ok(),
             job: None,
@@ -86,6 +92,7 @@ impl Entry {
             restoring: resume,
             retries_left: 2,
             crate_uri: page.as_ref().map(|page| page.uri.clone()),
+            scoped_root,
             retry: None,
             tree,
         };
@@ -134,7 +141,7 @@ impl Entry {
     fn fail(&mut self, failure: Failure) {
         self.job = None;
         self.next = None;
-        self.tree = unavailable(&failure.reason);
+        self.tree = message(format!("Analysis unavailable: {}", failure.reason));
         if failure.retry && self.retries_left > 0 {
             self.retries_left -= 1;
             self.retry = Some(Instant::now() + RETRY);
@@ -198,7 +205,7 @@ impl Entry {
                 }
                 self.restoring.clear();
                 if !self.route.is_empty() {
-                    let page = Page::root(crate_uri.clone());
+                    let page = Page::crate_root(crate_uri.clone(), self.scoped_root);
                     self.follow(page);
                     self.advance(modules, shell, root, target, reading);
                     return;
@@ -212,13 +219,14 @@ impl Entry {
                 navigation: &modules.navigation,
                 page: &self.page,
                 crate_uri,
+                scoped_root: self.scoped_root,
             };
             let continuation = self
                 .current_page
                 .as_ref()
                 .is_some_and(|page| page.is_continuation(links.crate_uri));
             if job.roots.is_empty() && continuation {
-                let root_page = Page::root(links.crate_uri.clone());
+                let root_page = Page::crate_root(links.crate_uri.clone(), self.scoped_root);
                 self.restoring.clear();
                 self.follow(root_page);
                 self.advance(modules, shell, root, target, reading);
@@ -231,13 +239,16 @@ impl Entry {
         if let Step::Scoped(file, kind) = step {
             let query = Query {
                 root: root.to_owned(),
-                target: target.clone(),
                 revision: analysis,
                 configuration: self.configuration.clone(),
-                kind: *kind,
-                path: file.page.path.clone(),
             };
-            match modules.queries.borrow_mut().submit(query, shell) {
+            let (target, kind, path) = (target.clone(), *kind, file.page.path.clone());
+            match modules
+                .queries
+                .borrow_mut()
+                .submit(query, shell, move |analysis| {
+                    queries::module_rows(analysis, &target, kind, path)
+                }) {
                 Ok(pending) => self.scoped = Some(pending),
                 Err(error) => self.fail(Failure {
                     reason: error,
@@ -278,14 +289,82 @@ impl Entry {
     }
 }
 
-/// Keeps only expanded targets and publishes only complete trees from the current analysis.
+/// A diagnostic ownership result belongs to one Cargo configuration and source revision.
+struct DiagnosticOwners {
+    query: Query,
+    paths: Vec<PathBuf>,
+    pending: Option<Pending<Owners>>,
+    targets: BTreeMap<SourceTreeTarget, Rc<[PathBuf]>>,
+}
+
+/// Publishes module pages and Cargo ownership of diagnosed paths.
 struct Modules {
     projects: Rc<ProjectWorkspace>,
     servers: Rc<LanguageServers>,
     entries: RefCell<BTreeMap<Key, Entry>>,
+    owners: RefCell<BTreeMap<PathBuf, DiagnosticOwners>>,
     navigation: Rc<Navigation>,
     reader: SourceReader,
     queries: RefCell<Queries>,
+}
+
+impl Modules {
+    fn update_diagnostic_owners(&self, shell: &Shell) {
+        let paths = self.projects.source_diagnostic_paths("cargo", shell);
+        let mut owners = self.owners.borrow_mut();
+        owners.retain(|root, _| paths.contains_key(root));
+        for (root, paths) in paths {
+            let Ok(revision) = self.servers.running_workspace_analysis(SERVER, &root) else {
+                owners.remove(&root);
+                continue;
+            };
+            let configuration = self.projects.build_configuration_for_root(&root);
+            if let Some(entry) = owners.get_mut(&root)
+                && entry.query.revision == revision
+                && entry.query.configuration == configuration
+                && entry.paths == paths
+            {
+                if let Some(result) = entry
+                    .pending
+                    .as_ref()
+                    .and_then(|reply| reply.lock().unwrap().take())
+                {
+                    entry.pending = None;
+                    if let Ok(targets) = result {
+                        entry.targets = targets
+                            .into_iter()
+                            .map(|(target, paths)| (target, paths.into()))
+                            .collect();
+                    }
+                }
+                continue;
+            }
+            // Drop stale replies before replacing the request. The worker skips
+            // queued queries whose receiver is gone.
+            owners.remove(&root);
+            let query = Query {
+                root: root.clone(),
+                revision,
+                configuration,
+            };
+            let files = paths.clone();
+            if let Ok(pending) =
+                self.queries
+                    .borrow_mut()
+                    .submit(query.clone(), shell, move |analysis| analysis.owners(files))
+            {
+                owners.insert(
+                    root,
+                    DiagnosticOwners {
+                        query,
+                        paths,
+                        pending: Some(pending),
+                        targets: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+    }
 }
 
 impl ModuleResource for Modules {
@@ -295,20 +374,22 @@ impl ModuleResource for Modules {
 
     fn begin_shutdown(&self) -> Option<ShutdownWorker> {
         self.entries.borrow_mut().clear();
+        self.owners.borrow_mut().clear();
         self.queries.borrow_mut().shutdown()
     }
 }
 
 impl DocumentObserver for Modules {
     fn documents_changed(&self, shell: &Shell) {
-        let selected = self.projects.expanded_source_trees("cargo");
+        self.update_diagnostic_owners(shell);
+        let targets = self.projects.expanded_source_trees("cargo");
         let mut entries = self.entries.borrow_mut();
         entries.retain(|key, entry| {
-            let keep = selected.contains(key);
-            if !keep {
-                entry.cancel(&self.servers);
+            if targets.contains(key) {
+                return true;
             }
-            keep
+            entry.cancel(&self.servers);
+            false
         });
         let mut busy = entries
             .values()
@@ -318,12 +399,12 @@ impl DocumentObserver for Modules {
             .values()
             .filter(|entry| entry.read.is_some())
             .count();
-        for (root, target) in selected {
+        for (root, target) in targets {
             let analysis = self.servers.workspace_analysis(SERVER, &root, shell);
             let configuration = self.projects.build_configuration_for_root(&root);
             let entry = entries
                 .entry((root.clone(), target.clone()))
-                .or_insert_with(|| Entry::new(analysis.clone(), &target.source, VecDeque::new()));
+                .or_insert_with(|| Entry::new(analysis.clone(), &target, VecDeque::new()));
             busy -= usize::from(entry.pending.is_some() || entry.scoped.is_some());
             reads -= usize::from(entry.read.is_some());
             if analysis.is_err()
@@ -337,7 +418,7 @@ impl DocumentObserver for Modules {
                     .chain(&entry.restoring)
                     .cloned()
                     .collect();
-                *entry = Entry::new(analysis, &target.source, resume);
+                *entry = Entry::new(analysis, &target, resume);
                 entry.configuration = configuration;
             } else {
                 let selected = entry.page.take();
@@ -375,6 +456,7 @@ pub(super) fn contribute(
         projects: projects.clone(),
         servers: servers.clone(),
         entries: RefCell::default(),
+        owners: RefCell::default(),
         navigation: cx.require_service()?,
         reader: SourceReader::new(cx.inbox()),
         queries: RefCell::new(
@@ -385,44 +467,57 @@ pub(super) fn contribute(
     projects.register_source_trees(
         cx,
         "cargo",
-        Rc::new(move |root, target| {
-            cache
-                .upgrade()
-                .and_then(|modules| {
-                    Some(
-                        modules
-                            .entries
-                            .borrow()
-                            .get(&(root.to_owned(), target.clone()))?
-                            .tree
-                            .clone(),
-                    )
-                })
-                .unwrap_or_else(|| message("Reading modules…"))
-        }),
+        SourceTrees {
+            tree: Rc::new({
+                let cache = cache.clone();
+                move |root, target| {
+                    cache
+                        .upgrade()
+                        .and_then(|modules| {
+                            let entries = modules.entries.borrow();
+                            Some(
+                                entries
+                                    .get(&(root.to_owned(), target.clone()))?
+                                    .tree
+                                    .clone(),
+                            )
+                        })
+                        .unwrap_or_else(|| message("Reading modules…".into()))
+                }
+            }),
+            diagnostic_paths: Rc::new(move |root, target| {
+                cache
+                    .upgrade()
+                    .and_then(|modules| {
+                        let owners = modules.owners.borrow();
+                        owners.get(root)?.targets.get(target).cloned()
+                    })
+                    .unwrap_or_default()
+            }),
+        },
     )?;
     cx.manage(modules.clone());
     cx.observe_documents(modules);
     Ok(())
 }
 
-fn message(label: &str) -> Rc<TargetSourceTree> {
+fn message(label: String) -> Rc<TargetSourceTree> {
     Rc::new(TargetSourceTree {
-        rows: vec![TreeNode {
-            status: None,
-            kind: None,
-            id: "status".into(),
-            label: label.into(),
-            is_folder: false,
-            expanded: false,
-            children: Vec::new(),
-        }],
+        rows: vec![status_row(label)],
         ..TargetSourceTree::default()
     })
 }
 
-fn unavailable(reason: &str) -> Rc<TargetSourceTree> {
-    message(&format!("Analysis unavailable: {reason}"))
+fn status_row(label: String) -> TreeNode {
+    TreeNode {
+        status: None,
+        kind: None,
+        id: "status".into(),
+        label,
+        is_folder: false,
+        expanded: false,
+        children: Vec::new(),
+    }
 }
 
 #[derive(Debug)]
@@ -478,6 +573,13 @@ impl Page {
             inactive: false,
             path: Vec::new(),
             scoped: None,
+        }
+    }
+
+    fn crate_root(uri: Uri, scoped: bool) -> Self {
+        Self {
+            scoped: scoped.then_some(QueryKind::Children),
+            ..Self::root(uri)
         }
     }
 
@@ -890,26 +992,24 @@ impl Job {
     }
 
     fn finish(&self, links: Links<'_>, continuation: bool) -> TargetSourceTree {
-        let mut targets = BTreeMap::new();
-        let mut rows = self.rows(None, "mod", &links, &mut targets);
+        let mut tree = TargetSourceTree::default();
+        let mut rows = self.rows(None, "mod", &links, &mut tree);
         if rows.is_empty() {
-            rows = message("No modules").rows.clone();
+            rows.push(status_row("No modules".into()));
         }
         if continuation {
             rows.insert(
                 0,
                 links.page_row(
-                    Page::root(links.crate_uri.clone()),
+                    Page::crate_root(links.crate_uri.clone(), links.scoped_root),
                     "back",
                     "Back to crate modules",
-                    &mut targets,
+                    &mut tree.links,
                 ),
             );
         }
-        TargetSourceTree {
-            rows,
-            links: targets,
-        }
+        tree.rows = rows;
+        tree
     }
 
     fn rows(
@@ -917,7 +1017,7 @@ impl Job {
         parent: Option<usize>,
         prefix: &str,
         links: &Links<'_>,
-        targets: &mut BTreeMap<String, SourceLink>,
+        tree: &mut TargetSourceTree,
     ) -> Vec<TreeNode> {
         let mut names = BTreeMap::new();
         let indices = parent.map_or(&self.roots, |index| &self.nodes[index].children);
@@ -928,42 +1028,24 @@ impl Job {
                 let occurrence = names.entry(&node.name).or_insert(0);
                 *occurrence += 1;
                 let id = format!("{prefix}/{}:{}", node.name, occurrence);
-                let (uri, position) = node.destination();
-                if let Some(file) = path_of(uri) {
-                    let root = links.root.to_owned();
-                    let navigation = Rc::clone(links.navigation);
-                    if node.scoped {
-                        if let Some(digest) = links.digests.get(&file).cloned() {
-                            targets.insert(
-                                id.clone(),
-                                Rc::new(move |shell| {
-                                    if let Some(location) = SourceLocation::from_digest(
-                                        shell,
-                                        file.clone(),
-                                        position,
-                                        digest.clone(),
-                                    ) {
-                                        navigation.open_location(&location, &root, shell);
-                                    } else {
-                                        shell.set_status(
-                                            "The module source changed. Reopen the module tree.",
-                                        );
-                                    }
-                                }),
-                            );
-                        }
-                    } else if let Some(location) =
-                        links.sources.location(&file, position, links.encoding)
-                    {
-                        targets.insert(
-                            id.clone(),
-                            Rc::new(move |shell| {
-                                navigation.open_location(&location, &root, shell);
-                            }),
-                        );
-                    }
+                let paths = std::iter::once(&node.declaration)
+                    .chain(node.definition.iter().map(|(uri, _)| uri))
+                    .filter_map(path_of)
+                    .collect();
+                tree.files.insert(id.clone(), paths);
+                if let Some(declaration) = links.source(node, &node.declaration, node.position) {
+                    let implementation = node
+                        .definition
+                        .as_ref()
+                        .filter(|_| node.context_error.is_none())
+                        .and_then(|(uri, position)| links.source(node, uri, *position));
+                    tree.links.insert(
+                        id.clone(),
+                        implementation.unwrap_or_else(|| declaration.clone()),
+                    );
+                    tree.declarations.insert(id.clone(), declaration);
                 }
-                let mut children = self.rows(Some(index), &id, links, targets);
+                let mut children = self.rows(Some(index), &id, links, tree);
                 if let Some(reason) = &node.context_error {
                     children.push(TreeNode {
                         status: None,
@@ -995,21 +1077,10 @@ impl Job {
                 page.clone(),
                 &format!("{prefix}/more"),
                 "More modules…",
-                targets,
+                &mut tree.links,
             ));
         }
         rows
-    }
-}
-
-impl Node {
-    fn destination(&self) -> (&Uri, Position) {
-        self.definition
-            .as_ref()
-            .filter(|_| self.context_error.is_none())
-            .map_or((&self.declaration, self.position), |(uri, position)| {
-                (uri, *position)
-            })
     }
 }
 
@@ -1022,9 +1093,33 @@ struct Links<'a> {
     navigation: &'a Rc<Navigation>,
     page: &'a Rc<RefCell<Option<Page>>>,
     crate_uri: &'a Uri,
+    scoped_root: bool,
 }
 
 impl Links<'_> {
+    fn source(&self, node: &Node, uri: &Uri, position: Position) -> Option<SourceLink> {
+        let file = path_of(uri)?;
+        let root = self.root.to_owned();
+        let navigation = Rc::clone(self.navigation);
+        if node.scoped {
+            let digest = self.digests.get(&file)?.clone();
+            Some(Rc::new(move |shell| {
+                if let Some(location) =
+                    SourceLocation::from_digest(shell, file.clone(), position, digest.clone())
+                {
+                    navigation.open_location(&location, &root, shell);
+                } else {
+                    shell.set_status("The module source changed. Reopen the module tree.");
+                }
+            }))
+        } else {
+            let location = self.sources.location(&file, position, self.encoding)?;
+            Some(Rc::new(move |shell| {
+                navigation.open_location(&location, &root, shell)
+            }))
+        }
+    }
+
     fn page_row(
         &self,
         page: Page,
@@ -1171,8 +1266,13 @@ mod tests {
 
     #[test]
     fn repeated_unlinked_diagnostics_stop_retrying_until_the_entry_is_replaced() {
-        let source = Path::new("/test/lib.rs");
-        let mut entry = Entry::new(Err(RequestError::NotServed), source, VecDeque::new());
+        let target = SourceTreeTarget {
+            unit: "test".into(),
+            package_id: None,
+            target: "lib:test".into(),
+            source: "/test/lib.rs".into(),
+        };
+        let mut entry = Entry::new(Err(RequestError::NotServed), &target, VecDeque::new());
         entry.start(test_page());
         for _ in 0..2 {
             entry.fail(Failure {
@@ -1189,7 +1289,7 @@ mod tests {
         });
         assert!(entry.retry.is_none());
         assert_eq!(entry.tree.rows[0].label, "Analysis unavailable: unlinked");
-        let reopened = Entry::new(Err(RequestError::NotServed), source, VecDeque::new());
+        let reopened = Entry::new(Err(RequestError::NotServed), &target, VecDeque::new());
         assert_eq!(reopened.retries_left, 2);
     }
 }

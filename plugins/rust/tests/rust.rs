@@ -1637,6 +1637,50 @@ fn analysis_takes_features_target_and_environment_from_the_build_configuration()
 }
 
 #[test]
+fn build_diagnostics_on_a_closed_crate_do_not_start_rust_analysis() {
+    let fixture = cursor_package("compile_error!(\"broken Rust source\");\n");
+    let root = fixture.path().canonicalize().unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let source = root.join("src/lib.rs");
+    let build = CommandId::literal(retrowork_projects::COMMAND_BUILD);
+    platform.execute(&build, None).unwrap();
+    settle(
+        &mut platform,
+        "the build finishes with an error in the unopened source",
+        |p| {
+            p.shell()
+                .trace()
+                .since(0)
+                .iter()
+                .any(|event| event.kind == "task.finished" && event.detail.contains("failed"))
+                && problem_rows(p)
+                    .iter()
+                    .any(|row| row[1].contains("broken Rust source"))
+        },
+    );
+    assert_eq!(state(&platform), None);
+    let Some(ViewContent::Tree(tree)) =
+        platform.view_content(&ViewId::literal(retrowork_projects::VIEW_TREE))
+    else {
+        panic!("expected the Projects tree");
+    };
+    assert_eq!(
+        tree.visible()
+            .into_iter()
+            .find(|(_, row)| row.id == "p1/target:sample:lib:sample")
+            .and_then(|(_, row)| row.status.as_deref()),
+        Some("[error]")
+    );
+    fs::write(&source, "pub fn recovered() {}\n").unwrap();
+    platform.execute(&build, None).unwrap();
+    settle(&mut platform, "the build retry succeeds", |p| {
+        cargo_status(p, "Build passed")
+    });
+    assert_eq!(state(&platform), None);
+}
+
+#[test]
 fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
     use retrowork_projects::{VIEW_HEALTH, VIEW_TREE, config::ProjectConfig};
 
@@ -1660,6 +1704,7 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
             .iter()
             .any(|row| row.label.starts_with("Workspace retry · Rust toolchain:"))
     );
+
     let manifest = root.join("Cargo.toml");
     let original = fs::read(&manifest).unwrap();
     fs::write(&manifest, "[invalid").unwrap();
@@ -5209,6 +5254,10 @@ fn copy_module_tree_fixture(root: &Path) {
         "src/nested/deeper.rs",
         "src/alternate/implementation.rs",
         "src/disabled_file.rs",
+        "sibling/Cargo.toml",
+        "sibling/src/lib.rs",
+        "sibling/src/main.rs",
+        "sibling/tests/workspace.rs",
     ] {
         let path = root.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -5217,8 +5266,180 @@ fn copy_module_tree_fixture(root: &Path) {
 }
 
 #[test]
+fn target_badges_follow_module_ownership_through_collapse() {
+    const LIBRARY: &str = "p1/target:module-tree:lib:module_tree";
+    const BINARY: &str = "p1/target:module-tree:bin:module-tree";
+    const MODULES: &str = "p1/source-trees/target:module-tree:lib:module_tree/mod";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    copy_module_tree_fixture(&root);
+    let declaration = root.join("src/lib.rs");
+    let outside = root.join("outside.rs");
+    let mut source = fs::read_to_string(&declaration).unwrap();
+    source.push_str("\n#[path = \"../outside.rs\"] mod outside;\n");
+    fs::write(&declaration, source).unwrap();
+    fs::write(&outside, "pub fn value() {}\n").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
+    let view = ViewId::literal(retrowork_projects::VIEW_TREE);
+    let toggle = |platform: &mut Platform, id: &str| {
+        platform
+            .view_event(
+                &ViewTarget::View(view.clone()),
+                ViewEvent::TreeToggle(id.into()),
+            )
+            .unwrap();
+    };
+    let row = |platform: &Platform, id: &str| {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+            panic!("expected Projects tree");
+        };
+        tree.visible()
+            .into_iter()
+            .find_map(|(_, row)| (row.id == id).then(|| row.clone()))
+    };
+    let problem = |file: &Path, severity| retrowork_projects::Diagnostic {
+        severity,
+        message: "test diagnostic".into(),
+        location: Some(retrowork_projects::Location {
+            file: file.to_owned(),
+            line: 1,
+            column: 1,
+        }),
+    };
+    let files = ViewId::literal(retrowork_projects::VIEW_FILES);
+    let files_target = ViewTarget::View(files.clone());
+    let implementation = "p1/files/file:src/alternate/implementation.rs";
+    for (directory, child) in [
+        (".", "p1/files/file:src"),
+        ("src", "p1/files/file:src/alternate"),
+        ("src/alternate", implementation),
+    ] {
+        platform
+            .view_event(
+                &files_target,
+                ViewEvent::TreeToggle(format!("p1/files/file:{directory}")),
+            )
+            .unwrap();
+        settle(&mut platform, "the Files directory opens", |p| {
+            matches!(p.view_content(&files), Some(ViewContent::Tree(tree))
+                if tree.visible().iter().any(|(_, row)| row.id == child))
+        });
+    }
+    platform
+        .view_event(
+            &files_target,
+            ViewEvent::TreeActivate(implementation.into()),
+        )
+        .unwrap();
+    settle(&mut platform, "the Files document opens", |p| {
+        p.shell()
+            .active_document()
+            .is_some_and(|document| document.provider.session().is_some())
+    });
+    let document = platform.shell().active_document().unwrap();
+    assert_eq!(
+        document.backing_file().unwrap(),
+        root.join("src/alternate/implementation.rs")
+    );
+    let id = document.id;
+    let edited = "mod missing;\npub mod inside {}\n";
+    edit_policy_source(&mut platform, id, edited);
+    settle(
+        &mut platform,
+        "a Files edit marks its undisclosed crate",
+        |p| {
+            row(p, LIBRARY)
+                .is_some_and(|row| !row.expanded && row.status.as_deref() == Some("[error]"))
+        },
+    );
+    let Some(ViewContent::Tree(tree)) = platform.view_content(&files) else {
+        panic!("expected Files tree");
+    };
+    assert!(
+        tree.visible().iter().any(|(_, row)| {
+            row.id == implementation && row.status.as_deref() == Some("[error]")
+        })
+    );
+    assert!(
+        platform
+            .shell()
+            .document(id)
+            .unwrap()
+            .provider
+            .session()
+            .is_some_and(|source| {
+                source.text() == edited
+                    && source
+                        .diagnostics()
+                        .iter()
+                        .any(|diagnostic| diagnostic.severity == Severity::Error)
+            })
+    );
+    assert_eq!(row(&platform, BINARY).unwrap().status, None);
+    edit_policy_source(&mut platform, id, "pub mod inside {}\n");
+    settle(
+        &mut platform,
+        "the crate badge clears after fixing the edit",
+        |p| row(p, LIBRARY).unwrap().status.is_none(),
+    );
+
+    toggle(&mut platform, LIBRARY);
+    toggle(&mut platform, BINARY);
+    settle(&mut platform, "both crate trees are available", |p| {
+        row(p, &format!("{MODULES}/outside:1")).is_some()
+            && row(
+                p,
+                "p1/source-trees/target:module-tree:bin:module-tree/mod/executable:1",
+            )
+            .is_some()
+    });
+
+    for (name, implementation) in [
+        ("renamed", root.join("src/alternate/implementation.rs")),
+        ("outside", outside),
+    ] {
+        let module = format!("{MODULES}/{name}:1");
+        projects.set_background_problems(
+            &root,
+            "test",
+            vec![
+                problem(&declaration, Severity::Warning),
+                problem(&implementation, Severity::Error),
+            ],
+        );
+        assert_eq!(
+            row(&platform, &module).unwrap().status.as_deref(),
+            Some("[error]")
+        );
+        platform
+            .view_event(
+                &ViewTarget::View(view.clone()),
+                ViewEvent::TreeSelect(LIBRARY.into()),
+            )
+            .unwrap();
+        settle(
+            &mut platform,
+            "the owning crate aggregates errors before warnings",
+            |p| row(p, LIBRARY).unwrap().status.as_deref() == Some("[error]"),
+        );
+        assert_eq!(row(&platform, BINARY).unwrap().status, None);
+        toggle(&mut platform, LIBRARY);
+        assert!(row(&platform, &module).is_none());
+        assert_eq!(
+            row(&platform, LIBRARY).unwrap().status.as_deref(),
+            Some("[error]")
+        );
+        toggle(&mut platform, LIBRARY);
+        settle(&mut platform, "reopening resolves the module again", |p| {
+            row(p, &module).is_some_and(|row| row.status.as_deref() == Some("[error]"))
+        });
+    }
+}
+
+#[test]
 fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
-    const GROUP: &str = "p1/source-trees";
     const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
     const BIN: &str = "p1/source-trees/target:module-tree:bin:module-tree";
 
@@ -5257,11 +5478,9 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
     };
     assert!(platform.shell().documents().is_empty());
     assert!(state(&platform).is_none());
-    toggle(&mut platform, GROUP);
-    toggle(&mut platform, LIB);
-    toggle(&mut platform, BIN);
-    toggle(&mut platform, "p1/file:src");
-    assert!(has(&platform, "p1/file:src", "src"));
+    toggle(&mut platform, LIB.replace("/source-trees/", "/").as_str());
+    toggle(&mut platform, BIN.replace("/source-trees/", "/").as_str());
+    assert!(!has(&platform, "p1/file:src", "src"));
     assert!(
         labels(&platform)
             .iter()
@@ -5283,6 +5502,20 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         },
     );
     assert!(platform.shell().documents().is_empty());
+    let test_target = "p1/target:sibling:test:workspace";
+    toggle(&mut platform, test_target);
+    settle(
+        &mut platform,
+        "the test target resolves its own modules",
+        |p| {
+            has(
+                p,
+                "p1/source-trees/target:sibling:test:workspace/mod/suite:1",
+                "suite",
+            )
+        },
+    );
+    toggle(&mut platform, test_target);
     assert!(has(
         &platform,
         &format!("{LIB}/mod/inline:1/child:1"),
@@ -5346,6 +5579,26 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         tree.visible()
             .iter()
             .any(|(_, node)| node.id == format!("{renamed}/inside:1"))
+    );
+    platform
+        .execute(&CommandId::literal("projects.open-declaration"), None)
+        .unwrap();
+    settle(
+        &mut platform,
+        "the path module opens its declaration",
+        |p| {
+            p.shell().active_document().is_some_and(|doc| {
+                doc.backing_file()
+                    .is_some_and(|path| path.ends_with("src/lib.rs"))
+                    && matches!(doc.provider.content(p.shell()), ViewContent::Source(source)
+                    if source.reveal.is_some_and(|jump| jump.point == TextPoint::new(8, 9)))
+            })
+        },
+    );
+    settle(
+        &mut platform,
+        "the module remains selectable after opening its declaration",
+        |p| has(p, &renamed, "renamed"),
     );
     platform
         .execute(
@@ -5467,8 +5720,8 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         },
     );
 
-    toggle(&mut platform, LIB);
-    toggle(&mut platform, LIB);
+    toggle(&mut platform, LIB.replace("/source-trees/", "/").as_str());
+    toggle(&mut platform, LIB.replace("/source-trees/", "/").as_str());
     settle(&mut platform, "the expanded branch can be retried", |p| {
         has(p, &format!("{optional}/leaf:1"), "leaf")
     });
@@ -5742,6 +5995,7 @@ fn selected_module_definitions(
         ("disabled", false, "without.rs", "disabled_leaf", 1),
     ] {
         let target = SourceTreeTarget {
+            package_id: None,
             unit: package.into(),
             target: format!("lib:{package}"),
             source: root.join("src").join(topology.crate_file(package)),
@@ -5862,6 +6116,7 @@ fn module_analysis_worker() -> &'static Path {
 
 fn module_tree_library(root: &Path) -> SourceTreeTarget {
     SourceTreeTarget {
+        package_id: None,
         unit: "module-tree".into(),
         target: "lib:module_tree".into(),
         source: root.join("src/lib.rs"),
@@ -6325,6 +6580,7 @@ fn target_module_query_can_continue_after_an_oversized_reply() {
     fs::create_dir_all(&root).unwrap();
     shared_module_fixture(&root, SharedSource::Child);
     let target = |package: &str| SourceTreeTarget {
+        package_id: None,
         unit: package.into(),
         target: format!("lib:{package}"),
         source: root.join("src").join(format!("{package}.rs")),
@@ -6520,14 +6776,13 @@ fn projects_shared_modules(topology: SharedSource) {
                     if source.reveal.is_some_and(|jump| jump.point == point))
         })
     };
-    toggle(&mut platform, "p1/source-trees");
     let mut parents = Vec::new();
     for (package, extra, implementation) in [
         ("enabled", true, "src/with.rs"),
         ("disabled", false, "src/without.rs"),
     ] {
         let branch = format!("p1/source-trees/target:{package}:lib:{package}");
-        toggle(&mut platform, &branch);
+        toggle(&mut platform, &branch.replace("/source-trees/", "/"));
         let mut parent = format!("{branch}/mod");
         if topology.crate_file(package) != "shared.rs" {
             parent.push_str("/shared:1");
@@ -6654,7 +6909,20 @@ fn projects_shared_modules(topology: SharedSource) {
         );
     }
     assert_eq!(fs::read_to_string(&shared).unwrap(), saved);
-    open(&mut platform, "p1/file:Cargo.toml");
+    let files = ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_FILES));
+    platform
+        .view_event(&files, ViewEvent::TreeToggle("p1/files/file:.".into()))
+        .unwrap();
+    settle(&mut platform, "Files lists the workspace manifest", |p| {
+        matches!(p.view_content(&ViewId::literal(retrowork_projects::VIEW_FILES)),
+            Some(ViewContent::Tree(tree)) if tree.visible().iter().any(|(_, row)| row.id == "p1/files/file:Cargo.toml"))
+    });
+    platform
+        .view_event(
+            &files,
+            ViewEvent::TreeActivate("p1/files/file:Cargo.toml".into()),
+        )
+        .unwrap();
     assert_eq!(
         platform
             .shell()
@@ -6716,11 +6984,10 @@ fn projects_refreshes_scoped_modules_after_a_multi_frame_unsaved_revision() {
     }
     let id = ViewId::literal(retrowork_projects::VIEW_TREE);
     let view = ViewTarget::View(id.clone());
-    for node in ["p1/source-trees", BRANCH] {
-        platform
-            .view_event(&view, ViewEvent::TreeToggle(node.into()))
-            .unwrap();
-    }
+    let target_id = BRANCH.replace("/source-trees/", "/");
+    platform
+        .view_event(&view, ViewEvent::TreeToggle(target_id.clone()))
+        .unwrap();
     settle(
         &mut platform,
         "both ends of the dirty revision appear in the scoped hierarchy",
@@ -6731,7 +6998,7 @@ fn projects_refreshes_scoped_modules_after_a_multi_frame_unsaved_revision() {
             let Some(target) = tree
                 .visible()
                 .into_iter()
-                .find_map(|(_, row)| (row.id == BRANCH).then_some(row))
+                .find_map(|(_, row)| (row.id == target_id).then_some(row))
             else {
                 return false;
             };
@@ -6782,7 +7049,7 @@ fn projects_reuses_scoped_workers_across_two_expanded_workspaces() {
                 .unwrap_or(false)
         })
     };
-    for (index, root) in roots.iter().enumerate() {
+    for root in &roots {
         shared_module_fixture(root, SharedSource::Root);
         open_project(&mut platform, root);
         platform
@@ -6791,8 +7058,6 @@ fn projects_reuses_scoped_workers_across_two_expanded_workspaces() {
                 Some(&json!({"name":"Extra"})),
             )
             .unwrap();
-        let prefix = format!("p{}/source-trees", index + 1);
-        toggle(&mut platform, prefix);
     }
     let servers = platform.services().get::<LanguageServers>().unwrap();
     settle(&mut platform, "both workspace servers have loaded", |p| {
@@ -6805,12 +7070,12 @@ fn projects_reuses_scoped_workers_across_two_expanded_workspaces() {
     let mut workers = Vec::new();
     for (index, root) in roots.iter().enumerate() {
         let branch = format!("p{}/source-trees/target:enabled:lib:enabled", index + 1);
-        toggle(&mut platform, branch.clone());
+        toggle(&mut platform, branch.replace("/source-trees/", "/"));
         wait_for_target(&mut platform, &branch);
         workers.push(worker(root).unwrap());
     }
     let other = "p1/source-trees/target:disabled:lib:disabled";
-    toggle(&mut platform, other.into());
+    toggle(&mut platform, other.replace("/source-trees/", "/"));
     wait_for_target(&mut platform, other);
     for (root, process) in roots.iter().zip(&workers) {
         assert_eq!(worker(root).as_ref(), Some(process));

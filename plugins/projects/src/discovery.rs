@@ -307,7 +307,10 @@ impl ProjectWorkspace {
                     );
                     let mut navigation = navigation::Navigation::new(&project, &config, suggested);
                     if let Some(selected) = &saved_selection {
-                        navigation.read_selection(&project.root, selected);
+                        navigation.read_selection(
+                            &project.root,
+                            &navigation::restored_id(&project, selected),
+                        );
                     }
                     let facts = match &provider {
                         Some(provider) => {

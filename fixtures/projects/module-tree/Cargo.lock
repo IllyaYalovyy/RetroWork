@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "module-tree"
 version = "0.1.0"
+dependencies = [
+ "sibling",
+]
+
+[[package]]
+name = "sibling"
+version = "0.1.0"

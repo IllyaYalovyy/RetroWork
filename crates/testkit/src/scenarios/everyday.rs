@@ -422,13 +422,15 @@ pub fn search_everyday(ui: &mut Ui<'_>) -> Outcome {
 /// Repairs an invalid manifest in the editor while retaining the open workspace.
 pub fn recover_everyday_manifest(ui: &mut Ui<'_>) -> Outcome {
     let original = ui.read_file(REFRESH_MANIFEST)?;
-    ui.double_click(&project_node("file:Cargo.toml"))?;
+    browse_files(ui, ".")?;
+    ui.double_click(&file_node("Cargo.toml"))?;
     ui.click("doc.source")?;
     ui.press("ctrl-home")?;
     ui.type_text("!")?;
     let mark = ui.trace_mark()?;
     ui.press("ctrl-s")?;
     ui.expect_trace(mark, &[("project.refresh_failed", "cargo metadata")])?;
+    ui.click(PROJECTS_TAB)?;
     ui.expect_present(&project_node("target:app:bin:app"))?;
     reach_dock_tab(ui, "bottom", HEALTH_TAB)?;
     let problem = health_entry(ui, "Reload", "cargo metadata")?;

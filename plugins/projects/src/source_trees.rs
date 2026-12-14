@@ -1,8 +1,7 @@
-//! Optional language-specific source trees alongside the project's file groups.
+//! Optional language-specific source trees under a build target.
 
 use super::*;
 
-const GROUP: &str = "source-trees";
 const PREFIX: &str = "source-trees/";
 
 /// Opens a source location using the contributing language's position format.
@@ -15,21 +14,35 @@ pub struct TargetSourceTree {
     pub rows: Vec<TreeNode>,
     /// Navigation links keyed by row identifier.
     pub links: BTreeMap<String, SourceLink>,
+    /// Jumps to the module declaration, including for a module in a separate file.
+    pub declarations: BTreeMap<String, SourceLink>,
+    /// Source paths with diagnostics that belong to each row.
+    pub files: BTreeMap<String, Vec<PathBuf>>,
 }
 
 /// Cargo or another provider's target identity and canonical crate source.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct SourceTreeTarget {
     /// Stable identity of the owning package within the project.
     pub unit: String,
+    /// Opaque Cargo metadata package identity, when supplied by the provider.
+    pub package_id: Option<String>,
     /// Stable identity of the target within its package.
     pub target: String,
     /// Canonical path of the target's source.
     pub source: PathBuf,
 }
 
-/// Supplies source trees for the targets of one project provider.
-pub type SourceTrees = Rc<dyn Fn(&Path, &SourceTreeTarget) -> Rc<TargetSourceTree>>;
+type TargetLookup<T> = Rc<dyn Fn(&Path, &SourceTreeTarget) -> T>;
+
+/// Supplies module rows and diagnostic ownership for a project's build targets.
+#[derive(Clone)]
+pub struct SourceTrees {
+    /// Module rows for an expanded target.
+    pub tree: TargetLookup<Rc<TargetSourceTree>>,
+    /// Diagnosed source paths that belong to a target, even when collapsed.
+    pub diagnostic_paths: TargetLookup<Rc<[PathBuf]>>,
+}
 
 impl ProjectWorkspace {
     /// Adds a source-tree provider for a build tool. The registration lives
@@ -43,83 +56,124 @@ impl ProjectWorkspace {
         self.source_trees.register(cx, provider, trees)
     }
 
-    /// Returns the workspace and target identity of each requested library or binary.
+    /// Lists the targets whose module rows are expanded.
     pub fn expanded_source_trees(&self, provider: &str) -> BTreeSet<(PathBuf, SourceTreeTarget)> {
         let state = self.state.borrow();
         std::iter::once(&state.active)
             .chain(state.others.values())
-            .filter(|session| session.collapsed.contains(GROUP))
             .filter_map(|session| {
                 let project = &session.current.as_ref()?.project;
                 (project.provider == provider).then_some((session, project))
             })
             .flat_map(|(session, project)| {
                 targets(project)
-                    .filter(move |(unit, target, _)| {
-                        session.collapsed.contains(&branch_id(unit, target))
+                    .filter(|(unit, target, _)| {
+                        session.collapsed.contains(&target_node(&unit.id, target))
                     })
-                    .map(move |(unit, target, source)| {
-                        (project.root.clone(), describe_target(unit, target, source))
+                    .map(|(unit, target, source)| {
+                        (
+                            project.root.clone(),
+                            describe_target(project, unit, target, source),
+                        )
                     })
             })
             .collect()
     }
 
-    pub(super) fn source_tree_group(
+    /// Lists diagnosed paths to resolve in each open project for this provider.
+    pub fn source_diagnostic_paths(
+        &self,
+        provider: &str,
+        shell: &Shell,
+    ) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+        let state = self.state.borrow();
+        let open = views::TreeDiagnostics::open(shell);
+        std::iter::once(&state.active)
+            .chain(state.others.values())
+            .filter_map(|session| {
+                let project = &session.current.as_ref()?.project;
+                if project.provider != provider {
+                    return None;
+                }
+                let root = &project.root;
+                let mut diagnostics = views::TreeDiagnostics::default();
+                diagnostics.add_project(session);
+                let paths: BTreeSet<_> = diagnostics
+                    .paths()
+                    .chain(open.paths().filter(|path| {
+                        path.starts_with(root)
+                            || shell.dependency_workspace(path) == Some(root.as_path())
+                    }))
+                    .cloned()
+                    .collect();
+                (!paths.is_empty()).then(|| (root.clone(), paths.into_iter().collect()))
+            })
+            .collect()
+    }
+
+    /// Places module rows below the provider's existing target row.
+    pub(super) fn target_modules(
         &self,
         project: &Project,
         session: &Session,
-    ) -> Option<TreeNode> {
-        let trees = self.source_trees.get(&project.provider)?;
-        let mut targets = targets(project).peekable();
-        targets.peek()?;
-        let children = if session.collapsed.contains(GROUP) {
-            targets
-                .map(|(unit, target, source)| {
-                    let id = branch_id(unit, target);
-                    let children = if session.collapsed.contains(&id) {
-                        let crate_target = describe_target(unit, target, source);
-                        let tree = trees(&project.root, &crate_target);
-                        tree.rows
-                            .iter()
-                            .cloned()
-                            .map(|mut node| {
-                                qualify(&mut node, &id);
-                                node
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    folder(
-                        RowKind::Target,
-                        id,
-                        format!("{} · {} {}", unit.name, target.kind.label(), target.name),
-                        children,
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
+        unit: &Unit,
+        target: &Target,
+        row: &mut TreeNode,
+        diagnostics: &views::TreeDiagnostics,
+    ) {
+        let Some(source) = target.source.as_deref() else {
+            return;
         };
-        Some(folder(
-            RowKind::Folder,
-            GROUP.into(),
-            "Modules".into(),
-            children,
-        ))
+        let source_severity = diagnostics.at(source, false);
+        let Some(trees) = self.source_trees.get(&project.provider) else {
+            views::badge(row, source_severity);
+            if project
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| !ws.package_ids.is_empty())
+            {
+                row.is_folder = true;
+                row.children.push(TreeNode {
+                    id: format!("{}/status", branch_id(unit, target)),
+                    label: "Analysis unavailable".into(),
+                    status: None,
+                    kind: None,
+                    is_folder: false,
+                    expanded: false,
+                    children: Vec::new(),
+                });
+            }
+            return;
+        };
+        row.is_folder = true;
+        let expanded = session.collapsed.contains(&row.id);
+        if !expanded && diagnostics.is_empty() {
+            return;
+        }
+        let target_key = describe_target(project, unit, target, source);
+        let paths = (trees.diagnostic_paths)(&project.root, &target_key);
+        let severity = source_severity
+            .into_iter()
+            .chain(paths.iter().filter_map(|path| diagnostics.at(path, false)))
+            .min();
+        views::badge(row, severity);
+        if expanded {
+            let tree = (trees.tree)(&project.root, &target_key);
+            let branch = branch_id(unit, target);
+            row.children = tree.rows.clone();
+            for child in &mut row.children {
+                qualify(child, &branch, &tree.files, diagnostics);
+            }
+        }
     }
 
     pub(super) fn source_tree_scope(&self, project: &Project, local: &str) -> Option<Scope> {
         let trees = self.source_trees.get(&project.provider)?;
-        if local == GROUP {
-            return Some(Scope::Project);
-        }
         let (branch, row) = branch_and_row(local)?;
         let (unit, target, source) = find_target(project, branch)?;
         if let Some(row) = row {
-            let target = describe_target(unit, target, source);
-            if !contains(&trees(&project.root, &target).rows, row) {
+            let target = describe_target(project, unit, target, source);
+            if !contains(&(trees.tree)(&project.root, &target).rows, row) {
                 return None;
             }
         }
@@ -129,26 +183,47 @@ impl ProjectWorkspace {
         })
     }
 
-    pub(super) fn source_tree_link(&self, project: &Project, local: &str) -> Option<SourceLink> {
+    pub(super) fn source_tree_link(
+        &self,
+        project: &Project,
+        local: &str,
+        declaration: bool,
+    ) -> Option<SourceLink> {
         let trees = self.source_trees.get(&project.provider)?;
         let (branch, row) = branch_and_row(local)?;
         let row = row?;
         let (unit, target, source) = find_target(project, branch)?;
-        let target = describe_target(unit, target, source);
-        trees(&project.root, &target).links.get(row).cloned()
+        let target = describe_target(project, unit, target, source);
+        let tree = (trees.tree)(&project.root, &target);
+        let links = if declaration {
+            &tree.declarations
+        } else {
+            &tree.links
+        };
+        links.get(row).cloned()
     }
 
-    pub(super) fn selected_source_tree_link(&self) -> Option<SourceLink> {
+    pub(super) fn selected_source_tree_link(&self, declaration: bool) -> Option<SourceLink> {
         let state = self.state.borrow();
         let session = &state.active;
         let (_, local) = session.selected.as_deref()?.split_once('/')?;
-        self.source_tree_link(&session.current.as_ref()?.project, local)
+        self.source_tree_link(&session.current.as_ref()?.project, local, declaration)
     }
 }
 
-fn describe_target(unit: &Unit, target: &Target, source: &Path) -> SourceTreeTarget {
+fn describe_target(
+    project: &Project,
+    unit: &Unit,
+    target: &Target,
+    source: &Path,
+) -> SourceTreeTarget {
     SourceTreeTarget {
         unit: unit.id.clone(),
+        package_id: project
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.package_ids.get(&unit.id))
+            .cloned(),
         target: target.id.clone(),
         source: source.to_owned(),
     }
@@ -156,13 +231,9 @@ fn describe_target(unit: &Unit, target: &Target, source: &Path) -> SourceTreeTar
 
 fn targets(project: &Project) -> impl Iterator<Item = (&Unit, &Target, &Path)> {
     project.units.iter().flat_map(|unit| {
-        unit.targets.iter().filter_map(move |target| {
-            matches!(target.kind, TargetKind::Library | TargetKind::Binary).then_some((
-                unit,
-                target,
-                target.source.as_deref()?,
-            ))
-        })
+        unit.targets
+            .iter()
+            .filter_map(move |target| Some((unit, target, target.source.as_deref()?)))
     })
 }
 
@@ -186,11 +257,27 @@ fn find_target<'a>(project: &'a Project, branch: &str) -> Option<(&'a Unit, &'a 
     targets(project).find(|(unit, target, _)| branch_id(unit, target) == branch)
 }
 
-fn qualify(node: &mut TreeNode, branch: &str) {
+fn qualify(
+    node: &mut TreeNode,
+    branch: &str,
+    files: &BTreeMap<String, Vec<PathBuf>>,
+    diagnostics: &views::TreeDiagnostics,
+) -> Option<Severity> {
+    let mut severity = files.get(&node.id).and_then(|paths| {
+        paths
+            .iter()
+            .filter_map(|path| diagnostics.at(path, false))
+            .min()
+    });
     node.id = format!("{branch}/{}", node.id);
     for child in &mut node.children {
-        qualify(child, branch);
+        severity = severity
+            .into_iter()
+            .chain(qualify(child, branch, files, diagnostics))
+            .min();
     }
+    views::badge(node, severity);
+    severity
 }
 
 fn contains(nodes: &[TreeNode], row: &str) -> bool {
@@ -200,17 +287,5 @@ fn contains(nodes: &[TreeNode], row: &str) -> bool {
 }
 
 pub(super) fn is_source_tree(local: &str) -> bool {
-    local == GROUP || local.starts_with(PREFIX)
-}
-
-fn folder(kind: RowKind, id: String, label: String, children: Vec<TreeNode>) -> TreeNode {
-    TreeNode {
-        status: None,
-        kind: Some(kind),
-        id,
-        label,
-        is_folder: true,
-        expanded: false,
-        children,
-    }
+    local.starts_with(PREFIX)
 }

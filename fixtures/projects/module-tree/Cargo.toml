@@ -6,4 +6,8 @@ edition = "2024"
 [features]
 extra = []
 
+[dependencies]
+sibling = { path = "sibling" }
+
 [workspace]
+members = ["sibling"]

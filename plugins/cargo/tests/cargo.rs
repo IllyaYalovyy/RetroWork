@@ -22,8 +22,8 @@ use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
     COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
     Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule,
-    Request, Scope, SettingField, Severity, TargetKind, VIEW_CONFIGURATIONS, VIEW_OUTPUT,
-    VIEW_TESTS, VIEW_TREE,
+    Request, Scope, SettingField, Severity, TargetKind, VIEW_CONFIGURATIONS, VIEW_FILES,
+    VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE,
 };
 use semver::Version;
 
@@ -423,6 +423,152 @@ fn the_workspace_fixture_is_discovered_with_all_packages_and_targets() {
     let app = project.unit("app").unwrap();
     assert_eq!(app.targets[0].kind, TargetKind::Binary);
     assert_eq!(app.targets[0].source, Some(root.join("app/src/main.rs")));
+}
+
+#[test]
+fn project_targets_with_the_same_name_run_the_selected_package() {
+    let (_keep, root) = fixture("module-tree");
+    let mut platform = opened(&root);
+    for (unit, message, other) in [
+        (
+            "module-tree",
+            "root package executable",
+            "sibling package executable",
+        ),
+        (
+            "sibling",
+            "sibling package executable",
+            "root package executable",
+        ),
+    ] {
+        select(&mut platform, &format!("target:{unit}:bin:module-tree"));
+        assert_eq!(
+            workspace(&platform).scope(),
+            Scope::Target {
+                unit: unit.into(),
+                target: "bin:module-tree".into(),
+            }
+        );
+        let (header, lines) = act(&mut platform, COMMAND_RUN);
+        assert!(header.contains("succeeded"), "{header}: {lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&format!("cargo run -p {unit} --bin module-tree"))),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == message), "{lines:?}");
+        assert!(lines.iter().all(|line| line != other), "{lines:?}");
+    }
+}
+
+#[test]
+fn projects_and_files_share_documents_and_report_diagnostics() {
+    use retrowork_platform::ViewLocation;
+
+    let (_keep, root) = fixture("module-tree");
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join("target/ignored.txt"), "output").unwrap();
+    let mut platform = opened(&root);
+    let projects = ViewId::literal(VIEW_TREE);
+    let files = ViewId::literal(VIEW_FILES);
+    assert_eq!(
+        platform.shell().active_view(ViewLocation::Left),
+        Some(&projects)
+    );
+    let tree = labels(&platform, VIEW_TREE);
+    assert!(tree.iter().any(|name| name == "lib module_tree"));
+    assert!(tree.iter().any(|name| name == "example demo"));
+    assert!(
+        tree.iter()
+            .all(|name| name != "src" && name != "Cargo.toml")
+    );
+    assert!(
+        labels(&platform, VIEW_FILES)
+            .iter()
+            .all(|name| name != "src")
+    );
+
+    let path = root.join("src/lib.rs");
+    platform
+        .view_event(
+            &ViewTarget::View(projects),
+            ViewEvent::TreeActivate("p1/target:module-tree:lib:module_tree".into()),
+        )
+        .unwrap();
+    let source = source_session(&mut platform, &path);
+    source.edit("mod missing;".into());
+    workspace(&platform).set_background_problems(
+        &root,
+        "test",
+        vec![retrowork_projects::Diagnostic {
+            severity: Severity::Error,
+            message: "unresolved module".into(),
+            location: Some(retrowork_projects::Location {
+                file: path.clone(),
+                line: 1,
+                column: 1,
+            }),
+        }],
+    );
+
+    let tree = ViewTarget::View(files.clone());
+    for (node, child) in [(".", "src"), ("src", "lib.rs"), ("target", "ignored.txt")] {
+        platform
+            .view_event(
+                &tree,
+                ViewEvent::TreeToggle(format!("p1/files/file:{node}")),
+            )
+            .unwrap();
+        settle(
+            &mut platform,
+            "directory loaded",
+            Duration::from_secs(10),
+            |platform| {
+                labels(platform, VIEW_FILES)
+                    .iter()
+                    .any(|label| label == child)
+            },
+        );
+    }
+    assert!(
+        labels(&platform, VIEW_FILES)
+            .iter()
+            .any(|label| label == ".gitignore")
+    );
+    assert!(
+        labels(&platform, VIEW_FILES)
+            .iter()
+            .any(|label| label == "workspace-notes.txt")
+    );
+    for (view, expected) in [
+        (VIEW_TREE, "p1/target:module-tree:lib:module_tree"),
+        (VIEW_FILES, "p1/files/file:src/lib.rs"),
+        (VIEW_FILES, "p1/files/file:src"),
+    ] {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(view)) else {
+            panic!("expected a tree");
+        };
+        assert!(
+            tree.visible()
+                .iter()
+                .any(|(_, row)| row.id == expected && row.status.as_deref() == Some("[error]")),
+            "{expected}"
+        );
+    }
+    platform
+        .view_event(
+            &tree,
+            ViewEvent::TreeActivate("p1/files/file:src/lib.rs".into()),
+        )
+        .unwrap();
+    assert_eq!(platform.shell().documents().len(), 1);
+    let active = platform.shell().active_document().unwrap();
+    assert_eq!(
+        active.provider.session().unwrap().text().to_string(),
+        "mod missing;"
+    );
+    assert!(active.provider.session().unwrap().status().dirty);
 }
 
 #[test]

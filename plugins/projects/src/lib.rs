@@ -3,7 +3,8 @@
 //!
 //! It contributes
 //!
-//! - the **Projects** tree (left dock), showing logical folders, units and targets;
+//! - the **Projects** tree (left dock), showing packages, targets and modules;
+//! - the **Files** tree (left dock), browsing each project's disk layout;
 //! - **Build**, **Run**, **Test** and **Stop** (Run menu, toolbar, F11, F6,
 //!   Alt+F6, Ctrl+F2) on the selected scope, or for Run, on the target of the
 //!   active run configuration;
@@ -103,6 +104,8 @@ pub use crate::model::{
 pub const MODULE_ID: &str = "retrowork.projects";
 /// Id of the Projects tree in the left dock.
 pub const VIEW_TREE: &str = "projects.tree";
+/// Id of the Files tree in the left dock.
+pub const VIEW_FILES: &str = "projects.files";
 /// Id of the Problems view in the bottom dock.
 pub const VIEW_PROBLEMS: &str = "projects.problems";
 /// Id of the Project Health view.
@@ -479,6 +482,12 @@ fn unit_node(unit: &str) -> String {
 
 fn target_node(unit: &str, target: &Target) -> String {
     format!("{TARGET_PREFIX}{}:{}", unit_key(unit), target.id)
+}
+
+fn uses_selection(args: Option<&serde_json::Value>) -> bool {
+    args.and_then(|args| args.get("selection"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 impl ProjectWorkspace {
@@ -897,8 +906,26 @@ impl ProjectWorkspace {
             .as_deref()
             .and_then(|node| node.split_once('/'))
             .map(|(_, local)| local)
-            .ok_or("Select a file in Projects")?;
+            .ok_or("Select a file")?;
         session.navigation.rename_leaf(local)
+    }
+
+    fn selected_files_directory(&self) -> Result<PathBuf, String> {
+        let state = self.state.borrow();
+        let session = &state.active;
+        session
+            .selected
+            .as_deref()
+            .and_then(|node| node.split_once('/'))
+            .filter(|(_, id)| navigation::is_disk_id(id))
+            .and_then(|(_, id)| {
+                session
+                    .navigation
+                    .directory(id)
+                    .map(Path::to_owned)
+                    .or_else(|| session.navigation.leaf(id)?.parent().map(Path::to_owned))
+            })
+            .ok_or_else(|| "Select a location in Files".into())
     }
 
     /// Prompts for a new name or renames the exact file captured by the prompt.
@@ -956,7 +983,7 @@ impl ProjectWorkspace {
 
     /// Opens the item selected in Projects in the editor.
     fn open_selected(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        if let Some(open) = self.selected_source_tree_link() {
+        if let Some(open) = self.selected_source_tree_link(false) {
             if let Some(selected) = self.state.borrow().active.selected.as_deref() {
                 cx.shell
                     .trace_mut()
@@ -1036,7 +1063,22 @@ impl Module for ProjectsModule {
             "Projects",
             ViewLocation::Left,
             10,
-            Rc::new(TreeView(Rc::clone(&workspace), git)),
+            Rc::new(TreeView {
+                workspace: workspace.clone(),
+                git: git.clone(),
+                files: false,
+            }),
+        )?;
+        cx.view(
+            ViewId::literal(VIEW_FILES),
+            "Files",
+            ViewLocation::Left,
+            11,
+            Rc::new(TreeView {
+                workspace: workspace.clone(),
+                git,
+                files: true,
+            }),
         )?;
         cx.view(
             ViewId::literal(VIEW_HEALTH),
@@ -1197,19 +1239,37 @@ impl Module for ProjectsModule {
                 let workspace = services
                     .get::<ProjectWorkspace>()
                     .ok_or("project service unavailable")?;
-                if workspace.selected_source_tree_link().is_some() {
+                if workspace.selected_source_tree_link(false).is_some() {
                     return Ok(());
                 }
                 workspace.selected_source().map(drop)
             }),
         )?;
+        let declaration = CommandId::literal("projects.open-declaration");
+        let selected = workspace.clone();
+        cx.register_command(
+            CommandDefinition::new(declaration.clone(), "Open Declaration", move |cx| {
+                let open = selected
+                    .selected_source_tree_link(true)
+                    .ok_or_else(|| CommandError::failed("Select a module declaration"))?;
+                open(cx.shell);
+                Ok(())
+            })
+            .available_when(|_, services, _| {
+                services
+                    .get::<ProjectWorkspace>()
+                    .and_then(|workspace| workspace.selected_source_tree_link(true))
+                    .map(drop)
+                    .ok_or_else(|| "Select a module declaration".into())
+            }),
+        )?;
         cx.context_menu_item(
             project_items.clone(),
-            "open",
-            "Open",
-            CommandId::literal(COMMAND_OPEN_ITEM),
+            "open-declaration",
+            "Open Declaration",
+            declaration,
             None,
-            0,
+            1,
         )?;
 
         let rename = CommandId::literal(COMMAND_RENAME_FILE);
@@ -1229,14 +1289,48 @@ impl Module for ProjectsModule {
                 Ok(())
             }),
         )?;
-        cx.context_menu_item(
-            project_items.clone(),
-            "rename-file",
-            "Rename File…",
-            rename,
-            None,
-            5,
+        let file_items = MenuContext::TreeNode(ViewId::literal(VIEW_FILES));
+        for items in [project_items.clone(), file_items.clone()] {
+            cx.context_menu_item(
+                items.clone(),
+                "open",
+                "Open",
+                CommandId::literal(COMMAND_OPEN_ITEM),
+                None,
+                0,
+            )?;
+            cx.context_menu_item(
+                items,
+                "rename-file",
+                "Rename File…",
+                rename.clone(),
+                None,
+                5,
+            )?;
+        }
+        let new_file = CommandId::literal("projects.new-file");
+        let selected = workspace.clone();
+        cx.register_command(
+            CommandDefinition::new(new_file.clone(), "New File", move |cx| {
+                cx.shell
+                    .choose_new_path(retrowork_platform::NewPathRequest {
+                        directory: selected
+                            .selected_files_directory()
+                            .map_err(CommandError::failed)?,
+                        name: "untitled.rs".into(),
+                        command: CommandId::literal(retrowork_editor::COMMAND_NEW_FILE),
+                    });
+                Ok(())
+            })
+            .available_when(|_, services, _| {
+                services
+                    .get::<ProjectWorkspace>()
+                    .ok_or("Project service unavailable")?
+                    .selected_files_directory()
+                    .map(drop)
+            }),
         )?;
+        cx.context_menu_item(file_items, "new-file", "New File…", new_file, None, 2)?;
 
         cx.menu(MenuId::literal(MENU_RUN), "Run", 160)?;
         coverage::contribute(cx, &workspace)?;
@@ -1274,17 +1368,17 @@ impl Module for ProjectsModule {
             cx.register_command(
                 CommandDefinition::new(CommandId::literal(command), title, move |cx| {
                     if action == ActionId::RUN {
-                        workspace.run(cx)
+                        workspace.run(uses_selection(cx.args), cx)
                     } else {
                         workspace.start(&action, cx)
                     }
                 })
-                .available_when(move |_, services, _| {
+                .available_when(move |_, services, args| {
                     let workspace = services
                         .get::<ProjectWorkspace>()
                         .ok_or("project service unavailable")?;
                     if availability == ActionId::RUN {
-                        workspace.run_available()
+                        workspace.run_available(uses_selection(args))
                     } else {
                         workspace.action_available(&availability)
                     }
@@ -1310,7 +1404,7 @@ impl Module for ProjectsModule {
                 item,
                 title,
                 CommandId::literal(command),
-                None,
+                (command == COMMAND_RUN).then(|| serde_json::json!({ "selection": true })),
                 10 + order,
             )?;
             cx.key_binding(key, CommandId::literal(command), None)?;

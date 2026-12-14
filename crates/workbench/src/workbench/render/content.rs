@@ -202,7 +202,12 @@ impl Workbench {
             let selected = model.selected.as_deref() == Some(node.id.as_str());
             let element_id = format!("{prefix}.node.{}", node.id);
             let (node_id, is_folder) = (node.id.clone(), node.is_folder);
+            let target_disclosure = is_folder && node.kind == Some(RowKind::Target);
+            let opens_source = node.kind == Some(RowKind::Module);
             let target = target.clone();
+            let disclosure_target = target.clone();
+            let disclosure_node = node_id.clone();
+            let disclosure_context = context.clone();
             let clicked = context.clone();
             let label = node.display_label();
             let marker = match (node.is_folder, node.expanded) {
@@ -244,7 +249,9 @@ impl Workbench {
                     if let Some(context) = &clicked {
                         this.pointed_at(context, window, cx);
                     }
-                    let event = if is_folder {
+                    let event = if is_folder
+                        && !(target_disclosure || opens_source && event.click_count() > 1)
+                    {
                         ViewEvent::TreeToggle(node_id.clone())
                     } else if event.click_count() > 1 {
                         ViewEvent::TreeActivate(node_id.clone())
@@ -263,7 +270,30 @@ impl Workbench {
                         }),
                     )
                 })
-                .child(div().w(px(12.)).flex_none().child(marker))
+                .child({
+                    let id = format!("{element_id}.disclosure");
+                    div()
+                        .id(eid(id.clone()))
+                        .w(px(12.))
+                        .flex_none()
+                        .child(marker)
+                        .when(target_disclosure, |marker| {
+                            marker
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(context) = &disclosure_context {
+                                        this.pointed_at(context, window, cx);
+                                    }
+                                    let event = ViewEvent::TreeToggle(disclosure_node.clone());
+                                    this.view_event(&disclosure_target, event, window, cx);
+                                }))
+                                .child(
+                                    Probe::new(id, Role::Button, "Toggle modules")
+                                        .element(&self.frame),
+                                )
+                        })
+                })
                 .children(node.kind.map(row_icon))
                 .tooltip({
                     let label = label.clone();

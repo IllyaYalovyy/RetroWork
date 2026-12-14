@@ -983,6 +983,24 @@ impl LanguageServers {
         state.servers[index].workspace_analysis()
     }
 
+    /// Gets the current analysis revision without starting a server.
+    pub fn running_workspace_analysis(
+        &self,
+        name: &str,
+        root: &Path,
+    ) -> Result<WorkspaceAnalysis, RequestError> {
+        let state = self.state.borrow();
+        if state.closed || !state.open_projects.contains(root) {
+            return Err(RequestError::NotServed);
+        }
+        state
+            .servers
+            .iter()
+            .find(|server| server.spec.name == name && server.root == root && !server.retiring)
+            .ok_or(RequestError::NotServed)?
+            .workspace_analysis()
+    }
+
     /// Queues a request on the exact project server and revision returned by
     /// [`Self::workspace_analysis`]. Parameters may name closed files.
     pub fn workspace_probe(

@@ -23,13 +23,11 @@ pub(super) enum QueryKind {
     Inactive,
 }
 
+#[derive(Clone)]
 pub(super) struct Query {
     pub root: PathBuf,
-    pub target: SourceTreeTarget,
     pub revision: WorkspaceAnalysis,
     pub configuration: Option<BuildConfiguration>,
-    pub kind: QueryKind,
-    pub path: Vec<Declaration>,
 }
 
 pub(super) struct Answer {
@@ -37,14 +35,9 @@ pub(super) struct Answer {
     pub digests: BTreeMap<PathBuf, String>,
 }
 
-pub(super) type Pending = Arc<Mutex<Option<Result<Answer, String>>>>;
+pub(super) type Pending<T> = Arc<Mutex<Option<Result<T, String>>>>;
 type Overlays = Arc<BTreeMap<PathBuf, String>>;
-
-struct Work {
-    query: Query,
-    overlays: Overlays,
-    reply: Pending,
-}
+type Work = Box<dyn FnOnce(&WorkerState, &mut VecDeque<Workspace>) + Send>;
 
 pub(super) struct Queries {
     sender: Option<mpsc::SyncSender<Work>>,
@@ -74,11 +67,7 @@ impl Queries {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
-                    if Arc::strong_count(&work.reply) > 1 {
-                        let response =
-                            answer(&worker_state, &mut snapshots, work.query, &work.overlays);
-                        *work.reply.lock().unwrap() = Some(response);
-                    }
+                    work(&worker_state, &mut snapshots);
                     if worker_state.cancellation.is_cancelled()
                         || inbox.post_blocking(Box::new(|_| {})).is_err()
                     {
@@ -109,7 +98,12 @@ impl Queries {
 
     /// Queues a query with unsaved source text from its workspace revision.
     /// Returns immediately with an error when the queue is full or closed.
-    pub fn submit(&mut self, query: Query, shell: &Shell) -> Result<Pending, String> {
+    pub fn submit<T: Send + 'static>(
+        &mut self,
+        query: Query,
+        shell: &Shell,
+        execute: impl FnOnce(&mut ModuleAnalysis) -> Result<T, String> + Send + 'static,
+    ) -> Result<Pending<T>, String> {
         let overlays = if let Some((root, revision, overlays)) = &self.overlays
             && root == &query.root
             && *revision == query.revision
@@ -133,15 +127,17 @@ impl Queries {
             self.overlays = Some((query.root.clone(), query.revision, Arc::clone(&overlays)));
             overlays
         };
-        let reply = Pending::default();
+        let reply = Pending::<T>::default();
+        let destination = reply.clone();
         self.sender
             .as_ref()
             .ok_or("Cargo module analysis is closed")?
-            .try_send(Work {
-                query,
-                overlays,
-                reply: Arc::clone(&reply),
-            })
+            .try_send(Box::new(move |state, snapshots| {
+                if Arc::strong_count(&destination) > 1 {
+                    let response = answer(state, snapshots, query, &overlays, execute);
+                    *destination.lock().unwrap() = Some(response);
+                }
+            }))
             .map_err(|_| "Cargo module analysis is busy or unavailable".to_owned())?;
         Ok(reply)
     }
@@ -185,12 +181,13 @@ struct Workspace {
 // the cache and the analysis revision is published only after its overlay ack.
 const MAX_SNAPSHOTS: usize = 2;
 
-fn answer(
+fn answer<T>(
     state: &WorkerState,
     cache: &mut VecDeque<Workspace>,
     query: Query,
     overlays: &BTreeMap<PathBuf, String>,
-) -> Result<Answer, String> {
+    execute: impl FnOnce(&mut ModuleAnalysis) -> Result<T, String>,
+) -> Result<T, String> {
     let mut snapshot = match cache
         .iter()
         .position(|entry| entry.root == query.root)
@@ -221,7 +218,7 @@ fn answer(
             }
         }
     };
-    let result = query_workspace(&mut snapshot.analysis, query);
+    let result = execute(&mut snapshot.analysis);
     if result
         .as_ref()
         .is_err_and(|error| error.starts_with("Module analysis worker failed:"))
@@ -258,14 +255,15 @@ fn load(
     })
 }
 
-fn query_workspace(analysis: &mut ModuleAnalysis, query: Query) -> Result<Answer, String> {
-    let declarations = match query.kind {
-        QueryKind::Children => analysis.scoped_children(&query.target, query.path)?,
-        QueryKind::Inactive => {
-            analysis
-                .scoped_inactive(&query.target, query.path)?
-                .children
-        }
+pub(super) fn module_rows(
+    analysis: &mut ModuleAnalysis,
+    target: &SourceTreeTarget,
+    kind: QueryKind,
+    path: Vec<Declaration>,
+) -> Result<Answer, String> {
+    let declarations = match kind {
+        QueryKind::Children => analysis.scoped_children(target, path)?,
+        QueryKind::Inactive => analysis.scoped_inactive(target, path)?.children,
     };
     let files: BTreeSet<_> = declarations
         .iter()

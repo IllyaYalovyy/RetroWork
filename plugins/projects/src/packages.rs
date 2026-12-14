@@ -13,20 +13,29 @@ pub(super) struct Page {
     start: usize,
 }
 
-pub(super) fn units(project: &Project, collapsed: &BTreeSet<String>) -> Vec<TreeNode> {
+pub(super) fn units(
+    project: &Project,
+    collapsed: &BTreeSet<String>,
+    mut target_row: impl FnMut(&Unit, &Target, &mut TreeNode),
+    mut package_row: impl FnMut(&Unit, &mut TreeNode),
+) -> Vec<TreeNode> {
     let mut remaining = MAX_DEPENDENCY_ROWS;
     project
         .units
         .iter()
         .map(|unit| {
-            let mut children = unit.targets.iter().map(|target| TreeNode {
-                status: None,
-                kind: Some(RowKind::Target),
-                id: target_node(&unit.id, target),
-                label: format!("{} {}", target.kind.label(), target.name),
-                is_folder: false,
-                expanded: false,
-                children: vec![],
+            let mut children = unit.targets.iter().map(|target| {
+                let mut row = TreeNode {
+                    status: None,
+                    kind: Some(RowKind::Target),
+                    id: target_node(&unit.id, target),
+                    label: format!("{} {}", target.kind.label(), target.name),
+                    is_folder: false,
+                    expanded: false,
+                    children: vec![],
+                };
+                target_row(unit, target, &mut row);
+                row
             });
             let mut rows = Vec::new();
             let mut label = unit.name.clone();
@@ -79,11 +88,13 @@ pub(super) fn units(project: &Project, collapsed: &BTreeSet<String>) -> Vec<Tree
             } else {
                 rows.extend(children);
             }
-            TreeNode {
+            let mut row = TreeNode {
                 status: None,
                 kind: Some(RowKind::Package),
                 ..folder(unit_node(&unit.id), label, true, rows)
-            }
+            };
+            package_row(unit, &mut row);
+            row
         })
         .collect()
 }

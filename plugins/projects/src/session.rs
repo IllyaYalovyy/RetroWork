@@ -151,6 +151,8 @@ impl ProjectWorkspace {
             restoring.reopened += 1;
         }
         let Some(local) = local else { return };
+        let project = self.project().expect("restored project");
+        let local = navigation::restored_id(&project, &local);
         if self.select(&format!("p{id}/{local}")).is_err() {
             cx.shell.output().append(
                 format!("The item `{local}` selected in the last session no longer exists"),

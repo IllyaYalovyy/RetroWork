@@ -56,8 +56,16 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
 
     for surface in ["menu", "toolbar", "keyboard"] {
         let started = ui.trace_mark()?;
-        ui.click("menu.run")?;
-        ui.click("menu.run.debug")?;
+        let launch_control = if surface == "toolbar" {
+            ui.click(PROJECTS_TAB)?;
+            ui.right_click(&project_node("target:debug-rust:bin:debug-rust"))?;
+            choose_context(ui, PROJECT_MENU, "debug", "rust.debug")?;
+            "context.tree.projects.tree.debug"
+        } else {
+            ui.click("menu.run")?;
+            ui.click("menu.run.debug")?;
+            "menu.run.debug"
+        };
         if surface == "menu" {
             ui.expect_present(SAVE_LAUNCH_CONFIRM)?;
             ui.expect_no_trace(started, "debug.starting")?;
@@ -67,7 +75,7 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
             ui.expect_trace(
                 started,
                 &[
-                    ("ui.activate", "menu.run.debug"),
+                    ("ui.activate", launch_control),
                     ("debug.location", "main.rs:13"),
                 ],
             )
@@ -81,6 +89,8 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
             )?;
             ui.checkpoint("verified-breakpoint")?;
             inspect_debug_stop(ui)?;
+        } else if surface == "toolbar" {
+            ui.expect_file(&format!("{FIXTURE}/debug-result"), "saved in workbench::")?;
         }
 
         for (item, key, event, result, detail) in [

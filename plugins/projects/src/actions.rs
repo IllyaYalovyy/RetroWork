@@ -261,11 +261,17 @@ impl ProjectWorkspace {
 
     /// The action and launch that Run starts: the active run configuration
     /// of the active project, or Run on the selected scope without one.
-    fn run_request(&self) -> Result<(ActionId, Launch), String> {
+    fn run_request(&self, selected: bool) -> Result<(ActionId, Launch), String> {
         let state = self.state.borrow();
         let session = &state.active;
         session.argument_saves.idle()?;
-        let Some(name) = session.configured.local.active_run.as_deref() else {
+        let Some(name) = session
+            .configured
+            .local
+            .active_run
+            .as_deref()
+            .filter(|_| !selected)
+        else {
             let launch = Launch {
                 scope: session.scope.clone(),
                 arguments: Vec::new(),
@@ -312,20 +318,24 @@ impl ProjectWorkspace {
     }
 
     /// Explains why Run cannot start now.
-    pub(super) fn run_available(&self) -> Result<(), String> {
-        let (action, launch) = self.run_request()?;
+    pub(super) fn run_available(&self, selected: bool) -> Result<(), String> {
+        let (action, launch) = self.run_request(selected)?;
         self.available_on(&action, &launch.scope)
     }
 
     /// Runs the active run configuration, or the selected target without one.
-    pub(super) fn run(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    pub(super) fn run(
+        &self,
+        selected: bool,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         self.reload(cx);
-        let (action, launch) = self.run_request().map_err(CommandError::Failed)?;
+        let (action, launch) = self.run_request(selected).map_err(CommandError::Failed)?;
         self.launch_current(&action, launch, cx)
     }
 
     pub(super) fn coverage_available(&self) -> Result<(), String> {
-        let (_, launch) = self.run_request()?;
+        let (_, launch) = self.run_request(false)?;
         self.available_on(&ActionId::COVERAGE, &launch.scope)
     }
 
@@ -334,7 +344,7 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         self.reload(cx);
-        let (action, mut launch) = self.run_request().map_err(CommandError::Failed)?;
+        let (action, mut launch) = self.run_request(false).map_err(CommandError::Failed)?;
         // A binary or example configuration's arguments belong to its program.
         if action != ActionId::TEST {
             launch.arguments.clear();
@@ -343,8 +353,8 @@ impl ProjectWorkspace {
         self.launch_current(&ActionId::COVERAGE, launch, cx)
     }
 
-    fn debug_request(&self) -> Result<Launch, String> {
-        let (action, mut launch) = self.run_request()?;
+    fn debug_request(&self, selected: bool) -> Result<Launch, String> {
+        let (action, mut launch) = self.run_request(selected)?;
         if action != ActionId::RUN {
             return Err("select a binary or example to debug".into());
         }
@@ -374,8 +384,8 @@ impl ProjectWorkspace {
     }
 
     /// Explains why a debug build cannot start now.
-    pub fn debug_available(&self) -> Result<(), String> {
-        let launch = self.debug_request()?;
+    pub fn debug_available(&self, selected: bool) -> Result<(), String> {
+        let launch = self.debug_request(selected)?;
         self.available_on(&ActionId::DEBUG, &launch.scope)
     }
 
@@ -383,11 +393,12 @@ impl ProjectWorkspace {
     /// Delivers the executable and its runtime settings only on build success.
     pub fn debug(
         &self,
+        selected: bool,
         cx: &mut CommandContext<'_>,
         ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), CommandError> {
         self.reload(cx);
-        let launch = self.debug_request().map_err(CommandError::failed)?;
+        let launch = self.debug_request(selected).map_err(CommandError::failed)?;
         self.build_debug(ActionId::DEBUG, launch, cx, ready)
     }
 

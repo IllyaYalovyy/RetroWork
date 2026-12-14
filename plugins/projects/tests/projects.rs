@@ -832,13 +832,24 @@ fn the_selected_tree_node_decides_the_scope() {
     let mut platform = platform();
     open(&mut platform, directory.path());
     let tree_event = |platform: &mut Platform, event| platform.view_event(&view(VIEW_TREE), event);
+    let execute_tree_action = |platform: &mut Platform, action: &str| {
+        let context = MenuContext::TreeNode(ViewId::literal(VIEW_TREE));
+        let item = platform
+            .contributions()
+            .context_menu_items(&context)
+            .into_iter()
+            .find(|item| item.id == action)
+            .unwrap();
+        let (command, args) = (item.command.clone(), item.args.clone());
+        platform.execute(&command, args.as_ref()).unwrap();
+    };
 
     tree_event(
         &mut platform,
         ViewEvent::TreeSelect("p1/target:core:bin:tool".into()),
     )
     .unwrap();
-    execute(&mut platform, COMMAND_TEST).unwrap();
+    execute_tree_action(&mut platform, "test");
     finish(&mut platform);
     assert_eq!(lines(&platform)[2], "testing target-tool");
     assert!(header(&platform).starts_with("Test bin tool: succeeded"));
@@ -851,7 +862,7 @@ fn the_selected_tree_node_decides_the_scope() {
             .iter()
             .any(|(_, node)| node.id == "p1/target:core:bin:tool")
     );
-    execute(&mut platform, COMMAND_BUILD).unwrap();
+    execute_tree_action(&mut platform, "build");
     finish(&mut platform);
     assert_eq!(lines(&platform)[2], "building unit-core");
     tree_event(&mut platform, ViewEvent::TreeToggle("p1/unit:core".into())).unwrap();
@@ -1382,9 +1393,9 @@ fn logical_directories_load_lazily_and_files_open_as_documents() {
 }
 
 #[test]
-fn renaming_a_dirty_tree_file_preserves_the_session_after_a_collision() {
+fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
     use retrowork_editor::COMMAND_SAVE;
-    use retrowork_projects::COMMAND_RENAME_FILE;
+    use retrowork_projects::{COMMAND_RENAME_FILE, VIEW_FILES};
 
     let directory = project("echo ok");
     let sources = directory.path().canonicalize().unwrap().join("src");
@@ -1397,22 +1408,38 @@ fn renaming_a_dirty_tree_file_preserves_the_session_after_a_collision() {
     let state = tempfile::tempdir().unwrap();
     let mut platform = restarted(state.path(), false);
     open(&mut platform, directory.path());
+    let files = |p: &Platform| match p.view_content(&ViewId::literal(VIEW_FILES)) {
+        Some(ViewContent::Tree(tree)) => tree,
+        _ => panic!("expected Files tree"),
+    };
     platform
         .view_event(
-            &view(VIEW_TREE),
-            ViewEvent::TreeToggle("p1/file:src".into()),
+            &view(VIEW_FILES),
+            ViewEvent::TreeToggle("p1/files/file:.".into()),
+        )
+        .unwrap();
+    settle(&mut platform, "Files lists the project directories", |p| {
+        files(p)
+            .visible()
+            .iter()
+            .any(|(_, row)| row.id == "p1/files/file:src")
+    });
+    platform
+        .view_event(
+            &view(VIEW_FILES),
+            ViewEvent::TreeToggle("p1/files/file:src".into()),
         )
         .unwrap();
     settle(&mut platform, "the tree lists the source", |p| {
-        tree(p)
+        files(p)
             .visible()
             .iter()
             .any(|(_, node)| node.label == "lib.rs")
     });
     platform
         .view_event(
-            &view(VIEW_TREE),
-            ViewEvent::TreeActivate("p1/file:src/lib.rs".into()),
+            &view(VIEW_FILES),
+            ViewEvent::TreeActivate("p1/files/file:src/lib.rs".into()),
         )
         .unwrap();
     let id = platform.shell().active_document().unwrap().id;
@@ -1460,8 +1487,8 @@ fn renaming_a_dirty_tree_file_preserves_the_session_after_a_collision() {
             .any(|line| line.text.contains("Cannot rename") && line.text.contains("exists"))
     });
     assert_eq!(
-        tree(&platform).selected.as_deref(),
-        Some("p1/file:src/lib.rs")
+        files(&platform).selected.as_deref(),
+        Some("p1/files/file:src/lib.rs")
     );
     assert_eq!(session.path(), source);
     assert_eq!(fs::read_to_string(&occupied).unwrap(), "occupied");
@@ -1500,7 +1527,7 @@ fn renaming_a_dirty_tree_file_preserves_the_session_after_a_collision() {
     settle(
         &mut platform,
         "the tree selects the moved file after refresh",
-        |p| tree(p).selected.as_deref() == Some("p1/file:src/renamed.rs"),
+        |p| files(p).selected.as_deref() == Some("p1/files/file:src/renamed.rs"),
     );
     assert!(
         !output_lines(&platform)
@@ -1510,13 +1537,16 @@ fn renaming_a_dirty_tree_file_preserves_the_session_after_a_collision() {
 
     drop(platform);
     let platform = restarted(state.path(), false);
-    let restored = tree(&platform);
-    assert_eq!(restored.selected.as_deref(), Some("p1/file:src/renamed.rs"));
+    let restored = files(&platform);
+    assert_eq!(
+        restored.selected.as_deref(),
+        Some("p1/files/file:src/renamed.rs")
+    );
     assert!(
         restored
             .visible()
             .iter()
-            .any(|(_, node)| node.id == "p1/file:src/renamed.rs")
+            .any(|(_, node)| node.id == "p1/files/file:src/renamed.rs")
     );
     assert!(
         !output_lines(&platform)
@@ -3677,7 +3707,7 @@ fn the_open_item_command_opens_the_selected_file_and_refuses_folders() {
 
 #[test]
 fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
-    use retrowork_projects::COMMAND_RENAME_FILE;
+    use retrowork_projects::{COMMAND_RENAME_FILE, VIEW_FILES};
 
     let platform = platform();
     let contributions = platform.contributions();
@@ -3692,12 +3722,22 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
         items(VIEW_TREE),
         [
             pair("open", COMMAND_OPEN_ITEM),
+            pair("open-declaration", "projects.open-declaration"),
             pair("rename-file", COMMAND_RENAME_FILE),
             pair("open-in-terminal", "projects.open-in-terminal"),
             pair("build", COMMAND_BUILD),
             pair("run", COMMAND_RUN),
             pair("test", COMMAND_TEST),
             pair("close-project", COMMAND_CLOSE),
+        ]
+    );
+    assert_eq!(
+        items(VIEW_FILES),
+        [
+            pair("open", COMMAND_OPEN_ITEM),
+            pair("new-file", "projects.new-file"),
+            pair("rename-file", COMMAND_RENAME_FILE),
+            pair("open-in-terminal", "projects.open-in-terminal"),
         ]
     );
     assert_eq!(

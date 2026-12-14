@@ -78,30 +78,22 @@ A filesystem browser must not become special Cargo logic inside the workbench.
 
 ## Logical project structure
 
-Each open project is a tree root. Multi-module projects show their modules beneath
-that root. Within a project or module, use these shared categories when relevant:
+Projects opens a Cargo workspace as a tree of member packages. Package rows show
+the targets named by Cargo metadata and the package's dependencies. Disclose a
+target to browse its Rust modules in the active build configuration. Open a
+module's implementation from its row, or choose **Open Declaration** to jump to
+the declaration that owns it. While the Rust worker loads its analysis, the
+target shows a status row.
 
-| Group | Contents |
-|---|---|
-| Sources | Production source roots and their files |
-| Tests | Test roots and test targets |
-| Resources | Non-code runtime assets and configuration |
-| Libraries | Dependencies reported by the provider; distinguish workspace and external dependencies |
-| Documentation | Documentation roots and relevant project documents |
-| Build Targets | Executables, examples, benchmarks and other actionable tool targets |
-| Project Files | Build manifests and IDE configuration |
-| Other | Explicitly mapped files or roots that do not fit another group |
+Files has a disk root for each open project. Disclose a directory to read its
+children, including hidden entries and ignored build outputs. Open, create and
+rename files from their context menus. Both views open the same editor buffer
+and show diagnostics on the relevant rows and their parents.
 
-Providers map their conventions into these categories. Empty categories are
-omitted; absent dependency information must not be presented as a complete empty
-dependency list. Source directories can retain useful subdirectories beneath their
-logical roots, but the project view is not a raw dump of the project directory.
-Generated outputs and tool caches are excluded unless explicitly mapped. Tree
-IDs identify project, unit and item independently of their displayed labels.
-File enumeration is lazy and bounded; results for closed projects are discarded,
-while an operating-system read already in progress cannot be interrupted. no recursive scan runs during
-rendering or on the interaction thread. Symlink handling must prevent cycles and
-unintended traversal outside configured roots.
+Other providers can group files under conventional or explicitly configured
+roots in Projects and keep their existing actions. Directory reads in both views
+are bounded and run off the interaction thread. The browser omits symlink
+entries to avoid following links outside the project or introducing cycles.
 
 ## Text viewer
 
@@ -166,12 +158,10 @@ roots. A folder without a build tool uses `provider = "projects.files"`; its
 standard source/test/documentation directories are recognized, and extra files
 can be mapped explicitly. It has no build actions.
 
-Providers can override `ProjectProvider::logical_roots`. The current Cargo and
-Ninja defaults recognize common directories and manifests; resolved external
-library/dependency browsing is not implemented. Cargo workspace members must be
-imported through their workspace root. There is no editor for roots or import
-preview wizard yet; edit the TOML and close/reopen the project to apply root
-changes.
+Providers can override `ProjectProvider::logical_roots`. Cargo uses these roots
+for path classification and presents metadata in Projects. Ninja uses its
+conventional roots in Projects. Import Cargo members through their workspace
+root. Edit the TOML and reopen the project to apply changes to logical roots.
 
 Build and run configurations are `[[build]]` and `[[run]]` tables of the same
 file. Run > Edit Configurations… edits them and keeps comments; hand edits
@@ -204,13 +194,13 @@ values of this machine are not stored here.
 Project navigation rejects directories above 2,000 entries, admits at most four pending
 reads per project, and stops admitting reads once 20,000 paths are cached. Pending
 reads may add up to 8,000 further paths. Symlink children are omitted. Source files
-use the existing bounded UTF-8 loader. The viewer cannot edit or save.
+use the editor's existing bounded UTF-8 loader.
 
 ## Reuse and review findings
 
 GPUI already provides both system folder selection and a native editor. The
-workbench delegates to those facilities; custom directory enumeration belongs
-only in logical project navigation. The reusable platform carries a small picker
+workbench delegates to those facilities. Projects handles directory enumeration.
+The reusable platform carries a small picker
 request and a source-view model, while Projects owns import/open validation.
 
 Project identity must follow asynchronous output and navigation results. Switching

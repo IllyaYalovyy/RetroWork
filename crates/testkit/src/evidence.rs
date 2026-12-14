@@ -800,8 +800,16 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_MODULE_TREE,
-        control: crate::scenarios::DROPPED_MODULE_TREE,
+        control: crate::scenarios::MISAIMED_MODULE_TREE,
         checkpoints: &[
+            "projects-default",
+            "scoped-cargo-run",
+            "files-workspace",
+            "files-first-diagnostic",
+            "collapsed-crate-from-files",
+            "path-module-declaration",
+            "crate-diagnostic",
+            "files-diagnostic",
             "binary-module-opened",
             "library-module-hierarchy",
             "inactive-module-declaration",
@@ -877,10 +885,25 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::RUST_DEFINITION,
-    checkpoints: &[],
-}];
+pub const UNDER_REVIEW: &[Review<'_>] = &[
+    Review {
+        scenario: crate::scenarios::RUST_MODULE_TREE,
+        checkpoints: &[
+            "projects-default",
+            "scoped-cargo-run",
+            "files-workspace",
+            "files-first-diagnostic",
+            "collapsed-crate-from-files",
+            "path-module-declaration",
+            "crate-diagnostic",
+            "files-diagnostic",
+        ],
+    },
+    Review {
+        scenario: crate::scenarios::PROJECT_REFRESH,
+        checkpoints: &["renamed-source"],
+    },
+];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

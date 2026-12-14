@@ -19,6 +19,7 @@ const PACKAGE: &str = "package:member/dependencies";
 const CRATE: &str = "fixture-crate";
 
 fn wait_for_workspace(ui: &mut Ui<'_>) -> Outcome {
+    ui.click(PROJECTS_TAB)?;
     let package = project_node(PACKAGE);
     let snapshot = ui.wait_for("the Cargo workspace or a discovery failure", |snapshot| {
         snapshot.find(&package).is_some()
@@ -37,6 +38,7 @@ fn wait_for_workspace(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn open_action(ui: &mut Ui<'_>, action: &str) -> Outcome {
+    ui.click(PROJECTS_TAB)?;
     let row = project_node(PACKAGE);
     reveal_project_item(ui, &row)?;
     ui.right_click(&row)?;
@@ -114,10 +116,8 @@ fn update(ui: &mut Ui<'_>, spec: &str) -> Outcome {
 }
 
 fn dirty_sibling_alias(ui: &mut Ui<'_>) -> Outcome {
-    let source = project_node("file:member/src");
-    reveal_project_item(ui, &source)?;
-    ui.click(&source)?;
-    let alias = project_node("file:member/src/sibling-draft.toml");
+    browse_files(ui, "member/src")?;
+    let alias = file_node("member/src/sibling-draft.toml");
     reveal_project_item(ui, &alias)?;
     ui.double_click(&alias)?;
     ui.expect_text("doc.source", "[package]")?;
@@ -172,7 +172,8 @@ pub(super) fn manage_dependencies(ui: &mut Ui<'_>) -> Outcome {
     let initial = ui.read_file(MANIFEST)?;
     let root_path = "dependency-edit/Cargo.toml";
     let root = ui.read_file(root_path)?;
-    let manifest = project_node("file:member/Cargo.toml");
+    browse_files(ui, "member")?;
+    let manifest = file_node("member/Cargo.toml");
     reveal_project_item(ui, &manifest)?;
     ui.double_click(&manifest)?;
     ui.expect_text("doc.source", "[package]")?;
@@ -249,6 +250,7 @@ pub(super) fn manage_dependencies(ui: &mut Ui<'_>) -> Outcome {
         remove(ui, CRATE, kind)?;
         apply(ui, "Remove Dependency member: succeeded")?;
     }
+    ui.click(PROJECTS_TAB)?;
     ui.expect_absent(&project_node(&format!("{PACKAGE}/0")))?;
     let removed = ui.read_file(MANIFEST)?;
     if removed.contains(CRATE) || !removed.starts_with("# keep this edit\n") {

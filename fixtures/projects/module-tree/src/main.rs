@@ -4,4 +4,5 @@ mod executable {
 
 fn main() {
     executable::run();
+    println!("root package executable");
 }

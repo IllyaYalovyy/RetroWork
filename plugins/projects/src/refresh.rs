@@ -1004,7 +1004,17 @@ impl Session {
             .destination
             .as_deref()
             .and_then(|destination| destination.strip_prefix(&project.root).ok())
-            .map(navigation::file_id)
+            .map(|path| {
+                if rename
+                    .old
+                    .split_once('/')
+                    .is_some_and(|(_, id)| navigation::is_disk_id(id))
+                {
+                    navigation::disk_id(path)
+                } else {
+                    navigation::file_id(path)
+                }
+            })
             .filter(|local| self.navigation.contains(local));
         self.selected = Some(format!(
             "p{}/{}",

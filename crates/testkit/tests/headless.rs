@@ -2674,6 +2674,56 @@ fn rust_modules() -> PlatformBuilder {
 }
 
 #[gpui::test]
+fn projects_disclosure_and_files_use_the_rows_under_the_pointer(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("module-tree");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/module-tree");
+    retrowork_testkit::e2e::copy_dir(&fixture, &workspace).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_cargo::CargoModule)
+        .build();
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+            Some(&serde_json::json!({ "directory": workspace })),
+        )
+        .unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let library = scenarios::project_node("target:module-tree:lib:module_tree");
+    ui.expect_selected(scenarios::PROJECTS_TAB, true).unwrap();
+    ui.expect_text(&library, "collapsed").unwrap();
+    scenarios::expand_module_tree(&mut ui).unwrap();
+    ui.expect_present(&scenarios::project_node(
+        "source-trees/target:module-tree:lib:module_tree/status",
+    ))
+    .unwrap();
+    ui.click(&format!("{library}.disclosure")).unwrap();
+    ui.expect_text(&library, "collapsed").unwrap();
+
+    ui.click(scenarios::FILES_TAB).unwrap();
+    ui.click(&scenarios::file_node(".")).unwrap();
+    ui.double_click(&scenarios::file_node("workspace-notes.txt"))
+        .unwrap();
+    ui.expect_text_contains("doc.source", "Notes for the module workspace.")
+        .unwrap();
+    scenarios::prepare_module_tree(&mut ui).unwrap();
+
+    let mut broken = Sabotage::new(
+        &mut driver,
+        Fault::MisaimPointer { dx: 0., dy: 24. },
+        Duration::from_millis(100),
+    );
+    expect_failure(
+        scenarios::expand_module_tree(&mut Ui::new(&mut broken)),
+        "trace has no `project.source-tree-toggled p1/target:module-tree:lib:module_tree`",
+    );
+}
+
+#[gpui::test]
 fn rust_analyzer_diagnostics_and_navigation_work_through_the_controls(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();

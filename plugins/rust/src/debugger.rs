@@ -99,6 +99,12 @@ pub(super) struct Debugger {
     ending: RefCell<Option<(String, bool)>>,
 }
 
+fn debug_selection(args: Option<&Value>) -> bool {
+    args.and_then(|args| args.get("selection"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 impl Debugger {
     pub(super) fn idle(&self) -> Result<(), String> {
         if self.session.borrow().is_some() {
@@ -107,9 +113,9 @@ impl Debugger {
         Ok(())
     }
 
-    fn available(&self) -> Result<(), String> {
+    fn available(&self, selected: bool) -> Result<(), String> {
         self.idle()?;
-        self.workspace.debug_available()
+        self.workspace.debug_available(selected)
     }
 
     fn adapter(&self) -> Adapter {
@@ -120,8 +126,9 @@ impl Debugger {
     }
 
     fn start(self: &Rc<Self>, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        self.available().map_err(CommandError::failed)?;
-        self.workspace.debug(cx, self.ready())
+        let selected = debug_selection(cx.args);
+        self.available(selected).map_err(CommandError::failed)?;
+        self.workspace.debug(selected, cx, self.ready())
     }
 
     /// Delivers an admitted Cargo artifact to the configured adapter.
@@ -569,16 +576,26 @@ pub(super) fn contribute(
         })
         .available_when({
             let debugger = debugger.clone();
-            move |_, _, _| debugger.available()
+            move |_, _, args| debugger.available(debug_selection(args))
         }),
     )?;
     cx.menu_item(
         MenuId::literal(retrowork_projects::MENU_RUN),
         "debug",
         "Debug",
-        start,
+        start.clone(),
         None,
         15,
+    )?;
+    cx.context_menu_item(
+        MenuContext::TreeNode(retrowork_platform::ViewId::literal(
+            retrowork_projects::VIEW_TREE,
+        )),
+        "debug",
+        "Debug",
+        start,
+        Some(serde_json::json!({ "selection": true })),
+        25,
     )?;
 
     let test = CommandId::literal("rust.debug-test");

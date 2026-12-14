@@ -14,6 +14,7 @@ pub const DROPPED_TERMINAL_SHORTCUT: &str = "dropped-terminal-shortcut";
 const PROJECT: &str = "terminal-project";
 const DIRECTORY: &str = "space λ $;[]";
 const CONTEXT: &str = "context.tree.projects.tree.open-in-terminal";
+const FILE_CONTEXT: &str = "context.tree.projects.files.open-in-terminal";
 const RECEIPT: &str = "terminal-receipts";
 
 /// Creates a small project and a launcher that starts the requested shell.
@@ -136,15 +137,16 @@ exit
 
 /// Opens the directory context menu through pointer input.
 pub fn open_terminal_context(ui: &mut Ui<'_>) -> Outcome {
-    let directory = project_node(&format!("file:{DIRECTORY}"));
-    ui.visible(&directory)?;
+    browse_files(ui, ".")?;
+    let directory = file_node(DIRECTORY);
+    reveal_project_item(ui, &directory)?;
     ui.right_click(&directory)?;
-    ui.expect_text(CONTEXT, "Open in Terminal")
+    ui.expect_text(FILE_CONTEXT, "Open in Terminal")
 }
 
 /// Requests a terminal and requires the directory from that invocation.
 pub fn launch_from_terminal_context(ui: &mut Ui<'_>) -> Outcome {
-    launch(ui, DIRECTORY, |ui| ui.click(CONTEXT))
+    launch(ui, DIRECTORY, |ui| ui.click(FILE_CONTEXT))
 }
 
 fn launch(ui: &mut Ui<'_>, ending: &str, input: impl FnOnce(&mut Ui<'_>) -> Outcome) -> Outcome {
@@ -182,6 +184,7 @@ pub fn external_terminal(ui: &mut Ui<'_>) -> Outcome {
     launch(ui, DIRECTORY, |ui| ui.click(palette))?;
 
     launch(ui, DIRECTORY, |ui| ui.press("alt-shift-t"))?;
+    ui.click(PROJECTS_TAB)?;
     ui.right_click(&root)?;
     ui.expect_text(CONTEXT, "Open in Terminal")?;
     ui.checkpoint("terminal-root-context")?;

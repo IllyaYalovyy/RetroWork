@@ -53,6 +53,7 @@ const EXIT_TIMEOUT: Duration = Duration::from_millis(500);
 #[derive(Serialize, Deserialize)]
 struct Query {
     unit: String,
+    package_id: Option<String>,
     target: String,
     source: PathBuf,
     declarations: Vec<Declaration>,
@@ -71,12 +72,16 @@ enum Request {
     OverlayChunk(PathBuf, String),
     OverlaysReady,
     Digests(Vec<PathBuf>),
+    Owners(Vec<PathBuf>),
 }
+
+pub(super) type Owners = Vec<(SourceTreeTarget, Vec<PathBuf>)>;
 
 impl Query {
     fn new(target: &SourceTreeTarget, path: Vec<Declaration>) -> Self {
         Self {
             unit: target.unit.clone(),
+            package_id: target.package_id.clone(),
             target: target.target.clone(),
             source: target.source.clone(),
             declarations: path,
@@ -189,7 +194,7 @@ impl ModuleAnalysis {
         Ok(snapshot)
     }
 
-    /// Lists a library or binary module's direct declarations in source order.
+    /// Lists a Cargo target module's direct declarations in source order.
     /// An empty path queries the crate root. Each location is a declaration
     /// from the previous level in the same snapshot, in UTF-16 coordinates.
     ///
@@ -253,6 +258,10 @@ impl ModuleAnalysis {
 
     pub(super) fn digests(&self, files: Vec<PathBuf>) -> Result<BTreeMap<PathBuf, String>, String> {
         self.exchange(&Request::Digests(files))
+    }
+
+    pub(super) fn owners(&self, files: Vec<PathBuf>) -> Result<Owners, String> {
+        self.exchange(&Request::Owners(files))
     }
 
     fn exchange<T: DeserializeOwned>(&self, request: &impl Serialize) -> Result<T, String> {
@@ -345,6 +354,9 @@ pub fn run_module_analysis() -> io::Result<()> {
             }
             Request::Digests(files) => {
                 respond(&mut output, &Ok::<_, String>(snapshot.digests(files)))?
+            }
+            Request::Owners(files) => {
+                respond(&mut output, &Ok::<_, String>(snapshot.owners(files)))?
             }
         }
     }

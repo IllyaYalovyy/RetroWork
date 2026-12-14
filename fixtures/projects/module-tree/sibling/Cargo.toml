@@ -1,0 +1,8 @@
+[package]
+name = "sibling"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "module-tree"
+path = "src/main.rs"
