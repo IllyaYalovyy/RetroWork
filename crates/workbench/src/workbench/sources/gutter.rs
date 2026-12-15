@@ -6,16 +6,21 @@ use gpui::{
     component::input::{GutterDecoration, GutterDecorationCollection},
     point, size,
 };
-use retrowork_platform::{GutterClick, PlacedGutterMark, Tone};
+use retrowork_platform::{GutterClick, MenuContext, PlacedGutterMark, Tone};
+
+use crate::workbench::context_menu::MenuOrigin;
 
 const WIDTH: Pixels = px(10.);
+const ACTION_WIDTH: Pixels = px(20.);
 
-/// The workbench draws one shared indicator per marked source line.
+/// The workbench shares a mark strip and places menu buttons beside it.
 pub(super) struct SourceGutter {
     decorations: GutterDecorationCollection,
     marks: Rc<[PlacedGutterMark]>,
     revision: u64,
     colors: Option<[Hsla; 5]>,
+    menus: Rc<[String]>,
+    width: Pixels,
 }
 
 impl SourceGutter {
@@ -28,6 +33,8 @@ impl SourceGutter {
             marks: Rc::from([]),
             revision: 0,
             colors: None,
+            menus: Rc::from([]),
+            width: WIDTH,
         }
     }
 
@@ -35,6 +42,7 @@ impl SourceGutter {
         &mut self,
         marks: Rc<[PlacedGutterMark]>,
         revision: u64,
+        menus: Vec<String>,
         input: &Entity<EditorState>,
         cx: &mut App,
     ) {
@@ -48,9 +56,18 @@ impl SourceGutter {
         if Rc::ptr_eq(&self.marks, &marks)
             && self.revision == revision
             && self.colors == Some(colors)
+            && self.menus.as_ref() == menus
         {
             return;
         }
+        self.width = if marks.iter().any(|mark| menus.contains(&mark.mark.kind)) {
+            WIDTH + ACTION_WIDTH
+        } else {
+            WIDTH
+        };
+        input.update(cx, |state, cx| {
+            state.set_gutter_decorations_width(self.width, cx)
+        });
         let text = input.read(cx).text();
         let mut decorations = Vec::new();
         for row in marks.chunk_by(|a, b| a.mark.line == b.mark.line) {
@@ -58,8 +75,9 @@ impl SourceGutter {
             if line > text.lines_len() {
                 continue;
             }
-            let emphasis = row
+            let Some(emphasis) = row
                 .iter()
+                .filter(|mark| !menus.contains(&mark.mark.kind))
                 .map(|placed| match placed.tone {
                     Tone::Normal => 0,
                     Tone::Muted => 1,
@@ -68,7 +86,9 @@ impl SourceGutter {
                     Tone::Info => 4,
                 })
                 .max()
-                .unwrap_or(0);
+            else {
+                continue;
+            };
             let start = text.line_start_offset(line - 1);
             let end = if line < text.lines_len() {
                 text.line_start_offset(line)
@@ -85,6 +105,7 @@ impl SourceGutter {
         self.marks = marks;
         self.revision = revision;
         self.colors = Some(colors);
+        self.menus = menus.into();
     }
 
     pub(super) fn remove(self, cx: &mut App) {
@@ -103,6 +124,8 @@ impl SourceGutter {
         let frame = frame.clone();
         let marks = self.marks.clone();
         let revision = self.revision;
+        let menus = self.menus.clone();
+        let width = self.width;
         // The editor publishes its geometry in prepaint, before this sibling.
         canvas(
             move |_, window, cx| {
@@ -116,76 +139,106 @@ impl SourceGutter {
                 let first = ((viewport.top() - text.top()) / height).floor() as usize;
                 let end = (((viewport.bottom() - text.top()) / height).ceil() as usize)
                     .min(map.display_row_count());
-                (first..end)
-                    .filter_map(|row| {
-                        let line = input.read(cx).display_map().display_row_to_buffer_line(row) + 1;
+                let mut controls = Vec::new();
+                for row in first..end {
+                    let map = input.read(cx).display_map();
+                    let line = map.display_row_to_buffer_line(row) + 1;
+                    let starts_line =
+                        row == 0 || map.display_row_to_buffer_line(row - 1) + 1 != line;
+                    let first = marks.partition_point(|item| item.mark.line < line);
+                    let row_marks =
+                        &marks[first..marks.partition_point(|item| item.mark.line <= line)];
+                    let action = row_marks
+                        .iter()
+                        .find(|mark| starts_line && menus.contains(&mark.mark.kind));
+                    let mark_width = if action.is_some() { WIDTH } else { width };
+                    let bounds = Bounds::new(
+                        point(editor.left(), text.top() + height * row as f32),
+                        size(mark_width, height),
+                    )
+                    .intersect(&viewport);
+                    if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+                        continue;
+                    }
+                    let descriptions = row_marks
+                        .iter()
+                        .filter(|mark| !menus.contains(&mark.mark.kind))
+                        .map(|item| {
+                            format!(
+                                "{} · {} · {}",
+                                item.owner, item.mark.kind, item.mark.description
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !clickable && descriptions.is_empty() && action.is_none() {
+                        continue;
+                    }
+                    let id = format!("doc.gutter.{line}");
+                    Probe::new(
+                        &id,
+                        if clickable { Role::Button } else { Role::Text },
+                        format!("Gutter line {line}"),
+                    )
+                    .value(descriptions.clone())
+                    .selected(!descriptions.is_empty())
+                    .record(&frame, bounds, viewport);
+                    let owner = workbench.clone();
+                    let click = GutterClick {
+                        document,
+                        line,
+                        revision,
+                    };
+                    let mut element = div()
+                        // A press on an older frame cannot complete on a different source.
+                        .id(SharedString::from(format!("{id}:{document:?}:{revision}")))
+                        .size_full()
+                        .when(!descriptions.is_empty(), |div| {
+                            div.tooltip(move |window, cx| {
+                                Tooltip::new(descriptions.clone()).build(window, cx)
+                            })
+                        })
+                        .when(clickable, |div| {
+                            div.block_mouse_except_scroll()
+                                .cursor(CursorStyle::PointingHand)
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.platform.gutter_click(click);
+                                        this.after_change(window, cx);
+                                    });
+                                })
+                        })
+                        .into_any_element();
+                    element.prepaint_as_root(
+                        bounds.origin,
+                        bounds.size.map(AvailableSpace::Definite),
+                        window,
+                        cx,
+                    );
+                    controls.push(element);
+                    if let Some(action) = action {
                         let bounds = Bounds::new(
-                            point(editor.left(), text.top() + height * row as f32),
-                            size(WIDTH, height),
+                            point(editor.left() + WIDTH, bounds.top()),
+                            size(ACTION_WIDTH, bounds.size.height),
                         )
                         .intersect(&viewport);
-                        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-                            return None;
+                        if bounds.size.width > px(0.) {
+                            let id = format!("doc.gutter-action.{line}");
+                            Probe::new(&id, Role::Button, action.mark.description.clone())
+                                .record(&frame, bounds, viewport);
+                            let mut button =
+                                action_button(action, click, id, bounds, workbench.clone(), cx);
+                            button.prepaint_as_root(
+                                bounds.origin,
+                                bounds.size.map(AvailableSpace::Definite),
+                                window,
+                                cx,
+                            );
+                            controls.push(button);
                         }
-                        let first = marks.partition_point(|item| item.mark.line < line);
-                        let descriptions = marks[first..]
-                            .iter()
-                            .take_while(|item| item.mark.line == line)
-                            .map(|item| {
-                                format!(
-                                    "{} · {} · {}",
-                                    item.owner, item.mark.kind, item.mark.description
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if !clickable && descriptions.is_empty() {
-                            return None;
-                        }
-                        let id = format!("doc.gutter.{line}");
-                        Probe::new(
-                            &id,
-                            if clickable { Role::Button } else { Role::Text },
-                            format!("Gutter line {line}"),
-                        )
-                        .value(descriptions.clone())
-                        .selected(!descriptions.is_empty())
-                        .record(&frame, bounds, viewport);
-                        let workbench = workbench.clone();
-                        let click = GutterClick {
-                            document,
-                            line,
-                            revision,
-                        };
-                        let mut element = div()
-                            // A press on an older frame cannot complete on a different source.
-                            .id(SharedString::from(format!("{id}:{document:?}:{revision}")))
-                            .size_full()
-                            .when(!descriptions.is_empty(), |div| {
-                                div.tooltip(move |window, cx| {
-                                    Tooltip::new(descriptions.clone()).build(window, cx)
-                                })
-                            })
-                            .when(clickable, |div| {
-                                div.block_mouse_except_scroll()
-                                    .cursor(CursorStyle::PointingHand)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = workbench.update(cx, |this, cx| {
-                                            this.platform.gutter_click(click);
-                                            this.after_change(window, cx);
-                                        });
-                                    })
-                            })
-                            .into_any_element();
-                        element.prepaint_as_root(
-                            bounds.origin,
-                            bounds.size.map(AvailableSpace::Definite),
-                            window,
-                            cx,
-                        );
-                        Some(element)
-                    })
-                    .collect()
+                    }
+                }
+                controls
             },
             |_, mut rows, window, cx| {
                 for row in &mut rows {
@@ -197,4 +250,46 @@ impl SourceGutter {
         .size_full()
         .into_any_element()
     }
+}
+
+/// Adds a menu button beside the mark strip, keeping primary gutter clicks independent.
+fn action_button(
+    action: &PlacedGutterMark,
+    click: GutterClick,
+    id: String,
+    bounds: Bounds<Pixels>,
+    workbench: WeakEntity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let label = action.mark.description.clone();
+    let menu = MenuContext::Gutter(action.mark.kind.clone());
+    div()
+        .id(SharedString::from(format!(
+            "{id}:{:?}:{}",
+            click.document, click.revision
+        )))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .text_color(cx.theme().primary)
+        .bg(cx.theme().background)
+        .child("▶")
+        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+        .block_mouse_except_scroll()
+        .cursor(CursorStyle::PointingHand)
+        .on_click(move |_, window, cx| {
+            let _ = workbench.update(cx, |this, cx| {
+                this.activated(&id);
+                this.open_context_menu(
+                    menu.clone(),
+                    gpui::point(bounds.left(), bounds.bottom()),
+                    Some(MenuOrigin::Gutter(click)),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .into_any_element()
 }

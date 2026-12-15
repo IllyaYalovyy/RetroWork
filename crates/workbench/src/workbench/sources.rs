@@ -365,7 +365,17 @@ impl Workbench {
                 let gutter = editor
                     .gutter
                     .get_or_insert_with(|| gutter::SourceGutter::new(&editor.input, cx));
-                gutter.show(marks, session.revision(), &editor.input, cx);
+                let menus = self
+                    .platform
+                    .contributions()
+                    .menu_contexts()
+                    .into_iter()
+                    .filter_map(|context| match context {
+                        retrowork_platform::MenuContext::Gutter(kind) => Some(kind.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                gutter.show(marks, session.revision(), menus, &editor.input, cx);
                 Some(gutter.controls(id, &editor.input, &self.frame, cx.weak_entity(), clickable))
             }
             _ => {

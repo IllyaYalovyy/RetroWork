@@ -1,0 +1,14 @@
+[package]
+name = "source-tests"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+checks = []
+runnable = []
+
+[[test]]
+name = "probe"
+required-features = ["runnable"]
+
+[workspace]

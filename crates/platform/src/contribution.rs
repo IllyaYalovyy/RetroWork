@@ -46,6 +46,9 @@ pub enum MenuContext {
     /// The text of a source document. The front end first moves the cursor
     /// to the clicked place, unless the click is inside the selection.
     Editor,
+    /// The action beside a gutter mark with this kind. Commands receive a
+    /// serialized gutter click as their arguments.
+    Gutter(String),
     /// A node of the docked tree view with this id. The front end selects
     /// the node before the menu opens.
     TreeNode(ViewId),
@@ -60,6 +63,7 @@ impl MenuContext {
     pub fn name(&self) -> String {
         match self {
             MenuContext::Editor => "editor".into(),
+            MenuContext::Gutter(kind) => format!("gutter.{kind}"),
             MenuContext::TreeNode(view) => format!("tree.{view}"),
             MenuContext::ListRow(view) => format!("list.{view}"),
         }
@@ -68,7 +72,7 @@ impl MenuContext {
     /// The docked view the context belongs to, if any.
     pub fn view(&self) -> Option<&ViewId> {
         match self {
-            MenuContext::Editor => None,
+            MenuContext::Editor | MenuContext::Gutter(_) => None,
             MenuContext::TreeNode(view) | MenuContext::ListRow(view) => Some(view),
         }
     }

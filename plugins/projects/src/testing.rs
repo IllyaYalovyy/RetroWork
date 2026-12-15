@@ -48,6 +48,7 @@ struct Suite {
     /// Tests whose captured output holds lines that look like harness
     /// output; they are kept as output and change no result.
     harness_like: BTreeSet<String>,
+    unattributed_panic: bool,
 }
 
 impl Suite {
@@ -62,6 +63,7 @@ impl Suite {
             index: HashMap::new(),
             sections: false,
             harness_like: BTreeSet::new(),
+            unattributed_panic: false,
         }
     }
 
@@ -97,6 +99,11 @@ impl Suite {
                 "output of {} has lines that look like harness output, kept as output",
                 names.join(", ")
             ));
+        }
+        if self.unattributed_panic {
+            notes.push(
+                "test output is incomplete; unattributed panic output is in Build Output".into(),
+            );
         }
         notes.retain(|note| !note.is_empty());
         notes.join("; ")
@@ -317,6 +324,15 @@ impl TestRun {
                 }
                 self.harness_like();
             }
+            Some(TestEvent::Panicked { ref test, .. })
+                if self.suites[suite]
+                    .index
+                    .get(test)
+                    .is_some_and(|&index| self.capturing != Some((suite, index))) =>
+            {
+                self.suites[suite].unattributed_panic = true;
+                return;
+            }
             Some(panicked @ TestEvent::Panicked { .. }) => self.apply(panicked),
             Some(_) => self.harness_like(),
             None => {}
@@ -452,14 +468,13 @@ impl TestRun {
                     self.open((suite, position));
                 }
             }
-            TestEvent::Panicked { test, location } => {
-                let index = self.capturing.or_else(|| {
-                    let suite = self.suites.len().checked_sub(1)?;
-                    Some((suite, *self.suites[suite].index.get(&test)?))
-                });
-                if let Some(index) = index {
-                    let case = self.case(index);
-                    case.location.get_or_insert(location);
+            TestEvent::Panicked { location, .. } => {
+                if let Some(index) = self.capturing {
+                    self.case(index).location.get_or_insert(location);
+                } else {
+                    // Uncaptured test output can cut through another worker's result line.
+                    // A thread name outside a captured block cannot establish result ownership.
+                    self.suite().unattributed_panic = true;
                 }
             }
             TestEvent::Summary(counts) => self.suite().reported = Some(counts),
@@ -630,13 +645,33 @@ impl TestRun {
     /// The place of the test the node belongs to, or why there is none.
     pub(crate) fn location(&self, node: &str) -> Result<Location, String> {
         let path = parse_node(node).ok_or("select a test to open its source")?;
+        let suite = self
+            .suites
+            .get(path.suite)
+            .ok_or("select a test to open its source")?;
         let case = path
             .test
-            .and_then(|test| self.suites.get(path.suite)?.tests.get(test))
+            .and_then(|test| suite.tests.get(test))
             .ok_or("select a test to open its source")?;
-        case.location
-            .clone()
+        self.case_location(suite, case)
+            .cloned()
             .ok_or_else(|| format!("the test output names no source location for {}", case.name))
+    }
+
+    fn case_location<'a>(&'a self, suite: &Suite, case: &'a TestCase) -> Option<&'a Location> {
+        if let Some(location) = &case.location {
+            return Some(location);
+        }
+        match &self.launch.source {
+            Some(SourceRunnable::Test(name, test))
+                if name == &case.name
+                    && case.state == TestState::Done(TestOutcome::Failed)
+                    && suite.debug_scope.as_ref() == Some(&self.launch.scope) =>
+            {
+                Some(&test.declaration)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn toggle(&mut self, node: &str) {
@@ -645,9 +680,21 @@ impl TestRun {
         }
     }
 
+    /// Whether a source test has no finished result in its requested target.
+    pub(super) fn missing_source_result(&self) -> bool {
+        !self.program
+            && matches!(&self.launch.source, Some(SourceRunnable::Item(name) | SourceRunnable::Test(name, _)) if !self.suites.iter().any(|suite| {
+                suite.debug_scope.as_ref() == Some(&self.launch.scope)
+                    && suite.index.get(name).is_some_and(|&index| matches!(suite.tests[index].state, TestState::Done(_)))
+            }))
+    }
+
     fn summary(&self) -> String {
         let state = match &self.outcome {
             None => "running".to_owned(),
+            Some(TaskOutcome::Exited(0)) if self.missing_source_result() => {
+                "selected test has no confirmed result".into()
+            }
             Some(TaskOutcome::Exited(0)) => "succeeded".to_owned(),
             Some(TaskOutcome::Exited(code)) => format!("failed (exit code {code})"),
             Some(TaskOutcome::Signalled(signal)) => format!("failed (signal {signal})"),
@@ -720,7 +767,7 @@ impl TestRun {
                 };
                 let mut label = format!("{state}  {}", case.name);
                 let mut children = Vec::new();
-                if let Some(location) = &case.location {
+                if let Some(location) = self.case_location(suite, case) {
                     let file = location.file.strip_prefix(root).unwrap_or(&location.file);
                     let place = format!("{}:{}:{}", file.display(), location.line, location.column);
                     label.push_str(&format!("  {place}"));
@@ -1479,6 +1526,38 @@ mod tests {
                 tests: vec!["smoke".into()],
             }))
         );
+    }
+
+    #[test]
+    fn a_source_test_needs_a_result_from_its_own_target() {
+        let target = Scope::Target {
+            unit: "app".into(),
+            target: "lib:app".into(),
+        };
+        let mut launch = launch(target.clone());
+        launch.source = Some(SourceRunnable::Item("same_case".into()));
+        let mut run = TestRun::new(1, "Test app".into(), String::new(), launch);
+        run.apply(TestEvent::Suite {
+            name: "other target".into(),
+            executable: None,
+            scope: Some(Scope::Target {
+                unit: "app".into(),
+                target: "test:other".into(),
+            }),
+        });
+        run.apply(finished("same_case", TestOutcome::Passed));
+        run.finish(TaskOutcome::Exited(0));
+        assert!(
+            run.summary()
+                .contains("selected test has no confirmed result")
+        );
+        run.apply(TestEvent::Suite {
+            name: "unit".into(),
+            executable: None,
+            scope: Some(target),
+        });
+        run.apply(finished("same_case", TestOutcome::Passed));
+        assert!(!run.missing_source_result());
     }
 
     #[test]

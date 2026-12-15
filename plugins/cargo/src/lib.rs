@@ -759,6 +759,28 @@ impl ProjectProvider for CargoProvider {
         if *action == ActionId::BUILD || action.as_str() == CHECK {
             settings.check_verification_scope()?;
         }
+        if (*action == ActionId::TEST || *action == ActionId::DEBUG_TEST)
+            && matches!(scope, Scope::Target { .. })
+        {
+            let checked = settings.check_verification_scope().and_then(|()| {
+                match settings
+                    .cargo_arguments
+                    .iter()
+                    .find(|argument| matches!(argument.as_str(), "--doc" | "--no-run"))
+                {
+                    Some(argument) => Err(format!(
+                        "Cargo argument `{argument}` prevents running the selected test target"
+                    )),
+                    None => Ok(()),
+                }
+            });
+            checked.map_err(|reason| {
+                format!(
+                    "build configuration `{}`: {reason}",
+                    build.map_or("", |build| build.name.as_str())
+                )
+            })?;
+        }
         let debug = action.is_debug();
         let debug_test = *action == ActionId::DEBUG_TEST;
         let subcommand = match action.as_str() {
@@ -889,6 +911,41 @@ impl ProjectProvider for CargoProvider {
             Some(toolchain) => toolchain.pin(spec),
             None => Ok(without_install(spec)),
         }
+    }
+
+    fn plan_source_test(
+        &self,
+        project: &Project,
+        request: &Request<'_>,
+        features: &[String],
+    ) -> Result<ProcessSpec, String> {
+        if features.is_empty() {
+            return self.plan(project, request);
+        }
+        let mut build = request
+            .build
+            .cloned()
+            .unwrap_or_else(|| BuildConfiguration {
+                name: "Default".into(),
+                environment: Default::default(),
+                settings: Default::default(),
+            });
+        let mut enabled = CargoSettings::of(&build)?.features;
+        for feature in features {
+            if !enabled.contains(feature) {
+                enabled.push(feature.clone());
+            }
+        }
+        build
+            .settings
+            .insert("features".into(), serde_json::json!(enabled));
+        self.plan(
+            project,
+            &Request {
+                build: Some(&build),
+                ..*request
+            },
+        )
     }
 
     fn prepare_coverage(
@@ -1062,6 +1119,46 @@ impl ProjectProvider for CargoProvider {
         }
         check_arguments(&arguments)?;
         Ok(arguments)
+    }
+
+    fn source_test_arguments(
+        &self,
+        configured: &[String],
+        scope: &Scope,
+        runnable: &[String],
+    ) -> Result<Vec<String>, String> {
+        let (name, flags) = runnable.split_first().ok_or("missing source test name")?;
+        let options = without_filters(configured.to_vec());
+        let mut remaining = options.as_slice();
+        while let Some((option, rest)) = remaining.split_first() {
+            let (flag, value) = option.split_once('=').unwrap_or((option, ""));
+            match flag {
+                "--exact" | "--include-ignored" | "--show-output" | "--nocapture"
+                | "--no-capture" | "--shuffle"
+                    if value.is_empty() =>
+                {
+                    remaining = rest
+                }
+                "--test-threads" | "--shuffle-seed" | "--color" if !value.is_empty() => {
+                    remaining = rest
+                }
+                "--test-threads" | "--shuffle-seed" | "--color" if !rest.is_empty() => {
+                    remaining = &rest[1..]
+                }
+                _ => {
+                    return Err(format!(
+                        "harness argument `{option}` cannot be used for a source test"
+                    ));
+                }
+            }
+        }
+        let mut arguments = options;
+        for flag in flags {
+            if !arguments.contains(flag) {
+                arguments.push(flag.clone());
+            }
+        }
+        self.select_tests(&arguments, scope, std::slice::from_ref(name))
     }
 
     fn default_build_configurations(&self, _project: &Project) -> Vec<BuildConfiguration> {

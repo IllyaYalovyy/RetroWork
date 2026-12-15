@@ -3587,3 +3587,62 @@ fn llvm_export_publishes_its_totals_and_stales_an_external_source_edited_in_flig
     );
     assert_eq!(session.gutter_marks().len(), 11);
 }
+
+#[test]
+fn parallel_test_results_keep_captured_output_and_leave_uncaptured_panics_unattributed() {
+    let (_keep, root) = fixture("source-tests");
+    let mut platform = opened(&root);
+    select_configuration(
+        &mut platform,
+        COMMAND_SELECT_RUN,
+        "Parallel captured".into(),
+    );
+    let (header, _) = act(&mut platform, COMMAND_RUN);
+    assert!(header.contains("failed"), "{header}");
+    let results = labels(&platform, VIEW_TESTS);
+    for part in [
+        "1 passed, 2 failed, 0 ignored",
+        "passed  three",
+        "FAILED  one  tests/parallel.rs:",
+        "FAILED  two  tests/parallel.rs:",
+        "first parallel panic",
+        "second parallel panic",
+    ] {
+        assert!(
+            results.iter().any(|line| line.contains(part)),
+            "{part}: {results:#?}"
+        );
+    }
+
+    select_configuration(&mut platform, COMMAND_SELECT_RUN, "Parallel output".into());
+    let (header, raw) = act(&mut platform, COMMAND_RUN);
+    assert!(header.contains("failed"), "{header}");
+    let results = labels(&platform, VIEW_TESTS);
+    assert!(
+        results.iter().any(|line| {
+            line.contains("the suite reported 1 passed, 2 failed, 0 ignored")
+                && line.contains("test output is incomplete")
+                && line.contains("Build Output")
+        }),
+        "{results:#?}"
+    );
+    assert!(
+        !results
+            .iter()
+            .any(|line| line.contains("tests/parallel.rs:") || line.contains("parallel panic; ")),
+        "{results:#?}"
+    );
+    for part in [
+        "first parallel panic",
+        "second parallel panic",
+        "starting first parallel panic",
+        "starting second parallel panic",
+        "fragment from",
+        "test result: FAILED. 1 passed; 2 failed",
+    ] {
+        assert!(
+            raw.iter().any(|line| line.contains(part)),
+            "{part}: {raw:#?}"
+        );
+    }
+}

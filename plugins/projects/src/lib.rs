@@ -97,7 +97,8 @@ use semver::Version;
 pub use crate::model::{
     ActionDefinition, ActionId, BuildConfiguration, Diagnostic, Interpretation, Location, Project,
     ProjectProvider, Request, STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity,
-    SourceRunnable, Target, TargetKind, TestCounts, TestEvent, TestModulePlan, TestOutcome, Unit,
+    SourceRunnable, SourceTest, Target, TargetKind, TestCounts, TestEvent, TestModulePlan,
+    TestOutcome, Unit,
 };
 
 /// Module id that build-tool plugins depend on.

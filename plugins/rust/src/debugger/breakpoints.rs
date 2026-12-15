@@ -13,7 +13,7 @@ use retrowork_projects::ProjectWorkspace;
 
 use super::MODULE_ID;
 
-const KIND: &str = "breakpoint";
+pub(super) const KIND: &str = "breakpoint";
 const MAX_FILES: usize = 48;
 const MAX_LINES: usize = 128;
 

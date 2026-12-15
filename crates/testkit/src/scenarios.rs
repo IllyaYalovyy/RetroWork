@@ -414,6 +414,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: SOURCE_TESTS,
+        proves: "the gutter runs the pointed unit and integration test with the caret on a sibling, opens the failure and reruns the fix, then debugs the configured integration case at its breakpoint",
+        run: source_tests,
+        native_only: true,
+    },
+    Scenario {
         name: CURSOR_RUN,
         proves: "Run and Test at Cursor use rust-analyzer to select one test, a module, or main; Rerun Last previews and repeats the original launch across projects and configurations",
         run: cursor_run_and_rerun,
@@ -5816,6 +5822,259 @@ fn close_configurations(ui: &mut Ui<'_>) -> Outcome {
     ui.click(CONFIGURATIONS_CLOSE)?;
     ui.expect_absent(CONFIGURATIONS_CLOSE)?;
     ui.expect_trace(mark, &[("view.closed", "projects.configurations")])
+}
+
+/// Source test gutter actions against the workspace's real Cargo targets.
+pub const SOURCE_TESTS: &str = "rust-tests-from-gutter";
+/// A deliberately misaimed gutter click runs the sibling test.
+pub const WRONG_SOURCE_TEST: &str = "misaimed-rust-test-gutter";
+/// The unit test's gutter button.
+pub const SOURCE_TEST_ACTION: &str = "doc.gutter-action.2";
+/// The neighboring test's button used in the wrong-test control.
+pub const SIBLING_TEST_ACTION: &str = "doc.gutter-action.7";
+const RUN_GUTTER_TEST: &str = "context.gutter.rust-test.run";
+const DEBUG_GUTTER_TEST: &str = "context.gutter.rust-test.debug";
+const UNIT_SOURCE_TARGET: &str = "target:source-tests:lib:source_tests";
+const INTEGRATION_SOURCE_TARGET: &str = "target:source-tests:test:probe";
+
+/// Opens the unit test fixture and leaves the caret inside its sibling.
+pub fn prepare_source_tests(ui: &mut Ui<'_>) -> Outcome {
+    ui.double_click(&project_node(UNIT_SOURCE_TARGET))?;
+    place_cursor(ui, 8, 6)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_present(SOURCE_TEST_ACTION)?;
+        ui.expect_present(SIBLING_TEST_ACTION)
+    })
+}
+
+/// Runs the test whose gutter menu is open and checks its identity in Cargo's invocation.
+pub fn run_pointed_unit_test(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.click(RUN_GUTTER_TEST)?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(mark, &[("task.finished", "")])
+    })?;
+    ui.expect_trace_count(mark, "task.started", "-- same_case --exact", 1)?;
+    ui.expect_trace_count(mark, "task.started", "", 1)?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib source_tests · same_case: failed (exit code 101); 0 passed, 1 failed",
+    )
+}
+
+/// Exercises source test launch, error navigation, save and rerun, and Cargo configuration.
+pub fn exercise_source_tests(ui: &mut Ui<'_>) -> Outcome {
+    prepare_source_tests(ui)?;
+    ui.expect_selected("doc.gutter.2", false)?;
+    ui.click(SOURCE_TEST_ACTION)?;
+    ui.expect_selected("doc.gutter.2", false)?;
+    expect_label(ui, RUN_GUTTER_TEST, "Run Test")?;
+    expect_label(ui, DEBUG_GUTTER_TEST, "Debug Test")?;
+    ui.expect_text_contains("doc.position", "Ln 8, Col 6")?;
+    ui.checkpoint("test-gutter-menu")?;
+    run_pointed_unit_test(ui)?;
+    let failure = test_item(ui, "FAILED  same_case  src/lib.rs:3:5")?;
+    ui.click(PROJECTS_TAB)?;
+    ui.double_click(&project_node(INTEGRATION_SOURCE_TARGET))?;
+    ui.expect_text_contains("status.message", "tests/probe.rs")?;
+    ui.click(TEST_RESULTS_TAB)?;
+    ui.double_click(&format!("{failure}:location"))?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 5")?;
+    ui.expect_text_contains("doc.source", "assert_eq!(1, 2)")?;
+    ui.checkpoint("unit-failure-opened")?;
+
+    ui.press("home")?;
+    ui.press("shift-end")?;
+    ui.type_text("assert_eq!(1, 1);")?;
+    let cancelled = ui.trace_mark()?;
+    request_rerun_shortcut(ui)?;
+    ui.click(RERUN_CONFIRM)?;
+    ui.click("dialog.save-before-launch.cancel")?;
+    ui.expect_no_trace(cancelled, "task.started")?;
+    ui.expect_text("doc.save-state", "Modified")?;
+
+    let retry = ui.trace_mark()?;
+    request_rerun_shortcut(ui)?;
+    ui.click(RERUN_CONFIRM)?;
+    ui.click(SAVE_LAUNCH_CONFIRM)?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(
+            retry,
+            &[
+                ("task.started", "-- same_case --exact"),
+                ("task.finished", "succeeded"),
+            ],
+        )
+    })?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib source_tests · same_case: succeeded; 1 passed",
+    )?;
+    test_item(ui, "passed  same_case")?;
+    ui.checkpoint("unit-rerun-passed")?;
+
+    ui.click("menu.run")?;
+    ui.click("menu.run.run-configuration.Integration case")?;
+    ui.expect_text(RUN_SELECTOR, "Integration case")?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_present(SOURCE_TEST_ACTION)
+    })?;
+    ui.click(SOURCE_TEST_ACTION)?;
+    let menu = ui.visible("context.gutter.rust-test")?.bounds;
+    for action in [RUN_GUTTER_TEST, DEBUG_GUTTER_TEST] {
+        let reason = format!("{action}.reason");
+        ui.expect_text_contains(&reason, "selects a different Cargo target")?;
+        let reason = ui.visible(&reason)?.bounds;
+        if reason.x + reason.width > menu.x + menu.width {
+            return Err(format!(
+                "The disabled reason for {action} extends past the gutter menu"
+            ));
+        }
+    }
+    ui.checkpoint("incompatible-run-configuration")?;
+    ui.press("escape")?;
+
+    ui.click(PROJECTS_TAB)?;
+    ui.double_click(&project_node(INTEGRATION_SOURCE_TARGET))?;
+    place_cursor(ui, 10, 6)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.expect_present(SOURCE_TEST_ACTION)
+    })?;
+    let mark = ui.trace_mark()?;
+    ui.click(SOURCE_TEST_ACTION)?;
+    ui.click(RUN_GUTTER_TEST)?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test test probe · same_case: succeeded; 1 passed",
+    )?;
+    test_item(ui, "passed  same_case")?;
+    for part in [
+        "--test probe --features=checks,runnable",
+        "--test-threads 2 --exact --include-ignored same_case",
+    ] {
+        ui.expect_trace_count(mark, "task.started", part, 1)?;
+    }
+    ui.expect_file("fixtures/source-tests/integration-ran", "selected")?;
+    if ui.read_file("fixtures/source-tests/sibling-ran").is_ok() {
+        return Err("the sibling integration test ran".into());
+    }
+    ui.checkpoint("configured-integration-passed")
+}
+
+fn source_tests(ui: &mut Ui<'_>) -> Outcome {
+    exercise_source_tests(ui)?;
+    exercise_source_test_debug(ui)?;
+    exercise_source_test_error(ui)?;
+    exercise_parallel_test_output(ui)
+}
+
+/// Starts the same configured test in the debugger and continues from a real breakpoint.
+pub fn exercise_source_test_debug(ui: &mut Ui<'_>) -> Outcome {
+    ui.change_file("fixtures/source-tests/integration-ran", FileChange::Remove)?;
+    let mark = ui.trace_mark()?;
+    ui.click("doc.gutter.5")?;
+    ui.expect_text_contains("doc.gutter.5", "Unverified breakpoint")?;
+    ui.click(SOURCE_TEST_ACTION)?;
+    ui.click(DEBUG_GUTTER_TEST)?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(
+            mark,
+            &[
+                ("debug.breakpoint", "added line 5"),
+                ("task.started", "--test probe --features=checks,runnable"),
+                ("debug.starting", ""),
+                ("debug.location", "tests/probe.rs:5"),
+            ],
+        )
+    })?;
+    ui.expect_text_contains("doc.gutter.5", "Current execution line")?;
+    ui.checkpoint("configured-test-debugging")?;
+    ui.press("f8")?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(mark, &[("debug.ended", "")])
+    })?;
+    ui.expect_file("fixtures/source-tests/integration-ran", "selected")?;
+    if ui.read_file("fixtures/source-tests/sibling-ran").is_ok() {
+        return Err("the sibling integration test ran under the debugger".into());
+    }
+    Ok(())
+}
+
+/// Navigates to the declaration when libtest reports a failure without a panic location.
+pub fn exercise_source_test_error(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("doc.gutter-action.15")?;
+    ui.click(RUN_GUTTER_TEST)?;
+    expect_label(ui, TEST_RUN, "Test test probe · returns_error: failed")?;
+    let result = test_item(ui, "FAILED  returns_error  tests/probe.rs:15:1")?;
+    ui.click(PROJECTS_TAB)?;
+    ui.double_click(&project_node(UNIT_SOURCE_TARGET))?;
+    ui.click(TEST_RESULTS_TAB)?;
+    ui.double_click(&format!("{result}:location"))?;
+    ui.expect_text_contains("doc.position", "Ln 15, Col 1")?;
+    ui.expect_text_contains("doc.source", "fn returns_error()")?;
+    ui.checkpoint("returned-error-opened")?;
+
+    let mark = ui.trace_mark()?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.rerun-failed-tests")?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(
+            mark,
+            &[
+                ("task.started", "--test probe --features=checks,runnable"),
+                ("task.finished", "returns_error: failed"),
+            ],
+        )
+    })?;
+    test_item(ui, "FAILED  returns_error  tests/probe.rs:15:1").map(drop)
+}
+
+/// Shows parsed captured results and the raw transcript for uncaptured panics.
+pub fn exercise_parallel_test_output(ui: &mut Ui<'_>) -> Outcome {
+    ui.click("menu.run")?;
+    ui.click("menu.run.run-configuration.Parallel captured")?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.run")?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test test parallel: failed (exit code 101); 1 passed, 2 failed",
+    )?;
+    test_item(ui, "passed  three")?;
+    test_item(ui, "FAILED  one  tests/parallel.rs:17:47")?;
+    test_item(ui, "FAILED  two  tests/parallel.rs:17:47")?;
+    ui.checkpoint("parallel-captured-results")?;
+
+    ui.click("menu.run")?;
+    ui.click("menu.run.run-configuration.Parallel output")?;
+    ui.click("menu.run")?;
+    ui.click("menu.run.run")?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.wait_for(
+            "incomplete test output and the reported suite totals",
+            |snapshot| {
+                snapshot.with_prefix(TEST_ITEM).iter().any(|item| {
+                    item.label.contains("the suite reported 1 passed, 2 failed")
+                        && item.label.contains("test output is incomplete")
+                })
+            },
+        )
+        .map(drop)
+    })?;
+    ui.checkpoint("parallel-uncaptured-incomplete")?;
+    ui.click(BUILD_OUTPUT_TAB)?;
+    expect_stopped_output(
+        ui,
+        &[
+            "first parallel panic",
+            "second parallel panic",
+            "fragment from",
+        ],
+    )?;
+    ui.checkpoint("parallel-uncaptured-raw")
 }
 
 /// Native cursor launch and cross-project rerun workflow.

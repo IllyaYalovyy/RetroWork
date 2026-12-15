@@ -322,7 +322,7 @@ pub enum TestEvent {
     OutputStart(String),
     /// The captured output section ended.
     OutputEnd,
-    /// The named test failed at this place.
+    /// A panic header names the emitting thread and source location.
     Panicked { test: String, location: Location },
     /// The counts the suite reported itself, which the listed results must match.
     Summary(TestCounts),
@@ -333,8 +333,17 @@ pub enum TestEvent {
 pub enum SourceRunnable {
     /// A program or a test function with its display label.
     Item(String),
+    /// An exact source test with its declaration and build requirements.
+    Test(String, SourceTest),
     /// A fully qualified test module in a resolved target.
     TestModule(String),
+}
+
+/// The declaration and Cargo feature requirements of one source test.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceTest {
+    pub declaration: Location,
+    pub features: Vec<String>,
 }
 
 /// How the provider lists the tests of one target.
@@ -477,6 +486,19 @@ pub trait ProjectProvider: Send + Sync {
     /// the environment of the configurations in effect to the result.
     fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String>;
 
+    /// Plans an exact source test with feature requirements from its runnable.
+    fn plan_source_test(
+        &self,
+        project: &Project,
+        request: &Request<'_>,
+        features: &[String],
+    ) -> Result<ProcessSpec, String> {
+        if !features.is_empty() {
+            return Err(format!("{} cannot use source test features", self.name()));
+        }
+        self.plan(project, request)
+    }
+
     /// Allocates the private output for a coverage invocation. The reader runs
     /// on the task worker after a successful exit. Dropping it discards the output.
     fn prepare_coverage(
@@ -560,6 +582,20 @@ pub trait ProjectProvider: Send + Sync {
         _tests: &[String],
     ) -> Result<Vec<String>, String> {
         Err(format!("{} cannot run single tests", self.name()))
+    }
+
+    /// Combines configured harness options with an exact source test selection.
+    /// Returns a reason if the options prevent a trustworthy test result.
+    fn source_test_arguments(
+        &self,
+        _configured: &[String],
+        _scope: &Scope,
+        _runnable: &[String],
+    ) -> Result<Vec<String>, String> {
+        Err(format!(
+            "{} cannot configure source test arguments",
+            self.name()
+        ))
     }
 
     /// The build configurations a project starts with. Providers without

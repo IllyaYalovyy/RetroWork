@@ -46,8 +46,8 @@ pub struct PlacedGutterMark {
     pub tone: Tone,
 }
 
-/// A primary click in the mark strip, including on an unmarked line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A click on a source gutter line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GutterClick {
     /// The source document that displayed the gutter.
     pub document: DocumentId,

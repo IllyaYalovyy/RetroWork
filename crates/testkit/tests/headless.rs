@@ -2727,6 +2727,32 @@ fn projects_disclosure_and_files_use_the_rows_under_the_pointer(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn source_test_gutter_runs_the_pointed_case_and_reruns_the_saved_fix(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let fixtures = directory.path().join("fixtures");
+    fs::create_dir(&fixtures).unwrap();
+    let workspace = fixtures.join("source-tests");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/source-tests");
+    copy_dir(&fixture, &workspace);
+    let mut platform = rust_modules().build();
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+            Some(&serde_json::json!({ "directory": workspace })),
+        )
+        .unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    driver.files = Some(directory.path().to_owned());
+    let mut ui = Ui::new(&mut driver);
+    scenarios::exercise_source_tests(&mut ui).unwrap();
+    scenarios::exercise_source_test_debug(&mut ui).unwrap();
+    scenarios::exercise_source_test_error(&mut ui).unwrap();
+    scenarios::exercise_parallel_test_output(&mut ui).unwrap();
+}
+
+#[gpui::test]
 fn rust_analyzer_diagnostics_and_navigation_work_through_the_controls(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();

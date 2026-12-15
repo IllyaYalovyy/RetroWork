@@ -165,6 +165,23 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "installed-application",
     },
     Subject {
+        scenario: crate::scenarios::SOURCE_TESTS,
+        control: crate::scenarios::WRONG_SOURCE_TEST,
+        checkpoints: &[
+            "test-gutter-menu",
+            "unit-failure-opened",
+            "unit-rerun-passed",
+            "incompatible-run-configuration",
+            "configured-integration-passed",
+            "configured-test-debugging",
+            "returned-error-opened",
+            "parallel-captured-results",
+            "parallel-uncaptured-incomplete",
+            "parallel-uncaptured-raw",
+        ],
+        prefix: "source-tests",
+    },
+    Subject {
         scenario: crate::scenarios::DEBUG_TEST_ATTACH,
         control: crate::scenarios::DROPPED_ATTACH,
         checkpoints: &[
@@ -916,28 +933,10 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[
-    Review {
-        scenario: crate::scenarios::RUST_MISSING_ITEMS,
-        checkpoints: &[],
-    },
-    Review {
-        scenario: crate::scenarios::RUST_EXTRACT_FUNCTION,
-        checkpoints: &["extract-offered", "function-extracted", "source-restored"],
-    },
-    Review {
-        scenario: "rust-analyzer-assistance",
-        checkpoints: &[
-            "code-actions-listed",
-            "unnamed-parameters-title",
-            "code-action-applied",
-        ],
-    },
-    Review {
-        scenario: crate::scenarios::LANGUAGE_EDIT_PREVIEW,
-        checkpoints: &["resource-action-scrolled", "resource-operations"],
-    },
-];
+pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
+    scenario: crate::scenarios::SOURCE_TESTS,
+    checkpoints: &[],
+}];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

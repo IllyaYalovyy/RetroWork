@@ -1,0 +1,32 @@
+version = 1
+name = "source-tests"
+provider = "cargo"
+
+[[build]]
+name = "Debug"
+profile = "dev"
+
+[[build]]
+name = "Integration features"
+features = ["checks"]
+
+[[run]]
+name = "Integration case"
+unit = "source-tests"
+target = "test:probe"
+build = "Integration features"
+arguments = ["same_case_extra", "--test-threads", "2"]
+environment = { RETROWORK_TEST_MODE = "configured" }
+
+[[run]]
+name = "Parallel captured"
+unit = "source-tests"
+target = "test:parallel"
+arguments = ["--test-threads", "2"]
+
+[[run]]
+name = "Parallel output"
+unit = "source-tests"
+target = "test:parallel"
+arguments = ["--nocapture", "--test-threads", "2"]
+environment = { RETROWORK_UNCAPTURED = "yes" }

@@ -169,6 +169,7 @@ impl Platform {
         for context in contributions.menu_contexts() {
             let place = match context {
                 MenuContext::Editor => "Editor",
+                MenuContext::Gutter(_) => continue,
                 MenuContext::TreeNode(view) | MenuContext::ListRow(view) => contributions
                     .view(view)
                     .map_or(view.as_str(), |spec| spec.title.as_str()),

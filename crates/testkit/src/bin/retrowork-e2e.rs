@@ -874,6 +874,11 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
+        scenarios::SOURCE_TESTS => {
+            let workspace = directory.join("fixtures/source-tests");
+            let open = serde_json::json!([{ "root": workspace }]);
+            (workspace, open)
+        }
         scenarios::DEBUG_TEST_ATTACH => {
             let workspace = directory.join("fixtures/debug-tests");
             let open = serde_json::json!([{ "root": workspace }]);
@@ -3332,6 +3337,9 @@ fn run_negative_controls(
         })
         .collect();
     let wanted = |scenario| only.is_none_or(|only| only == scenario);
+    if wanted(scenarios::SOURCE_TESTS) {
+        reports.push(wrong_source_test_control(server, setup, artifacts));
+    }
     if wanted(scenarios::EXTERNAL_TERMINAL) {
         for (name, fault) in [
             (scenarios::DROPPED_TERMINAL, Fault::DropPointer),
@@ -3491,6 +3499,63 @@ fn run_negative_controls(
         }
     }
     reports
+}
+
+/// Misaims the gutter click at the sibling but delivers the Run Test menu click normally.
+fn wrong_source_test_control(server: &XServer, setup: &Setup, artifacts: &Path) -> ControlReport {
+    use scenarios::{SIBLING_TEST_ACTION, SOURCE_TEST_ACTION, SOURCE_TESTS, WRONG_SOURCE_TEST};
+    let directory = artifacts.join("negative-controls").join(WRONG_SOURCE_TEST);
+    let result = (|| {
+        let mut app = launch_shared_app(server, setup, &directory, SOURCE_TESTS)?;
+        let mut ui = Ui::new(&mut app);
+        scenarios::prepare_source_tests(&mut ui)?;
+        let chosen = ui
+            .visible(SOURCE_TEST_ACTION)?
+            .visible
+            .ok_or("test gutter is hidden")?;
+        let sibling = ui
+            .visible(SIBLING_TEST_ACTION)?
+            .visible
+            .ok_or("sibling gutter is hidden")?;
+        let mark = ui.trace_mark()?;
+        let fault = Fault::MisaimPointer {
+            dx: sibling.x - chosen.x,
+            dy: sibling.y - chosen.y,
+        };
+        let mut broken = Sabotage::new(&mut app, fault, Duration::from_millis(1500));
+        Ui::new(&mut broken).click(SOURCE_TEST_ACTION)?;
+        let mut ui = Ui::new(&mut app);
+        let verdict = scenarios::run_pointed_unit_test(&mut ui);
+        ui.expect_trace(
+            mark,
+            &[
+                ("ui.activate", SIBLING_TEST_ACTION),
+                ("task.started", "-- same_case_extra --exact"),
+            ],
+        )?;
+        app.screenshot("after")?;
+        verdict
+            .err()
+            .ok_or_else(|| "the scenario accepted a different test".to_owned())
+    })();
+    println!(
+        "  {} negative control {WRONG_SOURCE_TEST}",
+        if result.is_ok() { "PASS" } else { "FAIL" }
+    );
+    ControlReport {
+        name: WRONG_SOURCE_TEST,
+        fault: "Pointer landed on the sibling test".into(),
+        scenario: SOURCE_TESTS,
+        detected: result.is_ok(),
+        failure: Some(
+            result
+                .unwrap_or_else(|error| error)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+    }
 }
 
 fn terminal_negative_control(

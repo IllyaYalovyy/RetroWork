@@ -415,7 +415,7 @@ impl Debugger {
                     if !has_location {
                         let _ = cx.remove_gutter_mark(id, revision, mark.mark.line, CURRENT);
                     }
-                } else {
+                } else if mark.mark.kind == breakpoints::KIND {
                     let desc = session.as_ref().map_or("Unverified breakpoint", |session| {
                         session.description(&path, mark.mark.line)
                     });

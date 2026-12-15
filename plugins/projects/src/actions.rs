@@ -133,6 +133,96 @@ impl ProjectWorkspace {
         )
     }
 
+    /// Checks that the active run configuration can launch the pointed test.
+    pub fn source_test_available(
+        &self,
+        root: &Path,
+        action: &ActionId,
+        scope: Scope,
+        arguments: Vec<String>,
+    ) -> Result<(), String> {
+        let id = self.source_session(root, action, &scope)?;
+        self.source_test_request(id, scope, arguments, None)
+            .map(drop)
+    }
+
+    /// Runs or debugs one exact source test, using the active run configuration
+    /// of its owning project when it names the same Cargo target.
+    pub fn launch_source_test(
+        &self,
+        root: &Path,
+        scope: Scope,
+        arguments: Vec<String>,
+        test: SourceTest,
+        cx: &mut CommandContext<'_>,
+        debugger: Option<impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static>,
+    ) -> Result<(), CommandError> {
+        let action = if debugger.is_some() {
+            ActionId::DEBUG_TEST
+        } else {
+            ActionId::TEST
+        };
+        let id = self
+            .source_session(root, &action, &scope)
+            .map_err(CommandError::failed)?;
+        self.state.borrow_mut().activate(id)?;
+        self.reload(cx);
+        let launch = self
+            .source_test_request(id, scope, arguments, Some(test))
+            .map_err(CommandError::failed)?;
+        if let Some(ready) = debugger {
+            self.build_debug(action, launch, cx, ready)
+        } else {
+            self.launch_current(&action, launch, cx)
+        }
+    }
+
+    fn source_test_request(
+        &self,
+        id: u64,
+        scope: Scope,
+        mut arguments: Vec<String>,
+        test: Option<SourceTest>,
+    ) -> Result<Launch, String> {
+        let state = self.state.borrow();
+        let session = state.session(id).ok_or("the runnable's project closed")?;
+        let current = session
+            .current
+            .as_ref()
+            .ok_or("the runnable's project closed")?;
+        let provider = current.provider.as_ref().ok_or("no build-tool provider")?;
+        let name = arguments
+            .first()
+            .ok_or("the runnable has no test name")?
+            .clone();
+        let run = session.configured.local.active_run.as_deref().map(|configured| {
+            let run = session.configured.set.run(configured)
+                .ok_or_else(|| format!("run configuration `{configured}` is missing"))?;
+            session.argument_saves.check_run(configured)?;
+            session.configured.set.check_run(run, &current.project)?;
+            if !matches!(&scope, Scope::Target { unit, target } if *unit == run.unit && *target == run.target) {
+                return Err("Run configuration selects a different Cargo target".to_owned());
+            }
+            Ok(run.clone())
+        }).transpose()?;
+        if let Some(run) = &run {
+            arguments = provider
+                .source_test_arguments(&run.arguments, &scope, &arguments)
+                .map_err(|reason| format!("run configuration `{}`: {reason}", run.name))?;
+        }
+        Ok(Launch {
+            scope,
+            base: arguments.clone(),
+            arguments,
+            run,
+            source: Some(match test {
+                Some(test) => SourceRunnable::Test(name, test),
+                None => SourceRunnable::Item(name),
+            }),
+            selected_tests: None,
+        })
+    }
+
     /// Returns the last admitted Run or Test and checks its original session.
     pub(super) fn last_launch(&self) -> Result<Rc<LastLaunch>, String> {
         self.idle()?;
@@ -488,12 +578,17 @@ impl ProjectWorkspace {
         } else {
             provider.select_tests(&run.launch.base, &selection.scope, &selection.tests)?
         };
+        let source = run.launch.source.clone().filter(|source| {
+            matches!(source, SourceRunnable::Test(name, _)
+                if selection.tests.as_slice() == std::slice::from_ref(name)
+                    && selection.scope == run.launch.scope)
+        });
         Ok(Launch {
             scope: selection.scope,
             arguments,
             base: run.launch.base.clone(),
             run: run.launch.run.clone(),
-            source: None,
+            source,
             selected_tests: Some(SelectedTests {
                 names: selection.tests,
                 batched,
@@ -666,9 +761,13 @@ impl ProjectWorkspace {
             working_directory: directory.as_deref(),
             facts: &configured.facts,
         };
-        let mut spec = provider
-            .plan(project, &request)
-            .map_err(CommandError::Failed)?;
+        let mut spec = match &launch.source {
+            Some(SourceRunnable::Test(_, test)) => {
+                provider.plan_source_test(project, &request, &test.features)
+            }
+            _ => provider.plan(project, &request),
+        }
+        .map_err(CommandError::Failed)?;
         let debug_environment = (action.is_debug()).then(|| {
             let mut environment = build
                 .as_ref()
@@ -726,7 +825,7 @@ impl ProjectWorkspace {
         } = &requested;
         let target = launch.describe(project);
         let testing = *action == ActionId::TEST;
-        let showing_results = testing || launch.source.is_some();
+        let showing_results = testing || (*action == ActionId::RUN && launch.source.is_some());
         let build_launch = (*action == ActionId::BUILD).then(|| launch.clone());
 
         let generation = {
@@ -1030,8 +1129,16 @@ impl ProjectWorkspace {
                         }
                     }
                 }
+                let mut incomplete_test = false;
                 if let Some(run) = tests {
                     run.finish(outcome.clone());
+                    incomplete_test = outcome.succeeded() && run.missing_source_result();
+                    if incomplete_test {
+                        session.output.push(
+                            "Cargo exited successfully without reporting a result for the selected test.".into(),
+                            Tone::Warning,
+                        );
+                    }
                 }
                 if running.stopped && running.action.id == ActionId::COVERAGE.as_str() {
                     outcome = TaskOutcome::Cancelled;
@@ -1078,7 +1185,10 @@ impl ProjectWorkspace {
                     action: running.action,
                     target: running.target,
                     outcome,
-                    verification: verification.as_ref().map(|(_, verdict)| verdict.clone()),
+                    verification: verification
+                        .as_ref()
+                        .map(|(_, verdict)| verdict.clone())
+                        .or(incomplete_test.then_some(VerificationOutcome::Incomplete)),
                     duration,
                 };
                 let header = result.header(&session.problems);
@@ -1390,7 +1500,11 @@ impl Launch {
     fn describe(&self, project: &Project) -> String {
         let target = ProjectWorkspace::describe(project, &self.scope);
         match &self.source {
-            Some(SourceRunnable::Item(source) | SourceRunnable::TestModule(source)) => {
+            Some(
+                SourceRunnable::Item(source)
+                | SourceRunnable::Test(source, _)
+                | SourceRunnable::TestModule(source),
+            ) => {
                 format!("{target} · {source}")
             }
             None => target,

@@ -1,4 +1,4 @@
-//! Context menus of the editor, of tree nodes and of list rows.
+//! Context menus of the editor, gutter, tree nodes and list rows.
 //!
 //! Modules contribute items to a [`MenuContext`]; the workbench shows them in
 //! the component library's popup menu. A right-click first selects the tree
@@ -17,7 +17,7 @@ use gpui::{
     component::menu::{PopupMenu, PopupMenuItem},
     deferred,
 };
-use retrowork_platform::{DocumentId, MenuContext, ModuleId, TextPoint};
+use retrowork_platform::{DocumentId, GutterClick, MenuContext, ModuleId, TextPoint};
 
 /// Opens the context menu of what has the keyboard. `key` is the chord that
 /// was pressed, recorded as the operated shortcut.
@@ -40,8 +40,16 @@ pub(super) struct ShownContextMenu {
     /// What had the keyboard when the menu opened.
     pub(super) previous: FocusHandle,
     context: MenuContext,
+    origin: Option<MenuOrigin>,
     hints: Vec<(Option<String>, String)>,
     _dismissed: Subscription,
+}
+
+/// The source position a pointer menu acts on.
+#[derive(Clone, Copy)]
+pub(super) enum MenuOrigin {
+    Editor(DocumentId, TextPoint),
+    Gutter(GutterClick),
 }
 
 /// One item of a menu about to open.
@@ -150,7 +158,7 @@ impl Workbench {
         // Availability of Cut and Copy reads it before the next frame would.
         (self.platform.shell_mut()).set_text_selected(document, selected);
         let position = window.mouse_position();
-        let clicked = Some((document, point));
+        let clicked = Some(MenuOrigin::Editor(document, point));
         self.open_context_menu(MenuContext::Editor, position, clicked, window, cx);
     }
 
@@ -220,17 +228,16 @@ impl Workbench {
 
     /// Shows the items of `context` with their commands' availability at
     /// `position`, replacing a menu already open. A context without items
-    /// opens nothing. `clicked` is the document and text place a right-click
-    /// in the editor landed on; an item runs its command there.
+    /// opens nothing. A pointer menu runs against its original source position.
     pub(super) fn open_context_menu(
         &mut self,
         context: MenuContext,
         position: Point<Pixels>,
-        clicked: Option<(DocumentId, TextPoint)>,
+        origin: Option<MenuOrigin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rows = self.context_rows(&context, clicked);
+        let rows = self.context_rows(&context, origin);
         if rows.is_empty() {
             return;
         }
@@ -269,6 +276,7 @@ impl Workbench {
             id,
             previous,
             context,
+            origin,
             hints,
             _dismissed: dismissed,
         });
@@ -285,7 +293,7 @@ impl Workbench {
             return;
         };
         let current = self
-            .context_rows(&shown.context, None)
+            .context_rows(&shown.context, shown.origin)
             .into_iter()
             .map(|row| (row.disabled, row.chord));
         if current.ne(shown.hints.iter().cloned()) {
@@ -298,11 +306,7 @@ impl Workbench {
         }
     }
 
-    fn context_rows(
-        &self,
-        context: &MenuContext,
-        clicked: Option<(DocumentId, TextPoint)>,
-    ) -> Vec<ContextRow> {
+    fn context_rows(&self, context: &MenuContext, origin: Option<MenuOrigin>) -> Vec<ContextRow> {
         let contributions = self.platform.contributions();
         let name = context.name();
         let scope = if *context == MenuContext::Editor {
@@ -310,21 +314,30 @@ impl Workbench {
         } else {
             Scope::Workbench
         };
+        let (clicked, gutter_args) = match origin {
+            Some(MenuOrigin::Editor(document, point)) => (Some((document, point)), None),
+            Some(MenuOrigin::Gutter(click)) => (None, Some(serde_json::json!(click))),
+            None => (None, None),
+        };
         (contributions.context_menu_items(context).into_iter())
-            .map(|item| ContextRow {
-                id: format!("context.{name}.{}", item.id),
-                title: item.title.clone(),
-                chord: self
-                    .keymap
-                    .chord(scope, &item.command, item.args.as_ref())
-                    .map(|chord| chord.display())
-                    .unwrap_or_default(),
-                command: item.command.clone(),
-                args: item.args.clone(),
-                disabled: (self.platform)
-                    .command_disabled_reason(&item.command, item.args.as_ref()),
-                owner: item.owner.clone(),
-                clicked,
+            .map(|item| {
+                let args = gutter_args.clone().or_else(|| item.args.clone());
+                ContextRow {
+                    id: format!("context.{name}.{}", item.id),
+                    title: item.title.clone(),
+                    chord: self
+                        .keymap
+                        .chord(scope, &item.command, item.args.as_ref())
+                        .map(|chord| chord.display())
+                        .unwrap_or_default(),
+                    command: item.command.clone(),
+                    disabled: self
+                        .platform
+                        .command_disabled_reason(&item.command, args.as_ref()),
+                    args,
+                    owner: item.owner.clone(),
+                    clicked,
+                }
             })
             .collect()
     }

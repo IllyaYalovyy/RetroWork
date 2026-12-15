@@ -88,8 +88,10 @@ fn harness(project: &Project, text: &str) -> Option<TestEvent> {
     if let Some(rest) = text.strip_prefix("test result: ") {
         return summary(rest).map(TestEvent::Summary);
     }
-    if let Some(rest) = text.strip_prefix("test ") {
-        return result(project, rest);
+    if let Some(rest) = text.strip_prefix("test ")
+        && let Some(event) = result(project, rest)
+    {
+        return Some(event);
     }
     if let Some(name) = text
         .strip_prefix("---- ")
@@ -111,11 +113,11 @@ fn result(project: &Project, rest: &str) -> Option<TestEvent> {
         None => (rest.strip_suffix(" ...")?, ""),
     };
     let name = name.strip_suffix(" - should panic").unwrap_or(name);
-    let outcome = match result.split([',', ' ']).next().unwrap_or_default() {
+    let outcome = match result {
         "" => return Some(TestEvent::Started(name.to_owned())),
         "ok" => TestOutcome::Passed,
         "FAILED" => TestOutcome::Failed,
-        "ignored" => TestOutcome::Ignored,
+        text if text == "ignored" || text.starts_with("ignored, ") => TestOutcome::Ignored,
         // Benchmark measurements and unknown results are not test outcomes.
         _ => return None,
     };
