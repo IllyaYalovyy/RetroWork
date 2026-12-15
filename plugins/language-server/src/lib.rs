@@ -136,9 +136,7 @@ pub const COMMAND_REFERENCES: &str = "language-server.references";
 /// Lists the symbols of the active document (Go > Document Symbols).
 pub const COMMAND_SYMBOLS: &str = "language-server.symbols";
 
-/// Id of the Assistance view in the bottom dock, which shows documentation,
-/// signature help and code actions, and takes the new name for
-/// a rename.
+/// Bottom dock view for documentation, signature help and language edit previews.
 pub const VIEW_ASSIST: &str = "language-server.assist";
 
 /// Id of the Code menu.
@@ -158,8 +156,8 @@ pub const COMMAND_DOCUMENTATION: &str = "language-server.documentation";
 /// (Code > Rename Symbol).
 pub const COMMAND_RENAME: &str = "language-server.rename";
 
-/// Lists code actions for the selection or caret; picking one applies it (Code > Code
-/// Actions).
+/// Lists code actions at the caret for the current selection or position.
+/// Picking one opens the edit preview.
 pub const COMMAND_CODE_ACTIONS: &str = "language-server.code-actions";
 
 /// Runs an organize-imports action advertised by the active language server.

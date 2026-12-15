@@ -410,6 +410,8 @@ pub enum ViewContent {
 /// Transient choices anchored to the caret of a source editor.
 #[derive(Debug)]
 pub struct SourceChoices {
+    /// Accessible label describing what the list offers.
+    pub title: &'static str,
     /// View that handles interaction with the choices.
     pub owner: crate::ViewId,
     /// Document whose editor owns the list.

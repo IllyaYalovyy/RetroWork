@@ -1,10 +1,12 @@
 //! Renders a source choice list without taking focus from the editor.
 
 use super::*;
-use gpui::{anchored, component::list::ListItem, deferred};
+use gpui::{
+    anchored,
+    component::{list::ListItem, scroll::ScrollableElement as _},
+    deferred,
+};
 use retrowork_platform::SourceChoiceEvent;
-
-const VISIBLE_ROWS: usize = 8;
 
 impl Workbench {
     /// Lets the owning plugin update or close its list after an editor change.
@@ -63,13 +65,22 @@ impl Workbench {
         };
         let target = ViewTarget::View(shown.owner.clone());
         if let Some(event) = event {
+            let moving = matches!(event, SourceChoiceEvent::Move(_));
             self.view_event(&target, event.into(), window, cx);
+            if moving
+                && let Some(shown) = self.platform.shell().source_choices()
+                && let Some(row) = shown.selected
+                && let Some((presentation, scroll)) = &self.source_choices_scroll
+                && *presentation == shown.presentation
+            {
+                scroll.scroll_to_item(row);
+            }
         }
         // Keep the buffer stable while the selected item is resolving.
         cx.stop_propagation();
     }
 
-    pub(super) fn render_source_choices(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_source_choices(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown = self.platform.shell().source_choices()?;
         let presentation = shown.presentation;
         let close = cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -95,7 +106,88 @@ impl Workbench {
             );
         };
 
-        let first = shown.selected.unwrap_or(0).saturating_sub(VISIBLE_ROWS - 1);
+        if self
+            .source_choices_scroll
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != presentation)
+        {
+            let scroll = ScrollHandle::new();
+            if let Some(row) = shown.selected {
+                scroll.scroll_to_item(row);
+            }
+            self.source_choices_scroll = Some((presentation, scroll));
+        }
+        let (_, scroll) = self
+            .source_choices_scroll
+            .as_ref()
+            .expect("choices have a scroll handle");
+        let rows = div()
+            .id("source-choices-scroll")
+            .flex()
+            .flex_col()
+            .max_h(px(272.))
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .children(shown.rows.iter().enumerate().map(|(row, label)| {
+                let id = format!("source.choices.row.{row}");
+                let label = label.clone();
+                let active = shown.selected == Some(row);
+                let frame = self.frame.clone();
+                let this = cx.weak_entity();
+                let target = ViewTarget::View(shown.owner.clone());
+                ListItem::new(id.clone())
+                    .flex_none()
+                    .accessibility_label(label.clone())
+                    .selected(active)
+                    .tooltip({
+                        let frame = frame.clone();
+                        let label = label.clone();
+                        move |window, cx| {
+                            let frame = frame.clone();
+                            let label = label.clone();
+                            Tooltip::element(move |_, _| {
+                                div()
+                                    .relative()
+                                    .max_w(px(560.))
+                                    .whitespace_normal()
+                                    .child(label.clone())
+                                    .child(
+                                        Probe::new(
+                                            format!("source.choices.tooltip.{row}"),
+                                            Role::Text,
+                                            label.clone(),
+                                        )
+                                        .element(&frame),
+                                    )
+                            })
+                            .build(window, cx)
+                        }
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .truncate()
+                            .child(label.clone())
+                            .child(
+                                Probe::new(id.clone(), Role::MenuItem, label)
+                                    .selected(active)
+                                    .element(&frame),
+                            ),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.activated(&id);
+                            this.view_event(
+                                &target,
+                                SourceChoiceEvent::Accept { presentation, row }.into(),
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+            }))
+            .vertical_scrollbar(scroll);
         let popup = div()
             .relative()
             .occlude()
@@ -107,49 +199,8 @@ impl Workbench {
             .shadow_md()
             .bg(chrome())
             .on_mouse_down_out(close)
-            .child(Probe::new("source.choices", Role::Menu, "Completion").element(&self.frame))
-            .children(
-                shown
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .skip(first)
-                    .take(VISIBLE_ROWS)
-                    .map(|(row, label)| {
-                        let id = format!("source.choices.row.{row}");
-                        let label = label.clone();
-                        let active = shown.selected == Some(row);
-                        let frame = self.frame.clone();
-                        let this = cx.weak_entity();
-                        let target = ViewTarget::View(shown.owner.clone());
-                        ListItem::new(id.clone())
-                            .accessibility_label(label.clone())
-                            .selected(active)
-                            .child(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .truncate()
-                                    .child(label.clone())
-                                    .child(
-                                        Probe::new(id.clone(), Role::MenuItem, label)
-                                            .selected(active)
-                                            .element(&frame),
-                                    ),
-                            )
-                            .on_click(move |_, window, cx| {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.activated(&id);
-                                    this.view_event(
-                                        &target,
-                                        SourceChoiceEvent::Accept { presentation, row }.into(),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            })
-                    }),
-            );
+            .child(Probe::new("source.choices", Role::Menu, shown.title).element(&self.frame))
+            .child(rows);
         Some(
             deferred(
                 anchored()

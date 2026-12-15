@@ -540,6 +540,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: RUST_MISSING_ITEMS,
+        proves: "Alt+Enter opens rust-analyzer actions at the caret; keyboard and mouse select the native trait and match assists; the editor previews, applies and undoes each edit, then Cargo checks the completed fixture",
+        run: rust_missing_items,
+        native_only: true,
+    },
+    Scenario {
         name: LANGUAGE_EDIT_PREVIEW,
         proves: "F2 and Code > Rename Symbol preview changes across two Cargo packages, Cancel preserves the open buffer and closed file, Apply changes both, and Code > Undo Language Edit restores them",
         run: language_edit_preview,
@@ -559,7 +565,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: LANGUAGE_RESOURCE_PREVIEW,
-        proves: "A scripted code action renders Create, Rename and Delete paths with their changed lines and can be cancelled without changing files",
+        proves: "Mouse scrolling reveals the tenth Code Actions row, whose preview renders Create, Rename and Delete paths and can be cancelled without changing files",
         run: language_resource_preview,
         native_only: true,
     },
@@ -2389,7 +2395,7 @@ pub fn rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
     request_rust_completion_import(ui)?;
     ui.click("doc.position")?;
     ui.expect_absent(SOURCE_CHOICES)?;
-    expect_completion_source(ui, COMPLETION_SOURCE)?;
+    expect_source(ui, COMPLETION_SOURCE)?;
     ui.checkpoint("list-dismissed")?;
 
     request_rust_completion_import(ui)?;
@@ -2403,19 +2409,19 @@ pub fn rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_trace(mark, &[("ui.key_down", "tab")])?;
     expect_import_at_caret(ui, IMPORT_TYPE)?;
     ui.checkpoint("keyboard-import-applied")?;
-    expect_completion_source(ui, &imported_source(IMPORT_TYPE))?;
+    expect_source(ui, &imported_source(IMPORT_TYPE))?;
     ui.press("ctrl-z")?;
-    expect_completion_source(ui, COMPLETION_SOURCE)?;
+    expect_source(ui, COMPLETION_SOURCE)?;
 
     request_rust_completion_import(ui)?;
     accept_import_by_pointer(ui)?;
     ui.checkpoint("import-applied")?;
-    expect_completion_source(ui, &imported_source(OTHER_IMPORT_TYPE))?;
+    expect_source(ui, &imported_source(OTHER_IMPORT_TYPE))?;
     ui.checkpoint("import-source")?;
     let mark = ui.trace_mark()?;
     ui.press("ctrl-z")?;
     ui.expect_trace(mark, &[("ui.key_down", "ctrl-z")])?;
-    expect_completion_source(ui, COMPLETION_SOURCE)?;
+    expect_source(ui, COMPLETION_SOURCE)?;
     ui.checkpoint("import-undone")?;
 
     // Discard the library draft using editor undo, after proving it was never saved.
@@ -2477,11 +2483,11 @@ fn request_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
 fn reveal_import_completion(ui: &mut Ui<'_>, matches: fn(&str) -> bool) -> Outcome {
     let complete = Control::new("ctrl-space", "complete", "complete");
     assist_until(ui, &complete, true, |snapshot| {
-        visible_completion(snapshot, matches).is_some()
+        visible_source_choice(snapshot, matches).is_some()
     })
 }
 
-fn visible_completion(snapshot: &UiSnapshot, matches: impl Fn(&str) -> bool) -> Option<&str> {
+fn visible_source_choice(snapshot: &UiSnapshot, matches: impl Fn(&str) -> bool) -> Option<&str> {
     snapshot
         .with_prefix(COMPLETION_ROW)
         .into_iter()
@@ -2490,20 +2496,20 @@ fn visible_completion(snapshot: &UiSnapshot, matches: impl Fn(&str) -> bool) -> 
 }
 
 fn greeting_completion(snapshot: &UiSnapshot) -> bool {
-    visible_completion(snapshot, |label| label.starts_with("greeting")).is_some()
+    visible_source_choice(snapshot, |label| label.starts_with("greeting")).is_some()
 }
 
-fn completion_row(ui: &mut Ui<'_>, matches: impl Fn(&str) -> bool) -> Outcome<String> {
-    let snapshot = ui.wait_for("a visible completion choice", |snapshot| {
-        visible_completion(snapshot, &matches).is_some()
+fn source_choice_row(ui: &mut Ui<'_>, matches: impl Fn(&str) -> bool) -> Outcome<String> {
+    let snapshot = ui.wait_for("a visible source choice", |snapshot| {
+        visible_source_choice(snapshot, &matches).is_some()
     })?;
-    Ok(visible_completion(&snapshot, matches)
+    Ok(visible_source_choice(&snapshot, matches)
         .expect("the matching row is visible")
         .to_owned())
 }
 
 fn accept_import_by_pointer(ui: &mut Ui<'_>) -> Outcome {
-    let row = completion_row(ui, |label| is_import_completion(label, OTHER_IMPORT_TYPE))?;
+    let row = source_choice_row(ui, |label| is_import_completion(label, OTHER_IMPORT_TYPE))?;
     ui.click(&row)?;
     expect_import_at_caret(ui, OTHER_IMPORT_TYPE)
 }
@@ -2532,13 +2538,7 @@ fn expect_import_at_caret(ui: &mut Ui<'_>, name: &str) -> Outcome {
 /// Accepts the row under the pointer and checks the exact source, including its import.
 pub fn accept_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
     accept_import_by_pointer(ui)?;
-    expect_completion_source(ui, &imported_source(OTHER_IMPORT_TYPE))
-}
-
-fn expect_completion_source(ui: &mut Ui<'_>, expected: &str) -> Outcome {
-    ui.click("doc.source")?;
-    ui.press("ctrl-a")?;
-    ui.expect_text("doc.selection", expected)
+    expect_source(ui, &imported_source(OTHER_IMPORT_TYPE))
 }
 
 /// Native scenario for extracting a function from a Rust selection.
@@ -2555,8 +2555,14 @@ fn rust_extract_function(ui: &mut Ui<'_>) -> Outcome {
     request_rust_extraction(ui)?;
     ui.checkpoint("extract-offered")?;
 
-    let row = assistance_row(ui, is_extract_function)?;
-    ui.double_click(&row)?;
+    ui.expect_text("doc.selection", EXTRACT_SELECTION)?;
+    ui.press("escape")?;
+    ui.expect_absent(SOURCE_CHOICES)?;
+    ui.expect_text("doc.selection", EXTRACT_SELECTION)?;
+    request_rust_extraction(ui)?;
+    pick_source_choice(ui, is_extract_function)?;
+    ui.expect_text("doc.selection", EXTRACT_SELECTION)?;
+    ui.click(EDIT_APPLY)?;
     ui.expect_text_contains("status.message", "Applied `Extract into")?;
     ui.click("doc.source")?;
     ui.press("ctrl-a")?;
@@ -2604,10 +2610,196 @@ fn is_extract_function(line: &str) -> bool {
 
 /// Invokes Code Actions on the prepared selection and waits for the extract choice.
 pub fn request_rust_extraction(ui: &mut Ui<'_>) -> Outcome {
+    request_code_action(ui, true, is_extract_function)
+}
+
+fn request_code_action(ui: &mut Ui<'_>, keyboard: bool, matches: impl Fn(&str) -> bool) -> Outcome {
+    let actions = Control::new("alt-enter", "code-actions", "code-actions");
+    assist_until(ui, &actions, keyboard, |snapshot| {
+        visible_source_choice(snapshot, &matches).is_some()
+    })
+}
+
+fn pick_source_choice(ui: &mut Ui<'_>, matches: impl Fn(&str) -> bool) -> Outcome {
+    let row = source_choice_row(ui, matches)?;
+    let mark = ui.trace_mark()?;
+    ui.click(&row)?;
+    ui.expect_trace(mark, &[("ui.activate", &row)])
+}
+
+/// Native scenario for completing a trait implementation and an enum match.
+pub const RUST_MISSING_ITEMS: &str = "rust-missing-items";
+/// Negative control that drops selection of the match assist.
+pub const DROPPED_MATCH_ACTION: &str = "dropped-pointer-selecting-match-assist";
+const MISSING_SOURCE: &str = include_str!("../../../fixtures/rust-assists/missing.rs");
+const TRAIT_ACTION: &str = "Implement missing members";
+const MATCH_ACTION: &str = "Add 2 missing match arms";
+
+fn is_match_action(label: &str) -> bool {
+    label == MATCH_ACTION
+}
+
+fn rust_missing_items(ui: &mut Ui<'_>) -> Outcome {
+    prepare_rust_missing_items(ui)?;
+    request_code_action(ui, true, |label| label == TRAIT_ACTION)?;
+    ui.wait_for(
+        "Code Actions immediately below the source caret",
+        |snapshot| {
+            snapshot
+                .find(SOURCE_CHOICES)
+                .zip(snapshot.find("doc.caret"))
+                .is_some_and(|(list, caret)| {
+                    list.label == "Code Actions"
+                        && (list.bounds.x - caret.bounds.x).abs() < 4.
+                        && (list.bounds.y - (caret.bounds.y + caret.bounds.height)).abs() < 4.
+                })
+        },
+    )?;
+    ui.checkpoint("trait-actions")?;
+    ui.press("escape")?;
+    ui.expect_absent(SOURCE_CHOICES)?;
+    ui.expect_absent(EDIT_APPLY)?;
+    ui.expect_focused("doc.source")?;
+    ui.expect_text_contains("doc.position", "Ln 5, Col 7 ·")?;
+    expect_source(ui, MISSING_SOURCE)?;
+    ui.checkpoint("actions-dismissed")?;
+
+    go_to_position(ui, "5:7", "Ln 5, Col 7")?;
+    request_code_action(ui, true, |label| label == TRAIT_ACTION)?;
+    let row = source_choice_row(ui, |label| label == TRAIT_ACTION)?;
+    let index = row[COMPLETION_ROW.len()..]
+        .parse::<usize>()
+        .map_err(|error| error.to_string())?;
+    ui.press_repeatedly("down", index)?;
+    ui.expect_selected(&row, true)?;
+    let mark = ui.trace_mark()?;
+    ui.press("enter")?;
+    ui.expect_trace(mark, &[("ui.key_down", "enter")])?;
+    let trait_filled = MISSING_SOURCE.replace(
+        "        42\n    }",
+        "        42\n    }\n\n    fn convert(&self, value: u32) -> u32 {\n        todo!()\n    }",
+    );
+    preview_missing_items(
+        ui,
+        ["trait-preview", "trait-applied", "trait-undone"],
+        TRAIT_ACTION,
+        MISSING_SOURCE,
+        &trait_filled,
+    )?;
+    go_to_position(ui, "5:7", "Ln 5, Col 7")?;
+    request_code_action(ui, true, |label| label == TRAIT_ACTION)?;
+    pick_source_choice(ui, |label| label == TRAIT_ACTION)?;
+    ui.click(EDIT_APPLY)?;
+    ui.expect_text_contains("status.message", "Applied `Implement missing members")?;
+
+    request_match_action(ui)?;
+    ui.checkpoint("match-actions")?;
+    pick_match_action(ui)?;
+    let completed = trait_filled.replace(
+        "        Mode::Read => println!(\"keep this arm\"),",
+        "        Mode::Read => println!(\"keep this arm\"),\n        Mode::Write => todo!(),\n        Mode::Append => todo!(),",
+    );
+    preview_missing_items(
+        ui,
+        ["match-preview", "match-applied", "match-undone"],
+        MATCH_ACTION,
+        &trait_filled,
+        &completed,
+    )?;
+    request_match_action(ui)?;
+    pick_match_action(ui)?;
+    ui.click(EDIT_APPLY)?;
+    ui.expect_text_contains("status.message", &format!("Applied `{MATCH_ACTION}`"))?;
+    expect_source(ui, &completed)?;
+
+    go_to_position(ui, "22:10", "Ln 22, Col 10")?;
     let actions = Control::new("alt-enter", "code-actions", "code-actions");
     assist_until(ui, &actions, true, |snapshot| {
-        assistance(snapshot).into_iter().any(is_extract_function)
-    })
+        visible_source_choice(snapshot, |label| label.contains("missing match arm")).is_none()
+    })?;
+    ui.press("escape")?;
+    ui.expect_absent(EDIT_APPLY)?;
+    expect_source(ui, &completed)?;
+    ui.press("ctrl-s")?;
+    ui.expect_file("fixtures/workspace/app/src/main.rs", &completed)?;
+
+    ui.click(&project_node("target:app:bin:app"))?;
+    let mark = ui.trace_mark()?;
+    choose(ui, "run", "cargo.check")?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_trace(
+            mark,
+            &[
+                ("task.started", "cargo check -p app --bin app"),
+                ("task.finished", "Check bin app: succeeded"),
+            ],
+        )
+    })?;
+    expect_task(ui, "Check bin app: succeeded")?;
+    ui.checkpoint("cargo-checked")
+}
+
+/// Seeds an incomplete Rust workspace and locates the implementation.
+pub fn prepare_rust_missing_items(ui: &mut Ui<'_>) -> Outcome {
+    ui.change_file(
+        "fixtures/workspace/app/src/main.rs",
+        FileChange::Write(MISSING_SOURCE),
+    )?;
+    ui.change_file(
+        "fixtures/workspace/greeter/src/lib.rs",
+        FileChange::Write(include_str!("../../../fixtures/rust-assists/trait.rs")),
+    )?;
+    ui.double_click(&project_node("target:app:bin:app"))?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    ui.click(LANGUAGE_SERVERS_TAB)?;
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        expect_rust_analyzer(ui, "Ready", "1", "0")
+    })?;
+    ui.click("doc.source")?;
+    go_to_position(ui, "5:7", "Ln 5, Col 7")
+}
+
+fn request_match_action(ui: &mut Ui<'_>) -> Outcome {
+    go_to_position(ui, "22:10", "Ln 22, Col 10")?;
+    request_code_action(ui, true, is_match_action)
+}
+
+/// Prepares the incomplete match for the dropped row click.
+pub fn prepare_match_action(ui: &mut Ui<'_>) -> Outcome {
+    prepare_rust_missing_items(ui)?;
+    go_to_position(ui, "18:10", "Ln 18, Col 10")?;
+    request_code_action(ui, true, is_match_action)
+}
+
+/// Selects the match assist through its visible row.
+pub fn pick_match_action(ui: &mut Ui<'_>) -> Outcome {
+    pick_source_choice(ui, is_match_action)
+}
+
+fn preview_missing_items(
+    ui: &mut Ui<'_>,
+    checkpoints: [&str; 3],
+    title: &str,
+    before: &str,
+    after: &str,
+) -> Outcome {
+    expect_preview_files(ui, &["main.rs"])?;
+    expect_source(ui, before)?;
+    ui.checkpoint(checkpoints[0])?;
+    ui.click(EDIT_APPLY)?;
+    ui.expect_text_contains("status.message", &format!("Applied `{title}`"))?;
+    ui.expect_focused("doc.source")?;
+    expect_source(ui, after)?;
+    ui.checkpoint(checkpoints[1])?;
+    ui.press("ctrl-z")?;
+    expect_source(ui, before)?;
+    ui.checkpoint(checkpoints[2])
+}
+
+fn expect_source(ui: &mut Ui<'_>, expected: &str) -> Outcome {
+    ui.click("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.expect_text("doc.selection", expected)
 }
 
 /// Native scenario that confirms and cancels cross-package language edits.
@@ -2833,13 +3025,9 @@ pub const RECOVERY_REFACTOR: &str = "Rename greeting throughout the workspace";
 /// Opens a checked workspace refactor from the Code Actions shortcut.
 pub fn prepare_recovery_refactor(ui: &mut Ui<'_>) -> Outcome {
     prepare_rust_assistance(ui)?;
-    let actions = Control::new("alt-enter", "code-actions", "code-actions");
-    let is_refactor = |line: &str| line.split("  ").next() == Some(RECOVERY_REFACTOR);
-    assist_until(ui, &actions, true, |snapshot| {
-        assistance(snapshot).into_iter().any(is_refactor)
-    })?;
-    let choice = assistance_row(ui, is_refactor)?;
-    ui.double_click(&choice)?;
+    let is_refactor = |line: &str| line == RECOVERY_REFACTOR;
+    request_code_action(ui, true, is_refactor)?;
+    pick_source_choice(ui, is_refactor)?;
     expect_preview_files(ui, &["app/src/main.rs", "greeter/src/lib.rs"])
 }
 
@@ -2858,13 +3046,16 @@ fn language_resource_preview(ui: &mut Ui<'_>) -> Outcome {
     let main = select_workspace_main(ui)?;
     enlarge_bottom_dock(ui, 205.)?;
     prepare_rust_assistance(ui)?;
-    let code_actions = Control::new("alt-enter", "code-actions", "code-actions");
-    const ACTION: &str = "Reorganize source files";
-    assist_until(ui, &code_actions, true, |snapshot| {
-        assistance(snapshot).contains(&ACTION)
+    let reorganize = |line: &str| line == "Reorganize source files";
+    request_code_action(ui, true, |line| line == "Add comment 1")?;
+    ui.wait_for("the resource action below the visible rows", |snapshot| {
+        visible_source_choice(snapshot, reorganize).is_none()
     })?;
-    let choice = assistance_row(ui, |line| line == ACTION)?;
-    ui.double_click(&choice)?;
+    let list = ui.visible(SOURCE_CHOICES)?.bounds;
+    ui.scroll_at(list.center(), 12)?;
+    source_choice_row(ui, reorganize)?;
+    ui.checkpoint("resource-action-scrolled")?;
+    pick_source_choice(ui, reorganize)?;
     ui.expect_text(EDIT_APPLY, "Apply")?;
     ui.expect_text(EDIT_CANCEL, "Cancel")?;
     for (label, counts) in [
@@ -3097,14 +3288,36 @@ pub fn request_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
 
     // `main` on line 1: rust-analyzer offers to generate documentation.
     place_cursor(ui, 1, 4)?;
-    let template = |line: &&str| line.starts_with("Generate a documentation template");
-    let offered = |snapshot: &UiSnapshot| assistance(snapshot).iter().any(template);
-    let actions = Control::new("alt-enter", "code-actions", "code-actions");
-    assist_until(ui, &actions, true, offered)?;
-    ui.checkpoint("code-actions-listed")?;
-    assist_until(ui, &actions, false, offered)?;
-    let row = assistance_row(ui, |line| template(&line))?;
-    ui.double_click(&row)?;
+    let template = |line: &str| line.starts_with("Generate a documentation template");
+    request_code_action(ui, true, template)?;
+    for (title, checkpoint) in [
+        (
+            "Generate a type alias for function with named params",
+            "code-actions-listed",
+        ),
+        (
+            "Generate a type alias for function with unnamed params",
+            "unnamed-parameters-title",
+        ),
+    ] {
+        let row = source_choice_row(ui, |label| label == title)?;
+        let center = ui
+            .visible(&row)?
+            .visible
+            .expect("the row is visible")
+            .center();
+        ui.scroll_at(center, 0)?;
+        let tooltip = format!("source.choices.tooltip.{}", &row[COMPLETION_ROW.len()..]);
+        ui.wait_for_up_to(Duration::from_secs(5), title, |snapshot| {
+            snapshot
+                .find(&tooltip)
+                .is_some_and(|node| node.visible == Some(node.bounds) && node.label == title)
+        })?;
+        ui.checkpoint(checkpoint)?;
+    }
+    request_code_action(ui, false, template)?;
+    pick_source_choice(ui, template)?;
+    ui.click(EDIT_APPLY)?;
     ui.expect_text_contains("doc.source", "///")?;
     ui.checkpoint("code-action-applied")?;
     ui.click("doc.source")?;
@@ -3148,7 +3361,7 @@ pub fn request_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.selection", "gre")?;
     ui.checkpoint("completion-over-selection")?;
     expect_line_without(ui, "greeting")?;
-    let row = completion_row(ui, |label| label.starts_with("greeting"))?;
+    let row = source_choice_row(ui, |label| label.starts_with("greeting"))?;
     ui.click(&row)?;
     ui.expect_text_contains("doc.source", "greeter::greeting")?;
     ui.checkpoint("completion-applied")?;
@@ -9495,11 +9708,11 @@ fn language_commands_by_context_menu(ui: &mut Ui<'_>, main_tab: &str) -> Outcome
         |ui| ask_editor_context(ui, argument, "Ln 2, Col 38", "signature"),
         signed,
     )?;
-    let template = |line: &&str| line.starts_with("Generate a documentation template");
+    let template = |line: &str| line.starts_with("Generate a documentation template");
     until_answered(
         ui,
         |ui| ask_editor_context(ui, main, "Ln 1, Col 4", "code-actions"),
-        |snapshot| assistance(snapshot).iter().any(template),
+        |snapshot| visible_source_choice(snapshot, template).is_some(),
     )?;
     ui.checkpoint("assistance-by-context-menu")?;
 

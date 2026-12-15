@@ -233,14 +233,17 @@ impl UiDriver for Headless {
     }
 
     fn pointer_scroll(&mut self, at: (f32, f32), notches: i32) -> Outcome {
+        self.pointer_move(at)?;
+        self.frame();
+        if notches == 0 {
+            // A zero-notch gesture hovers at the pointer.
+            self.cx
+                .background_executor
+                .advance_clock(Duration::from_secs(1));
+            self.frame();
+            return Ok(());
+        }
         let position = point(px(at.0), px(at.1));
-        self.frame();
-        self.events().simulate_event(MouseMoveEvent {
-            position,
-            pressed_button: None,
-            modifiers: Modifiers::default(),
-        });
-        self.frame();
         self.events().simulate_event(ScrollEvent {
             position,
             delta: ScrollDelta::Lines(point(0., -(notches as f32))),
@@ -2832,6 +2835,88 @@ fn completion_import_uses_the_source_list_and_detects_a_dropped_click(cx: &mut T
         scenarios::accept_rust_completion_import(&mut Ui::new(&mut broken)),
         "`status.message`",
     );
+}
+
+#[gpui::test]
+fn missing_trait_members_and_match_arms_use_the_source_controls(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    copy_rust_workspace(&root.join("fixtures"));
+    let mut driver = Headless::launch(cx, rust_modules().build());
+    driver.files = Some(root);
+    scenarios::open_project(&mut Ui::new(&mut driver), "workspace", "workspace").unwrap();
+    run(scenarios::RUST_MISSING_ITEMS, &mut driver).unwrap();
+}
+
+#[gpui::test]
+fn the_tenth_source_choice_can_be_reached_with_the_mouse(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("choices.rs");
+    fs::write(&file, "fn main() {}\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_language_server::LanguageServerModule)
+        .build();
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        file.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+    let document = platform.shell().active_document().unwrap().id;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let session = loop {
+        platform.pump();
+        if let Some(session) = platform
+            .shell()
+            .document(document)
+            .unwrap()
+            .provider
+            .analysis_session()
+        {
+            break session;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the source did not open"
+        );
+        platform.wait(Duration::from_millis(20));
+    };
+    let choices = retrowork_platform::SourceChoices {
+        title: "Code Actions",
+        owner: ViewId::literal(retrowork_language_server::VIEW_ASSIST),
+        document,
+        revision: session.revision(),
+        point: session.cursor(),
+        selection: None,
+        presentation: 1,
+        rows: (1..=10).map(|index| format!("Action {index}")).collect(),
+        selected: Some(0),
+        applying: false,
+    };
+    platform.shell_mut().set_source_choices(Some(choices));
+    platform
+        .shell_mut()
+        .request_focus(retrowork_platform::FocusTarget::DocumentEditor);
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let row = format!("{}9", scenarios::COMPLETION_ROW);
+    let list = ui.visible(scenarios::SOURCE_CHOICES).unwrap();
+    ui.wait_for("the tenth row below the viewport", |snapshot| {
+        snapshot.find(&row).is_none_or(|row| row.visible.is_none())
+    })
+    .unwrap();
+    ui.scroll_at(list.bounds.center(), 12).unwrap();
+    let mark = ui.trace_mark().unwrap();
+    ui.click(&row).unwrap();
+    ui.expect_trace(mark, &[("ui.activate", &row)]).unwrap();
+
+    ui.press_repeatedly("down", 9).unwrap();
+    ui.expect_selected(&row, true).unwrap();
+    ui.press_repeatedly("up", 9).unwrap();
+    let first = format!("{}0", scenarios::COMPLETION_ROW);
+    assert!(ui.visible(&first).unwrap().selected);
 }
 
 #[gpui::test]

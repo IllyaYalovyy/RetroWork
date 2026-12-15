@@ -4,13 +4,13 @@
 //! Assistance actions run from commands on the active document. The import
 //! probe only determines whether the Organize Imports command can be offered.
 //! Changes to the text still require a user command.
-//! Edits to multiple files or closed files require confirmation. Undo Language
-//! Edit takes the last applied change back across every affected file.
+//! Code actions and edits to multiple files or closed files require
+//! confirmation. Undo Language Edit takes a change back across all its files.
 
 mod completion;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     ops,
     path::PathBuf,
@@ -31,8 +31,8 @@ use lsp_types::{
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
-    ModuleResource, Severity, Shell, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
-    ViewId, ViewProvider,
+    ModuleResource, Severity, Shell, SourceChoiceEvent, SourceChoices, TextPoint, TreeModel,
+    TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider,
     document_session::{Diagnostic, DocumentSession},
     task::Cancellation,
     workspace_edit::{DiskCompletion, PreviewDecision, WorkspaceEdit},
@@ -304,6 +304,7 @@ pub(crate) struct Assist {
     servers: Rc<LanguageServers>,
     pending: RefCell<Option<RequestHandle>>,
     completion: RefCell<completion::CompletionState>,
+    presentation: Cell<u64>,
     imports: Rc<RefCell<Option<(ImportTarget, ImportProbe)>>>,
     shown: RefCell<Shown>,
     last_edit: RefCell<Option<Preview>>,
@@ -318,6 +319,7 @@ impl Assist {
             servers,
             pending: RefCell::default(),
             completion: RefCell::default(),
+            presentation: Cell::default(),
             imports: Rc::default(),
             shown: RefCell::default(),
             last_edit: RefCell::default(),
@@ -383,6 +385,14 @@ impl Assist {
         self.dismiss_completion(cx.shell);
         if action == Action::Complete {
             return self.start_completion(spot, cx);
+        }
+        if action == Action::CodeActions {
+            let result = self.ask(action, spot.clone(), "", cx);
+            if result.is_ok() {
+                self.publish_choices(action, &spot, Vec::new(), None, cx.shell);
+                cx.shell.request_focus(FocusTarget::DocumentEditor);
+            }
+            return result;
         }
         if action != Action::Rename {
             return self.ask(action, spot, "", cx);
@@ -458,6 +468,9 @@ impl Assist {
                         {
                             assist.snapshot.take();
                             if let Err(error) = assist.send(action, spot, &name, disk, cx) {
+                                if action == Action::CodeActions {
+                                    cx.shell.set_source_choices(None);
+                                }
                                 report(cx.shell, action, &error);
                             }
                         }
@@ -657,7 +670,7 @@ impl Assist {
                     files_text(changed)
                 ),
             };
-            self.offer(plan, summary, cx.shell)
+            self.offer(plan, summary, false, cx.shell)
                 .map(Some)
                 .map_err(|error| error.to_string())
         })();
@@ -676,9 +689,13 @@ impl Assist {
         cx: &mut CommandContext<'_>,
     ) {
         self.pending.take();
+        let code_actions = action == Action::CodeActions;
         let shown = result
             .map_err(|error| error.to_string())
             .and_then(|answer| self.present(action, asked, answer, cx.shell));
+        if code_actions {
+            cx.shell.set_source_choices(None);
+        }
         match shown {
             Ok(mut shown) if action == Action::OrganizeImports && shown.choices.len() == 1 => {
                 let choice = shown.choices.pop().expect("one action");
@@ -687,9 +704,119 @@ impl Assist {
                     report(cx.shell, action, &error);
                 }
             }
+            Ok(shown) if code_actions => {
+                let asked = shown.asked.as_ref().expect("actions have a request");
+                let rows: Vec<_> = shown
+                    .choices
+                    .iter()
+                    .map(|choice| choice.label.clone())
+                    .collect();
+                if !rows.is_empty() {
+                    self.publish_choices(action, &asked.spot, rows, Some(0), cx.shell);
+                }
+                cx.shell.set_status(&shown.summary);
+                *self.shown.borrow_mut() = shown;
+            }
             Ok(shown) => self.show(shown, cx.shell),
             Err(error) => report(cx.shell, action, &error),
         }
+    }
+
+    /// Publishes choices tied to the captured editor state, with a fresh row identity.
+    fn publish_choices(
+        &self,
+        action: Action,
+        spot: &Spot,
+        rows: Vec<String>,
+        selected: Option<usize>,
+        shell: &mut Shell,
+    ) -> u64 {
+        let presentation = self.presentation.get() + 1;
+        self.presentation.set(presentation);
+        shell.set_source_choices(Some(SourceChoices {
+            title: if action == Action::Complete {
+                "Completion"
+            } else {
+                action.title()
+            },
+            owner: ViewId::literal(VIEW_ASSIST),
+            document: spot.document,
+            revision: spot.revision,
+            point: spot.point,
+            selection: spot.selection.clone().filter(|range| !range.is_empty()),
+            presentation,
+            rows,
+            selected,
+            applying: false,
+        }));
+        presentation
+    }
+
+    fn current_choices(shell: &Shell, id: u64, spot: &Spot) -> bool {
+        shell.source_choices().is_some_and(|list| {
+            list.presentation == id
+                && list.owner.as_str() == VIEW_ASSIST
+                && active_session(shell).is_ok_and(|(document, session)| {
+                    list.matches_session(document, &session) && session.path() == spot.path
+                })
+        })
+    }
+
+    /// Dispatches keyboard and pointer input to the current source list.
+    fn source_choice_event(
+        self: &Rc<Self>,
+        event: SourceChoiceEvent,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let Some(list) = cx
+            .shell
+            .source_choices()
+            .filter(|list| list.owner.as_str() == VIEW_ASSIST)
+        else {
+            return Ok(());
+        };
+        let completion = self.completion.borrow().is_active();
+        match event {
+            SourceChoiceEvent::Move(down) => {
+                if let Some(index) = list.selected {
+                    let selected = if down {
+                        (index + 1).min(list.rows.len() - 1)
+                    } else {
+                        index.saturating_sub(1)
+                    };
+                    let mut list = cx.shell.take_source_choices().expect("choices are shown");
+                    list.selected = Some(selected);
+                    cx.shell.set_source_choices(Some(list));
+                }
+            }
+            SourceChoiceEvent::Refresh if completion => return self.refresh_completion(cx),
+            SourceChoiceEvent::Dismiss | SourceChoiceEvent::Refresh => {
+                self.dismiss_completion(cx.shell);
+                if !completion {
+                    self.withdraw();
+                    cx.shell.set_status("Code Actions dismissed");
+                }
+            }
+            SourceChoiceEvent::Accept { presentation, row } if completion => {
+                return self.accept_completion(presentation, row, cx);
+            }
+            SourceChoiceEvent::Accept { presentation, row } => {
+                let spot = self
+                    .shown
+                    .borrow()
+                    .asked
+                    .as_ref()
+                    .map(|asked| asked.spot.clone());
+                if row < list.rows.len()
+                    && spot.is_some_and(|spot| Self::current_choices(cx.shell, presentation, &spot))
+                {
+                    self.idle().map_err(CommandError::failed)?;
+                    cx.shell.set_source_choices(None);
+                    return self.choose(row, cx);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn show(&self, shown: Shown, shell: &mut Shell) {
@@ -725,8 +852,16 @@ impl Assist {
                 shown.lines.len()
             }
             Action::CodeActions | Action::OrganizeImports => {
-                spot.session(shell)
-                    .ok_or(RequestError::Outdated.to_string())?;
+                let current = if action == Action::CodeActions {
+                    shell
+                        .source_choices()
+                        .is_some_and(|list| Self::current_choices(shell, list.presentation, spot))
+                } else {
+                    spot.session(shell).is_some()
+                };
+                if !current || self.servers.generation(spot.document) != Some(asked.generation) {
+                    return Err(RequestError::Outdated.to_string());
+                }
                 let Choices { choices, hidden } = answers::code_actions(value, |kind| {
                     action != Action::OrganizeImports || is_organize_imports(kind)
                 })?;
@@ -773,14 +908,15 @@ impl Assist {
         )
     }
 
-    /// Offers a preview or immediately applies a single open-buffer edit.
+    /// Confirms code actions and workspace changes through the same preview.
     fn offer(
         &self,
         mut edit: WorkspaceEdit,
         applied_summary: String,
+        preview: bool,
         shell: &mut Shell,
     ) -> Result<Shown, EditError> {
-        if edit.needs_preview() {
+        if edit.needs_preview() || (preview && !edit.is_empty()) {
             return Ok(Shown {
                 summary: format!("Review changes to {}", files_text(edit.len())),
                 preview: Some(Preview {
@@ -988,7 +1124,10 @@ impl Assist {
         let not_applied = |reason: &dyn std::fmt::Display| {
             CommandError::failed(format!("`{}` was not applied: {reason}", choice.label))
         };
-        if cx.shell.active_document().map(|document| document.id) != Some(asked.spot.document) {
+        if cx.shell.active_document().map(|document| document.id) != Some(asked.spot.document)
+            || asked.spot.session(cx.shell).is_none()
+            || self.servers.generation(asked.spot.document) != Some(asked.generation)
+        {
             return Err(not_applied(&RequestError::Outdated));
         }
         let plan = self
@@ -1000,11 +1139,11 @@ impl Assist {
             format!("Applied `{}` in {}", choice.label, files_text(plan.len()))
         };
         let shown = self
-            .offer(plan, summary, cx.shell)
+            .offer(plan, summary, asked.action == Action::CodeActions, cx.shell)
             .map_err(|e| not_applied(&e))?;
         cx.shell.set_status(&shown.summary);
         if shown.preview.is_some() {
-            *self.shown.borrow_mut() = shown;
+            self.show(shown, cx.shell);
         } else {
             cx.shell.request_focus(FocusTarget::DocumentEditor);
         }
@@ -1237,10 +1376,17 @@ impl ViewProvider for AssistView {
         };
         let lines = (shown.lines.iter().enumerate())
             .map(|(index, line)| leaf(format!("line:{index}"), line.clone()));
-        let choices = (shown.choices.iter().enumerate()).map(|(index, choice)| {
-            let label = format!("{}  {}", choice.label, choice.detail);
-            leaf(format!("choice:{index}"), label.trim_end().to_owned())
-        });
+        let choices = (shown.choices.iter().enumerate())
+            .filter(|_| {
+                shown
+                    .asked
+                    .as_ref()
+                    .is_some_and(|asked| asked.action == Action::OrganizeImports)
+            })
+            .map(|(index, choice)| {
+                let label = format!("{}  {}", choice.label, choice.detail);
+                leaf(format!("choice:{index}"), label.trim_end().to_owned())
+            });
         let roots = if shown.summary.is_empty() {
             Vec::new()
         } else {
@@ -1257,24 +1403,22 @@ impl ViewProvider for AssistView {
         ViewContent::Tree(TreeModel {
             roots,
             selected: shown.selected.clone(),
-            empty_hint: "Use the Code menu on a source file. Double-click or press Enter on a code action to apply it.".into(),
+            empty_hint: "Use the Code menu on a source file.".into(),
             input: shown.rename.is_some().then(|| InputModel {
                 revision: 0,
                 initial_text: String::new(),
                 placeholder: "New name for Rename Symbol, then press Enter".into(),
                 clear_on_submit: false,
                 actions: Vec::new(),
-            caption: None,
+                caption: None,
             }),
         })
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         match event {
-            ViewEvent::Native(ref value)
-                if let Some(event) = value.get::<retrowork_platform::SourceChoiceEvent>() =>
-            {
-                self.0.completion_event(event.clone(), cx)
+            ViewEvent::Native(ref value) if let Some(event) = value.get::<SourceChoiceEvent>() => {
+                self.0.source_choice_event(event.clone(), cx)
             }
             ViewEvent::Native(value) => match value.get::<PreviewDecision>() {
                 Some(PreviewDecision::Apply) => self.0.confirm(cx),
@@ -1292,12 +1436,19 @@ impl ViewProvider for AssistView {
             ViewEvent::TreeActivate(id) => {
                 self.0.idle().map_err(CommandError::failed)?;
                 self.0.shown.borrow_mut().selected = Some(id.clone());
+                let organize = self
+                    .0
+                    .shown
+                    .borrow()
+                    .asked
+                    .as_ref()
+                    .is_some_and(|asked| asked.action == Action::OrganizeImports);
                 match id
                     .strip_prefix("choice:")
                     .and_then(|index| index.parse().ok())
                 {
-                    Some(index) => self.0.choose(index, cx),
-                    None => Ok(()),
+                    Some(index) if organize => self.0.choose(index, cx),
+                    _ => Ok(()),
                 }
             }
             ViewEvent::InputSubmitted(name) => {

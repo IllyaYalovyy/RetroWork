@@ -29,7 +29,7 @@ pub(super) fn everyday_rust(ui: &mut Ui<'_>) -> Outcome {
     let original = extracted_source();
     let renamed = original.replace(TYPE, RENAMED_TYPE);
     let renamed_definition = ORIGINAL_DEFINITION.replace(TYPE, RENAMED_TYPE);
-    expect_completion_source(ui, &renamed)?;
+    expect_source(ui, &renamed)?;
     ui.expect_file(MODULE, &original)?;
     ui.expect_file(DEFINITION, &renamed_definition)?;
     ui.checkpoint("rename-applied")?;
@@ -38,7 +38,7 @@ pub(super) fn everyday_rust(ui: &mut Ui<'_>) -> Outcome {
     choose(ui, "code", "undo-edit")?;
     ui.expect_trace(mark, &[("command.executed", "language-server.undo-edit")])?;
     ui.expect_text("status.message", "Undid the language edit in 2 files")?;
-    expect_completion_source(ui, &original)?;
+    expect_source(ui, &original)?;
     ui.expect_file(MODULE, &original)?;
     ui.expect_file(DEFINITION, ORIGINAL_DEFINITION)?;
     ui.checkpoint("rename-undone")?;
@@ -167,13 +167,13 @@ fn complete_type(ui: &mut Ui<'_>) -> Outcome {
     go_to_position(ui, "3:33", "Ln 3, Col 33")?;
     let matches = |line: &str| line.starts_with(TYPE) && line.contains("expectation");
     reveal_import_completion(ui, matches)?;
-    let row = completion_row(ui, matches)?;
+    let row = source_choice_row(ui, matches)?;
     ui.click(&row)?;
     ui.expect_text_contains("status.message", "Applied `GreetingExpectation")?;
     let expected = format!(
         "{IMPORT}\n\n#[test]\nfn edited_greeting() {{\n    {COMPLETED_DECLARATION}\n    {ASSERTION}\n}}\n"
     );
-    expect_completion_source(ui, &expected)?;
+    expect_source(ui, &expected)?;
     ui.checkpoint("import-completed")
 }
 
@@ -192,11 +192,11 @@ fn extract_assertion(ui: &mut Ui<'_>) -> Outcome {
         &format!("{COMPLETED_DECLARATION}\n    {ASSERTION}"),
     )?;
     request_rust_extraction(ui)?;
-    let row = assistance_row(ui, is_extract_function)?;
-    ui.double_click(&row)?;
+    pick_source_choice(ui, is_extract_function)?;
+    ui.click(EDIT_APPLY)?;
     ui.expect_text_contains("status.message", "Applied `Extract into")?;
     let extracted = extracted_source();
-    expect_completion_source(ui, &extracted)?;
+    expect_source(ui, &extracted)?;
     ui.checkpoint("assertion-extracted")?;
     ui.press("ctrl-s")?;
     ui.expect_text("doc.save-state", "Saved")?;
@@ -248,7 +248,7 @@ fn test_new_module(ui: &mut Ui<'_>, saved: &str) -> Outcome {
         ASSERTION,
         &format!("// Check the library default.\n    {ASSERTION}"),
     );
-    expect_completion_source(ui, &failing)?;
+    expect_source(ui, &failing)?;
     ui.expect_text("doc.save-state", "Modified")?;
     ui.expect_file(MODULE, saved)?;
     ui.checkpoint("formatted-dirty-module")?;
@@ -314,7 +314,7 @@ fn test_new_module(ui: &mut Ui<'_>, saved: &str) -> Outcome {
 
 fn fix_expected_greeting(ui: &mut Ui<'_>, module: &str) -> Outcome {
     ui.click("doc.source")?;
-    expect_completion_source(ui, module)?;
+    expect_source(ui, module)?;
     go_to_position(ui, "9:23", "Ln 9, Col 23")?;
     until_answered(
         ui,

@@ -376,6 +376,7 @@ pub const SUBJECTS: &[Subject] = &[
             "rename-applied",
             "rename-undone",
             "code-actions-listed",
+            "unnamed-parameters-title",
             "code-action-applied",
             "typing-asks-nothing",
             "completions-listed",
@@ -411,6 +412,24 @@ pub const SUBJECTS: &[Subject] = &[
             "final",
         ],
         prefix: "rust-extract-function",
+    },
+    Subject {
+        scenario: crate::scenarios::RUST_MISSING_ITEMS,
+        control: crate::scenarios::DROPPED_MATCH_ACTION,
+        checkpoints: &[
+            "trait-actions",
+            "actions-dismissed",
+            "trait-preview",
+            "trait-applied",
+            "trait-undone",
+            "match-actions",
+            "match-preview",
+            "match-applied",
+            "match-undone",
+            "cargo-checked",
+            "final",
+        ],
+        prefix: "rust-missing-items",
     },
     Subject {
         scenario: "rust-analyzer-lifecycle",
@@ -899,12 +918,24 @@ pub struct Review<'a> {
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[
     Review {
-        scenario: crate::scenarios::OPEN_CARGO_CHECKOUT,
+        scenario: crate::scenarios::RUST_MISSING_ITEMS,
         checkpoints: &[],
     },
     Review {
-        scenario: "session-restore-across-restart",
-        checkpoints: &["before-exit", "restored", "recent-project-in-empty-start"],
+        scenario: crate::scenarios::RUST_EXTRACT_FUNCTION,
+        checkpoints: &["extract-offered", "function-extracted", "source-restored"],
+    },
+    Review {
+        scenario: "rust-analyzer-assistance",
+        checkpoints: &[
+            "code-actions-listed",
+            "unnamed-parameters-title",
+            "code-action-applied",
+        ],
+    },
+    Review {
+        scenario: crate::scenarios::LANGUAGE_EDIT_PREVIEW,
+        checkpoints: &["resource-action-scrolled", "resource-operations"],
     },
 ];
 
@@ -1047,7 +1078,7 @@ pub fn check_focused(e2e: &Path, report: &Value, name: &str) -> Result<(), Strin
     }
 }
 
-const RESOURCE_CHECKPOINTS: &[&str] = &["resource-operations", "final"];
+const RESOURCE_CHECKPOINTS: &[&str] = &["resource-action-scrolled", "resource-operations", "final"];
 
 /// Requires the evidence of `subject` and adds its files to `files`.
 fn collect_subject(
@@ -1737,9 +1768,11 @@ mod tests {
             "rust-navigation-negative-control-01-after.snapshot.json",
             "rust-assistance-03-signature-shown.png",
             "rust-assistance-06-code-actions-listed.trace.json",
+            "rust-assistance-07-unnamed-parameters-title.png",
             "rust-assistance-negative-control-01-after.png",
             "language-edit-preview-02-preview.png",
-            "language-resource-preview-01-resource-operations.png",
+            "language-resource-preview-01-resource-action-scrolled.png",
+            "language-resource-preview-02-resource-operations.png",
             "language-edit-preview-05-last-file.snapshot.json",
             "language-edit-disclosure-negative-control-01-after.trace.json",
             "language-edit-preview-negative-control-01-after.trace.json",
@@ -1770,9 +1803,9 @@ mod tests {
         }
 
         let folder = directory.path().join("e2e").join(ASSISTANCE);
-        fs::remove_file(folder.join("09-completions-listed.snapshot.json")).unwrap();
+        fs::remove_file(folder.join("10-completions-listed.snapshot.json")).unwrap();
         let problems = check_reviewing(&directory, &[reviewed.scenario]).unwrap_err();
-        assert!(problems[0].ends_with("09-completions-listed.snapshot.json"));
+        assert!(problems[0].ends_with("10-completions-listed.snapshot.json"));
 
         let problems = check_reviewing(&bundle(), &["no-such-scenario"]).unwrap_err();
         assert_eq!(
@@ -1829,9 +1862,9 @@ mod tests {
         assert_eq!(listed(&into), ["coverage-summary.txt", "e2e-report.json"]);
 
         let folder = directory.path().join("e2e").join(ASSISTANCE);
-        fs::remove_file(folder.join("09-completions-listed.snapshot.json")).unwrap();
+        fs::remove_file(folder.join("10-completions-listed.snapshot.json")).unwrap();
         let problems = check_reviewing(&directory, &[]).unwrap_err();
-        assert!(problems[0].ends_with("09-completions-listed.snapshot.json"));
+        assert!(problems[0].ends_with("10-completions-listed.snapshot.json"));
     }
 
     /// `count` files of distinct bytes in a new `files` folder of `directory`.
@@ -2256,7 +2289,7 @@ mod tests {
             (NAVIGATION, "02-diagnostic-underlined.png"),
             (NAVIGATION, "05-definition-opened.snapshot.json"),
             (NAVIGATION, "10-final.trace.json"),
-            (ASSISTANCE, "09-completions-listed.snapshot.json"),
+            (ASSISTANCE, "10-completions-listed.snapshot.json"),
             (LANGUAGE_EDIT_PREVIEW, "02-preview.trace.json"),
         ] {
             let directory = bundle();

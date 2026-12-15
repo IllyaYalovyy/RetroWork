@@ -11,7 +11,6 @@ use nucleo::{
     Config, Matcher, Utf32Str,
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
 };
-use retrowork_platform::{SourceChoiceEvent, SourceChoices};
 use ropey::Rope;
 use serde::Deserialize;
 
@@ -22,11 +21,16 @@ const DISPLAY_LIMIT: usize = 40;
 
 #[derive(Default)]
 pub(super) struct CompletionState {
-    next: u64,
     pending: Option<RequestHandle>,
     live: Option<Fragment>,
     list: Option<List>,
     incomplete: bool,
+}
+
+impl CompletionState {
+    pub(super) fn is_active(&self) -> bool {
+        self.live.is_some()
+    }
 }
 
 /// The identifier prefix and its surroundings at a particular caret position.
@@ -312,7 +316,7 @@ impl Assist {
                 .expect("completion parameters serialize")
             },
             move |result, cx| {
-                if !Self::current(cx.shell, id, &target) {
+                if !Self::current_choices(cx.shell, id, &target) {
                     return;
                 }
                 this.completion.borrow_mut().pending.take();
@@ -368,31 +372,8 @@ impl Assist {
         selected: Option<usize>,
         shell: &mut Shell,
     ) -> u64 {
-        let mut state = self.completion.borrow_mut();
-        state.next += 1;
-        state.live = Some(fragment.clone());
-        shell.set_source_choices(Some(SourceChoices {
-            applying: false,
-            owner: ViewId::literal(VIEW_ASSIST),
-            document: spot.document,
-            revision: spot.revision,
-            point: spot.point,
-            selection: spot.selection.clone().filter(|range| !range.is_empty()),
-            presentation: state.next,
-            rows,
-            selected,
-        }));
-        state.next
-    }
-
-    fn current(shell: &Shell, id: u64, spot: &Spot) -> bool {
-        shell.source_choices().is_some_and(|list| {
-            list.presentation == id
-                && list.owner.as_str() == VIEW_ASSIST
-                && active_session(shell).is_ok_and(|(document, session)| {
-                    list.matches_session(document, &session) && session.path() == spot.path
-                })
-        })
+        self.completion.borrow_mut().live = Some(fragment.clone());
+        self.publish_choices(Action::Complete, spot, rows, selected, shell)
     }
 
     fn refilter(&self, spot: &Spot, fragment: &Fragment, shell: &mut Shell) {
@@ -411,7 +392,7 @@ impl Assist {
         self.publish(spot, fragment, rows, selected, shell);
     }
 
-    fn refresh_completion(
+    pub(super) fn refresh_completion(
         self: &Rc<Self>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
@@ -434,7 +415,7 @@ impl Assist {
             self.dismiss_completion(cx.shell);
             return Ok(());
         };
-        if Self::current(cx.shell, shown.presentation, &spot) {
+        if Self::current_choices(cx.shell, shown.presentation, &spot) {
             return Ok(());
         }
         let state = self.completion.borrow();
@@ -471,43 +452,14 @@ impl Assist {
         Ok(())
     }
 
-    pub(super) fn completion_event(
-        self: &Rc<Self>,
-        event: SourceChoiceEvent,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        match event {
-            SourceChoiceEvent::Dismiss => self.dismiss_completion(cx.shell),
-            SourceChoiceEvent::Refresh => return self.refresh_completion(cx),
-            SourceChoiceEvent::Move(down) => {
-                if let Some(shown) = cx.shell.source_choices()
-                    && let Some(index) = shown.selected
-                {
-                    let selected = if down {
-                        (index + 1).min(shown.rows.len() - 1)
-                    } else {
-                        index.saturating_sub(1)
-                    };
-                    let mut shown = cx.shell.take_source_choices().expect("choices are shown");
-                    shown.selected = Some(selected);
-                    cx.shell.set_source_choices(Some(shown));
-                }
-            }
-            SourceChoiceEvent::Accept { presentation, row } => {
-                return self.accept_completion(presentation, row, cx);
-            }
-        }
-        Ok(())
-    }
-
-    fn accept_completion(
+    pub(super) fn accept_completion(
         self: &Rc<Self>,
         id: u64,
         row: usize,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let (spot, _) = Spot::active(cx.shell)?;
-        if !Self::current(cx.shell, id, &spot) {
+        if !Self::current_choices(cx.shell, id, &spot) {
             return Ok(());
         }
         let (mut asked, mut choice, raw, fragment, baseline) = {
@@ -565,7 +517,7 @@ impl Assist {
             ResolveCompletionItem::METHOD,
             |_| raw,
             move |result, cx| {
-                if !Self::current(cx.shell, id, &target) {
+                if !Self::current_choices(cx.shell, id, &target) {
                     return;
                 }
                 this.dismiss_completion(cx.shell);

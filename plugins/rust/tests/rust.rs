@@ -1515,6 +1515,123 @@ fn rust_analyzer_renames_two_open_sessions_together_after_confirmation() {
 }
 
 #[test]
+fn rust_analyzer_fills_missing_trait_members_and_match_arms() {
+    let workspace = workspace();
+    let root = workspace.path().canonicalize().unwrap();
+    let main = root.join("app/src/main.rs");
+    let source = include_str!("../../../fixtures/rust-assists/missing.rs");
+    fs::write(&main, source).unwrap();
+    fs::write(
+        root.join("greeter/src/lib.rs"),
+        include_str!("../../../fixtures/rust-assists/trait.rs"),
+    )
+    .unwrap();
+    let mut platform = platform();
+    let doc = open(&mut platform, &main);
+    ready_roots(&mut platform, &[(&root, 1)]);
+
+    let ask = |platform: &mut Platform| {
+        platform
+            .execute(&CommandId::literal(COMMAND_CODE_ACTIONS), None)
+            .unwrap();
+        settle(platform, "a code action answer", |platform| {
+            let status = platform.shell().status();
+            !status.contains("reading the workspace") && !status.contains("asking about")
+        });
+    };
+    let session = platform
+        .shell()
+        .document(doc)
+        .unwrap()
+        .provider
+        .session()
+        .unwrap();
+    let mut before = source.to_owned();
+    for (line_start, title, added) in [
+        (
+            "impl Convert",
+            "Implement missing members",
+            "\n\n    fn convert(&self, value: u32) -> u32 {\n        todo!()\n    }",
+        ),
+        (
+            "    match ",
+            "Add 2 missing match arms",
+            "\n        Mode::Write => todo!(),\n        Mode::Append => todo!(),",
+        ),
+    ] {
+        let line = before
+            .lines()
+            .position(|line| line.starts_with(line_start))
+            .unwrap()
+            + 1;
+        let point = TextPoint::new(line, line_start.len());
+        session.set_cursor(point);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let pick = loop {
+            ask(&mut platform);
+            if let Some(list) = platform.shell().source_choices()
+                && let Some(row) = list.rows.iter().position(|label| label == title)
+            {
+                break SourceChoiceEvent::Accept {
+                    presentation: list.presentation,
+                    row,
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing {title}: {:?} ({})",
+                platform.shell().source_choices(),
+                platform.shell().status()
+            );
+            platform.wait(Duration::from_millis(20));
+            platform.pump();
+        };
+        assistance_event(&mut platform, pick.into()).unwrap();
+        let Some(ViewContent::EditPreview(files)) =
+            platform.view_content(&ViewId::literal(VIEW_ASSIST))
+        else {
+            panic!("missing preview: {}", platform.shell().status());
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, main);
+        assert_eq!(files[0].before.as_deref(), Some(before.as_str()));
+        let after = files[0].after.as_deref().unwrap();
+        assert!(after.contains(added), "{after}");
+        assert_eq!(after.replacen(added, "", 1), before);
+        assert_eq!(session.text(), before);
+        assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+        assert_eq!(session.text(), after);
+        platform
+            .execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)
+            .unwrap();
+        assert_eq!(session.text(), before);
+        session.set_cursor(point);
+        ask(&mut platform);
+        let list = platform.shell().source_choices().unwrap();
+        let row = list.rows.iter().position(|label| label == title).unwrap();
+        let pick = SourceChoiceEvent::Accept {
+            presentation: list.presentation,
+            row,
+        };
+        assistance_event(&mut platform, pick.into()).unwrap();
+        assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+        assert_eq!(session.text(), after);
+        before = after.to_owned();
+    }
+    fs::write(main, session.text().to_string()).unwrap();
+    let check = std::process::Command::new("cargo")
+        .args(["check", "--offline", "-p", "app"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
 fn rust_analyzer_extracts_an_inline_module_after_confirmation() {
     let workspace = package();
     let root = workspace.path().canonicalize().unwrap();
@@ -1546,20 +1663,19 @@ fn rust_analyzer_extracts_an_inline_module_after_confirmation() {
             let status = platform.shell().status();
             !status.contains("reading the workspace") && !status.contains("asking about")
         });
-        let lines = assistance(&platform);
-        if let Some(index) = lines
-            .iter()
-            .skip(1)
-            .position(|line| line.contains("Extract module to file"))
+        if let Some(list) = platform.shell().source_choices()
+            && let Some(row) = list
+                .rows
+                .iter()
+                .position(|label| label == "Extract module to file")
         {
-            break index;
+            break SourceChoiceEvent::Accept {
+                presentation: list.presentation,
+                row,
+            };
         }
     };
-    assistance_event(
-        &mut platform,
-        ViewEvent::TreeActivate(format!("choice:{choice}")),
-    )
-    .unwrap();
+    assistance_event(&mut platform, choice.into()).unwrap();
     let Some(ViewContent::EditPreview(files)) =
         platform.view_content(&ViewId::literal(VIEW_ASSIST))
     else {

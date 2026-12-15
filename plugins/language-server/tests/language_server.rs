@@ -3534,6 +3534,14 @@ fn assist_event(platform: &mut Platform, event: ViewEvent) -> Result<(), String>
         .map_err(|error| error.to_string())
 }
 
+fn pick_code_action(platform: &mut Platform, row: usize) -> Result<(), String> {
+    let presentation = platform.shell().source_choices().unwrap().presentation;
+    assist_event(
+        platform,
+        SourceChoiceEvent::Accept { presentation, row }.into(),
+    )
+}
+
 fn run(platform: &mut Platform, command: &str) -> Result<(), String> {
     platform
         .execute(&CommandId::new(command).unwrap(), None)
@@ -4437,11 +4445,14 @@ fn listed_actions_cannot_interrupt_disk_undo_and_a_failed_undo_can_retry() {
 
         run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
         pause.recv_timeout(Duration::from_secs(10)).unwrap();
-        for event in [
-            ViewEvent::TreeActivate("choice:0".into()),
-            ViewEvent::InputSubmitted("later".into()),
+        for result in [
+            pick_code_action(&mut pair.platform, 0),
+            assist_event(
+                &mut pair.platform,
+                ViewEvent::InputSubmitted("later".into()),
+            ),
         ] {
-            let error = assist_event(&mut pair.platform, event).unwrap_err();
+            let error = result.unwrap_err();
             assert!(
                 error.contains("A language edit is still running"),
                 "{error}"
@@ -4487,11 +4498,7 @@ fn retry_cannot_substitute_an_unselected_action_with_the_same_title_and_kind() {
         &pair.project,
         &json!({ "textDocument/codeAction": [other] }),
     );
-    let error = assist_event(
-        &mut pair.platform,
-        ViewEvent::TreeActivate("choice:0".into()),
-    )
-    .unwrap_err();
+    let error = pick_code_action(&mut pair.platform, 0).unwrap_err();
     assert!(
         error.contains("more than one `Fix greeting` action"),
         "{error}"
@@ -4531,12 +4538,8 @@ fn an_action_creates_moves_and_deletes_closed_files_and_undo_restores_them() {
     let main = session(&pair.platform, pair.main).unwrap();
     main.set_selection(last, 0..8);
     run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
+    pick_code_action(&mut pair.platform, 0).unwrap();
     main.set_cursor(last);
-    assist_event(
-        &mut pair.platform,
-        ViewEvent::TreeActivate("choice:0".into()),
-    )
-    .unwrap();
     pair.wait_for_status("Review changes to 4 files");
     let actions = pair.project.received_of("textDocument/codeAction");
     assert_eq!(actions.len(), 2);
@@ -4602,10 +4605,7 @@ fn open_resource_operations_keep_dirty_text_and_undo_the_session_moves() {
         );
         let offer = |pair: &mut Pair| {
             run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
-            assist_event(
-                &mut pair.platform,
-                ViewEvent::TreeActivate("choice:0".into()),
-            )
+            pick_code_action(&mut pair.platform, 0)
         };
 
         fs::write(&moved, "occupied").unwrap();
@@ -4745,11 +4745,7 @@ fn closed_resource_preview_describes_the_final_disposition() {
         );
         let confirm = |pair: &mut Pair, decision: PreviewDecision| {
             run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
-            assist_event(
-                &mut pair.platform,
-                ViewEvent::TreeActivate("choice:0".into()),
-            )
-            .unwrap();
+            pick_code_action(&mut pair.platform, 0).unwrap();
             let status = if delete {
                 "Review changes to 1 file"
             } else {
@@ -4832,11 +4828,7 @@ fn chained_moves_keep_the_open_session_at_the_final_destination() {
         ] }),
         );
         run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
-        assist_event(
-            &mut pair.platform,
-            ViewEvent::TreeActivate("choice:0".into()),
-        )
-        .unwrap();
+        pick_code_action(&mut pair.platform, 0).unwrap();
         let count = if recreate_middle { 3 } else { 2 };
         pair.wait_for_status(&format!("Review changes to {count} files"));
         let files = edit_preview(&pair.platform);
@@ -4893,11 +4885,7 @@ fn a_recreated_path_opens_apart_from_the_deleted_draft() {
     ] }),
     );
     run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
-    assist_event(
-        &mut pair.platform,
-        ViewEvent::TreeActivate("choice:0".into()),
-    )
-    .unwrap();
+    pick_code_action(&mut pair.platform, 0).unwrap();
     pair.wait_for_status("Review changes to 1 file");
     assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
     pair.wait_for_status("Applied");
@@ -5257,12 +5245,8 @@ fn code_actions_list_edit_only_actions_and_apply_when_picked() {
         "2 code actions at `bad` (2 more",
     );
     assert_eq!(
-        assistance(&platform),
-        [
-            "2 code actions at `bad` (2 more require unsupported operations)",
-            "  Fix bad  quickfix",
-            "  Move the file",
-        ]
+        platform.shell().source_choices().unwrap().rows,
+        ["Fix bad", "Move the file"]
     );
     let sent = &project.received_of("textDocument/codeAction")[0]["params"];
     assert_eq!(
@@ -5275,7 +5259,27 @@ fn code_actions_list_edit_only_actions_and_apply_when_picked() {
     assert_eq!(sent["context"]["diagnostics"][0]["severity"], 1);
     assert_eq!(session(&platform, id).unwrap().text(), "one bad");
 
-    assist_event(&mut platform, ViewEvent::TreeActivate("choice:0".into())).unwrap();
+    let presentation = platform.shell().source_choices().unwrap().presentation;
+    assist_event(&mut platform, SourceChoiceEvent::Dismiss.into()).unwrap();
+    assert!(platform.shell().source_choices().is_none());
+    run_until(&mut platform, COMMAND_CODE_ACTIONS, "2 code actions");
+    assist_event(
+        &mut platform,
+        SourceChoiceEvent::Accept {
+            presentation,
+            row: 0,
+        }
+        .into(),
+    )
+    .unwrap();
+    assert!(platform.shell().source_choices().is_some());
+    pick_code_action(&mut platform, 0).unwrap();
+    assert_eq!(
+        edit_preview(&platform)[0].after.as_deref(),
+        Some("one good")
+    );
+    assert_eq!(session(&platform, id).unwrap().text(), "one bad");
+    assist_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
     assert_eq!(session(&platform, id).unwrap().text(), "one good");
     assert_eq!(platform.shell().status(), "Applied `Fix bad` in 1 file");
     // Activating a heading or something that is not listed does nothing.
@@ -5440,6 +5444,7 @@ fn code_actions_encode_the_selected_range_and_discard_a_delayed_answer_after_edi
             },
         );
         assert!(assistance(&platform).is_empty());
+        assert!(platform.shell().source_choices().is_none());
         assert_eq!(session.text(), edited);
         assert_eq!(session.selection(), None);
         assert_eq!(assistance_requests(&project), 1);
@@ -5563,17 +5568,13 @@ fn an_action_that_changes_nothing_keeps_the_undo_of_the_edit_before_it() {
     let renamed = pair.texts();
     assert_eq!(renamed, ["hello(); greet();", "fn hello() {}"]);
 
-    run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "2 code actions");
     let revisions = |pair: &Pair| {
         [pair.main, pair.lib].map(|id| session(&pair.platform, id).unwrap().revision())
     };
     let before = revisions(&pair);
     for (index, title) in ["Nothing", "Same"].into_iter().enumerate() {
-        assist_event(
-            &mut pair.platform,
-            ViewEvent::TreeActivate(format!("choice:{index}")),
-        )
-        .unwrap();
+        run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "2 code actions");
+        pick_code_action(&mut pair.platform, index).unwrap();
         assert_eq!(
             pair.platform.shell().status(),
             format!("`{title}` changed nothing")

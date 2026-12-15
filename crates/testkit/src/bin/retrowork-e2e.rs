@@ -863,6 +863,7 @@ fn launch_shared_app<'a>(
         | scenarios::RUST_OUTLINE
         | scenarios::RUST_COMPLETION_IMPORT
         | scenarios::RUST_EXTRACT_FUNCTION
+        | scenarios::RUST_MISSING_ITEMS
         | scenarios::RUST_FORMATTING
         | scenarios::RUSTFMT_PROJECT_STYLE
         | scenarios::GUTTER_MARKS
@@ -1424,7 +1425,16 @@ fn seed_resource_action(workspace: &Path) -> Outcome {
             .to_string()
     };
     let created = uri("created.rs");
-    let answers = serde_json::json!({ "textDocument/codeAction": [
+    let mut actions: Vec<_> = (1..=9)
+        .map(|index| serde_json::json!({
+            "title": format!("Add comment {index}"),
+            "edit": { "changes": { (uri("main.rs")): [{
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                "newText": format!("// Comment {index}\n")
+            }] } }
+        }))
+        .collect();
+    actions.push(serde_json::json!(
         { "title": "Reorganize source files", "edit": { "documentChanges": [
             { "kind": "create", "uri": created },
             { "textDocument": { "uri": created, "version": null }, "edits": [{
@@ -1436,7 +1446,8 @@ fn seed_resource_action(workspace: &Path) -> Outcome {
             { "kind": "rename", "oldUri": uri("retired.rs"), "newUri": uri("retired_intermediate.rs") },
             { "kind": "delete", "uri": uri("retired_intermediate.rs") }
         ] } }
-    ] });
+    ));
+    let answers = serde_json::json!({ "textDocument/codeAction": actions });
     io(
         fs::write(
             workspace.join(".retrowork-e2e-answers.json"),
@@ -2809,6 +2820,11 @@ fn run_negative_controls(
             scenarios::RUST_EXTRACT_FUNCTION,
         ),
         (
+            scenarios::DROPPED_MATCH_ACTION,
+            Fault::DropPointer,
+            scenarios::RUST_MISSING_ITEMS,
+        ),
+        (
             scenarios::DROPPED_PROJECT_RELOAD,
             Fault::DropPointer,
             scenarios::PROJECT_REFRESH,
@@ -3008,6 +3024,9 @@ fn run_negative_controls(
                 if scenario == scenarios::RUST_EXTRACT_FUNCTION {
                     scenarios::prepare_rust_extraction(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::RUST_MISSING_ITEMS {
+                    scenarios::prepare_match_action(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::PROJECT_REFRESH {
                     scenarios::prepare_project_reload(&mut Ui::new(&mut app))?;
                 }
@@ -3132,6 +3151,9 @@ fn run_negative_controls(
                         (scenarios::RUST_EXTRACT_FUNCTION, _) => {
                             scenarios::request_rust_extraction(&mut ui)
                         }
+                        (scenarios::RUST_MISSING_ITEMS, _) => {
+                            scenarios::pick_match_action(&mut ui)
+                        }
                         (scenarios::PROJECT_REFRESH, _) => {
                             scenarios::choose_project_reload(&mut ui)
                         }
@@ -3241,6 +3263,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_EXTRACT_SHORTCUT => {
                             "trace has no `ui.activate key.alt-enter`"
+                        }
+                        scenarios::DROPPED_MATCH_ACTION => {
+                            "trace has no `ui.activate source.choices.row."
                         }
                         scenarios::DROPPED_PROJECT_RELOAD => {
                             "trace has no `ui.activate menu.project.reload-project`"
