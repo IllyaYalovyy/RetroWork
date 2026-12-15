@@ -949,49 +949,7 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[
-    Review {
-        scenario: crate::scenarios::EVERYDAY_RUST,
-        pickers: true,
-        checkpoints: &[
-            "ordinary-startup",
-            "default-projects",
-            "dependency-definition",
-            "back-to-app",
-            "compiler-error-range",
-            "build-source-errors",
-            "diagnostic-inspected",
-            "diagnostic-dismissed",
-            "tool-failure-output",
-            "tool-failure-problems",
-            "cargo-tool-failed",
-            "cargo-retry-offered",
-            "cargo-retried",
-            "completion-filtered",
-            "import-completed",
-            "assertion-extracted",
-            "rename-preview",
-            "rename-applied",
-            "rename-undone",
-            "test-save-question",
-            "edited-test-failed",
-            "repaired-test-passed",
-            "workspace-text-search",
-            "after",
-        ],
-    },
-    Review {
-        scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
-        checkpoints: &[
-            "search-projects-opened",
-            "first-search-hit",
-            "unsaved-match",
-            "jumped-to-match",
-            "after",
-        ],
-        pickers: true,
-    },
-];
+pub const UNDER_REVIEW: &[Review<'_>] = &[];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

@@ -42,7 +42,6 @@ retrowork-ninja = { path = "plugins/ninja" }
 retrowork-platform = { path = "crates/platform" }
 retrowork-projects = { path = "plugins/projects" }
 retrowork-rust = { path = "plugins/rust" }
-retrowork-testkit = { path = "crates/testkit" }
 retrowork-workbench = { path = "crates/workbench" }
 
 # GPUI stack. `gpui-kit` pins the matching `gpui-pre` snapshot (=0.3.12) and the
