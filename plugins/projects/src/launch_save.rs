@@ -612,7 +612,7 @@ impl ProjectWorkspace {
         mut pending: PendingLaunch,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let (id, revision, nav_revision, directories) = {
+        let (id, revision, nav_revision, directories, allow_missing_configuration) = {
             let mut state = self.state.borrow_mut();
             state.next_generation += 1;
             (
@@ -620,6 +620,7 @@ impl ProjectWorkspace {
                 state.active.manifest_revision,
                 state.active.navigation.revision,
                 state.active.navigation.read_directories(),
+                state.active.configured.text.is_none(),
             )
         };
         let cancellation = task::Cancellation::default();
@@ -637,6 +638,7 @@ impl ProjectWorkspace {
                             model.project(),
                             Some(provider.as_ref()),
                             &directories,
+                            allow_missing_configuration,
                         )?)
                     } else {
                         None

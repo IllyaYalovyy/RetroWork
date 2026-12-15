@@ -208,7 +208,8 @@ impl ProjectWorkspace {
                 .configured
                 .error
                 .is_none()
-                .then(|| session.configured.text.clone()),
+                .then(|| session.configured.text.clone())
+                .flatten(),
             name,
             arguments,
         };
@@ -257,7 +258,7 @@ impl ProjectWorkspace {
                     });
                     let notify = session.configured.set.builds != set.builds;
                     session.configured.set = set;
-                    session.configured.text = text;
+                    session.configured.text = Some(text);
                     session.configured.error = None;
                     session
                         .argument_saves

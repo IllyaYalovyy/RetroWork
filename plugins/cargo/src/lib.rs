@@ -524,6 +524,10 @@ impl ProjectProvider for CargoProvider {
         directory.join("Cargo.toml").is_file()
     }
 
+    fn opens_without_configuration(&self) -> bool {
+        true
+    }
+
     fn affects_discovery(&self, path: &Path) -> bool {
         path.file_name().is_some_and(|name| name == "Cargo.toml")
     }

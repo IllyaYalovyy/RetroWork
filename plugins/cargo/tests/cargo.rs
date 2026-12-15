@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_cargo::CargoProvider;
+use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, Module, ModuleManifest, Platform,
     ViewContent, ViewEvent, ViewId, ViewTarget,
@@ -76,6 +76,9 @@ impl ProjectProvider for Isolated {
     }
     fn detect(&self, directory: &Path) -> bool {
         self.0.detect(directory)
+    }
+    fn opens_without_configuration(&self) -> bool {
+        self.0.opens_without_configuration()
     }
     fn affects_discovery(&self, path: &Path) -> bool {
         self.0.affects_discovery(path)
@@ -310,6 +313,193 @@ fn open_project(platform: &mut Platform, directory: &Path) {
                 .is_some_and(|project| project.root == directory)
         },
     );
+}
+
+#[test]
+fn checkout_open_does_not_write_shared_metadata_and_import_publishes_it() {
+    let (temp, root) = fixture("dependencies");
+    let metadata = root.join(".retrowork");
+    fs::remove_dir_all(&metadata).unwrap();
+    fs::remove_file(root.join("Cargo.lock")).unwrap();
+    let manifests = ["Cargo.toml", "app/Cargo.toml", "support/Cargo.toml"]
+        .map(|path| (root.join(path), fs::read(root.join(path)).unwrap()));
+    let open = |platform: &mut Platform, name: &'static str| {
+        platform
+            .execute(
+                &CommandId::literal(name),
+                Some(&serde_json::json!({ "directory": root })),
+            )
+            .unwrap();
+        settle(
+            platform,
+            "discovery finishes",
+            Duration::from_secs(60),
+            |p| !workspace(p).is_discovering(),
+        );
+    };
+    let start = || {
+        cargo_platform()
+            .state_store(retrowork_platform::StateStore::new(
+                temp.path().join("state.json"),
+            ))
+            .build()
+    };
+    let mut platform = start();
+    open(&mut platform, retrowork_projects::COMMAND_OPEN);
+    let project = workspace(&platform).project().unwrap();
+    assert!(project.unit("support").is_some());
+    assert!(!metadata.exists());
+    assert!(!root.join("Cargo.lock").exists());
+    for (path, before) in manifests {
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+    select(&mut platform, "unit:support");
+    platform
+        .begin_shutdown()
+        .unwrap()
+        .shutdown(Duration::from_secs(10))
+        .unwrap();
+    drop(platform);
+
+    let mut platform = start();
+    settle(
+        &mut platform,
+        "the checkout is restored",
+        Duration::from_secs(60),
+        |p| !workspace(p).is_discovering(),
+    );
+    assert_eq!(platform.shell().status(), "Restored 1 project");
+    assert_eq!(workspace(&platform).project().unwrap().root, root);
+    assert_eq!(workspace(&platform).scope(), Scope::Unit("support".into()));
+    assert!(!metadata.exists());
+    assert!(!root.join("Cargo.lock").exists());
+
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_RELOAD),
+            None,
+        )
+        .unwrap();
+    settle(
+        &mut platform,
+        "the restored checkout reloads",
+        Duration::from_secs(60),
+        |p| p.shell().status() == "Reloaded dependencies",
+    );
+    assert!(
+        !platform
+            .shell()
+            .output()
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("use Import Project"))
+    );
+    assert!(!metadata.exists());
+    open(&mut platform, retrowork_projects::COMMAND_IMPORT);
+    assert_eq!(
+        retrowork_projects::config::ProjectConfig::load(&root)
+            .unwrap()
+            .provider,
+        "cargo"
+    );
+    assert_eq!(workspace(&platform).open_projects().len(), 1);
+}
+
+#[test]
+fn absent_path_does_not_run_checkout_tools_during_open_or_configuration_probes() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    const CHECKOUT: &str = "RETROWORK_TEST_NO_PATH_CHECKOUT";
+    if let Some(root) = std::env::var_os(CHECKOUT).map(PathBuf::from) {
+        assert!(std::env::var_os("PATH").is_none());
+        let mut platform = Platform::builder()
+            .module(retrowork_editor::EditorModule)
+            .module(ProjectsModule::default())
+            .module(CargoModule)
+            .build();
+        platform
+            .execute(
+                &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+                Some(&serde_json::json!({ "directory": root })),
+            )
+            .unwrap();
+        settle(&mut platform, "open fails", Duration::from_secs(5), |p| {
+            !workspace(p).is_discovering()
+        });
+        assert!(platform.shell().status().contains("cargo is missing"));
+        assert!(workspace(&platform).project().is_none());
+
+        let project = Project {
+            root: root.clone(),
+            name: "dependencies".into(),
+            provider: "cargo".into(),
+            units: Vec::new(),
+            workspace: None,
+        };
+        let no_query = &mut |spec: &ProcessSpec| panic!("unexpected probe: {spec:?}");
+        let facts = CargoProvider
+            .configuration_facts(&project, no_query)
+            .unwrap();
+        let facts = CargoProvider
+            .refresh_configuration_facts(&project, &facts, no_query)
+            .unwrap();
+        assert!(
+            facts["host_error"]
+                .as_str()
+                .unwrap()
+                .contains("rustc is missing")
+        );
+        assert!(
+            retrowork_cargo::Toolchain::from_facts(&facts)
+                .unwrap()
+                .summary()
+                .contains("PATH is unset")
+        );
+        assert!(!root.join("checkout-tool-ran").exists());
+
+        // A caller that explicitly selected a Cargo binary can still query it.
+        let spec = ProcessSpec::new(root.join("selected-cargo").to_str().unwrap(), &root);
+        assert_eq!(
+            retrowork_cargo::locate_workspace(spec, &Default::default()).unwrap(),
+            root
+        );
+        return;
+    }
+
+    let (_temp, root) = fixture("dependencies");
+    fs::remove_dir_all(root.join(".retrowork")).unwrap();
+    let write_tool = |name: &str, body: &str| {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    for name in ["cargo", "rustc", "rustup"] {
+        write_tool(name, "echo ran > checkout-tool-ran; exit 1");
+    }
+    write_tool(
+        "selected-cargo",
+        r#"printf '{"root":"%s/Cargo.toml"}\n' "$PWD""#,
+    );
+    for with_rustup in [true, false] {
+        if !with_rustup {
+            fs::remove_file(root.join("rustup")).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "absent_path_does_not_run_checkout_tools_during_open_or_configuration_probes",
+            ])
+            .env(CHECKOUT, &root)
+            .env_remove("PATH")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 fn select(platform: &mut Platform, node: &str) {

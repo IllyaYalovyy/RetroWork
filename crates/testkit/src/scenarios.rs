@@ -270,6 +270,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: true,
     },
     Scenario {
+        name: OPEN_CARGO_CHECKOUT,
+        proves: "Open Project cancels cleanly, discovers a fresh Cargo checkout, navigates a workspace member in Projects, honors shared configuration, reselects an open checkout, and offers a retry for a broken manifest while the editor stays usable",
+        run: open_cargo_checkout,
+        native_only: true,
+    },
+    Scenario {
         name: "project-import-and-multiple-roots",
         proves: "folder controls import, reject unconfigured Open, preserve multiple roots and copy source text",
         run: project_import_and_multiple_roots,
@@ -7582,6 +7588,121 @@ fn ninja_project_actions(ui: &mut Ui<'_>) -> Outcome {
     ui.click("menu.run.ninja.clean")?;
     expect_task(ui, "Clean Ninja Outputs ninja: succeeded")?;
     ui.checkpoint("custom-action-completed")
+}
+
+/// Opens an existing Cargo checkout from the native directory picker.
+pub const OPEN_CARGO_CHECKOUT: &str = "open-cargo-checkout";
+/// Drops the Open Project shortcut before the directory picker opens.
+pub const DROPPED_OPEN_CARGO_CHECKOUT: &str = "dropped-shortcut-opening-cargo-checkout";
+
+/// Requests the real Open Project picker and waits for the shortcut to arrive.
+pub fn request_open_project(ui: &mut Ui<'_>) -> Outcome {
+    let mark = ui.trace_mark()?;
+    ui.press("ctrl-o")?;
+    ui.expect_trace(mark, &[("dialog.opened", "folder")])
+}
+
+fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
+    const WORKSPACE: &str = "fixtures/workspace";
+    const CONFIGURED: &str = "fixtures/dependencies";
+    const BROKEN: &str = "fixtures/debug-tests";
+    const MANIFEST: &str = "fixtures/debug-tests/Cargo.toml";
+    for directory in [WORKSPACE, BROKEN] {
+        ui.change_file(
+            &format!("{directory}/.retrowork"),
+            FileChange::Rename(&format!("{directory}/fixture-configuration")),
+        )?;
+    }
+    let configuration = format!("{CONFIGURED}/.retrowork/project.toml");
+    let config = ui
+        .read_file(&configuration)?
+        .replace("name = \"dependencies\"", "name = \"Team Dependencies\"");
+    ui.change_file(&configuration, FileChange::Write(&config))?;
+
+    let mark = ui.trace_mark()?;
+    ui.click("menu.file")?;
+    ui.click("menu.file.open-project")?;
+    ui.choose_folder(None)?;
+    ui.expect_trace(
+        mark,
+        &[("dialog.opened", "folder"), ("dialog.closed", "folder")],
+    )?;
+    ui.expect_no_trace(mark, "project.discovering")?;
+    ui.expect_absent(&project_node("project"))?;
+    ui.checkpoint("picker-cancelled")?;
+
+    request_open_project(ui)?;
+    type_project(ui, "workspace", "greeter")?;
+    let member = project_node("unit:greeter");
+    reveal_project_item(ui, &member)?;
+    ui.click(&member)?;
+    ui.expect_selected(&member, true)?;
+    ui.expect_text(&member, "collapsed")?;
+    ui.click(&member)?;
+    ui.expect_text(&member, "expanded")?;
+    let target = project_node("target:greeter:lib:greeter");
+    reveal_project_item(ui, &target)?;
+    ui.double_click(&target)?;
+    ui.expect_text_contains("doc.source", "pub fn greeting")?;
+    let (tab, _) = selected_document(ui, "projects.source")?;
+    if !tab.ends_with("/workspace/greeter/src/lib.rs") {
+        return Err(format!(
+            "Projects opened {tab} instead of greeter/src/lib.rs"
+        ));
+    }
+    ui.checkpoint("member-source")?;
+
+    open_project(ui, "dependencies", "Team Dependencies")?;
+    expect_label(
+        ui,
+        "view.projects.tree.node.p2/project",
+        "Team Dependencies (Cargo)",
+    )?;
+    ui.expect_file(&configuration, &config)?;
+    ui.checkpoint("configured-project")?;
+    request_open_project(ui)?;
+    choose_directory(ui, WORKSPACE)?;
+    ui.expect_text("status.message", "Project is already open")?;
+    ui.expect_selected(&target, true)?;
+    ui.expect_absent("view.projects.tree.node.p3/project")?;
+
+    let manifest = ui.read_file(MANIFEST)?;
+    ui.change_file(MANIFEST, FileChange::Write("[workspace\n"))?;
+    request_open_project(ui)?;
+    choose_directory(ui, BROKEN)?;
+    ui.expect_text_contains("status.message", "cargo metadata failed")?;
+    let failure = ui
+        .expect_count("view.projects.tree.node.discovery-", 1)?
+        .with_prefix("view.projects.tree.node.discovery-")[0]
+        .id
+        .clone();
+    reveal_project_item(ui, &failure)?;
+    ui.double_click(&failure)?;
+    let discovery = health_entry(ui, "Discovery", "cargo metadata failed")?;
+    let retry = format!("{discovery}/action");
+    expect_label(ui, &retry, "↻ Retry Discovery")?;
+    ui.click(&tab)?;
+    let source = ui
+        .visible("doc.source")?
+        .value
+        .ok_or("the editor did not report its text")?;
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.type_text("!")?;
+    ui.expect_text("doc.source", &format!("!{source}"))?;
+    ui.press("ctrl-z")?;
+    ui.expect_text("doc.source", &source)?;
+    ui.checkpoint("failed-discovery-with-editor")?;
+
+    ui.change_file(MANIFEST, FileChange::Write(&manifest))?;
+    ui.double_click(&retry)?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_text_contains("status.message", "Opened debug-tests")
+    })?;
+    ui.expect_absent(&discovery)?;
+    ui.expect_absent(&failure)?;
+    ui.expect_selected(&tab, true)?;
+    ui.checkpoint("discovery-retried")
 }
 
 /// Exercises import and project membership entirely through visible controls.

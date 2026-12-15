@@ -888,8 +888,15 @@ pub(super) fn navigation(
     project: &Project,
     provider: Option<&dyn ProjectProvider>,
     directories: &BTreeSet<String>,
+    allow_missing_configuration: bool,
 ) -> Result<navigation::Navigation, String> {
-    let config = config::ProjectConfig::load(&project.root)?;
+    let config = match config::ProjectConfig::read_optional_text(&project.root)? {
+        Some(text) => config::ProjectConfig::parse(&text)?,
+        None if allow_missing_configuration => {
+            config::ProjectConfig::new(project.name.clone(), project.provider.clone(), Vec::new())
+        }
+        None => return Err(config::MISSING_CONFIGURATION.into()),
+    };
     let suggested = provider.map_or_else(
         || config::conventional_roots(project),
         |provider| provider.logical_roots(project),
@@ -1223,6 +1230,7 @@ impl ProjectWorkspace {
             revision,
             published,
             previous_facts,
+            allow_missing_configuration,
             cargo_sources,
         ) = {
             let mut state = self.state.borrow_mut();
@@ -1259,6 +1267,7 @@ impl ProjectWorkspace {
                 session.manifest_revision,
                 session.refresh.published,
                 session.configured.facts.clone(),
+                session.configured.text.is_none(),
                 cargo_sources,
             )
         };
@@ -1310,16 +1319,20 @@ impl ProjectWorkspace {
                     .ok()
                     .and_then(Option::as_ref)
                     .map_or(project.as_ref(), Model::project);
-                let (navigation, navigation_warning) =
-                    match navigation(next, provider.as_deref(), &directories) {
-                        Ok(tree) => (tree, None),
-                        Err(reason) => {
-                            let mut tree =
-                                navigation::Navigation::from_roots(&next.root, logical_roots);
-                            tree.reread(&next.root, &directories);
-                            (tree, Some(reason))
-                        }
-                    };
+                let (navigation, navigation_warning) = match navigation(
+                    next,
+                    provider.as_deref(),
+                    &directories,
+                    allow_missing_configuration,
+                ) {
+                    Ok(tree) => (tree, None),
+                    Err(reason) => {
+                        let mut tree =
+                            navigation::Navigation::from_roots(&next.root, logical_roots);
+                        tree.reread(&next.root, &directories);
+                        (tree, Some(reason))
+                    }
+                };
                 let _ = inbox.post_blocking(Box::new(move |cx| {
                     if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
                         workspace.finish_project_refresh(

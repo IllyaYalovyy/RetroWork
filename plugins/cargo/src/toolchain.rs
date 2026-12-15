@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -176,10 +177,7 @@ impl Toolchain {
             .as_ref()
             .filter(|_| self.rustup.is_some())
             .map(|root| root.join("bin"));
-        let inherited = path
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .map(|entry| root.join(entry));
+        let inherited = path_directories(root, path);
         let mut paths = toolchain_bin.into_iter().chain(inherited).peekable();
         let path = if paths.peek().is_some() {
             Some(
@@ -277,16 +275,14 @@ fn executable(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-fn candidates<'a>(
+/// A missing PATH supplies no entries. An explicit empty entry means the working directory.
+fn path_directories<'a>(
     root: &'a Path,
-    paths: &'a std::ffi::OsStr,
-    program: &'a str,
+    path: Option<&'a OsStr>,
 ) -> impl Iterator<Item = PathBuf> + 'a {
-    std::env::split_paths(paths).map(move |dir| root.join(dir).join(program))
-}
-
-fn on_path(root: &Path, paths: &std::ffi::OsStr, program: &str) -> Option<PathBuf> {
-    candidates(root, paths, program).find(|path| executable(path))
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .map(move |entry| root.join(entry))
 }
 
 pub(super) fn ask(query: &mut Query<'_>, spec: ProcessSpec) -> Result<String, String> {
@@ -326,11 +322,18 @@ fn selection_reason(root: &Path, reason: &str) -> String {
     reason.to_owned()
 }
 
-fn resolve(root: &Path, paths: &std::ffi::OsStr, query: &mut Query<'_>) -> Toolchain {
-    let rustup = on_path(root, paths, "rustup");
+fn resolve(root: &Path, path: Option<&OsStr>, query: &mut Query<'_>) -> Toolchain {
+    let rustup = path_directories(root, path)
+        .map(|directory| directory.join("rustup"))
+        .find(|path| executable(path));
     let mut toolchain = Toolchain {
         name: None,
-        reason: "Found on PATH".into(),
+        reason: if path.is_some() {
+            "Found on PATH"
+        } else {
+            "PATH is unset"
+        }
+        .into(),
         version: None,
         home: None,
         rustup,
@@ -342,7 +345,7 @@ fn resolve(root: &Path, paths: &std::ffi::OsStr, query: &mut Query<'_>) -> Toolc
         error: None,
     };
     if toolchain.rustup.is_none() {
-        for directory in std::env::split_paths(paths).map(|dir| root.join(dir)) {
+        for directory in path_directories(root, path) {
             for program in PROGRAMS.into_iter().chain(["rustup"]) {
                 if toolchain.path_tools.contains_key(program) {
                     continue;
@@ -439,16 +442,16 @@ fn resolve(root: &Path, paths: &std::ffi::OsStr, query: &mut Query<'_>) -> Toolc
 }
 
 pub(super) fn inspect(root: &Path, query: &mut Query<'_>) -> (Toolchain, Result<String, String>) {
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    inspect_on_path(root, &paths, query)
+    let path = std::env::var_os("PATH");
+    inspect_on_path(root, path.as_deref(), query)
 }
 
 fn inspect_on_path(
     root: &Path,
-    paths: &std::ffi::OsStr,
+    path: Option<&OsStr>,
     query: &mut Query<'_>,
 ) -> (Toolchain, Result<String, String>) {
-    let mut toolchain = resolve(root, paths, query);
+    let mut toolchain = resolve(root, path, query);
     let rustc = |args: &[&str]| ProcessSpec::new("rustc", root).args(args.iter().copied());
     let version = toolchain
         .pin(rustc(&["-vV"]))
@@ -493,8 +496,8 @@ pub(super) fn check_cargo(
     query: &mut Query<'_>,
     spec: ProcessSpec,
 ) -> Result<ProcessSpec, String> {
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    let mut toolchain = resolve(root, &paths, query);
+    let path = std::env::var_os("PATH");
+    let mut toolchain = resolve(root, path.as_deref(), query);
     if toolchain.program("cargo").is_none() {
         toolchain.missing.push("cargo".into());
     }
@@ -539,7 +542,7 @@ mod tests {
             assert_eq!(spec.env["RUSTUP_AUTO_INSTALL"], "0");
             capture(spec, 8192, Duration::from_secs(5))
         };
-        let (toolchain, _) = inspect_on_path(root, "bin:run/bin".as_ref(), &mut query);
+        let (toolchain, _) = inspect_on_path(root, Some("bin:run/bin".as_ref()), &mut query);
         assert_eq!(toolchain.summary(), "PATH · rustc 1.95.0 · Found on PATH");
         let environment = toolchain
             .terminal_environment(root, Some("bin:run/bin".as_ref()))
@@ -582,7 +585,7 @@ mod tests {
                 .any(|problem| problem.contains("clippy is missing"))
         );
         script(&bin.join("clippy-driver"), "echo selected driver");
-        let (toolchain, _) = inspect_on_path(root, "bin:run/bin".as_ref(), &mut query);
+        let (toolchain, _) = inspect_on_path(root, Some("bin:run/bin".as_ref()), &mut query);
         let spec = toolchain
             .pin(ProcessSpec::new("cargo", root).args(["clippy"]))
             .unwrap();
@@ -621,7 +624,7 @@ mod tests {
             esac"#,
         );
         let mut query = |spec: &ProcessSpec| capture(spec, 8192, Duration::from_secs(5));
-        let (toolchain, _) = inspect_on_path(root, root.as_os_str(), &mut query);
+        let (toolchain, _) = inspect_on_path(root, Some(root.as_os_str()), &mut query);
         let environment = toolchain
             .terminal_environment(root, Some(sdk.as_os_str()))
             .unwrap();
@@ -702,7 +705,7 @@ mod tests {
                 stderr: String::new(),
             })
         };
-        let (toolchain, _) = inspect_on_path(root, bin.as_os_str(), &mut query);
+        let (toolchain, _) = inspect_on_path(root, Some(bin.as_os_str()), &mut query);
         assert_eq!(
             toolchain.summary(),
             "beta-fixture · rustc 1.96.0 · directory override for '/project'"
@@ -726,7 +729,7 @@ mod tests {
                 .contains("cargo is missing")
         );
         script(&sysroot.join("bin/cargo"), "exit 0");
-        let (toolchain, _) = inspect_on_path(root, bin.as_os_str(), &mut query);
+        let (toolchain, _) = inspect_on_path(root, Some(bin.as_os_str()), &mut query);
         let spec = toolchain.pin(build()).unwrap();
         assert_eq!(spec.program, rustup.to_str().unwrap());
         assert_eq!(
@@ -764,7 +767,7 @@ mod tests {
                 stderr: "error: override toolchain 'nightly-fixture' is not installed: the toolchain file at '/project/rust-toolchain' specifies an uninstalled toolchain".into(),
             })
         };
-        let (toolchain, _) = inspect_on_path(root, root.as_os_str(), &mut query);
+        let (toolchain, _) = inspect_on_path(root, Some(root.as_os_str()), &mut query);
         assert!(toolchain.summary().starts_with("nightly-fixture"));
         assert_eq!(toolchain.problems().len(), 1);
         assert!(toolchain.problems()[0].contains("rustup toolchain install nightly-fixture"));

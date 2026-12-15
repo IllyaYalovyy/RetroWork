@@ -217,22 +217,32 @@ impl ProjectWorkspace {
                         }
                     };
                     let directory = directory.clone();
-                    let configured = if import {
+                    let mut text = if import {
                         if directory.join(config::CONFIG_PATH).exists() {
                             retry_import = false;
                             return Err("project is already configured; use Open Project".into());
                         }
                         None
                     } else {
-                        Some(config::ProjectConfig::load(&directory)?)
+                        config::ProjectConfig::read_optional_text(&directory)?
                     };
+                    let configured = text
+                        .as_deref()
+                        .map(config::ProjectConfig::parse)
+                        .transpose()?;
                     let matches: Vec<_> = providers
                         .into_iter()
                         .filter(|provider| match &configured {
                             Some(config) => config.provider == provider.id(),
-                            None => provider.detect(&directory),
+                            None => {
+                                (import || provider.opens_without_configuration())
+                                    && provider.detect(&directory)
+                            }
                         })
                         .collect();
+                    if !import && configured.is_none() && matches.is_empty() {
+                        return Err(config::MISSING_CONFIGURATION.into());
+                    }
                     let plain = configured.as_ref().map_or(matches.is_empty(), |config| {
                         config.provider == "projects.files"
                     });
@@ -297,6 +307,7 @@ impl ProjectWorkspace {
                             .map_err(|_| "project discovery cancelled".to_owned())?;
                         config.create(&directory)?;
                         retry_import = false;
+                        text = Some(config::ProjectConfig::read_text(&directory)?);
                     }
                     project.name = config.name.clone();
                     let mut watch =
@@ -321,7 +332,6 @@ impl ProjectWorkspace {
                     if let Some(provider) = &provider {
                         watch.include_configuration(provider.as_ref(), &facts);
                     }
-                    let text = config::ProjectConfig::read_text(&directory)?;
                     let (configured, problems) = configured::Configured::open(
                         &config,
                         text,
@@ -481,7 +491,12 @@ impl ProjectWorkspace {
             .map(|session| session.id);
         if let Some(id) = existing {
             state.activate(id).expect("the existing session was found");
+            let gained_configuration =
+                state.active.configured.text.is_none() && configured.text.is_some();
             drop(state);
+            if gained_configuration {
+                self.reload(cx);
+            }
             cx.shell.set_status("Project is already open");
             self.follow_project_settings(cx);
             return;

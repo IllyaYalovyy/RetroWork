@@ -2315,7 +2315,7 @@ fn run_recovery(
 }
 
 const SESSION: &str = "session-restore-across-restart";
-const SESSION_PROVES: &str = "after File > Exit the next start reopens both projects, the source tabs in their order, the active tab, each cursor, the active project and its selected target; a deleted project and a deleted file are skipped and named in Output; File > Recent Projects reopens a closed project and removes a deleted one; --no-restore starts with an empty window and keeps the recent projects; no project configuration is written";
+const SESSION_PROVES: &str = "after File > Exit the next start reopens the plain Cargo workspace and the configured project, the source tabs in their order, the active tab, each cursor, the active project and its selected target; a deleted project and a deleted file are skipped and named in Output; File > Recent Projects reopens a closed project and removes a deleted one; --no-restore starts with an empty window and keeps the recent projects; no project configuration is written";
 
 /// The source tab, line and column a session leaves its cursor at.
 type Cursor = (String, usize, usize);
@@ -2383,12 +2383,16 @@ fn run_session(
     let mut evidence = Vec::new();
     let outcome = (|| {
         let mut app = App::launch(server, setup, &state, &directory, "first")?;
-        let configurations = ["workspace", "finder-alpha"]
-            .map(|name| fixtures.join(name).join(".retrowork/project.toml"));
-        let written = configurations
-            .iter()
-            .map(|path| io(fs::read(path), "cannot read a project configuration"))
-            .collect::<Outcome<Vec<_>>>()?;
+        let metadata = fixtures.join("workspace/.retrowork");
+        io(
+            fs::remove_dir_all(&metadata),
+            "prepare a plain Cargo workspace",
+        )?;
+        let configuration = fixtures.join("finder-alpha/.retrowork/project.toml");
+        let written = io(
+            fs::read(&configuration),
+            "cannot read a project configuration",
+        )?;
         let cursors = instance(
             &mut app,
             &directory,
@@ -2531,10 +2535,15 @@ fn run_session(
         )?;
         confirm_exit(&mut app, &KEY_EXIT, coverage)?;
         keep_state(&state, &directory, "third", &mut evidence)?;
-        for (path, bytes) in configurations.iter().zip(written) {
-            if io(fs::read(path), "cannot read a project configuration")? != bytes {
-                return Err(format!("{} was changed", path.display()));
-            }
+        if metadata.exists() {
+            return Err(format!("{} was created", metadata.display()));
+        }
+        if io(
+            fs::read(&configuration),
+            "cannot read a project configuration",
+        )? != written
+        {
+            return Err(format!("{} was changed", configuration.display()));
         }
         Ok(())
     })();
@@ -2753,6 +2762,11 @@ fn run_negative_controls(
             scenarios::MISAIMED_MODULE_TREE,
             Fault::MisaimPointer { dx: 0., dy: 24. },
             scenarios::RUST_MODULE_TREE,
+        ),
+        (
+            scenarios::DROPPED_OPEN_CARGO_CHECKOUT,
+            Fault::DropKeyboard,
+            scenarios::OPEN_CARGO_CHECKOUT,
         ),
         (
             scenarios::DROPPED_MACRO_EXPANSION,
@@ -3089,6 +3103,7 @@ fn run_negative_controls(
                             scenarios::diagnose_and_navigate_rust(&mut ui, &main)
                         }
                         (scenarios::RUST_MODULE_TREE, _) => scenarios::expand_module_tree(&mut ui),
+                        (scenarios::OPEN_CARGO_CHECKOUT, _) => scenarios::request_open_project(&mut ui),
                         (scenarios::SAMPLE_LANGUAGE, _) => scenarios::comment_sample_language(&mut ui),
                         (scenarios::RUST_MACRO_EXPANSION, _) => {
                             scenarios::choose_macro_expansion(&mut ui)
@@ -3239,6 +3254,7 @@ fn run_negative_controls(
                         scenarios::MISAIMED_MODULE_TREE => {
                             "trace has no `project.source-tree-toggled p1/target:module-tree:lib:module_tree`"
                         }
+                        scenarios::DROPPED_OPEN_CARGO_CHECKOUT => "trace has no `dialog.opened folder`",
                         scenarios::DROPPED_MACRO_EXPANSION => {
                             "trace has no `ui.activate menu.code.expand-macro`"
                         }

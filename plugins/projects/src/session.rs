@@ -247,21 +247,26 @@ impl ProjectWorkspace {
         self.configurations_changed(cx);
     }
 
-    /// Opens the recent project `directory`. One that no longer exists or is
-    /// no longer configured is removed from the list and named in a message.
+    /// Opens the recent project `directory`. A folder that is gone or needs
+    /// shared metadata is removed from the list and named in a message.
     pub(super) fn open_recent(
         &self,
         directory: &str,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let root = PathBuf::from(directory);
-        let problem = if !root.is_dir() {
-            Some("no longer exists")
-        } else if !root.join(config::CONFIG_PATH).is_file() {
-            Some("is no longer a configured project")
-        } else {
-            None
-        };
+        let problem =
+            if !root.is_dir() {
+                Some("no longer exists")
+            } else if !root.join(config::CONFIG_PATH).is_file()
+                && !self.registry.providers().iter().any(|provider| {
+                    provider.opens_without_configuration() && provider.detect(&root)
+                })
+            {
+                Some("is no longer a configured project")
+            } else {
+                None
+            };
         if let Some(problem) = problem {
             self.state
                 .borrow_mut()

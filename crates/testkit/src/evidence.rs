@@ -47,6 +47,18 @@ pub struct Subject {
 /// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
+        scenario: crate::scenarios::OPEN_CARGO_CHECKOUT,
+        control: crate::scenarios::DROPPED_OPEN_CARGO_CHECKOUT,
+        checkpoints: &[
+            "picker-cancelled",
+            "member-source",
+            "configured-project",
+            "failed-discovery-with-editor",
+            "discovery-retried",
+        ],
+        prefix: "open-cargo-checkout",
+    },
+    Subject {
         scenario: crate::scenarios::PROJECT_ROW_ICONS,
         control: crate::scenarios::DROPPED_ROW_ICONS,
         checkpoints: &[
@@ -887,21 +899,12 @@ pub struct Review<'a> {
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[
     Review {
-        scenario: crate::scenarios::RUST_MODULE_TREE,
-        checkpoints: &[
-            "projects-default",
-            "scoped-cargo-run",
-            "files-workspace",
-            "files-first-diagnostic",
-            "collapsed-crate-from-files",
-            "path-module-declaration",
-            "crate-diagnostic",
-            "files-diagnostic",
-        ],
+        scenario: crate::scenarios::OPEN_CARGO_CHECKOUT,
+        checkpoints: &[],
     },
     Review {
-        scenario: crate::scenarios::PROJECT_REFRESH,
-        checkpoints: &["renamed-source"],
+        scenario: "session-restore-across-restart",
+        checkpoints: &["before-exit", "restored", "recent-project-in-empty-start"],
     },
 ];
 

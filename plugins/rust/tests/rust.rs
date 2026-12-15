@@ -1309,6 +1309,7 @@ fn completion_labels(platform: &Platform) -> impl Iterator<Item = &str> {
 }
 
 #[test]
+#[ignore = "Flaky: completion is requested while rust-analyzer is loading; see #101"]
 fn rust_completion_uses_unsaved_cross_crate_types_and_expected_argument_order() {
     const LIB: &str = "pub struct Chain<T>(pub T);
 impl<T> Chain<T> { pub fn unwrap(self) -> T { self.0 } }

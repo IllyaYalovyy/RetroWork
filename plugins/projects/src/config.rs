@@ -9,6 +9,8 @@ use std::{
 
 /// Project metadata relative to the imported directory.
 pub const CONFIG_PATH: &str = ".retrowork/project.toml";
+pub(crate) const MISSING_CONFIGURATION: &str =
+    "this folder has no RetroWork configuration; use Import Project";
 const MAX_BYTES: u64 = 64 * 1024;
 
 /// A logical category shared by project providers.
@@ -131,20 +133,23 @@ impl ProjectConfig {
 
     /// The text of the configuration file in `directory`, at most 64 KiB.
     pub fn read_text(directory: &Path) -> Result<String, String> {
+        Self::read_optional_text(directory)?.ok_or_else(|| MISSING_CONFIGURATION.to_owned())
+    }
+
+    /// Reads bounded metadata text, allowing the file to be absent.
+    pub(crate) fn read_optional_text(directory: &Path) -> Result<Option<String>, String> {
         let path = directory.join(CONFIG_PATH);
-        let file = fs::File::open(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "this folder has no RetroWork configuration; use Import Project".to_owned()
-            } else {
-                format!("cannot read {}: {error}", path.display())
-            }
-        })?;
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        };
         let mut text = String::new();
         file.take(MAX_BYTES + 1)
             .read_to_string(&mut text)
             .map_err(|e| e.to_string())?;
         Self::check_text_size(&text)?;
-        Ok(text)
+        Ok(Some(text))
     }
 
     fn check_text_size(text: &str) -> Result<(), String> {

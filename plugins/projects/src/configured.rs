@@ -15,8 +15,8 @@ pub(crate) struct Configured {
     pub(crate) local: Local,
     /// The local state file; `None` keeps local state in memory only.
     pub(crate) local_path: Option<PathBuf>,
-    /// The shared file's text when it was last read, to notice hand edits.
-    pub(crate) text: String,
+    /// The last shared configuration text, if the project has shared metadata.
+    pub(crate) text: Option<String>,
     /// Why the shared file on disk is not in effect, if it is not.
     pub(crate) error: Option<String>,
 }
@@ -27,7 +27,7 @@ impl Configured {
     /// effect.
     pub(crate) fn open(
         config: &config::ProjectConfig,
-        text: String,
+        text: Option<String>,
         project: &Project,
         provider: Option<&dyn ProjectProvider>,
         facts: Value,
@@ -186,13 +186,13 @@ impl ProjectWorkspace {
             if provider.is_none() {
                 return;
             }
-            let read = config::ProjectConfig::read_text(&project.root);
+            let read = config::ProjectConfig::read_optional_text(&project.root);
             if read.as_ref().is_ok_and(|text| *text == configured.text) {
                 return;
             }
             let result = read.and_then(|text| {
-                configured.text = text;
-                let config = config::ProjectConfig::parse(&configured.text)?;
+                let text = text.ok_or(config::MISSING_CONFIGURATION)?;
+                let config = config::ProjectConfig::parse(configured.text.insert(text))?;
                 Set::read(
                     &config,
                     project,
@@ -289,8 +289,7 @@ impl ProjectWorkspace {
                     }
                     return Err(CommandError::Failed(error));
                 }
-                configured.text =
-                    config::ProjectConfig::read_text(&project.root).unwrap_or_default();
+                configured.text = config::ProjectConfig::read_text(&project.root).ok();
             }
             configured.set = set;
             session
