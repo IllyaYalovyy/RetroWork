@@ -5,8 +5,8 @@ use super::*;
 const MESSAGE: &str = "Repair the greeting expectation";
 const DRAFT: &str = "// Recovered workspace draft\n";
 
-/// Copies the fixture once and removes its import marker.
-pub(super) fn prepare_import(setup: &Setup, directory: &Path) -> Outcome {
+/// Copies the fixture without an IDE project configuration.
+pub(super) fn prepare_checkout(setup: &Setup, directory: &Path) -> Outcome {
     let fixtures = directory.join("fixtures");
     copy_dir(&setup.fixtures, &fixtures)?;
     io(
@@ -15,7 +15,7 @@ pub(super) fn prepare_import(setup: &Setup, directory: &Path) -> Outcome {
                 .join("workspace")
                 .join(retrowork_projects::config::CONFIG_PATH),
         ),
-        "prepare an unconfigured Cargo workspace for import",
+        "prepare an unconfigured Cargo checkout",
     )
 }
 
@@ -34,11 +34,15 @@ pub(super) fn run(
     let tools = directory.join("tools");
     let mut evidence = Vec::new();
     let outcome = (|| {
-        prepare_import(setup, &directory)?;
+        prepare_checkout(setup, &directory)?;
+        io(
+            fs::create_dir(directory.join(".cargo")),
+            "prepare private Cargo config directory",
+        )?;
         initialize_git(&workspace)?;
         retrowork_testkit::e2e::link_toolchain(&tools)?;
         let launch = |tag| {
-            App::launch_configured(server, setup, &state, &directory, tag, |command| {
+            App::launch_ordinary(server, setup, &state, &directory, tag, |command| {
                 command.env("RUSTUP_TOOLCHAIN", &tools);
             })
         };

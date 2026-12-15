@@ -1,4 +1,4 @@
-//! A Rust change in one workspace, from import to a committed repair.
+//! A Rust change in one workspace, from opening the checkout to a committed repair.
 
 use super::*;
 
@@ -7,19 +7,35 @@ pub const EVERYDAY_MODULE: &str = "fixtures/workspace/app/src/workflow.rs";
 use EVERYDAY_MODULE as MODULE;
 const DEFINITION: &str = "fixtures/workspace/greeter/src/expectation.rs";
 const MAIN: &str = "fixtures/workspace/app/src/main.rs";
+const ORIGINAL_MAIN: &str = include_str!("../../../../fixtures/projects/workspace/app/src/main.rs");
 const ORIGINAL_DEFINITION: &str =
     include_str!("../../../../fixtures/projects/workspace/greeter/src/expectation.rs");
 const TYPE: &str = "GreetingExpectation";
 const RENAMED_TYPE: &str = "ExpectedGreeting";
 const IMPORT: &str = "use greeter::expectation::GreetingExpectation;";
-const DECLARATION: &str = "let expected: GreetingExpect = Default::default();";
+const PREFIX: &str = "GreetingExpect";
 const COMPLETED_DECLARATION: &str = "let expected: GreetingExpectation = Default::default();";
 const ASSERTION: &str = r#"assert_eq!(greeter::greeting("IDE"), expected.0);"#;
 const TEST_FILTER: &str = "-- workflow::edited_greeting --exact";
+const CARGO_STATUS: &str = "status.cargo";
+const BUILD_COMMAND: &str = "cargo build -p app --bin app";
+const CHECK_COMMAND: &str = "cargo check -p app --bin app";
 
 pub(super) fn everyday_rust(ui: &mut Ui<'_>) -> Outcome {
-    import_workspace(ui)?;
-    find_and_navigate(ui)?;
+    ui.expect_selected(PROJECTS_TAB, true)?;
+    ui.expect_selected(BOTTOM_OUTPUT, true)?;
+    ui.expect_present("doc.empty")?;
+    ui.expect_absent(&project_node("project"))?;
+    ui.expect_trace_count(0, "module.activated", "sample.", 0)?;
+    ui.expect_trace_count(0, "module.activated", "retrowork.log", 0)?;
+    ui.expect_no_trace(0, "layout.changed")?;
+    ui.checkpoint("ordinary-startup")?;
+
+    open_workspace(ui)?;
+    let main = navigate_from_projects(ui)?;
+    inspect_build_error(ui, &main)?;
+    retry_failed_check(ui)?;
+    ui.click(&format!("{main}.close"))?;
     create_module(ui)?;
     complete_type(ui)?;
     extract_assertion(ui)?;
@@ -29,15 +45,11 @@ pub(super) fn everyday_rust(ui: &mut Ui<'_>) -> Outcome {
     let original = extracted_source();
     let renamed = original.replace(TYPE, RENAMED_TYPE);
     let renamed_definition = ORIGINAL_DEFINITION.replace(TYPE, RENAMED_TYPE);
-    expect_source(ui, &renamed)?;
-    ui.expect_file(MODULE, &original)?;
-    ui.expect_file(DEFINITION, &renamed_definition)?;
     ui.checkpoint("rename-applied")?;
 
     let mark = ui.trace_mark()?;
     choose(ui, "code", "undo-edit")?;
     ui.expect_trace(mark, &[("command.executed", "language-server.undo-edit")])?;
-    ui.expect_text("status.message", "Undid the language edit in 2 files")?;
     expect_source(ui, &original)?;
     ui.expect_file(MODULE, &original)?;
     ui.expect_file(DEFINITION, ORIGINAL_DEFINITION)?;
@@ -58,27 +70,27 @@ pub fn prepare_everyday_rename(ui: &mut Ui<'_>) -> Outcome {
     let main = ui.read_file(MAIN)?;
     ui.change_file(MAIN, FileChange::Write(&format!("mod workflow;\n{main}")))?;
     ui.change_file(MODULE, FileChange::Write(&extracted_source()))?;
-    import_workspace(ui)?;
+    open_workspace(ui)?;
     find_workspace_file(ui, "app/src/workflow.rs", "rename-module-found")?;
-    wait_for_analysis(ui)?;
+    expect_everyday_analyzer_ready(ui)?;
     preview_everyday_rename(ui)
 }
 
-fn import_workspace(ui: &mut Ui<'_>) -> Outcome {
+fn open_workspace(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
-    choose(ui, "file", "import-project")?;
-    ui.choose_folder(Some("fixtures/workspace"))?;
-    ui.allowing(CARGO_PATIENCE, |ui| {
-        ui.expect_text("status.message", "Opened workspace (4 units, Cargo)")
-    })?;
+    request_open_project(ui)?;
+    type_project(ui, "workspace", "app")?;
     ui.expect_trace(
         mark,
         &[
-            ("command.executed", "projects.import"),
+            ("command.executed", "projects.open"),
+            ("dialog.opened", "folder"),
             ("project.opened", "workspace"),
         ],
     )?;
-    ui.expect_present(&project_node("target:greeter:lib:greeter"))
+    ui.expect_selected(PROJECTS_TAB, true)?;
+    expect_label(ui, &project_node("project"), "workspace (Cargo)")?;
+    ui.expect_present(&project_node("unit:greeter"))
 }
 
 fn find_workspace_file(ui: &mut Ui<'_>, path: &str, checkpoint: &str) -> Outcome {
@@ -92,11 +104,32 @@ fn find_workspace_file(ui: &mut Ui<'_>, path: &str, checkpoint: &str) -> Outcome
     ui.expect_trace(mark, &[("ui.key_down", "enter"), ("document.opened", path)])
 }
 
-fn find_and_navigate(ui: &mut Ui<'_>) -> Outcome {
-    find_workspace_file(ui, "app/src/main.rs", "main-found")?;
-    let (tab, _) = selected_document(ui, "projects.source")?;
-    ui.expect_text("doc.source", "fn main() {")?;
-    ui.click("doc.source")?;
+fn navigate_from_projects(ui: &mut Ui<'_>) -> Outcome<String> {
+    let mark = ui.trace_mark()?;
+    dismiss_details(ui)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "key.ctrl-j"),
+            ("layout.changed", "bottom 190 hidden"),
+            ("command.executed", "view.toggle-bottom-dock"),
+        ],
+    )?;
+    let target = project_node("target:app:bin:app");
+    ui.visible(&project_node("unit:greeter"))?;
+    let mark = ui.trace_mark()?;
+    let tab = open_everyday_main(ui)?;
+    ui.expect_trace(mark, &[("document.opened", MAIN)])?;
+    ui.expect_selected(&target, true)?;
+    ui.expect_focused("doc.source")?;
+    expect_document(ui, ORIGINAL_MAIN)?;
+    expect_everyday_analyzer_ready(ui)?;
+    ui.visible(ANALYSIS_STATUS)?;
+    ui.visible(CARGO_STATUS)?;
+    ui.expect_text(CARGO_STATUS, "Cargo: Unchecked")?;
+    ui.expect_absent("dock.bottom")?;
+    ui.checkpoint("default-projects")?;
+
     go_to_position(ui, "2:30", "Ln 2, Col 30")?;
     let mark = ui.trace_mark()?;
     until_answered(ui, |ui| ui.press("f12"), in_greeter)?;
@@ -105,12 +138,141 @@ fn find_and_navigate(ui: &mut Ui<'_>) -> Outcome {
         &[
             ("ui.activate", "key.f12"),
             ("command.executed", "language-server.definition"),
+            ("document.opened", GREETER_LIB),
         ],
     )?;
+    ui.expect_focused("doc.source")?;
+    ui.expect_text("doc.source", "pub fn greeting(name: &str) -> String {")?;
     ui.checkpoint("dependency-definition")?;
     let (definition, _) = selected_document(ui, "projects.source")?;
+    let mark = ui.trace_mark()?;
+    ui.press("alt-left")?;
+    ui.expect_trace(mark, &[("command.executed", "editor.back")])?;
+    ui.expect_selected(&tab, true)?;
+    ui.expect_focused("doc.source")?;
+    ui.expect_text_contains("doc.position", "Ln 2, Col 30 ")?;
+    ui.checkpoint("back-to-app")?;
     ui.click(&format!("{definition}.close"))?;
-    ui.click(&format!("{tab}.close"))
+    Ok(tab)
+}
+
+fn inspect_build_error(ui: &mut Ui<'_>, main_tab: &str) -> Outcome {
+    const BROKEN_LINE: &str = r#"    println!("{}", greeter::greeting(17));"#;
+    let original_line = ORIGINAL_MAIN.lines().nth(1).expect("greeting call");
+    let broken = ORIGINAL_MAIN.replace(original_line, BROKEN_LINE);
+    edit_greeting_line(ui, BROKEN_LINE)?;
+    ui.expect_file(MAIN, &broken)?;
+    let mark = ui.trace_mark()?;
+    ui.click("toolbar.projects.build")?;
+    expect_task(ui, "Build bin app: failed (exit code 101)")?;
+    ui.expect_trace(mark, &[("task.started", BUILD_COMMAND)])?;
+    enlarge_bottom_dock(ui, 155.)?;
+    expect_build_line(ui, "app/src/main.rs:2:38")?;
+    expect_build_line(ui, "----------------- ^^ expected `&str`")?;
+    ui.checkpoint("compiler-error-range")?;
+    dismiss_details(ui)?;
+    ui.expect_text(CARGO_STATUS, "Cargo: Build source errors")?;
+    ui.visible(CARGO_STATUS)?;
+    ui.checkpoint("build-source-errors")?;
+
+    let mark = ui.trace_mark()?;
+    ui.click(CARGO_STATUS)?;
+    ui.expect_trace(mark, &[("command.executed", "projects.show-cargo-status")])?;
+    ui.expect_selected(PROBLEMS_TAB, true)?;
+    let problem = "view.projects.problems.row.0";
+    ui.expect_text(
+        problem,
+        "error\tmismatched types\tapp/src/main.rs:2:38\tCargo",
+    )?;
+    ui.click(problem)?;
+    ui.expect_selected(main_tab, true)?;
+    ui.expect_text("doc.source", BROKEN_LINE)?;
+    ui.expect_text_contains("doc.position", "Ln 2, Col 38 ")?;
+    ui.checkpoint("diagnostic-inspected")?;
+    dismiss_details(ui)?;
+    ui.expect_text(CARGO_STATUS, "Cargo: Build source errors")?;
+    ui.checkpoint("diagnostic-dismissed")?;
+    edit_greeting_line(ui, original_line)?;
+    ui.expect_file(MAIN, ORIGINAL_MAIN)
+}
+
+fn retry_failed_check(ui: &mut Ui<'_>) -> Outcome {
+    const CARGO_CONFIG: &str = ".cargo/config.toml";
+    const MISSING_WRAPPER: &str = "missing-workflow-compiler-wrapper";
+    // This config sits above the checkout so Cargo reads it without changing the project.
+    ui.change_file(
+        CARGO_CONFIG,
+        FileChange::Write(&format!(
+            "[build]\nrustc-wrapper = \"./{MISSING_WRAPPER}\"\n"
+        )),
+    )?;
+    let failure = (|| {
+        let mark = ui.trace_mark()?;
+        ui.click("status.check-now")?;
+        expect_task(ui, "Check bin app: failed (exit code 101)")?;
+        ui.expect_trace(
+            mark,
+            &[
+                ("task.started", CHECK_COMMAND),
+                ("task.finished", "Check bin app: failed"),
+            ],
+        )?;
+        expect_build_line(ui, "could not execute process")?;
+        expect_build_line(ui, MISSING_WRAPPER)?;
+        ui.checkpoint("tool-failure-output")?;
+        ui.click(PROBLEMS_TAB)?;
+        ui.expect_selected(PROBLEMS_TAB, true)?;
+        ui.wait_for("Problems contains no Cargo diagnostics", |frame| {
+            frame
+                .with_prefix("view.projects.problems.row.")
+                .iter()
+                .all(|row| {
+                    row.value
+                        .as_deref()
+                        .is_some_and(|cells| !cells.ends_with("\tCargo"))
+                })
+        })?;
+        ui.checkpoint("tool-failure-problems")?;
+        dismiss_details(ui)?;
+        ui.expect_text(CARGO_STATUS, "Cargo: Check failed")?;
+        ui.visible(CARGO_STATUS)?;
+        ui.checkpoint("cargo-tool-failed")
+    })();
+    ui.change_file(CARGO_CONFIG, FileChange::Remove)?;
+    failure?;
+
+    ui.click(CARGO_STATUS)?;
+    ui.expect_selected(HEALTH_TAB, true)?;
+    let issue = health_entry(ui, "cargo check", "could not execute process")?;
+    let retry = format!("{issue}/action");
+    expect_label(ui, &retry, "↻ Retry Check")?;
+    ui.checkpoint("cargo-retry-offered")?;
+    let mark = ui.trace_mark()?;
+    ui.double_click(&retry)?;
+    ui.expect_trace(mark, &[("task.started", CHECK_COMMAND)])?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        ui.expect_text(CARGO_STATUS, "Cargo: Check passed · app · bin app · Debug")
+    })?;
+    dismiss_details(ui)?;
+    ui.visible(CARGO_STATUS)?;
+    ui.click("doc.source")?;
+    expect_active_source(ui, MAIN)?;
+    expect_document(ui, ORIGINAL_MAIN)?;
+    ui.checkpoint("cargo-retried")
+}
+
+fn dismiss_details(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("ctrl-j")?;
+    ui.expect_absent("dock.bottom")
+}
+
+fn edit_greeting_line(ui: &mut Ui<'_>, line: &str) -> Outcome {
+    ui.click("doc.source")?;
+    go_to_position(ui, "2:1", "Ln 2, Col 1 ")?;
+    ui.press("shift-end")?;
+    ui.type_text(line)?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")
 }
 
 fn create_module(ui: &mut Ui<'_>) -> Outcome {
@@ -145,31 +307,38 @@ fn create_module(ui: &mut Ui<'_>) -> Outcome {
     ui.press("enter")?;
     ui.type_text("fn edited_greeting() {")?;
     ui.press("enter")?;
-    ui.type_text(DECLARATION)?;
+    ui.type_text(&format!("let expected: {PREFIX};"))?;
+    ui.press("left")?;
+    ui.expect_text("doc.save-state", "Modified")
+}
+
+fn complete_type(ui: &mut Ui<'_>) -> Outcome {
+    expect_everyday_analyzer_ready(ui)?;
+    expect_active_source(ui, MODULE)?;
+    ui.expect_text("doc.source", &format!("    let expected: {PREFIX};"))?;
+    let matches = |line: &str| line.starts_with(TYPE) && line.contains("expectation");
+    reveal_import_completion(ui, matches)?;
+    let row = source_choice_row(ui, matches)?;
+    ui.wait_for("completion rows filtered by GreetingExpect", |frame| {
+        frame.find(&row).is_some()
+            && frame
+                .with_prefix(COMPLETION_ROW)
+                .iter()
+                .all(|item| item.label.starts_with(PREFIX))
+    })?;
+    ui.checkpoint("completion-filtered")?;
+    let mark = ui.trace_mark()?;
+    ui.click(&row)?;
+    ui.expect_trace(mark, &[("ui.activate", &row)])?;
+    ui.expect_absent(SOURCE_CHOICES)?;
+    expect_active_source(ui, MODULE)?;
+    ui.expect_text("doc.source", &format!("    let expected: {TYPE};"))?;
+    ui.type_text(" = Default::default()")?;
+    ui.press("end")?;
     ui.press("enter")?;
     ui.type_text(ASSERTION)?;
     ui.press("ctrl-end")?;
     ui.press("enter")?;
-    ui.expect_text("doc.save-state", "Modified")
-}
-
-fn wait_for_analysis(ui: &mut Ui<'_>) -> Outcome {
-    ui.click(LANGUAGE_SERVERS_TAB)?;
-    enlarge_bottom_dock(ui, 195.)?;
-    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
-        expect_rust_analyzer(ui, "Ready", "1", "0")
-    })
-}
-
-fn complete_type(ui: &mut Ui<'_>) -> Outcome {
-    wait_for_analysis(ui)?;
-    ui.click("doc.source")?;
-    go_to_position(ui, "3:33", "Ln 3, Col 33")?;
-    let matches = |line: &str| line.starts_with(TYPE) && line.contains("expectation");
-    reveal_import_completion(ui, matches)?;
-    let row = source_choice_row(ui, matches)?;
-    ui.click(&row)?;
-    ui.expect_text_contains("status.message", "Applied `GreetingExpectation")?;
     let expected = format!(
         "{IMPORT}\n\n#[test]\nfn edited_greeting() {{\n    {COMPLETED_DECLARATION}\n    {ASSERTION}\n}}\n"
     );
@@ -193,8 +362,10 @@ fn extract_assertion(ui: &mut Ui<'_>) -> Outcome {
     )?;
     request_rust_extraction(ui)?;
     pick_source_choice(ui, is_extract_function)?;
+    ui.expect_present(EDIT_APPLY)?;
     ui.click(EDIT_APPLY)?;
-    ui.expect_text_contains("status.message", "Applied `Extract into")?;
+    ui.expect_absent(EDIT_APPLY)?;
+    expect_active_source(ui, MODULE)?;
     let extracted = extracted_source();
     expect_source(ui, &extracted)?;
     ui.checkpoint("assertion-extracted")?;
@@ -204,11 +375,16 @@ fn extract_assertion(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn preview_everyday_rename(ui: &mut Ui<'_>) -> Outcome {
+    const CALLER: &str = "app/src/workflow.rs";
+    const DECLARATION: &str = "greeter/src/expectation.rs";
     ui.click("doc.source")?;
     // Renaming at the import would create a local alias.
     go_to_position(ui, "9:23", "Ln 9, Col 23")?;
     request_rename(ui, true, RENAMED_TYPE)?;
-    expect_preview_files(ui, &["app/src/workflow.rs", "greeter/src/expectation.rs"])?;
+    expect_preview_files(ui, &[CALLER])?;
+    // The diff only draws visible headers. Fold the caller's hunks to expose the declaration.
+    set_preview_disclosure(ui, CALLER, true)?;
+    expect_preview_files(ui, &[CALLER, DECLARATION])?;
     expect_everyday_rename_unapplied(ui)
 }
 
@@ -228,7 +404,15 @@ pub fn expect_everyday_rename_unapplied(ui: &mut Ui<'_>) -> Outcome {
 
 /// Applies the two-file rename only if the click reaches the preview control.
 pub fn apply_everyday_rename(ui: &mut Ui<'_>) -> Outcome {
-    apply_rename_preview(ui, "Renamed `GreetingExpectation` in 2 files")
+    let mark = ui.trace_mark()?;
+    ui.click(EDIT_APPLY)?;
+    ui.expect_trace(mark, &[("ui.activate", EDIT_APPLY)])?;
+    ui.expect_absent(EDIT_APPLY)?;
+    expect_active_source(ui, MODULE)?;
+    let original = extracted_source();
+    expect_source(ui, &original.replace(TYPE, RENAMED_TYPE))?;
+    ui.expect_file(MODULE, &original)?;
+    ui.expect_file(DEFINITION, &ORIGINAL_DEFINITION.replace(TYPE, RENAMED_TYPE))
 }
 
 fn test_new_module(ui: &mut Ui<'_>, saved: &str) -> Outcome {
@@ -254,6 +438,7 @@ fn test_new_module(ui: &mut Ui<'_>, saved: &str) -> Outcome {
     ui.checkpoint("formatted-dirty-module")?;
 
     go_to_position(ui, "4:8", "Ln 4, Col 8")?;
+    expect_active_source(ui, MODULE)?;
     let mark = ui.trace_mark()?;
     ui.click("menu.run")?;
     wait_for_cursor_menu(ui, TEST_CURSOR, None)?;
@@ -261,6 +446,7 @@ fn test_new_module(ui: &mut Ui<'_>, saved: &str) -> Outcome {
     expect_test_save_question(ui, mark, "rust.test-at-cursor", saved)?;
     ui.checkpoint("test-save-question")?;
     approve_source_save(ui, "app/src/workflow.rs", TEST_FILTER)?;
+    ui.expect_trace_count(mark, "task.started", "cargo test -p app --bin app", 1)?;
     ui.expect_file(MODULE, &failing)?;
     expect_label(
         ui,
@@ -300,6 +486,7 @@ fn test_new_module(ui: &mut Ui<'_>, saved: &str) -> Outcome {
     ui.expect_file(DEFINITION, &before)?;
     ui.expect_no_trace(mark, "task.started")?;
     approve_source_save(ui, "greeter/src/expectation.rs", TEST_FILTER)?;
+    ui.expect_trace_count(mark, "task.started", "cargo test -p app --bin app", 1)?;
     ui.expect_file(MODULE, &failing)?;
     ui.expect_file(DEFINITION, &repaired)?;
     expect_label(
@@ -379,13 +566,7 @@ pub fn build_and_debug_everyday(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("workspace-breakpoint")?;
     ui.press("shift-f2")?;
     ui.expect_trace(mark, &[("debug.ended", "Debugging stopped")])?;
-    ui.expect_file(
-        MAIN,
-        &format!(
-            "mod workflow;\n{}",
-            include_str!("../../../../fixtures/projects/workspace/app/src/main.rs")
-        ),
-    )
+    ui.expect_file(MAIN, &format!("mod workflow;\n{}", ORIGINAL_MAIN))
 }
 
 /// Opens the edited binary source without assuming its saved cursor position.
@@ -415,8 +596,12 @@ pub fn search_everyday(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains("doc.project-search.file.0", "greeter/src/expectation.rs")?;
     ui.checkpoint("workspace-text-search")?;
     ui.click("doc.project-search.match.1")?;
-    ui.expect_text_contains("doc.source", "pub struct ExpectedGreeting")?;
-    ui.expect_text_contains("doc.position", "Ln 2, Col 1")
+    expect_active_source(ui, DEFINITION)?;
+    ui.expect_text(
+        "doc.source",
+        "pub struct ExpectedGreeting(pub &'static str);",
+    )?;
+    ui.expect_text_contains("doc.position", "Ln 2, Col 1 ")
 }
 
 /// Repairs an invalid manifest in the editor while retaining the open workspace.

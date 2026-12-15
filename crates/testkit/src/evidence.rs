@@ -241,9 +241,21 @@ pub const SUBJECTS: &[Subject] = &[
         scenario: crate::scenarios::EVERYDAY_RUST,
         control: crate::scenarios::DROPPED_EVERYDAY_RENAME,
         checkpoints: &[
-            "main-found",
+            "ordinary-startup",
+            "default-projects",
             "dependency-definition",
+            "back-to-app",
+            "compiler-error-range",
+            "build-source-errors",
+            "diagnostic-inspected",
+            "diagnostic-dismissed",
+            "tool-failure-output",
+            "tool-failure-problems",
+            "cargo-tool-failed",
+            "cargo-retry-offered",
+            "cargo-retried",
             "module-opened",
+            "completion-filtered",
             "import-completed",
             "assertion-extracted",
             "rename-preview",
@@ -519,6 +531,8 @@ pub const SUBJECTS: &[Subject] = &[
         scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
         control: crate::scenarios::DROPPED_PROJECT_SEARCH,
         checkpoints: &[
+            "search-projects-opened",
+            "first-search-hit",
             "unsaved-match",
             "jumped-to-match",
             "all-projects",
@@ -926,6 +940,8 @@ pub struct Review<'a> {
     pub scenario: &'a str,
     /// Checkpoint names to export. An empty list exports the whole scenario.
     pub checkpoints: &'a [&'a str],
+    /// Require system chooser screenshots and keep them with selected checkpoints.
+    pub pickers: bool,
 }
 
 /// The scenarios of [`SUBJECTS`] whose evidence is exported for review.
@@ -933,10 +949,49 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::SOURCE_TESTS,
-    checkpoints: &[],
-}];
+pub const UNDER_REVIEW: &[Review<'_>] = &[
+    Review {
+        scenario: crate::scenarios::EVERYDAY_RUST,
+        pickers: true,
+        checkpoints: &[
+            "ordinary-startup",
+            "default-projects",
+            "dependency-definition",
+            "back-to-app",
+            "compiler-error-range",
+            "build-source-errors",
+            "diagnostic-inspected",
+            "diagnostic-dismissed",
+            "tool-failure-output",
+            "tool-failure-problems",
+            "cargo-tool-failed",
+            "cargo-retry-offered",
+            "cargo-retried",
+            "completion-filtered",
+            "import-completed",
+            "assertion-extracted",
+            "rename-preview",
+            "rename-applied",
+            "rename-undone",
+            "test-save-question",
+            "edited-test-failed",
+            "repaired-test-passed",
+            "workspace-text-search",
+            "after",
+        ],
+    },
+    Review {
+        scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
+        checkpoints: &[
+            "search-projects-opened",
+            "first-search-hit",
+            "unsaved-match",
+            "jumped-to-match",
+            "after",
+        ],
+        pickers: true,
+    },
+];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -1003,6 +1058,15 @@ pub fn collect(
             .iter()
             .find(|review| review.scenario == subject.scenario)
         {
+            let is_picker = |file: &Export| {
+                file.name.contains("-system-picker-") && file.name.ends_with(".png")
+            };
+            if review.pickers && !subject_files.iter().any(is_picker) {
+                problems.push(format!(
+                    "{} has no system chooser screenshots",
+                    subject.scenario
+                ));
+            }
             if !review.checkpoints.is_empty() {
                 let prefixes: Vec<_> = review
                     .checkpoints
@@ -1017,8 +1081,10 @@ pub fn collect(
                         ));
                     }
                 }
-                subject_files
-                    .retain(|file| prefixes.iter().any(|prefix| file.name.contains(prefix)));
+                subject_files.retain(|file| {
+                    prefixes.iter().any(|prefix| file.name.contains(prefix))
+                        || (review.pickers && is_picker(file))
+                });
             }
             files.append(&mut subject_files);
         }
@@ -1238,6 +1304,12 @@ fn collect_control(
     files: &mut Vec<Export>,
     problems: &mut Vec<String>,
 ) {
+    if control.is_none()
+        && control_name == crate::scenarios::WRONG_SOURCE_TEST
+        && crate::scenarios::WRONG_SOURCE_TEST_SKIP.is_some()
+    {
+        return;
+    }
     if control.and_then(|entry| entry["detected"].as_bool()) != Some(true) {
         problems.push(format!("the report does not show {control_name} detected"));
     }
@@ -1647,6 +1719,7 @@ mod tests {
                 .map(|scenario| Review {
                     scenario,
                     checkpoints: &[],
+                    pickers: false,
                 })
                 .collect::<Vec<_>>(),
         )
@@ -1822,6 +1895,7 @@ mod tests {
             &[Review {
                 scenario: crate::scenarios::GIT_REVIEW,
                 checkpoints: &["dock-tab-navigation"],
+                pickers: false,
             }],
         )
         .unwrap();
@@ -2280,6 +2354,21 @@ mod tests {
         let exported = format!("{}-{capture}", subject(NAVIGATION).prefix);
         let files = check(&directory).unwrap();
         assert!(files.iter().any(|file| file.name == exported), "{exported}");
+        let selected = collect(
+            &e2e,
+            &directory.path().join("summary.txt"),
+            &[Review {
+                scenario: NAVIGATION,
+                checkpoints: &["diagnostic-underlined"],
+                pickers: true,
+            }],
+        )
+        .unwrap();
+        assert!(
+            selected.iter().any(|file| file.name == exported),
+            "{exported}"
+        );
+        assert_eq!(selected.len(), 7);
     }
 
     #[test]
@@ -2370,5 +2459,22 @@ mod tests {
         let directory = bundle();
         fs::remove_file(directory.path().join("e2e/report.json")).unwrap();
         assert!(check(&directory).unwrap_err()[0].contains("report.json"));
+    }
+
+    #[test]
+    fn the_skipped_wrong_test_control_needs_no_checkpoint() {
+        let directory = bundle();
+        let e2e = directory.path().join("e2e");
+        let path = e2e.join("report.json");
+        let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let controls = report["negative_controls"].as_array_mut().unwrap();
+        controls.retain(|entry| entry["name"] != crate::scenarios::WRONG_SOURCE_TEST);
+        fs::remove_dir_all(
+            e2e.join("negative-controls")
+                .join(crate::scenarios::WRONG_SOURCE_TEST),
+        )
+        .unwrap();
+        fs::write(path, report.to_string()).unwrap();
+        check(&directory).unwrap();
     }
 }

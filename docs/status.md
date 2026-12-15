@@ -22,7 +22,7 @@ native workbench views still need to be compiled into the application.
 
 | Workflow | Supported behavior and limits |
 |---|---|
-| Create, import and edit | Create Cargo binaries, libraries and workspace packages. Import existing Cargo workspaces. Find project files by name or path, navigate across workspace crates, use completion with auto-import, extract from a selection, preview and undo rename across files, and format via rustfmt. Analysis depends on the selected toolchain, configuration and rust-analyzer capabilities. |
+| Open and edit | Use File > Open Project to select a Cargo checkout. Open the target from Projects, follow a definition across crates, and return with Alt+Left. Request completion with Ctrl+Space, accept a prefix match with its import, and continue typing in the editor. Code Actions can extract a selection into a function. Multi-file rename offers a preview and can be undone from the Code menu. Analysis depends on the selected toolchain, configuration and rust-analyzer capabilities. |
 | Build, run and test | Cargo builds and runs selected targets with named build and run configurations. The IDE can save dirty source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
 | Test coverage | Run > Test with Coverage instruments and tests the selected Cargo workspace, package or target. An active named run configuration supplies its target and settings. The Coverage dock shows the latest completed report with its scope, feature options, UTC completion time, line counts and per-file percentages. Select a file to open it with coverage marks. Next and Previous Uncovered Line wrap within the active source. Uninstrumented lines have no coverage mark. Editor changes mark the file stale and remove its marks until another successful run. Clear Coverage removes the report from the open project. Failed or stopped runs leave any last completed report in place. |
 | External terminal | Open a Linux terminal from the Project menu, palette, shortcut or Projects tree. The shell starts in the selected directory or project root with the Cargo workspace's toolchain, and survives project and IDE closure. User settings override discovery. Launchers that delegate to a server can report only the handoff. |
@@ -31,12 +31,26 @@ native workbench views still need to be compiled into the application.
 | Search and Git | Find text in open projects, including open editor revisions. Review, stage, discard, commit or amend changes, switch branches, fetch, fast-forward pull and push. Resolve conflicts in the editor and use Git to continue or abort an in-progress merge or rebase. |
 | Restore and recover | Restore projects, source tabs and saved breakpoint state after normal exit. Restore drafts durably recorded before interruption. Conflicting disk revisions require explicit resolution. Project Health reports bad manifests and missing tools and offers actions to retry discovery or restart analysis. |
 
-The release scenario is `everyday-rust-edit-and-test`. It uses a local,
-offline fixture with a path dependency, procedural macro, build script and
-unit and integration tests. Its positive and dropped-rename runs use X11 XTEST
-with a real workbench window. The gate requires paired screenshots, semantic
-snapshots and event traces. This fixture tests Cargo's execution of build
-scripts and macros. The Rust policy scenario covers analysis consent separately.
+The `everyday-rust-edit-and-test` release scenario starts with the ordinary
+modules and a clean profile. It captures the default Projects and Output docks
+before opening the checkout with the system folder picker. It uses real
+rust-analyzer and real Cargo. Its offline workspace
+has a path dependency, procedural macro, build script, and unit and integration
+tests. The scenario follows a definition and returns to the calling editor,
+completes and extracts code, previews and undoes a two-file rename, and checks
+that Test at Cursor runs the edited test alone. The native search scenario opens
+projects through the picker and verifies the exact location of an unsaved match.
+Search covers open projects. Generated sources are excluded by default.
+
+After opening the workspace, the scenario closes the bottom dock with Ctrl+J.
+The analysis and Cargo indicators remain visible.
+Click the Cargo indicator after a compiler error to open Problems and jump to
+the reported source position. Build Output shows the compiler's full span.
+Close the dock with Ctrl+J. A tool failure can leave Problems empty. Project
+Health shows the failure and the Retry Check action. Cargo can execute build
+scripts and macros. Analysis of code that needs them requires workspace consent.
+The gate records screenshots, semantic snapshots and event traces from X11
+XTEST input, including dropped rename and search input.
 
 Local tool versions recorded for this update are Rust 1.100.0, Cargo 1.100.0,
 rust-analyzer 1.100.0, rustfmt 1.11.0-stable, GDB 18.1 and Git 2.56.1.
@@ -482,8 +496,9 @@ closed may require a new measurement.
 - Ninja exercises the same project/task infrastructure, including provider-owned
   target IDs, targets without source paths, shared actions and a custom Clean
   action contributed without changing a central action enum.
-- Import creates `.retrowork/project.toml`; Open requires it. The system folder
-  picker is provided by GPUI and the desktop portal. Multiple projects share a
+- Import creates `.retrowork/project.toml`. Open honors existing configuration
+  and discovers plain Cargo checkouts without writing configuration. GPUI and
+  the desktop portal provide the folder picker. Multiple projects share a
   window, with independent selections, task output and diagnostics. Logical roots
   come from providers or configuration. Writable files open in the editable GPUI component; read-only files remain viewable.
   Current projects remain visible during discovery; stale results and selections

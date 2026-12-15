@@ -42,9 +42,10 @@ behind. Once atomic publication begins, Stop reports that import is finishing;
 it cannot report cancellation after successfully creating configuration. Existing configurations are never
 overwritten by import.
 
-File > Open Project uses the system folder picker and accepts only a directory containing
-a valid `.retrowork/project.toml`. An unconfigured folder explains that Import
-Project is required. Opening never silently imports. GPUI's `prompt_for_paths` delegates folder selection to the operating system
+File > Open Project uses the system folder picker. Choose a Cargo workspace or
+package folder directly, or open a configured project using its existing
+`.retrowork/project.toml`. Opening a plain Cargo checkout leaves the project
+configuration unwritten. GPUI's `prompt_for_paths` delegates folder selection to the operating system
 (desktop file chooser portal on Linux). RetroWork implements only the asynchronous
 result handler. Headless tests simulate platform cancellation; native tests operate
 the installed system chooser with OS input on an isolated test display.

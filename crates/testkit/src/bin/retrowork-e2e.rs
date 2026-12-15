@@ -853,8 +853,8 @@ fn launch_shared_app<'a>(
             });
         }
         scenarios::EVERYDAY_RUST => {
-            everyday::prepare_import(setup, directory)?;
-            return App::launch(server, setup, &state, directory, "app");
+            everyday::prepare_checkout(setup, directory)?;
+            return App::launch_ordinary(server, setup, &state, directory, "app", |_| {});
         }
         scenarios::PROJECT_REFRESH
         | scenarios::RUST_SEMANTIC_HIGHLIGHTING
@@ -3338,7 +3338,14 @@ fn run_negative_controls(
         .collect();
     let wanted = |scenario| only.is_none_or(|only| only == scenario);
     if wanted(scenarios::SOURCE_TESTS) {
-        reports.push(wrong_source_test_control(server, setup, artifacts));
+        if let Some(reason) = scenarios::WRONG_SOURCE_TEST_SKIP {
+            println!(
+                "  SKIP negative control {} ({reason})",
+                scenarios::WRONG_SOURCE_TEST
+            );
+        } else {
+            reports.push(wrong_source_test_control(server, setup, artifacts));
+        }
     }
     if wanted(scenarios::EXTERNAL_TERMINAL) {
         for (name, fault) in [

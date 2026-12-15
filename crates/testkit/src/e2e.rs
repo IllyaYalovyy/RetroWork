@@ -689,8 +689,25 @@ impl<'a> App<'a> {
         })
     }
 
-    /// Configures the fixture process before starting its native window.
+    /// Configures a native fixture with the sample modules and packages enabled.
     pub fn launch_configured(
+        server: &'a XServer,
+        setup: &Setup,
+        state_dir: &Path,
+        evidence: &Path,
+        tag: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Outcome<Self> {
+        Self::launch_ordinary(server, setup, state_dir, evidence, tag, |command| {
+            command
+                .arg("--samples")
+                .env("RETROWORK_PACKAGES", &setup.packages);
+            configure(command);
+        })
+    }
+
+    /// Starts the ordinary module set with private settings, state and automation.
+    pub fn launch_ordinary(
         server: &'a XServer,
         setup: &Setup,
         state_dir: &Path,
@@ -709,8 +726,7 @@ impl<'a> App<'a> {
             .join(format!("{}.sock", LAUNCHES.fetch_add(1, Ordering::Relaxed)));
         let mut command = Command::new(&setup.demo);
         command
-            .arg("--samples")
-            .env("RETROWORK_PACKAGES", &setup.packages)
+            .env_remove("RETROWORK_PACKAGES")
             .arg("--state-dir")
             .arg(state_dir)
             // Never the settings of the person running the tests.
