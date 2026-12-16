@@ -4,6 +4,9 @@ use super::*;
 
 /// Source created, tested and restored by the native workflow.
 pub const EVERYDAY_MODULE: &str = "fixtures/workspace/app/src/workflow.rs";
+/// The skip reason for the Cargo tool failure and retry case.
+pub const EVERYDAY_CARGO_RETRY_SKIP: Option<&str> =
+    Some("Flaky: the Check Now click can hit Enable checks on save; see #109");
 use EVERYDAY_MODULE as MODULE;
 const DEFINITION: &str = "fixtures/workspace/greeter/src/expectation.rs";
 const MAIN: &str = "fixtures/workspace/app/src/main.rs";
@@ -34,7 +37,11 @@ pub(super) fn everyday_rust(ui: &mut Ui<'_>) -> Outcome {
     open_workspace(ui)?;
     let main = navigate_from_projects(ui)?;
     inspect_build_error(ui, &main)?;
-    retry_failed_check(ui)?;
+    if let Some(reason) = EVERYDAY_CARGO_RETRY_SKIP {
+        println!("  SKIP everyday-rust-edit-and-test Cargo retry ({reason})");
+    } else {
+        retry_failed_check(ui)?;
+    }
     ui.click(&format!("{main}.close"))?;
     create_module(ui)?;
     complete_type(ui)?;

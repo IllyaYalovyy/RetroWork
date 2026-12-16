@@ -49,9 +49,10 @@ pub use dependency_changes::{
 };
 use everyday::everyday_rust;
 pub use everyday::{
-    EVERYDAY_MODULE, apply_everyday_rename, build_and_debug_everyday, everyday_analyzer_issue,
-    expect_everyday_analyzer_ready, expect_everyday_rename_unapplied, open_everyday_main,
-    prepare_everyday_rename, recover_everyday_analyzer, recover_everyday_manifest, search_everyday,
+    EVERYDAY_CARGO_RETRY_SKIP, EVERYDAY_MODULE, apply_everyday_rename, build_and_debug_everyday,
+    everyday_analyzer_issue, expect_everyday_analyzer_ready, expect_everyday_rename_unapplied,
+    open_everyday_main, prepare_everyday_rename, recover_everyday_analyzer,
+    recover_everyday_manifest, search_everyday,
 };
 pub use git::{
     DROPPED_GIT_CHANGES, DROPPED_GIT_COMMIT, DROPPED_GIT_REVIEW, GIT_REVIEW, click_git_commit,
@@ -64,8 +65,8 @@ pub use git_sync::{
 pub use shortcuts::{DROPPED_SHORTCUT, KEYBOARD_SHORTCUTS, open_by_shortcut};
 pub use terminal::*;
 pub use verification::{
-    DROPPED_STATUS_RETRY, RUST_STATUS, finish_status, prepare_status_retry, retry_status_check,
-    seed_verification,
+    DROPPED_STATUS_RETRY, DROPPED_STATUS_RETRY_SKIP, RUST_STATUS, RUST_STATUS_NATIVE_SKIP,
+    finish_status, prepare_status_retry, retry_status_check, seed_verification,
 };
 
 /// One user workflow.
@@ -4366,10 +4367,6 @@ fn palette_rows(snapshot: &UiSnapshot) -> Vec<String> {
 /// Opens the palette with Ctrl+Shift+P and types `query`.
 fn search_palette(ui: &mut Ui<'_>, query: &str) -> Outcome {
     ui.press("ctrl-shift-p")?;
-    type_palette_query(ui, query)
-}
-
-fn type_palette_query(ui: &mut Ui<'_>, query: &str) -> Outcome {
     ui.expect_focused(PALETTE_QUERY)?;
     ui.type_text(query)?;
     ui.expect_text(PALETTE_QUERY, query)
@@ -4608,47 +4605,44 @@ fn refuse_commands_without_their_tab(ui: &mut Ui<'_>) -> Outcome {
     Ok(())
 }
 
-/// Checks the two File menu close commands before anything is open.
+/// Checks the unavailable Close commands and reopens the palette immediately after Escape.
 pub fn close_commands_without_a_target(ui: &mut Ui<'_>) -> Outcome {
-    check_close_commands(ui, search_palette)
-}
-
-fn check_close_commands(
-    ui: &mut Ui<'_>,
-    reopen_palette: fn(&mut Ui<'_>, &str) -> Outcome,
-) -> Outcome {
     ui.click("menu.file")?;
     expect_disabled_reason(ui, "menu.file.close-document", "No document to close")?;
     expect_disabled_reason(ui, "menu.file.close-project", "no project is open")?;
     ui.checkpoint("unavailable-close-menu")?;
     ui.press("escape")?;
     ui.expect_absent("menu.file.close-document")?;
-    for (query, command, reason, search) in [
-        (
-            "close document",
-            "workbench.close-document",
-            "No document to close",
-            search_palette as fn(&mut Ui<'_>, &str) -> Outcome,
-        ),
-        (
-            "close project",
-            "projects.close",
-            "no project is open",
-            reopen_palette,
-        ),
-    ] {
-        search(ui, query)?;
-        let entry = palette_item(command);
-        expect_disabled_reason(ui, &entry, reason)?;
-        let mark = ui.trace_mark()?;
-        ui.click(&entry)?;
-        ui.expect_trace(mark, &[("palette.refused", &entry)])?;
-        ui.expect_no_trace(mark, "command.executed")?;
-        ui.expect_focused(PALETTE_QUERY)?;
-        ui.press("escape")?;
-        ui.expect_absent(PALETTE_QUERY)?;
-    }
-    Ok(())
+
+    search_palette(ui, "close document")?;
+    refuse_palette_click(ui, "workbench.close-document", "No document to close")?;
+    let mark = ui.trace_mark()?;
+    ui.press("escape")?;
+    ui.expect_absent(PALETTE_QUERY)?;
+    search_palette(ui, "close project")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("dialog.closed", "palette"),
+            ("ui.key_down", "ctrl-shift-p"),
+            ("ui.activate", "key.ctrl-shift-p"),
+            ("dialog.opened", "palette"),
+        ],
+    )?;
+    ui.checkpoint("reopened-by-shortcut")?;
+    refuse_palette_click(ui, "projects.close", "no project is open")?;
+    ui.press("escape")?;
+    ui.expect_absent(PALETTE_QUERY)
+}
+
+fn refuse_palette_click(ui: &mut Ui<'_>, command: &str, reason: &str) -> Outcome {
+    let entry = palette_item(command);
+    expect_disabled_reason(ui, &entry, reason)?;
+    let mark = ui.trace_mark()?;
+    ui.click(&entry)?;
+    ui.expect_trace(mark, &[("palette.refused", &entry)])?;
+    ui.expect_no_trace(mark, "command.executed")?;
+    ui.expect_focused(PALETTE_QUERY)
 }
 
 fn expect_disabled_reason(ui: &mut Ui<'_>, id: &str, reason: &str) -> Outcome {
@@ -4807,25 +4801,13 @@ fn search_without_a_match(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn command_palette(ui: &mut Ui<'_>) -> Outcome {
-    check_close_commands(ui, reopen_native_palette)?;
+    close_commands_without_a_target(ui)?;
     commands_without_output_or_source(ui)?;
     open_workspace_main(ui)?;
     close_running_project_reason(ui)?;
     select_workspace_main(ui)?;
     run_commands_from_the_palette(ui)?;
     top_components_availability(ui)
-}
-
-fn reopen_native_palette(ui: &mut Ui<'_>, query: &str) -> Outcome {
-    const SKIP_REASON: Option<&str> =
-        Some("Flaky: Ctrl+Shift+P sometimes leaves the palette closed after Escape; see #104");
-    if let Some(reason) = SKIP_REASON {
-        println!("  SKIP command-palette immediate shortcut reopen ({reason})");
-        choose(ui, "view", "command-palette")?;
-        type_palette_query(ui, query)
-    } else {
-        search_palette(ui, query)
-    }
 }
 
 /// Checks the process command on a source tab and then on a log tab.

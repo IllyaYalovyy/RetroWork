@@ -3707,6 +3707,38 @@ fn close_commands_are_disabled_in_an_empty_workbench(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn palette_shortcut_reopens_after_escape_before_the_next_frame_callback(cx: &mut TestAppContext) {
+    const QUERY: &str = scenarios::PALETTE_QUERY;
+    const CLOSE: &str = "palette.item.workbench.close-document";
+    let packages = sample_packages();
+    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
+    let mut ui = Ui::new(&mut driver);
+    ui.press("ctrl-shift-p").unwrap();
+    ui.expect_focused(QUERY).unwrap();
+    ui.type_text("close document").unwrap();
+    let mark = ui.trace_mark().unwrap();
+    ui.click(CLOSE).unwrap();
+    ui.expect_trace(mark, &[("palette.refused", CLOSE)])
+        .unwrap();
+
+    // GPUI can redraw for the second key before delivering next-frame callbacks.
+    driver.events().simulate_keystrokes("escape ctrl-shift-p");
+
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_trace(
+        mark,
+        &[
+            ("dialog.closed", "palette"),
+            ("ui.activate", "key.ctrl-shift-p"),
+            ("dialog.opened", "palette"),
+        ],
+    )
+    .unwrap();
+    ui.expect_focused(QUERY).unwrap();
+    ui.expect_text(QUERY, "").unwrap();
+}
+
+#[gpui::test]
 fn top_components_requires_an_active_log_in_the_menu_and_palette(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let packages = sample_packages();

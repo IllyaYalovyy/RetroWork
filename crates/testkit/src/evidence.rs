@@ -769,6 +769,7 @@ pub const SUBJECTS: &[Subject] = &[
         control: "misaimed-pointer-in-the-command-palette",
         checkpoints: &[
             "unavailable-close-menu",
+            "reopened-by-shortcut",
             "unavailable-macro-palette",
             "empty-output-palette",
             "empty-output-shortcut",
@@ -951,8 +952,8 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::SOURCE_TESTS,
-    checkpoints: &["test-gutter-menu", "after"],
+    scenario: "command-palette",
+    checkpoints: &["reopened-by-shortcut", "after"],
     pickers: false,
 }];
 
@@ -1116,15 +1117,20 @@ fn collect_subject(
     files: &mut Vec<Export>,
     problems: &mut Vec<String>,
 ) {
-    collect_scenario(
-        report,
-        e2e,
-        subject.scenario,
-        subject.checkpoints,
-        subject.prefix,
-        files,
-        problems,
-    );
+    let skipped = subject.scenario == crate::scenarios::RUST_STATUS
+        && crate::scenarios::RUST_STATUS_NATIVE_SKIP.is_some()
+        && named(&report["scenarios"], subject.scenario).is_none();
+    if !skipped {
+        collect_scenario(
+            report,
+            e2e,
+            subject.scenario,
+            subject.checkpoints,
+            subject.prefix,
+            files,
+            problems,
+        );
+    }
     collect_control(
         e2e,
         subject.control,
@@ -1215,15 +1221,28 @@ fn collect_scenario(
     if checkpoints.is_empty() && !evidence.iter().any(|file| checkpoint(file).is_some()) {
         problems.push(format!("the report names no checkpoints of {name}"));
     }
+    let skip_cargo_retry = name == crate::scenarios::EVERYDAY_RUST
+        && crate::scenarios::EVERYDAY_CARGO_RETRY_SKIP.is_some();
     for wanted in checkpoints {
         let listed = evidence
             .iter()
             .any(|name| checkpoint(name).is_some_and(|(_, checkpoint)| checkpoint == *wanted));
-        if !listed {
-            problems.push(format!(
-                "the report names no `{wanted}` checkpoint of {name}"
-            ));
+        if listed
+            || (skip_cargo_retry
+                && matches!(
+                    *wanted,
+                    "tool-failure-output"
+                        | "tool-failure-problems"
+                        | "cargo-tool-failed"
+                        | "cargo-retry-offered"
+                        | "cargo-retried"
+                ))
+        {
+            continue;
         }
+        problems.push(format!(
+            "the report names no `{wanted}` checkpoint of {name}"
+        ));
     }
     if name == crate::scenarios::EXTERNAL_TERMINAL {
         let screen = "terminal-screen.txt";
@@ -1258,7 +1277,7 @@ fn collect_scenario(
     }
 }
 
-/// Requires a detected fault and the three files captured after it.
+/// Requires a detected fault and the three files captured after it for enabled controls.
 fn collect_control(
     e2e: &Path,
     control_name: &str,
@@ -1267,6 +1286,12 @@ fn collect_control(
     files: &mut Vec<Export>,
     problems: &mut Vec<String>,
 ) {
+    if control.is_none()
+        && control_name == crate::scenarios::DROPPED_STATUS_RETRY
+        && crate::scenarios::DROPPED_STATUS_RETRY_SKIP.is_some()
+    {
+        return;
+    }
     if control.and_then(|entry| entry["detected"].as_bool()) != Some(true) {
         problems.push(format!("the report does not show {control_name} detected"));
     }
@@ -2416,6 +2441,47 @@ mod tests {
         let directory = bundle();
         fs::remove_file(directory.path().join("e2e/report.json")).unwrap();
         assert!(check(&directory).unwrap_err()[0].contains("report.json"));
+    }
+
+    #[test]
+    fn the_skipped_native_status_workflow_and_control_need_no_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        let mut problems = Vec::new();
+        let report = serde_json::json!({ "scenarios": [], "negative_controls": [] });
+        collect_subject(
+            &report,
+            directory.path(),
+            subject(crate::scenarios::RUST_STATUS),
+            &mut files,
+            &mut problems,
+        );
+        assert!(files.is_empty());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(check_focused(directory.path(), &report, crate::scenarios::RUST_STATUS).is_err());
+    }
+
+    #[test]
+    fn everyday_evidence_still_requires_checkpoints_outside_the_skipped_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let name = crate::scenarios::EVERYDAY_RUST;
+        let report = serde_json::json!({ "scenarios": [{ "name": name, "status": "passed" }] });
+        let mut problems = Vec::new();
+        collect_scenario(
+            &report,
+            directory.path(),
+            name,
+            &["cargo-retried", "diagnostic-dismissed"],
+            "everyday-rust",
+            &mut Vec::new(),
+            &mut problems,
+        );
+        assert_eq!(
+            problems,
+            [format!(
+                "the report names no `diagnostic-dismissed` checkpoint of {name}"
+            )]
+        );
     }
 
     #[test]

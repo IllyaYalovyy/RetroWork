@@ -217,16 +217,20 @@ impl Workbench {
     ) {
         window.close_dialog(cx);
         (self.platform.shell_mut().trace_mut()).record("dialog.closed", DIALOG);
+        let Some((command, args)) = chosen else {
+            // Key dispatch can redraw before the next-frame callback runs.
+            // The restored focus can accept shortcuts as soon as the dialog closes.
+            self.dialog_open = false;
+            self.after_change(window, cx);
+            return;
+        };
         let owner = cx.weak_entity();
         // The command runs once a frame without the palette has been laid
         // out, so that focus and editor actions find their targets.
         window.on_next_frame(move |window, cx| {
             let _ = owner.update(cx, |this, cx| {
                 this.dialog_open = false;
-                match chosen {
-                    Some((command, args)) => this.execute(&command, args.as_ref(), window, cx),
-                    None => this.after_change(window, cx),
-                }
+                this.execute(&command, args.as_ref(), window, cx);
             });
         });
         cx.notify();

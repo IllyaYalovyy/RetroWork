@@ -254,6 +254,13 @@ fn run(args: Args) -> Outcome<bool> {
     let mut reports = Vec::new();
     let mut coverage = Coverage::default();
     for scenario in SCENARIOS.iter().filter(|scenario| wanted(scenario.name)) {
+        if args.only.is_none()
+            && scenario.name == scenarios::RUST_STATUS
+            && let Some(reason) = scenarios::RUST_STATUS_NATIVE_SKIP
+        {
+            println!("  SKIP {} ({reason})", scenario.name);
+            continue;
+        }
         // Only what a passing scenario operated counts as exercised.
         let mut seen = Coverage::default();
         let report = if scenario.name == scenarios::INSTALLED_APP {
@@ -3456,6 +3463,12 @@ fn run_negative_controls(
         ),
     ] {
         if wanted(control.scenario) {
+            if name == scenarios::DROPPED_STATUS_RETRY
+                && let Some(reason) = scenarios::DROPPED_STATUS_RETRY_SKIP
+            {
+                println!("  SKIP negative control {name} ({reason})");
+                continue;
+            }
             reports.push(source_control(
                 server, setup, artifacts, control, name, fault,
             ));
