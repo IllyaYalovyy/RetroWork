@@ -37,6 +37,13 @@ pub(super) fn run(ui: &mut Ui<'_>) -> Outcome {
 /// Exercises selection, F12 and the modified pointer through their normal input paths.
 pub fn exercise(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.definition-gesture", "Ctrl+Click for definition")?;
+    let footer_height = ui.visible("doc.position")?.bounds.height;
+    let line_height = ui.visible("status.modules")?.bounds.height;
+    if (footer_height - line_height).abs() > 1. {
+        return Err(format!(
+            "the source status with the definition hint is {footer_height}px tall, expected one {line_height}px row"
+        ));
+    }
     let (main, _) = selected_document(ui, "projects.source")?;
 
     // Ordinary mouse selection still selects source text.

@@ -454,6 +454,18 @@ impl Workbench {
             ""
         };
         status = format!("{status} · {indentation}{semantic_status}");
+        let mut footer = if !model.message.is_empty() {
+            format!("{}{semantic_status}", model.message)
+        } else if let Some(error) = save.as_ref().and_then(|status| status.error.as_ref()) {
+            format!("{error}{semantic_status}")
+        } else {
+            status.clone()
+        };
+        let hint = definition_hint.then(|| definition::hint(cx));
+        if let Some(hint) = hint {
+            footer.push_str(" · ");
+            footer.push_str(hint);
+        }
         // What the editor laid out, not what was asked for.
         let font = format!(
             "{} {}px, rows {}px",
@@ -520,18 +532,10 @@ impl Workbench {
             .child(
                 div()
                     .relative()
-                    .child(if !model.message.is_empty() {
-                        format!("{}{semantic_status}", model.message)
-                    } else if let Some(error) =
-                        save.as_ref().and_then(|status| status.error.as_ref())
-                    {
-                        format!("{error}{semantic_status}")
-                    } else {
-                        status.clone()
-                    })
-                    .when(definition_hint, |div| {
-                        let hint = definition::hint(cx);
-                        div.child(format!(" · {hint}")).child(
+                    .when(hint.is_some(), |div| div.truncate())
+                    .child(footer)
+                    .when_some(hint, |div, hint| {
+                        div.child(
                             Probe::new("doc.definition-gesture", Role::Text, hint)
                                 .element(&self.frame),
                         )
