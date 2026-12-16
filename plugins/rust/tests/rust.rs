@@ -24,7 +24,7 @@ use retrowork_language_server::{
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, DocumentId, DocumentKind, Module,
+    ActivationContext, ActivationError, CommandError, CommandId, DocumentId, DocumentKind, Module,
     ModuleManifest, Platform, Severity, SourceChoiceEvent, TextPoint, ViewContent, ViewEvent,
     ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
@@ -571,6 +571,7 @@ fn search(
     cursor: TextPoint,
     found: impl Fn(&Platform) -> bool,
 ) {
+    let loading = CommandError::Failed(RequestError::Loading("rust-analyzer".into()).to_string());
     let deadline = Instant::now() + Duration::from_secs(60);
     while !found(platform) {
         assert!(
@@ -582,9 +583,12 @@ fn search(
         let session = platform.shell().document(id).unwrap().provider.session();
         session.unwrap().set_cursor(cursor);
         platform.activate_document(id);
-        platform
-            .execute(&CommandId::new(command).unwrap(), None)
-            .unwrap();
+        if let Err(error) = platform.execute(&CommandId::new(command).unwrap(), None) {
+            assert_eq!(error, loading, "{command} was refused");
+            platform.wait(Duration::from_millis(20));
+            platform.pump();
+            continue;
+        }
         let asked = platform.shell().status().to_owned();
         settle(platform, "an answer", |platform| {
             platform.shell().status() != asked || found(platform)
@@ -1360,7 +1364,6 @@ fn completion_labels(platform: &Platform) -> impl Iterator<Item = &str> {
 }
 
 #[test]
-#[ignore = "Flaky: completion is requested while rust-analyzer is loading; see #101"]
 fn rust_completion_uses_unsaved_cross_crate_types_and_expected_argument_order() {
     const LIB: &str = "pub struct Chain<T>(pub T);
 impl<T> Chain<T> { pub fn unwrap(self) -> T { self.0 } }
@@ -1397,7 +1400,21 @@ pub fn take(_: u8) {}
     };
     let method = TextPoint::new(2, receiver.len() + 1);
     let arg = TextPoint::new(7, argument.len() + 1);
+    // Restart so the first completion runs before the platform processes initialization.
+    platform
+        .execute(&CommandId::literal(COMMAND_RESTART), None)
+        .unwrap();
+    let mark = platform.shell().trace().last_seq();
     request(&mut platform, method, "probe_left");
+    let loading = RequestError::Loading("rust-analyzer".into()).to_string();
+    assert!(
+        platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .any(|event| { event.kind == "command.failed" && event.detail.ends_with(&loading) })
+    );
     assert!(!completion_labels(&platform).any(|label| label.starts_with("probe_right")));
     request(&mut platform, arg, "pick_aa");
     assert!(completion_labels(&platform).any(|label| label.starts_with("pick_bb")));
