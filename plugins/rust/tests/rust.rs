@@ -5,8 +5,9 @@
 use std::{
     cell::RefCell,
     fs,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     rc::Rc,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -27,7 +28,7 @@ use retrowork_platform::{
     ModuleManifest, Platform, Severity, SourceChoiceEvent, TextPoint, ViewContent, ViewEvent,
     ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
-    task::{Captured, OutputLine, ProcessSpec},
+    task::{Captured, OutputLine, Process, ProcessSpec},
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
@@ -324,12 +325,19 @@ fn in_process_group(process: &Path, group: &str) -> bool {
     })
 }
 
-/// Counts server executables independently of the Language Servers view.
+/// Finds server process-group leaders independently of the Language Servers view.
 fn rust_analyzers_in(folder: &Path) -> Vec<PathBuf> {
     processes_in(folder)
         .into_iter()
         .filter(|process| {
-            fs::read_link(process.join("exe")).is_ok_and(|exe| exe.ends_with("rust-analyzer"))
+            // A child can still expose the analyzer's executable before it execs Cargo or rustc.
+            // Each server launch starts its own group, which those children inherit.
+            process
+                .file_name()
+                .and_then(|pid| pid.to_str())
+                .is_some_and(|pid| in_process_group(process, pid))
+                && fs::read_link(process.join("exe"))
+                    .is_ok_and(|exe| exe.ends_with("rust-analyzer"))
         })
         .collect()
 }
@@ -471,8 +479,51 @@ fn ready_roots(platform: &mut Platform, roots: &[(&Path, usize)]) {
             })
     });
     for (root, _) in roots {
-        assert_eq!(rust_analyzers_in(root).len(), 1, "{}", root.display());
+        let processes = rust_analyzers_in(root);
+        assert_eq!(processes.len(), 1, "{}: {processes:?}", root.display());
     }
+}
+
+#[test]
+fn analyzer_process_count_ignores_helpers_and_counts_duplicate_servers() {
+    let fixture = package();
+    let root = fixture.path().canonicalize().unwrap();
+    let mut platform = platform();
+    open(&mut platform, &root.join("src/lib.rs"));
+    ready_roots(&mut platform, &[(&root, 1)]);
+    let server = rust_analyzers_in(&root).pop().unwrap();
+    let analyzer = fs::read_link(server.join("exe")).unwrap();
+    let group = server.file_name().unwrap().to_str().unwrap();
+
+    // Keep a same-executable helper in the server's group until it gets EOF.
+    let mut helper = Command::new(&analyzer)
+        .arg("parse")
+        .current_dir(&root)
+        .process_group(group.parse().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let helper_path = PathBuf::from(format!("/proc/{}", helper.id()));
+    assert_eq!(fs::read_link(helper_path.join("cwd")).unwrap(), root);
+    assert_eq!(fs::read_link(helper_path.join("exe")).unwrap(), analyzer);
+    assert!(in_process_group(&helper_path, group));
+    assert_eq!(
+        rust_analyzers_in(&root).as_slice(),
+        std::slice::from_ref(&server)
+    );
+
+    let (duplicate, _input, _output) =
+        Process::start(&ProcessSpec::new(analyzer.to_str().unwrap(), &root)).unwrap();
+    let duplicate_path = PathBuf::from(format!("/proc/{}", duplicate.pid()));
+    let processes = rust_analyzers_in(&root);
+    assert_eq!(processes.len(), 2, "{processes:?}");
+    assert!(processes.contains(&server));
+    assert!(processes.contains(&duplicate_path));
+
+    duplicate.kill();
+    assert!(helper.wait().unwrap().success());
+    assert_eq!(rust_analyzers_in(&root), [server]);
 }
 
 #[test]

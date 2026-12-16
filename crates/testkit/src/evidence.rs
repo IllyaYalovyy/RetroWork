@@ -950,8 +950,8 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::RUST_DEFINITION,
-    checkpoints: &["definition-affordance"],
+    scenario: "rust-analyzer-lifecycle",
+    checkpoints: &["rust-analyzer-ready", "workspace-server-stopped"],
     pickers: false,
 }];
 
