@@ -2726,11 +2726,9 @@ fn projects_disclosure_and_files_use_the_rows_under_the_pointer(cx: &mut TestApp
     );
 }
 
-#[gpui::test]
-fn source_test_gutter_runs_the_pointed_case_and_reruns_the_saved_fix(cx: &mut TestAppContext) {
+fn source_test_window(cx: &mut TestAppContext, directory: &Path) -> Headless {
     cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let fixtures = directory.path().join("fixtures");
+    let fixtures = directory.join("fixtures");
     fs::create_dir(&fixtures).unwrap();
     let workspace = fixtures.join("source-tests");
     let fixture =
@@ -2744,12 +2742,26 @@ fn source_test_gutter_runs_the_pointed_case_and_reruns_the_saved_fix(cx: &mut Te
         )
         .unwrap();
     let mut driver = Headless::launch(cx, platform);
-    driver.files = Some(directory.path().to_owned());
+    driver.files = Some(directory.to_owned());
+    driver
+}
+
+#[gpui::test]
+fn source_test_gutter_runs_the_pointed_case_and_reruns_the_saved_fix(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut driver = source_test_window(cx, directory.path());
     let mut ui = Ui::new(&mut driver);
     scenarios::exercise_source_tests(&mut ui).unwrap();
     scenarios::exercise_source_test_debug(&mut ui).unwrap();
     scenarios::exercise_source_test_error(&mut ui).unwrap();
     scenarios::exercise_parallel_test_output(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn source_test_gutter_rejects_a_click_on_the_sibling(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut driver = source_test_window(cx, directory.path());
+    scenarios::detect_wrong_source_test(&mut driver).unwrap();
 }
 
 #[gpui::test]

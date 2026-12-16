@@ -6,12 +6,15 @@
 //! packages and no saved state. A user-visible workflow that is not listed
 //! here is not covered by UI tests.
 
-use std::{path::Path, time::Duration};
+use std::{cell::Cell, path::Path, time::Duration};
 
 use retrowork_platform::{DockLayout, ViewLocation};
 use retrowork_workbench::semantics::{Rect, UiSnapshot};
 
-use crate::driver::{FileChange, Outcome, Ui};
+use crate::{
+    driver::{FileChange, Outcome, Ui, UiDriver},
+    sabotage::{Fault, Sabotage},
+};
 
 mod cargo_actions;
 mod coverage;
@@ -5886,30 +5889,47 @@ fn close_configurations(ui: &mut Ui<'_>) -> Outcome {
 pub const SOURCE_TESTS: &str = "rust-tests-from-gutter";
 /// A deliberately misaimed gutter click runs the sibling test.
 pub const WRONG_SOURCE_TEST: &str = "misaimed-rust-test-gutter";
-/// The native runner's skip reason for the wrong-test control.
-pub const WRONG_SOURCE_TEST_SKIP: Option<&str> =
-    Some("Flaky: doc.gutter-action.2 sometimes times out before the fault is injected; see #103");
-/// The unit test's gutter button.
-pub const SOURCE_TEST_ACTION: &str = "doc.gutter-action.2";
-/// The neighboring test's button used in the wrong-test control.
-pub const SIBLING_TEST_ACTION: &str = "doc.gutter-action.7";
+const SOURCE_TEST_ACTION: &str = "doc.gutter-action.2";
+const SIBLING_TEST_ACTION: &str = "doc.gutter-action.7";
 const RUN_GUTTER_TEST: &str = "context.gutter.rust-test.run";
 const DEBUG_GUTTER_TEST: &str = "context.gutter.rust-test.debug";
 const UNIT_SOURCE_TARGET: &str = "target:source-tests:lib:source_tests";
 const INTEGRATION_SOURCE_TARGET: &str = "target:source-tests:test:probe";
 
-/// Opens the unit test fixture and leaves the caret inside its sibling.
-pub fn prepare_source_tests(ui: &mut Ui<'_>) -> Outcome {
+/// Opens the unit test fixture and places the caret inside the sibling test.
+/// Waits for analysis to be ready and both gutter buttons to settle before input.
+fn prepare_source_tests(ui: &mut Ui<'_>) -> Outcome<UiSnapshot> {
     ui.double_click(&project_node(UNIT_SOURCE_TARGET))?;
     place_cursor(ui, 8, 6)?;
+    let previous = Cell::new(None);
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
-        ui.expect_present(SOURCE_TEST_ACTION)?;
-        ui.expect_present(SIBLING_TEST_ACTION)
+        ui.wait_for(
+            "Rust analysis to be ready and both unit test gutter buttons to settle",
+            |frame| {
+                // A new analysis cycle clears the runnables that back the gutter buttons.
+                let bounds = if frame.text(ANALYSIS_STATUS) == Some("source-tests: Analysis ready")
+                {
+                    unit_test_gutter_bounds(frame)
+                } else {
+                    None
+                };
+                let last = previous.replace(bounds);
+                bounds.is_some() && bounds == last
+            },
+        )
     })
 }
 
+/// Finds the visible portions of the intended and sibling buttons in one frame.
+fn unit_test_gutter_bounds(frame: &UiSnapshot) -> Option<[Rect; 2]> {
+    Some([
+        frame.find(SOURCE_TEST_ACTION)?.visible?,
+        frame.find(SIBLING_TEST_ACTION)?.visible?,
+    ])
+}
+
 /// Runs the test whose gutter menu is open and checks its identity in Cargo's invocation.
-pub fn run_pointed_unit_test(ui: &mut Ui<'_>) -> Outcome {
+fn run_pointed_unit_test(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.click(RUN_GUTTER_TEST)?;
     ui.allowing(CARGO_PATIENCE, |ui| {
@@ -5922,6 +5942,38 @@ pub fn run_pointed_unit_test(ui: &mut Ui<'_>) -> Outcome {
         TEST_RUN,
         "Test lib source_tests · same_case: failed (exit code 101); 0 passed, 1 failed",
     )
+}
+
+/// Sends a gutter click to the sibling test and returns the assertion that
+/// rejected the resulting Cargo invocation.
+pub fn detect_wrong_source_test(driver: &mut dyn UiDriver) -> Outcome<String> {
+    let frame = prepare_source_tests(&mut Ui::new(driver))?;
+    let [(x, y), (sibling_x, sibling_y)] = unit_test_gutter_bounds(&frame)
+        .expect("preparation found both visible buttons")
+        .map(|bounds| bounds.center());
+    let fault = Fault::MisaimPointer {
+        dx: sibling_x - x,
+        dy: sibling_y - y,
+    };
+    let mut broken = Sabotage::new(driver, fault, Duration::from_millis(1500));
+    Ui::new(&mut broken).click_at(x, y)?;
+
+    let mut ui = Ui::new(driver);
+    ui.expect_trace(frame.trace_seq, &[("ui.activate", SIBLING_TEST_ACTION)])?;
+    let verdict = run_pointed_unit_test(&mut ui);
+    ui.expect_trace(
+        frame.trace_seq,
+        &[("task.started", "-- same_case_extra --exact")],
+    )?;
+    match verdict {
+        Err(error)
+            if error == "expected 1 `task.started -- same_case --exact` trace events, found 0" =>
+        {
+            Ok(error)
+        }
+        Err(error) => Err(error),
+        Ok(()) => Err("the scenario accepted a different test".into()),
+    }
 }
 
 /// Exercises source test launch, error navigation, save and rerun, and Cargo configuration.

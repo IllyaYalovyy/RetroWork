@@ -951,8 +951,8 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::OPEN_CARGO_CHECKOUT,
-    checkpoints: &["reopened-with-shared-name"],
+    scenario: crate::scenarios::SOURCE_TESTS,
+    checkpoints: &["test-gutter-menu", "after"],
     pickers: false,
 }];
 
@@ -1267,12 +1267,6 @@ fn collect_control(
     files: &mut Vec<Export>,
     problems: &mut Vec<String>,
 ) {
-    if control.is_none()
-        && control_name == crate::scenarios::WRONG_SOURCE_TEST
-        && crate::scenarios::WRONG_SOURCE_TEST_SKIP.is_some()
-    {
-        return;
-    }
     if control.and_then(|entry| entry["detected"].as_bool()) != Some(true) {
         problems.push(format!("the report does not show {control_name} detected"));
     }
@@ -2425,19 +2419,27 @@ mod tests {
     }
 
     #[test]
-    fn the_skipped_wrong_test_control_needs_no_checkpoint() {
+    fn the_wrong_test_control_requires_a_detection_and_checkpoint() {
         let directory = bundle();
         let e2e = directory.path().join("e2e");
         let path = e2e.join("report.json");
         let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let controls = report["negative_controls"].as_array_mut().unwrap();
         controls.retain(|entry| entry["name"] != crate::scenarios::WRONG_SOURCE_TEST);
-        fs::remove_dir_all(
-            e2e.join("negative-controls")
-                .join(crate::scenarios::WRONG_SOURCE_TEST),
-        )
-        .unwrap();
+        let control = e2e
+            .join("negative-controls")
+            .join(crate::scenarios::WRONG_SOURCE_TEST);
+        fs::remove_dir_all(&control).unwrap();
         fs::write(path, report.to_string()).unwrap();
-        check(&directory).unwrap();
+        assert_eq!(
+            check(&directory).unwrap_err(),
+            [
+                format!(
+                    "the report does not show {} detected",
+                    crate::scenarios::WRONG_SOURCE_TEST
+                ),
+                format!("missing {}/NN-after.png", control.display()),
+            ]
+        );
     }
 }
