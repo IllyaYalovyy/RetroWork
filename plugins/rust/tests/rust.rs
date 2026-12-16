@@ -13,7 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use lsp_types::{Position, Range};
+use lsp_types::{
+    Position, Range,
+    request::{Completion, Request as _},
+};
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
@@ -571,28 +574,47 @@ fn search(
     cursor: TextPoint,
     found: impl Fn(&Platform) -> bool,
 ) {
-    let loading = CommandError::Failed(RequestError::Loading("rust-analyzer".into()).to_string());
+    let loading = RequestError::Loading("rust-analyzer".into()).to_string();
+    let completion_loading = format!("Complete: {loading}");
+    let completing = command == COMMAND_COMPLETE;
+    let command = CommandId::new(command).unwrap();
+    let servers = platform.services().get::<LanguageServers>().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     while !found(platform) {
         assert!(
             Instant::now() < deadline,
-            "{command} found nothing: {} {:?}",
+            "{command} did not find the expected result: {} {:?} {:?}",
             platform.shell().status(),
-            assistance(platform)
+            assistance(platform),
+            platform.shell().source_choices().map(|list| &list.rows)
         );
         let session = platform.shell().document(id).unwrap().provider.session();
         session.unwrap().set_cursor(cursor);
         platform.activate_document(id);
-        if let Err(error) = platform.execute(&CommandId::new(command).unwrap(), None) {
-            assert_eq!(error, loading, "{command} was refused");
-            platform.wait(Duration::from_millis(20));
-            platform.pump();
-            continue;
+        match platform.execute(&command, None) {
+            Ok(()) => {
+                let asked = platform.shell().status().to_owned();
+                settle(platform, "an answer", |platform| {
+                    platform.shell().status() != asked || found(platform)
+                });
+            }
+            Err(CommandError::Failed(reason))
+                if reason == loading || (completing && reason == completion_loading) =>
+            {
+                platform.wait(Duration::from_millis(20));
+                platform.pump();
+            }
+            Err(error) => panic!("{command} was refused: {error}"),
         }
-        let asked = platform.shell().status().to_owned();
-        settle(platform, "an answer", |platform| {
-            platform.shell().status() != asked || found(platform)
-        });
+        if completing && !found(platform) {
+            settle(platform, "completion analysis is ready", |_| match servers
+                .analysis_epoch(id, Completion::METHOD)
+            {
+                Ok(_) => true,
+                Err(RequestError::Loading(_)) => false,
+                Err(error) => panic!("completion analysis is unavailable: {error}"),
+            });
+        }
     }
 }
 
@@ -1400,10 +1422,21 @@ pub fn take(_: u8) {}
     };
     let method = TextPoint::new(2, receiver.len() + 1);
     let arg = TextPoint::new(7, argument.len() + 1);
-    // Restart so the first completion runs before the platform processes initialization.
+    request(&mut platform, method, "probe_left");
+    platform
+        .execute(&CommandId::literal(COMMAND_COMPLETE), None)
+        .unwrap();
+    // Restart before the platform can deliver the pending completion reply.
     platform
         .execute(&CommandId::literal(COMMAND_RESTART), None)
         .unwrap();
+    assert_eq!(
+        platform.shell().status(),
+        format!(
+            "Complete: rust-analyzer for {} was restarted",
+            root.display()
+        )
+    );
     let mark = platform.shell().trace().last_seq();
     request(&mut platform, method, "probe_left");
     let loading = RequestError::Loading("rust-analyzer".into()).to_string();
