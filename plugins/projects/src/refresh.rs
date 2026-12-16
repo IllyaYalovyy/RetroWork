@@ -917,8 +917,10 @@ impl State {
 }
 
 impl Session {
-    pub(super) fn publish_model(&mut self, model: Model, cx: &mut CommandContext<'_>) -> bool {
+    pub(super) fn publish_model(&mut self, mut model: Model, cx: &mut CommandContext<'_>) -> bool {
         let current = self.current.as_mut().expect("open project");
+        // Reopening can change the session's name while provider discovery runs.
+        model.project.name.clone_from(&current.project.name);
         let changed = *current.project != model.project;
         if changed {
             for unit in &current.project.units {
@@ -1652,8 +1654,51 @@ pub(super) fn report_failure(session: &mut Session, reason: String, cx: &mut Com
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::WorkspaceDetails;
     use notify::event::{Flag, ModifyKind, RenameMode};
     use retrowork_platform::Platform;
+
+    #[test]
+    fn a_refresh_started_before_reopening_keeps_the_sessions_new_name() {
+        let mut platform = Platform::builder().build();
+        platform
+            .services()
+            .inbox()
+            .try_post(Box::new(|cx| {
+                let original = Project {
+                    root: PathBuf::from("/workspace"),
+                    name: "workspace".into(),
+                    provider: "cargo".into(),
+                    units: Vec::new(),
+                    workspace: None,
+                };
+                let model = Model {
+                    project: Project {
+                        workspace: Some(WorkspaceDetails::default()),
+                        ..original.clone()
+                    },
+                    paths: discovery::ProjectPaths::default(),
+                    facts: serde_json::Value::Null,
+                };
+                let mut session = Session {
+                    current: Some(ProjectSession {
+                        project: Arc::new(Project {
+                            name: "Team Workspace".into(),
+                            ..original
+                        }),
+                        provider: None,
+                    }),
+                    ..Session::default()
+                };
+
+                assert!(session.publish_model(model, cx));
+                let current = session.current.unwrap();
+                assert_eq!(current.project.name, "Team Workspace");
+                assert!(current.project.workspace.is_some());
+            }))
+            .unwrap();
+        assert_eq!(platform.pump(), 1);
+    }
 
     struct CargoSourceTest(PathBuf);
 

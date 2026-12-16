@@ -480,17 +480,15 @@ impl ProjectWorkspace {
             self.remember(&project.root);
         }
         let mut state = self.state.borrow_mut();
-        let existing = std::iter::once(&state.active)
-            .chain(state.others.values())
-            .find(|session| {
-                session
-                    .current
-                    .as_ref()
-                    .is_some_and(|current| current.project.root == project.root)
-            })
+        let existing = state
+            .session_for_root(&project.root)
             .map(|session| session.id);
         if let Some(id) = existing {
             state.activate(id).expect("the existing session was found");
+            let current = state.active.current.as_mut().expect("open project");
+            if current.project.name != project.name {
+                Arc::make_mut(&mut current.project).name = project.name;
+            }
             let gained_configuration =
                 state.active.configured.text.is_none() && configured.text.is_some();
             drop(state);

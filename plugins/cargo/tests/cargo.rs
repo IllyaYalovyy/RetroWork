@@ -406,6 +406,45 @@ fn checkout_open_does_not_write_shared_metadata_and_import_publishes_it() {
 }
 
 #[test]
+fn reopening_a_checkout_applies_its_new_shared_name_and_keeps_its_selection() {
+    use retrowork_projects::config::{CONFIG_PATH, ProjectConfig};
+
+    let (_temp, root) = fixture("dependencies");
+    fs::remove_file(root.join(CONFIG_PATH)).unwrap();
+    let mut platform = opened(&root);
+    let projects = workspace(&platform);
+    assert_eq!(projects.project().unwrap().name, "dependencies");
+    select(&mut platform, "unit:support");
+
+    let (_other_temp, other) = fixture("workspace");
+    open_project(&mut platform, &other);
+    assert_eq!(projects.project().unwrap().root, other);
+
+    let name = "Team Dependencies";
+    ProjectConfig::new(name.into(), "cargo".into(), Vec::new())
+        .create(&root)
+        .unwrap();
+    for _ in 0..2 {
+        open_project(&mut platform, &root);
+        settle(
+            &mut platform,
+            "reopening finishes",
+            Duration::from_secs(60),
+            |_| !projects.is_discovering(),
+        );
+        assert_eq!(platform.shell().status(), "Project is already open");
+        assert_eq!(projects.scope(), Scope::Unit("support".into()));
+        assert_eq!(projects.open_projects().len(), 2);
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(VIEW_TREE))
+        else {
+            panic!("Projects tree is missing");
+        };
+        assert_eq!(tree.selected.as_deref(), Some("p1/unit:support"));
+        assert_eq!(tree.roots[0].label, "Team Dependencies (Cargo)");
+    }
+}
+
+#[test]
 fn absent_path_does_not_run_checkout_tools_during_open_or_configuration_probes() {
     use std::{os::unix::fs::PermissionsExt, process::Command};
 

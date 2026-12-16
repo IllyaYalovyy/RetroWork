@@ -271,7 +271,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: OPEN_CARGO_CHECKOUT,
-        proves: "Open Project cancels cleanly, discovers a fresh Cargo checkout, navigates a workspace member in Projects, honors shared configuration, reselects an open checkout, and offers a retry for a broken manifest while the editor stays usable",
+        proves: "Open Project cancels cleanly, discovers a fresh Cargo checkout, navigates a workspace member in Projects, applies newly shared metadata on reopen while keeping the selected target, and offers a retry for a broken manifest while the editor stays usable",
         run: open_cargo_checkout,
         native_only: true,
     },
@@ -8198,6 +8198,23 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("status.message", "Project is already open")?;
     ui.expect_selected(&target, true)?;
     ui.expect_absent("view.projects.tree.node.p3/project")?;
+
+    let saved_metadata = format!("{WORKSPACE}/fixture-configuration");
+    let saved_config = format!("{saved_metadata}/project.toml");
+    let shared_name = ui
+        .read_file(&saved_config)?
+        .replace("name = \"workspace\"", "name = \"Team Workspace\"");
+    ui.change_file(&saved_config, FileChange::Write(&shared_name))?;
+    ui.change_file(
+        &saved_metadata,
+        FileChange::Rename(&format!("{WORKSPACE}/.retrowork")),
+    )?;
+    request_open_project(ui)?;
+    choose_directory(ui, WORKSPACE)?;
+    expect_label(ui, &project_node("project"), "Team Workspace (Cargo)")?;
+    ui.expect_selected(&target, true)?;
+    ui.expect_absent("view.projects.tree.node.p3/project")?;
+    ui.checkpoint("reopened-with-shared-name")?;
 
     let manifest = ui.read_file(MANIFEST)?;
     ui.change_file(MANIFEST, FileChange::Write("[workspace\n"))?;
