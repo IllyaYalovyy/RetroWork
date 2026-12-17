@@ -3222,12 +3222,12 @@ fn rust_analyzer_assistance(ui: &mut Ui<'_>) -> Outcome {
 /// - lists code actions for `main` with Alt+Enter and from the menu, applies
 ///   one, and undoes it with one Ctrl+Z;
 /// - types half a name, sees that nothing is asked or shown, then lists its
-///   completions with Ctrl+Space and from the menu and inserts one by
-///   clicking it, types `(` right after the inserted name, and undoes
-///   both.
+///   completions with Ctrl+Space, edits the prefix with the list open, and
+///   requests completion from the menu. It inserts a completion by clicking
+///   it, types `(` after the inserted name, and undoes both edits.
 pub fn assist_rust(ui: &mut Ui<'_>) -> Outcome {
     prepare_rust_assistance(ui)?;
-    check_rust_assistance(ui, None)
+    request_rust_assistance(ui)
 }
 
 /// Places the caret on the workspace function whose documentation is requested.
@@ -3248,13 +3248,6 @@ pub fn prepare_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
 
 /// Requests documentation from the keyboard, then exercises the remaining assistance controls.
 pub fn request_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
-    check_rust_assistance(
-        ui,
-        Some("Flaky: the line can still show greeter::gree immediately after Backspace; see #105"),
-    )
-}
-
-fn check_rust_assistance(ui: &mut Ui<'_>, prefix_skip_reason: Option<&str>) -> Outcome {
     let documented = |snapshot: &UiSnapshot| {
         let lines = assistance(snapshot);
         lines.first() == Some(&"Documentation for `greeting`")
@@ -3364,17 +3357,12 @@ fn check_rust_assistance(ui: &mut Ui<'_>, prefix_skip_reason: Option<&str>) -> O
     let complete = Control::new("ctrl-space", "complete", "complete");
     assist_until(ui, &complete, true, greeting_completion)?;
     ui.checkpoint("completions-listed")?;
-    if let Some(reason) = prefix_skip_reason {
-        println!("  SKIP rust-analyzer-assistance editing the open completion prefix ({reason})");
-    } else {
-        ui.type_text("e")?;
-        ui.expect_text_contains("doc.source", "greeter::gree")?;
-        ui.expect_present(SOURCE_CHOICES)?;
-        ui.press("backspace")?;
-        expect_line_without(ui, "greeter::gree")?;
-        ui.expect_text_contains("doc.source", "greeter::gre")?;
-        ui.expect_present(SOURCE_CHOICES)?;
-    }
+    ui.type_text("e")?;
+    expect_greeting_prefix(ui, "gree")?;
+    ui.checkpoint("completion-prefix-extended")?;
+    ui.press("backspace")?;
+    expect_greeting_prefix(ui, "gre")?;
+    ui.checkpoint("completion-prefix-shortened")?;
     ui.press("escape")?;
     ui.expect_absent(SOURCE_CHOICES)?;
     ui.press_repeatedly("left", 3)?;
@@ -3402,6 +3390,23 @@ fn check_rust_assistance(ui: &mut Ui<'_>, prefix_skip_reason: Option<&str>) -> O
     ui.press("end")?;
     ui.expect_text_contains("doc.source", "greeter::gre")?;
     expect_line_without(ui, "greeting")
+}
+
+/// Waits until the editor and the visible completion results agree on the prefix.
+fn expect_greeting_prefix(ui: &mut Ui<'_>, prefix: &str) -> Outcome {
+    let line = format!("    greeter::{prefix}");
+    let status_suffix = format!(" for `{prefix}`");
+    ui.wait_for(
+        &format!("the source and completion list for {prefix:?}"),
+        |snapshot| {
+            snapshot.text("doc.source") == Some(line.as_str())
+                && snapshot
+                    .text("status.message")
+                    .is_some_and(|status| status.ends_with(&status_suffix))
+                && greeting_completion(snapshot)
+        },
+    )
+    .map(drop)
 }
 
 /// A command of the Code menu with its shortcut.

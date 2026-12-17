@@ -410,6 +410,8 @@ pub const SUBJECTS: &[Subject] = &[
             "code-action-applied",
             "typing-asks-nothing",
             "completions-listed",
+            "completion-prefix-extended",
+            "completion-prefix-shortened",
             "completion-over-selection",
             "completion-applied",
             "final",
@@ -952,8 +954,8 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: "command-palette",
-    checkpoints: &["reopened-by-shortcut", "after"],
+    scenario: "rust-analyzer-assistance",
+    checkpoints: &["completion-prefix-extended", "completion-prefix-shortened"],
     pickers: false,
 }];
 
