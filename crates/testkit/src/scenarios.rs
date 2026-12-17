@@ -65,8 +65,8 @@ pub use git_sync::{
 pub use shortcuts::{DROPPED_SHORTCUT, KEYBOARD_SHORTCUTS, open_by_shortcut};
 pub use terminal::*;
 pub use verification::{
-    DROPPED_STATUS_RETRY, DROPPED_STATUS_RETRY_SKIP, RUST_STATUS, RUST_STATUS_NATIVE_SKIP,
-    finish_status, prepare_status_retry, retry_status_check, seed_verification,
+    DROPPED_STATUS_RETRY, RUST_STATUS, RUST_STATUS_NATIVE_SKIP, finish_status,
+    prepare_status_retry, retry_status_check, seed_verification,
 };
 
 /// One user workflow.

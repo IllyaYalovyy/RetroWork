@@ -3706,6 +3706,57 @@ fn close_commands_are_disabled_in_an_empty_workbench(cx: &mut TestAppContext) {
     scenarios::commands_without_output_or_source(&mut ui).unwrap();
 }
 
+/// A turning spinner asks for frames forever, so a native test would never
+/// see the screen catch up with the frame it compares. Automation stills it.
+#[gpui::test]
+fn automation_draws_a_spinning_status_still(cx: &mut TestAppContext) {
+    struct Spinning;
+    impl Module for Spinning {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.spinning", "Spinning", semver::Version::new(1, 0, 0))
+        }
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.status_indicator(Some("test.spinning"), None, |_| {
+                let mut label = retrowork_platform::StatusLabel::new("Waiting");
+                label.spinning = true;
+                Some(label)
+            });
+            Ok(())
+        }
+    }
+    let platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(Spinning)
+        .build();
+    let mut driver = Headless::launch(cx, platform);
+    // Counts the frames that one fresh draw asks for.
+    let frames_requested = |driver: &mut Headless| {
+        driver.cx.run_until_parked();
+        driver
+            .cx
+            .update_window(driver.window, |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx)
+            })
+            .unwrap()
+    };
+    assert!(frames_requested(&mut driver) > 0);
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("automation.sock");
+    let (window, workbench) = (driver.window, driver.workbench.clone());
+    driver
+        .cx
+        .update(|cx| retrowork_workbench::automation::serve(&socket, window, workbench, cx))
+        .unwrap();
+    assert_eq!(frames_requested(&mut driver), 0);
+    Ui::new(&mut driver)
+        .expect_text("test.spinning", "Waiting")
+        .unwrap();
+}
+
 #[gpui::test]
 fn palette_shortcut_reopens_after_escape_before_the_next_frame_callback(cx: &mut TestAppContext) {
     const QUERY: &str = scenarios::PALETTE_QUERY;

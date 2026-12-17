@@ -954,8 +954,8 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::SOURCE_TESTS,
-    checkpoints: &["unit-failure-opened", "after"],
+    scenario: crate::scenarios::RUST_STATUS,
+    checkpoints: &["after"],
     pickers: false,
 }];
 
@@ -1279,7 +1279,7 @@ fn collect_scenario(
     }
 }
 
-/// Requires a detected fault and the three files captured after it for enabled controls.
+/// Requires a detected fault and the three files captured after it.
 fn collect_control(
     e2e: &Path,
     control_name: &str,
@@ -1288,12 +1288,6 @@ fn collect_control(
     files: &mut Vec<Export>,
     problems: &mut Vec<String>,
 ) {
-    if control.is_none()
-        && control_name == crate::scenarios::DROPPED_STATUS_RETRY
-        && crate::scenarios::DROPPED_STATUS_RETRY_SKIP.is_some()
-    {
-        return;
-    }
     if control.and_then(|entry| entry["detected"].as_bool()) != Some(true) {
         problems.push(format!("the report does not show {control_name} detected"));
     }
@@ -2446,7 +2440,7 @@ mod tests {
     }
 
     #[test]
-    fn the_skipped_native_status_workflow_and_control_need_no_evidence() {
+    fn the_skipped_native_status_workflow_still_requires_its_control() {
         let directory = tempfile::tempdir().unwrap();
         let mut files = Vec::new();
         let mut problems = Vec::new();
@@ -2459,7 +2453,13 @@ mod tests {
             &mut problems,
         );
         assert!(files.is_empty());
-        assert!(problems.is_empty(), "{problems:?}");
+        let control = crate::scenarios::DROPPED_STATUS_RETRY;
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(
+            problems[0],
+            format!("the report does not show {control} detected")
+        );
+        assert!(problems[1].ends_with(&format!("{control}/NN-after.png")));
         assert!(check_focused(directory.path(), &report, crate::scenarios::RUST_STATUS).is_err());
     }
 

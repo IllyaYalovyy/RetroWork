@@ -3463,12 +3463,6 @@ fn run_negative_controls(
         ),
     ] {
         if wanted(control.scenario) {
-            if name == scenarios::DROPPED_STATUS_RETRY
-                && let Some(reason) = scenarios::DROPPED_STATUS_RETRY_SKIP
-            {
-                println!("  SKIP negative control {name} ({reason})");
-                continue;
-            }
             reports.push(source_control(
                 server, setup, artifacts, control, name, fault,
             ));
