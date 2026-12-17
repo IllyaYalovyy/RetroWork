@@ -954,12 +954,8 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::EVERYDAY_RUST,
-    checkpoints: &[
-        "diagnostic-dismissed",
-        "tool-failure-output",
-        "cargo-retried",
-    ],
+    scenario: crate::scenarios::RUST_STATUS,
+    checkpoints: &["discovering", "unchecked", "indexing-and-building"],
     pickers: false,
 }];
 
@@ -1123,20 +1119,15 @@ fn collect_subject(
     files: &mut Vec<Export>,
     problems: &mut Vec<String>,
 ) {
-    let skipped = subject.scenario == crate::scenarios::RUST_STATUS
-        && crate::scenarios::RUST_STATUS_NATIVE_SKIP.is_some()
-        && named(&report["scenarios"], subject.scenario).is_none();
-    if !skipped {
-        collect_scenario(
-            report,
-            e2e,
-            subject.scenario,
-            subject.checkpoints,
-            subject.prefix,
-            files,
-            problems,
-        );
-    }
+    collect_scenario(
+        report,
+        e2e,
+        subject.scenario,
+        subject.checkpoints,
+        subject.prefix,
+        files,
+        problems,
+    );
     collect_control(
         e2e,
         subject.control,
@@ -2428,30 +2419,6 @@ mod tests {
         let directory = bundle();
         fs::remove_file(directory.path().join("e2e/report.json")).unwrap();
         assert!(check(&directory).unwrap_err()[0].contains("report.json"));
-    }
-
-    #[test]
-    fn the_skipped_native_status_workflow_still_requires_its_control() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut files = Vec::new();
-        let mut problems = Vec::new();
-        let report = serde_json::json!({ "scenarios": [], "negative_controls": [] });
-        collect_subject(
-            &report,
-            directory.path(),
-            subject(crate::scenarios::RUST_STATUS),
-            &mut files,
-            &mut problems,
-        );
-        assert!(files.is_empty());
-        let control = crate::scenarios::DROPPED_STATUS_RETRY;
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert_eq!(
-            problems[0],
-            format!("the report does not show {control} detected")
-        );
-        assert!(problems[1].ends_with(&format!("{control}/NN-after.png")));
-        assert!(check_focused(directory.path(), &report, crate::scenarios::RUST_STATUS).is_err());
     }
 
     #[test]

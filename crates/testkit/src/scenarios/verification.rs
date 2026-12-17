@@ -13,9 +13,6 @@ use crate::{
 
 /// Exercises workspace discovery, Rust analysis, and Cargo verification from the status bar.
 pub const RUST_STATUS: &str = "rust-and-cargo-status";
-/// The skip reason for native suite runs of the status workflow.
-pub const RUST_STATUS_NATIVE_SKIP: Option<&str> =
-    Some("Flaky: the unchecked screenshot can fail to match its semantic frame; see #110");
 /// Drops the click that retries a failed Cargo check in the second workspace.
 pub const DROPPED_STATUS_RETRY: &str = "dropped-cargo-status-retry";
 const WORKSPACE: &str = "status.workspace";
