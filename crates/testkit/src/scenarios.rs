@@ -49,10 +49,9 @@ pub use dependency_changes::{
 };
 use everyday::everyday_rust;
 pub use everyday::{
-    EVERYDAY_CARGO_RETRY_SKIP, EVERYDAY_MODULE, apply_everyday_rename, build_and_debug_everyday,
-    everyday_analyzer_issue, expect_everyday_analyzer_ready, expect_everyday_rename_unapplied,
-    open_everyday_main, prepare_everyday_rename, recover_everyday_analyzer,
-    recover_everyday_manifest, search_everyday,
+    EVERYDAY_MODULE, apply_everyday_rename, build_and_debug_everyday, everyday_analyzer_issue,
+    expect_everyday_analyzer_ready, expect_everyday_rename_unapplied, open_everyday_main,
+    prepare_everyday_rename, recover_everyday_analyzer, recover_everyday_manifest, search_everyday,
 };
 pub use git::{
     DROPPED_GIT_CHANGES, DROPPED_GIT_COMMIT, DROPPED_GIT_REVIEW, GIT_REVIEW, click_git_commit,

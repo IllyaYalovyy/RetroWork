@@ -4,9 +4,6 @@ use super::*;
 
 /// Source created, tested and restored by the native workflow.
 pub const EVERYDAY_MODULE: &str = "fixtures/workspace/app/src/workflow.rs";
-/// The skip reason for the Cargo tool failure and retry case.
-pub const EVERYDAY_CARGO_RETRY_SKIP: Option<&str> =
-    Some("Flaky: the Check Now click can hit Enable checks on save; see #109");
 use EVERYDAY_MODULE as MODULE;
 const DEFINITION: &str = "fixtures/workspace/greeter/src/expectation.rs";
 const MAIN: &str = "fixtures/workspace/app/src/main.rs";
@@ -23,6 +20,7 @@ const TEST_FILTER: &str = "-- workflow::edited_greeting --exact";
 const CARGO_STATUS: &str = "status.cargo";
 const BUILD_COMMAND: &str = "cargo build -p app --bin app";
 const CHECK_COMMAND: &str = "cargo check -p app --bin app";
+const CHECK_ITEM: &str = "menu.run.cargo.check";
 
 pub(super) fn everyday_rust(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(PROJECTS_TAB, true)?;
@@ -37,11 +35,7 @@ pub(super) fn everyday_rust(ui: &mut Ui<'_>) -> Outcome {
     open_workspace(ui)?;
     let main = navigate_from_projects(ui)?;
     inspect_build_error(ui, &main)?;
-    if let Some(reason) = EVERYDAY_CARGO_RETRY_SKIP {
-        println!("  SKIP everyday-rust-edit-and-test Cargo retry ({reason})");
-    } else {
-        retry_failed_check(ui)?;
-    }
+    retry_failed_check(ui)?;
     ui.click(&format!("{main}.close"))?;
     create_module(ui)?;
     complete_type(ui)?;
@@ -214,12 +208,16 @@ fn retry_failed_check(ui: &mut Ui<'_>) -> Outcome {
         )),
     )?;
     let failure = (|| {
+        // Status bar items shift whenever a label to their left changes width,
+        // so a status bar click can land on a neighbour. The menu does not move.
+        ui.click("menu.run")?;
         let mark = ui.trace_mark()?;
-        ui.click("status.check-now")?;
+        ui.click(CHECK_ITEM)?;
         expect_task(ui, "Check bin app: failed (exit code 101)")?;
         ui.expect_trace(
             mark,
             &[
+                ("ui.activate", CHECK_ITEM),
                 ("task.started", CHECK_COMMAND),
                 ("task.finished", "Check bin app: failed"),
             ],

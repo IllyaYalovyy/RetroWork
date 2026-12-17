@@ -954,8 +954,12 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::RUST_STATUS,
-    checkpoints: &["after"],
+    scenario: crate::scenarios::EVERYDAY_RUST,
+    checkpoints: &[
+        "diagnostic-dismissed",
+        "tool-failure-output",
+        "cargo-retried",
+    ],
     pickers: false,
 }];
 
@@ -1223,28 +1227,15 @@ fn collect_scenario(
     if checkpoints.is_empty() && !evidence.iter().any(|file| checkpoint(file).is_some()) {
         problems.push(format!("the report names no checkpoints of {name}"));
     }
-    let skip_cargo_retry = name == crate::scenarios::EVERYDAY_RUST
-        && crate::scenarios::EVERYDAY_CARGO_RETRY_SKIP.is_some();
     for wanted in checkpoints {
         let listed = evidence
             .iter()
             .any(|name| checkpoint(name).is_some_and(|(_, checkpoint)| checkpoint == *wanted));
-        if listed
-            || (skip_cargo_retry
-                && matches!(
-                    *wanted,
-                    "tool-failure-output"
-                        | "tool-failure-problems"
-                        | "cargo-tool-failed"
-                        | "cargo-retry-offered"
-                        | "cargo-retried"
-                ))
-        {
-            continue;
+        if !listed {
+            problems.push(format!(
+                "the report names no `{wanted}` checkpoint of {name}"
+            ));
         }
-        problems.push(format!(
-            "the report names no `{wanted}` checkpoint of {name}"
-        ));
     }
     if name == crate::scenarios::EXTERNAL_TERMINAL {
         let screen = "terminal-screen.txt";
@@ -2464,7 +2455,7 @@ mod tests {
     }
 
     #[test]
-    fn everyday_evidence_still_requires_checkpoints_outside_the_skipped_retry() {
+    fn everyday_evidence_requires_the_cargo_retry_checkpoints() {
         let directory = tempfile::tempdir().unwrap();
         let name = crate::scenarios::EVERYDAY_RUST;
         let report = serde_json::json!({ "scenarios": [{ "name": name, "status": "passed" }] });
@@ -2480,9 +2471,8 @@ mod tests {
         );
         assert_eq!(
             problems,
-            [format!(
-                "the report names no `diagnostic-dismissed` checkpoint of {name}"
-            )]
+            ["cargo-retried", "diagnostic-dismissed"]
+                .map(|wanted| format!("the report names no `{wanted}` checkpoint of {name}"))
         );
     }
 
