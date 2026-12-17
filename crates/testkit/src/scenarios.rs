@@ -5880,6 +5880,7 @@ const SOURCE_TEST_ACTION: &str = "doc.gutter-action.2";
 const SIBLING_TEST_ACTION: &str = "doc.gutter-action.7";
 const RUN_GUTTER_TEST: &str = "context.gutter.rust-test.run";
 const DEBUG_GUTTER_TEST: &str = "context.gutter.rust-test.debug";
+const POINTED_TEST_FILTER: &str = "-- same_case --exact";
 const UNIT_SOURCE_TARGET: &str = "target:source-tests:lib:source_tests";
 const INTEGRATION_SOURCE_TARGET: &str = "target:source-tests:test:probe";
 
@@ -5915,24 +5916,18 @@ fn unit_test_gutter_bounds(frame: &UiSnapshot) -> Option<[Rect; 2]> {
     ])
 }
 
-/// Runs the test whose gutter menu is open and checks its identity in Cargo's invocation.
-fn run_pointed_unit_test(ui: &mut Ui<'_>) -> Outcome {
+/// Runs the test whose gutter menu is open and returns the trace mark before the click.
+fn run_gutter_test(ui: &mut Ui<'_>) -> Outcome<u64> {
     let mark = ui.trace_mark()?;
     ui.click(RUN_GUTTER_TEST)?;
     ui.allowing(CARGO_PATIENCE, |ui| {
         ui.expect_trace(mark, &[("task.finished", "")])
     })?;
-    ui.expect_trace_count(mark, "task.started", "-- same_case --exact", 1)?;
-    ui.expect_trace_count(mark, "task.started", "", 1)?;
-    expect_label(
-        ui,
-        TEST_RUN,
-        "Test lib source_tests · same_case: failed (exit code 101); 0 passed, 1 failed",
-    )
+    Ok(mark)
 }
 
-/// Sends a gutter click to the sibling test and returns the assertion that
-/// rejected the resulting Cargo invocation.
+/// Sends a gutter click to the sibling test and reports the mismatch once the
+/// trace shows the sibling ran and the intended test did not.
 pub fn detect_wrong_source_test(driver: &mut dyn UiDriver) -> Outcome<String> {
     let frame = prepare_source_tests(&mut Ui::new(driver))?;
     let [(x, y), (sibling_x, sibling_y)] = unit_test_gutter_bounds(&frame)
@@ -5947,20 +5942,10 @@ pub fn detect_wrong_source_test(driver: &mut dyn UiDriver) -> Outcome<String> {
 
     let mut ui = Ui::new(driver);
     ui.expect_trace(frame.trace_seq, &[("ui.activate", SIBLING_TEST_ACTION)])?;
-    let verdict = run_pointed_unit_test(&mut ui);
-    ui.expect_trace(
-        frame.trace_seq,
-        &[("task.started", "-- same_case_extra --exact")],
-    )?;
-    match verdict {
-        Err(error)
-            if error == "expected 1 `task.started -- same_case --exact` trace events, found 0" =>
-        {
-            Ok(error)
-        }
-        Err(error) => Err(error),
-        Ok(()) => Err("the scenario accepted a different test".into()),
-    }
+    let mark = run_gutter_test(&mut ui)?;
+    ui.expect_trace(mark, &[("task.started", "-- same_case_extra --exact")])?;
+    ui.expect_trace_count(mark, "task.started", POINTED_TEST_FILTER, 0)?;
+    Ok("Run Test launched the sibling `same_case_extra` while `same_case` was expected".into())
 }
 
 /// Exercises source test launch, error navigation, save and rerun, and Cargo configuration.
@@ -5973,7 +5958,14 @@ pub fn exercise_source_tests(ui: &mut Ui<'_>) -> Outcome {
     expect_label(ui, DEBUG_GUTTER_TEST, "Debug Test")?;
     ui.expect_text_contains("doc.position", "Ln 8, Col 6")?;
     ui.checkpoint("test-gutter-menu")?;
-    run_pointed_unit_test(ui)?;
+    let mark = run_gutter_test(ui)?;
+    ui.expect_trace_count(mark, "task.started", POINTED_TEST_FILTER, 1)?;
+    ui.expect_trace_count(mark, "task.started", "", 1)?;
+    expect_label(
+        ui,
+        TEST_RUN,
+        "Test lib source_tests · same_case: failed (exit code 101); 0 passed, 1 failed",
+    )?;
     let failure = test_item(ui, "FAILED  same_case  src/lib.rs:3:5")?;
     ui.click(PROJECTS_TAB)?;
     ui.double_click(&project_node(INTEGRATION_SOURCE_TARGET))?;
