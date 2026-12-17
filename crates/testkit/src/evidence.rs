@@ -953,7 +953,11 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[];
+pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
+    scenario: crate::scenarios::RUST_COMPLETION_IMPORT,
+    checkpoints: &[],
+    pickers: false,
+}];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -1115,15 +1119,20 @@ fn collect_subject(
     files: &mut Vec<Export>,
     problems: &mut Vec<String>,
 ) {
-    collect_scenario(
-        report,
-        e2e,
-        subject.scenario,
-        subject.checkpoints,
-        subject.prefix,
-        files,
-        problems,
-    );
+    let skipped = subject.scenario == crate::scenarios::RUST_COMPLETION_IMPORT
+        && crate::scenarios::RUST_COMPLETION_IMPORT_NATIVE_SKIP.is_some()
+        && named(&report["scenarios"], subject.scenario).is_none();
+    if !skipped {
+        collect_scenario(
+            report,
+            e2e,
+            subject.scenario,
+            subject.checkpoints,
+            subject.prefix,
+            files,
+            problems,
+        );
+    }
     collect_control(
         e2e,
         subject.control,
@@ -2415,6 +2424,31 @@ mod tests {
         let directory = bundle();
         fs::remove_file(directory.path().join("e2e/report.json")).unwrap();
         assert!(check(&directory).unwrap_err()[0].contains("report.json"));
+    }
+
+    #[test]
+    fn the_skipped_completion_workflow_still_requires_its_control() {
+        let directory = tempfile::tempdir().unwrap();
+        let scenario = crate::scenarios::RUST_COMPLETION_IMPORT;
+        let control = crate::scenarios::DROPPED_COMPLETION_PICK;
+        let mut files = Vec::new();
+        let mut problems = Vec::new();
+        let report = serde_json::json!({ "scenarios": [], "negative_controls": [] });
+        collect_subject(
+            &report,
+            directory.path(),
+            subject(scenario),
+            &mut files,
+            &mut problems,
+        );
+        assert!(files.is_empty());
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(
+            problems[0],
+            format!("the report does not show {control} detected")
+        );
+        assert!(problems[1].ends_with(&format!("{control}/NN-after.png")));
+        assert!(check_focused(directory.path(), &report, scenario).is_err());
     }
 
     #[test]

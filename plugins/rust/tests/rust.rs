@@ -5657,7 +5657,6 @@ fn target_badges_follow_module_ownership_through_collapse() {
 }
 
 #[test]
-#[ignore = "Flaky: the renamed module intermittently loses its inside child after opening the implementation; see #115"]
 fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
     const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
     const BIN: &str = "p1/source-trees/target:module-tree:bin:module-tree";
@@ -5707,6 +5706,7 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
     );
 
     let renamed = format!("{LIB}/mod/renamed:1");
+    let inside = format!("{renamed}/inside:1");
     let nested = format!("{LIB}/mod/nested:1");
     let optional = format!("{LIB}/mod/optional:1");
     let disabled = format!("{LIB}/mod/disabled_file:1");
@@ -5715,7 +5715,7 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         &mut platform,
         "both unopened targets have module trees",
         |p| {
-            has(p, &format!("{renamed}/inside:1"), "inside")
+            has(p, &inside, "inside")
                 && has(p, &format!("{nested}/deeper:1"), "deeper")
                 && has(p, &format!("{BIN}/mod/executable:1"), "executable")
         },
@@ -5794,11 +5794,7 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
     let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
         panic!("expected Projects tree");
     };
-    assert!(
-        tree.visible()
-            .iter()
-            .any(|(_, node)| node.id == format!("{renamed}/inside:1"))
-    );
+    assert!(tree.visible().iter().any(|(_, node)| node.id == inside));
     platform
         .execute(&CommandId::literal("projects.open-declaration"), None)
         .unwrap();
@@ -5839,7 +5835,12 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         },
     );
 
-    assert!(has(&platform, &format!("{renamed}/inside:1"), "inside"));
+    // Opening the editor can refresh analysis after the source jump is ready.
+    settle(
+        &mut platform,
+        "the module tree shows the implementation's child after opening it",
+        |p| has(p, &inside, "inside"),
+    );
 
     platform
         .view_event(&target, ViewEvent::TreeActivate(disabled.clone()))
