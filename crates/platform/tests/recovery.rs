@@ -224,6 +224,16 @@ fn flush(platform: &Platform) {
         .unwrap();
 }
 
+/// Like `flush`, for snapshots of tens of MiB: unoptimized and
+/// coverage-instrumented builds take seconds to escape, hash and write them.
+fn flush_large(platform: &Platform) {
+    platform
+        .persistence()
+        .unwrap()
+        .flush(Duration::from_secs(120))
+        .unwrap();
+}
+
 fn session(platform: &Platform, index: usize) -> DocumentSession {
     platform.shell().documents()[index]
         .provider
@@ -645,9 +655,7 @@ fn control_characters_that_json_escapes_sixfold_survive_a_restart() {
             let document = open(&mut platform, resource);
             edit(&mut platform, document, text);
         }
-        // Escaping and writing 72 MiB is slow in unoptimized test builds.
-        let persistence = platform.persistence().unwrap();
-        persistence.flush(Duration::from_secs(120)).unwrap();
+        flush_large(&platform);
         terminate(platform);
     }
     let [file] = &fixture.files()[..] else {
@@ -930,11 +938,7 @@ fn two_interrupted_sessions_over_the_limit_together_stay_recoverable() {
         let mut platform = fixture.platform();
         let document = open(&mut platform, &resource);
         edit(&mut platform, document, text);
-        platform
-            .persistence()
-            .unwrap()
-            .flush(Duration::from_secs(60))
-            .unwrap();
+        flush_large(&platform);
         terminate(platform);
     }
     let mut expected = vec![
@@ -1437,7 +1441,7 @@ fn commit_two_edits_with_an_omitted_draft(platform: &mut Platform, root: &Path, 
     let document = open(platform, unrelated.to_str().unwrap());
     let text = "x".repeat(retrowork_platform::recovery::MAX_RECOVERY_BYTES - 1024);
     edit(platform, document, &text);
-    flush(platform);
+    flush_large(platform);
     open(platform, open_path.to_str().unwrap());
     let first = "first refactor ".repeat(128);
     let second = "second refactor ".repeat(128);
@@ -1452,7 +1456,8 @@ fn commit_two_edits_with_an_omitted_draft(platform: &mut Platform, root: &Path, 
     let mut edit = edit;
     edit.apply(platform.shell_mut()).unwrap();
     platform.flush_requests().unwrap();
-    flush(platform);
+    // Any newer snapshot still holds the unrelated draft of nearly the whole limit.
+    flush_large(platform);
     let journals = fs::read_dir(root.join("state"))
         .unwrap()
         .filter(|entry| {
