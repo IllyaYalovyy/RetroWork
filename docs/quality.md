@@ -15,7 +15,7 @@ its step with an installation hint.
 | Tests | `cargo test --workspace` | any unit, contract, process-plugin, headless GPUI or source-rule test fails |
 | UI prerequisites | `scripts/prereqs.sh ui` | no Xwayland/Wayland session or X display, or no Vulkan driver |
 | Native E2E | `retrowork-e2e` | a scenario fails, a negative control is not detected, or a contributed control is not exercised |
-| Line coverage | `scripts/coverage.sh` | cargo-llvm-cov is missing, or line coverage is below 90% |
+| Line coverage | `scripts/test-coverage.sh` and `scripts/coverage.sh` | A gate control fails, cargo-llvm-cov is missing, or aggregate line coverage is below 90% in either measured scope |
 | Performance (manual, suspended) | `retrowork-perf` (release) | a metric is over budget, unmeasured or unbudgeted, or the slow-plugin control is not rejected |
 
 `bash scripts/check.sh --fast` stops after the tests; it is not a substitute for the full
@@ -51,21 +51,27 @@ reviewed by hand.
 
 ## Line coverage
 
-Scope: `retrowork-platform`, `retrowork-editor`, `retrowork-projects`,
-`retrowork-cargo`, `retrowork-ninja`, `retrowork-logs` and `retrowork-log-stats`,
-measured by their own unit and
-integration tests with cargo-llvm-cov. The Cargo tests run real `cargo` on
-fixture copies with the coverage tool's variables removed, so fixture builds
-are not instrumented. This is **not** whole-application coverage: the
-workbench, demo and test kit are not included; the UI suites and control
-coverage cover them instead.
+The local check requires at least 90% aggregate line coverage in each scope.
 
-Floor: 90% of lines. The current measured result is recorded in
-[status](status.md) and `target/coverage/summary.txt`.
-The floor is set in `scripts/coverage.sh` and changed only by hand. Use the
-per-file report (`target/coverage/summary.txt`) to find untested critical
-branches; a higher percentage achieved with assertion-free tests is not an
-improvement.
+- All ten measured packages are `retrowork-platform`, `retrowork-editor`,
+  `retrowork-logs`, `retrowork-log-stats`, `retrowork-projects`,
+  `retrowork-file-finder`, `retrowork-cargo`, `retrowork-ninja`,
+  `retrowork-language-server` and `retrowork-rust`.
+- The required five packages are `retrowork-platform`, `retrowork-projects`,
+  `retrowork-cargo`, `retrowork-logs` and `retrowork-log-stats`.
+
+Each percentage is the sum of covered lines divided by the sum of measured
+lines in that scope. A scope at exactly 90% meets its floor. The gate tests
+both independent failures and the exact boundary with controlled inputs.
+
+Cargo-llvm-cov runs the ten packages' unit and integration tests once. The
+Cargo tests run real `cargo` on fixture copies with coverage instrumentation
+disabled for fixture builds. The workbench, demo and test kit are outside both
+line-coverage scopes and have separate UI and control checks.
+
+`target/coverage/summary.txt` records both percentages, line counts, package
+lists and the per-file report. `target/coverage/lcov.info` records individual
+line hits.
 
 ## Performance
 

@@ -118,7 +118,8 @@ focused_native focused-session-positive-only session-restore-across-restart rest
 step "Native end-to-end tests: real executable, real window, XTEST input"
 cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --artifacts "$PWD/target/e2e"
 
-step "Line coverage (platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs, log-stats; at least 90%)"
+step "Line coverage (at least 90% across platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs and log-stats, and at least 90% across platform, projects, cargo, logs and log-stats)"
+bash scripts/test-coverage.sh
 bash scripts/coverage.sh
 
 step "Evidence: required files present; those under review copied to \$KTASK_ARTIFACT_DIR when set, within budget"

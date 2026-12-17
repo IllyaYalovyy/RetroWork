@@ -1089,6 +1089,132 @@ fn workspace_dependencies_build_scripts_and_target_actions_work_together() {
 }
 
 #[test]
+fn dependency_commands_require_consent_and_reload_the_edited_manifest() {
+    let (_keep, root) = fixture("dependencies");
+    let manifest = root.join("app/Cargo.toml");
+    let initial = fs::read_to_string(&manifest).unwrap();
+    let workspace_manifest = fs::read(root.join("Cargo.toml")).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(CargoModule)
+        .build();
+    open_project(&mut platform, &root);
+    let remove = CommandId::literal("cargo.remove-dependency");
+    assert!(platform.execute(&remove, None).is_err());
+    select(&mut platform, "package:workspace-app/dependencies");
+
+    let dialog = ViewId::literal("cargo.dependencies");
+    let submit = |platform: &mut Platform, action: &str, text: &str| {
+        platform.view_event(
+            &ViewTarget::View(dialog.clone()),
+            ViewEvent::InputAction {
+                action: action.into(),
+                text: text.into(),
+            },
+        )
+    };
+    let mark = platform.shell().trace().last_seq();
+    platform
+        .execute(&CommandId::literal("cargo.add-dependency"), None)
+        .unwrap();
+    assert!(submit(&mut platform, "continue", "support@").is_err());
+    submit(&mut platform, "continue", "support@1").unwrap();
+    assert!(matches!(
+        platform.view_content(&dialog),
+        Some(ViewContent::InputForm(_, form)) if form.placeholder == "Features (optional)"
+    ));
+    submit(&mut platform, "build", "extra").unwrap();
+    let add = launch_question(&mut platform);
+    assert!(
+        add.question()
+            .detail
+            .contains("--build --features=extra -- support@1")
+    );
+    platform.answer_confirmation(&add, false);
+
+    let open_manifest = source_session(&mut platform, &manifest);
+    let edited = format!("# keep this comment\n{initial}");
+    open_manifest.edit(edited.as_str().into());
+    platform
+        .execute(&CommandId::literal("cargo.update-dependencies"), None)
+        .unwrap();
+    let error = submit(&mut platform, "preview", "").unwrap_err();
+    assert!(error.to_string().contains("Save or discard the edits"));
+    assert!(matches!(
+        platform.view_content(&dialog),
+        Some(ViewContent::InputForm(lines, _)) if lines.iter().any(|line| line.text.contains("Save or discard"))
+    ));
+    assert!(platform.shell_mut().take_confirmation().is_none());
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), initial);
+    platform
+        .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
+        .unwrap();
+    settle(
+        &mut platform,
+        "manifest saves",
+        Duration::from_secs(10),
+        |_| !open_manifest.status().dirty && !open_manifest.status().saving,
+    );
+
+    platform.execute(&remove, None).unwrap();
+    submit(&mut platform, "dev", "support").unwrap();
+    let preview = launch_question(&mut platform);
+    assert_eq!(preview.question().kind, "dependency-command");
+    assert!(
+        preview
+            .question()
+            .detail
+            .contains("remove --color never --manifest-path Cargo.toml --dev -- support")
+    );
+    assert!(
+        platform
+            .shell()
+            .trace()
+            .since(mark)
+            .iter()
+            .all(|event| event.kind != "task.started")
+    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), edited);
+
+    let mark = platform.shell().trace().last_seq();
+    platform.answer_confirmation(&preview, true);
+    settle(
+        &mut platform,
+        "dependency removal refreshes the project",
+        Duration::from_secs(60),
+        |platform| {
+            let events = platform.shell().trace().since(mark);
+            let Some((index, event)) = events
+                .iter()
+                .enumerate()
+                .find(|(_, event)| event.kind == "task.finished")
+            else {
+                return false;
+            };
+            assert!(
+                event
+                    .detail
+                    .contains("Remove Dependency workspace-app: succeeded"),
+                "{}",
+                event.detail
+            );
+            events[index + 1..]
+                .iter()
+                .any(|event| event.kind == "project.refreshed")
+        },
+    );
+    let updated = fs::read_to_string(&manifest).unwrap();
+    assert!(updated.starts_with("# keep this comment\n"));
+    assert_eq!(updated.matches("support =").count(), 2);
+    assert_eq!(
+        fs::read(root.join("Cargo.toml")).unwrap(),
+        workspace_manifest
+    );
+    assert!(!open_manifest.edits_protected());
+}
+
+#[test]
 fn dependency_reload_keeps_workspace_targets_and_recovers_the_offline_graph() {
     let (_keep, root) = fixture("dependencies");
     let library = root.join("vendor/src/lib.rs");

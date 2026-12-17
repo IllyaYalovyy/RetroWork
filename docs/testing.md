@@ -523,7 +523,9 @@ budget.
 
 The full gate runs the unit and integration tests for platform, editor, Projects,
 file finder, Cargo, Ninja, language server, Rust, logs and log-stats under
-coverage once. The threshold is 90% of lines across those ten packages.
+coverage once. Aggregate line coverage must reach 90% across those ten
+packages and independently reach 90% across platform, Projects, Cargo, logs
+and log-stats.
 Stable rustdoc runs their doctests separately. The remaining workspace packages
 run normally, including the headless UI suite.
 

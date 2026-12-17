@@ -367,9 +367,9 @@ credential services. GitHub must not be required for local Git or change review.
   project closure during background work. Never silently report incomplete work as complete.
 - Local acceptance requires formatting, strict Clippy, rustdoc, unit/integration,
   headless/native UI tests, measured coverage and manual code-clarity review.
-  The current 90% line-coverage gate measures platform, Projects, Cargo, Ninja,
-  logs and log-stats; extend measured scope as production plugins arrive. Do not
-  describe this as whole-application coverage.
+  The line-coverage gate requires 90% across the ten measured packages and a
+  separate 90% across platform, Projects, Cargo, logs and log-stats. See
+  [line coverage](quality.md#line-coverage) for the full scope.
 - Performance tests remain suspended until exclusive host access is available.
   Preserve existing budgets. Later require repeatable optimized-build checks of
   startup, memory, indexing, large views, input latency and plugin overhead, with

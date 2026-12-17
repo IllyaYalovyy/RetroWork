@@ -9,16 +9,15 @@
 # The scripted language server used by the language-server tests is a test
 # program and is left out, as is the third-party rust-analyzer dependency.
 #
-# Fails when cargo-llvm-cov is missing or coverage is below the floor.
+# Enforces the floor across all measured packages and across the required subset.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# Required minimum, in percent of lines. Change it only by hand, with the
-# measurement that justifies the new value.
 readonly threshold=90
 
 covered=(retrowork-{platform,editor,logs,log-stats,projects,file-finder,cargo,ninja,language-server,rust})
+required=(retrowork-{platform,projects,cargo,logs,log-stats})
 if [[ ${1:-} == --list-packages ]]; then
     printf '%s\n' "${covered[@]}"
     exit 0
@@ -39,6 +38,53 @@ readonly excluded='plugins/language-server/fake-server/|vendor/ra_ap_hir_def/'
 mkdir -p target/coverage
 cargo llvm-cov --locked "${packages[@]}" --ignore-filename-regex "$excluded" \
     --lcov --output-path target/coverage/lcov.info
-cargo llvm-cov report --summary-only "${packages[@]}" --ignore-filename-regex "$excluded" \
-    --fail-under-lines "$threshold" | tee target/coverage/summary.txt
-echo "line coverage of platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs and log-stats: at least ${threshold}% (details: target/coverage/lcov.info)"
+
+(
+    status=0
+    # Both scopes use the source records already filtered by cargo-llvm-cov.
+    LC_ALL=C awk -v root="$(pwd -P)/" -v threshold="$threshold" \
+        -v covered="${covered[*]}" -v required="${required[*]}" '
+        BEGIN {
+            split(required, packages, " ")
+            for (i in packages) {
+                name = substr(packages[i], length("retrowork-") + 1)
+                parent = name == "platform" ? "crates/" : "plugins/"
+                required_dirs[parent name] = 1
+            }
+        }
+        /^SF:/ {
+            path = substr($0, 4)
+            if (index(path, root) == 1)
+                path = substr(path, length(root) + 1)
+            split(path, parts, "/")
+            in_required = (parts[1] "/" parts[2]) in required_dirs
+        }
+        /^LF:/ {
+            total += substr($0, 4)
+            if (in_required) required_total += substr($0, 4)
+        }
+        /^LH:/ {
+            hit += substr($0, 4)
+            if (in_required) required_hit += substr($0, 4)
+        }
+        function report(scope, members, hit, total,   failed) {
+            # Compare counts before rounding the displayed percentage.
+            failed = total == 0 || 100 * hit < threshold * total
+            if (total == 0)
+                printf "%s line coverage: no measured lines (minimum %d%%) FAIL\n", scope, threshold
+            else
+                printf "%s line coverage: %.2f%% (%d/%d lines, minimum %d%%) %s\n", \
+                    scope, 100 * hit / total, hit, total, threshold, failed ? "FAIL" : "PASS"
+            printf "Packages: %s\n", members
+            return failed
+        }
+        END {
+            all_failed = report("All measured packages", covered, hit, total)
+            required_failed = report("Required packages", required, required_hit, required_total)
+            exit (all_failed || required_failed)
+        }
+    ' target/coverage/lcov.info || status=$?
+    printf '\n'
+    cargo llvm-cov report --locked "${packages[@]}" --ignore-filename-regex "$excluded"
+    exit "$status"
+) | tee target/coverage/summary.txt

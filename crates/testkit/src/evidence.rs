@@ -953,11 +953,7 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: "rust-analyzer-assistance",
-    checkpoints: &["completion-prefix-extended", "completion-prefix-shortened"],
-    pickers: false,
-}];
+pub const UNDER_REVIEW: &[Review<'_>] = &[];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
