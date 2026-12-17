@@ -148,6 +148,15 @@ pub struct RendererInfo {
 
 type Exchange = (Request, std_mpsc::Sender<Response>);
 
+/// Stills carets and spinners so automation can compare a rendered frame with
+/// the screen without ongoing redraws.
+pub fn reduce_motion(cx: &mut App) {
+    gpui::component::Theme::update(cx, |theme| {
+        theme.cursor_blink = gpui::component::input::CursorBlink::steady();
+    });
+    cx.set_reduce_motion(true);
+}
+
 /// Starts serving `workbench` in `window` on a Unix socket at `socket`.
 pub fn serve(
     socket: &Path,
@@ -155,13 +164,7 @@ pub fn serve(
     workbench: Entity<Workbench>,
     cx: &mut App,
 ) -> io::Result<()> {
-    // A blinking caret or a turning spinner renders frames forever, and the
-    // screen never catches up with the newest frame number while a test waits
-    // to compare them. Reduced motion draws spinners still.
-    gpui::component::Theme::update(cx, |theme| {
-        theme.cursor_blink = gpui::component::input::CursorBlink::steady();
-    });
-    cx.set_reduce_motion(true);
+    reduce_motion(cx);
     workbench.update(cx, |workbench, cx| {
         workbench.automation_enabled = true;
         cx.notify();

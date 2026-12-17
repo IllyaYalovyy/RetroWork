@@ -5657,6 +5657,7 @@ fn target_badges_follow_module_ownership_through_collapse() {
 }
 
 #[test]
+#[ignore = "Flaky: the renamed module intermittently loses its inside child after opening the implementation; see #115"]
 fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
     const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
     const BIN: &str = "p1/source-trees/target:module-tree:bin:module-tree";

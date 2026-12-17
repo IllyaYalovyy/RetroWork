@@ -3744,13 +3744,9 @@ fn automation_draws_a_spinning_status_still(cx: &mut TestAppContext) {
     };
     assert!(frames_requested(&mut driver) > 0);
 
-    let directory = tempfile::tempdir().unwrap();
-    let socket = directory.path().join("automation.sock");
-    let (window, workbench) = (driver.window, driver.workbench.clone());
     driver
         .cx
-        .update(|cx| retrowork_workbench::automation::serve(&socket, window, workbench, cx))
-        .unwrap();
+        .update(retrowork_workbench::automation::reduce_motion);
     assert_eq!(frames_requested(&mut driver), 0);
     Ui::new(&mut driver)
         .expect_text("test.spinning", "Waiting")
