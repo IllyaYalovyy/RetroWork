@@ -1134,6 +1134,8 @@ fn dependency_commands_require_consent_and_reload_the_edited_manifest() {
     platform.answer_confirmation(&add, false);
 
     let open_manifest = source_session(&mut platform, &manifest);
+    let manifest_tab = platform.shell().active_document().unwrap().id;
+    platform.document_content(manifest_tab);
     let edited = format!("# keep this comment\n{initial}");
     open_manifest.edit(edited.as_str().into());
     platform
@@ -1210,6 +1212,16 @@ fn dependency_commands_require_consent_and_reload_the_edited_manifest() {
     assert_eq!(
         fs::read(root.join("Cargo.toml")).unwrap(),
         workspace_manifest
+    );
+    settle(
+        &mut platform,
+        "the open manifest matches the file after dependency removal",
+        Duration::from_secs(10),
+        |platform| {
+            // Rendering resumes file observations deferred during the Cargo write.
+            platform.document_content(manifest_tab);
+            open_manifest.text() == updated.as_str()
+        },
     );
     assert!(!open_manifest.edits_protected());
 }
