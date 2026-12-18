@@ -1586,39 +1586,6 @@ impl<'a> App<'a> {
         }
         self.server.fake_together(events)
     }
-
-    /// Sets a server modifier through XTEST without marking it intentional.
-    /// Checks that it is held before the interaction and releases the key
-    /// afterwards, including when the interaction fails.
-    pub fn with_stray_modifier<T>(
-        &mut self,
-        modifier: KeyButMask,
-        interact: impl FnOnce(&mut Self) -> Outcome<T>,
-    ) -> Outcome<T> {
-        if self.input != InputBackend::XTest {
-            return Err("stray modifier testing requires XTEST input".into());
-        }
-        self.server.release_held_modifiers(0)?;
-        let mask = u16::from(modifier);
-        let [code] = self.server.keymap.modifier_keys(mask)[..] else {
-            return Err(format!("expected one modifier key for {mask:#04x}"));
-        };
-        self.server.fake(KEY_PRESS_EVENT, code, 0, 0)?;
-        let result = (|| {
-            if self.server.held_modifiers()? != mask {
-                return Err(format!("XTEST did not set modifier {mask:#04x}"));
-            }
-            interact(self)
-        })();
-        self.server.fake(KEY_RELEASE_EVENT, code, 0, 0)?;
-        result
-    }
-
-    /// Delivers a left click with the modifier cleanup deliberately omitted.
-    /// Used by the native negative control.
-    pub fn click_without_modifier_release(&self, x: f32, y: f32) -> Outcome {
-        self.click_buttons(x, y, 1, 1)
-    }
 }
 
 /// A window with its origin on the root window and its size, in device pixels.

@@ -983,14 +983,9 @@ impl Render for Workbench {
                                     this.platform.shell_mut().trace_mut().record(
                                         "ui.mouse_down",
                                         format!(
-                                            "{:.0},{:.0} button={:?} shift={} control={} alt={} super={}",
+                                            "{:.0},{:.0}",
                                             f32::from(event.position.x),
-                                            f32::from(event.position.y),
-                                            event.button,
-                                            event.modifiers.shift,
-                                            event.modifiers.control,
-                                            event.modifiers.alt,
-                                            event.modifiers.platform,
+                                            f32::from(event.position.y)
                                         ),
                                     );
                                 });

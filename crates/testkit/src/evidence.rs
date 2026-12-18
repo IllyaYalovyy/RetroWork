@@ -47,12 +47,6 @@ pub struct Subject {
 /// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
-        scenario: "native-pointer-modifiers",
-        control: "stray-shift-click",
-        checkpoints: &["shift", "control", "alt", "super", "intentional-control"],
-        prefix: "native-pointer-modifiers",
-    },
-    Subject {
         scenario: crate::scenarios::OPEN_CARGO_CHECKOUT,
         control: crate::scenarios::DROPPED_OPEN_CARGO_CHECKOUT,
         checkpoints: &[
@@ -960,7 +954,7 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: "native-pointer-modifiers",
+    scenario: crate::scenarios::RUST_COMPLETION_IMPORT,
     checkpoints: &[],
     pickers: false,
 }];

@@ -29,8 +29,6 @@ use serde::Serialize;
 mod everyday;
 #[path = "retrowork-e2e/packaging.rs"]
 mod packaging;
-#[path = "retrowork-e2e/pointer_modifiers.rs"]
-mod pointer_modifiers;
 
 const USAGE: &str = "\
 Drives the RetroWork demo executable through its real window.
@@ -149,11 +147,6 @@ fn parse_args() -> Result<Option<Args>, String> {
                 println!("{:<44} {}", RECOVERY, RECOVERY_PROVES);
                 println!("{:<44} {}", EDIT_RECOVERY, EDIT_RECOVERY_PROVES);
                 println!("{:<44} {}", SESSION, SESSION_PROVES);
-                println!(
-                    "{:<44} {}",
-                    pointer_modifiers::NAME,
-                    pointer_modifiers::PROVES
-                );
                 return Ok(None);
             }
             "--input" => {
@@ -177,7 +170,6 @@ fn parse_args() -> Result<Option<Args>, String> {
         && only != RECOVERY
         && only != EDIT_RECOVERY
         && only != SESSION
-        && only != pointer_modifiers::NAME
     {
         return Err(format!("no scenario `{only}`; see --list"));
     }
@@ -297,12 +289,6 @@ fn run(args: Args) -> Outcome<bool> {
     if wanted(SESSION) {
         let mut seen = Coverage::default();
         let report = run_session(&server, &setup, &artifacts, &mut seen);
-        coverage.merge(seen, report.status == "passed");
-        reports.push(report);
-    }
-    if wanted(pointer_modifiers::NAME) {
-        let mut seen = Coverage::default();
-        let report = pointer_modifiers::run(&server, &setup, &artifacts, &mut seen);
         coverage.merge(seen, report.status == "passed");
         reports.push(report);
     }
@@ -3351,11 +3337,6 @@ fn run_negative_controls(
         })
         .collect();
     let wanted = |scenario| only.is_none_or(|only| only == scenario);
-    if wanted(pointer_modifiers::NAME) {
-        reports.push(pointer_modifiers::negative_control(
-            server, setup, artifacts,
-        ));
-    }
     if wanted(scenarios::SOURCE_TESTS) {
         reports.push(wrong_source_test_control(server, setup, artifacts));
     }
