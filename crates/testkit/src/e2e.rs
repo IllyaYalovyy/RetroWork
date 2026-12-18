@@ -320,7 +320,7 @@ impl XServer {
         extra_shift: bool,
         count: usize,
     ) -> Outcome {
-        self.release_held_modifiers()?;
+        self.release_held_modifiers(0)?;
         let (keycode, needs_shift) = self.keymap.lookup(keysym)?;
         if extra_shift || needs_shift {
             modifiers.push(self.keymap.lookup(KEYSYM_SHIFT)?.0);
@@ -338,8 +338,8 @@ impl XServer {
         self.fake_together((0..count).flat_map(|_| events.iter().copied()))
     }
 
-    /// Releases Shift, Control, Alt or Super when the server holds one before
-    /// a chord, so that the application receives the chord the driver sent.
+    /// Releases Shift, Control, Alt or Super held before an input gesture,
+    /// except for modifiers intentionally held by the driver (`keep`).
     ///
     /// Between chords the driver holds no modifier, so a held one comes from
     /// elsewhere. A nested Xwayland takes the host keyboard's modifiers while
@@ -347,8 +347,8 @@ impl XServer {
     /// Super pressed for a desktop shortcut can stay set and turn Ctrl+Space
     /// into Ctrl+Super+Space. Pressing and releasing a key of the modifier
     /// clears it. A modifier that is still held afterwards is an error.
-    fn release_held_modifiers(&self) -> Outcome {
-        let held = self.held_modifiers()?;
+    fn release_held_modifiers(&self, keep: u16) -> Outcome {
+        let held = self.held_modifiers()? & !keep;
         if held == 0 {
             return Ok(());
         }
@@ -359,7 +359,7 @@ impl XServer {
                 (KEY_RELEASE_EVENT, code, 0, 0),
             ]
         }))?;
-        match self.held_modifiers()? {
+        match self.held_modifiers()? & !keep {
             0 => Ok(()),
             still => Err(format!(
                 "the X server held modifier mask {held:#04x} that the driver did not press, \
@@ -368,7 +368,7 @@ impl XServer {
         }
     }
 
-    /// The modifiers the application reads in key events, Shift, Control,
+    /// The modifiers the application reads in input events, Shift, Control,
     /// Alt (Mod1) and Super (Mod4), that the server reports held, as an X
     /// modifier mask.
     fn held_modifiers(&self) -> Outcome<u16> {
@@ -648,6 +648,8 @@ pub struct App<'a> {
     size: (u16, u16),
     scale: f32,
     input: InputBackend,
+    /// Control explicitly held for a pointer interaction.
+    control_held: bool,
     /// Directory for this instance's evidence.
     evidence: PathBuf,
     screenshots: Vec<String>,
@@ -890,6 +892,7 @@ impl<'a> App<'a> {
             size,
             scale: snapshot.scale,
             input: setup.input,
+            control_held: false,
             evidence: evidence.to_owned(),
             screenshots: Vec::new(),
             startup: spawned.elapsed(),
@@ -1561,6 +1564,61 @@ impl<'a> App<'a> {
             (self.origin.1 as f32 + y * self.scale).round() as i16,
         )
     }
+
+    /// Clears any modifier that was not requested for this pointer gesture.
+    fn release_pointer_modifiers(&self) -> Outcome {
+        let keep = if self.control_held {
+            u16::from(KeyButMask::CONTROL)
+        } else {
+            0
+        };
+        self.server.release_held_modifiers(keep)
+    }
+
+    /// Sends the button presses and releases together so busy applications
+    /// still receive a double click within their click interval.
+    fn click_buttons(&self, x: f32, y: f32, button: u8, count: usize) -> Outcome {
+        let (x, y) = self.device(x, y);
+        let mut events = vec![(MOTION_NOTIFY_EVENT, 0, x, y)];
+        for _ in 0..count {
+            events.push((BUTTON_PRESS_EVENT, button, x, y));
+            events.push((BUTTON_RELEASE_EVENT, button, x, y));
+        }
+        self.server.fake_together(events)
+    }
+
+    /// Sets a server modifier through XTEST without marking it intentional.
+    /// Checks that it is held before the interaction and releases the key
+    /// afterwards, including when the interaction fails.
+    pub fn with_stray_modifier<T>(
+        &mut self,
+        modifier: KeyButMask,
+        interact: impl FnOnce(&mut Self) -> Outcome<T>,
+    ) -> Outcome<T> {
+        if self.input != InputBackend::XTest {
+            return Err("stray modifier testing requires XTEST input".into());
+        }
+        self.server.release_held_modifiers(0)?;
+        let mask = u16::from(modifier);
+        let [code] = self.server.keymap.modifier_keys(mask)[..] else {
+            return Err(format!("expected one modifier key for {mask:#04x}"));
+        };
+        self.server.fake(KEY_PRESS_EVENT, code, 0, 0)?;
+        let result = (|| {
+            if self.server.held_modifiers()? != mask {
+                return Err(format!("XTEST did not set modifier {mask:#04x}"));
+            }
+            interact(self)
+        })();
+        self.server.fake(KEY_RELEASE_EVENT, code, 0, 0)?;
+        result
+    }
+
+    /// Delivers a left click with the modifier cleanup deliberately omitted.
+    /// Used by the native negative control.
+    pub fn click_without_modifier_release(&self, x: f32, y: f32) -> Outcome {
+        self.click_buttons(x, y, 1, 1)
+    }
 }
 
 /// A window with its origin on the root window and its size, in device pixels.
@@ -1670,11 +1728,14 @@ impl UiDriver for App<'_> {
             InputBackend::XTest => {
                 let (code, _) = self.server.keymap.lookup(KEYSYM_CONTROL)?;
                 let event = if held {
+                    self.server.release_held_modifiers(0)?;
                     KEY_PRESS_EVENT
                 } else {
                     KEY_RELEASE_EVENT
                 };
-                self.server.fake(event, code, 0, 0)
+                self.server.fake(event, code, 0, 0)?;
+                self.control_held = held;
+                Ok(())
             }
         }
     }
@@ -1688,17 +1749,8 @@ impl UiDriver for App<'_> {
                 })
                 .map(drop),
             InputBackend::XTest => {
-                let (x, y) = self.device(x, y);
-                // GPUI counts a press towards a double click only when it
-                // handles it within 400 ms of the previous one. Sent apart, a
-                // busy application can draw a frame between the presses and
-                // see two single clicks.
-                let mut events = vec![(MOTION_NOTIFY_EVENT, 0, x, y)];
-                for _ in 0..count {
-                    events.push((BUTTON_PRESS_EVENT, 1, x, y));
-                    events.push((BUTTON_RELEASE_EVENT, 1, x, y));
-                }
-                self.server.fake_together(events)
+                self.release_pointer_modifiers()?;
+                self.click_buttons(x, y, 1, count)
             }
         }
     }
@@ -1712,12 +1764,8 @@ impl UiDriver for App<'_> {
                 })
                 .map(drop),
             InputBackend::XTest => {
-                let (x, y) = self.device(x, y);
-                self.server.fake_together([
-                    (MOTION_NOTIFY_EVENT, 0, x, y),
-                    (BUTTON_PRESS_EVENT, 3, x, y),
-                    (BUTTON_RELEASE_EVENT, 3, x, y),
-                ])
+                self.release_pointer_modifiers()?;
+                self.click_buttons(x, y, 3, 1)
             }
         }
     }
@@ -1731,6 +1779,7 @@ impl UiDriver for App<'_> {
                 })
                 .map(drop),
             InputBackend::XTest => {
+                self.release_pointer_modifiers()?;
                 let (x, y) = self.device(from.0, from.1);
                 self.server.fake(MOTION_NOTIFY_EVENT, 0, x, y)?;
                 self.server.fake(BUTTON_PRESS_EVENT, 1, x, y)?;
@@ -1759,6 +1808,7 @@ impl UiDriver for App<'_> {
                 })
                 .map(drop),
             InputBackend::XTest => {
+                self.release_pointer_modifiers()?;
                 let (x, y) = self.device(at.0, at.1);
                 // X11 reports the wheel as buttons 4 (away from the user) and 5 (toward).
                 let button = if notches > 0 { 5 } else { 4 };
