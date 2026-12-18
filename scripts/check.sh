@@ -27,7 +27,8 @@ else
     exec > >(tee target/check.log) 2>&1
 fi
 check_log_pid=$!
-trap 'check_status=$?; exec 1>&- 2>&-; wait "$check_log_pid"; exit "$check_status"' EXIT
+xvfb_pid=
+trap 'check_status=$?; [[ -z $xvfb_pid ]] || kill "$xvfb_pid"; exec 1>&- 2>&-; wait "$check_log_pid"; exit "$check_status"' EXIT
 
 step() {
     printf '\n==> %s\n' "$*"
@@ -103,6 +104,23 @@ fi
 
 step "License policy for private path dependencies"
 bash scripts/test-install-licenses.sh
+
+if [[ -z ${RETROWORK_E2E_DISPLAY:-} ]]; then
+    step "Headless X server for UI tests"
+    if ! command -v Xvfb >/dev/null; then
+        echo "Xvfb is missing. Fedora: dnf install xorg-x11-server-Xvfb | Debian: apt install xvfb" >&2
+        exit 1
+    fi
+    # Xvfb picks a free display and prints its number once it accepts clients.
+    exec {xvfb_out}< <(exec Xvfb -displayfd 1 -screen 0 1280x860x24 -nolisten tcp 2>/dev/null)
+    xvfb_pid=$!
+    if ! read -r -t 30 xvfb_number <&"$xvfb_out"; then
+        echo "Xvfb did not start" >&2
+        exit 1
+    fi
+    export RETROWORK_E2E_DISPLAY=":$xvfb_number"
+    echo "UI tests use Xvfb display $RETROWORK_E2E_DISPLAY with software rendering."
+fi
 
 step "UI test prerequisites"
 bash scripts/prereqs.sh ui

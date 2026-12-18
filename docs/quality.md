@@ -13,7 +13,7 @@ its step with an installation hint.
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | any warning |
 | API documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` | broken intra-doc links or other rustdoc warnings |
 | Tests | `cargo test --workspace` | any unit, contract, process-plugin, headless GPUI or source-rule test fails |
-| UI prerequisites | `scripts/prereqs.sh ui` | no Xwayland/Wayland session or X display, or no Vulkan driver |
+| UI prerequisites | `scripts/check.sh`, `scripts/prereqs.sh ui` | Xvfb is missing or does not start, or no Vulkan driver |
 | Native E2E | `retrowork-e2e` | a scenario fails, a negative control is not detected, or a contributed control is not exercised |
 | Line coverage | `scripts/test-coverage.sh` and `scripts/coverage.sh` | A gate control fails, cargo-llvm-cov is missing, or aggregate line coverage is below 90% in either measured scope |
 | Performance (manual, suspended) | `retrowork-perf` (release) | a metric is over budget, unmeasured or unbudgeted, or the slow-plugin control is not rejected |

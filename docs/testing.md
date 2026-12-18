@@ -550,7 +550,10 @@ cargo run -p retrowork-testkit --bin retrowork-e2e -- --list
 cargo test -p retrowork-testkit --test headless filter_by_keyboard
 ```
 
-The native suite needs a Wayland session with Xwayland, or
+The gate runs the native suite headless: `scripts/check.sh` starts Xvfb and
+passes its display in `RETROWORK_E2E_DISPLAY`, unless that variable is already
+set. The application then renders with Mesa's software Vulkan driver. Run
+directly, the native suite needs a Wayland session with Xwayland, or
 `RETROWORK_E2E_DISPLAY` naming an X display with XTEST, plus a Vulkan driver.
 Without them it exits with status 2 and says what is missing; the gate fails.
 Exit status 1 means a scenario failed, a negative control went undetected, or

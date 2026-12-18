@@ -41,9 +41,10 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
   libxkbcommon-x11, wayland, freetype and fontconfig.
 - Git (tested with 2.56.1) for repository actions and tests.
 - A Vulkan driver. A GPU is not required: Mesa lavapipe renders in software.
-- For UI and performance tests: a Wayland session with `Xwayland` installed
-  (each run starts a private nested X server), or `RETROWORK_E2E_DISPLAY`
-  pointing at an X display with XTEST, such as Xvfb.
+- For the gate's UI tests: Xvfb. `scripts/check.sh` starts it, so the tests
+  run headless. Run directly, UI and performance tests need a Wayland session
+  with `Xwayland` installed (each run starts a private nested X server), or
+  `RETROWORK_E2E_DISPLAY` pointing at an X display with XTEST.
 - For Test with Coverage and the development coverage gate, install
   `cargo-llvm-cov` 0.9 with `cargo install cargo-llvm-cov --locked --version '^0.9'`
   and add `llvm-tools-preview` with `rustup component add llvm-tools-preview`
@@ -56,7 +57,7 @@ Fedora:
 ```sh
 sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommon-devel \
     libxkbcommon-x11-devel wayland-devel freetype-devel fontconfig-devel \
-    mesa-vulkan-drivers xorg-x11-server-Xwayland
+    mesa-vulkan-drivers xorg-x11-server-Xwayland xorg-x11-server-Xvfb
 ```
 
 ## Rust MVP workflow
@@ -987,8 +988,8 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 
 | Platform | Status |
 |---|---|
-| Linux x86_64, Wayland session, nested Xwayland for tests | Checked: build, all gates. |
-| Linux, X11 session or Xvfb | Expected to work through `RETROWORK_E2E_DISPLAY`; not checked. |
+| Linux x86_64, Xvfb with software rendering for tests | Checked: build, all gates. |
+| Linux x86_64, Wayland session, nested Xwayland for tests | Checked before the gate moved to Xvfb. |
 | Linux, native Wayland window | The demo runs as a Wayland client; UI tests do not cover this path. |
 | macOS, Windows | Not checked. The platform crate is portable; the test harness is Linux/X11 only. |
 
