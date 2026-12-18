@@ -254,13 +254,6 @@ fn run(args: Args) -> Outcome<bool> {
     let mut reports = Vec::new();
     let mut coverage = Coverage::default();
     for scenario in SCENARIOS.iter().filter(|scenario| wanted(scenario.name)) {
-        if args.only.is_none()
-            && scenario.name == scenarios::RUST_COMPLETION_IMPORT
-            && let Some(reason) = scenarios::RUST_COMPLETION_IMPORT_NATIVE_SKIP
-        {
-            println!("  SKIP {} ({reason})", scenario.name);
-            continue;
-        }
         // Only what a passing scenario operated counts as exercised.
         let mut seen = Coverage::default();
         let report = if scenario.name == scenarios::INSTALLED_APP {

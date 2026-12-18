@@ -176,7 +176,10 @@ On a shared desktop, prefer an isolated Xvfb display through
 The earlier file-finder experiment exposed desktop modifier contamination in nested
 Xwayland: injected `r` arrived as `super-r`, and screenshot/frame matching also
 failed during desktop activity. This is environmental interference, not proof
-of a matcher failure.
+of a matcher failure. Nested Xwayland keeps host modifiers after its window loses
+the host's focus, so before each chord the native driver presses and releases
+any Shift, Control, Alt or Super key the X server reports held, and fails if a
+modifier stays held.
 The isolated validation uses Xvfb with Mesa llvmpipe, selected through
 `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json` on this host.
 These are real XTEST interactions and software-rendered UI checks, not GPU

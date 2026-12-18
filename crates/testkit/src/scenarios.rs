@@ -2371,9 +2371,6 @@ pub fn navigate_rust_symbols(ui: &mut Ui<'_>) -> Outcome {
 
 /// Scenario for accepting a Rust completion that adds an import.
 pub const RUST_COMPLETION_IMPORT: &str = "rust-completion-import";
-/// The skip reason for default native suite runs.
-pub const RUST_COMPLETION_IMPORT_NATIVE_SKIP: Option<&str> =
-    Some("Flaky: Ctrl+Space can arrive as Ctrl+Super+Space after undoing the import; see #116");
 /// Negative control that drops the click accepting the completion.
 pub const DROPPED_COMPLETION_PICK: &str = "dropped-pointer-accepting-rust-completion";
 /// Workbench probe for the list at the caret.

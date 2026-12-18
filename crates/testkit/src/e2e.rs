@@ -50,7 +50,8 @@ use x11rb::{
         Event,
         xproto::{
             self, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, ImageFormat,
-            InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState,
+            InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, KeyButMask, MOTION_NOTIFY_EVENT,
+            MapState,
         },
         xtest::ConnectionExt as _,
     },
@@ -310,6 +311,8 @@ impl XServer {
 
     /// Sends complete chords before waiting for the server. Waiting between
     /// events can leave a key or modifier held while the driver is descheduled.
+    /// Modifiers held before the chord are released first; see
+    /// [`Self::release_held_modifiers`].
     fn press_key(
         &self,
         keysym: u32,
@@ -317,6 +320,7 @@ impl XServer {
         extra_shift: bool,
         count: usize,
     ) -> Outcome {
+        self.release_held_modifiers()?;
         let (keycode, needs_shift) = self.keymap.lookup(keysym)?;
         if extra_shift || needs_shift {
             modifiers.push(self.keymap.lookup(KEYSYM_SHIFT)?.0);
@@ -333,18 +337,61 @@ impl XServer {
         );
         self.fake_together((0..count).flat_map(|_| events.iter().copied()))
     }
+
+    /// Releases Shift, Control, Alt or Super when the server holds one before
+    /// a chord, so that the application receives the chord the driver sent.
+    ///
+    /// Between chords the driver holds no modifier, so a held one comes from
+    /// elsewhere. A nested Xwayland takes the host keyboard's modifiers while
+    /// its window has the host's focus and keeps them after focus leaves: a
+    /// Super pressed for a desktop shortcut can stay set and turn Ctrl+Space
+    /// into Ctrl+Super+Space. Pressing and releasing a key of the modifier
+    /// clears it. A modifier that is still held afterwards is an error.
+    fn release_held_modifiers(&self) -> Outcome {
+        let held = self.held_modifiers()?;
+        if held == 0 {
+            return Ok(());
+        }
+        let keys = self.keymap.modifier_keys(held);
+        self.fake_together(keys.into_iter().flat_map(|code| {
+            [
+                (KEY_PRESS_EVENT, code, 0, 0),
+                (KEY_RELEASE_EVENT, code, 0, 0),
+            ]
+        }))?;
+        match self.held_modifiers()? {
+            0 => Ok(()),
+            still => Err(format!(
+                "the X server held modifier mask {held:#04x} that the driver did not press, \
+                 and {still:#04x} stayed held after the driver released it"
+            )),
+        }
+    }
+
+    /// The modifiers the application reads in key events, Shift, Control,
+    /// Alt (Mod1) and Super (Mod4), that the server reports held, as an X
+    /// modifier mask.
+    fn held_modifiers(&self) -> Outcome<u16> {
+        let pointer = text(text(self.connection.query_pointer(self.root))?.reply())?;
+        let chord = KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
+        Ok(u16::from(pointer.mask & chord))
+    }
 }
 
 const KEYSYM_SHIFT: u32 = 0xffe1;
 const KEYSYM_CONTROL: u32 = 0xffe3;
 const KEYSYM_ALT: u32 = 0xffe9;
 
-/// The server's keyboard mapping: which key produces which symbol.
+/// The server's keyboard mapping: which key produces which symbol, and the
+/// keys of each of the eight X modifiers.
 #[derive(Default)]
 struct Keymap {
     min_keycode: u8,
     per_keycode: usize,
     keysyms: Vec<u32>,
+    /// Keys of Shift, Lock, Control and Mod1 to Mod5 in that order, the same
+    /// number for each; zero marks an unused slot.
+    modifier_keys: Vec<u8>,
 }
 
 impl Keymap {
@@ -352,11 +399,24 @@ impl Keymap {
         let setup = connection.setup();
         let (min, max) = (setup.min_keycode, setup.max_keycode);
         let mapping = text(text(connection.get_keyboard_mapping(min, max - min + 1))?.reply())?;
+        let modifiers = text(text(connection.get_modifier_mapping())?.reply())?;
         Ok(Self {
             min_keycode: min,
             per_keycode: usize::from(mapping.keysyms_per_keycode),
             keysyms: mapping.keysyms,
+            modifier_keys: modifiers.keycodes,
         })
+    }
+
+    /// One key for each modifier set in the X modifier `mask` that has a key.
+    fn modifier_keys(&self, mask: u16) -> Vec<u8> {
+        let per_modifier = (self.modifier_keys.len() / 8).max(1);
+        self.modifier_keys
+            .chunks(per_modifier)
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .filter_map(|(_, keys)| keys.iter().copied().find(|&code| code != 0))
+            .collect()
     }
 
     /// The key that produces `keysym` and whether Shift must be held.
@@ -1963,10 +2023,23 @@ mod tests {
     use retrowork_workbench::automation::RendererInfo;
 
     use super::{
-        Response, location_entry_has_focus, location_entry_has_text, renderer_description,
+        Keymap, Response, location_entry_has_focus, location_entry_has_text, renderer_description,
     };
 
     const WIDTH: u16 = 120;
+
+    #[test]
+    fn modifier_keys_pick_one_key_of_each_modifier_in_the_mask() {
+        // Shift, Lock, Control, Mod1 .. Mod5, two keys each, as a server reports them.
+        let keymap = Keymap {
+            modifier_keys: vec![50, 62, 66, 0, 37, 105, 64, 108, 77, 0, 0, 0, 133, 134, 0, 0],
+            ..Keymap::default()
+        };
+        let control_and_super = (1 << 2) | (1 << 6);
+        assert_eq!(keymap.modifier_keys(control_and_super), [37, 133]);
+        assert!(keymap.modifier_keys(1 << 5).is_empty(), "Mod3 has no key");
+        assert!(Keymap::default().modifier_keys(1 << 6).is_empty());
+    }
 
     #[test]
     fn renderer_description_requires_an_identified_adapter() {
