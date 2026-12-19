@@ -21,9 +21,10 @@ use std::{
 };
 
 use gpui::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, KeyUpEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
-    ScrollEvent, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, InputEvent as _, KeyUpEvent, Keystroke,
+    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
+    point, px, size,
 };
 use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
@@ -564,6 +565,371 @@ scenario_tests! {
     command_error_is_visible => "command-error-is-visible",
     contributed_controls_reach_their_commands => "contributed-controls-reach-their-commands",
     dock_layout_controls => "dock-layout-controls",
+    side_panes => "side-panes",
+}
+
+#[gpui::test]
+fn a_divider_released_before_the_next_frame_keeps_its_place(cx: &mut TestAppContext) {
+    let packages = sample_packages();
+    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
+    let before = Ui::new(&mut driver).visible("dock.left").unwrap().bounds;
+    let (x, y) = (before.x + before.width, before.y + before.height / 2.);
+    let moved = |dx: f32, dy: f32| MouseMoveEvent {
+        position: point(px(x + dx), px(y + dy)),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    };
+    driver.pointer_move((x, y)).unwrap();
+    driver.frame();
+    driver.events().simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: moved(0., 0.).position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    driver.frame();
+    driver.events().simulate_event(moved(40., 0.));
+    driver.frame();
+    // The last moves and the release come before another frame is drawn.
+    let released = MouseUpEvent {
+        button: MouseButton::Left,
+        position: moved(90., 5.).position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    };
+    (driver.cx)
+        .update_window(driver.window, |_, window, cx| {
+            window.dispatch_event(moved(90., 0.).to_platform_input(), cx);
+            window.dispatch_event(moved(90., 5.).to_platform_input(), cx);
+            window.dispatch_event(released.to_platform_input(), cx);
+        })
+        .unwrap();
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_extent("dock.left", false, before.width + 90.)
+        .unwrap();
+    ui.press("ctrl-b").unwrap();
+    ui.expect_absent("dock.left").unwrap();
+    ui.press("ctrl-b").unwrap();
+    ui.expect_extent("dock.left", false, before.width + 90.)
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_tree_stays_scrolled_when_other_docks_change(cx: &mut TestAppContext) {
+    const FIRST_ROW: &str = "view.logs.sources.node.group:services";
+    let packages = sample_packages();
+    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
+    let mut ui = Ui::new(&mut driver);
+    let top = |ui: &mut Ui<'_>| {
+        let snapshot = ui.wait_for("the tree", |_| true).unwrap();
+        snapshot.find(FIRST_ROW).unwrap().bounds.y
+    };
+    // A tall lower pane leaves the tree too little room for its rows.
+    let lower = ui.visible("dock.left-lower").unwrap().bounds;
+    let edge = (lower.x + lower.width / 2., lower.y);
+    ui.drag(edge, (edge.0, 10.)).unwrap();
+    let upper = ui.visible("dock.left").unwrap().bounds;
+    let before = top(&mut ui);
+    ui.scroll_at((upper.x + 60., upper.y + upper.height - 10.), 1)
+        .unwrap();
+    let scrolled = top(&mut ui);
+    assert!(scrolled < before - 5., "{before} then {scrolled}");
+    ui.press("ctrl-j").unwrap();
+    ui.expect_absent("dock.bottom").unwrap();
+    assert_eq!(top(&mut ui), scrolled);
+}
+
+/// A tall tree that follows the caret of the open source, and the same table
+/// drawn by the workbench and by the component library.
+struct SidebarPlugin;
+
+/// The number of symbols in [`symbol_source`].
+const SYMBOLS: usize = 120;
+
+/// Source with a symbol on every even line and nothing on the lines between.
+fn symbol_source() -> String {
+    let symbols = (0..SYMBOLS).map(|row| format!("\nfn symbol_{row}() {{}}"));
+    symbols.collect::<Vec<_>>().join("\n")
+}
+
+/// Lists the symbols of [`symbol_source`] and selects the one on the caret's
+/// line, if any.
+struct FollowingTree;
+
+impl ViewProvider for FollowingTree {
+    fn content(&self, shell: &Shell) -> ViewContent {
+        let caret = (shell.active_document())
+            .and_then(|document| document.provider.analysis_session())
+            .map(|session| session.cursor());
+        let node = |row: usize| retrowork_platform::TreeNode {
+            status: None,
+            kind: None,
+            id: row.to_string(),
+            label: format!("Symbol {row}"),
+            children: Vec::new(),
+            is_folder: false,
+            expanded: false,
+        };
+        ViewContent::Tree(retrowork_platform::TreeModel {
+            roots: (0..SYMBOLS).map(node).collect(),
+            selected: (caret.filter(|caret| caret.line % 2 == 0))
+                .map(|caret| (caret.line / 2 - 1).to_string()),
+            caret,
+            ..Default::default()
+        })
+    }
+
+    fn handle(
+        &self,
+        event: retrowork_platform::ViewEvent,
+        cx: &mut retrowork_platform::CommandContext<'_>,
+    ) -> Result<(), retrowork_platform::CommandError> {
+        use retrowork_platform::ViewEvent::{TreeActivate, TreeSelect};
+        if let TreeSelect(node) | TreeActivate(node) = event {
+            let path = PathBuf::from(&cx.shell.active_document().unwrap().resource);
+            let line = 2 * (node.parse::<usize>().unwrap() + 1);
+            let point = retrowork_platform::TextPoint::new(line, 1);
+            retrowork_editor::open_source(cx.shell, &path, point);
+        }
+        Ok(())
+    }
+}
+
+/// A table drawn by the given control. Its selected row is shared.
+struct WideTable(
+    Rc<std::cell::Cell<Option<usize>>>,
+    fn(retrowork_platform::TableModel) -> ViewContent,
+);
+
+impl ViewProvider for WideTable {
+    fn content(&self, _: &Shell) -> ViewContent {
+        let column = |title: &str, width| retrowork_platform::TableColumn {
+            title: title.into(),
+            width,
+        };
+        let row = |message: &str| retrowork_platform::TableRow {
+            kind: None,
+            cells: vec!["error".into(), message.into(), "main.rs:1".into()],
+            tone: Tone::Error,
+        };
+        self.1(retrowork_platform::TableModel {
+            columns: vec![
+                column("Severity", Some(80.)),
+                column("Message", None),
+                column("Location", Some(120.)),
+            ],
+            rows: Rc::new(vec![row("mismatched types"), row("unresolved module")]),
+            selected: self.0.get(),
+            filter: None,
+            summary: String::new(),
+        })
+    }
+
+    fn handle(
+        &self,
+        event: retrowork_platform::ViewEvent,
+        _: &mut retrowork_platform::CommandContext<'_>,
+    ) -> Result<(), retrowork_platform::CommandError> {
+        if let retrowork_platform::ViewEvent::RowSelect(row) = event {
+            self.0.set(Some(row));
+        }
+        Ok(())
+    }
+}
+
+impl Module for SidebarPlugin {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.sidebar", "Sidebar", semver::Version::new(1, 0, 0))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.view(
+            ViewId::literal("test.tree"),
+            "Tree",
+            ViewLocation::LeftLower,
+            0,
+            Rc::new(FollowingTree),
+        )?;
+        let selected = Rc::default();
+        for (id, title, draw) in [
+            ("test.table", "Table", ViewContent::Table as fn(_) -> _),
+            ("test.grid", "Grid", ViewContent::ComponentTable),
+        ] {
+            let provider = Rc::new(WideTable(Rc::clone(&selected), draw));
+            cx.view(
+                ViewId::literal(id),
+                title,
+                ViewLocation::Bottom,
+                0,
+                provider,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[gpui::test]
+fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("symbols.txt");
+    fs::write(&path, symbol_source()).unwrap();
+    let platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(SidebarPlugin)
+        .build();
+    let mut driver = Headless::launch(cx, open_test_source(platform, &path));
+    let mut ui = Ui::new(&mut driver);
+    let node = |row: usize| format!("view.test.tree.node.{row}");
+    // Whether the row is highlighted, and how much of it is in view.
+    let seen = |ui: &mut Ui<'_>, row: usize| {
+        let snapshot = ui.wait_for("the tree", |_| true).unwrap();
+        let node = snapshot.find(&node(row)).unwrap();
+        let height = node.visible.map_or(0., |visible| visible.height);
+        (node.selected, height / node.bounds.height)
+    };
+    const SHOWN: (bool, f32) = (true, 1.);
+    let last = SYMBOLS - 1;
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-end").unwrap();
+    assert_eq!(seen(&mut ui, last), SHOWN);
+    ui.press("ctrl-home").unwrap();
+    assert_eq!(seen(&mut ui, last), (false, 1.), "no symbol, no scrolling");
+    ui.press("down").unwrap();
+    assert_eq!(seen(&mut ui, 0), SHOWN);
+
+    // The user can look elsewhere until the caret moves, even on its line.
+    let list = ui.visible("dock.left-lower").unwrap().bounds;
+    let look_elsewhere = |ui: &mut Ui<'_>| {
+        ui.scroll_at(list.center(), 5).unwrap();
+        assert_eq!(seen(ui, 0), (true, 0.));
+    };
+    look_elsewhere(&mut ui);
+    ui.press("ctrl-j").unwrap();
+    assert_eq!(seen(&mut ui, 0), (true, 0.));
+    ui.press("right").unwrap();
+    assert_eq!(seen(&mut ui, 0), SHOWN);
+    ui.press("left").unwrap();
+
+    // Leaving the symbol and coming back to the same place is a move too.
+    look_elsewhere(&mut ui);
+    ui.press("up").unwrap();
+    ui.expect_text_contains("doc.position", "Ln 1, Col 1")
+        .unwrap();
+    assert_eq!(seen(&mut ui, 0), (false, 0.));
+    ui.press("down").unwrap();
+    ui.expect_text_contains("doc.position", "Ln 2, Col 1")
+        .unwrap();
+    assert_eq!(seen(&mut ui, 0), SHOWN);
+
+    // So is the first move after clicks that left the caret where it was.
+    ui.double_click(&node(0)).unwrap();
+    look_elsewhere(&mut ui);
+    ui.press("right").unwrap();
+    assert_eq!(seen(&mut ui, 0), SHOWN);
+
+    // A click on a cut-off row leaves it under the pointer.
+    ui.scroll_at(list.center(), 10).unwrap();
+    let snapshot = ui.wait_for("the tree", |_| true).unwrap();
+    let cut = (snapshot.with_prefix("view.test.tree.node.").into_iter())
+        .find(|node| {
+            let height = node.visible.map_or(0., |visible| visible.height);
+            height > 2. && height < node.bounds.height - 2.
+        })
+        .expect("a row is cut off")
+        .clone();
+    ui.click(&cut.id).unwrap();
+    ui.expect_selected(&cut.id, true).unwrap();
+    assert_eq!(ui.visible(&cut.id).unwrap().bounds, cut.bounds);
+}
+
+#[gpui::test]
+fn a_submenu_works_from_the_keyboard_and_closes_like_its_menu(cx: &mut TestAppContext) {
+    const ITEM: &str = "menu.view.right-pane";
+    const CHOICES: &str = "menu.view.right-pane.";
+    let packages = sample_packages();
+    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
+    let mut ui = Ui::new(&mut driver);
+    ui.click(SOURCE_AUTH).unwrap();
+    ui.press("ctrl-f").unwrap();
+    ui.expect_focused("doc.filter").unwrap();
+    let open = |ui: &mut Ui<'_>| {
+        ui.click("menu.view").unwrap();
+        ui.click(ITEM).unwrap();
+        ui.expect_present(&format!("{CHOICES}none")).unwrap();
+    };
+
+    // Escape closes the submenu and then its menu.
+    open(&mut ui);
+    ui.press("escape").unwrap();
+    ui.expect_count(CHOICES, 0).unwrap();
+    ui.expect_present(ITEM).unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_absent(ITEM).unwrap();
+    ui.expect_focused("doc.filter").unwrap();
+
+    // A click elsewhere closes both.
+    open(&mut ui);
+    let rows = ui.window_size().unwrap();
+    ui.drag((rows.0 - 40., 300.), (rows.0 - 40., 300.)).unwrap();
+    ui.expect_count(ITEM, 0).unwrap();
+    ui.expect_absent("dock.right").unwrap();
+
+    // The arrow keys go from None to the first view.
+    ui.click("doc.filter").unwrap();
+    open(&mut ui);
+    ui.press("down").unwrap();
+    ui.press("down").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_count(ITEM, 0).unwrap();
+    ui.expect_selected("dock.right.tab.output", true).unwrap();
+    ui.expect_focused("doc.filter").unwrap();
+}
+
+#[gpui::test]
+fn a_table_stacks_its_cells_in_a_narrow_dock(cx: &mut TestAppContext) {
+    let platform = Platform::builder().module(SidebarPlugin).build();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let resize = |ui: &mut Ui<'_>, by: f32| {
+        let dock = ui.visible("dock.right").unwrap().bounds;
+        let edge = (dock.x, dock.y + dock.height / 2.);
+        ui.drag(edge, (edge.0 - by, edge.1)).unwrap();
+        ui.expect_extent("dock.right", false, dock.width + by)
+            .unwrap();
+    };
+    for view in ["table", "grid"] {
+        scenarios::choose_right_pane(&mut ui, &format!("test.{view}")).unwrap();
+        let (cells, rows) = (
+            format!("view.test.{view}.stacked."),
+            format!("view.test.{view}.row."),
+        );
+        let snapshot = ui.expect_count(&cells, 2).unwrap();
+        let dock = snapshot.find("dock.right").unwrap().bounds;
+        for (index, message) in ["mismatched types", "unresolved module"].iter().enumerate() {
+            let top = snapshot.find(&format!("{cells}{index}")).unwrap();
+            assert_eq!(top.label, *message);
+            assert!(top.bounds.width > dock.width - 20., "{top:?} in {dock:?}");
+            assert_eq!(top.visible, Some(top.bounds));
+            let row = snapshot.find(&format!("{rows}{index}")).unwrap();
+            assert!(row.bounds.height > 2. * top.bounds.height, "{row:?}");
+        }
+        ui.click(&format!("{rows}0")).unwrap();
+        ui.expect_selected(&format!("{rows}0"), true).unwrap();
+        ui.click(&format!("{rows}1")).unwrap();
+        ui.expect_selected(&format!("{rows}1"), true).unwrap();
+
+        resize(&mut ui, 160.);
+        ui.expect_count(&cells, 0).unwrap();
+        let wide = ui.visible(&format!("{rows}1")).unwrap();
+        assert!(wide.selected && wide.bounds.height < 40., "{wide:?}");
+        resize(&mut ui, -160.);
+        ui.expect_count(&cells, 2).unwrap();
+    }
+    // The component's keyboard control works on stacked rows too.
+    ui.press("up").unwrap();
+    ui.expect_selected("view.test.grid.row.0", true).unwrap();
 }
 
 #[gpui::test]
@@ -1129,6 +1495,17 @@ fn broken_pointer_delivery_fails_the_pointer_scenarios(cx: &mut TestAppContext) 
             Fault::MisaimPointer { dx: 60., dy: 0. },
             "dock-layout-controls",
             "`dock.left` to be 350 wide",
+        ),
+        (
+            Fault::DropPointer,
+            "side-panes",
+            "`dock.left-lower` to be 300 high",
+        ),
+        (
+            // 40 px lower is inside Outline, below its divider and tab.
+            Fault::MisaimPointer { dx: 0., dy: 40. },
+            "side-panes",
+            "`dock.left-lower` to be 300 high",
         ),
     ] {
         let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));

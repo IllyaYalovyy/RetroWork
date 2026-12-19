@@ -245,12 +245,11 @@ impl PlatformBuilder {
             restoring: RestoredDocuments::default(),
         };
         platform.report_modules();
-        for location in [ViewLocation::Left, ViewLocation::Bottom] {
-            if let Some(first) = platform.contributions.views(location).first() {
-                let first = first.id.clone();
-                platform.shell.set_active_view(location, first);
-            }
-        }
+        let docked = (ViewLocation::DOCKS.into_iter())
+            .flat_map(|location| platform.contributions.views(location))
+            .cloned()
+            .collect();
+        platform.shell.dock_views(docked);
         let recovered_edit = self
             .recovery
             .as_deref()
@@ -525,6 +524,14 @@ impl Platform {
             .commands
             .get(command)
             .is_some_and(|command| command.hide_when_unavailable)
+    }
+
+    /// Whether a menu should open the choices of this command in a submenu.
+    pub fn command_choices_in_submenu(&self, command: &CommandId) -> bool {
+        self.contributions
+            .commands
+            .get(command)
+            .is_some_and(|command| command.choices_in_submenu)
     }
 
     /// The values a choosing command can run with now, or `None` for a
@@ -894,9 +901,10 @@ impl Platform {
         if self.shutting_down.get() {
             return false;
         }
-        let Some(location) = self.contributions.view(view).map(|spec| spec.location) else {
+        let Some(spec) = self.contributions.view(view) else {
             return false;
         };
+        let location = self.shell.dock_of(view).unwrap_or(spec.location);
         self.shell.set_active_view(location, view.clone());
         self.shell.set_dock_visible(location, true);
         self.shell.set_view_context(location, context);
@@ -1004,8 +1012,7 @@ impl Platform {
             schema: STATE_SCHEMA_VERSION,
             documents,
             active_document,
-            active_views: [ViewLocation::Left, ViewLocation::Bottom]
-                .into_iter()
+            active_views: (ViewLocation::DOCKS.into_iter())
                 .filter_map(|location| {
                     self.shell
                         .active_view(location)
@@ -1646,19 +1653,6 @@ impl Platform {
         if let Some(index) = active {
             self.shell.activate_document(index);
         }
-        for (location, view) in &state.active_views {
-            let (Some(location), Ok(view)) = (ViewLocation::parse(location), ViewId::new(view))
-            else {
-                continue;
-            };
-            if self
-                .contributions
-                .view(&view)
-                .is_some_and(|spec| spec.location == location)
-            {
-                self.shell.set_active_view(location, view);
-            }
-        }
         self.shell.trace_mut().record(
             "state.restored",
             format!("{} documents", self.restoring.restored),
@@ -1666,6 +1660,16 @@ impl Platform {
         self.show_restore_status();
         if let Some(saved) = &state.layout {
             self.restore_layout(saved);
+        }
+        // After the layout, which says which view is in the right dock.
+        for (location, view) in &state.active_views {
+            let (Some(location), Ok(view)) = (ViewLocation::parse(location), ViewId::new(view))
+            else {
+                continue;
+            };
+            if self.shell.dock_of(&view) == Some(location) {
+                self.shell.set_active_view(location, view);
+            }
         }
         let mut sessions = std::mem::take(&mut state.modules);
         for (owner, module) in self.contributions.session_states.clone() {

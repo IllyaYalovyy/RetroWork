@@ -25,6 +25,7 @@ mod dependency_changes;
 mod everyday;
 mod git;
 mod git_sync;
+mod panes;
 mod shortcuts;
 mod terminal;
 mod verification;
@@ -61,6 +62,8 @@ pub use git::{
 pub use git_sync::{
     DROPPED_BRANCH_PICKER, GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync,
 };
+use panes::side_panes;
+pub use panes::{DROPPED_PANE_DIVIDER, MISAIMED_PANE_DIVIDER, SIDE_PANES, choose_right_pane};
 pub use shortcuts::{DROPPED_SHORTCUT, KEYBOARD_SHORTCUTS, open_by_shortcut};
 pub use terminal::*;
 pub use verification::{
@@ -357,6 +360,12 @@ pub const SCENARIOS: &[Scenario] = &[
         native_only: false,
     },
     Scenario {
+        name: SIDE_PANES,
+        proves: "navigation tabs switch above a visible Outline; the divider between them resizes both; View > Outline hides and shows only Outline; View > Right Pane and the command palette put one bottom pane at a time in a resizable right dock and return it to its place; Reset Layout restores every pane and the tabs of a fresh launch",
+        run: side_panes,
+        native_only: false,
+    },
+    Scenario {
         name: "process-plugin-action",
         proves: "a command implemented by an out-of-process plugin changes the Output",
         run: process_plugin_action,
@@ -490,7 +499,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "rust-analyzer-diagnostics-and-navigation",
-        proves: "rust-analyzer errors are underlined and listed in Problems, and definitions, references and symbols open the right file and place by keyboard, menu and pointer; Alt+Left and Alt+Right return from a definition and a listed result; outdated results are refused",
+        proves: "rust-analyzer errors are underlined and listed in Problems, and definitions, references and symbols open the right file and place by keyboard, menu and pointer; Alt+Left and Alt+Right return from a definition and a listed result; outdated results are refused; Navigation and Problems chosen for the right dock by keyboard show each location and message and open it",
         run: rust_analyzer_diagnostics_and_navigation,
         native_only: true,
     },
@@ -520,7 +529,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: RUST_OUTLINE,
-        proves: "the Outline menu, shortcut, dock tab and symbol rows work with real input; nested symbols follow unsaved text and tab changes, and caret motion updates the highlight",
+        proves: "the Outline menu, shortcut and symbol rows work with real input; nested symbols follow unsaved text and tab changes, and caret motion highlights its symbol and keeps it in view in a list taller than the pane",
         run: rust_outline,
         native_only: true,
     },
@@ -1626,7 +1635,50 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     let symbol = row_where(ui, NAVIGATION_ROW, main_function)?;
     ui.click(&symbol)?;
     ui.expect_text_contains("doc.position", "Ln 2, Col 4")?;
-    ui.checkpoint("symbol-opened")
+    ui.checkpoint("symbol-opened")?;
+    read_results_in_the_right_dock(ui)
+}
+
+/// Puts Navigation and then Problems in the right dock, which has the width it
+/// starts with, and checks that each still shows what its rows are about and
+/// opens it. Both end up in the bottom dock again.
+fn read_results_in_the_right_dock(ui: &mut Ui<'_>) -> Outcome {
+    panes::choose_right_pane_by_keyboard(ui, "language-server.locations", "Navigation")?;
+    let symbol = expect_stacked(ui, NAVIGATION_ROW, "app/src/main.rs:1:5")?;
+    ui.checkpoint("navigation-on-the-right")?;
+    ui.click(&symbol)?;
+    ui.expect_text_contains("doc.position", "Ln 1, Col 5")?;
+    panes::choose_right_pane_by_keyboard(ui, "projects.problems", "Problems")?;
+    ui.expect_present(NAVIGATION_TAB)?;
+    let problem = expect_stacked(ui, PROBLEM_ROW, "unresolved module")?;
+    ui.checkpoint("problems-on-the-right")?;
+    ui.click(&problem)?;
+    ui.expect_text_contains("doc.position", "Ln 1, Col 1")?;
+    panes::choose_right_pane(ui, "none")?;
+    ui.expect_absent("dock.right")?;
+    ui.expect_present(PROBLEMS_TAB)
+}
+
+/// Waits for a row of the table in the right dock whose top cell contains
+/// `text` and spans the dock, above the other cells of its row. Returns the
+/// row's element id.
+fn expect_stacked(ui: &mut Ui<'_>, rows: &str, text: &str) -> Outcome<String> {
+    let cells = rows.replace(".row.", ".stacked.");
+    let snapshot = ui.wait_for(&format!("{text:?} in a row of stacked cells"), |snapshot| {
+        (snapshot.with_prefix(&cells).iter()).any(|cell| cell.label.contains(text))
+    })?;
+    let top = (snapshot.with_prefix(&cells).into_iter())
+        .find(|cell| cell.label.contains(text))
+        .expect("the condition found it");
+    let id = top.id.replace(".stacked.", ".row.");
+    let dock = snapshot.find("dock.right").ok_or("no right dock")?.bounds;
+    let row = snapshot.find(&id).ok_or(format!("no `{id}`"))?.bounds;
+    if top.bounds.width < dock.width - 20. || row.height < top.bounds.height * 1.4 {
+        return Err(format!(
+            "{top:?} does not span {dock:?} at the top of {row:?}"
+        ));
+    }
+    Ok(id)
 }
 
 /// Expands macros using the real rust-analyzer.
@@ -2092,7 +2144,7 @@ fn page_rust_modules(ui: &mut Ui<'_>, nested: &str, inactive: &str) -> Outcome {
 pub const RUST_OUTLINE: &str = "rust-outline";
 /// Keyboard fault applied to the Outline shortcut.
 pub const DROPPED_OUTLINE_SHORTCUT: &str = "dropped-outline-shortcut";
-const OUTLINE_TAB: &str = "dock.left.tab.language-server.outline";
+const OUTLINE_TAB: &str = "dock.left-lower.tab.language-server.outline";
 const OUTLINE_ROW: &str = "view.language-server.outline.node.";
 
 fn rust_outline(ui: &mut Ui<'_>) -> Outcome {
@@ -2108,6 +2160,10 @@ fn rust_outline(ui: &mut Ui<'_>) -> Outcome {
     ui.click(&main)?;
     ui.click("doc.source")?;
 
+    // Showing Outline shows the left dock, with Projects above it.
+    ui.click(PROJECTS_TAB)?;
+    ui.press("ctrl-b")?;
+    ui.expect_absent(OUTLINE_TAB)?;
     let mark = ui.trace_mark()?;
     ui.click("menu.view")?;
     ui.expect_present("menu.view.outline")?;
@@ -2117,10 +2173,11 @@ fn rust_outline(ui: &mut Ui<'_>) -> Outcome {
         mark,
         &[
             ("ui.activate", "menu.view.outline"),
-            ("view.activated", "language-server.outline"),
+            ("layout.changed", "left 230 shown"),
         ],
     )?;
     ui.expect_selected(OUTLINE_TAB, true)?;
+    ui.expect_selected(PROJECTS_TAB, true)?;
     outline_row(ui, "main")?;
     ui.click("doc.source")?;
 
@@ -2148,8 +2205,14 @@ fn rust_outline(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_focused("doc.source")?;
     ui.press_repeatedly("right", 21)?;
     ui.expect_selected(&child, true)?;
+    follow_caret_in_outline(ui)?;
 
-    ui.click(&library)?;
+    // Projects opens a source while Outline stays in view and follows it.
+    let source = project_node("target:greeter:lib:greeter");
+    reveal_project_item(ui, &source)?;
+    ui.double_click(&source)?;
+    ui.expect_selected(&library, true)?;
+    ui.expect_selected(PROJECTS_TAB, true)?;
     outline_row(ui, "greeting")?;
     ui.expect_absent(&child)?;
     ui.checkpoint("outline-other-tab")?;
@@ -2158,31 +2221,94 @@ fn rust_outline(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_count(OUTLINE_ROW, 0)?;
     ui.checkpoint("outline-unserved")?;
 
+    // The shortcut hides Outline alone, and shows it for the file open then.
+    toggle_outline_by_shortcut(ui, false)?;
+    ui.expect_selected(PROJECTS_TAB, true)?;
+    ui.checkpoint("outline-hidden")?;
     ui.click(&main)?;
-    reach_dock_tab(ui, "left", PROJECTS_TAB)?;
     ui.click("doc.source")?;
-    show_outline_shortcut(ui)?;
+    toggle_outline_by_shortcut(ui, true)?;
     outline_row(ui, "outline_inner")?;
     ui.expect_focused("doc.source")?;
-    ui.checkpoint("outline-shortcut")?;
-
-    reach_dock_tab(ui, "left", PROJECTS_TAB)?;
-    let mark = ui.trace_mark()?;
-    reach_dock_tab(ui, "left", OUTLINE_TAB)?;
-    ui.expect_trace(
-        mark,
-        &[
-            ("ui.activate", OUTLINE_TAB),
-            ("view.activated", "language-server.outline"),
-        ],
-    )?;
-    ui.expect_selected(OUTLINE_TAB, true)?;
-    outline_row(ui, "outline_inner")?;
-    ui.checkpoint("outline-dock-tab")
+    ui.checkpoint("outline-shortcut")
 }
 
-/// Shows Outline from the editor and checks that the shortcut reached it.
-pub fn show_outline_shortcut(ui: &mut Ui<'_>) -> Outcome {
+/// Adds more symbols than Outline has room for below Projects, and checks that
+/// the caret's symbol is in view wherever the caret goes.
+fn follow_caret_in_outline(ui: &mut Ui<'_>) -> Outcome {
+    ui.press("ctrl-end")?;
+    // An empty line above the first of them belongs to no symbol.
+    ui.press("enter")?;
+    for row in 1..=12 {
+        ui.press("enter")?;
+        ui.type_text(&format!("struct Row{row};"))?;
+        // Every key sends an edit through a bounded queue. Typing on while
+        // rust-analyzer is busy could fill it.
+        outline_row(ui, &format!("Row{row}"))?;
+    }
+    ui.press("left")?;
+    expect_outline_follows(ui, "Row12")?;
+    ui.checkpoint("outline-follows-down")?;
+    ui.press("ctrl-home")?;
+    expect_outline_follows(ui, "main")?;
+    ui.checkpoint("outline-follows-up")?;
+
+    // After looking elsewhere in the list, the next caret move returns to the
+    // symbol, even within it.
+    look_past_in_outline(ui, "main")?;
+    ui.press("right")?;
+    expect_outline_follows(ui, "main")?;
+
+    // So does leaving the symbol and coming back to the same place.
+    let first = outline_row(ui, "Row1")?;
+    ui.click(&first)?;
+    ui.press("home")?;
+    ui.expect_text_contains("doc.position", "Ln 6, Col 1")?;
+    expect_outline_follows(ui, "Row1")?;
+    look_past_in_outline(ui, "Row1")?;
+    ui.press("up")?;
+    ui.expect_text_contains("doc.position", "Ln 5, Col 1")?;
+    ui.wait_for("no symbol selected in Outline", |snapshot| {
+        (snapshot.with_prefix(OUTLINE_ROW).iter()).all(|row| !row.selected)
+    })?;
+    ui.press("down")?;
+    ui.expect_text_contains("doc.position", "Ln 6, Col 1")?;
+    expect_outline_follows(ui, "Row1")?;
+    ui.checkpoint("outline-follows-back")
+}
+
+/// Scrolls Outline down with the wheel until the symbol `name` is cut off or
+/// out of view.
+fn look_past_in_outline(ui: &mut Ui<'_>, name: &str) -> Outcome {
+    let list = ui.visible("dock.left-lower")?.bounds.center();
+    ui.scroll_at(list, 5)?;
+    ui.wait_for(&format!("Outline scrolled past {name}"), |snapshot| {
+        !outline_shows(snapshot, name)
+    })
+    .map(drop)
+}
+
+/// Whether Outline has the symbol `name` selected and wholly in view.
+fn outline_shows(snapshot: &UiSnapshot, name: &str) -> bool {
+    (snapshot.with_prefix(OUTLINE_ROW).iter()).any(|row| {
+        let whole = (row.visible).is_some_and(|seen| seen.height >= row.bounds.height - 0.5);
+        row.label == name && row.selected && whole
+    })
+}
+
+fn expect_outline_follows(ui: &mut Ui<'_>, name: &str) -> Outcome {
+    ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
+        ui.wait_for(
+            &format!("{name} selected and in view in Outline"),
+            |snapshot| outline_shows(snapshot, name),
+        )
+        .map(drop)
+    })?;
+    ui.expect_selected(PROJECTS_TAB, true)
+}
+
+/// Hides Outline or shows it again with its shortcut.
+pub fn toggle_outline_by_shortcut(ui: &mut Ui<'_>, shown: bool) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.press("ctrl-alt-u")?;
     ui.expect_trace(
@@ -2192,7 +2318,11 @@ pub fn show_outline_shortcut(ui: &mut Ui<'_>) -> Outcome {
             ("command.executed", "language-server.show-outline"),
         ],
     )?;
-    ui.expect_selected(OUTLINE_TAB, true)
+    if shown {
+        ui.expect_selected(OUTLINE_TAB, true)
+    } else {
+        ui.expect_absent(OUTLINE_TAB)
+    }
 }
 
 fn outline_row(ui: &mut Ui<'_>, name: &str) -> Outcome<String> {
@@ -3681,7 +3811,8 @@ pub fn reveal_project_item(ui: &mut Ui<'_>, id: &str) -> Outcome {
     for _ in 0..12 {
         let snapshot = ui.wait_for(id, |snapshot| snapshot.find(id).is_some())?;
         let row = snapshot.find(id).expect("the row was found");
-        if row.visible.is_some() {
+        // The edge of a cut-off row can lie under the divider below the tree.
+        if (row.visible).is_some_and(|seen| seen.height >= row.bounds.height - 0.5) {
             return Ok(());
         }
         let direction = if row.bounds.y > area.1 { 1 } else { -1 };
@@ -7962,10 +8093,12 @@ pub fn dock_layout_controls(ui: &mut Ui<'_>) -> Outcome {
 /// How far [`arrange_docks`] drags each divider.
 const ARRANGED_LEFT_GAIN: f32 = 90.;
 const ARRANGED_BOTTOM_GAIN: f32 = 60.;
+const ARRANGED_LOWER_GAIN: f32 = 40.;
+const ARRANGED_RIGHT_GAIN: f32 = 30.;
 
 /// Leaves the docks the way [`expect_arranged_docks`] looks for after a
-/// restart: the Projects view in front of the left dock, which is hidden
-/// after both docks were made larger with the pointer.
+/// restart: every dock made larger with the pointer, Problems in the right dock,
+/// Projects in front on the left, and then Outline and the left dock hidden.
 pub fn arrange_docks(ui: &mut Ui<'_>) -> Outcome {
     let default = DockLayout::default();
     ui.click(PROJECTS_TAB)?;
@@ -7982,12 +8115,30 @@ pub fn arrange_docks(ui: &mut Ui<'_>) -> Outcome {
         true,
         default.bottom.size + ARRANGED_BOTTOM_GAIN,
     )?;
+    panes::choose_right_pane(ui, "projects.problems")?;
+    let right = ui.visible("dock.right")?.bounds;
+    let (x, y) = (right.x, right.y + right.height / 2.);
+    ui.drag((x, y), (x - ARRANGED_RIGHT_GAIN, y))?;
+    ui.expect_extent(
+        "dock.right",
+        false,
+        default.right_width + ARRANGED_RIGHT_GAIN,
+    )?;
+    let lower = ui.visible("dock.left-lower")?.bounds;
+    let (x, y) = bottom_divider(&lower);
+    ui.drag((x, y), (x, y - ARRANGED_LOWER_GAIN))?;
+    ui.expect_extent(
+        "dock.left-lower",
+        true,
+        default.left_lower.size + ARRANGED_LOWER_GAIN,
+    )?;
+    toggle_outline_by_shortcut(ui, false)?;
     ui.press("ctrl-b")?;
     ui.expect_absent("dock.left")
 }
 
-/// Checks the layout [`arrange_docks`] left behind: the sizes, the hidden
-/// left dock and the view in front of it.
+/// Checks the layout [`arrange_docks`] left behind: the pane on the right, the
+/// sizes, the hidden left panes and the view in front.
 pub fn expect_arranged_docks(ui: &mut Ui<'_>) -> Outcome {
     let default = DockLayout::default();
     ui.expect_absent("dock.left")?;
@@ -7996,8 +8147,25 @@ pub fn expect_arranged_docks(ui: &mut Ui<'_>) -> Outcome {
         true,
         default.bottom.size + ARRANGED_BOTTOM_GAIN,
     )?;
+    ui.expect_extent(
+        "dock.right",
+        false,
+        default.right_width + ARRANGED_RIGHT_GAIN,
+    )?;
+    let problems = panes::dock_tab(ViewLocation::Right, "projects.problems");
+    ui.click(&problems)?;
+    ui.expect_selected(&problems, true)?;
+    ui.expect_absent(PROBLEMS_TAB)?;
     ui.press("ctrl-b")?;
     ui.expect_extent("dock.left", false, default.left.size + ARRANGED_LEFT_GAIN)?;
+    ui.expect_selected(PROJECTS_TAB, true)?;
+    ui.expect_absent("dock.left-lower")?;
+    toggle_outline_by_shortcut(ui, true)?;
+    ui.expect_extent(
+        "dock.left-lower",
+        true,
+        default.left_lower.size + ARRANGED_LOWER_GAIN,
+    )?;
     ui.expect_selected(PROJECTS_TAB, true)
 }
 

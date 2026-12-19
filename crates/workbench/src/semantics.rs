@@ -20,10 +20,12 @@
 //! | `toolbar.<item>.<choice>` | item of a toolbar selector's open dropdown |
 //! | `dialog.<view>.close` | Close button of a view's dialog |
 //! | `dialog.<question>.cancel`, `.confirm`, `.message` | buttons and wording of a yes-or-no question: `discard` or `overwrite` |
-//! | `dock.<left\|bottom>` | a shown dock; its bounds are its size, and it is absent while hidden |
+//! | `dock.<left\|left-lower\|bottom\|right>` | a shown dock or pane of the left dock; its bounds are its size, and it is absent while hidden or empty |
 //! | `dock.area` | the area shared by the docks and documents |
-//! | `dock.<left\|bottom>.tab.<view>` | tab of a docked view |
+//! | `dock.<location>.tab.<view>` | tab of a docked view |
 //! | `view.<view>.node.<node>` | tree node |
+//! | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
+//! | `view.<view>.stacked.<n>` | the top cell of a table row that stacks its cells; present only while the table is too narrow for its columns |
 //! | `view.<view>.line.<n>` | text line |
 //! | `view.<view>.prop.<name>` | property row; value is the property value |
 //! | `view.<view>.empty` | hint shown for empty content |

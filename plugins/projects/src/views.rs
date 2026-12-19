@@ -164,11 +164,11 @@ impl ViewProvider for TreeView {
         ViewContent::Tree(TreeModel {
             roots,
             selected: state.active.selected.clone(),
-            input: None,
             empty_hint: state
                 .open_error
                 .clone()
                 .unwrap_or_else(|| "Use File > Import Project or Open Project.".into()),
+            ..TreeModel::default()
         })
     }
 

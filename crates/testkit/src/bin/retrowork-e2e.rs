@@ -1699,7 +1699,7 @@ fn run_source_files(
 }
 
 const PERSISTENCE: &str = "persistence-across-restart";
-const PERSISTENCE_PROVES: &str = "File > Exit ends the process cleanly and the next start restores tabs, filter, panel, dock sizes, hidden docks and the view in front of each dock";
+const PERSISTENCE_PROVES: &str = "File > Exit ends the process cleanly and the next start restores tabs, filter, panel, dock sizes, hidden docks, the right pane and the view in front of each dock";
 
 fn run_persistence(
     server: &XServer,
@@ -2430,8 +2430,12 @@ fn run_session(
                 ui.click(scenarios::FILES_TAB)?;
                 ui.expect_text(&scenarios::file_node("."), "collapsed")?;
                 scenarios::open_project(ui, "finder-alpha", "alpha")?;
-                ui.click("view.projects.tree.node.p2/file:src")?;
-                ui.double_click("view.projects.tree.node.p2/file:src/reader.rs")?;
+                let folder = "view.projects.tree.node.p2/file:src";
+                let reader = "view.projects.tree.node.p2/file:src/reader.rs";
+                scenarios::reveal_project_item(ui, folder)?;
+                ui.click(folder)?;
+                scenarios::reveal_project_item(ui, reader)?;
+                ui.double_click(reader)?;
                 ui.expect_text("doc.source", "alpha source")?;
                 scenarios::open_project(ui, "finder-beta", "beta")?;
                 ui.click(&main)?;
@@ -2955,6 +2959,17 @@ fn run_negative_controls(
             "dock-layout-controls",
         ),
         (
+            scenarios::DROPPED_PANE_DIVIDER,
+            Fault::DropPointer,
+            scenarios::SIDE_PANES,
+        ),
+        (
+            scenarios::MISAIMED_PANE_DIVIDER,
+            // 40 px lower is inside Outline, below its divider and tab.
+            Fault::MisaimPointer { dx: 0., dy: 40. },
+            scenarios::SIDE_PANES,
+        ),
+        (
             "misaimed-pointer-opening-settings",
             // 40 px lower is below the menu bar, so the File menu never opens.
             Fault::MisaimPointer { dx: 0., dy: 40. },
@@ -3132,7 +3147,7 @@ fn run_negative_controls(
                         (scenarios::RUST_MACRO_EXPANSION, _) => {
                             scenarios::choose_macro_expansion(&mut ui)
                         }
-                        (scenarios::RUST_OUTLINE, _) => scenarios::show_outline_shortcut(&mut ui),
+                        (scenarios::RUST_OUTLINE, _) => scenarios::toggle_outline_by_shortcut(&mut ui, false),
                         (scenarios::RUST_SYMBOL_NAVIGATION, _) => {
                             scenarios::navigate_rust_symbols(&mut ui)
                         }
@@ -3209,6 +3224,9 @@ fn run_negative_controls(
                 }
                 if name == scenarios::DROPPED_ATTACH && outcome.is_err() {
                     Ui::new(&mut app).expect_no_trace(0, "debug.attach")?;
+                }
+                if scenario == scenarios::SIDE_PANES && outcome.is_err() {
+                    Ui::new(&mut app).expect_no_trace(0, "layout.changed")?;
                 }
                 app.screenshot("after")?;
                 Ok::<_, String>(outcome)
@@ -3312,6 +3330,9 @@ fn run_negative_controls(
                             "timed out waiting for `dialog.save-manifests-before-launch.confirm`"
                         }
                         scenarios::DROPPED_FILE_RENAME => "trace has no `file.renamed",
+                        scenarios::DROPPED_PANE_DIVIDER | scenarios::MISAIMED_PANE_DIVIDER => {
+                            "timed out waiting for `dock.left-lower` to be 300 high"
+                        }
                         scenarios::DROPPED_DEBUG_BREAKPOINT
                         | scenarios::DROPPED_DEBUG_FRAME
                         | scenarios::DROPPED_GUTTER_CLICK => "trace has no `ui.mouse_down",

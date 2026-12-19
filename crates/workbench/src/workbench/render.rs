@@ -4,18 +4,18 @@ use std::collections::HashSet;
 
 use super::*;
 use gpui::component::{
-    ActiveTheme as _, Disableable as _, ElementExt as _, ResizableState, Size,
-    button::Button,
-    h_resizable,
-    menu::{DropdownMenu as _, PopupMenuItem},
-    resizable_panel,
+    ActiveTheme as _, Disableable as _, ElementExt as _, Size,
+    button::{Button, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     spinner::Spinner,
-    v_resizable,
 };
-use retrowork_platform::{Choice, DockLayout, StatusAction};
+use retrowork_platform::{Choice, StatusAction};
 mod components;
 mod content;
+mod docks;
+mod tables;
 pub(super) use components::{ComponentTable, ComponentTree};
+pub(super) use docks::ShownDocks;
 
 /// Keeps the first occurrence of each choice id and gives duplicates numbered
 /// suffixes that cannot take a later choice's original id.
@@ -164,6 +164,17 @@ impl Workbench {
                 ));
                 continue;
             };
+            if self.platform.command_choices_in_submenu(&command) {
+                rows.push(self.render_submenu(
+                    element_id,
+                    &item.title,
+                    command,
+                    choices,
+                    disabled.is_some(),
+                    cx,
+                ));
+                continue;
+            }
             // A choosing command lists its choices under its title; the
             // selected one is marked.
             let current = (choices.iter().find(|choice| choice.selected))
@@ -383,44 +394,13 @@ impl Workbench {
     ) -> impl IntoElement {
         let current = (choices.iter().find(|choice| choice.selected))
             .map_or_else(|| title.to_owned(), |choice| choice.label.clone());
-        let owner = cx.weak_entity();
-        let frame = Rc::clone(&self.frame);
-        let control = element_id.clone();
+        let items = self.choice_items(element_id.clone(), command, choices, cx);
         let button = Button::new(eid(element_id.clone()))
             .xsmall()
             .outline()
             .label(format!("{current} ▾"))
             .disabled(disabled.is_some())
-            .dropdown_menu(move |menu, _, _| {
-                choices
-                    .iter()
-                    .zip(choice_ids(&choices))
-                    .fold(menu, |menu, (choice, id)| {
-                        let id = format!("{control}.{id}");
-                        let label = choice.label.clone();
-                        let frame = Rc::clone(&frame);
-                        let (owner, command, args) =
-                            (owner.clone(), command.clone(), choice.args.clone());
-                        let control = control.clone();
-                        let selected = choice.selected;
-                        menu.item(
-                            PopupMenuItem::element(move |_, _| {
-                                div().relative().child(label.clone()).child(
-                                    Probe::new(id.clone(), Role::MenuItem, label.clone())
-                                        .selected(selected)
-                                        .element(&frame),
-                                )
-                            })
-                            .checked(selected)
-                            .on_click(move |_, window, cx| {
-                                let _ = owner.update(cx, |this, cx| {
-                                    this.activated(&control);
-                                    this.execute(&command, Some(&args), window, cx);
-                                });
-                            }),
-                        )
-                    })
-            });
+            .dropdown_menu(move |menu, _, _| items(menu));
         div()
             .id(eid(format!("{element_id}.selector")))
             .relative()
@@ -439,6 +419,101 @@ impl Workbench {
             .when_some(disabled, |style, reason| {
                 style.tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
             })
+    }
+
+    /// Adds the choices of `command` to a menu of the component library. Picking
+    /// one records `control` as operated and runs the command with it.
+    fn choice_items(
+        &self,
+        control: String,
+        command: CommandId,
+        choices: Vec<Choice>,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu) -> PopupMenu + use<> {
+        let owner = cx.weak_entity();
+        let frame = Rc::clone(&self.frame);
+        move |menu| {
+            (choices.iter().zip(choice_ids(&choices))).fold(menu, |menu, (choice, id)| {
+                let id = format!("{control}.{id}");
+                let label = choice.label.clone();
+                let frame = Rc::clone(&frame);
+                let (owner, command, args) = (owner.clone(), command.clone(), choice.args.clone());
+                let control = control.clone();
+                let selected = choice.selected;
+                menu.item(
+                    PopupMenuItem::element(move |_, _| {
+                        div().relative().child(label.clone()).child(
+                            Probe::new(id.clone(), Role::MenuItem, label.clone())
+                                .selected(selected)
+                                .element(&frame),
+                        )
+                    })
+                    .checked(selected)
+                    .on_click(move |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.activated(&control);
+                            // A submenu goes away with its menu, too early to
+                            // give the keyboard back itself.
+                            if let Some(previous) = (this.focus_before_menu.as_ref())
+                                .filter(|_| this.open_menu.is_some())
+                            {
+                                previous.focus(window, cx);
+                            }
+                            this.execute(&command, Some(&args), window, cx);
+                        });
+                    }),
+                )
+            })
+        }
+    }
+
+    /// The row of an open menu for a choosing command whose choices open beside
+    /// it. The submenu scrolls when the window is too low for it.
+    fn render_submenu(
+        &self,
+        element_id: String,
+        title: &str,
+        command: CommandId,
+        choices: Vec<Choice>,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current = (choices.iter().find(|choice| choice.selected))
+            .map(|choice| choice.label.clone())
+            .unwrap_or_default();
+        let items = self.choice_items(element_id.clone(), command, choices, cx);
+        let row = Button::new(eid(element_id.clone()))
+            .ghost()
+            .w_full()
+            .h(px(24.))
+            .px_3()
+            .rounded(px(0.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_between()
+                    .text_size(px(FONT_SIZE))
+                    .child(title.to_owned())
+                    .child("▸"),
+            )
+            .disabled(disabled)
+            .dropdown_menu_with_anchor(gpui::Anchor::LeftCenter, move |menu, window, _| {
+                let height = window.viewport_size().height - px(CHROME_HEIGHT);
+                items(menu.scrollable(true).max_h(height))
+            });
+        div()
+            .relative()
+            .h(px(24.))
+            // The backdrop closes the menu on mouse down.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(row)
+            .child(
+                Probe::new(element_id, Role::MenuItem, title)
+                    .value(current)
+                    .element(&self.frame),
+            )
+            .into_any_element()
     }
 
     fn tab(&self, element_id: String, title: &str, selected: bool) -> Stateful<Div> {
@@ -500,59 +575,6 @@ impl Workbench {
             .bg(chrome())
             .border_b_1()
             .border_color(border())
-    }
-
-    fn render_dock(
-        &mut self,
-        location: ViewLocation,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let views: Vec<(ViewId, String)> = self
-            .platform
-            .contributions()
-            .views(location)
-            .into_iter()
-            .map(|view| (view.id.clone(), view.title.clone()))
-            .collect();
-        let active = self.platform.shell().active_view(location).cloned();
-        let selected = (views.iter().position(|(id, _)| Some(id) == active.as_ref()))
-            .zip(active.as_ref().map(ViewId::as_str));
-        let tabs = self
-            .tab_strip(location.as_str(), selected)
-            .children(views.into_iter().map(|(id, title)| {
-                let selected = active.as_ref() == Some(&id);
-                self.tab(
-                    format!("dock.{}.tab.{id}", location.as_str()),
-                    &title,
-                    selected,
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.activated(&format!("dock.{}.tab.{id}", location.as_str()));
-                    if this.shutdown.is_some() {
-                        return;
-                    }
-                    this.platform.activate_view(&id);
-                    this.after_change(window, cx);
-                }))
-            }));
-        let content = active.and_then(|view| {
-            let content = self.platform.view_content(&view)?;
-            Some(self.render_content(
-                format!("view.{view}"),
-                ViewTarget::View(view),
-                content,
-                window,
-                cx,
-            ))
-        });
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(surface())
-            .child(tabs)
-            .child(div().flex_1().min_h_0().children(content))
     }
 
     fn render_center(
@@ -647,10 +669,8 @@ impl Workbench {
 
     /// Names the left-dock views that can open the first document.
     fn no_document_hint(&self) -> String {
-        let titles: Vec<&str> = self
-            .platform
-            .contributions()
-            .views(ViewLocation::Left)
+        let titles: Vec<&str> = (self.platform.shell())
+            .docked_views(ViewLocation::Left)
             .into_iter()
             .filter(|view| view.opens_documents)
             .map(|view| view.title.as_str())
@@ -672,8 +692,16 @@ impl Workbench {
             .flex()
             .items_center()
             .justify_center()
+            .overflow_hidden()
             .text_color(text_muted())
-            .child(text.to_owned())
+            // Wraps in a narrow dock instead of running into its neighbour.
+            .child(
+                div()
+                    .max_w_full()
+                    .px_2()
+                    .text_center()
+                    .child(text.to_owned()),
+            )
             .child(Probe::new(format!("{prefix}.empty"), Role::Text, text).element(&self.frame))
             .into_any_element()
     }
@@ -789,115 +817,6 @@ impl Workbench {
     }
 }
 
-impl Workbench {
-    /// The left dock, the documents and the bottom dock, each dock in a
-    /// resizable panel of the component library. A hidden dock is left out.
-    fn render_docks(
-        &mut self,
-        layout: DockLayout,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let has_views =
-            |this: &Self, location| !this.platform.contributions().views(location).is_empty();
-        let show_left = layout.left.visible && has_views(self, ViewLocation::Left);
-        let show_bottom = layout.bottom.visible && has_views(self, ViewLocation::Bottom);
-        let viewport = window.viewport_size();
-        let width = f32::from(viewport.width);
-        let height = f32::from(
-            self.dock_height
-                .unwrap_or_else(|| viewport.height - px(CHROME_HEIGHT)),
-        );
-        let epoch = self.dock_epoch;
-
-        let center = self.render_center(window, cx).into_any_element();
-        let column = if show_bottom {
-            let (least, most) = DockLayout::limits(ViewLocation::Bottom, height);
-            let bottom = self.dock_panel(ViewLocation::Bottom, window, cx);
-            v_resizable(("dock-rows", epoch))
-                .on_resize(self.dock_resized(ViewLocation::Bottom, 1, cx))
-                .child(
-                    // The documents keep what the bottom dock may not take.
-                    resizable_panel()
-                        .size_range(px((height - most).max(MIN_DOCUMENT_SIZE))..Pixels::MAX)
-                        .child(center),
-                )
-                .child(
-                    resizable_panel()
-                        .size(px(layout.bottom.size.clamp(least, most)))
-                        .size_range(px(least)..px(most))
-                        .fixed()
-                        .child(bottom),
-                )
-                .into_any_element()
-        } else {
-            center
-        };
-        if !show_left {
-            return column;
-        }
-        let (least, most) = DockLayout::limits(ViewLocation::Left, width);
-        let left = self.dock_panel(ViewLocation::Left, window, cx);
-        h_resizable(("dock-columns", epoch))
-            .on_resize(self.dock_resized(ViewLocation::Left, 0, cx))
-            .child(
-                resizable_panel()
-                    .size(px(layout.left.size.clamp(least, most)))
-                    .size_range(px(least)..px(most))
-                    .fixed()
-                    .child(left),
-            )
-            .child(
-                resizable_panel()
-                    .size_range(px((width - most).max(MIN_DOCUMENT_SIZE))..Pixels::MAX)
-                    .child(column),
-            )
-            .into_any_element()
-    }
-
-    /// A dock with its views, observed as `dock.<location>` so that its
-    /// laid-out size can be read from the semantic snapshot.
-    fn dock_panel(
-        &mut self,
-        location: ViewLocation,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let name = location.as_str();
-        div()
-            .relative()
-            .size_full()
-            .child(self.render_dock(location, window, cx))
-            .child(
-                Probe::new(format!("dock.{name}"), Role::Dock, format!("{name} dock"))
-                    .element(&self.frame),
-            )
-            .into_any_element()
-    }
-
-    /// What happens when the user lets go of a dock's divider: the dock's
-    /// panel (number `panel` of its group) tells the platform its new size.
-    fn dock_resized(
-        &self,
-        location: ViewLocation,
-        panel: usize,
-        cx: &Context<Self>,
-    ) -> impl Fn(&Entity<ResizableState>, &mut Window, &mut App) + 'static {
-        let owner = cx.weak_entity();
-        move |state, _, cx| {
-            let Some(size) = state.read(cx).sizes().get(panel).copied() else {
-                return;
-            };
-            let _ = owner.update(cx, |this, cx| {
-                this.activated(&format!("dock.{}.divider", location.as_str()));
-                this.platform.set_dock_size(location, f32::from(size));
-                this.seen_layout = *this.platform.shell().layout();
-                cx.notify();
-            });
-        }
-    }
-}
-
 impl Focusable for Workbench {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -927,14 +846,14 @@ impl Render for Workbench {
             left.unwrap_or(0.)
         };
 
-        let layout = *self.platform.shell().layout();
-        if layout != self.seen_layout {
-            // A command or a restart changed the layout: panels measured
-            // for the old one must start again from the new sizes.
-            self.seen_layout = layout;
+        let shown = self.shown_docks();
+        if shown != self.seen_docks {
+            // A command or a restart changed which docks are shown or their
+            // sizes: panels measured for the old ones must start again.
+            self.seen_docks = shown;
             self.dock_epoch += 1;
         }
-        let docks = self.render_docks(layout, window, cx);
+        let docks = self.render_docks(window, cx);
         let dock_height = self.dock_height;
         let workbench = cx.weak_entity();
         let dock_area = div()

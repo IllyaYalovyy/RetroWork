@@ -405,7 +405,7 @@ impl ViewProvider for SourcesView {
             selected: state.selected_node.clone(),
             empty_hint: "No log sources. Install a package that contributes `logs.sources`."
                 .to_owned(),
-            input: None,
+            ..TreeModel::default()
         })
     }
 
@@ -686,11 +686,7 @@ pub struct LogsModule;
 
 impl Module for LogsModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            MODULE_ID,
-            "Log Explorer",
-            Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
-        )
+        ModuleManifest::bundled(MODULE_ID, "Log Explorer", Version::new(0, 1, 0))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {

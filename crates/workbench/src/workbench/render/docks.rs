@@ -1,0 +1,265 @@
+//! The docks around the documents, with their tabs and dividers. Each dock is a
+//! resizable panel of the component library.
+
+use super::*;
+use gpui::component::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable};
+use retrowork_platform::DockLayout;
+
+/// The size of each dock of [`ViewLocation::DOCKS`], or `None` while it is
+/// hidden or has no views.
+pub(in crate::workbench) type ShownDocks = [Option<f32>; ViewLocation::DOCKS.len()];
+
+/// A dock's panel in a resizable group.
+#[derive(Clone, Copy)]
+struct DockPanel {
+    location: ViewLocation,
+    size: f32,
+    least: f32,
+    most: f32,
+}
+
+impl DockPanel {
+    /// The dock at `location` in a group in which the docks and documents share
+    /// `available` pixels.
+    fn new(layout: &DockLayout, location: ViewLocation, available: f32) -> Self {
+        let (least, most) = DockLayout::limits(location, available);
+        Self {
+            location,
+            size: layout.size(location).unwrap_or(least).clamp(least, most),
+            least,
+            most,
+        }
+    }
+}
+
+impl Workbench {
+    /// Whether the dock at `location` is on screen.
+    fn is_dock_shown(&self, location: ViewLocation) -> bool {
+        let shell = self.platform.shell();
+        shell.layout().is_visible(location) && shell.active_view(location).is_some()
+    }
+
+    pub(super) fn shown_docks(&self) -> ShownDocks {
+        ViewLocation::DOCKS.map(|location| {
+            (self.is_dock_shown(location))
+                .then(|| self.platform.shell().layout().size(location))
+                .flatten()
+        })
+    }
+
+    /// The left dock, the documents above the bottom dock, and the right dock.
+    /// A dock that is hidden or has no views is left out.
+    pub(super) fn render_docks(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let layout = self.platform.shell().layout().clone();
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let height = f32::from(
+            self.dock_height
+                .unwrap_or_else(|| viewport.height - px(CHROME_HEIGHT)),
+        );
+        let epoch = self.dock_epoch;
+
+        let center = self.render_center(window, cx).into_any_element();
+        let column = if self.is_dock_shown(ViewLocation::Bottom) {
+            let panel = DockPanel::new(&layout, ViewLocation::Bottom, height);
+            let bottom = self.dock_panel(ViewLocation::Bottom, window, cx);
+            // The documents keep what the bottom dock may not take.
+            let documents = (height - panel.most).max(MIN_DOCUMENT_SIZE);
+            v_resizable(("dock-rows", epoch))
+                .child(
+                    resizable_panel()
+                        .size_range(px(documents)..Pixels::MAX)
+                        .child(center),
+                )
+                .child(self.sized_dock(panel, bottom, cx))
+                .on_resize(self.divider_released(vec![panel], cx))
+                .into_any_element()
+        } else {
+            center
+        };
+
+        let left = self.render_left_dock(&layout, height, window, cx);
+        let show_right = self.is_dock_shown(ViewLocation::Right);
+        if left.is_none() && !show_right {
+            return column;
+        }
+        let mut columns = h_resizable(("dock-columns", epoch));
+        let mut panels = Vec::new();
+        let mut free = width;
+        if let Some(left) = left {
+            let panel = DockPanel::new(&layout, ViewLocation::Left, width);
+            free -= panel.size;
+            columns = columns.child(self.sized_dock(panel, left, cx));
+            panels.push(panel);
+        }
+        let documents = resizable_panel()
+            .size_range(px(MIN_DOCUMENT_SIZE)..Pixels::MAX)
+            .child(column);
+        columns = columns.child(documents);
+        if show_right {
+            let mut panel = DockPanel::new(&layout, ViewLocation::Right, width);
+            // A window can be too narrow for both side docks at their sizes.
+            panel.size = panel.size.min(free - MIN_DOCUMENT_SIZE).max(panel.least);
+            let right = self.dock_panel(ViewLocation::Right, window, cx);
+            columns = columns.child(self.sized_dock(panel, right, cx));
+            panels.push(panel);
+        }
+        columns
+            .on_resize(self.divider_released(panels, cx))
+            .into_any_element()
+    }
+
+    /// The panes of the left dock, the upper above the lower when both are
+    /// shown. `None` while neither is.
+    fn render_left_dock(
+        &mut self,
+        layout: &DockLayout,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut pane = |location| {
+            (self.is_dock_shown(location)).then(|| self.dock_panel(location, window, cx))
+        };
+        let (upper, lower) = match (pane(ViewLocation::Left), pane(ViewLocation::LeftLower)) {
+            (Some(upper), Some(lower)) => (upper, lower),
+            (upper, lower) => return upper.or(lower),
+        };
+        let panel = DockPanel::new(layout, ViewLocation::LeftLower, height);
+        Some(
+            v_resizable(("dock-left-rows", self.dock_epoch))
+                .child(
+                    resizable_panel()
+                        .size_range(px(panel.least)..Pixels::MAX)
+                        .child(upper),
+                )
+                .child(self.sized_dock(panel, lower, cx))
+                .on_resize(self.divider_released(vec![panel], cx))
+                .into_any_element(),
+        )
+    }
+
+    /// The tabs and the front view of the dock at `location`, observed as
+    /// `dock.<location>` so that its laid-out size can be read from the
+    /// semantic snapshot.
+    fn dock_panel(
+        &mut self,
+        location: ViewLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = location.as_str();
+        let views: Vec<(ViewId, String)> = (self.platform.shell().docked_views(location))
+            .into_iter()
+            .map(|view| (view.id.clone(), view.title.clone()))
+            .collect();
+        let active = self.platform.shell().active_view(location).cloned();
+        let selected = (views.iter().position(|(id, _)| Some(id) == active.as_ref()))
+            .zip(active.as_ref().map(ViewId::as_str));
+        let strip = self.tab_strip(name, selected);
+        let tabs = views.into_iter().map(|(id, title)| {
+            let element_id = format!("dock.{name}.tab.{id}");
+            self.tab(element_id.clone(), &title, active.as_ref() == Some(&id))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.activated(&element_id);
+                    if this.shutdown.is_some() {
+                        return;
+                    }
+                    this.platform.activate_view(&id);
+                    this.after_change(window, cx);
+                }))
+        });
+        let strip = strip.children(tabs.collect::<Vec<_>>());
+        let content = active.and_then(|view| {
+            let content = self.platform.view_content(&view)?;
+            Some(self.render_content(
+                format!("view.{view}"),
+                ViewTarget::View(view),
+                content,
+                window,
+                cx,
+            ))
+        });
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(surface())
+            .child(strip)
+            .child(div().flex_1().min_h_0().children(content))
+            .child(
+                Probe::new(format!("dock.{name}"), Role::Dock, format!("{name} dock"))
+                    .element(&self.frame),
+            )
+            .into_any_element()
+    }
+
+    /// The panel of a dock that keeps its own size, with `content`.
+    fn sized_dock(
+        &self,
+        panel: DockPanel,
+        content: AnyElement,
+        cx: &Context<Self>,
+    ) -> ResizablePanel {
+        let owner = cx.weak_entity();
+        let measured = div()
+            .size_full()
+            .on_prepaint(move |bounds, window, cx| {
+                let resized = (owner.read_with(cx, |this, _| !this.resized_docks.is_empty()))
+                    .unwrap_or_default();
+                if resized {
+                    let owner = owner.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = owner.update(cx, |this, _| this.dock_laid_out(panel, bounds.size));
+                    });
+                }
+            })
+            .child(content);
+        resizable_panel()
+            .size(px(panel.size))
+            .size_range(px(panel.least)..px(panel.most))
+            .fixed()
+            .child(measured)
+    }
+
+    /// What happens when the user lets go of a divider between `panels`. Their
+    /// new sizes are read once they are laid out: the sizes the group reports
+    /// now can be those of an earlier frame.
+    fn divider_released(
+        &self,
+        panels: Vec<DockPanel>,
+        cx: &Context<Self>,
+    ) -> impl Fn(&Entity<ResizableState>, &mut Window, &mut App) + 'static {
+        let owner = cx.weak_entity();
+        move |_, _, cx| {
+            let _ = owner.update(cx, |this, cx| {
+                this.resized_docks = (panels.iter())
+                    .map(|panel| (panel.location, panel.size))
+                    .collect();
+                cx.notify();
+            });
+        }
+    }
+
+    /// Tells the platform the size of a dock that a divider gave a new one.
+    fn dock_laid_out(&mut self, panel: DockPanel, size: gpui::Size<Pixels>) {
+        let Some(before) = self.resized_docks.remove(&panel.location) else {
+            return;
+        };
+        let size = f32::from(match panel.location {
+            ViewLocation::Left | ViewLocation::Right => size.width,
+            _ => size.height,
+        });
+        if (size - before).abs() < 0.5 {
+            return;
+        }
+        self.activated(&format!("dock.{}.divider", panel.location.as_str()));
+        self.platform.set_dock_size(panel.location, size);
+        self.seen_docks = self.shown_docks();
+    }
+}

@@ -212,11 +212,7 @@ pub struct EditorModule;
 
 impl Module for EditorModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            MODULE_ID,
-            "Editor",
-            Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
-        )
+        ModuleManifest::bundled(MODULE_ID, "Editor", Version::new(0, 1, 0))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {

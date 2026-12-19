@@ -4,11 +4,16 @@ use std::{fs, path::Path, sync::Arc};
 
 use retrowork_platform::document_file::{Destination, Disk, DocumentFile, FileError, Replacement};
 
+/// Adds a read-only access rule for one named user; `kind` is `u`, or `d:u` for a directory default.
+///
+/// The rule names the current user because a user namespace may map no other ID, and the kernel
+/// refuses rules for unmapped IDs.
 #[cfg(target_os = "linux")]
-fn acl(path: &Path, rule: &str) {
+fn acl(path: &Path, kind: &str) {
+    let user = rustix::process::geteuid().as_raw();
     assert!(
         std::process::Command::new("setfacl")
-            .args(["-m", rule])
+            .args(["-m", &format!("{kind}:{user}:r--")])
             .arg(path)
             .status()
             .expect("setfacl is required for Linux metadata tests")
@@ -31,7 +36,7 @@ fn saving_preserves_access_acls_extended_attributes_and_ownership() {
     use std::os::unix::fs::MetadataExt;
     let directory = tempfile::tempdir().unwrap();
     let path = write(directory.path(), "script", "original");
-    acl(&path, "u:12345:r--");
+    acl(&path, "u");
     let source = fs::File::open(&path).unwrap();
     rustix::fs::fsetxattr(
         &source,
@@ -65,7 +70,7 @@ fn replacement_does_not_inherit_new_directory_access_rules() {
     let directory = tempfile::tempdir().unwrap();
     let path = write(directory.path(), "script", "original");
     let original_acl = attribute(&path, "system.posix_acl_access");
-    acl(directory.path(), "d:u:12345:r--");
+    acl(directory.path(), "d:u");
     let mut document = DocumentFile::open(&path, 128).unwrap();
     document.save(Arc::from("edited")).unwrap();
     assert_eq!(attribute(&path, "system.posix_acl_access"), original_acl);
@@ -455,7 +460,7 @@ fn overwriting_replaces_the_target_atomically_and_keeps_its_metadata() {
     use std::{io::Read as _, os::unix::fs::MetadataExt};
     let (directory, mut file, target) = overwrite_fixture();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o751)).unwrap();
-    acl(&target, "u:12345:r--");
+    acl(&target, "u");
     let held = fs::File::open(&target).unwrap();
     rustix::fs::fsetxattr(
         &held,

@@ -30,7 +30,7 @@ requires-api = "^0.1"              # platform API version
 
 [[dependency]]
 id = "retrowork.logs"
-version = "^0.1"
+version = "^0.1"                   # what Help > List Modules shows for it
 
 [[extension]]                      # the Log Explorer's source list
 point = "logs.sources"

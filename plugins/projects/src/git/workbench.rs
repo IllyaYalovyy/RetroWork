@@ -210,8 +210,8 @@ impl Git {
         cx.view(
             ViewId::literal(VIEW),
             "Changes",
-            ViewLocation::Bottom,
-            55,
+            ViewLocation::Left,
+            12,
             git.clone(),
         )?;
         cx.command(CommandId::literal(COMMAND), "Git Changes", |cx| {
@@ -695,6 +695,7 @@ impl ViewProvider for Git {
             selected: selection.selected.clone(),
             input: self.commit_input(shell),
             empty_hint: "Open a project inside a Git worktree.".into(),
+            ..TreeModel::default()
         })
     }
 

@@ -89,6 +89,9 @@ pub struct Extension {
 pub struct ModuleManifest {
     pub id: ModuleId,
     pub name: String,
+    /// Version of what the module offers to the modules and packages that
+    /// depend on it. It changes with that, and not with the application's own
+    /// version: a new minor version before 1.0 turns installed packages away.
     pub version: Version,
     pub kind: ModuleKind,
     /// Requirement on [`PLATFORM_API_VERSION`].

@@ -1,22 +1,26 @@
-//! Size and visibility of the left and bottom docks.
+//! The size and visibility of the docks, and the view the right dock shows.
 //!
-//! The layout is shell state: commands show and hide docks, the front end
-//! reports a resize once a drag ends, and the platform saves the layout with
-//! the rest of the session. Sizes are logical pixels.
+//! The layout is shell state: commands show and hide docks and choose the view
+//! on the right, the front end reports a resize once a drag ends, and the
+//! platform saves the layout with the rest of the session. Sizes are logical
+//! pixels.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::contribution::ViewLocation;
+use crate::{contribution::ViewLocation, id::ViewId};
 
 /// Version of the saved layout. A saved layout of another version is not
-/// used.
+/// used. A field added with a default keeps the version.
 pub const LAYOUT_VERSION: u32 = 1;
 
 /// The least and most a dock may measure, in logical pixels. The most is
 /// also limited to part of the window; see [`DockLayout::limits`].
-const LEFT_LIMITS: (f32, f32) = (140., 640.);
+const SIDE_LIMITS: (f32, f32) = (140., 640.);
 const BOTTOM_LIMITS: (f32, f32) = (70., 480.);
+
+/// The least height of each pane of the left dock.
+const LEAST_PANE_HEIGHT: f32 = 70.;
 
 /// The largest share of the window a dock may take.
 const MAX_SHARE: f32 = 0.6;
@@ -24,17 +28,40 @@ const MAX_SHARE: f32 = 0.6;
 /// One dock: how large it is and whether it is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DockState {
-    /// Width of the left dock or height of the bottom dock.
+    /// Width of the left dock, or height of the bottom dock or the lower left
+    /// pane.
     pub size: f32,
     pub visible: bool,
 }
 
-/// The layout of both docks.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// The layout of the docks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DockLayout {
     version: u32,
+    /// The left dock, with both of its panes.
     pub left: DockState,
+    /// The lower pane of the left dock, which is shown only while the dock is.
+    #[serde(default = "default_left_lower")]
+    pub left_lower: DockState,
     pub bottom: DockState,
+    #[serde(default = "default_right_width")]
+    pub right_width: f32,
+    /// The view of the bottom dock that is shown in the right dock instead. The
+    /// right dock is hidden without one. The view of a module that is not loaded
+    /// is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_view: Option<ViewId>,
+}
+
+fn default_left_lower() -> DockState {
+    DockState {
+        size: 240.,
+        visible: true,
+    }
+}
+
+fn default_right_width() -> f32 {
+    280.
 }
 
 impl Default for DockLayout {
@@ -45,85 +72,124 @@ impl Default for DockLayout {
                 size: 230.,
                 visible: true,
             },
+            left_lower: default_left_lower(),
             bottom: DockState {
                 size: 190.,
                 visible: true,
             },
+            right_width: default_right_width(),
+            right_view: None,
         }
     }
 }
 
 impl std::fmt::Display for DockLayout {
-    /// The sizes and visibility in one line, e.g. `left 230 shown, bottom 190 hidden`.
+    /// The layout in one line, e.g. `left 230 shown, left-lower 240 hidden,
+    /// bottom 190 shown, right 280 output`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let word = |dock: &DockState| if dock.visible { "shown" } else { "hidden" };
         write!(
             formatter,
-            "left {} {}, bottom {} {}",
+            "left {} {}, left-lower {} {}, bottom {} {}, right {} {}",
             self.left.size,
             word(&self.left),
+            self.left_lower.size,
+            word(&self.left_lower),
             self.bottom.size,
-            word(&self.bottom)
+            word(&self.bottom),
+            self.right_width,
+            self.right_view.as_ref().map_or("empty", ViewId::as_str),
         )
     }
 }
 
 impl DockLayout {
-    /// The state of the dock at `location`; `None` for a location that is
-    /// not a dock.
-    pub fn dock(&self, location: ViewLocation) -> Option<&DockState> {
+    /// The size of the dock at `location`; `None` for a location that is not a
+    /// dock.
+    pub fn size(&self, location: ViewLocation) -> Option<f32> {
         match location {
-            ViewLocation::Left => Some(&self.left),
-            ViewLocation::Bottom => Some(&self.bottom),
+            ViewLocation::Left => Some(self.left.size),
+            ViewLocation::LeftLower => Some(self.left_lower.size),
+            ViewLocation::Bottom => Some(self.bottom.size),
+            ViewLocation::Right => Some(self.right_width),
             ViewLocation::Dialog => None,
         }
     }
 
-    fn dock_mut(&mut self, location: ViewLocation) -> Option<&mut DockState> {
+    /// Whether the dock at `location` is shown while it has views.
+    pub fn is_visible(&self, location: ViewLocation) -> bool {
         match location {
-            ViewLocation::Left => Some(&mut self.left),
-            ViewLocation::Bottom => Some(&mut self.bottom),
-            ViewLocation::Dialog => None,
+            ViewLocation::Left => self.left.visible,
+            ViewLocation::LeftLower => self.left.visible && self.left_lower.visible,
+            ViewLocation::Bottom => self.bottom.visible,
+            ViewLocation::Right => self.right_view.is_some(),
+            ViewLocation::Dialog => false,
         }
     }
 
     /// The smallest and largest size of the dock at `location` in a window
-    /// whose docks share `available` pixels along the dock's own axis.
-    /// The largest is never below the smallest.
+    /// whose docks share `available` pixels along the dock's own axis; for the
+    /// lower left pane, the height of the left dock. The largest is never
+    /// below the smallest.
     pub fn limits(location: ViewLocation, available: f32) -> (f32, f32) {
         let (least, most) = match location {
-            ViewLocation::Bottom => BOTTOM_LIMITS,
-            _ => LEFT_LIMITS,
+            ViewLocation::LeftLower => (LEAST_PANE_HEIGHT, available - LEAST_PANE_HEIGHT),
+            ViewLocation::Bottom => (BOTTOM_LIMITS.0, BOTTOM_LIMITS.1.min(available * MAX_SHARE)),
+            _ => (SIDE_LIMITS.0, SIDE_LIMITS.1.min(available * MAX_SHARE)),
         };
-        (least, most.min(available * MAX_SHARE).max(least))
+        (least, most.max(least))
     }
 
     /// Sets the size of a dock, kept between its limits regardless of the
     /// window. A size that is not a finite number is ignored. Returns
     /// whether the layout changed.
     pub fn set_size(&mut self, location: ViewLocation, size: f32) -> bool {
-        let (least, most) = Self::limits(location, f32::MAX);
-        let Some(dock) = self.dock_mut(location).filter(|_| size.is_finite()) else {
-            return false;
+        let slot = match location {
+            ViewLocation::Left => &mut self.left.size,
+            ViewLocation::LeftLower => &mut self.left_lower.size,
+            ViewLocation::Bottom => &mut self.bottom.size,
+            ViewLocation::Right => &mut self.right_width,
+            ViewLocation::Dialog => return false,
         };
+        if !size.is_finite() {
+            return false;
+        }
+        let (least, most) = Self::limits(location, f32::MAX);
         let size = size.clamp(least, most);
-        let changed = dock.size != size;
-        dock.size = size;
+        let changed = *slot != size;
+        *slot = size;
         changed
     }
 
-    /// Shows or hides a dock. Returns whether the layout changed.
+    /// Shows or hides a dock. Showing the lower left pane shows the left dock
+    /// too. The right dock has no setting of its own: it is shown while it has a
+    /// view. Returns whether the layout changed.
     pub fn set_visible(&mut self, location: ViewLocation, visible: bool) -> bool {
-        let Some(dock) = self.dock_mut(location) else {
-            return false;
-        };
-        let changed = dock.visible != visible;
-        dock.visible = visible;
-        changed
+        let before = (
+            self.left.visible,
+            self.left_lower.visible,
+            self.bottom.visible,
+        );
+        match location {
+            ViewLocation::Left => self.left.visible = visible,
+            ViewLocation::LeftLower => {
+                self.left_lower.visible = visible;
+                self.left.visible |= visible;
+            }
+            ViewLocation::Bottom => self.bottom.visible = visible,
+            ViewLocation::Right | ViewLocation::Dialog => {}
+        }
+        before
+            != (
+                self.left.visible,
+                self.left_lower.visible,
+                self.bottom.visible,
+            )
     }
 
     /// The layout saved as `saved`, or why it cannot be used. Sizes outside
-    /// the limits are brought inside them.
+    /// the limits are brought inside them. A layout saved without the lower left
+    /// pane or the right dock has their defaults.
     pub fn restore(saved: &Value) -> Result<Self, String> {
         let version = saved.get("version").and_then(Value::as_u64);
         if version != Some(u64::from(LAYOUT_VERSION)) {
@@ -134,8 +200,8 @@ impl DockLayout {
         }
         let mut layout: Self = serde_json::from_value(saved.clone())
             .map_err(|error| format!("it is not a dock layout: {error}"))?;
-        for location in [ViewLocation::Left, ViewLocation::Bottom] {
-            let size = layout.dock(location).map_or(f32::NAN, |dock| dock.size);
+        for location in ViewLocation::DOCKS {
+            let size = layout.size(location).unwrap_or(f32::NAN);
             if !size.is_finite() || size <= 0. {
                 return Err(format!(
                     "the {} dock size {size} is not usable",
@@ -158,13 +224,17 @@ mod tests {
     fn sizes_stay_between_the_limits() {
         let mut layout = DockLayout::default();
         assert!(layout.set_size(ViewLocation::Left, 10.));
-        assert_eq!(layout.left.size, LEFT_LIMITS.0);
+        assert_eq!(layout.left.size, SIDE_LIMITS.0);
+        assert!(layout.set_size(ViewLocation::Right, 9999.));
+        assert_eq!(layout.right_width, SIDE_LIMITS.1);
+        assert!(layout.set_size(ViewLocation::LeftLower, 5.));
+        assert_eq!(layout.left_lower.size, LEAST_PANE_HEIGHT);
         assert!(layout.set_size(ViewLocation::Bottom, 9999.));
         assert_eq!(layout.bottom.size, BOTTOM_LIMITS.1);
         assert!(!layout.set_size(ViewLocation::Bottom, 9999.), "no change");
         assert!(!layout.set_size(ViewLocation::Left, f32::NAN));
         assert!(!layout.set_size(ViewLocation::Dialog, 300.));
-        assert_eq!(layout.left.size, LEFT_LIMITS.0);
+        assert_eq!(layout.left.size, SIDE_LIMITS.0);
     }
 
     #[test]
@@ -173,13 +243,24 @@ mod tests {
         assert_eq!(DockLayout::limits(ViewLocation::Left, 5000.), (140., 640.));
         assert_eq!(DockLayout::limits(ViewLocation::Bottom, 500.), (70., 300.));
         assert_eq!(DockLayout::limits(ViewLocation::Bottom, 10.), (70., 70.));
+        // The panes of the left dock share its whole height.
+        assert_eq!(
+            DockLayout::limits(ViewLocation::LeftLower, 700.),
+            (70., 630.)
+        );
+        assert_eq!(DockLayout::limits(ViewLocation::LeftLower, 10.), (70., 70.));
     }
 
     #[test]
     fn the_layout_reads_as_one_line() {
         let mut layout = DockLayout::default();
         layout.set_visible(ViewLocation::Bottom, false);
-        assert_eq!(layout.to_string(), "left 230 shown, bottom 190 hidden");
+        assert_eq!(
+            layout.to_string(),
+            "left 230 shown, left-lower 240 shown, bottom 190 hidden, right 280 empty"
+        );
+        layout.right_view = Some(ViewId::literal("a"));
+        assert!(layout.to_string().ends_with("right 280 a"));
     }
 
     #[test]
@@ -188,8 +269,30 @@ mod tests {
         assert!(layout.set_visible(ViewLocation::Left, false));
         assert!(!layout.set_visible(ViewLocation::Left, false));
         assert!(!layout.left.visible && layout.bottom.visible);
-        assert!(!layout.set_visible(ViewLocation::Dialog, false));
-        assert_eq!(layout.dock(ViewLocation::Dialog), None);
+        for location in [ViewLocation::Right, ViewLocation::Dialog] {
+            assert!(!layout.set_visible(location, true));
+            assert!(!layout.is_visible(location));
+        }
+        assert_eq!(layout.size(ViewLocation::Dialog), None);
+        layout.right_view = Some(ViewId::literal("a"));
+        assert!(layout.is_visible(ViewLocation::Right));
+    }
+
+    #[test]
+    fn the_lower_left_pane_hides_alone_and_never_shows_without_its_dock() {
+        let (dock, lower) = (ViewLocation::Left, ViewLocation::LeftLower);
+        let mut layout = DockLayout::default();
+        assert!(layout.set_visible(lower, false));
+        assert!(layout.is_visible(dock) && !layout.is_visible(lower));
+        // It stays hidden when its dock comes back.
+        layout.set_visible(dock, false);
+        layout.set_visible(dock, true);
+        assert!(!layout.is_visible(lower));
+        layout.set_visible(dock, false);
+        assert!(layout.set_visible(lower, true));
+        assert!(layout.is_visible(dock) && layout.is_visible(lower));
+        layout.set_visible(dock, false);
+        assert!(!layout.is_visible(lower));
     }
 
     #[test]
@@ -197,8 +300,26 @@ mod tests {
         let mut layout = DockLayout::default();
         layout.set_size(ViewLocation::Left, 321.);
         layout.set_visible(ViewLocation::Bottom, false);
-        let saved = serde_json::to_value(layout).unwrap();
+        layout.set_size(ViewLocation::LeftLower, 150.);
+        layout.set_visible(ViewLocation::LeftLower, false);
+        layout.set_size(ViewLocation::Right, 345.);
+        layout.right_view = Some(ViewId::literal("a"));
+        let saved = serde_json::to_value(&layout).unwrap();
         assert_eq!(DockLayout::restore(&saved), Ok(layout));
+    }
+
+    #[test]
+    fn a_layout_saved_with_two_docks_keeps_their_sizes() {
+        let saved = json!({
+            "version": 1,
+            "left": {"size": 301.0, "visible": false},
+            "bottom": {"size": 123.0, "visible": true},
+        });
+        let layout = DockLayout::restore(&saved).unwrap();
+        assert_eq!(
+            layout.to_string(),
+            "left 301 hidden, left-lower 240 shown, bottom 123 shown, right 280 empty"
+        );
     }
 
     #[test]

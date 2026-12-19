@@ -299,9 +299,8 @@ impl ViewProvider for HealthView {
         }
         ViewContent::Tree(TreeModel {
             roots,
-            selected: None,
-            input: None,
             empty_hint: "No project failures.".into(),
+            ..TreeModel::default()
         })
     }
 

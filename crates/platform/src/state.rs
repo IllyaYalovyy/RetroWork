@@ -52,7 +52,7 @@ pub struct PersistedState {
     pub documents: Vec<PersistedDocument>,
     #[serde(default)]
     pub active_document: Option<usize>,
-    /// Active view id per dock location (`left`, `bottom`).
+    /// Active view id per dock location, as [`crate::ViewLocation::as_str`] names it.
     #[serde(default)]
     pub active_views: BTreeMap<String, String>,
     /// The dock layout as [`crate::DockLayout`] serializes it. Kept loose so

@@ -1412,6 +1412,7 @@ impl ViewProvider for AssistView {
                 actions: Vec::new(),
                 caption: None,
             }),
+            ..TreeModel::default()
         })
     }
 

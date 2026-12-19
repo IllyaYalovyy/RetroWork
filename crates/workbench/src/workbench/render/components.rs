@@ -1,7 +1,11 @@
 //! Adapts platform inspection models to the component library's collection widgets.
 
-use super::*;
+use super::{
+    tables::{STACKED_ROW_HEIGHT, rest_width, stacked_row, stacked_title},
+    *,
+};
 use gpui::component::{
+    Sizable as _,
     list::ListItem,
     table::{Column, DataTable, TableDelegate, TableEvent, TableState},
     tree::{TreeEvent, TreeItem, TreeState, tree},
@@ -138,6 +142,7 @@ impl Workbench {
                     prefix: prefix.clone(),
                     frame: self.frame.clone(),
                     model: model.clone(),
+                    width: 0.,
                 };
                 let state = cx.new(|cx| TableState::new(delegate, window, cx).sortable(false));
                 let synced_selections = Rc::new(Cell::new(0_usize));
@@ -184,10 +189,29 @@ impl Workbench {
                 cx.notify();
             });
         }
-        let table_view = DataTable::new(&table.state).stripe(true);
-        let summary = &table.state.read(cx).delegate().model.summary;
+        let state = table.state.clone();
+        let summary = state.read(cx).delegate().model.summary.clone();
+        let table_view = self.fill_width(cx, move |_, width, _, cx| {
+            let stacked = state.update(cx, |state, cx| {
+                // The table has a border on both sides.
+                let width = width - 2.;
+                if state.delegate().width != width {
+                    state.delegate_mut().width = width;
+                    state.refresh(cx);
+                }
+                state.delegate().rest().is_none()
+            });
+            let table = DataTable::new(&state).stripe(true);
+            if stacked {
+                (table.with_size(Size::Size(px(STACKED_ROW_HEIGHT))))
+                    .header_row_height(px(ROW_HEIGHT + 2.))
+                    .into_any_element()
+            } else {
+                table.into_any_element()
+            }
+        });
         if summary.is_empty() {
-            return table_view.into_any_element();
+            return table_view;
         }
         div()
             .size_full()
@@ -226,11 +250,24 @@ struct Rows {
     prefix: String,
     frame: SharedFrame,
     model: TableModel,
+    /// The width the table was last laid out for.
+    width: f32,
+}
+
+impl Rows {
+    /// The width of the column without one of its own, or `None` while the rows
+    /// stack their cells in a single column.
+    fn rest(&self) -> Option<f32> {
+        rest_width(&self.model.columns, self.width)
+    }
 }
 
 impl TableDelegate for Rows {
     fn columns_count(&self, _: &App) -> usize {
-        self.model.columns.len()
+        match self.rest() {
+            Some(_) => self.model.columns.len(),
+            None => 1,
+        }
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -238,11 +275,36 @@ impl TableDelegate for Rows {
     }
 
     fn column(&self, index: usize, _: &App) -> Column {
-        let column = &self.model.columns[index];
-        Column::new(index.to_string(), column.title.clone())
-            .width(px(column.width.unwrap_or(240.)))
+        let (title, width) = match self.rest() {
+            Some(rest) => {
+                let column = &self.model.columns[index];
+                (column.title.clone(), column.width.unwrap_or(rest))
+            }
+            None => (stacked_title(&self.model.columns), self.width),
+        };
+        let column = Column::new(index.to_string(), title)
+            .width(px(width))
             .resizable(false)
-            .movable(false)
+            .movable(false);
+        if self.rest().is_some() {
+            column
+        } else {
+            // Stacked cells use the full height of their row.
+            column.paddings(gpui::Edges {
+                left: px(8.),
+                right: px(8.),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn render_last_empty_col(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        // The columns fill the table.
+        div()
     }
 
     fn render_tr(
@@ -273,23 +335,28 @@ impl TableDelegate for Rows {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let text = self.cell_label(row, col, cx).unwrap_or_default();
+        let data = &self.model.rows[row];
+        let cell = if self.rest().is_some() {
+            let text = self.cell_label(row, col, cx).unwrap_or_default();
+            div().truncate().child(text).into_any_element()
+        } else {
+            let id = format!("{}.stacked.{row}", self.prefix);
+            stacked_row(&self.model.columns, data, id, &self.frame).into_any_element()
+        };
         div()
-            .truncate()
-            .text_color(theme::tone(self.model.rows[row].tone))
+            .size_full()
+            .text_color(theme::tone(data.tone))
             .when(self.model.selected == Some(row), |cell| {
                 cell.font_weight(gpui::FontWeight::BOLD)
             })
-            .child(text)
+            .child(cell)
     }
 
     fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
-        self.model
-            .rows
-            .get(row)?
-            .cells
-            .get(col)
-            .cloned()
-            .map(Into::into)
+        let cells = &self.model.rows.get(row)?.cells;
+        match self.rest() {
+            Some(_) => cells.get(col).cloned().map(Into::into),
+            None => Some(cells.join(", ").into()),
+        }
     }
 }

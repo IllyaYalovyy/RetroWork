@@ -775,11 +775,14 @@ process-group cleanup. This change adds no dependencies or tools.
 
 ## Resizable docks and the saved layout
 
-- **Resizing: the `resizable` module of gpui-component 0.10.** The left and
-  bottom docks are `resizable_panel`s in an `h_resizable` and a `v_resizable`
-  group. The library owns the divider's hit area, cursor, drag, size limits
-  and its look; the workbench only passes sizes in and reads them when a drag
-  ends. No second library was added. The dock panels are `fixed`, so a window
+- **Resizing: the `resizable` module of gpui-component 0.10.** The docks and
+  the two panes of the left dock are `resizable_panel`s in `h_resizable` and
+  `v_resizable` groups. The library owns the divider's hit area, cursor, drag,
+  size limits and its look; the workbench only passes sizes in and measures
+  the docks when a drag ends. It does not read `ResizableState::sizes()`
+  there: when the last pointer move leaves the divider in place, the library
+  resets that list to the previous frame. No second library was added. The
+  dock panels are `fixed`, so a window
   resize keeps their size. A hidden dock is left out of its group, and the
   groups' identity includes a counter that changes whenever a command or a
   restart changes the layout, so the library measures again from the new sizes
@@ -794,8 +797,33 @@ process-group cleanup. This change adds no dependencies or tools.
   and the loss of those ids, to gain tab rearrangement that the workbench does
   not offer. The part that matters here, resizing, is the `resizable` module the
   dock itself is built on.
-- **Layout state is platform state.** The size and visibility of each dock
-  live in the shell (`DockLayout`), so View commands and shortcuts work the
+- **Fixed places.** Navigation tabs are in the upper left pane and Outline in
+  the lower one, so both are in view together, and tabs cannot be rearranged.
+  The one choice is which bottom view, if any, the right dock shows. It is a
+  command with choices, Right Pane, so the command palette offers it as well as
+  the View menu.
+- **Submenus: `PopupMenu` of gpui-component 0.10.** The View menu has no room
+  for every bottom view, so a command can ask for its choices in a submenu. It
+  is the dropdown menu that toolbar selectors already use, anchored beside the
+  row, with its scrolling and keyboard control.
+- **Tables in a narrow dock.** A table that leaves its main column, the one
+  without a width of its own, less than 200 px stacks the cells of each row
+  with that cell on top, over two lines if needed, and names every cell in a
+  tooltip. Scrolling sideways would hide the message of a problem or the place
+  of a result behind a gesture on every row. The component library's table
+  draws the same rows as one column, which keeps its keyboard control.
+- **Outline follows the caret.** A tree model can carry the caret that its
+  selected node follows. The workbench then scrolls the node into view when
+  either changes. It remembers a caret without a node too, so coming back to
+  the same place counts as a change. Other trees keep their position, because their selection also
+  changes by background work while the user reads elsewhere in them.
+- **Module versions are contracts.** A module states its version itself instead
+  of taking it from the application, since `^0.1` in an installed package stops
+  matching when the application goes to 0.2. It changes when something the
+  module offers to its dependents does.
+- **Layout state is platform state.** The size and visibility of each dock and
+  the view on the right live in the shell (`DockLayout`), so View commands and
+  shortcuts work the
   same for every front end and are testable without a window. The front end
   reports a size when a drag ends. Sizes are kept between a fixed range and
   60% of the window; the platform enforces the fixed range and the front end
@@ -807,12 +835,18 @@ process-group cleanup. This change adds no dependencies or tools.
   read or holds an impossible size gives the default layout and a warning in
   Output and the status bar, and the documents of the session still come back.
   A new field with a default keeps older state files readable, so the state
-  schema number stays at 1.
+  schema number stays at 1. A layout saved with only two docks keeps its sizes
+  and visibility and opens with Outline shown and nothing on the right.
 - **Shortcuts.** Ctrl+B and Ctrl+J hide and show the left and bottom docks,
-  Ctrl+0 resets the layout. Showing a view of a hidden dock shows the dock.
+  Ctrl+Alt+U Outline alone, and Ctrl+0 resets the layout. Showing a view of a
+  hidden dock shows the dock.
+- **Reset is not a layout change like the others.** Any other change, and a
+  restart, keep the tab in front of each dock while it is still there. Reset
+  Layout gives what a fresh launch shows, so it also brings the first tab of
+  each dock to the front.
 
 - **Tab rows scroll.** A dock can be narrower than its tabs, so each row of
-  tabs (left dock, bottom dock, documents) is a GPUI scrolling row with a
+  tabs (docks and documents) is a GPUI scrolling row with a
   scroll handle. The library's `TabBar` was not used: it would replace the
   workbench's tab elements, close buttons and semantic probes to gain what
   `overflow_x_scroll` and `ScrollHandle::scroll_to_item` already give.

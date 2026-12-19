@@ -576,6 +576,7 @@ pub fn build_and_debug_everyday(ui: &mut Ui<'_>) -> Outcome {
 
 /// Opens the edited binary source without assuming its saved cursor position.
 pub fn open_everyday_main(ui: &mut Ui<'_>) -> Outcome<String> {
+    ui.click(PROJECTS_TAB)?;
     ui.double_click(&project_node("target:app:bin:app"))?;
     let selected_main = |tab: &&retrowork_workbench::semantics::UiNode| {
         tab.selected && tab.id.starts_with("doc.tab.projects.source:") && tab.id.ends_with(MAIN)

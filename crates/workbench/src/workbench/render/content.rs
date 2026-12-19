@@ -1,9 +1,12 @@
 //! Native and built-in view content.
 
-use super::*;
+use super::{
+    tables::{STACKED_ROW_HEIGHT, rest_width, stacked_row, stacked_title},
+    *,
+};
 use crate::views::row_icon;
 use gpui::component::{Sizable as _, button::Button};
-use retrowork_platform::{MenuContext, RowKind};
+use retrowork_platform::{MenuContext, RowKind, TableColumn, TableRow, TreeNode};
 
 impl Workbench {
     pub(in crate::workbench) fn render_content(
@@ -128,8 +131,11 @@ impl Workbench {
             div()
                 .flex_none()
                 .flex()
+                // In a narrow dock the caption, field and buttons take a row each.
+                .flex_wrap()
                 .items_center()
-                .gap_2()
+                .gap_x_2()
+                .gap_y_1()
                 .px_2()
                 .py_1()
                 .bg(chrome())
@@ -139,7 +145,7 @@ impl Workbench {
                     row.child(
                         div()
                             .relative()
-                            .max_w(gpui::relative(0.3))
+                            .max_w_full()
                             .truncate()
                             .text_sm()
                             .child(caption.clone())
@@ -153,7 +159,7 @@ impl Workbench {
                     div()
                         .relative()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(160.))
                         .child(Input::new(&input).small())
                         .child(
                             Probe::new(
@@ -180,6 +186,7 @@ impl Workbench {
     ) -> AnyElement {
         let input = self.render_view_input(&prefix, &target, model.input.as_ref(), window, cx);
         let nodes = model.visible();
+        let scroll = self.follow_caret(&prefix, &model, &nodes);
         if nodes.is_empty() {
             return div()
                 .size_full()
@@ -209,6 +216,7 @@ impl Workbench {
             let disclosure_node = node_id.clone();
             let disclosure_context = context.clone();
             let clicked = context.clone();
+            let clicked_list = prefix.clone();
             let label = node.display_label();
             let marker = match (node.is_folder, node.expanded) {
                 (true, true) => "▾",
@@ -248,6 +256,9 @@ impl Workbench {
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if let Some(context) = &clicked {
                         this.pointed_at(context, window, cx);
+                    }
+                    if let Some(list) = this.scrolls.get_mut(&clicked_list) {
+                        list.clicked = Some(node_id.clone());
                     }
                     let event = if is_folder
                         && !(target_disclosure || opens_source && event.click_count() > 1)
@@ -327,6 +338,7 @@ impl Workbench {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .py_1()
                     .children(rows),
             )
@@ -348,14 +360,6 @@ impl Workbench {
             filter,
             summary,
         } = model;
-        let cell = |width: Option<f32>| {
-            let cell = div().px_2().truncate();
-            match width {
-                Some(width) => cell.w(px(width)).flex_none(),
-                None => cell.flex_1().min_w_0(),
-            }
-        };
-
         let filter_input = match &target {
             ViewTarget::Document(_) => Some(&self.filter_input),
             ViewTarget::View(view) => self.view_inputs.get(view),
@@ -403,6 +407,43 @@ impl Workbench {
                 )
         });
 
+        let table = self.fill_width(cx, move |this, width, _, cx| {
+            let stacked = rest_width(&columns, width).is_none();
+            this.render_rows(prefix, target, (columns, rows, selected), stacked, cx)
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(filter_bar)
+            .child(div().flex_1().min_h_0().child(table))
+            .into_any_element()
+    }
+
+    /// The header and rows of a table. Each row has its cells side by side, or
+    /// one above the other when `stacked`.
+    fn render_rows(
+        &mut self,
+        prefix: String,
+        target: ViewTarget,
+        (columns, rows, selected): (Vec<TableColumn>, Rc<Vec<TableRow>>, Option<usize>),
+        stacked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cell = |width: Option<f32>| {
+            let cell = div().px_2().truncate();
+            match width {
+                Some(width) => cell.w(px(width)).flex_none(),
+                None => cell.flex_1().min_w_0(),
+            }
+        };
+        let titles = if stacked {
+            vec![cell(None).child(stacked_title(&columns))]
+        } else {
+            (columns.iter())
+                .map(|column| cell(column.width).child(column.title.clone()))
+                .collect()
+        };
         let header = div()
             .h(px(ROW_HEIGHT + 2.))
             .flex_none()
@@ -412,17 +453,11 @@ impl Workbench {
             .border_b_1()
             .border_color(border())
             .text_color(text_muted())
-            .children(
-                columns
-                    .iter()
-                    .map(|column| cell(column.width).child(column.title.clone())),
-            );
+            .children(titles);
 
         let body = if rows.is_empty() {
             self.hint(&prefix, "No records match.")
         } else {
-            let widths: Rc<Vec<Option<f32>>> =
-                Rc::new(columns.iter().map(|column| column.width).collect());
             let row_prefix = prefix.clone();
             let scroll = self.list(&prefix).scroll.clone();
             let context = match &target {
@@ -443,7 +478,11 @@ impl Workbench {
                             div()
                                 .id(eid(element_id.clone()))
                                 .relative()
-                                .h(px(ROW_HEIGHT))
+                                .h(px(if stacked {
+                                    STACKED_ROW_HEIGHT
+                                } else {
+                                    ROW_HEIGHT
+                                }))
                                 .w_full()
                                 .flex()
                                 .items_center()
@@ -483,10 +522,16 @@ impl Workbench {
                                         ),
                                     )
                                 })
-                                .children(row.cells.iter().zip(widths.iter()).enumerate().map(
-                                    |(column, (text, width))| {
-                                        let cell = cell(*width);
-                                        match (column, row.kind) {
+                                .map(|line| {
+                                    if stacked {
+                                        let id = format!("{row_prefix}.stacked.{index}");
+                                        let cells = stacked_row(&columns, row, id, &this.frame);
+                                        return line.px_2().child(cells);
+                                    }
+                                    let cells = row.cells.iter().zip(&columns).enumerate();
+                                    line.children(cells.map(|(index, (text, column))| {
+                                        let cell = cell(column.width);
+                                        match (index, row.kind) {
                                             (0, Some(kind)) => cell
                                                 .flex()
                                                 .items_center()
@@ -495,8 +540,8 @@ impl Workbench {
                                                 .child(div().truncate().child(text.clone())),
                                             _ => cell.child(text.clone()),
                                         }
-                                    },
-                                ))
+                                    }))
+                                })
                                 .child(
                                     Probe::new(
                                         element_id,
@@ -520,10 +565,40 @@ impl Workbench {
             .size_full()
             .flex()
             .flex_col()
-            .children(filter_bar)
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
+    }
+
+    fn scroll(&mut self, prefix: &str) -> &mut ScrollState {
+        self.scrolls.entry(prefix.to_owned()).or_default()
+    }
+
+    /// The scroll position of a tree that shows `nodes`. In a tree that follows
+    /// the caret, a move of either the caret or the selection brings the
+    /// selected node into view. Having no selected node is a place to move from.
+    fn follow_caret(
+        &mut self,
+        prefix: &str,
+        model: &TreeModel,
+        nodes: &[(usize, &TreeNode)],
+    ) -> ScrollHandle {
+        let state = self.scroll(prefix);
+        let followed = model.caret.map(|caret| (model.selected.clone(), caret));
+        if state.followed != followed {
+            let clicked = state.clicked.take();
+            if let Some((Some(selected), _)) = &followed
+                && let Some(row) = nodes.iter().position(|(_, node)| &node.id == selected)
+                // Moving a row the user just clicked would put another row
+                // under the second click of a double click. The click may be
+                // an old one that left the caret in place, so look again.
+                && !(clicked.as_ref() == Some(selected) && state.shows(row))
+            {
+                state.handle.scroll_to_item(row);
+            }
+            state.followed = followed;
+        }
+        state.handle.clone()
     }
 
     fn list(&mut self, prefix: &str) -> &mut ListState {
@@ -669,10 +744,11 @@ impl Workbench {
         .into_any_element()
     }
 
-    fn render_properties(&self, prefix: String, model: PropertyModel) -> AnyElement {
+    fn render_properties(&mut self, prefix: String, model: PropertyModel) -> AnyElement {
         if model.rows.is_empty() {
             return self.hint(&prefix, &model.empty_hint);
         }
+        let scroll = self.scroll(&prefix).handle.clone();
         let rows = model.rows.into_iter().map(|(name, value)| {
             let slug: String = name
                 .chars()
@@ -710,6 +786,7 @@ impl Workbench {
             .id(eid(format!("{prefix}.props")))
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .children(rows)
             .into_any_element()
     }

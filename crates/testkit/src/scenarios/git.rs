@@ -15,7 +15,7 @@ pub const DROPPED_GIT_COMMIT: &str = "dropped-git-commit-button";
 
 const CHANGES: &str = "view.git.changes.node.";
 const PROJECT: &str = "view.projects.tree.node.p1/";
-const TAB: &str = "dock.bottom.tab.git.changes";
+const TAB: &str = "dock.left.tab.git.changes";
 const BASE: &str = "doc.comparison.base";
 const DIFF: &str = "doc.comparison";
 const BASE_SOURCE: &str = "doc.comparison.base.source";
@@ -197,6 +197,7 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains("doc.position", "Ln 7,")?;
     ui.press("ctrl-alt-k")?;
     ui.expect_text_contains("doc.position", "Ln 1,")?;
+    super::reach_dock_tab(ui, "left", super::PROJECTS_TAB)?;
     ui.click(&format!("{PROJECT}file:src"))?;
     expect_label(
         ui,
@@ -252,14 +253,14 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     gutter(ui, 9, "Git: Added relative to index")?;
     ui.checkpoint("ordinary-gutter")?;
 
-    super::reach_dock_tab(ui, "bottom", super::BOTTOM_OUTPUT)?;
+    ui.expect_selected(TAB, false)?;
     ui.click("menu.view")?;
     let mark = ui.trace_mark()?;
     ui.click("menu.view.git-changes")?;
     ui.expect_trace(mark, &[("ui.activate", "menu.view.git-changes")])?;
     ui.expect_selected(TAB, true)?;
-    super::reach_dock_tab(ui, "bottom", super::BOTTOM_OUTPUT)?;
-    super::reach_dock_tab(ui, "bottom", TAB)?;
+    super::reach_dock_tab(ui, "left", super::PROJECTS_TAB)?;
+    super::reach_dock_tab(ui, "left", TAB)?;
     ui.checkpoint("dock-tab-navigation")
 }
 
@@ -319,10 +320,6 @@ fn file_action(ui: &mut Ui<'_>, row: &str, item: &str) -> Outcome {
 }
 
 fn exercise_git_writes(ui: &mut Ui<'_>) -> Outcome {
-    let bounds = ui.visible("dock.bottom")?.visible.expect("bottom dock");
-    let (x, y) = super::bottom_divider(&bounds);
-    ui.drag((x, y), (x, y - 100.))?;
-    ui.expect_extent("dock.bottom", true, bounds.height + 100.)?;
     let staged = group_row(ui, "Staged", ":file:src/staged.txt")?;
     file_action(ui, &staged, "unstage-file")?;
     let unstaged = group_row(ui, "Unstaged", ":file:src/staged.txt")?;

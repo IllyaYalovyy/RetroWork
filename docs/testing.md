@@ -210,8 +210,11 @@ time. Ids:
 | `palette.item.<entry>` | palette row: label is the menu path, value the shortcut; selected while highlighted |
 | `doc.caret` | caret of the active source, where a right-click on that place aims |
 | `toolbar.<item>` | toolbar button |
-| `dock.<left\|bottom>.tab.<view>` | docked view tab |
+| `dock.<left\|left-lower\|bottom\|right>` | shown dock or left pane |
+| `dock.<location>.tab.<view>` | docked view tab |
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |
+| `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
+| `view.<view>.stacked.<n>` | top cell of a row that stacks its cells in a narrow dock |
 | `view.<view>.line.<n>`, `view.<view>.prop.<name>` | text line, property row |
 | `doc.tab.<kind>:<resource>`, `….close` | document tab and its close button |
 | `doc.filter`, `doc.summary`, `doc.row.<n>` | active document's filter field, summary, rows |
@@ -332,12 +335,30 @@ dock's divider with the pointer, past both limits, hides, shows and resets
 the docks with View menu items and with Ctrl+B, Ctrl+J and Ctrl+0, turns the mouse wheel over a tab row to reach the last tab of each dock at
 its limits, and reads
 every size from the `dock.left` and `dock.bottom` bounds in the semantic
-snapshot. The native `persistence-across-restart` scenario resizes both docks,
-brings the Projects view forward and hides the left dock, then checks after the
-restart that the sizes, the hidden dock and the front view came back. Dropped
-pointer input, pointer input 60 px off the divider and dropped keyboard input
-must each fail `dock-layout-controls`. The platform's `layout` tests cover
-limits, commands, saving and the fallback for an outdated or damaged layout.
+snapshot. Dropped pointer input, pointer input 60 px off the divider and
+dropped keyboard input must each fail `dock-layout-controls`.
+
+The `side-panes` scenario, also headless and native, drags the divider above
+Outline, switches the navigation tabs with Outline in view, and hides and shows
+Outline alone. It puts Problems on the right from the View menu and Output from
+the palette, and checks that each returns to its place among the bottom tabs.
+It resets the layout with the right dock in use, and again when only the front
+tabs differ, and expects the front tabs of a fresh launch. Dropped pointer input and input 40 px below the divider must
+each fail it without changing the layout. The native
+`persistence-across-restart` scenario resizes every dock, puts Problems on the
+right, brings the Projects view forward and hides Outline and then the left
+dock. After the restart it checks that the right pane, the sizes, the hidden
+panes and the front views came back. The platform's `layout` tests cover limits,
+commands, the right pane, saving, a layout saved with two docks and the fallback
+for an outdated or damaged layout.
+
+The native `rust-analyzer-diagnostics-and-navigation` scenario ends by putting
+Navigation and then Problems in the right dock at its first width, where each
+must show its location or message across the dock and open it. `rust-outline` adds
+more symbols than Outline has room for below Projects and expects the caret's
+symbol in view after each jump, and again after scrolling Outline away and
+moving the caret off the symbol and back with Up and Down. Headless tests cover both renderers of a table
+in a dock dragged narrow and wide, and a tree that follows a caret.
 
 The native `session-restore-across-restart` scenario starts the demo three
 times over one state directory. The first instance opens a Cargo project and

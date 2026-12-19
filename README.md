@@ -12,10 +12,14 @@ platform, a GPUI workbench, a build-tool independent Projects module with a
 Cargo and Ninja providers, log plugins, a declarative and an out-of-process plugin, a
 demo application, and the test, coverage and performance gates. See [docs/architecture.md](docs/architecture.md).
 
-The left and bottom docks resize by dragging their dividers. View > Left
-Dock (Ctrl+B), Bottom Dock (Ctrl+J) and Reset Layout (Ctrl+0) hide, show and
-reset them, and the sizes, visibility and front views come back after a
-restart. Tab rows that do not fit scroll with the mouse wheel.
+The left dock has two panes: Projects, Files and Changes are tabs of the upper
+one, and Outline is below them. View > Right Pane, also in the command palette
+(Ctrl+Shift+P), shows one view of the bottom dock on the right, or none. All
+panes resize by dragging their dividers. A table too wide for its dock stacks
+the cells of each row. View > Outline (Ctrl+Alt+U), Left Dock (Ctrl+B) and
+Bottom Dock (Ctrl+J) hide and show their panes, and Reset Layout (Ctrl+0)
+restores the panes, sizes and front tabs of a fresh launch. Sizes, visibility, front views and the right pane come back
+after a restart. Tab rows that do not fit scroll with the mouse wheel.
 
 Current behavior and acceptance evidence: [status](docs/status.md).
 Refactoring decisions: [foundation review](docs/refactoring-review.md).
@@ -659,11 +663,11 @@ declaration, type or implementation opens at once. Other results appear in
 *Navigation*, where clicking a row jumps to its source. The call hierarchy
 lists direct callers and callees.
 
-**View > Outline** (`Ctrl+Alt+U`) opens the Outline tab in the left dock.
+**View > Outline** (`Ctrl+Alt+U`) hides or shows Outline, below Projects.
 It follows the active file and refreshes after unsaved edits while leaving
 keyboard focus in the editor. Click a symbol to jump to its name. The
-innermost symbol containing the caret is highlighted. The view shows up to
-1,000 symbols and uses the hierarchy the language server supplies. A flat
+innermost symbol containing the caret is highlighted and kept in view. The
+view shows up to 1,000 symbols and uses the hierarchy the language server supplies. A flat
 server response appears as a flat list. Files without a server that supports
 document symbols show an explanation.
 

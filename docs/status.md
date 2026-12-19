@@ -185,13 +185,25 @@ closed may require a new measurement.
   replaced safely are refused with a reason, and a target that changed since
   the question was asked is not overwritten. See
   [Save As over an existing file](#save-as-over-an-existing-file).
-- The left and bottom docks are resized by dragging the divider between a
-  dock and the documents. Each stays between a least size and the smaller of
-  a most size and 60% of the window (left 140–640 px wide, bottom 70–480 px
-  high). View > Left Dock (Ctrl+B), View > Bottom Dock (Ctrl+J) and View >
-  Reset Layout (Ctrl+0) hide, show and reset them; showing a view of a hidden
-  dock shows the dock. Sizes, visibility and the front view of each dock are
-  saved in the state folder and come back after a restart. A saved layout of
+- Projects, Files and Changes are tabs of the upper left pane, with Outline
+  in a pane below them. View > Outline (Ctrl+Alt+U) hides or shows Outline
+  alone. View > Right Pane and the command palette show one view of the bottom
+  dock in the right dock, or none; the one that was there returns to its place
+  among the bottom tabs.
+- A table too narrow for its columns, such as Problems or Navigation in the
+  right dock, stacks the cells of each row: the message or location on top, the
+  rest below, and all of them in the row's tooltip.
+- The docks are resized by dragging the divider between a dock and the
+  documents, and the left panes by the divider between them. Each stays
+  between a least size and the smaller of a most size and 60% of the window
+  (side docks 140–640 px wide, bottom 70–480 px high, a left pane at least
+  70 px high). View > Left Dock (Ctrl+B), Bottom Dock (Ctrl+J) and Reset Layout
+  (Ctrl+0) hide, show and reset them; showing a view of a hidden dock shows the
+  dock. Reset Layout also empties the right dock and brings the first tab of
+  each dock to the front, as in a fresh launch. Sizes, visibility, the right
+  pane and the front view of each dock are saved in the state folder and come
+  back after a restart. A layout saved without the two newer panes keeps its
+  sizes. A saved layout of
   another version, or one that cannot be read, is replaced by the default
   layout with a message in Output and the status bar. The library's resizable
   panels do the resizing; see the decisions for why its dock module is not
@@ -445,10 +457,12 @@ closed may require a new measurement.
   exceeds the size limit or Cargo exceeds the diagnostic count limit.
   Cargo can run scripts and macros during a check even when those are off for analysis.
   With check on save off, compiler-only diagnostics still appear after Build.
-- Outline in the left dock follows the active source and its unsaved edits.
-  Open it from View, with Ctrl+Alt+U or from its dock tab. Parent and child
+- Outline, below Projects, follows the active source and its unsaved edits.
+  Hide or show it from View or with Ctrl+Alt+U. Parent and child
   symbols each jump to their declaration, and the innermost symbol containing
-  the caret is highlighted. Background refresh leaves focus alone and
+  the caret is highlighted and scrolled into view when the caret moves, also
+  when it returns from a line without a symbol.
+  Background refresh leaves focus alone and
   discards replies for old text or tabs. The list is capped at 1,000 symbols,
   requires a language server with document symbol support and uses the
   hierarchy provided by that server.
@@ -1844,7 +1858,7 @@ prove semantic clarity.
   sandbox and cannot supply views.
 - Refresh and launch configuration UI remain future features. Document IDs identify one live
   platform lifetime; provider IDs do not yet define refresh reconciliation.
-- A dock cannot be dragged closed, tabs cannot be moved between docks, and
+- A dock cannot be dragged closed, tabs cannot be rearranged, and
   the window size is not saved. Language-server progress and
   coverage UI are not implemented.
 - Native UI tests exercise selected X11 workflows on Xwayland and Xvfb. They do not establish

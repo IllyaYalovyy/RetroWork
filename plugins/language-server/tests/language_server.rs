@@ -1298,7 +1298,6 @@ fn outline_discards_late_answers_and_rows_and_retries_interrupted_analysis() {
         );
     };
     assert!(project.received_of(METHOD).is_empty());
-    execute(&mut platform, "language-server.show-outline");
     let first = wait_request(&mut platform, 1);
     edit(&mut platform, document, "mod newer { fn child() {} }");
     reply(&mut platform, &first, symbols("first"));
@@ -1366,6 +1365,20 @@ fn outline_discards_late_answers_and_rows_and_retries_interrupted_analysis() {
         .view_event(&target, ViewEvent::TreeSelect(tree.roots[0].id.clone()))
         .unwrap();
     assert_eq!(revealed(&platform, document), Some(TextPoint::new(1, 5)));
+
+    // Its command hides it, which stops the requests, and shows it again.
+    execute(&mut platform, "language-server.show-outline");
+    assert!(!platform.shell().is_view_shown(view.as_str()));
+    edit(&mut platform, document, "mod hidden { fn child() {} }");
+    let deadline = Instant::now() + Duration::from_millis(220);
+    settle(&mut platform, "the debounce to elapse", |_| {
+        Instant::now() >= deadline
+    });
+    server_control(&mut platform, document, "fake/echo", Value::Null);
+    assert_eq!(project.received_of(METHOD).len(), 5);
+    execute(&mut platform, "language-server.show-outline");
+    assert!(platform.shell().is_view_shown(view.as_str()));
+    wait_request(&mut platform, 6);
 }
 
 #[test]

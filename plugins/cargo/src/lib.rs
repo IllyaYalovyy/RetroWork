@@ -1324,12 +1324,8 @@ pub struct CargoModule;
 
 impl Module for CargoModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            MODULE_ID,
-            "Cargo",
-            Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
-        )
-        .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+        ModuleManifest::bundled(MODULE_ID, "Cargo", Version::new(0, 1, 0))
+            .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {

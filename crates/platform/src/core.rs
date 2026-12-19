@@ -3,16 +3,17 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use semver::Version;
+use serde_json::{Value, json};
 
 use crate::{
     activation::ActivationContext,
-    command::{CommandDefinition, CommandError},
+    command::{Choice, CommandContext, CommandDefinition, CommandError},
     contribution::ViewLocation,
     id::{CommandId, MenuId, ViewId},
-    layout::DockLayout,
     model::{TextModel, Tone, ViewContent, ViewProvider},
-    module::{ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleState},
+    module::{
+        ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleState, PLATFORM_API_VERSION,
+    },
     settings::{Setting, SettingDefinition},
     shell::{FocusTarget, OutputLog, Shell},
 };
@@ -47,8 +48,11 @@ pub const COMMAND_CLEAR_OUTPUT: &str = "output.clear";
 pub const COMMAND_TOGGLE_LEFT_DOCK: &str = "view.toggle-left-dock";
 /// Shows or hides the bottom dock (View > Bottom Dock, Ctrl+J).
 pub const COMMAND_TOGGLE_BOTTOM_DOCK: &str = "view.toggle-bottom-dock";
-/// Restores the default size and visibility of both docks (View > Reset
-/// Layout, Ctrl+0).
+/// Shows a view of the bottom dock in the right dock instead, or empties the
+/// right dock (View > Right Pane). Argument: `view`, the view's id or null.
+pub const COMMAND_RIGHT_PANE: &str = "view.right-pane";
+/// Restores the docks of a fresh launch: default sizes and visibility, nothing
+/// on the right and the first tab of each in front (View > Reset Layout, Ctrl+0).
 pub const COMMAND_RESET_LAYOUT: &str = "view.reset-layout";
 /// Writes every module and its state to the Output (Help > List Modules).
 pub const COMMAND_LIST_MODULES: &str = "workbench.list-modules";
@@ -66,6 +70,41 @@ pub(crate) struct CoreModule {
 
 struct OutputView(Rc<OutputLog>);
 
+/// None, and every view that can be in the right dock.
+fn right_pane_choices(shell: &Shell) -> Vec<Choice> {
+    let chosen = (shell.docked_views(ViewLocation::Right).first()).map(|view| &view.id);
+    let none = Choice {
+        id: "none".to_owned(),
+        label: "None".to_owned(),
+        args: json!({"view": null}),
+        selected: chosen.is_none(),
+    };
+    let views = shell.right_dock_choices().map(|view| Choice {
+        id: view.id.to_string(),
+        label: view.title.clone(),
+        args: json!({"view": view.id}),
+        selected: chosen == Some(&view.id),
+    });
+    std::iter::once(none).chain(views).collect()
+}
+
+fn set_right_pane(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    let chosen = cx.args.and_then(|args| args.get("view"));
+    let view = if chosen.is_some_and(Value::is_null) {
+        None
+    } else {
+        let name = cx.string_arg("view")?;
+        let view = (cx.shell.right_dock_choices())
+            .find(|view| view.id.as_str() == name)
+            .ok_or_else(|| {
+                CommandError::InvalidArguments(format!("`{name}` is not a view of the bottom dock"))
+            })?;
+        Some(view.id.clone())
+    };
+    cx.shell.set_right_view(view);
+    Ok(())
+}
+
 impl ViewProvider for OutputView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         ViewContent::Text(TextModel {
@@ -78,11 +117,7 @@ impl ViewProvider for OutputView {
 
 impl Module for CoreModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            CORE_MODULE_ID,
-            "RetroWork Core",
-            Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
-        )
+        ModuleManifest::bundled(CORE_MODULE_ID, "RetroWork Core", PLATFORM_API_VERSION)
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -238,11 +273,7 @@ impl Module for CoreModule {
             ),
         ] {
             cx.command(CommandId::literal(command), name, move |cx| {
-                let visible = cx
-                    .shell
-                    .layout()
-                    .dock(location)
-                    .is_some_and(|dock| dock.visible);
+                let visible = cx.shell.layout().is_visible(location);
                 cx.shell.set_dock_visible(location, !visible);
                 let state = if visible { "hidden" } else { "shown" };
                 cx.shell.set_status(format!("{name} {state}"));
@@ -259,11 +290,30 @@ impl Module for CoreModule {
             cx.key_binding(chord, CommandId::literal(command), None)?;
         }
 
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_RIGHT_PANE),
+                "Right Pane",
+                set_right_pane,
+            )
+            .requires_arguments()
+            .choices(|shell, _| right_pane_choices(shell))
+            .choices_in_submenu(),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_VIEW),
+            "right-pane",
+            "Right Pane",
+            CommandId::literal(COMMAND_RIGHT_PANE),
+            None,
+            115,
+        )?;
+
         cx.command(
             CommandId::literal(COMMAND_RESET_LAYOUT),
             "Reset Layout",
             |cx| {
-                cx.shell.set_layout(DockLayout::default());
+                cx.shell.reset_layout();
                 cx.shell.set_status("Layout reset");
                 Ok(())
             },

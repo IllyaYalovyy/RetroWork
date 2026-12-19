@@ -27,11 +27,7 @@ pub(crate) struct AboutModule;
 
 impl Module for AboutModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            ID,
-            "About RetroWork",
-            Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
-        )
+        ModuleManifest::bundled(ID, "About RetroWork", Version::new(0, 1, 0))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {

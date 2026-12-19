@@ -928,6 +928,7 @@ impl ViewProvider for ConfigurationsView {
                 actions: Vec::new(),
                 caption: None,
             }),
+            ..TreeModel::default()
         })
     }
 

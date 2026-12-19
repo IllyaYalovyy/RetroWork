@@ -182,6 +182,7 @@ pub struct CommandDefinition {
     pub(crate) handler: CommandHandler,
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
+    pub(crate) choices_in_submenu: bool,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
 }
@@ -198,6 +199,7 @@ impl CommandDefinition {
             handler: Rc::new(handler),
             availability: None,
             choices: None,
+            choices_in_submenu: false,
             requires_arguments: false,
             hide_when_unavailable: false,
         }
@@ -231,6 +233,12 @@ impl CommandDefinition {
         self.choices = Some(Rc::new(list));
         self
     }
+    /// Makes menus open the choices in a submenu, for a list too long to show
+    /// among the other items of the menu.
+    pub fn choices_in_submenu(mut self) -> Self {
+        self.choices_in_submenu = true;
+        self
+    }
 }
 
 /// A command and all policies committed with it during activation.
@@ -239,6 +247,7 @@ pub(crate) struct RegisteredCommand {
     pub(crate) handler: CommandHandler,
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
+    pub(crate) choices_in_submenu: bool,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
 }

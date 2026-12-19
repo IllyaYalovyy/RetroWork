@@ -183,8 +183,7 @@ pub(super) struct Verification {
 
 impl Session {
     pub(super) fn shows_verification(&self, shell: &Shell, view: &str) -> bool {
-        shell.view_context::<ResultContext>(ViewLocation::Bottom, view)
-            == Some(&ResultContext(self.id))
+        shell.view_context::<ResultContext>(view) == Some(&ResultContext(self.id))
     }
 
     fn begin_verification(&mut self, mut run: Run) -> VerificationRun {

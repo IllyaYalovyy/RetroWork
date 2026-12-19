@@ -240,12 +240,8 @@ pub struct LanguageServerModule;
 
 impl Module for LanguageServerModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            MODULE_ID,
-            "Language Servers",
-            Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
-        )
-        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
+        ModuleManifest::bundled(MODULE_ID, "Language Servers", Version::new(0, 1, 0))
+            .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {

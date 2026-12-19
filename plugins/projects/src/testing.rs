@@ -844,7 +844,7 @@ impl ViewProvider for TestResultsView {
             roots,
             selected,
             empty_hint: "Test a project to see the result of each test here.".into(),
-            input: None,
+            ..TreeModel::default()
         })
     }
 

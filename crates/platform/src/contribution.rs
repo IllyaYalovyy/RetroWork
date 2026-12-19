@@ -118,19 +118,30 @@ pub struct KeyBinding {
 /// Where a docked view is placed in the workbench.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ViewLocation {
+    /// The left dock: its only pane, or the one above [`Self::LeftLower`].
     Left,
+    /// The lower pane of the left dock, which can be hidden on its own.
+    LeftLower,
     Bottom,
+    /// The right dock, where the user can put one view of the bottom dock.
+    /// Modules cannot register views here.
+    Right,
     /// Not docked: [`crate::Shell::show_view`] opens the view in a modal
     /// dialog, which stays until the user closes it.
     Dialog,
 }
 
 impl ViewLocation {
+    /// Every place a view can be docked at.
+    pub const DOCKS: [Self; 4] = [Self::Left, Self::LeftLower, Self::Bottom, Self::Right];
+
     /// The name used in persisted state and element ids.
     pub fn as_str(self) -> &'static str {
         match self {
             ViewLocation::Left => "left",
+            ViewLocation::LeftLower => "left-lower",
             ViewLocation::Bottom => "bottom",
+            ViewLocation::Right => "right",
             ViewLocation::Dialog => "dialog",
         }
     }
@@ -138,11 +149,9 @@ impl ViewLocation {
     /// The docked location named `value`, as written by [`Self::as_str`].
     /// Dialogs are never restored, so `dialog` is not parsed.
     pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "left" => Some(ViewLocation::Left),
-            "bottom" => Some(ViewLocation::Bottom),
-            _ => None,
-        }
+        Self::DOCKS
+            .into_iter()
+            .find(|location| location.as_str() == value)
     }
 }
 
@@ -549,7 +558,8 @@ impl Contributions {
             .collect()
     }
 
-    /// Views docked at `location`, in display order.
+    /// Views registered at `location`, in display order. Where a docked one is
+    /// now is in [`crate::Shell::dock_of`].
     pub fn views(&self, location: ViewLocation) -> Vec<&ViewSpec> {
         let mut views: Vec<&ViewSpec> = self
             .views

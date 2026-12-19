@@ -202,18 +202,14 @@ pub struct RustModule;
 
 impl Module for RustModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            MODULE_ID,
-            "Rust",
-            Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
-        )
-        .depends_on(Dependency::literal(
-            retrowork_language_server::MODULE_ID,
-            "^0.1",
-        ))
-        .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
-        .depends_on(Dependency::literal(retrowork_cargo::MODULE_ID, "^0.1"))
-        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
+        ModuleManifest::bundled(MODULE_ID, "Rust", Version::new(0, 1, 0))
+            .depends_on(Dependency::literal(
+                retrowork_language_server::MODULE_ID,
+                "^0.1",
+            ))
+            .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+            .depends_on(Dependency::literal(retrowork_cargo::MODULE_ID, "^0.1"))
+            .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {

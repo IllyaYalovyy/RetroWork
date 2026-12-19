@@ -1,5 +1,5 @@
-//! The workbench window: menu bar, toolbar, left dock, document tabs, bottom
-//! dock and status bar, all drawn from what the platform's modules contributed.
+//! The workbench window: menu bar, toolbar, docks, document tabs and status
+//! bar, all drawn from what the platform's modules contributed.
 //!
 //! The view holds no feature logic. Pointer and key input arrives through
 //! GPUI's hit testing and key dispatch, is turned into a platform command or a
@@ -43,8 +43,8 @@ use gpui::{
     px, uniform_list,
 };
 use retrowork_platform::{
-    CommandId, DockLayout, FocusTarget, InputModel, KeyChord, MenuId, Platform, PropertyModel,
-    Setting, TableModel, TextLine, TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
+    CommandId, FocusTarget, InputModel, KeyChord, MenuId, Platform, PropertyModel, Setting,
+    TableModel, TextLine, TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
     ViewLocation, ViewTarget, core::COMMAND_EXIT,
 };
 use serde_json::Value;
@@ -99,6 +99,25 @@ struct ListState {
     scroll: UniformListScrollHandle,
     seen_len: usize,
     seen_selected: Option<usize>,
+}
+
+/// Scroll position of one tree or property list.
+#[derive(Default)]
+struct ScrollState {
+    handle: ScrollHandle,
+    /// The selected node, if any, and the caret in the last frame of a tree
+    /// that follows the caret.
+    followed: Option<(Option<String>, TextPoint)>,
+    /// The node clicked last, until the caret moves.
+    clicked: Option<String>,
+}
+
+impl ScrollState {
+    /// Whether any of the row was in view in the last frame.
+    fn shows(&self, row: usize) -> bool {
+        let row = self.handle.bounds_for_item(row);
+        row.is_some_and(|row| (row + self.handle.offset()).intersects(&self.handle.bounds()))
+    }
 }
 
 /// Scroll position of one row of tabs and the tab last scrolled into view.
@@ -167,7 +186,10 @@ pub struct Workbench {
     /// Scroll state of each virtualized list, by element id prefix, so that
     /// lists in different views and documents scroll independently.
     lists: HashMap<String, ListState>,
-    /// The left dock, bottom dock and document tab rows, by name.
+    /// Scroll position of each tree and property list, by element id prefix, so
+    /// that it lasts while the docks change or another tab is in front.
+    scrolls: HashMap<String, ScrollState>,
+    /// The tab rows of the docks and the documents, by name.
     tab_strips: HashMap<String, TabStrip>,
     /// Inputs of docked views, including filters created on first focus.
     view_inputs: BTreeMap<ViewId, Entity<InputState>>,
@@ -188,12 +210,15 @@ pub struct Workbench {
     theme_setting: Option<Rc<Setting<ThemeChoice>>>,
     /// The theme choice the component library was last set to.
     applied_theme: Option<ThemeChoice>,
-    /// The dock layout the panels were last built for.
-    seen_layout: DockLayout,
+    /// The sizes of the shown docks the panels were last built for.
+    seen_docks: render::ShownDocks,
+    /// The docks beside a divider the user let go of, with their sizes before.
+    /// They are laid out with their new sizes next.
+    resized_docks: BTreeMap<ViewLocation, f32>,
     /// Last laid-out height of the area shared by the documents and docks.
     dock_height: Option<Pixels>,
-    /// Counts layout changes made by commands or a restart. It is part of
-    /// the panel groups' identity, so each such change starts them afresh.
+    /// Counts layout changes the user did not make with a divider. It is part
+    /// of the panel groups' identity, so each such change starts them afresh.
     dock_epoch: u64,
 }
 
@@ -327,7 +352,8 @@ impl Workbench {
         focus.focus(window, cx);
         let workbench_theme_setting = platform.services().get::<Setting<ThemeChoice>>();
         let mut workbench = Self {
-            seen_layout: *platform.shell().layout(),
+            seen_docks: render::ShownDocks::default(),
+            resized_docks: BTreeMap::new(),
             active_document: platform
                 .shell()
                 .active_document()
@@ -348,6 +374,7 @@ impl Workbench {
             filter_input,
             frame: SharedFrame::default(),
             lists: HashMap::new(),
+            scrolls: HashMap::new(),
             tab_strips: HashMap::new(),
             view_inputs: BTreeMap::new(),
             submitted_inputs: BTreeMap::new(),
@@ -509,8 +536,9 @@ impl Workbench {
                 .into_iter()
                 .map(|item| format!("toolbar.{}", item.id)),
         );
-        for location in [ViewLocation::Left, ViewLocation::Bottom] {
-            let views = contributions.views(location);
+        let shell = self.platform.shell();
+        for location in ViewLocation::DOCKS {
+            let views = shell.docked_views(location);
             if !views.is_empty() {
                 controls.push(format!("dock.{}.divider", location.as_str()));
             }

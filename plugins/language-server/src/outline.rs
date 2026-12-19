@@ -28,7 +28,8 @@ const REFRESH_DELAY: Duration = Duration::from_millis(180);
 const LOADING: &str = "Updating document symbols…";
 const UNSERVED: &str = "No language server";
 
-/// Registers the dock tab and its View menu command without moving editor focus.
+/// Registers the pane and the View menu command that hides or shows it without
+/// moving editor focus.
 pub(crate) fn contribute(
     cx: &mut ActivationContext<'_>,
     servers: Rc<LanguageServers>,
@@ -42,7 +43,7 @@ pub(crate) fn contribute(
     cx.view(
         ViewId::literal(VIEW),
         "Outline",
-        ViewLocation::Left,
+        ViewLocation::LeftLower,
         90,
         outline,
     )?;
@@ -50,7 +51,11 @@ pub(crate) fn contribute(
         CommandId::literal(COMMAND),
         "Outline",
         |cx| {
-            cx.shell.show_view(ViewId::literal(VIEW));
+            if cx.shell.is_view_shown(VIEW) {
+                cx.shell.set_dock_visible(ViewLocation::LeftLower, false);
+            } else {
+                cx.shell.show_view(ViewId::literal(VIEW));
+            }
             Ok(())
         },
     ))?;
@@ -121,16 +126,10 @@ fn source(servers: &LanguageServers, shell: &Shell) -> Result<(Source, DocumentS
     Ok((source, session))
 }
 
-fn visible(shell: &Shell) -> bool {
-    shell.layout().left.visible
-        && shell
-            .active_view(ViewLocation::Left)
-            .is_some_and(|view| view.as_str() == VIEW)
-}
-
 impl DocumentObserver for Outline {
     fn documents_changed(&self, shell: &Shell) {
-        let target = visible(shell)
+        let target = shell
+            .is_view_shown(VIEW)
             .then(|| source(&self.servers, shell).ok().map(|(source, _)| source))
             .flatten();
         let mut slot = self.active.borrow_mut();
@@ -176,7 +175,7 @@ impl DocumentObserver for Outline {
                 let Some(active) = slot.as_mut().filter(|active| active.serial == serial) else {
                     return;
                 };
-                if !visible(cx.shell)
+                if !cx.shell.is_view_shown(VIEW)
                     || !source(&servers, cx.shell).is_ok_and(|(source, _)| source == active.source)
                 {
                     return;
@@ -266,16 +265,15 @@ impl ViewProvider for Outline {
         };
         match &active.phase {
             Phase::Ready(symbols) => {
-                let caret = text::position(
-                    &session.text(),
-                    session.cursor(),
-                    self.servers.encoding(source.document),
-                );
+                let cursor = session.cursor();
+                let encoding = self.servers.encoding(source.document);
+                let caret = text::position(&session.text(), cursor, encoding);
                 ViewContent::Tree(TreeModel {
                     roots: active.nodes(symbols, 0, &mut 0),
                     selected: containing(symbols, caret).map(|index| active.row_id(index)),
+                    caret: Some(cursor),
                     empty_hint: "No document symbols".into(),
-                    input: None,
+                    ..TreeModel::default()
                 })
             }
             Phase::Unavailable(message) => tree(message),

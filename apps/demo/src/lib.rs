@@ -320,6 +320,34 @@ mod tests {
     }
 
     #[test]
+    fn an_application_release_keeps_packages_for_the_module_versions_it_has() {
+        let packages = tempfile::tempdir().unwrap();
+        let options = Options {
+            samples: true,
+            packages: Some(packages.path().into()),
+            ..Options::default()
+        };
+        // A package that uses every bundled module, as written when they first
+        // stated a version.
+        let mut manifest = String::from(
+            "id = \"installed\"\nname = \"Installed\"\nversion = \"1.0.0\"\n\
+             kind = \"declarative\"\nrequires-api = \"^0.1\"\n",
+        );
+        for module in build_platform(&options).modules() {
+            let id = &module.manifest.id;
+            manifest += &format!("[[dependency]]\nid = \"{id}\"\nversion = \"^0.1\"\n");
+        }
+        let folder = packages.path().join("installed");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("package.toml"), manifest).unwrap();
+        let platform = build_platform(&options);
+        let installed = (platform.modules().iter())
+            .find(|module| module.manifest.id.as_str() == "installed")
+            .unwrap();
+        assert!(installed.is_active(), "{:?}", installed.state);
+    }
+
+    #[test]
     fn the_sample_language_is_optional_alongside_rust() {
         for samples in [false, true] {
             let platform = build_platform(&Options {

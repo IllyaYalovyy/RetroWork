@@ -265,7 +265,8 @@ made outside the IDE are discovered by the periodic Git refresh.
 ## Modules and contributions
 
 A module has a manifest (id, version, kind, required platform API version,
-dependencies, extensions) and an `activate` function. The platform:
+dependencies, extensions) and an `activate` function. Its version describes what
+it offers to its dependents and is not the application's version. The platform:
 
 1. Resolves manifests: duplicate ids, incompatible API versions, missing or
    mismatched dependencies and cycles reject a module, and a rejected module
@@ -403,14 +404,22 @@ A front end:
   are applied on the UI thread;
 - honours `shell.take_focus_request()`, including the request to open the
   command palette, and `shell.quit_requested()`;
-- draws the docks the way `shell.layout()` says (size and visibility of the
-  left and bottom docks) and reports a finished resize with
+- draws the docks the way `shell.layout()` says (size and visibility), with
+  the tabs of `shell.docked_views(location)`, and reports a finished resize with
   `platform.set_dock_size(location, size)`. The View commands that hide, show
-  and reset the docks run in the platform. The layout is saved in the state
-  file with the active views and read back loosely, so an outdated or damaged
-  layout gives the default layout and a message, never a lost session.
+  and reset the docks and choose the right pane run in the platform. The layout
+  is saved in the state file with the active views and read back loosely, so an
+  outdated or damaged layout gives the default layout and a message, never a
+  lost session.
+  A module registers a view in the upper or the lower pane of the left dock, or
+  in the bottom dock. The right dock shows at most one view of the bottom dock,
+  which the user chooses and the layout records, and is not drawn without one.
+  The view keeps its scroll position and its context there, and returns to its
+  place among the bottom tabs. A tree whose model carries
+  a caret keeps its selected node in view as the caret moves, and a table stacks
+  the cells of its rows when the dock is too narrow for its columns.
   The workbench draws the docks in the component library's resizable panels
-  and observes each shown dock as `dock.left` or `dock.bottom`. Rows of tabs
+  and observes each shown dock as `dock.<location>`. Rows of tabs
   are plain scrolling rows (not the library's `TabBar`, which would replace
   the workbench's tab elements and their semantic ids); the selected tab is
   scrolled into view when the selection changes.
@@ -1427,8 +1436,8 @@ advertised in the server's initialization response to determine the
 availability of each Go and Code command. Menus and the command palette use
 the same disabled reason. Capability registration is static.
 
-Outline is a left-dock tree contributed by Language Servers. While visible,
-it requests `textDocument/documentSymbol` after a short debounce and shares
+Outline is a tree contributed by Language Servers in the lower pane of the left
+dock. While visible, it requests `textDocument/documentSymbol` after a short debounce and shares
 the document-symbol decoder with Navigation. The plugin keeps one request
 or result, keyed by document, path, text revision and server analysis epoch.
 Changing that key or hiding the view withdraws the previous request. Replies

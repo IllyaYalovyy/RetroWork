@@ -6078,9 +6078,6 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         }
     }
     open(&mut platform, &root.join("src/main.rs"));
-    platform
-        .execute(&CommandId::literal("language-server.show-outline"), None)
-        .unwrap();
     let outline = ViewId::literal("language-server.outline");
     let deepest = format!("level_{}", depth - 1);
     settle(

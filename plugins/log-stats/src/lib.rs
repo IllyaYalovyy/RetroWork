@@ -119,12 +119,8 @@ pub struct LogStatsModule;
 
 impl Module for LogStatsModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            MODULE_ID,
-            "Log Statistics",
-            Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver"),
-        )
-        .depends_on(Dependency::literal(retrowork_logs::MODULE_ID, "^0.1"))
+        ModuleManifest::bundled(MODULE_ID, "Log Statistics", Version::new(0, 1, 0))
+            .depends_on(Dependency::literal(retrowork_logs::MODULE_ID, "^0.1"))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {

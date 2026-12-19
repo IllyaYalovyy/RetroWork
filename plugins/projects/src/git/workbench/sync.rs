@@ -859,6 +859,7 @@ impl ViewProvider for SyncView {
             selected: form.selected.clone(),
             empty_hint: "No matching branches".into(),
             input: Some(input),
+            ..TreeModel::default()
         })
     }
 

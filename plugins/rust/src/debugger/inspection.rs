@@ -72,13 +72,17 @@ impl Inspection {
             .position(|frame| Some(frame.id) == self.frame)
             .map(|index| self.threads.len() + index);
         TableModel {
-            columns: [("Kind", 66.), ("Thread or frame", 320.), ("Location", 210.)]
-                .into_iter()
-                .map(|(title, width)| TableColumn {
-                    title: title.into(),
-                    width: Some(width),
-                })
-                .collect(),
+            columns: [
+                ("Kind", Some(66.)),
+                ("Thread or frame", None),
+                ("Location", Some(210.)),
+            ]
+            .into_iter()
+            .map(|(title, width)| TableColumn {
+                title: title.into(),
+                width,
+            })
+            .collect(),
             rows: Rc::new(rows),
             selected: if self.thread_row_selected {
                 thread_row.or(frame_row)

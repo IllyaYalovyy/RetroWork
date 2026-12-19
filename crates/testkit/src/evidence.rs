@@ -352,6 +352,8 @@ pub const SUBJECTS: &[Subject] = &[
             "references-listed",
             "outdated-result-refused",
             "symbol-opened",
+            "navigation-on-the-right",
+            "problems-on-the-right",
             "final",
         ],
         prefix: "rust-navigation",
@@ -733,6 +735,21 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "docks",
     },
     Subject {
+        scenario: crate::scenarios::SIDE_PANES,
+        control: crate::scenarios::DROPPED_PANE_DIVIDER,
+        checkpoints: &[
+            "default-panes",
+            "changes-above-outline",
+            "outline-hidden",
+            "right-pane-submenu",
+            "problems-on-the-right",
+            "output-on-the-right",
+            "before-reset",
+            "panes-reset",
+        ],
+        prefix: "side-panes",
+    },
+    Subject {
         scenario: "session-restore-across-restart",
         control: "dropped-pointer-reopening-a-recent-project",
         checkpoints: &[
@@ -906,10 +923,13 @@ pub const SUBJECTS: &[Subject] = &[
             "outline-menu",
             "outline-after-edit",
             "outline-child-selected",
+            "outline-follows-down",
+            "outline-follows-up",
+            "outline-follows-back",
             "outline-other-tab",
             "outline-unserved",
+            "outline-hidden",
             "outline-shortcut",
-            "outline-dock-tab",
         ],
         prefix: "rust-outline",
     },
@@ -953,11 +973,36 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::RUST_COMPLETION_IMPORT,
-    checkpoints: &[],
-    pickers: false,
-}];
+pub const UNDER_REVIEW: &[Review<'_>] = &[
+    Review {
+        scenario: crate::scenarios::SIDE_PANES,
+        checkpoints: &[
+            "default-panes",
+            "changes-above-outline",
+            "outline-hidden",
+            "right-pane-submenu",
+            "problems-on-the-right",
+            "before-reset",
+            "panes-reset",
+        ],
+        pickers: false,
+    },
+    Review {
+        scenario: crate::scenarios::RUST_OUTLINE,
+        checkpoints: &["outline-follows-up", "outline-follows-back"],
+        pickers: false,
+    },
+    Review {
+        scenario: "rust-analyzer-diagnostics-and-navigation",
+        checkpoints: &["navigation-on-the-right", "problems-on-the-right"],
+        pickers: false,
+    },
+    Review {
+        scenario: crate::scenarios::GIT_REVIEW,
+        checkpoints: &["grouped-changes", "head-addition"],
+        pickers: false,
+    },
+];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -1781,35 +1826,49 @@ mod tests {
     #[test]
     fn a_bundle_within_budget_is_exported_as_flat_uniquely_named_files() {
         let directory = bundle();
-        let under_review = [NAVIGATION, ASSISTANCE, LANGUAGE_EDIT_PREVIEW];
-        let files = check_reviewing(&directory, &under_review).unwrap();
-        // The report, the reviewed subjects' files and the coverage summary.
-        let subjects: usize = under_review.into_iter().map(subject).map(exported_by).sum();
-        assert_eq!(files.len(), 1 + subjects + 1);
-        let into = directory.path().join("artifacts");
-        let plan = export(files, Some(&into)).unwrap();
-        assert!(plan.duplicates.is_empty(), "{:?}", plan.duplicates);
-        let names = listed(&into);
-        assert_eq!(names.len(), 1 + subjects + 1, "names are unique");
-        for name in [
-            "e2e-report.json",
-            "coverage-summary.txt",
-            "rust-navigation-02-diagnostic-underlined.png",
-            "rust-navigation-07-references-listed.trace.json",
-            "rust-navigation-system-picker-20.png",
-            "rust-navigation-negative-control-01-after.snapshot.json",
-            "rust-assistance-03-signature-shown.png",
-            "rust-assistance-06-code-actions-listed.trace.json",
-            "rust-assistance-07-unnamed-parameters-title.png",
-            "rust-assistance-negative-control-01-after.png",
-            "language-edit-preview-02-preview.png",
-            "language-resource-preview-01-resource-action-scrolled.png",
-            "language-resource-preview-02-resource-operations.png",
-            "language-edit-preview-05-last-file.snapshot.json",
-            "language-edit-disclosure-negative-control-01-after.trace.json",
-            "language-edit-preview-negative-control-01-after.trace.json",
+        for (reviewed, expected) in [
+            (
+                NAVIGATION,
+                [
+                    "rust-navigation-02-diagnostic-underlined.png",
+                    "rust-navigation-07-references-listed.trace.json",
+                    "rust-navigation-system-picker-20.png",
+                    "rust-navigation-negative-control-01-after.snapshot.json",
+                ],
+            ),
+            (
+                ASSISTANCE,
+                [
+                    "rust-assistance-03-signature-shown.png",
+                    "rust-assistance-06-code-actions-listed.trace.json",
+                    "rust-assistance-07-unnamed-parameters-title.png",
+                    "rust-assistance-negative-control-01-after.png",
+                ],
+            ),
         ] {
-            assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
+            let under_review = [reviewed, LANGUAGE_EDIT_PREVIEW];
+            let files = check_reviewing(&directory, &under_review).unwrap();
+            // The report, the reviewed subjects' files and the coverage summary.
+            let subjects: usize = under_review.into_iter().map(subject).map(exported_by).sum();
+            assert_eq!(files.len(), 1 + subjects + 1);
+            let into = directory.path().join(format!("artifacts-{reviewed}"));
+            let plan = export(files, Some(&into)).unwrap();
+            assert!(plan.duplicates.is_empty(), "{:?}", plan.duplicates);
+            let names = listed(&into);
+            assert_eq!(names.len(), 1 + subjects + 1, "names are unique");
+            let always = [
+                "e2e-report.json",
+                "coverage-summary.txt",
+                "language-edit-preview-02-preview.png",
+                "language-resource-preview-01-resource-action-scrolled.png",
+                "language-resource-preview-02-resource-operations.png",
+                "language-edit-preview-05-last-file.snapshot.json",
+                "language-edit-disclosure-negative-control-01-after.trace.json",
+                "language-edit-preview-negative-control-01-after.trace.json",
+            ];
+            for name in always.into_iter().chain(expected) {
+                assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
+            }
         }
     }
 
@@ -2336,7 +2395,7 @@ mod tests {
         for (scenario, missing) in [
             (NAVIGATION, "02-diagnostic-underlined.png"),
             (NAVIGATION, "05-definition-opened.snapshot.json"),
-            (NAVIGATION, "10-final.trace.json"),
+            (NAVIGATION, "12-final.trace.json"),
             (ASSISTANCE, "10-completions-listed.snapshot.json"),
             (LANGUAGE_EDIT_PREVIEW, "02-preview.trace.json"),
         ] {

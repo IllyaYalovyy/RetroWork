@@ -256,6 +256,7 @@ impl<'a> ActivationContext<'a> {
                 availability: definition.availability,
                 choices: definition.choices,
                 requires_arguments: definition.requires_arguments,
+                choices_in_submenu: definition.choices_in_submenu,
                 hide_when_unavailable: definition.hide_when_unavailable,
             },
         );
@@ -431,7 +432,8 @@ impl<'a> ActivationContext<'a> {
     }
 
     /// Docks a view at `location`; `provider` supplies its content and handles
-    /// its events. Fails if the id is taken.
+    /// its events. Fails if the id is taken, or for the right dock, whose view
+    /// the user chooses.
     pub fn view(
         &mut self,
         id: ViewId,
@@ -443,6 +445,11 @@ impl<'a> ActivationContext<'a> {
         if self.existing.view(&id).is_some() || self.staged.view(&id).is_some() {
             return Err(ActivationError::new(format!(
                 "view `{id}` is already registered"
+            )));
+        }
+        if location == ViewLocation::Right {
+            return Err(ActivationError::new(format!(
+                "view `{id}` cannot start in the right dock; register it at the bottom"
             )));
         }
         self.staged.views.push((

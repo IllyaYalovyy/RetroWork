@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{
     CommandContext, CommandError, NativeValue,
-    contribution::ViewLocation,
+    contribution::{ViewLocation, ViewSpec},
     document_file::FileIdentity,
     id::{CommandId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
@@ -357,9 +357,10 @@ pub struct Shell {
     active_document: Option<usize>,
     comparison: Option<(DocumentId, crate::ComparisonModel)>,
     source_choices: Option<SourceChoices>,
+    /// The views modules registered for a dock, in display order.
+    dockable_views: Vec<ViewSpec>,
     active_views: BTreeMap<ViewLocation, ViewId>,
     view_contexts: BTreeMap<ViewLocation, NativeValue>,
-    dock_display_revisions: BTreeMap<ViewLocation, u64>,
     layout: DockLayout,
     status: String,
     output: Rc<OutputLog>,
@@ -400,9 +401,9 @@ impl Default for Shell {
             active_document: None,
             comparison: None,
             source_choices: None,
+            dockable_views: Vec::new(),
             active_views: BTreeMap::new(),
             view_contexts: BTreeMap::new(),
-            dock_display_revisions: BTreeMap::new(),
             layout: DockLayout::default(),
             status: "Ready".to_owned(),
             output: Rc::default(),
@@ -1184,11 +1185,10 @@ impl Shell {
     }
 
     /// Returns the context supplied when this currently displayed view was opened.
-    pub fn view_context<T: 'static>(&self, location: ViewLocation, view: &str) -> Option<&T> {
-        if self.active_view(location)?.as_str() != view {
-            return None;
-        }
-        self.view_contexts.get(&location)?.get()
+    pub fn view_context<T: 'static>(&self, view: &str) -> Option<&T> {
+        let (location, _) =
+            (self.active_views.iter()).find(|(_, active)| active.as_str() == view)?;
+        self.view_contexts.get(location)?.get()
     }
 
     pub(crate) fn set_view_context(
@@ -1214,14 +1214,10 @@ impl Shell {
         self.active_views.get(&location)
     }
 
-    /// Returns a revision that advances when the dock is shown, hidden, or
-    /// switches its front view.
-    /// Resizing leaves the revision intact. Dialogs always return zero.
-    pub fn dock_display_revision(&self, location: ViewLocation) -> u64 {
-        self.dock_display_revisions
-            .get(&location)
-            .copied()
-            .unwrap_or(0)
+    /// Whether `view` is in front in a dock that is shown.
+    pub fn is_view_shown(&self, view: &str) -> bool {
+        (self.active_views.iter())
+            .any(|(location, active)| active.as_str() == view && self.layout.is_visible(*location))
     }
 
     /// Brings `view` to the front at `location`. Records `view.activated`
@@ -1232,8 +1228,74 @@ impl Shell {
             self.trace.record("view.activated", view.as_str());
             self.active_views.insert(location, view);
             self.view_contexts.remove(&location);
-            if self.layout.dock(location).is_some() {
-                *self.dock_display_revisions.entry(location).or_default() += 1;
+        }
+    }
+
+    /// Takes the views modules registered for docks, in display order.
+    pub(crate) fn dock_views(&mut self, views: Vec<ViewSpec>) {
+        self.dockable_views = views;
+        self.settle_active_views();
+    }
+
+    /// The views docked at `location`, in display order.
+    pub fn docked_views(&self, location: ViewLocation) -> Vec<&ViewSpec> {
+        (self.dockable_views.iter())
+            .filter(|view| self.place_of(view) == location)
+            .collect()
+    }
+
+    /// Where `view` is docked; `None` for a view that is not docked.
+    pub fn dock_of(&self, view: &ViewId) -> Option<ViewLocation> {
+        let view = self.dockable_views.iter().find(|spec| &spec.id == view)?;
+        Some(self.place_of(view))
+    }
+
+    fn place_of(&self, view: &ViewSpec) -> ViewLocation {
+        let chosen = self.layout.right_view.as_ref() == Some(&view.id);
+        if chosen && view.location == ViewLocation::Bottom {
+            ViewLocation::Right
+        } else {
+            view.location
+        }
+    }
+
+    /// The views that can be shown in the right dock, in display order: those
+    /// registered for the bottom dock, wherever they are now.
+    pub(crate) fn right_dock_choices(&self) -> impl Iterator<Item = &ViewSpec> {
+        (self.dockable_views.iter()).filter(|view| view.location == ViewLocation::Bottom)
+    }
+
+    /// Shows `view`, one of [`Self::right_dock_choices`], in the right dock, or
+    /// empties that dock. The view that was there returns to its place among the
+    /// tabs of the bottom dock.
+    pub(crate) fn set_right_view(&mut self, view: Option<ViewId>) {
+        let context = (view.as_ref())
+            .and_then(|view| {
+                self.dock_of(view)
+                    .filter(|at| self.active_view(*at) == Some(view))
+            })
+            .and_then(|location| self.view_contexts.remove(&location));
+        let mut layout = self.layout.clone();
+        layout.right_view = view;
+        self.set_layout(layout);
+        self.set_view_context(ViewLocation::Right, context);
+    }
+
+    /// Gives every dock a front view that is docked there: the one it has, or
+    /// else its first tab. A dock without views has none.
+    fn settle_active_views(&mut self) {
+        for location in ViewLocation::DOCKS {
+            let views = self.docked_views(location);
+            let active = self.active_views.get(&location);
+            if views.iter().any(|view| Some(&view.id) == active) {
+                continue;
+            }
+            match views.first().map(|view| view.id.clone()) {
+                Some(first) => self.set_active_view(location, first),
+                None => {
+                    self.active_views.remove(&location);
+                    self.view_contexts.remove(&location);
+                }
             }
         }
     }
@@ -1243,25 +1305,44 @@ impl Shell {
         &self.layout
     }
 
-    /// Replaces the layout. Records `layout.changed` when it differs.
+    /// Replaces the layout. Records `layout.changed` when it differs. A dock
+    /// whose front view is docked elsewhere now shows its first tab.
     pub(crate) fn set_layout(&mut self, layout: DockLayout) {
-        if self.layout != layout {
-            for location in [ViewLocation::Left, ViewLocation::Bottom] {
-                let visible = |layout: &DockLayout| layout.dock(location).map(|dock| dock.visible);
-                if visible(&self.layout) != visible(&layout) {
-                    *self.dock_display_revisions.entry(location).or_default() += 1;
-                    self.view_contexts.remove(&location);
-                }
+        if self.layout == layout {
+            return;
+        }
+        for location in ViewLocation::DOCKS {
+            if self.layout.is_visible(location) != layout.is_visible(location) {
+                self.view_contexts.remove(&location);
             }
-            self.layout = layout;
-            self.trace.record("layout.changed", layout.to_string());
+        }
+        self.trace.record("layout.changed", layout.to_string());
+        let moved = self.layout.right_view != layout.right_view;
+        self.layout = layout;
+        if moved {
+            self.settle_active_views();
+        }
+    }
+
+    /// Returns the docks to their state at the first launch: the default
+    /// layout, with the first tab of every dock in front.
+    pub(crate) fn reset_layout(&mut self) {
+        self.set_layout(DockLayout::default());
+        for location in ViewLocation::DOCKS {
+            let first = self
+                .docked_views(location)
+                .first()
+                .map(|view| view.id.clone());
+            if let Some(first) = first {
+                self.set_active_view(location, first);
+            }
         }
     }
 
     /// Shows or hides the dock at `location`. Records `layout.changed` when
-    /// that changes it.
-    pub(crate) fn set_dock_visible(&mut self, location: ViewLocation, visible: bool) {
-        let mut layout = self.layout;
+    /// that changes it. The right dock is shown while it has a view.
+    pub fn set_dock_visible(&mut self, location: ViewLocation, visible: bool) {
+        let mut layout = self.layout.clone();
         layout.set_visible(location, visible);
         self.set_layout(layout);
     }
@@ -1269,7 +1350,7 @@ impl Shell {
     /// Sets the size of the dock at `location`, within its limits. Records
     /// `layout.changed` when that changes it.
     pub(crate) fn set_dock_size(&mut self, location: ViewLocation, size: f32) {
-        let mut layout = self.layout;
+        let mut layout = self.layout.clone();
         layout.set_size(location, size);
         self.set_layout(layout);
     }
@@ -1386,30 +1467,6 @@ mod tests {
     use crate::model::{TextModel, ViewContent};
 
     #[test]
-    fn dock_display_revision_tracks_interruptions_to_that_dock() {
-        let mut shell = Shell::default();
-        let bottom = ViewLocation::Bottom;
-        let left = ViewLocation::Left;
-        let first = ViewId::literal("test.first");
-        shell.set_active_view(bottom, first.clone());
-        let shown = shell.dock_display_revision(bottom);
-
-        shell.set_active_view(bottom, first.clone());
-        shell.set_dock_size(bottom, 240.);
-        shell.set_active_view(left, ViewId::literal("test.left"));
-        shell.set_dock_visible(left, false);
-        assert_eq!(shell.dock_display_revision(bottom), shown);
-
-        shell.set_active_view(bottom, ViewId::literal("test.second"));
-        shell.set_active_view(bottom, first);
-        assert_eq!(shell.dock_display_revision(bottom), shown + 2);
-
-        shell.set_dock_visible(bottom, false);
-        shell.set_layout(DockLayout::default());
-        assert_eq!(shell.dock_display_revision(bottom), shown + 4);
-    }
-
-    #[test]
     fn a_view_context_expires_when_the_dock_changes_views_or_is_hidden() {
         let mut shell = Shell::default();
         let dock = ViewLocation::Bottom;
@@ -1417,16 +1474,37 @@ mod tests {
         shell.set_active_view(dock, view.clone());
         shell.set_view_context(dock, Some(NativeValue::new(42_u64)));
         shell.set_dock_size(dock, 240.);
-        assert_eq!(shell.view_context::<u64>(dock, view.as_str()), Some(&42));
+        assert_eq!(shell.view_context::<u64>(view.as_str()), Some(&42));
 
         shell.set_active_view(dock, ViewId::literal("test.other"));
         shell.set_active_view(dock, view.clone());
-        assert_eq!(shell.view_context::<u64>(dock, view.as_str()), None);
+        assert_eq!(shell.view_context::<u64>(view.as_str()), None);
 
         shell.set_view_context(dock, Some(NativeValue::new(43_u64)));
         shell.set_dock_visible(dock, false);
         shell.set_dock_visible(dock, true);
-        assert_eq!(shell.view_context::<u64>(dock, view.as_str()), None);
+        assert_eq!(shell.view_context::<u64>(view.as_str()), None);
+    }
+
+    #[test]
+    fn a_view_keeps_its_context_in_the_right_dock() {
+        let mut shell = Shell::default();
+        let view = ViewId::literal("test.result");
+        shell.dock_views(vec![ViewSpec {
+            id: view.clone(),
+            title: "Result".into(),
+            location: ViewLocation::Bottom,
+            opens_documents: false,
+            order: 0,
+            owner: ModuleId::literal("test"),
+        }]);
+        shell.set_view_context(ViewLocation::Bottom, Some(NativeValue::new(42_u64)));
+        // Choosing it again changes nothing.
+        for _ in 0..2 {
+            shell.set_right_view(Some(view.clone()));
+            assert_eq!(shell.dock_of(&view), Some(ViewLocation::Right));
+            assert_eq!(shell.view_context::<u64>(view.as_str()), Some(&42));
+        }
     }
 
     struct Blank;

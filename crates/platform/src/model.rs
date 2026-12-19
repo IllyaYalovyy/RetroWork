@@ -167,6 +167,10 @@ impl TreeNode {
 pub struct TreeModel {
     pub roots: Vec<TreeNode>,
     pub selected: Option<String>,
+    /// The caret, in a tree whose selected node follows it. The node is
+    /// scrolled into view whenever the caret or the selection moves, and when
+    /// the caret returns from a place without a node.
+    pub caret: Option<TextPoint>,
     /// Shown instead of an empty tree.
     pub empty_hint: String,
     /// A single-line field above the tree. Pressing Enter in it reports
