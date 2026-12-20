@@ -122,10 +122,10 @@ pub const VIEW_CONFIGURATIONS: &str = "projects.configurations";
 /// Id of the Run menu.
 pub const MENU_RUN: &str = "run";
 
-/// Opens the system picker or opens a configured project from a directory argument.
+/// Opens the folder in the `directory` argument, or asks for one with the
+/// system picker. A folder that its provider cannot open without
+/// configuration gets one.
 pub const COMMAND_OPEN: &str = "projects.open";
-/// Imports a folder into a configured project.
-pub const COMMAND_IMPORT: &str = "projects.import";
 /// Opens the recent project in the `directory` argument, or removes it from
 /// the list when it is no longer a project.
 pub const COMMAND_OPEN_RECENT: &str = "projects.open-recent";
@@ -255,14 +255,12 @@ struct Discovery {
     directory: PathBuf,
     /// The failure this operation replaces on completion, even if its path changes.
     retry: Option<u64>,
-    /// The directory was just generated, so discovery failure must report that separately.
-    created: bool,
     cancellation: task::Cancellation,
     /// 0 prepares, 1 cancels, and 2 publishes configuration without further cancellation.
     publication: Arc<AtomicU8>,
 }
 impl Discovery {
-    /// Cancels discovery unless the non-overwriting import publication has begun.
+    /// Cancels discovery unless the configuration is already being published.
     fn cancel(&self) -> bool {
         if self
             .publication
@@ -1097,38 +1095,34 @@ impl Module for ProjectsModule {
             35,
             Rc::new(testing::TestResultsView(Rc::clone(&workspace))),
         )?;
-        for (id, title, item, import) in [
-            (COMMAND_OPEN, "Open Project", "open-project", false),
-            (COMMAND_IMPORT, "Import Project", "import-project", true),
-        ] {
-            let workspace = workspace.clone();
-            cx.command(CommandId::literal(id), title, move |cx| {
-                cx.shell.show_view(ViewId::literal(VIEW_TREE));
-                if let Some(directory) = cx
-                    .args
-                    .and_then(|args| args.get("directory"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    workspace.open(directory, import, cx)
-                } else {
-                    cx.shell.choose_folder(retrowork_platform::FolderRequest {
-                        confirm: if import { "Import" } else { "Open" }.into(),
-                        command: CommandId::literal(id),
-                        args: Default::default(),
-                    });
-                    Ok(())
-                }
-            })?;
-            cx.menu_item(
-                MenuId::literal(MENU_FILE),
-                item,
-                &format!("{title}…"),
-                CommandId::literal(id),
-                None,
-                if import { 1 } else { 0 },
-            )?;
-        }
-        cx.key_binding("ctrl-o", CommandId::literal(COMMAND_OPEN), None)?;
+        let open = CommandId::literal(COMMAND_OPEN);
+        let opened = workspace.clone();
+        cx.command(open.clone(), "Open Folder", move |cx| {
+            cx.shell.show_view(ViewId::literal(VIEW_TREE));
+            if let Some(directory) = cx
+                .args
+                .and_then(|args| args.get("directory"))
+                .and_then(serde_json::Value::as_str)
+            {
+                opened.open(directory, cx)
+            } else {
+                cx.shell.choose_folder(retrowork_platform::FolderRequest {
+                    confirm: "Open".into(),
+                    command: CommandId::literal(COMMAND_OPEN),
+                    args: Default::default(),
+                });
+                Ok(())
+            }
+        })?;
+        cx.menu_item(
+            MenuId::literal(MENU_FILE),
+            "open-folder",
+            "Open Folder…",
+            open.clone(),
+            None,
+            0,
+        )?;
+        cx.key_binding("ctrl-o", open, None)?;
         ProjectWorkspace::contribute_recent(cx, &workspace)?;
         let reload = CommandId::literal(COMMAND_RELOAD);
         let projects = Rc::clone(&workspace);

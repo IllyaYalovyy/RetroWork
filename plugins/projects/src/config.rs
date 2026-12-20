@@ -1,4 +1,4 @@
-//! Portable project metadata and non-overwriting import publication.
+//! Portable project metadata and its non-overwriting publication.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -7,11 +7,22 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-/// Project metadata relative to the imported directory.
+/// Project metadata relative to the project directory.
 pub const CONFIG_PATH: &str = ".retrowork/project.toml";
 pub(crate) const MISSING_CONFIGURATION: &str =
-    "this folder has no RetroWork configuration; use Import Project";
+    "this folder has no RetroWork configuration; use File > Open Folder";
+/// The configuration of a project that is open was removed.
+pub(crate) const LOST_CONFIGURATION: &str = "the project's RetroWork configuration is gone; restore it, or close the project and use File > Open Folder";
 const MAX_BYTES: u64 = 64 * 1024;
+
+/// Tells the user which open project has a configuration that cannot be used,
+/// why, and how to recover.
+pub(crate) fn unusable(root: &Path, reason: &str) -> String {
+    format!(
+        "Cannot use the configuration of {}:\n{reason}\nFix or restore it, then use File > Open Folder again.",
+        root.display()
+    )
+}
 
 /// A logical category shared by project providers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -117,7 +128,7 @@ impl ProjectConfig {
     }
 
     /// Reads and checks bounded metadata. Missing metadata directs the user
-    /// to Import Project.
+    /// to Open Folder.
     pub fn load(directory: &Path) -> Result<Self, String> {
         Self::parse(&Self::read_text(directory)?)
     }
@@ -136,18 +147,22 @@ impl ProjectConfig {
         Self::read_optional_text(directory)?.ok_or_else(|| MISSING_CONFIGURATION.to_owned())
     }
 
-    /// Reads bounded metadata text, allowing the file to be absent.
+    /// Reads bounded metadata text, allowing the file to be absent. Errors
+    /// name the file inside its project; callers name the project.
     pub(crate) fn read_optional_text(directory: &Path) -> Result<Option<String>, String> {
         let path = directory.join(CONFIG_PATH);
         let file = match fs::File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+            // A link to a missing file is configuration that cannot be read.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                return Ok(None);
+            }
+            Err(error) => return Err(format!("cannot read {CONFIG_PATH}: {error}")),
         };
         let mut text = String::new();
         file.take(MAX_BYTES + 1)
             .read_to_string(&mut text)
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| format!("cannot read {CONFIG_PATH}: {error}"))?;
         Self::check_text_size(&text)?;
         Ok(Some(text))
     }
@@ -160,33 +175,41 @@ impl ProjectConfig {
         }
     }
 
-    /// Atomically publishes an import without replacing existing configuration.
+    /// Atomically publishes new metadata without replacing existing configuration.
     pub fn create(&self, directory: &Path) -> Result<(), String> {
         self.validate()?;
+        Self::publish(directory, &self.to_text()?)
+    }
+
+    /// The text of a new configuration file.
+    pub(crate) fn to_text(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|error| error.to_string())
+    }
+
+    /// Atomically creates the configuration file with checked `text`. Refuses
+    /// to replace one, and leaves nothing behind on failure.
+    pub(crate) fn publish(directory: &Path, text: &str) -> Result<(), String> {
+        let path = directory.join(CONFIG_PATH);
+        let failed = |error: std::io::Error| format!("cannot create {}: {error}", path.display());
         let parent = directory.join(".retrowork");
         let created = match fs::create_dir(&parent) {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(failed(error)),
         };
         let result = (|| {
             if fs::symlink_metadata(&parent)
-                .map_err(|e| e.to_string())?
+                .map_err(failed)?
                 .file_type()
                 .is_symlink()
             {
                 return Err("project metadata directory must not be a symbolic link".into());
             }
-            let mut file = tempfile::NamedTempFile::new_in(&parent).map_err(|e| e.to_string())?;
-            file.write_all(
-                toml::to_string_pretty(self)
-                    .map_err(|e| e.to_string())?
-                    .as_bytes(),
-            )
-            .map_err(|e| e.to_string())?;
-            file.as_file().sync_all().map_err(|e| e.to_string())?;
-            file.persist_noclobber(directory.join(CONFIG_PATH))
-                .map_err(|e| format!("cannot create project configuration: {e}"))?;
+            let mut file = tempfile::NamedTempFile::new_in(&parent).map_err(failed)?;
+            file.write_all(text.as_bytes()).map_err(failed)?;
+            file.as_file().sync_all().map_err(failed)?;
+            file.persist_noclobber(&path)
+                .map_err(|error| failed(error.error))?;
             Ok(())
         })();
         if result.is_err() && created {
@@ -261,7 +284,7 @@ mod tests {
         assert!(
             ProjectConfig::load(dir.path())
                 .unwrap_err()
-                .contains("Import Project")
+                .contains("Open Folder")
         );
         let config = ProjectConfig::new(
             "Example".into(),

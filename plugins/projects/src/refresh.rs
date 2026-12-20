@@ -895,7 +895,7 @@ pub(super) fn navigation(
         None if allow_missing_configuration => {
             config::ProjectConfig::new(project.name.clone(), project.provider.clone(), Vec::new())
         }
-        None => return Err(config::MISSING_CONFIGURATION.into()),
+        None => return Err(config::LOST_CONFIGURATION.into()),
     };
     let suggested = provider.map_or_else(
         || config::conventional_roots(project),
@@ -1505,7 +1505,8 @@ impl ProjectWorkspace {
             if fresh_tree {
                 session.navigation.replace(result.navigation);
                 if let Some(error) = &navigation_warning {
-                    cx.shell.output().append(error, Tone::Warning);
+                    let report = config::unusable(&previous.root, error);
+                    discovery::append_lines(cx.shell, &report, Tone::Warning);
                 }
             } else if let Some(watch) = &session.refresh.watch {
                 watch.request(TREE);

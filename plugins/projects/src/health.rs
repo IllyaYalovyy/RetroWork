@@ -19,11 +19,11 @@ pub struct ProjectIssue {
 
 pub(super) type IssueProvider = Rc<dyn Fn(&Path) -> Vec<ProjectIssue>>;
 
-/// An unsuccessful open or import, including the operation safe to retry.
+/// A folder that could not be opened, and how to retry it.
 pub(super) struct DiscoveryFailure {
     pub(super) generation: u64,
     pub(super) directory: PathBuf,
-    import: bool,
+    mode: discovery::OpenMode,
     reason: String,
     details: Vec<String>,
 }
@@ -61,7 +61,7 @@ impl ProjectWorkspace {
         generation: u64,
         retry: Option<u64>,
         directory: PathBuf,
-        import: bool,
+        mode: discovery::OpenMode,
         reason: &str,
     ) {
         let mut state = self.state.borrow_mut();
@@ -74,7 +74,7 @@ impl ProjectWorkspace {
         failures.push(DiscoveryFailure {
             generation,
             directory,
-            import,
+            mode,
             reason: lines
                 .next()
                 .unwrap_or_default()
@@ -101,7 +101,7 @@ enum Recovery {
     Discover {
         generation: u64,
         directory: PathBuf,
-        import: bool,
+        mode: discovery::OpenMode,
     },
     Build(u64),
     Verify {
@@ -134,7 +134,7 @@ impl HealthView {
             recovery: Recovery::Discover {
                 generation: failed.generation,
                 directory: failed.directory.clone(),
-                import: failed.import,
+                mode: failed.mode,
             },
         });
         let sessions = std::iter::once(&state.active).chain(state.others.values());
@@ -320,10 +320,8 @@ impl ViewProvider for HealthView {
             Recovery::Discover {
                 generation,
                 directory,
-                import,
-            } => self
-                .0
-                .open_directory(directory, import, Some(generation), false, cx),
+                mode,
+            } => self.0.open_directory(directory, mode, Some(generation), cx),
             Recovery::Reload(project) => self.0.reload_project(Some(project), cx),
             Recovery::Build(project) => {
                 let launch = {

@@ -37,7 +37,7 @@ pushes or ktask tasks were made; ktask remains configured and idle.
   contract (`ProjectProvider`, `Project`/`Unit`/`Target`, `StandardAction`,
   `Scope`, `Diagnostic`, `Interpretation`) and the build-tool independent UI:
   Projects tree with a directory field, Build/Run/Test/Stop (Run menu,
-  toolbar, F11, F6, Alt+F6, Ctrl+F2, File > Open Project, Ctrl+O), Build
+  toolbar, F11, F6, Alt+F6, Ctrl+F2, File > Open Folder, Ctrl+O), Build
   Output (newest 10,000 lines, state header), Problems, and a read-only
   source document opened at a diagnostic's line. One task at a time.
 - **`plugins/cargo` (bundled module `retrowork.cargo`):** the Cargo provider:

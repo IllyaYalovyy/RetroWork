@@ -2,8 +2,8 @@
 //! recently opened projects behind File > Recent Projects.
 //!
 //! Both are saved with the platform's session state, which is local to this
-//! machine; nothing here writes into a project. Reopening uses Open, never
-//! Import, so a folder that lost its configuration is skipped rather than
+//! machine; nothing here writes into a project. Reopening never
+//! creates configuration, so a folder that lost it is skipped rather than
 //! configured again. Projects reopen one after another through the ordinary
 //! discovery worker, so the first frame never waits for them.
 
@@ -209,7 +209,7 @@ impl ProjectWorkspace {
             let Some(next) = next else {
                 return self.finish_restoring(cx);
             };
-            match self.open(&next.root.to_string_lossy(), false, cx) {
+            match self.open_directory(next.root.clone(), discovery::OpenMode::Reopen, None, cx) {
                 Ok(()) => return,
                 Err(error) => self.skip_restored(&next.root, &error.to_string(), cx),
             }
@@ -284,7 +284,7 @@ impl ProjectWorkspace {
             return Ok(());
         }
         cx.shell.show_view(ViewId::literal(VIEW_TREE));
-        self.open(directory, false, cx)
+        self.open_directory(root, discovery::OpenMode::Reopen, None, cx)
     }
 
     /// File > Recent Projects: one entry for each recent project.

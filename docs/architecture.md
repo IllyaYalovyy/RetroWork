@@ -495,7 +495,7 @@ list when it quits normally.
 ## Projects and build tools
 
 `plugins/projects` owns everything that is the same for every build tool:
-Import/Open/Close, portable project configuration, the logical Projects tree, the standard actions Build, Run,
+Open Folder and Close Project, portable project configuration, the logical Projects tree, the standard actions Build, Run,
 Test and Stop, one running task at a time, Build Output with the task's
 state, and Problems, which also lists the diagnostics on open documents'
 editing sessions. Selecting a diagnostic or a target opens its file through
@@ -556,7 +556,7 @@ through GPUI's system folder picker. New Package uses the active Cargo
 workspace root. The worker checks for an existing direct child and runs
 `cargo new` once in the parent. Cargo owns generation and membership updates.
 The worker returns the outcome through the platform inbox. Projects then uses
-its existing import or reload path. A fresh workspace model determines whether
+its existing open or reload path, and an opened project always gets a configuration. A fresh workspace model determines whether
 the new manifest became a member. Failures report the destination and retain
 any output Cargo wrote. Discovery failures after creation identify the
 existing workflows for opening or reloading the result.
@@ -1146,9 +1146,9 @@ initialization.
 
 Project Health keeps discovery failures separately from open sessions.
 The failed lookup uses the same canonical directory as a successful open
-when available, with an absolute retry path for missing folders. Retry respects
-the original Open or Import operation and uses Open when Import discovered
-an existing configuration or already published one. A retry replaces its
+when available, with an absolute retry path for missing folders. Retry repeats
+the original operation under the same rule for creating configuration, and uses
+a configuration that has appeared since. A retry replaces its
 original failure on another error and clears it on success, even when a
 restored symlink resolves to a different path. Build failures belong to the
 session that started the build. Run, Test and cancelled builds leave the
@@ -1770,9 +1770,9 @@ usual.
 Projects saves the open project directories in opening order, the item
 selected in each tree, the active project and up to ten recent projects. It
 reopens them one at a time through the ordinary discovery worker, so the
-first frame never waits for a build tool. Reopening uses Open, never Import:
-a folder without its configuration is skipped and nothing is written into a
-project. While projects reopen, Open Project reports that discovery is
+first frame never waits for a build tool. Reopening never creates
+configuration: a folder that needs one and lost it is skipped and nothing is written into a
+project. While projects reopen, Open Folder reports that discovery is
 running and File > Recent Projects is disabled; Stop ends the restore and the
 remaining projects stay closed. File > Recent Projects is a choosing command;
 an entry whose folder or configuration is gone is removed when chosen.

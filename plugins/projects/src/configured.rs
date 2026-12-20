@@ -5,6 +5,17 @@ use super::*;
 use configurations::{Kind, Local, Set};
 use serde_json::{Value, json};
 
+/// The text of a shared file, `None` when there is no file, or why it cannot
+/// be read.
+pub(crate) type SharedRead = Result<Option<String>, String>;
+
+/// A shared file that is not in effect.
+pub(crate) struct Unusable {
+    read: SharedRead,
+    /// The reason and what is in effect instead.
+    pub(crate) message: String,
+}
+
 /// The configurations of one open project and where they are stored.
 #[derive(Default)]
 pub(crate) struct Configured {
@@ -15,10 +26,11 @@ pub(crate) struct Configured {
     pub(crate) local: Local,
     /// The local state file; `None` keeps local state in memory only.
     pub(crate) local_path: Option<PathBuf>,
-    /// The last shared configuration text, if the project has shared metadata.
+    /// The shared text that was last in effect, or that the project opened
+    /// with. `None` for a project without shared metadata.
     pub(crate) text: Option<String>,
-    /// Why the shared file on disk is not in effect, if it is not.
-    pub(crate) error: Option<String>,
+    /// The shared file on disk, if it is not in effect.
+    pub(crate) error: Option<Unusable>,
 }
 
 impl Configured {
@@ -49,6 +61,10 @@ impl Configured {
                     builds,
                     runs: Vec::new(),
                 };
+                let error = Unusable {
+                    read: Ok(text.clone()),
+                    message: error,
+                };
                 (set, Some(error))
             }
         };
@@ -73,6 +89,14 @@ impl Configured {
             error,
         };
         (configured, problems)
+    }
+
+    /// Whether `read` is in effect already, or was already reported as unusable.
+    fn is_known(&self, read: &SharedRead) -> bool {
+        match &self.error {
+            Some(unusable) => unusable.read == *read,
+            None => read.as_ref().is_ok_and(|text| *text == self.text),
+        }
     }
 
     /// The active build configuration: the chosen one, or the first.
@@ -200,42 +224,78 @@ impl ProjectWorkspace {
         Ok(())
     }
 
-    /// Rereads the shared file of the active project if its text changed.
-    /// A file with errors leaves the last valid configurations in effect;
-    /// the error is reported and kept until the file is fixed.
+    /// Rereads the shared file of the active project and applies it if it
+    /// changed since it was applied or reported.
     pub(crate) fn reload(&self, cx: &mut CommandContext<'_>) {
+        let read = {
+            let state = self.state.borrow();
+            let session = &state.active;
+            let Some(current) = &session.current else {
+                return;
+            };
+            if session.argument_saves.idle().is_err() {
+                return;
+            }
+            let read = config::ProjectConfig::read_optional_text(&current.project.root);
+            if session.configured.is_known(&read) {
+                return;
+            }
+            read
+        };
+        self.apply_shared(read, cx);
+    }
+
+    /// Puts the shared file of the active project, as `read`, in effect. A
+    /// file that cannot be used leaves the last valid name and configurations
+    /// in effect; the error is reported and kept until the file is fixed.
+    pub(super) fn apply_shared(&self, read: SharedRead, cx: &mut CommandContext<'_>) {
         let changed = {
             let mut state = self.state.borrow_mut();
             let session = &mut state.active;
             if session.argument_saves.idle().is_err() {
                 return;
             }
-            let Some(ProjectSession { project, provider }) = &session.current else {
+            let Some(ProjectSession { project, provider }) = &mut session.current else {
                 return;
             };
             let configured = &mut session.configured;
-            if provider.is_none() {
-                return;
-            }
-            let read = config::ProjectConfig::read_optional_text(&project.root);
-            if read.as_ref().is_ok_and(|text| *text == configured.text) {
-                return;
-            }
-            let result = read.and_then(|text| {
-                let text = text.ok_or(config::MISSING_CONFIGURATION)?;
-                let config = config::ProjectConfig::parse(configured.text.insert(text))?;
-                Set::read(
+            let result = (|| {
+                let config = match read.clone()? {
+                    Some(text) => config::ProjectConfig::parse(&text)?,
+                    None if configured.text.is_none() => config::ProjectConfig::new(
+                        project.name.clone(),
+                        project.provider.clone(),
+                        Vec::new(),
+                    ),
+                    None => return Err(config::LOST_CONFIGURATION.to_owned()),
+                };
+                if config.provider != project.provider {
+                    return Err(format!(
+                        "it names the provider `{}`, but the project is open with `{}`; close the project and open the folder again to change it",
+                        config.provider, project.provider
+                    ));
+                }
+                // The text a project opened with may name targets that are
+                // gone; opening left those configurations out.
+                let mut left_out = Vec::new();
+                let same = read.as_ref().is_ok_and(|text| *text == configured.text);
+                let set = Set::read(
                     &config,
                     project,
                     provider.as_deref(),
                     &configured.facts,
-                    None,
-                )
-            });
+                    same.then_some(&mut left_out),
+                )?;
+                Ok((config.name, set))
+            })();
             match result {
-                Ok(set) => {
+                Ok((name, set)) => {
+                    if project.name != name {
+                        Arc::make_mut(project).name = name;
+                    }
                     let changed = set != configured.set;
                     configured.set = set;
+                    configured.text = read.expect("valid shared text was read");
                     configured.error = None;
                     session
                         .argument_saves
@@ -243,14 +303,17 @@ impl ProjectWorkspace {
                     changed
                 }
                 Err(reason) => {
-                    let error = format!(
+                    let message = format!(
                         "{}: {reason}. The last valid configurations stay in effect.",
                         config::CONFIG_PATH
                     );
-                    cx.shell.trace_mut().record("configuration.invalid", &error);
-                    cx.shell.output().append(&error, Tone::Warning);
-                    cx.shell.set_status(error.clone());
-                    configured.error = Some(error);
+                    cx.shell
+                        .trace_mut()
+                        .record("configuration.invalid", &message);
+                    let report = config::unusable(&project.root, &message);
+                    discovery::append_lines(cx.shell, &report, Tone::Warning);
+                    cx.shell.set_status(report);
+                    configured.error = Some(Unusable { read, message });
                     false
                 }
             }
@@ -287,7 +350,10 @@ impl ProjectWorkspace {
                 .ok_or_else(|| CommandError::failed("no project is open"))?;
             let configured = &mut session.configured;
             if let Some(error) = &configured.error {
-                return Err(CommandError::Failed(format!("Fix the file first. {error}")));
+                return Err(CommandError::Failed(format!(
+                    "Fix the file first. {}",
+                    error.message
+                )));
             }
             let (mut set, mut local) = (configured.set.clone(), configured.local.clone());
             let description =
@@ -307,7 +373,7 @@ impl ProjectWorkspace {
                 }
             }
             if set != configured.set {
-                if let Err(error) = configurations::write_shared(&project.root, &set, renamed) {
+                if let Err(error) = configurations::write_shared(project, &set, renamed) {
                     if local_changed {
                         let written = std::mem::replace(&mut configured.local, previous);
                         if let Err(restore) = configured.save_local() {
@@ -433,7 +499,7 @@ impl ProjectWorkspace {
         let state = self.state.borrow();
         let session = &state.active;
         let project = &(session.current.as_ref())
-            .ok_or("no project is open; use File > Open Project")?
+            .ok_or("no project is open; use File > Open Folder")?
             .project;
         if session.configured.set.builds.is_empty() {
             return Err(format!("{} has no build configurations", project.name));

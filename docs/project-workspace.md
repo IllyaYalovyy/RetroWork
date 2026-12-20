@@ -34,18 +34,29 @@ exclusive host access is available.
 
 ## User workflow
 
-File > Import Project opens the system folder picker. Import identifies the build tool
-and creates
-`.retrowork/project.toml` only after the user confirms Import. It never rewrites
-the build tool's manifest or moves project files. A failed discovery or cancellation before publication leaves no configuration
-behind. Once atomic publication begins, Stop reports that import is finishing;
-it cannot report cancellation after successfully creating configuration. Existing configurations are never
-overwritten by import.
+File > Open Folder opens the system folder picker and is the only command that
+opens a folder. What the folder holds decides what happens:
 
-File > Open Project uses the system folder picker. Choose a Cargo workspace or
-package folder directly, or open a configured project using its existing
-`.retrowork/project.toml`. Opening a plain Cargo checkout leaves the project
-configuration unwritten. GPUI's `prompt_for_paths` delegates folder selection to the operating system
+| Folder | Result |
+|---|---|
+| has `.retrowork/project.toml` | opens with that configuration |
+| has a configuration that is invalid, unreadable or names a missing provider | stays closed; the file is left alone |
+| unconfigured Cargo workspace or package | opens through Cargo discovery; no configuration is written |
+| unconfigured Ninja project | discovery, then `.retrowork/project.toml` is created |
+| unconfigured folder without a build tool | `.retrowork/project.toml` is created for a Files project |
+| already open | its project becomes active, even while its build manifest is broken; a configuration that cannot be used is reported each time, and the last valid one stays in effect |
+
+If both Cargo and Ninja match an unconfigured folder, Cargo opens it. The
+first shared build or run configuration saved for an unconfigured Cargo
+project creates its `.retrowork/project.toml`.
+
+Opening never rewrites the build tool's manifest or moves project files. A failed discovery or cancellation before publication leaves no configuration
+behind. Once atomic publication begins, Stop reports that opening is finishing;
+it cannot report cancellation after successfully creating configuration. Existing configurations are never
+overwritten. A failure names the folder, the reason and how to retry: Retry
+Discovery in Project Health, or File > Open Folder again.
+
+GPUI's `prompt_for_paths` delegates folder selection to the operating system
 (desktop file chooser portal on Linux). RetroWork implements only the asynchronous
 result handler. Headless tests simulate platform cancellation; native tests operate
 the installed system chooser with OS input on an isolated test display.
@@ -69,8 +80,8 @@ Build manifests remain authoritative for packages, targets, dependencies and
 build behavior. Configuration customizes organization; it does not duplicate the
 Cargo, Ninja or future Maven/Gradle/Go models. User-local window layout and open documents belong to application session state,
 not the shared project file. Open project membership is currently window-local
-and is not restored across restarts. Import uses a non-overwriting atomic
-publication step after successful validation and discovery.
+and is not restored across restarts. A new configuration is published with a
+non-overwriting atomic step after successful validation and discovery.
 
 The platform remains independent of project formats. Projects owns configuration,
 workspace membership, logical navigation and action selection. Providers own
@@ -109,17 +120,17 @@ features; the UI must not imply that typed changes are saved.
 
 ## Implementation and acceptance
 
-1. Introduce versioned configuration and import/open services with atomic import,
+1. Introduce versioned configuration and one open service with atomic publication,
    bounded I/O and tests for cancellation, malformed files and existing metadata.
 2. Replace the single current project with stable project sessions and independent
    selection/output/diagnostic state. Preserve identity in queued completions.
    Keep the existing one-running-task admission rule explicit for this version.
-3. Use the system folder picker for separate Import/Open/Close commands.
+3. Use the system folder picker for one Open Folder command, and Close Project.
 4. Add provider logical-root contributions and lazy grouped navigation.
 5. Add a distinct source-viewer model and renderer rather than extending log output
    behavior with project-specific branches.
-6. Exercise actual pointer and keyboard flows for import, cancelled import,
-   rejecting unconfigured Open, opening two projects, switching action targets,
+6. Exercise actual pointer and keyboard flows for opening configured,
+   fresh, repeated and unusable folders, cancelling, opening two projects, switching action targets,
    closing/reopening, grouped file navigation and viewer selection/copy/navigation.
    Keep screenshots, matching snapshots and traces, plus dropped/misdirected-input
    negative controls. Run the full local gate and report coverage scope explicitly.
@@ -161,7 +172,7 @@ can be mapped explicitly. It has no build actions.
 
 Providers can override `ProjectProvider::logical_roots`. Cargo uses these roots
 for path classification and presents metadata in Projects. Ninja uses its
-conventional roots in Projects. Import Cargo members through their workspace
+conventional roots in Projects. Open Cargo members through their workspace
 root. Edit the TOML and reopen the project to apply changes to logical roots.
 
 Build and run configurations are `[[build]]` and `[[run]]` tables of the same
@@ -202,10 +213,10 @@ use the editor's existing bounded UTF-8 loader.
 GPUI already provides both system folder selection and a native editor. The
 workbench delegates to those facilities. Projects handles directory enumeration.
 The reusable platform carries a small picker
-request and a source-view model, while Projects owns import/open validation.
+request and a source-view model, while Projects owns validation of the opened folder.
 
 Project identity must follow asynchronous output and navigation results. Switching
 projects cannot retarget a running task; invalid selections are checked before
 changing the active project. Closing a document also drops its workbench editor
-state. Import has an explicit publication boundary so cancellation cannot be
+state. Opening has an explicit publication boundary so cancellation cannot be
 reported after metadata has already been committed.

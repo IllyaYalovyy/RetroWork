@@ -53,11 +53,30 @@ pub const SUBJECTS: &[Subject] = &[
             "picker-cancelled",
             "member-source",
             "configured-project",
+            "focused-with-broken-manifest",
             "reopened-with-shared-name",
+            "open-project-invalid-metadata",
             "failed-discovery-with-editor",
             "discovery-retried",
         ],
         prefix: "open-cargo-checkout",
+    },
+    Subject {
+        scenario: crate::scenarios::OPEN_FOLDER,
+        control: crate::scenarios::DROPPED_OPEN_FOLDER,
+        checkpoints: &[
+            "palette",
+            "file-menu",
+            "fresh-plain-folder",
+            "fresh-ninja-folder",
+            "already-open",
+            "open-project-invalid-metadata",
+            "open-project-unreadable-metadata",
+            "invalid-metadata",
+            "retry-offered",
+            "metadata-repaired",
+        ],
+        prefix: "open-folder",
     },
     Subject {
         scenario: crate::scenarios::PROJECT_ROW_ICONS,
@@ -995,23 +1014,13 @@ pub struct Review<'a> {
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[
     Review {
-        scenario: crate::scenarios::FOLLOW_FILE,
+        scenario: crate::scenarios::OPEN_FOLDER,
         checkpoints: &[],
         pickers: false,
     },
     Review {
-        scenario: crate::scenarios::CARGO_DEPENDENCIES,
-        checkpoints: &["dependency-definition"],
-        pickers: false,
-    },
-    Review {
-        scenario: crate::scenarios::GIT_REVIEW,
-        checkpoints: &["project-deleted"],
-        pickers: false,
-    },
-    Review {
-        scenario: "cargo-configuration-and-test-results",
-        checkpoints: &["configurations"],
+        scenario: crate::scenarios::OPEN_CARGO_CHECKOUT,
+        checkpoints: &[],
         pickers: false,
     },
 ];

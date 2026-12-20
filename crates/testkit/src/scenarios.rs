@@ -26,6 +26,7 @@ mod everyday;
 mod follow;
 mod git;
 mod git_sync;
+mod open_folder;
 mod panes;
 mod shortcuts;
 mod terminal;
@@ -67,6 +68,9 @@ pub use git::{
 };
 pub use git_sync::{
     DROPPED_BRANCH_PICKER, GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync,
+};
+pub use open_folder::{
+    DROPPED_OPEN_FOLDER, MISAIMED_OPEN_FOLDER, OPEN_FOLDER, choose_open_folder, prepare_open_folder,
 };
 use panes::side_panes;
 pub use panes::{DROPPED_PANE_DIVIDER, MISAIMED_PANE_DIVIDER, SIDE_PANES, choose_right_pane};
@@ -283,14 +287,20 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: OPEN_CARGO_CHECKOUT,
-        proves: "Open Project cancels cleanly, discovers a fresh Cargo checkout, navigates a workspace member in Projects, applies newly shared metadata on reopen while keeping the selected target, and offers a retry for a broken manifest while the editor stays usable",
+        proves: "Open Folder cancels cleanly, discovers a fresh Cargo checkout without writing metadata, navigates a workspace member in Projects, applies newly shared metadata on reopen while keeping the selected target, and offers a retry for a broken manifest while the editor stays usable",
         run: open_cargo_checkout,
         native_only: true,
     },
     Scenario {
-        name: "project-import-and-multiple-roots",
-        proves: "folder controls import, reject unconfigured Open, preserve multiple roots and copy source text",
-        run: project_import_and_multiple_roots,
+        name: OPEN_FOLDER,
+        proves: "one Open Folder command in the menu, palette and shortcut initializes fresh plain and Ninja folders, focuses an open project, and explains invalid metadata without changing it",
+        run: open_folder::open_folder,
+        native_only: true,
+    },
+    Scenario {
+        name: "multiple-project-roots",
+        proves: "folder controls open, switch and close multiple roots and copy source text",
+        run: multiple_project_roots,
         native_only: true,
     },
     Scenario {
@@ -3981,7 +3991,7 @@ fn project_open_and_browse(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(PROJECTS_TAB, true)?;
     ui.expect_text(
         "view.projects.tree.empty",
-        "Use File > Import Project or Open Project.",
+        "Use File > Open Folder to start.",
     )?;
     ui.checkpoint("empty")?;
 
@@ -5625,7 +5635,7 @@ fn external_changes_to_open_source(ui: &mut Ui<'_>) -> Outcome {
 
 fn project_build_and_run(ui: &mut Ui<'_>) -> Outcome {
     ui.click("menu.file")?;
-    ui.click("menu.file.open-project")?;
+    ui.click("menu.file.open-folder")?;
     ui.expect_selected(PROJECTS_TAB, true)?;
     type_project(ui, "workspace", "app")?;
 
@@ -6949,7 +6959,7 @@ fn clear_configuration(ui: &mut Ui<'_>, item: &str, label: &str) -> Outcome {
 /// environment and build configuration; refused changes leave the item.
 fn configurations_dialog_controls(ui: &mut Ui<'_>) -> Outcome {
     ui.click("menu.file")?;
-    ui.click("menu.file.open-project")?;
+    ui.click("menu.file.open-folder")?;
     type_project(ui, "workspace", "app")?;
     edit_workspace_configurations(ui)
 }
@@ -8260,7 +8270,7 @@ fn installed_application(ui: &mut Ui<'_>) -> Outcome {
 /// Exercises target selection with local dependencies and a build script.
 fn project_workspace_dependencies(ui: &mut Ui<'_>) -> Outcome {
     ui.click("menu.file")?;
-    ui.click("menu.file.open-project")?;
+    ui.click("menu.file.open-folder")?;
     type_project(ui, "dependencies", "support")?;
     ui.click("toolbar.projects.build")?;
     expect_task(ui, "Build dependencies: succeeded")?;
@@ -8305,7 +8315,7 @@ fn project_command_availability(ui: &mut Ui<'_>) -> Outcome {
     ui.press("f11")?;
     ui.expect_text_contains("status.message", "no project is open")?;
     ui.click("menu.file")?;
-    ui.click("menu.file.open-project")?;
+    ui.click("menu.file.open-folder")?;
     type_project(ui, "dependencies", "support")?;
     ui.click(&project_node("target:support:lib:support"))?;
     ui.wait_for("Run unavailable for a library", |snapshot| {
@@ -8329,7 +8339,7 @@ fn project_command_availability(ui: &mut Ui<'_>) -> Outcome {
 /// Exercises common and custom project actions without knowing the provider's process details.
 fn ninja_project_actions(ui: &mut Ui<'_>) -> Outcome {
     ui.click("menu.file")?;
-    ui.click("menu.file.open-project")?;
+    ui.click("menu.file.open-folder")?;
     type_project(ui, "ninja", "build")?;
     ui.click("toolbar.projects.build")?;
     expect_task(ui, "Build ninja: succeeded")?;
@@ -8354,11 +8364,11 @@ fn ninja_project_actions(ui: &mut Ui<'_>) -> Outcome {
 
 /// Opens an existing Cargo checkout from the native directory picker.
 pub const OPEN_CARGO_CHECKOUT: &str = "open-cargo-checkout";
-/// Drops the Open Project shortcut before the directory picker opens.
+/// Drops the Open Folder shortcut before the directory picker opens.
 pub const DROPPED_OPEN_CARGO_CHECKOUT: &str = "dropped-shortcut-opening-cargo-checkout";
 
-/// Requests the real Open Project picker and waits for the shortcut to arrive.
-pub fn request_open_project(ui: &mut Ui<'_>) -> Outcome {
+/// Requests the real Open Folder picker and waits for the shortcut to arrive.
+pub fn request_open_folder(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.press("ctrl-o")?;
     ui.expect_trace(mark, &[("dialog.opened", "folder")])
@@ -8369,6 +8379,8 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
     const CONFIGURED: &str = "fixtures/dependencies";
     const BROKEN: &str = "fixtures/debug-tests";
     const MANIFEST: &str = "fixtures/debug-tests/Cargo.toml";
+    const OPEN_MANIFEST: &str = "fixtures/workspace/Cargo.toml";
+    const UNFINISHED: &str = "[workspace\n";
     for directory in [WORKSPACE, BROKEN] {
         ui.change_file(
             &format!("{directory}/.retrowork"),
@@ -8383,7 +8395,7 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
 
     let mark = ui.trace_mark()?;
     ui.click("menu.file")?;
-    ui.click("menu.file.open-project")?;
+    ui.click("menu.file.open-folder")?;
     ui.choose_folder(None)?;
     ui.expect_trace(
         mark,
@@ -8393,7 +8405,7 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_absent(&project_node("project"))?;
     ui.checkpoint("picker-cancelled")?;
 
-    request_open_project(ui)?;
+    request_open_folder(ui)?;
     type_project(ui, "workspace", "greeter")?;
     let member = project_node("unit:greeter");
     reveal_project_item(ui, &member)?;
@@ -8412,6 +8424,7 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
             "Projects opened {tab} instead of greeter/src/lib.rs"
         ));
     }
+    expect_missing_file(ui, &format!("{WORKSPACE}/.retrowork/project.toml"))?;
     ui.checkpoint("member-source")?;
 
     open_project(ui, "dependencies", "Team Dependencies")?;
@@ -8422,11 +8435,27 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
     )?;
     ui.expect_file(&configuration, &config)?;
     ui.checkpoint("configured-project")?;
-    request_open_project(ui)?;
+
+    // Opening an open project again only focuses it, so an unfinished
+    // manifest does not stand in the way.
+    let manifest = ui.read_file(OPEN_MANIFEST)?;
+    let mark = ui.trace_mark()?;
+    ui.change_file(OPEN_MANIFEST, FileChange::Write(UNFINISHED))?;
+    reach_dock_tab(ui, "bottom", HEALTH_TAB)?;
+    ui.click(HEALTH_TAB)?;
+    ui.allowing(CARGO_PATIENCE, |ui| {
+        health_entry(ui, "Reload", "cargo metadata failed").map(drop)
+    })?;
+    request_open_folder(ui)?;
     choose_directory(ui, WORKSPACE)?;
     ui.expect_text("status.message", "Project is already open")?;
     ui.expect_selected(&target, true)?;
     ui.expect_absent("view.projects.tree.node.p3/project")?;
+    ui.expect_no_trace(mark, "project.failed")?;
+    ui.expect_file(OPEN_MANIFEST, UNFINISHED)?;
+    expect_missing_file(ui, &format!("{WORKSPACE}/.retrowork/project.toml"))?;
+    ui.checkpoint("focused-with-broken-manifest")?;
+    ui.change_file(OPEN_MANIFEST, FileChange::Write(&manifest))?;
 
     let saved_metadata = format!("{WORKSPACE}/fixture-configuration");
     let saved_config = format!("{saved_metadata}/project.toml");
@@ -8438,16 +8467,18 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
         &saved_metadata,
         FileChange::Rename(&format!("{WORKSPACE}/.retrowork")),
     )?;
-    request_open_project(ui)?;
+    request_open_folder(ui)?;
     choose_directory(ui, WORKSPACE)?;
     expect_label(ui, &project_node("project"), "Team Workspace (Cargo)")?;
     ui.expect_selected(&target, true)?;
     ui.expect_absent("view.projects.tree.node.p3/project")?;
     ui.checkpoint("reopened-with-shared-name")?;
+    reach_dock_tab(ui, "bottom", BOTTOM_OUTPUT)?;
+    open_folder::return_to_invalid_configuration(ui, WORKSPACE, &target)?;
 
     let manifest = ui.read_file(MANIFEST)?;
-    ui.change_file(MANIFEST, FileChange::Write("[workspace\n"))?;
-    request_open_project(ui)?;
+    ui.change_file(MANIFEST, FileChange::Write(UNFINISHED))?;
+    request_open_folder(ui)?;
     choose_directory(ui, BROKEN)?;
     ui.expect_text_contains("status.message", "cargo metadata failed")?;
     let failure = ui
@@ -8455,6 +8486,7 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
         .with_prefix("view.projects.tree.node.discovery-")[0]
         .id
         .clone();
+    expect_missing_file(ui, &format!("{BROKEN}/.retrowork/project.toml"))?;
     reveal_project_item(ui, &failure)?;
     ui.double_click(&failure)?;
     let discovery = health_entry(ui, "Discovery", "cargo metadata failed")?;
@@ -8473,6 +8505,7 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.source", &source)?;
     ui.checkpoint("failed-discovery-with-editor")?;
 
+    ui.expect_file(MANIFEST, UNFINISHED)?;
     ui.change_file(MANIFEST, FileChange::Write(&manifest))?;
     ui.double_click(&retry)?;
     ui.allowing(CARGO_PATIENCE, |ui| {
@@ -8484,16 +8517,9 @@ fn open_cargo_checkout(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("discovery-retried")
 }
 
-/// Exercises import and project membership entirely through visible controls.
-fn project_import_and_multiple_roots(ui: &mut Ui<'_>) -> Outcome {
-    ui.click("menu.file")?;
-    ui.click("menu.file.open-project")?;
-    ui.choose_folder(None)?;
+/// Exercises project membership entirely through visible controls.
+fn multiple_project_roots(ui: &mut Ui<'_>) -> Outcome {
     ui.press("ctrl-o")?;
-    choose_directory(ui, "fixtures/import-folder")?;
-    ui.expect_text_contains("status.message", "use Import Project")?;
-    ui.click("menu.file")?;
-    ui.click("menu.file.import-project")?;
     choose_directory(ui, "fixtures/import-folder")?;
     ui.expect_text_contains("status.message", "Opened import-folder")?;
     ui.expect_present(&project_node("group:Sources"))?;
@@ -8663,7 +8689,7 @@ fn open_finder_projects(ui: &mut Ui<'_>) -> Outcome {
         ("fixtures/finder-beta", "beta"),
     ] {
         let mark = ui.trace_mark()?;
-        request_open_project(ui)?;
+        request_open_folder(ui)?;
         ui.choose_folder(Some(directory))?;
         ui.expect_trace(
             mark,
@@ -10355,7 +10381,7 @@ fn close_project_by_context_menu(ui: &mut Ui<'_>) -> Outcome {
     choose_context(ui, PROJECT_MENU, "close-project", "projects.close")?;
     ui.expect_text(
         "view.projects.tree.empty",
-        "Use File > Import Project or Open Project.",
+        "Use File > Open Folder to start.",
     )?;
     ui.checkpoint("project-closed")
 }

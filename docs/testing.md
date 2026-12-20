@@ -360,6 +360,22 @@ symbol in view after each jump, and again after scrolling Outline away and
 moving the caret off the symbol and back with Up and Down. Headless tests cover both renderers of a table
 in a dock dragged narrow and wide, and a tree that follows a caret.
 
+The native `open-folder` scenario finds no import choice in the File menu or the
+palette, then uses Open Folder from the palette, the menu and `Ctrl+O`. It opens
+a fresh plain folder and a fresh Ninja project and reads the configuration each
+got, opens the first again after its file was edited, and opens a folder whose
+configuration is invalid, reads the explanation, repairs the file and chooses
+Retry Discovery. It also returns twice to an open plain folder whose
+configuration became invalid and to an open Ninja project whose configuration
+cannot be read: each time the project must come forward with its selection and
+an explanation, until the file is repaired. Edited and invalid files and the Ninja manifest must stay as
+they were. A dropped click on the menu item, and one that lands on the item
+below, must each fail it. `open-cargo-checkout` covers a fresh, configured and
+broken Cargo workspace, returns to an open one whose manifest is
+unfinished and then to one whose configuration is invalid, and
+checks that no configuration is written and that the broken manifests stay as
+they were.
+
 The native `follow-active-file` scenario opens two packages whose files have
 the same names, each in its own Git repository. With closed module trees it
 opens files by keyboard, one of them a module that the configuration turns off,
@@ -627,6 +643,6 @@ System-picker PNGs capture the chooser's X drawable. They are external-window
 evidence, not workbench frame-marker snapshots. Project and editor checkpoints
 still require frame-matched workbench screenshots, state and trace. Native tests
 wait for the picker to close and its asynchronous result to reach the application
-before issuing another command. Filesystem-backed import/open workflows run in
+before issuing another command. Filesystem-backed open workflows run in
 the native suite; GPUI's deterministic headless scheduler does not accept wakes
 from those real worker threads.

@@ -1,4 +1,4 @@
-//! Project detection, import and opening independent sessions.
+//! Project detection, initialization and opening independent sessions.
 
 use super::*;
 
@@ -24,6 +24,59 @@ struct Discovered {
     configured: configured::Configured,
     /// Problems with stored configurations, to report once opened.
     problems: Vec<String>,
+}
+
+/// What the worker found at the chosen folder.
+enum Found {
+    /// A project that was open when the search began, and its shared file now.
+    Open {
+        root: PathBuf,
+        shared: configured::SharedRead,
+    },
+    New(Box<Discovered>),
+}
+
+/// What opening may do with a folder that has no project metadata. Existing
+/// metadata is always used as it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenMode {
+    /// Returns to a known project: never writes metadata, and refuses a
+    /// folder whose provider needs it.
+    Reopen,
+    /// Opens a folder the user chose: creates metadata only if its provider
+    /// needs it.
+    Folder,
+    /// Opens a project that was just generated and always creates metadata.
+    Created,
+}
+
+/// What the user can do after a folder did not open.
+const RECOVERY: &str =
+    "Fix this and choose Retry Discovery in Project Health, or use File > Open Folder again.";
+
+/// The one provider that opens the folder, or what stands in the way.
+fn only_provider(
+    mut matches: Vec<Arc<dyn ProjectProvider>>,
+    configured: Option<&config::ProjectConfig>,
+) -> Result<Arc<dyn ProjectProvider>, String> {
+    if matches.len() == 1 {
+        return Ok(matches.remove(0));
+    }
+    let path = config::CONFIG_PATH;
+    Err(match configured {
+        Some(config) => format!(
+            "{path} names the project provider `{}`, which is not installed",
+            config.provider
+        ),
+        None => format!(
+            "more than one project provider matches this folder ({}); name one of them in {path}",
+            matches
+                .iter()
+                .map(|provider| provider.id())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    })
 }
 
 /// Resolves what the user typed: `~` is the home directory and relative paths
@@ -142,25 +195,28 @@ pub(super) fn refresh_configuration_facts(
     })
 }
 
+/// Appends each line of `message` to Output on its own, because Output does
+/// not wrap.
+pub(super) fn append_lines(shell: &Shell, message: &str, tone: Tone) {
+    for line in message.lines() {
+        shell.output().append(line, tone);
+    }
+}
+
 impl ProjectWorkspace {
     /// Starts opening the directory the user typed. Discovery runs on a
     /// worker thread; its result arrives through the inbox.
-    pub(super) fn open(
-        &self,
-        text: &str,
-        import: bool,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
+    pub(super) fn open(&self, text: &str, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let directory = absolute_directory(text).map_err(CommandError::failed)?;
-        self.open_directory(directory, import, None, false, cx)
+        self.open_directory(directory, OpenMode::Folder, None, cx)
     }
 
-    /// Imports and opens a newly generated project through regular discovery.
-    /// Its files remain available to Import Project or Open Project on failure.
+    /// Creates metadata for a newly generated project and opens it through
+    /// regular discovery. Its files remain available to Open Folder on failure.
     pub fn import_created(&self, directory: PathBuf, cx: &mut CommandContext<'_>) {
         cx.shell.show_view(ViewId::literal(VIEW_TREE));
-        if let Err(error) = self.open_directory(directory.clone(), true, None, true, cx) {
-            self.report_creation_import_failure(&directory, &error.to_string(), cx);
+        if let Err(error) = self.open_directory(directory.clone(), OpenMode::Created, None, cx) {
+            self.report_creation_open_failure(&directory, &error.to_string(), cx);
         }
     }
 
@@ -168,9 +224,8 @@ impl ProjectWorkspace {
     pub(super) fn open_directory(
         &self,
         mut directory: PathBuf,
-        import: bool,
+        mode: OpenMode,
         retry: Option<u64>,
-        created: bool,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         if self.is_discovering() {
@@ -181,7 +236,7 @@ impl ProjectWorkspace {
         let local_state = self.local_state.clone();
         let cancellation = task::Cancellation::default();
         let publication = Arc::new(AtomicU8::new(0));
-        let generation = {
+        let (generation, open_roots) = {
             let mut state = self.state.borrow_mut();
             state.next_discovery += 1;
             let generation = state.next_discovery;
@@ -190,11 +245,14 @@ impl ProjectWorkspace {
                 generation,
                 directory: directory.clone(),
                 retry,
-                created,
                 cancellation: cancellation.clone(),
                 publication: publication.clone(),
             });
-            generation
+            let open_roots: BTreeSet<_> = std::iter::once(&state.active)
+                .chain(state.others.values())
+                .filter_map(|session| Some(session.current.as_ref()?.project.root.clone()))
+                .collect();
+            (generation, open_roots)
         };
         cx.shell
             .set_status(format!("Opening project {}…", directory.display()));
@@ -207,7 +265,6 @@ impl ProjectWorkspace {
         let spawned = std::thread::Builder::new()
             .name("project-discovery".into())
             .spawn(move || {
-                let mut retry_import = import;
                 let result = (|| {
                     directory = match existing_directory(&directory) {
                         Ok(root) => root,
@@ -217,31 +274,34 @@ impl ProjectWorkspace {
                         }
                     };
                     let directory = directory.clone();
-                    let mut text = if import {
-                        if directory.join(config::CONFIG_PATH).exists() {
-                            retry_import = false;
-                            return Err("project is already configured; use Open Project".into());
-                        }
-                        None
-                    } else {
-                        config::ProjectConfig::read_optional_text(&directory)?
-                    };
+                    // Focusing an open project must not depend on its build tool.
+                    if open_roots.contains(&directory) {
+                        return Ok(Found::Open {
+                            shared: config::ProjectConfig::read_optional_text(&directory),
+                            root: directory,
+                        });
+                    }
+                    let mut text = config::ProjectConfig::read_optional_text(&directory)?;
                     let configured = text
                         .as_deref()
                         .map(config::ProjectConfig::parse)
-                        .transpose()?;
-                    let matches: Vec<_> = providers
+                        .transpose()
+                        .map_err(|reason| format!("{}: {reason}", config::CONFIG_PATH))?;
+                    let mut matches: Vec<_> = providers
                         .into_iter()
                         .filter(|provider| match &configured {
                             Some(config) => config.provider == provider.id(),
-                            None => {
-                                (import || provider.opens_without_configuration())
-                                    && provider.detect(&directory)
-                            }
+                            None => provider.detect(&directory),
                         })
                         .collect();
-                    if !import && configured.is_none() && matches.is_empty() {
-                        return Err(config::MISSING_CONFIGURATION.into());
+                    let mut create = configured.is_none();
+                    if create && mode != OpenMode::Created {
+                        if matches.iter().any(|p| p.opens_without_configuration()) {
+                            matches.retain(|p| p.opens_without_configuration());
+                            create = false;
+                        } else if mode == OpenMode::Reopen {
+                            return Err(config::MISSING_CONFIGURATION.into());
+                        }
                     }
                     let plain = configured.as_ref().map_or(matches.is_empty(), |config| {
                         config.provider == "projects.files"
@@ -263,13 +323,7 @@ impl ProjectWorkspace {
                             None,
                         )
                     } else {
-                        if matches.len() != 1 {
-                            return Err(
-                                "the folder needs exactly one installed matching project provider"
-                                    .into(),
-                            );
-                        }
-                        let provider = matches.into_iter().next().unwrap();
+                        let provider = only_provider(matches, configured.as_ref())?;
                         let (project, paths) =
                             discover_project(provider.as_ref(), &directory, &cancellation)
                                 .map_err(|reason| {
@@ -301,12 +355,11 @@ impl ProjectWorkspace {
                     if cancellation.is_cancelled() {
                         return Err("project discovery cancelled".into());
                     }
-                    if import {
+                    if create {
                         publication
                             .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
                             .map_err(|_| "project discovery cancelled".to_owned())?;
                         config.create(&directory)?;
-                        retry_import = false;
                         text = Some(config::ProjectConfig::read_text(&directory)?);
                     }
                     project.name = config.name.clone();
@@ -340,7 +393,7 @@ impl ProjectWorkspace {
                         facts,
                         local_state.as_deref(),
                     );
-                    Ok(Discovered {
+                    Ok(Found::New(Box::new(Discovered {
                         project,
                         paths,
                         provider,
@@ -348,11 +401,11 @@ impl ProjectWorkspace {
                         navigation,
                         configured,
                         problems,
-                    })
+                    })))
                 })();
                 let _ = inbox.post_blocking(Box::new(move |cx| {
                     if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
-                        workspace.discovered(generation, directory, retry_import, result, cx);
+                        workspace.discovered(generation, directory, mode, result, cx);
                     }
                 }));
             });
@@ -366,7 +419,7 @@ impl ProjectWorkspace {
                 self.state.borrow_mut().pending = None;
                 let directory =
                     existing_directory(&attempted).unwrap_or_else(|_| retry_directory(&attempted));
-                self.record_discovery_failure(generation, retry, directory, import, &reason);
+                self.record_discovery_failure(generation, retry, directory, mode, &reason);
                 Err(CommandError::Failed(reason))
             }
         }
@@ -380,8 +433,8 @@ impl ProjectWorkspace {
         &self,
         generation: u64,
         directory: PathBuf,
-        import: bool,
-        result: Result<Discovered, String>,
+        mode: OpenMode,
+        result: Result<Found, String>,
         cx: &mut CommandContext<'_>,
     ) {
         let mut state = self.state.borrow_mut();
@@ -393,14 +446,13 @@ impl ProjectWorkspace {
             return;
         };
         let retry = pending.retry;
-        let created = pending.created;
         let cancelled = pending.cancellation.is_cancelled();
         state.pending = None;
         drop(state);
         let restoring = self.restoring_selection();
         if cancelled {
-            if created {
-                self.report_creation_import_failure(&directory, "import cancelled", cx);
+            if mode == OpenMode::Created {
+                self.report_creation_open_failure(&directory, "opening was cancelled", cx);
             } else {
                 cx.shell.set_status("Project discovery cancelled");
             }
@@ -411,22 +463,33 @@ impl ProjectWorkspace {
             return;
         }
         if let Err(reason) = &result {
-            self.record_discovery_failure(generation, retry, directory.clone(), import, reason);
+            self.record_discovery_failure(generation, retry, directory.clone(), mode, reason);
         }
         match (result, restoring) {
-            (Ok(discovered), restoring) => {
-                self.state.borrow_mut().discovery_failures.retain(|failed| {
-                    Some(failed.generation) != retry && failed.directory != discovered.project.root
-                });
-                self.install(discovered, restoring, cx);
+            (Ok(found), restoring) => {
+                let root = match &found {
+                    Found::Open { root, .. } => root,
+                    Found::New(discovered) => &discovered.project.root,
+                };
+                if restoring.is_none() {
+                    self.remember(root);
+                }
+                self.state
+                    .borrow_mut()
+                    .discovery_failures
+                    .retain(|failed| Some(failed.generation) != retry && failed.directory != *root);
+                match found {
+                    Found::Open { root, shared } => self.focus(&root, shared, cx),
+                    Found::New(discovered) => self.install(*discovered, restoring, cx),
+                }
             }
             (Err(reason), Some(_)) => self.skip_restored(&directory, &reason, cx),
             (Err(reason), None) => {
-                if created {
-                    self.report_creation_import_failure(&directory, &reason, cx);
+                if mode == OpenMode::Created {
+                    self.report_creation_open_failure(&directory, &reason, cx);
                 } else {
                     self.report_open_error(
-                        format!("Cannot open {}: {reason}", directory.display()),
+                        format!("Cannot open {}:\n{reason}\n{RECOVERY}", directory.display()),
                         cx,
                     );
                 }
@@ -435,7 +498,7 @@ impl ProjectWorkspace {
         self.restore_next(cx);
     }
 
-    fn report_creation_import_failure(
+    fn report_creation_open_failure(
         &self,
         directory: &Path,
         reason: &str,
@@ -443,7 +506,7 @@ impl ProjectWorkspace {
     ) {
         self.report_open_error(
             format!(
-                "Created {}, but import did not finish: {reason}. Use File > Import Project or Open Project.",
+                "Created {}, but could not open it:\n{reason}\n{RECOVERY}",
                 directory.display()
             ),
             cx,
@@ -452,15 +515,29 @@ impl ProjectWorkspace {
 
     fn report_open_error(&self, message: String, cx: &mut CommandContext<'_>) {
         cx.shell.trace_mut().record("project.failed", &message);
-        cx.shell.output().append(&message, Tone::Error);
+        append_lines(cx.shell, &message, Tone::Error);
         cx.shell.set_status(message.clone());
         self.state.borrow_mut().open_error = Some(message);
     }
 
-    /// Makes a discovered project the active session, or activates the
-    /// session that already has its directory. `restoring` holds the saved
-    /// selection when the project comes from the last session; other opens
-    /// put the project first in the recent projects.
+    /// Activates the open project at `root` without discovering it again, and
+    /// applies or reports its `shared` file. Does nothing if the project was
+    /// closed in the meantime.
+    fn focus(&self, root: &Path, shared: configured::SharedRead, cx: &mut CommandContext<'_>) {
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(id) = state.session_for_root(root).map(|session| session.id) else {
+                return;
+            };
+            state.activate(id).expect("the existing session was found");
+        }
+        cx.shell.set_status("Project is already open");
+        self.apply_shared(shared, cx);
+        self.follow_project_settings(cx);
+    }
+
+    /// Makes a discovered project the active session. `restoring` holds the
+    /// saved selection when the project comes from the last session.
     fn install(
         &self,
         discovered: Discovered,
@@ -476,29 +553,7 @@ impl ProjectWorkspace {
             configured,
             problems,
         } = discovered;
-        if restoring.is_none() {
-            self.remember(&project.root);
-        }
         let mut state = self.state.borrow_mut();
-        let existing = state
-            .session_for_root(&project.root)
-            .map(|session| session.id);
-        if let Some(id) = existing {
-            state.activate(id).expect("the existing session was found");
-            let current = state.active.current.as_mut().expect("open project");
-            if current.project.name != project.name {
-                Arc::make_mut(&mut current.project).name = project.name;
-            }
-            let gained_configuration =
-                state.active.configured.text.is_none() && configured.text.is_some();
-            drop(state);
-            if gained_configuration {
-                self.reload(cx);
-            }
-            cx.shell.set_status("Project is already open");
-            self.follow_project_settings(cx);
-            return;
-        }
         let message = format!(
             "Opened {} ({} {}, {})",
             project.name,

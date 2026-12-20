@@ -316,17 +316,17 @@ fn open_project(platform: &mut Platform, directory: &Path) {
 }
 
 #[test]
-fn checkout_open_does_not_write_shared_metadata_and_import_publishes_it() {
+fn checkout_open_writes_no_metadata_until_a_configuration_is_saved() {
     let (temp, root) = fixture("dependencies");
     let metadata = root.join(".retrowork");
     fs::remove_dir_all(&metadata).unwrap();
     fs::remove_file(root.join("Cargo.lock")).unwrap();
     let manifests = ["Cargo.toml", "app/Cargo.toml", "support/Cargo.toml"]
         .map(|path| (root.join(path), fs::read(root.join(path)).unwrap()));
-    let open = |platform: &mut Platform, name: &'static str| {
+    let open = |platform: &mut Platform| {
         platform
             .execute(
-                &CommandId::literal(name),
+                &CommandId::literal(retrowork_projects::COMMAND_OPEN),
                 Some(&serde_json::json!({ "directory": root })),
             )
             .unwrap();
@@ -345,7 +345,7 @@ fn checkout_open_does_not_write_shared_metadata_and_import_publishes_it() {
             .build()
     };
     let mut platform = start();
-    open(&mut platform, retrowork_projects::COMMAND_OPEN);
+    open(&mut platform);
     let project = workspace(&platform).project().unwrap();
     assert!(project.unit("support").is_some());
     assert!(!metadata.exists());
@@ -392,16 +392,14 @@ fn checkout_open_does_not_write_shared_metadata_and_import_publishes_it() {
             .output()
             .lines()
             .iter()
-            .any(|line| line.text.contains("use Import Project"))
+            .any(|line| line.text.contains("no RetroWork configuration"))
     );
     assert!(!metadata.exists());
-    open(&mut platform, retrowork_projects::COMMAND_IMPORT);
-    assert_eq!(
-        retrowork_projects::config::ProjectConfig::load(&root)
-            .unwrap()
-            .provider,
-        "cargo"
-    );
+    choose(&mut platform, "b-new");
+    let saved = retrowork_projects::config::ProjectConfig::load(&root).unwrap();
+    assert_eq!(saved.provider, "cargo");
+    assert_eq!(saved.build.len(), 3);
+    open(&mut platform);
     assert_eq!(workspace(&platform).open_projects().len(), 1);
 }
 
@@ -441,6 +439,38 @@ fn reopening_a_checkout_applies_its_new_shared_name_and_keeps_its_selection() {
         };
         assert_eq!(tree.selected.as_deref(), Some("p1/unit:support"));
         assert_eq!(tree.roots[0].label, "Team Dependencies (Cargo)");
+    }
+
+    // Returning to an open project needs neither a valid manifest nor valid metadata.
+    let manifest = root.join("Cargo.toml");
+    for (path, warned) in [(manifest, false), (root.join(CONFIG_PATH), true)] {
+        open_project(&mut platform, &other);
+        settle(
+            &mut platform,
+            "the other project is active",
+            Duration::from_secs(60),
+            |_| !projects.is_discovering(),
+        );
+        fs::write(&path, "[unfinished\n").unwrap();
+        open_project(&mut platform, &root);
+        settle(
+            &mut platform,
+            "the open project is active",
+            Duration::from_secs(60),
+            |_| !projects.is_discovering(),
+        );
+        assert_eq!(projects.project().unwrap().root, root);
+        assert_eq!(projects.scope(), Scope::Unit("support".into()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[unfinished\n");
+        assert_eq!(
+            platform
+                .shell()
+                .status()
+                .contains("invalid project configuration"),
+            warned
+        );
+        let events = platform.shell().trace().since(0);
+        assert!(!events.iter().any(|event| event.kind == "project.failed"));
     }
 }
 

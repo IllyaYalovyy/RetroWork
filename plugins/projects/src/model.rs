@@ -395,7 +395,8 @@ pub trait ProjectProvider: Send + Sync {
     /// it only looks at files.
     fn detect(&self, directory: &Path) -> bool;
 
-    /// Whether Open Project can use this provider when shared metadata is absent.
+    /// Whether Open Folder can use this provider without creating
+    /// shared metadata when a folder has none.
     fn opens_without_configuration(&self) -> bool {
         false
     }

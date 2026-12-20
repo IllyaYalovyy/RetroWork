@@ -1050,7 +1050,7 @@ fn system_folder_prompt_survives_background_work_before_layout(cx: &mut TestAppC
     Ui::new(&mut driver).click("menu.file").unwrap();
     let snapshot = driver.snapshot().unwrap();
     let (x, y) = snapshot
-        .find("menu.file.open-project")
+        .find("menu.file.open-folder")
         .unwrap()
         .visible
         .unwrap()

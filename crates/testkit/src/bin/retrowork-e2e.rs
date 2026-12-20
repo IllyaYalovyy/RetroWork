@@ -2551,7 +2551,7 @@ fn run_session(
                 ui.click(scenarios::PROJECTS_TAB)?;
                 ui.expect_text(
                     "view.projects.tree.empty",
-                    "Use File > Import Project or Open Project.",
+                    "Use File > Open Folder to start.",
                 )?;
                 ui.expect_count("doc.tab.", 0)?;
                 ui.checkpoint("empty-start")?;
@@ -2795,6 +2795,16 @@ fn run_negative_controls(
             scenarios::DROPPED_OPEN_CARGO_CHECKOUT,
             Fault::DropKeyboard,
             scenarios::OPEN_CARGO_CHECKOUT,
+        ),
+        (
+            scenarios::DROPPED_OPEN_FOLDER,
+            Fault::DropPointer,
+            scenarios::OPEN_FOLDER,
+        ),
+        (
+            scenarios::MISAIMED_OPEN_FOLDER,
+            Fault::MisaimPointer { dx: 0., dy: 24. },
+            scenarios::OPEN_FOLDER,
         ),
         (
             scenarios::DROPPED_MACRO_EXPANSION,
@@ -3080,6 +3090,9 @@ fn run_negative_controls(
                     ui.click("menu.run")?;
                     ui.expect_present("menu.run.rust-project-settings")?;
                 }
+                if scenario == scenarios::OPEN_FOLDER {
+                    scenarios::prepare_open_folder(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::FOLLOW_FILE {
                     scenarios::prepare_followed_tabs(&mut Ui::new(&mut app))?;
                 }
@@ -3164,7 +3177,8 @@ fn run_negative_controls(
                             scenarios::diagnose_and_navigate_rust(&mut ui, &main)
                         }
                         (scenarios::RUST_MODULE_TREE, _) => scenarios::expand_module_tree(&mut ui),
-                        (scenarios::OPEN_CARGO_CHECKOUT, _) => scenarios::request_open_project(&mut ui),
+                        (scenarios::OPEN_CARGO_CHECKOUT, _) => scenarios::request_open_folder(&mut ui),
+                        (scenarios::OPEN_FOLDER, _) => scenarios::choose_open_folder(&mut ui),
                         (scenarios::SAMPLE_LANGUAGE, _) => scenarios::comment_sample_language(&mut ui),
                         (scenarios::RUST_MACRO_EXPANSION, _) => {
                             scenarios::choose_macro_expansion(&mut ui)
@@ -3328,6 +3342,9 @@ fn run_negative_controls(
                             "trace has no `project.source-tree-toggled p1/target:module-tree:lib:module_tree`"
                         }
                         scenarios::DROPPED_OPEN_CARGO_CHECKOUT => "trace has no `dialog.opened folder`",
+                        scenarios::DROPPED_OPEN_FOLDER | scenarios::MISAIMED_OPEN_FOLDER => {
+                            "trace has no `ui.activate menu.file.open-folder`"
+                        }
                         scenarios::DROPPED_MACRO_EXPANSION => {
                             "trace has no `ui.activate menu.code.expand-macro`"
                         }

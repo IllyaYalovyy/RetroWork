@@ -137,7 +137,7 @@ impl ConfigurationsView {
             local: configured.local.clone(),
             active_build: configured.active_build().map(|build| build.name.clone()),
             active_run: configured.local.active_run.clone(),
-            error: configured.error.clone(),
+            error: (configured.error.as_ref()).map(|error| error.message.clone()),
             save_status: session.argument_saves.error(),
         })
     }

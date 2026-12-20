@@ -79,7 +79,7 @@ pub fn prepare_everyday_rename(ui: &mut Ui<'_>) -> Outcome {
 
 fn open_workspace(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
-    request_open_project(ui)?;
+    request_open_folder(ui)?;
     type_project(ui, "workspace", "app")?;
     ui.expect_trace(
         mark,

@@ -67,10 +67,9 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
 ## Rust MVP workflow
 
 1. Start RetroWork from the application menu, run `retrowork` if it's on your
-   PATH, or use `cargo run` from a checkout. Choose **File > Import Project** and
-   select the directory with the workspace's root `Cargo.toml`. Use
-   **File > Open Project** for a project that already has RetroWork
-   configuration. Cargo resolves the members and targets.
+   PATH, or use `cargo run` from a checkout. Choose **File > Open Folder**
+   (`Ctrl+O`) and select the directory with the workspace's root `Cargo.toml`.
+   Cargo resolves the members and targets.
 2. Use **Ctrl+P** to find a source file by name or path. Press **F12** on a
    symbol to open its definition, including in another workspace crate.
    Use **Ctrl+Space** for completion and click the desired suggestion once.
@@ -273,7 +272,7 @@ when Cargo uses a custom target directory. Installed packages can be selected
 with `--packages /absolute/path` or `RETROWORK_PACKAGES`.
 
 Use **File > New Project** to name a Rust package and choose **Binary** or
-**Library**. Select its parent folder in the system picker to create, import
+**Library**. Select its parent folder in the system picker to create
 and open the project. **Project > New Package** uses the same form to create
 a direct child of the active Cargo workspace and reload its tree. Cargo
 generates the files and decides whether to include the new package in the
@@ -281,12 +280,18 @@ workspace. Existing destinations are refused. You can cancel before
 submitting. If Cargo leaves files after an error, they stay at the path
 shown in the error.
 
-Use File > Import Project to turn a folder into a RetroWork project. Select a folder in the system picker and confirm Import. This creates
-`.retrowork/project.toml` without changing build manifests. Cargo and Ninja are
-detected automatically; folders without a build tool can also be imported.
+Use **File > Open Folder** (`Ctrl+O`) to open any folder; RetroWork works out
+what it holds. A folder with a `.retrowork/project.toml` opens with those
+settings. A Cargo checkout without one opens as it is, and gets the file when
+you first save a shared build or run configuration. A Ninja project or a
+folder without a build tool gets the file when it opens. RetroWork never
+changes build manifests and never replaces a `.retrowork/project.toml` it
+cannot read: Output names the folder and the problem, and you can fix it and
+choose **Retry Discovery** in Project Health.
 
-`Ctrl+O` (File > Open Project) accepts existing RetroWork configurations. Each
-opened project joins the current window. Close Project removes the selected
+Each opened project joins the current window. Opening a folder that is already
+open selects its project. If its `.retrowork/project.toml` cannot be used, the
+last valid settings stay in effect; fix the file and open the folder again. Close Project removes the selected
 project from the window without deleting its files. Sources, Tests, Resources,
 Libraries, Documentation and Project Files organize logical roots; custom mappings
 are supported in the [project configuration](docs/project-workspace.md).
@@ -324,7 +329,7 @@ source files in their tab order, the active tab, the cursor of each file, the
 active project and the item selected in each project's tree. Projects reopen
 in the background after the window appears. A project or file that no longer
 exists or cannot be read is skipped and named in Output; restoring only opens
-projects, so it never imports, creates or changes one. File > Recent Projects
+projects, so it never creates or changes one. File > Recent Projects
 lists the last ten projects opened; choosing one opens it again, and one that
 no longer exists is removed from the list. `--no-restore` starts with an empty
 window and keeps the recent projects. The session is saved in the state
@@ -644,8 +649,8 @@ it from Project Health.
 Look for a warning mark in *Projects* and open the *Project Health* tab to see
 discovery, language-server and last-build failures. Double-click the matching
 Retry or Restart action. Retry Workspace Lookup reruns Cargo's workspace lookup
-after you repair a manifest. Retry Discovery opens the existing configuration
-if Import found or already published one. Build retry uses the failed build's
+after you repair a manifest. Retry Discovery opens the same folder
+again and uses its configuration if it has one. Build retry uses the failed build's
 scope and the current build configuration. Use **Tools > Show Language Server Log** for
 the active project's recent server stderr and protocol trace. The log is
 bounded and starts fresh when the server restarts.

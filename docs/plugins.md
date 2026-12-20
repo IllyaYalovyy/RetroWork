@@ -372,7 +372,7 @@ Settings… lists every setting with its value, source and description.
 
 ## Logical projects and source documents
 
-Projects owns `.retrowork/project.toml`, Import/Open/Close, and multiple independent
+Projects owns `.retrowork/project.toml`, Open Folder and Close Project, and multiple independent
 sessions. A provider's `logical_roots(&Project)` suggests categorized relative
 paths. Explicit configuration mappings replace suggestions. The shared categories
 are Sources, Tests, Resources, Libraries, Documentation, Project Files and Other;

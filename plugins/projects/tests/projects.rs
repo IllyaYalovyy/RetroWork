@@ -413,7 +413,7 @@ fn opening_a_directory_shows_its_units_and_targets() {
     let mut platform = platform();
     assert_eq!(
         tree(&platform).empty_hint,
-        "Use File > Import Project or Open Project."
+        "Use File > Open Folder to start."
     );
     assert!(tree(&platform).input.is_none());
     assert_eq!(header(&platform), "No task has run yet.");
@@ -482,15 +482,6 @@ fn directories_that_cannot_be_opened_say_why() {
             .contains("/no/such/place is not a directory")
     );
 
-    let plain = tempfile::tempdir().unwrap();
-    submit(&mut platform, &plain.path().display().to_string()).unwrap();
-    settle(
-        &mut platform,
-        "unconfigured folder is rejected",
-        |platform| !workspace(platform).is_discovering(),
-    );
-    assert!(platform.shell().status().contains("Import Project"));
-
     let broken = tempfile::tempdir().unwrap();
     retrowork_projects::config::ProjectConfig::new("broken".into(), "fake".into(), vec![])
         .create(broken.path())
@@ -500,18 +491,23 @@ fn directories_that_cannot_be_opened_say_why() {
     settle(&mut platform, "discovery fails", |platform| {
         tree(platform).empty_hint.starts_with("Cannot open")
     });
-    assert!(tree(&platform).empty_hint.ends_with(": unknown kind `jar`"));
+    let hint = tree(&platform).empty_hint;
+    assert!(hint.contains(&format!(
+        "{}:\nunknown kind `jar`\n",
+        broken.path().display()
+    )));
+    assert!(hint.contains("Retry Discovery") && hint.contains("File > Open Folder"));
     assert!(workspace(&platform).project().is_none());
     assert_eq!(
         execute(&mut platform, COMMAND_BUILD),
         Err(CommandError::Failed(
-            "no project is open; use File > Open Project".into()
+            "no project is open; use File > Open Folder".into()
         ))
     );
 }
 
 #[test]
-fn created_files_remain_when_import_fails_and_regular_import_can_retry() {
+fn created_files_remain_when_opening_fails_and_open_folder_can_retry() {
     let mut platform = platform();
     let directory = tempfile::tempdir().unwrap();
     let manifest = directory.path().join("fake.project");
@@ -522,18 +518,18 @@ fn created_files_remain_when_import_fails_and_regular_import_can_retry() {
         .unwrap();
     settle(
         &mut platform,
-        "creation is distinguished from import failure",
+        "creation is distinguished from the failure to open",
         |p| {
             p.shell().status().starts_with("Created ")
-                && p.shell().status().contains("File > Import Project")
+                && p.shell().status().contains("File > Open Folder")
         },
     );
     assert_eq!(fs::read_to_string(&manifest).unwrap(), "broken");
     fs::write(&manifest, "bin tool\n").unwrap();
     platform
-        .execute(&command(retrowork_projects::COMMAND_IMPORT), Some(&args))
+        .execute(&command(COMMAND_OPEN), Some(&args))
         .unwrap();
-    settle(&mut platform, "standard import opens the project", |p| {
+    settle(&mut platform, "Open Folder opens the project", |p| {
         workspace(p).project().is_some()
     });
 }
@@ -626,7 +622,7 @@ fn closing_workspace_during_reload_reports_each_created_package() {
 }
 
 #[test]
-fn open_project_command_brings_the_tree_forward_and_focuses_its_field() {
+fn open_folder_command_brings_the_tree_forward_and_asks_for_a_folder() {
     let mut platform = platform();
     execute(&mut platform, COMMAND_OPEN).unwrap();
     assert_eq!(
@@ -1146,52 +1142,180 @@ fn stale_tree_selection_never_becomes_project_scope() {
 }
 
 #[test]
-fn import_and_open_are_distinct_and_import_never_overwrites_configuration() {
-    use retrowork_projects::{
-        COMMAND_CLOSE, COMMAND_IMPORT,
-        config::{CONFIG_PATH, ProjectConfig},
-    };
-    let directory = project("echo imported");
-    fs::remove_file(directory.path().join(CONFIG_PATH)).unwrap();
+fn open_folder_configures_a_fresh_folder_once_and_focuses_it_when_repeated() {
+    use retrowork_projects::config::{CONFIG_PATH, ProjectConfig};
+    let directory = project("echo opened");
+    let config = directory.path().join(CONFIG_PATH);
+    let manifest = directory.path().join("fake.project");
+    let built = fs::read(&manifest).unwrap();
+    fs::remove_file(&config).unwrap();
     let mut platform = platform();
-    let args = serde_json::json!({"directory": directory.path()});
-    platform
-        .execute(&command(COMMAND_OPEN), Some(&args))
-        .unwrap();
-    settle(
-        &mut platform,
-        "Open rejects a folder without configuration",
-        |p| !workspace(p).is_discovering(),
-    );
-    assert!(workspace(&platform).project().is_none());
-    assert!(!directory.path().join(CONFIG_PATH).exists());
-    platform
-        .execute(&command(COMMAND_IMPORT), Some(&args))
-        .unwrap();
-    settle(&mut platform, "import completes", |p| {
-        !workspace(p).is_discovering()
-    });
+    open(&mut platform, directory.path());
     assert_eq!(
         ProjectConfig::load(directory.path()).unwrap().provider,
         "fake"
     );
-    assert!(workspace(&platform).project().is_some());
-    platform.execute(&command(COMMAND_CLOSE), None).unwrap();
-    let original = fs::read(directory.path().join(CONFIG_PATH)).unwrap();
-    platform
-        .execute(&command(COMMAND_IMPORT), Some(&args))
-        .unwrap();
-    settle(&mut platform, "repeat import fails", |p| {
-        !workspace(p).is_discovering()
-    });
-    assert!(workspace(&platform).project().is_none());
-    assert_eq!(
-        fs::read(directory.path().join(CONFIG_PATH)).unwrap(),
-        original
+    let shared = "# Kept by the team.\nversion = 1\nname = \"Team\"\nprovider = \"fake\"\n";
+    fs::write(&config, shared).unwrap();
+
+    let other = project("echo other");
+    open(&mut platform, other.path());
+    let trace = platform.shell().trace().since(0).len();
+    open(&mut platform, directory.path());
+    assert_eq!(platform.shell().status(), "Project is already open");
+    let active = workspace(&platform).project().unwrap();
+    assert_eq!(active.root, canonical(&directory));
+    assert_eq!(active.name, "Team");
+    assert_eq!(tree(&platform).roots.len(), 2);
+    assert!(
+        !platform.shell().trace().since(0)[trace..]
+            .iter()
+            .any(|event| event.kind == "project.opened")
     );
-    open(&mut platform, directory.path());
-    open(&mut platform, directory.path());
-    assert_eq!(tree(&platform).roots.len(), 1);
+    assert_eq!(fs::read_to_string(&config).unwrap(), shared);
+    assert_eq!(fs::read(manifest).unwrap(), built);
+}
+
+/// Metadata that cannot be used must never be replaced by a fresh project.
+#[test]
+fn open_folder_explains_unusable_metadata_and_leaves_it_alone() {
+    use retrowork_projects::config::CONFIG_PATH;
+    let fixture = project("echo ok");
+    let root = canonical(&fixture);
+    let config = root.join(CONFIG_PATH);
+    let mut platform = platform();
+    let mut refused = |expected: &str| {
+        platform
+            .execute(
+                &command(COMMAND_OPEN),
+                Some(&serde_json::json!({"directory": root})),
+            )
+            .unwrap();
+        settle(&mut platform, "the open fails", |p| {
+            !workspace(p).is_discovering()
+        });
+        assert!(workspace(&platform).project().is_none());
+        let message = tree(&platform).empty_hint;
+        for part in [
+            &format!("Cannot open {}:\n", root.display()),
+            expected,
+            CONFIG_PATH,
+            "Retry Discovery",
+            "File > Open Folder",
+        ] {
+            assert!(message.contains(part), "{part:?} in {message}");
+        }
+    };
+    for (content, expected) in [
+        (&b"version = "[..], "invalid project configuration"),
+        (
+            b"version = 9\nname = \"a\"\nprovider = \"fake\"",
+            "unsupported project configuration version 9",
+        ),
+        (
+            b"version = 1\nname = \"a\"\nprovider = \"gone\"",
+            "`gone`, which is not installed",
+        ),
+        (b"\xff", "cannot read"),
+    ] {
+        fs::write(&config, content).unwrap();
+        refused(expected);
+        assert_eq!(fs::read(&config).unwrap(), content);
+    }
+    fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink("missing.toml", &config).unwrap();
+    refused("cannot read");
+    assert!(config.is_symlink() && !config.exists());
+}
+
+/// An open project stays usable while its shared file is not, and every
+/// Open Folder says so until the file is repaired.
+#[test]
+fn opening_an_open_project_explains_unusable_metadata_until_it_is_repaired() {
+    use retrowork_projects::config::{CONFIG_PATH, ProjectConfig};
+    use std::os::unix::fs::PermissionsExt;
+
+    let plain = tempfile::tempdir().unwrap();
+    fs::create_dir(plain.path().join("docs")).unwrap();
+    ProjectConfig::new("plain".into(), "projects.files".into(), vec![])
+        .create(plain.path())
+        .unwrap();
+    for (fixture, item) in [
+        (plain, "p1/group:Documentation"),
+        (project("echo ok"), "p1/unit:core"),
+    ] {
+        let root = canonical(&fixture);
+        let config = root.join(CONFIG_PATH);
+        let valid = fs::read(&config).unwrap();
+        let other = project("echo other");
+        let mut platform = platform();
+        open(&mut platform, &root);
+        platform
+            .view_event(&view(VIEW_TREE), ViewEvent::TreeSelect(item.into()))
+            .unwrap();
+        let reopen = |platform: &mut Platform| {
+            open(platform, other.path());
+            let mark = platform.shell().trace().last_seq();
+            open(platform, &root);
+            assert_eq!(workspace(platform).project().unwrap().root, root);
+            let tree = tree(platform);
+            assert_eq!(tree.selected.as_deref(), Some(item));
+            assert_eq!(tree.roots.len(), 2, "no failed discovery is offered");
+            (platform.shell().trace().since(mark).into_iter())
+                .filter(|event| event.kind == "configuration.invalid")
+                .count()
+        };
+        let unusable: [(Option<&[u8]>, &str); 5] = [
+            (Some(b"version = "), "invalid project configuration"),
+            (
+                Some(b"version = 1\nname = \"a\"\nprovider = \"gone\""),
+                "names the provider `gone`",
+            ),
+            (Some(b"\xff"), "cannot read"),
+            (None, "configuration is gone"),
+            (Some(&valid), "cannot read"),
+        ];
+        for (content, reason) in unusable {
+            match content {
+                Some(content) => fs::write(&config, content).unwrap(),
+                None => fs::remove_file(&config).unwrap(),
+            }
+            let unreadable = content == Some(&valid[..]);
+            if unreadable {
+                fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).unwrap();
+                if fs::read(&config).is_ok() {
+                    // Permissions do not stop this user.
+                    continue;
+                }
+            }
+            // An unchanged file is reported again.
+            for _ in 0..2 {
+                assert_eq!(reopen(&mut platform), 1, "{reason}");
+                let status = platform.shell().status();
+                for part in [
+                    &format!("Cannot use the configuration of {}:", root.display()),
+                    reason,
+                    "use File > Open Folder again",
+                ] {
+                    assert!(status.contains(part), "{part:?} in {status}");
+                    let output = platform.shell().output().lines();
+                    assert!(output.iter().any(|line| line.text.contains(part)), "{part}");
+                }
+            }
+            if unreadable {
+                fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert_eq!(fs::read(&config).ok().as_deref(), content);
+            fs::write(&config, &valid).unwrap();
+            assert_eq!(reopen(&mut platform), 0);
+            assert_eq!(platform.shell().status(), "Project is already open");
+        }
+
+        let text = String::from_utf8(valid.clone()).unwrap();
+        fs::write(&config, text.replacen("name = \"", "name = \"Team ", 1)).unwrap();
+        assert_eq!(reopen(&mut platform), 0);
+        assert!(tree(&platform).roots[0].label.starts_with("Team "));
+    }
 }
 
 #[test]
@@ -1989,16 +2113,16 @@ fn both_trees_highlight_the_active_file_and_leave_the_build_scope_alone() {
 }
 
 #[test]
-fn a_plain_folder_imports_without_a_tool_and_reopens_with_its_configuration() {
-    use retrowork_projects::{COMMAND_CLOSE, COMMAND_IMPORT, config::ProjectConfig};
+fn a_plain_folder_opens_without_a_tool_and_reopens_with_its_configuration() {
+    use retrowork_projects::config::ProjectConfig;
     let directory = tempfile::tempdir().unwrap();
     fs::create_dir(directory.path().join("docs")).unwrap();
     let mut platform = platform();
     let args = serde_json::json!({"directory": directory.path()});
     platform
-        .execute(&command(COMMAND_IMPORT), Some(&args))
+        .execute(&command(COMMAND_OPEN), Some(&args))
         .unwrap();
-    settle(&mut platform, "plain import", |p| {
+    settle(&mut platform, "the plain folder opens", |p| {
         !workspace(p).is_discovering()
     });
     assert_eq!(
@@ -2021,8 +2145,8 @@ fn a_plain_folder_imports_without_a_tool_and_reopens_with_its_configuration() {
 }
 
 #[test]
-fn cancelled_import_leaves_no_configuration() {
-    use retrowork_projects::{COMMAND_IMPORT, config::CONFIG_PATH};
+fn cancelled_open_leaves_no_configuration() {
+    use retrowork_projects::config::CONFIG_PATH;
     let directory = project("echo ok");
     fs::remove_file(directory.path().join(CONFIG_PATH)).unwrap();
     fs::write(
@@ -2033,12 +2157,12 @@ fn cancelled_import_leaves_no_configuration() {
     let mut platform = platform();
     platform
         .execute(
-            &command(COMMAND_IMPORT),
+            &command(COMMAND_OPEN),
             Some(&serde_json::json!({"directory": directory.path()})),
         )
         .unwrap();
     execute(&mut platform, COMMAND_STOP).unwrap();
-    settle(&mut platform, "cancelled import", |p| {
+    settle(&mut platform, "the open is cancelled", |p| {
         !workspace(p).is_discovering()
     });
     assert!(!directory.path().join(CONFIG_PATH).exists());
@@ -2499,7 +2623,7 @@ fn the_active_build_configuration_decides_every_action_and_is_kept_locally() {
             platform
                 .command_disabled_reason(&command(id), None)
                 .unwrap(),
-            "no project is open; use File > Open Project"
+            "no project is open; use File > Open Folder"
         );
     }
     open(&mut platform, directory.path());
@@ -3373,7 +3497,7 @@ fn plain_folders_have_no_configurations() {
     let mut platform = platform();
     platform
         .execute(
-            &command(retrowork_projects::COMMAND_IMPORT),
+            &command(COMMAND_OPEN),
             Some(&serde_json::json!({"directory": directory.path()})),
         )
         .unwrap();
@@ -3946,10 +4070,10 @@ fn terminal_reports_missing_context_and_failed_launchers_then_retries() {
     });
 }
 
-/// Recovers after an import published its configuration but discovery later failed.
+/// Recovers after opening published a configuration but discovery later failed.
 #[test]
-fn retry_discovery_reopens_an_already_published_import() {
-    use retrowork_projects::{COMMAND_IMPORT, VIEW_HEALTH, config::CONFIG_PATH};
+fn retry_discovery_uses_an_already_published_configuration() {
+    use retrowork_projects::{VIEW_HEALTH, config::CONFIG_PATH};
 
     let fixture = project("echo built");
     let config = fixture.path().join(CONFIG_PATH);
@@ -3959,11 +4083,11 @@ fn retry_discovery_reopens_an_already_published_import() {
     let mut platform = platform();
     platform
         .execute(
-            &command(COMMAND_IMPORT),
+            &command(COMMAND_OPEN),
             Some(&serde_json::json!({"directory": fixture.path()})),
         )
         .unwrap();
-    settle(&mut platform, "the import fails after publication", |p| {
+    settle(&mut platform, "opening fails after publication", |p| {
         !workspace(p).is_discovering()
     });
     let published = fs::read(&config).unwrap();
@@ -4056,37 +4180,6 @@ fn absolute_open_clears_a_relative_discovery_failure() {
 
     fs::remove_file(failing).unwrap();
     open(&mut platform, &directory);
-    assert_eq!(tree(&platform).roots.len(), 1);
-    assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
-}
-
-#[test]
-fn retry_discovery_opens_an_existing_configuration_after_import_is_refused() {
-    use retrowork_projects::{COMMAND_IMPORT, VIEW_HEALTH, config::CONFIG_PATH};
-    let fixture = project("echo built");
-    let config = fixture.path().join(CONFIG_PATH);
-    let original = fs::read(&config).unwrap();
-    let mut platform = platform();
-    platform
-        .execute(
-            &command(COMMAND_IMPORT),
-            Some(&serde_json::json!({"directory": fixture.path()})),
-        )
-        .unwrap();
-    settle(&mut platform, "import is refused", |p| {
-        !workspace(p).is_discovering()
-    });
-    assert!(platform.shell().status().contains("already configured"));
-    platform
-        .view_event(
-            &view(VIEW_HEALTH),
-            ViewEvent::TreeActivate("discovery-1/action".into()),
-        )
-        .unwrap();
-    settle(&mut platform, "retry opens the configuration", |p| {
-        workspace(p).project().is_some()
-    });
-    assert_eq!(fs::read(config).unwrap(), original);
     assert_eq!(tree(&platform).roots.len(), 1);
     assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
 }

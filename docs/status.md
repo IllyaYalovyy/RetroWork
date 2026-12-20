@@ -22,7 +22,7 @@ native workbench views still need to be compiled into the application.
 
 | Workflow | Supported behavior and limits |
 |---|---|
-| Open and edit | Use File > Open Project to select a Cargo checkout. Open the target from Projects, follow a definition across crates, and return with Alt+Left. Request completion with Ctrl+Space, accept a prefix match with its import, and continue typing in the editor. Code Actions can extract a selection into a function. Multi-file rename offers a preview and can be undone from the Code menu. Analysis depends on the selected toolchain, configuration and rust-analyzer capabilities. |
+| Open and edit | Use File > Open Folder to select a Cargo checkout. Open the target from Projects, follow a definition across crates, and return with Alt+Left. Request completion with Ctrl+Space, accept a prefix match with its import, and continue typing in the editor. Code Actions can extract a selection into a function. Multi-file rename offers a preview and can be undone from the Code menu. Analysis depends on the selected toolchain, configuration and rust-analyzer capabilities. |
 | Build, run and test | Cargo builds and runs selected targets with named build and run configurations. The IDE can save dirty source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
 | Test coverage | Run > Test with Coverage instruments and tests the selected Cargo workspace, package or target. An active named run configuration supplies its target and settings. The Coverage dock shows the latest completed report with its scope, feature options, UTC completion time, line counts and per-file percentages. Select a file to open it with coverage marks. Next and Previous Uncovered Line wrap within the active source. Uninstrumented lines have no coverage mark. Editor changes mark the file stale and remove its marks until another successful run. Clear Coverage removes the report from the open project. Failed or stopped runs leave any last completed report in place. |
 | External terminal | Open a Linux terminal from the Project menu, palette, shortcut or Projects tree. The shell starts in the selected directory or project root with the Cargo workspace's toolchain, and survives project and IDE closure. User settings override discovery. Launchers that delegate to a server can report only the handoff. |
@@ -176,7 +176,7 @@ closed may require a new measurement.
   and the item selected in each project's tree. Projects reopen in the
   background after the first frame. Projects and files that no longer exist
   or cannot be read are skipped and named in Output; restoring only opens
-  projects and never imports, creates or changes one. File > Recent Projects
+  projects and never creates or changes one. File > Recent Projects
   lists up to ten recently opened projects, reopens one, and removes an entry
   whose folder or configuration is gone. `--no-restore` starts with an empty
   window and keeps the recent projects. See [Session restore](#session-restore).
@@ -374,7 +374,6 @@ closed may require a new measurement.
   manifests on file open. Project Health shows a failed lookup for its owning
   project. Retry Workspace Lookup reruns the resolver after a manifest repair.
   Discovery failures use the folder's resolved identity where possible.
-  Retrying a refused import of an already configured folder opens it.
   Open Cargo projects follow saved and external changes to workspace manifests,
   the workspace lockfile, toolchain file and local Cargo configuration. Use
   **Project > Reload Project** to request the same background discovery.
@@ -438,12 +437,12 @@ closed may require a new measurement.
   field chooses Binary. **Project > New Package** uses the same form with the
   active Cargo workspace root as parent. Cargo generates a single direct
   child and owns any workspace manifest edits. After creation, RetroWork
-  imports and opens the project or reloads the original workspace and reports
+  opens the project or reloads the original workspace and reports
   when Cargo leaves the package out. Cancelling before submission has no disk
   effects. Existing destinations are refused, and files Cargo leaves on
   failure remain in place. If discovery fails after creation, the status and
-  Output identify the created path and point to the existing import, open or
-  reload workflow.
+  Output identify the created path and point to Open Folder or Reload
+  Project.
 - rust-analyzer's diagnostics are underlined in the editor and listed in
   Problems after the build's problems. The Go menu offers Definition,
   Declaration, Type Definition, Implementations, Call Hierarchy, References,
@@ -516,8 +515,11 @@ closed may require a new measurement.
 - Ninja exercises the same project/task infrastructure, including provider-owned
   target IDs, targets without source paths, shared actions and a custom Clean
   action contributed without changing a central action enum.
-- Import creates `.retrowork/project.toml`. Open honors existing configuration
-  and discovers plain Cargo checkouts without writing configuration. GPUI and
+- File > Open Folder (Ctrl+O) is the one command for opening a folder. It honors
+  existing configuration, discovers plain Cargo checkouts without writing
+  configuration, and creates `.retrowork/project.toml` for unconfigured Ninja
+  projects and folders without a build tool. Configuration that is invalid or
+  unreadable is reported and left alone. GPUI and
   the desktop portal provide the folder picker. Multiple projects share a
   window, with independent selections, task output and diagnostics. Logical roots
   come from providers or configuration. Writable files open in the editable GPUI component; read-only files remain viewable.
@@ -606,7 +608,7 @@ closed may require a new measurement.
   4 MiB first file, and files that stopped loading;
   `plugins/projects/tests/projects.rs`
   covers projects, selections and the active project across restarts,
-  skipped and unconfigured folders that are never imported, the configuration
+  skipped folders and folders that lost their configuration, which is never recreated, the configuration
   file left byte for byte, Stop during a restore, unreadable sessions, the
   bounded recent list and removal of entries that are gone; `apps/demo`
   covers `--no-restore`. The native XTEST workflow
@@ -625,7 +627,7 @@ closed may require a new measurement.
   snapshot and trace; while the scenario is under review it exports them, the
   state files and exit reports of the three instances and the control's
   `after` checkpoint as `session-restore-*`.
-- **Limits.** While projects reopen, Open Project reports that discovery is
+- **Limits.** While projects reopen, Open Folder reports that discovery is
   running and Recent Projects is disabled. Window size, collapsed tree
   folders, editor scroll positions and selections other than the cursor are
   not restored. Only one instance should use a state directory at a time.
@@ -1849,7 +1851,7 @@ portal window and do not carry the workbench frame marker. Earlier exploratory
 runs are retained separately and are not the final evidence.
 
 Manual clarity review covers service/registry ownership, shell event routing,
-bounded task delivery, import publication and cancellation, project/task session
+bounded task delivery, configuration publication and cancellation, project/task session
 ownership, logical roots, the system-picker adapter and editor lifecycle. The
 file-finder review covered library ownership off the UI thread, coalesced requests,
 catalog generations, cancellation, candidate bounds, watcher errors and the

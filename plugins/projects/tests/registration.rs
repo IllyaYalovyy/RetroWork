@@ -110,7 +110,7 @@ fn competing_providers_report_a_conflict_without_running_either_tool() {
     let directory = tempfile::tempdir().unwrap();
     platform
         .execute(
-            &retrowork_platform::CommandId::literal(retrowork_projects::COMMAND_IMPORT),
+            &retrowork_platform::CommandId::literal(retrowork_projects::COMMAND_OPEN),
             Some(&serde_json::json!({"directory": directory.path()})),
         )
         .unwrap();
@@ -128,7 +128,7 @@ fn competing_providers_report_a_conflict_without_running_either_tool() {
         platform
             .shell()
             .status()
-            .contains("matching project provider")
+            .contains("more than one project provider matches this folder")
     );
     assert!(workspace.project().is_none());
 }

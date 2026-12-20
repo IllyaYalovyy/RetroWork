@@ -861,6 +861,26 @@ process-group cleanup. This change adds no dependencies or tools.
 is per machine and not per project, and the window size is not saved.
 
 
+## Opening folders
+
+- **One command.** File > Open Folder replaces Open Project and Import Project.
+  Both used the same discovery worker, and the folder itself shows which of the
+  two was needed. No library was added.
+- **Cargo checkouts stay unwritten.** Cargo discovery needs no RetroWork
+  configuration, so opening a checkout does not add a file to its repository.
+  Saving a shared build or run configuration is the first action that needs
+  the file, and creates it. Ninja and plain folders get it when they open.
+- **Opening an open project only focuses it.** The discovery worker compares
+  the resolved folder with the open projects before it asks a build tool, so a
+  manifest that is broken for the moment does not lock anyone out. The running
+  session keeps refreshing the project by itself. The worker also reads the
+  shared configuration once; it takes the same path as a hand edit noticed
+  before an action, so an unusable file keeps the last valid configuration.
+- **Only a missing file is missing.** Configuration that is invalid, unreadable
+  or a dangling link is an error. Treating it as missing would hide the
+  team's settings behind a fresh project.
+
+
 ## Session restore and recent projects
 
 - **No new library or tool.** The session is part of the existing
@@ -878,8 +898,8 @@ is per machine and not per project, and the window size is not saved.
   `--no-state` handling, all of which the state file already has.
 - **Reopening is opening.** Restored projects go through the ordinary Open
   path on the discovery worker, one at a time, so the first frame does not
-  wait for a build tool and the same validation applies. Import is never used,
-  so a folder that lost its configuration is skipped rather than configured.
+  wait for a build tool and the same validation applies. Configuration is never created,
+  so a folder that lost it is skipped rather than configured.
 - **Cursors are document state.** A source document saves its cursor through
   the existing `ViewProvider::persisted_state`; the editor is moved there
   with the existing reveal request, so no new editor integration was needed.

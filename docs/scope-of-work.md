@@ -146,8 +146,8 @@ interaction model, not a second Rust semantic engine.
 
 ## Projects, Cargo workspaces and logical navigation
 
-- Import creates `.retrowork/project.toml`; Open accepts an existing project
-  configuration. Import must not rewrite Cargo manifests or rearrange sources.
+- Open Folder accepts an existing project configuration and creates
+  `.retrowork/project.toml` where a fresh folder needs one. It must not rewrite Cargo manifests or rearrange sources.
 - New-project support for Cargo applications, libraries and workspaces, using
   Cargo tooling and configurable templates. Add/remove workspace members safely.
 - Understand workspace roots, members/default members, packages, crates and
@@ -395,7 +395,7 @@ Stages can overlap where dependencies permit. File-finder and library-validation
 experiments can continue before the editing foundation is complete. Optional
 plugins must not delay a useful standalone Rust IDE.
 
-The core Rust IDE is complete when a developer can create/import a workspace,
+The core Rust IDE is complete when a developer can create or open a workspace,
 configure its toolchain/features, navigate and refactor code, edit and review
 changes, build/run/test/debug, inspect coverage, manage dependencies and Git,
 and recover their work after failures through a consistent, responsive UI.

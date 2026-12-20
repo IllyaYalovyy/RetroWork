@@ -46,7 +46,7 @@ impl ProjectWorkspace {
         let current = session
             .current
             .as_ref()
-            .ok_or("no project is open; use File > Open Project")?;
+            .ok_or("no project is open; use File > Open Folder")?;
         let provider = current
             .provider
             .as_ref()
@@ -790,7 +790,7 @@ impl ProjectWorkspace {
         };
         Ok(PreparedAction {
             spec,
-            warning: configured.error.clone(),
+            warning: (configured.error.as_ref()).map(|error| error.message.clone()),
             debug_environment,
             manifest_edit: None,
             coverage,
@@ -1294,7 +1294,7 @@ impl ProjectWorkspace {
         let mut state = self.state.borrow_mut();
         if let Some(discovery) = &state.pending {
             if !discovery.cancel() {
-                cx.shell.set_status("Finishing project import");
+                cx.shell.set_status("Finishing opening the folder");
                 return Ok(());
             }
             cx.shell.set_status("Stopping project discovery…");

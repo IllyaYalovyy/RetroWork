@@ -437,14 +437,20 @@ impl Kind {
 /// Writes `set` into the shared file of the project at `directory`,
 /// changing only what differs so that comments and layout survive. A
 /// configuration renamed from `renamed.1` keeps the table it had. The file
-/// is replaced atomically; a file that cannot be parsed is never written.
+/// is replaced atomically; a file that cannot be parsed is never written. A
+/// project opened without a shared file gets one.
 pub(crate) fn write_shared(
-    directory: &Path,
+    project: &Project,
     set: &Set,
     renamed: Option<(Kind, &str, &str)>,
 ) -> Result<(), String> {
+    let directory = &project.root;
     let path = directory.join(CONFIG_PATH);
-    let text = ProjectConfig::read_text(directory)?;
+    let Some(text) = ProjectConfig::read_optional_text(directory)? else {
+        let new = ProjectConfig::new(project.name.clone(), project.provider.clone(), Vec::new());
+        let text = update_shared(&path, &new.to_text()?, set, renamed)?;
+        return ProjectConfig::publish(directory, &text);
+    };
     let updated = update_shared(&path, &text, set, renamed)?;
     replace_file(&path, updated.as_bytes(), || Ok(()))
 }
@@ -742,12 +748,14 @@ mod tests {
             builds: vec![shipped, build("Debug", "test")],
             runs: Vec::new(),
         };
-        write_shared(
-            directory.path(),
-            &set,
-            Some((Kind::Build, "Release", "Shipped")),
-        )
-        .unwrap();
+        let project = Project {
+            name: "demo".into(),
+            root: directory.path().into(),
+            provider: "cargo".into(),
+            units: Vec::new(),
+            workspace: None,
+        };
+        write_shared(&project, &set, Some((Kind::Build, "Release", "Shipped"))).unwrap();
         let written = fs::read_to_string(directory.path().join(CONFIG_PATH)).unwrap();
         for part in [
             "# Shared with the team.\nversion = 1\n",
@@ -771,11 +779,38 @@ mod tests {
 
         // A file that does not parse is never written.
         fs::write(directory.path().join(CONFIG_PATH), "version = ").unwrap();
-        assert!(write_shared(directory.path(), &set, None).is_err());
+        assert!(write_shared(&project, &set, None).is_err());
         assert_eq!(
             fs::read_to_string(directory.path().join(CONFIG_PATH)).unwrap(),
             "version = "
         );
+    }
+
+    #[test]
+    fn a_first_save_publishes_the_whole_file_or_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = Project {
+            name: "demo".into(),
+            root: directory.path().into(),
+            provider: "cargo".into(),
+            units: Vec::new(),
+            workspace: None,
+        };
+        let mut set = Set {
+            builds: vec![build("Huge", "dev")],
+            runs: Vec::new(),
+        };
+        set.builds[0]
+            .environment
+            .insert("A".into(), "x".repeat(64 * 1024));
+        let reason = write_shared(&project, &set, None).unwrap_err();
+        assert!(reason.contains("too large"), "{reason}");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+
+        set.builds = vec![build("Release", "release")];
+        write_shared(&project, &set, None).unwrap();
+        let config = ProjectConfig::load(directory.path()).unwrap();
+        assert_eq!((config.name.as_str(), config.build.len()), ("demo", 1));
     }
 
     #[test]

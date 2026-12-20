@@ -166,7 +166,7 @@ impl ViewProvider for TreeView {
             empty_hint: state
                 .open_error
                 .clone()
-                .unwrap_or_else(|| "Use File > Import Project or Open Project.".into()),
+                .unwrap_or_else(|| "Use File > Open Folder to start.".into()),
             ..TreeModel::default()
         })
     }
@@ -287,7 +287,7 @@ impl TreeView {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         match event {
-            ViewEvent::InputSubmitted(text) => self.workspace.open(&text, false, cx),
+            ViewEvent::InputSubmitted(text) => self.workspace.open(&text, cx),
             // Folders toggle on click; they are also what the user selects to
             // build a unit or the whole project.
             ViewEvent::TreeToggle(node) => {
