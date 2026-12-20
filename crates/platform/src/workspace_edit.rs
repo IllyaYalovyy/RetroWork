@@ -385,7 +385,7 @@ impl FileChange<Baseline> {
         &self,
         shell: &Shell,
         forward: bool,
-        moving: Option<DocumentId>,
+        own: Option<DocumentId>,
     ) -> Result<(), EditError> {
         check_dependency_source(shell, &self.path)?;
         match &self.baseline {
@@ -418,9 +418,29 @@ impl FileChange<Baseline> {
                 shell,
                 &self.path,
                 disk.file.as_ref().map(|(file, _)| file),
-                moving,
+                own,
             ),
         }
+    }
+
+    /// The open document of the file that this change created, if any. Undoing
+    /// closes it, which is refused once it holds more than the edit wrote.
+    fn created_document(&self, shell: &Shell) -> Result<Option<DocumentId>, EditError> {
+        let (None, Some(written)) = (&self.before, &self.after) else {
+            return Ok(None);
+        };
+        let Some(index) = (shell.documents().iter())
+            .position(|document| document.backing_file() == Some(self.path.as_path()))
+        else {
+            return Ok(None);
+        };
+        let document = &shell.documents()[index];
+        if shell.document_can_close(index).is_err()
+            || (document.provider.session()).is_some_and(|source| source.text() != *written.text)
+        {
+            return Err(EditError::at(&self.path, "the document changed"));
+        }
+        Ok(Some(document.id))
     }
 
     fn disk(&self) -> Option<&Disk> {
@@ -951,16 +971,21 @@ impl WorkspaceEdit {
     }
 
     /// Rechecks every open session, then commits all buffer and resource changes in one UI turn.
+    /// Undoing the creation of a file closes its tab in that turn too.
     pub fn commit_buffers(
         &mut self,
         shell: &mut Shell,
         forward: bool,
         published: &PublishedFiles,
     ) -> Result<(), EditError> {
+        let mut closing = Vec::new();
         for change in &self.changes {
             check_dependency_source(shell, &change.path)?;
             if matches!(change.baseline, Baseline::Open(_)) {
                 change.check_shell(shell, forward, None)?;
+            }
+            if !forward && self.moved_here(change).is_none() {
+                closing.extend(change.created_document(shell)?);
             }
         }
         let moved_text: Vec<_> = self
@@ -975,6 +1000,10 @@ impl WorkspaceEdit {
         if commit.is_ok() || published.commit.as_ref().is_some_and(Commit::published) {
             for (change, image) in self.changes.iter_mut().zip(moved_text) {
                 change.replace_open(forward, image.as_ref(), published, shell);
+            }
+            for document in closing {
+                let index = shell.document_index(document);
+                shell.remove_document(index.expect("the checked document is open"));
             }
             if !published.files.is_empty() {
                 shell
@@ -1156,16 +1185,13 @@ impl WorkspaceEdit {
 
     fn check_shell(&self, shell: &Shell, forward: bool) -> Result<(), EditError> {
         for change in &self.changes {
-            let mut moving = None;
-            if !forward {
-                moving = self.changes.iter().find_map(|source| {
-                    let Baseline::Open(open) = &source.baseline else {
-                        return None;
-                    };
-                    (open.resource.as_ref()?.destination.as_ref()? == &change.path)
-                        .then_some(open.document)
-                });
-            }
+            let own = if forward {
+                None
+            } else if let Some(moved) = self.moved_here(change) {
+                Some(moved)
+            } else {
+                change.created_document(shell)?
+            };
             if let Baseline::Open(open) = &change.baseline
                 && let Some(resource) = &open.resource
             {
@@ -1176,9 +1202,19 @@ impl WorkspaceEdit {
                     Some(open.document),
                 )?;
             }
-            change.check_shell(shell, forward, moving)?;
+            change.check_shell(shell, forward, own)?;
         }
         Ok(())
+    }
+
+    /// The open document that this edit moves to the path of `change`.
+    fn moved_here(&self, change: &FileChange<Baseline>) -> Option<DocumentId> {
+        self.changes.iter().find_map(|source| {
+            let Baseline::Open(open) = &source.baseline else {
+                return None;
+            };
+            (open.resource.as_ref()?.destination.as_ref()? == &change.path).then_some(open.document)
+        })
     }
 
     fn check_execution(&self) -> Result<(), EditError> {
@@ -1593,12 +1629,12 @@ fn check_closed(
     shell: &Shell,
     path: &Path,
     file: Option<&DocumentFile>,
-    moving: Option<DocumentId>,
+    own: Option<DocumentId>,
 ) -> Result<(), EditError> {
     let identity = file.and_then(DocumentFile::file_identity);
     if shell.file_reserved(path, identity)
         || shell.documents().iter().any(|doc| {
-            Some(doc.id) != moving
+            Some(doc.id) != own
                 && (doc.backing_file() == Some(path)
                     || (identity.is_some() && doc.provider.file_identity() == identity)
                     || doc

@@ -12,10 +12,7 @@ impl ProjectWorkspace {
             Scope::Target { unit, target } => project
                 .unit(unit)
                 .and_then(|unit| unit.targets.iter().find(|item| &item.id == target))
-                .map_or_else(
-                    || target.clone(),
-                    |target| format!("{} {}", target.kind.label(), target.name),
-                ),
+                .map_or_else(|| target.clone(), Target::label),
         }
     }
 

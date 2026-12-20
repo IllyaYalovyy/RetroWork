@@ -8,6 +8,8 @@ pub const CARGO_DEPENDENCIES: &str = "cargo-dependency-browser";
 pub const DROPPED_DEPENDENCIES: &str = "dropped-dependency-expansion";
 
 const DEPENDENCIES: &str = "package:workspace-app/dependencies";
+/// The row of the Git dependency whose source a definition opens.
+const DEFINITION: &str = "package:support/dependencies/0";
 
 /// Opens the prepared workspace before operating its tree.
 pub fn open_dependencies(ui: &mut Ui<'_>) -> Outcome {
@@ -203,6 +205,7 @@ fn follow_dependency_definitions(ui: &mut Ui<'_>) -> Outcome {
         |snapshot| selected_source(snapshot, "/git/checkouts/", "/package/src/lib.rs"),
     )?;
     ui.expect_text_contains("doc.position", "Read-only")?;
+    follow::expect_current(ui, &project_node(""), Some(DEFINITION))?;
     ui.checkpoint("dependency-definition")?;
     place_cursor(ui, 4, 17)?;
     until_answered(

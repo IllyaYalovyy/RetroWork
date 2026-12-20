@@ -11,8 +11,9 @@ use std::{
 use lsp_types::Position;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentId, DocumentObserver, MenuId, Shell, TreeModel, TreeNode, ViewContent, ViewEvent,
-    ViewId, ViewLocation, ViewProvider, core::MENU_VIEW, document_session::DocumentSession,
+    DocumentId, DocumentObserver, Followed, MenuId, Shell, TreeModel, TreeNode, ViewContent,
+    ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_VIEW,
+    document_session::DocumentSession,
 };
 
 use crate::{
@@ -271,7 +272,7 @@ impl ViewProvider for Outline {
                 ViewContent::Tree(TreeModel {
                     roots: active.nodes(symbols, 0, &mut 0),
                     selected: containing(symbols, caret).map(|index| active.row_id(index)),
-                    caret: Some(cursor),
+                    follows: Some(Followed::Caret(cursor)),
                     empty_hint: "No document symbols".into(),
                     ..TreeModel::default()
                 })

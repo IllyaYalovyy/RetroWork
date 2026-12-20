@@ -107,24 +107,70 @@ impl Snapshot {
             .collect()
     }
 
+    /// The targets that compile each of `files`. A file that none compiles
+    /// belongs to those that write it as a module and turn it off.
     pub(super) fn owners(&self, files: Vec<PathBuf>) -> Owners {
         let semantics = Semantics::new(&self.db);
-        let mut diagnosed = HashMap::<_, Vec<_>>::new();
+        let mut compiled = HashMap::<_, Vec<_>>::new();
+        let mut inactive = Vec::new();
         for path in files {
             if let Some(file) = self.file(&path) {
                 let crates: HashSet<_> = semantics
                     .file_to_module_defs(file)
                     .map(|module| module.krate(&self.db))
                     .collect();
-                for krate in crates {
-                    diagnosed.entry(krate).or_default().push(path.clone());
+                for krate in &crates {
+                    compiled.entry(*krate).or_default().push(path.clone());
+                }
+                if crates.is_empty() {
+                    inactive.push((file, path));
                 }
             }
         }
         self.targets
             .iter()
-            .filter_map(|(target, krate)| Some((target.clone(), diagnosed.get(krate)?.clone())))
+            .filter_map(|(target, krate)| {
+                let mut paths = compiled.remove(krate).unwrap_or_default();
+                if !inactive.is_empty() {
+                    let written = self.inactive_files(*krate);
+                    let owned = inactive.iter().filter(|(file, _)| written.contains(file));
+                    paths.extend(owned.map(|(_, path)| path.clone()));
+                }
+                (!paths.is_empty()).then(|| (target.clone(), paths))
+            })
             .collect()
+    }
+
+    /// The files of the modules that `krate` writes and turns off.
+    fn inactive_files(&self, krate: Crate) -> HashSet<FileId> {
+        let map = ModuleId::from(krate.root_module(&self.db)).def_map(&self.db);
+        let owners: HashSet<_> = map
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| {
+                matches!(diagnostic.kind, DefDiagnosticKind::UnconfiguredCode { .. })
+            })
+            .map(|diagnostic| diagnostic.in_module)
+            .collect();
+        let mut sources = Vec::new();
+        for owner in owners {
+            let items = self.inactive_items(Module::from(owner));
+            sources.extend(
+                (items.iter()).filter_map(|item| map.written_module_source(&self.db, owner, item)),
+            );
+        }
+        let mut files = HashSet::new();
+        while let Some(source) = sources.pop() {
+            // A path attribute can lead back to a file that was visited.
+            if source.inline.is_none() && !files.insert(source.file.file_id(&self.db)) {
+                continue;
+            }
+            sources.extend(
+                module_items(self.written_syntax(&source))
+                    .filter_map(|item| source.child_source(&self.db, &item)),
+            );
+        }
+        files
     }
 
     fn file(&self, path: &Path) -> Option<FileId> {
@@ -330,6 +376,42 @@ impl Snapshot {
             .file_id()
             .ok_or("Module has no source file")?;
         let file = file.file_id(&self.db);
+        let inactive: BTreeSet<_> = self
+            .inactive_items(module)
+            .iter()
+            .map(|item| item.syntax().text_range().start())
+            .collect();
+        let children: BTreeMap<_, _> = module
+            .children(&self.db)
+            .filter_map(|child| {
+                let source = child.declaration_source(&self.db)?;
+                (source.file_id.file_id()?.file_id(&self.db) == file)
+                    .then_some((source.value.syntax().text_range().start(), child))
+            })
+            .collect();
+        Ok(module_items(source.value)
+            .filter_map(|item| {
+                let name = item.name()?;
+                let declaration = self.location(file, name.syntax().text_range())?;
+                let start = item.syntax().text_range().start();
+                let inactive = inactive.contains(&start);
+                let definition = children
+                    .get(&start)
+                    .and_then(|&child| self.definition(child));
+                Some(ModuleDeclaration {
+                    name: name.syntax().text().to_string(),
+                    declaration,
+                    inactive,
+                    may_have_children: may_have_children(&item),
+                    definition,
+                })
+            })
+            .collect())
+    }
+
+    /// The declarations written in `module` that its configuration turns off.
+    fn inactive_items(&self, module: Module) -> Vec<ast::Module> {
+        let source = module.definition_source(&self.db);
         let id = ModuleId::from(module);
         let mut inactive = BTreeSet::new();
         let mut file_inactive = false;
@@ -346,32 +428,9 @@ impl Snapshot {
                 }
             }
         }
-        let children: BTreeMap<_, _> = module
-            .children(&self.db)
-            .filter_map(|child| {
-                let source = child.declaration_source(&self.db)?;
-                (source.file_id.file_id()?.file_id(&self.db) == file)
-                    .then_some((source.value.syntax().text_range().start(), child))
-            })
-            .collect();
-        Ok(module_items(source.value)
-            .filter_map(|item| {
-                let name = item.name()?;
-                let declaration = self.location(file, name.syntax().text_range())?;
-                let start = item.syntax().text_range().start();
-                let inactive = file_inactive || inactive.contains(&start);
-                let definition = children
-                    .get(&start)
-                    .and_then(|&child| self.definition(child));
-                Some(ModuleDeclaration {
-                    name: name.syntax().text().to_string(),
-                    declaration,
-                    inactive,
-                    may_have_children: may_have_children(&item),
-                    definition,
-                })
-            })
-            .collect())
+        module_items(source.value)
+            .filter(|item| file_inactive || inactive.contains(&item.syntax().text_range().start()))
+            .collect()
     }
 
     fn declaration(&self, module: Module) -> Option<Location> {

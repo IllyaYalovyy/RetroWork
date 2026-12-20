@@ -31,6 +31,8 @@ pub(super) struct Query {
 }
 
 pub(super) struct Answer {
+    /// The file of the inactive module that was asked about.
+    pub inactive_file: Option<PathBuf>,
     pub declarations: Vec<ModuleDeclaration>,
     pub digests: BTreeMap<PathBuf, String>,
 }
@@ -261,9 +263,13 @@ pub(super) fn module_rows(
     kind: QueryKind,
     path: Vec<Declaration>,
 ) -> Result<Answer, String> {
-    let declarations = match kind {
-        QueryKind::Children => analysis.scoped_children(target, path)?,
-        QueryKind::Inactive => analysis.scoped_inactive(target, path)?.children,
+    let (inactive_file, declarations) = match kind {
+        QueryKind::Children => (None, analysis.scoped_children(target, path)?),
+        QueryKind::Inactive => {
+            let module = analysis.scoped_inactive(target, path)?;
+            let file = module.declaration.definition;
+            (file.and_then(|file| path_of(&file.uri)), module.children)
+        }
     };
     let files: BTreeSet<_> = declarations
         .iter()
@@ -272,6 +278,7 @@ pub(super) fn module_rows(
         .collect();
     let digests = analysis.digests(files.into_iter().collect())?;
     Ok(Answer {
+        inactive_file,
         declarations,
         digests,
     })

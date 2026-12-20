@@ -811,6 +811,13 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
+        scenarios::FOLLOW_FILE => {
+            scenarios::seed_follow(directory)?;
+            let workspace = directory.join("alpha");
+            let open =
+                serde_json::json!([{ "root": workspace }, { "root": directory.join("beta") }]);
+            (workspace, open)
+        }
         scenarios::PROJECT_ROW_ICONS => {
             let workspace = directory.join("fixtures/module-tree");
             let alpha = directory.join("fixtures/finder-alpha");
@@ -2356,6 +2363,7 @@ fn expect_cursors(ui: &mut Ui<'_>, cursors: &[Cursor]) -> Outcome {
     for (tab, line, column) in cursors.iter().rev() {
         ui.click(tab)?;
         ui.expect_selected(tab, true)?;
+        ui.expect_focused("doc.source")?;
         ui.expect_text_contains("doc.position", &format!("Ln {line}, Col {column}"))?;
     }
     Ok(())
@@ -2428,7 +2436,7 @@ fn run_session(
                 ui.click(&main)?;
                 move_cursor(ui, 2, 9)?;
                 ui.click(scenarios::FILES_TAB)?;
-                ui.expect_text(&scenarios::file_node("."), "collapsed")?;
+                ui.expect_selected(&scenarios::file_node("app/src/main.rs"), true)?;
                 scenarios::open_project(ui, "finder-alpha", "alpha")?;
                 let folder = "view.projects.tree.node.p2/file:src";
                 let reader = "view.projects.tree.node.p2/file:src/reader.rs";
@@ -2970,6 +2978,16 @@ fn run_negative_controls(
             scenarios::SIDE_PANES,
         ),
         (
+            scenarios::DROPPED_FOLLOWED_TAB,
+            Fault::DropPointer,
+            scenarios::FOLLOW_FILE,
+        ),
+        (
+            scenarios::MISAIMED_FOLLOWED_TAB,
+            Fault::MisaimPointer { dx: -120., dy: 0. },
+            scenarios::FOLLOW_FILE,
+        ),
+        (
             "misaimed-pointer-opening-settings",
             // 40 px lower is below the menu bar, so the File menu never opens.
             Fault::MisaimPointer { dx: 0., dy: 40. },
@@ -3062,6 +3080,9 @@ fn run_negative_controls(
                     ui.click("menu.run")?;
                     ui.expect_present("menu.run.rust-project-settings")?;
                 }
+                if scenario == scenarios::FOLLOW_FILE {
+                    scenarios::prepare_followed_tabs(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::CURSOR_RUN {
                     scenarios::prepare_rerun_shortcut(&mut Ui::new(&mut app))?;
                 }
@@ -3132,6 +3153,7 @@ fn run_negative_controls(
                         }
                         (scenarios::GIT_REVIEW, _) => scenarios::next_git_change(&mut ui),
                         (scenarios::GIT_SYNC, _) => scenarios::open_branch_shortcut(&mut ui),
+                        (scenarios::FOLLOW_FILE, _) => scenarios::switch_followed_tab(&mut ui),
                         (scenarios::PROJECT_TEXT_SEARCH, _) => {
                             scenarios::open_project_text_search(&mut ui)
                         }
@@ -3259,6 +3281,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_GIT_REVIEW => {
                             "trace has no `ui.activate key.ctrl-alt-j`"
+                        }
+                        scenarios::DROPPED_FOLLOWED_TAB | scenarios::MISAIMED_FOLLOWED_TAB => {
+                            "timed out waiting for `view.projects.tree.node.` to show Some(\"p2/"
                         }
                         scenarios::DROPPED_BRANCH_PICKER => {
                             "trace has no `ui.activate key.ctrl-alt-b`"

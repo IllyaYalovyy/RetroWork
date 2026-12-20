@@ -107,6 +107,20 @@ Generated-source icons follow the project's configured roots, even for
 deleted files shown by Git.
 The same file icon is used across file extensions.
 
+Projects, Files and Changes follow the active file. When you open a file,
+switch tabs, jump to a definition or problem, or go Back or Forward, the view
+in front opens the branches above that file, selects its row and scrolls to it.
+That includes modules that the build configuration turns off and, in Projects,
+the main source file of a dependency. A view you switch to shows the current
+file at once, wherever you had scrolled that view. When a view has no row for
+the file, such as a clean file in Changes, it selects nothing. A row you click
+stays selected until a file comes to the front again or you decide on a code
+action, whether you apply or cancel it. Following moves only the highlight:
+Build, Run, Test and Commit keep applying to the row you last clicked, which
+the *Run Configuration* selector names as *Selected target*. Commands that work
+on a file, such as **Rename File**, use the highlighted row. Clicking the tab
+of a source file puts the cursor in its editor.
+
 Local builds and tests use Cargo, including its dependency resolution, build
 scripts and procedural macros. rust-analyzer can also run project code during
 analysis when enabled through the Rust project policy and confirmed for that
@@ -532,8 +546,9 @@ features, no default features, a target triple, extra Cargo arguments and
 environment variables. A *run configuration* names a binary, example or test
 to launch, its arguments, working directory and environment, and may pin a
 build configuration; Run (`F6`) launches the one chosen in the *Run
-Configuration* selector, or the target selected in Projects when *Selected
-target* is chosen. Run > Edit Configurations… (`Alt+Shift+F10`) opens a dialog
+Configuration* selector, or the target you last clicked in Projects when
+*Selected target* is chosen. The selector names that target, with its project
+when another open project has a target of the same name. Run > Edit Configurations… (`Alt+Shift+F10`) opens a dialog
 that creates, duplicates, renames, edits and deletes them: double-click an
 item to choose or switch it, or select it, type into the field above and
 press Enter. Each value says where it is stored: `[shared]` values go to
@@ -718,7 +733,8 @@ for the new name in that view. Edits to several files or any closed file show
 a line-by-line preview in *Assistance*. **Apply** makes the changes and
 **Cancel** discards the preview. Open files change in their editors and still
 need saving. Closed files change on disk. Actions can create, move and
-delete files inside the workspace. The preview shows where moved files end up
+delete files inside the workspace. A code action that creates one source file,
+such as creating a missing module, opens that file. The preview shows where moved files end up
 and marks files deleted during a move sequence as deletions. Existing
 destinations are protected. A moved tab follows its file to the final
 destination and keeps its unsaved text.
@@ -726,12 +742,13 @@ A deleted tab keeps its buffer for Undo Language Edit or Save As. If the
 former path is recreated, it opens in a separate tab and Undo refuses to
 replace it.
 
-Code > Undo Language Edit restores the last complete change, including
-closed and created files. RetroWork sends the language server the exact
-text of affected closed files and asks again before showing the preview.
-If the retry names another existing closed file, RetroWork refuses the
-whole edit and names that file. A code action must have a unique title and
-kind in both responses to be retried. Apply and Undo check the affected buffers
+Code > Undo Language Edit restores the last complete change, including closed
+and created files, and closes the tab of a created file. If the file or its tab
+has changed since, Undo is refused and the tab stays. RetroWork sends the
+language server the exact text of affected closed files and asks again before
+showing the preview. If the retry names another existing closed file, RetroWork
+refuses the whole edit and names that file. A code action must have a unique
+title and kind in both responses to be retried. Apply and Undo check the affected buffers
 and files while disk work runs in the background. Assistance cannot start
 another language edit until that operation finishes. If an affected buffer
 changes during the operation, RetroWork restores its disk writes and

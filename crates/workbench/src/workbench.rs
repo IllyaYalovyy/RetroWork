@@ -43,8 +43,8 @@ use gpui::{
     px, uniform_list,
 };
 use retrowork_platform::{
-    CommandId, FocusTarget, InputModel, KeyChord, MenuId, Platform, PropertyModel, Setting,
-    TableModel, TextLine, TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
+    CommandId, FocusTarget, Followed, InputModel, KeyChord, MenuId, Platform, PropertyModel,
+    Setting, TableModel, TextLine, TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
     ViewLocation, ViewTarget, core::COMMAND_EXIT,
 };
 use serde_json::Value;
@@ -105,10 +105,14 @@ struct ListState {
 #[derive(Default)]
 struct ScrollState {
     handle: ScrollHandle,
-    /// The selected node, if any, and the caret in the last frame of a tree
-    /// that follows the caret.
-    followed: Option<(Option<String>, TextPoint)>,
-    /// The node clicked last, until the caret moves.
+    /// The last frame that drew the tree.
+    drawn: Option<u64>,
+    /// The selected node, if any, and what it followed in the last frame of a
+    /// tree that follows the editor.
+    followed: Option<(Option<String>, Followed)>,
+    /// The row of that node.
+    row: Option<usize>,
+    /// The node clicked last, until the editor moves.
     clicked: Option<String>,
 }
 
@@ -202,6 +206,9 @@ pub struct Workbench {
     launch_wait: Option<Task<()>>,
     pub(crate) automation_enabled: bool,
     source_editors: HashMap<retrowork_platform::DocumentId, sources::SourceEditor>,
+    /// The document whose tab was clicked. The editor of a source file takes
+    /// the keyboard when it is next drawn.
+    clicked_tab: Option<retrowork_platform::DocumentId>,
     source_choices_scroll: Option<(u64, ScrollHandle)>,
     comparison: Option<comparison::BasePane>,
     native_focus: HashMap<String, FocusHandle>,
@@ -386,6 +393,7 @@ impl Workbench {
             launch_wait: None,
             automation_enabled: false,
             source_editors: HashMap::new(),
+            clicked_tab: None,
             source_choices_scroll: None,
             comparison: None,
             native_focus: HashMap::new(),

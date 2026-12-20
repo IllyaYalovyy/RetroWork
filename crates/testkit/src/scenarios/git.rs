@@ -198,12 +198,9 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     ui.press("ctrl-alt-k")?;
     ui.expect_text_contains("doc.position", "Ln 1,")?;
     super::reach_dock_tab(ui, "left", super::PROJECTS_TAB)?;
-    ui.click(&format!("{PROJECT}file:src"))?;
-    expect_label(
-        ui,
-        &format!("{PROJECT}file:src/note.txt"),
-        "note.txt [Modified]",
-    )?;
+    let note_row = format!("{PROJECT}file:src/note.txt");
+    expect_label(ui, &note_row, "note.txt [Modified]")?;
+    ui.expect_selected(&note_row, true)?;
     expect_label(
         ui,
         &format!("{PROJECT}file:src/ignored.txt"),

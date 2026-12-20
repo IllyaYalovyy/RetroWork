@@ -1307,6 +1307,7 @@ fn report_blocked(error: CommandError, cx: &mut CommandContext<'_>) {
 impl DocumentObserver for ProjectWorkspace {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         self.update_coverage(cx);
+        self.follow(cx);
 
         {
             let state = self.state.borrow();

@@ -130,6 +130,37 @@ impl Configured {
 pub(crate) type Change<'a> =
     dyn FnOnce(&mut Set, &mut Local, &Project) -> Result<String, String> + 'a;
 
+impl State {
+    /// Names what Run starts without a run configuration, and its project when
+    /// another open project has a package or target of the same name.
+    fn selected_target_label(&self) -> String {
+        let Some(current) = &self.active.current else {
+            return "Selected target".into();
+        };
+        let project = &current.project;
+        let name = ProjectWorkspace::describe(project, &self.active.scope);
+        let has_twin = |other: &Project| match &self.active.scope {
+            Scope::Project => false,
+            Scope::Unit(_) => other.units.iter().any(|unit| unit.name == name),
+            Scope::Target { .. } => other
+                .units
+                .iter()
+                .flat_map(|unit| &unit.targets)
+                .any(|target| target.label() == name),
+        };
+        let shared = self
+            .others
+            .values()
+            .filter_map(|session| session.current.as_ref())
+            .any(|other| has_twin(&other.project));
+        if shared {
+            format!("Selected target: {name} ({})", project.name)
+        } else {
+            format!("Selected target: {name}")
+        }
+    }
+}
+
 impl ProjectWorkspace {
     /// Returns an extension's local setting for an open project at exactly `root`.
     pub fn local_setting(&self, root: &Path, key: &str) -> Option<String> {
@@ -382,7 +413,7 @@ impl ProjectWorkspace {
                 let active = configured.local.active_run.as_deref();
                 let default = Choice {
                     id: "selected-target".into(),
-                    label: "Selected target".into(),
+                    label: state.selected_target_label(),
                     args: json!({ "name": null }),
                     selected: active.is_none(),
                 };

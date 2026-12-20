@@ -209,6 +209,43 @@ impl Navigation {
         )
     }
 
+    /// The rows from a top-level folder down to the file `path`, outermost
+    /// first, among all files of the project at `root` or its mapped folders.
+    pub(super) fn route(&self, root: &Path, path: &Path, disk: bool) -> Option<Vec<String>> {
+        let id = if disk { disk_id } else { file_id };
+        let mut route = Vec::new();
+        let top = if disk {
+            route.push(DISK_ROOT.to_owned());
+            root
+        } else {
+            let (group, node, top) = self
+                .roots
+                .iter()
+                .flat_map(|group| group.children.iter().map(move |node| (group, node)))
+                .filter_map(|(group, node)| Some((group, node, self.paths.get(&node.id)?)))
+                .filter(|(_, _, top)| path.starts_with(top))
+                .max_by_key(|(_, _, top)| top.components().count())?;
+            route.extend([group.id.clone(), node.id.clone()]);
+            top
+        };
+        let mut below: Vec<_> = path
+            .strip_prefix(top)
+            .ok()?
+            .ancestors()
+            .filter(|part| !part.as_os_str().is_empty())
+            .filter_map(|part| Some(id(top.join(part).strip_prefix(root).ok()?)))
+            .collect();
+        below.reverse();
+        route.extend(below);
+        Some(route)
+    }
+
+    /// The first folder among `rows` whose own rows were not read yet.
+    pub(super) fn unread(&self, rows: Vec<String>) -> Option<String> {
+        rows.into_iter()
+            .find(|id| self.paths.contains_key(id) && !self.loaded.contains(id))
+    }
+
     /// A rename must leave every configured file root pointing to an existing entry.
     /// Check the row ID as well as its target so a selected symlink root cannot
     /// turn into a rename of the regular file it points to.
@@ -350,29 +387,36 @@ impl Navigation {
     }
 }
 impl ProjectWorkspace {
-    /// Starts at most one read per directory and routes its result to its owning project.
-    pub(super) fn expand(&self, id: &str, cx: &mut CommandContext<'_>) {
-        let (project_id, root, path, epoch) = {
+    /// Reads the rows of folder `id` in an open project on a worker. Returns
+    /// whether it started, which it does at most once per folder, or why the
+    /// project can read no more folders now.
+    pub(super) fn read_folder(
+        &self,
+        project_id: u64,
+        id: &str,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<bool, &'static str> {
+        let (root, path, epoch) = {
             let mut state = self.state.borrow_mut();
-            let session = &mut state.active;
+            let Some(session) = state.session_mut(project_id) else {
+                return Ok(false);
+            };
             if session.navigation.pending.len() >= 4 || session.navigation.paths.len() >= 20_000 {
-                cx.shell.set_status(
+                return Err(
                     "Project navigation limit reached; finish pending reads or reopen the project",
                 );
-                return;
             }
             if session.navigation.loaded.contains(id)
                 || !session.navigation.pending.insert(id.into())
             {
-                return;
+                return Ok(false);
             }
             let Some(path) = session.navigation.paths.get(id).cloned() else {
                 session.navigation.pending.remove(id);
-                return;
+                return Ok(false);
             };
             session.navigation.revision += 1;
             (
-                session.id,
                 session.current.as_ref().unwrap().project.root.clone(),
                 path,
                 session.navigation.epoch,
@@ -390,13 +434,8 @@ impl ProjectWorkspace {
                         return;
                     };
                     let mut state = workspace.state.borrow_mut();
-                    let session = if state.active.id == project_id {
-                        &mut state.active
-                    } else {
-                        let Some(session) = state.others.get_mut(&project_id) else {
-                            return;
-                        };
-                        session
+                    let Some(session) = state.session_mut(project_id) else {
+                        return;
                     };
                     if session.navigation.epoch == epoch {
                         session.navigation.pending.remove(&id);
@@ -408,14 +447,12 @@ impl ProjectWorkspace {
                 }));
             });
         if let Err(error) = spawned {
-            self.state
-                .borrow_mut()
-                .active
-                .navigation
-                .pending
-                .remove(&failed_id);
+            if let Some(session) = self.state.borrow_mut().session_mut(project_id) {
+                session.navigation.pending.remove(&failed_id);
+            }
             cx.shell.set_status(error.to_string());
         }
+        Ok(true)
     }
 }
 

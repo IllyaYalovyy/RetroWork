@@ -39,6 +39,8 @@ const MAX_MODULES: usize = 1024;
 const MAX_DEPTH: usize = 6;
 const MAX_BUSY_TARGETS: usize = 8;
 const RETRY: Duration = Duration::from_millis(500);
+/// How long the source must stay unchanged before its modules are read again.
+const SETTLE: Duration = Duration::from_millis(500);
 
 type Key = (PathBuf, SourceTreeTarget);
 type Response = Rc<RefCell<Option<Result<Value, RequestError>>>>;
@@ -61,6 +63,8 @@ struct Entry {
     scoped_root: bool,
     retry: Option<Instant>,
     tree: Rc<TargetSourceTree>,
+    /// Whether the tree holds modules that were read, not a message.
+    read_modules: bool,
 }
 
 impl Entry {
@@ -95,6 +99,7 @@ impl Entry {
             scoped_root,
             retry: None,
             tree,
+            read_modules: false,
         };
         if let Some(page) = entry
             .current_page
@@ -102,6 +107,30 @@ impl Entry {
             .filter(|_| entry.analysis.is_some())
         {
             entry.start(page);
+        }
+        entry
+    }
+
+    /// Replaces this entry after its analysis changed, as it does with each
+    /// edit. Modules that were read stay until typing pauses and they are read
+    /// again, unless analysis failed.
+    fn reread(
+        &self,
+        analysis: Result<WorkspaceAnalysis, RequestError>,
+        target: &SourceTreeTarget,
+        resume: VecDeque<Page>,
+    ) -> Self {
+        let keeps_modules =
+            self.read_modules && matches!(analysis, Ok(_) | Err(RequestError::Loading(_)));
+        let mut entry = Self::new(analysis, target, resume);
+        if keeps_modules {
+            entry.tree = Rc::clone(&self.tree);
+            entry.page = Rc::clone(&self.page);
+            entry.read_modules = true;
+            if entry.job.take().is_some() {
+                entry.next = None;
+                entry.retry = Some(Instant::now() + SETTLE);
+            }
         }
         entry
     }
@@ -141,10 +170,12 @@ impl Entry {
     fn fail(&mut self, failure: Failure) {
         self.job = None;
         self.next = None;
-        self.tree = message(format!("Analysis unavailable: {}", failure.reason));
         if failure.retry && self.retries_left > 0 {
             self.retries_left -= 1;
             self.retry = Some(Instant::now() + RETRY);
+        } else {
+            self.tree = message(format!("Analysis unavailable: {}", failure.reason));
+            self.read_modules = false;
         }
     }
 
@@ -232,6 +263,7 @@ impl Entry {
                 self.advance(modules, shell, root, target, reading);
             } else {
                 self.tree = Rc::new(job.finish(links, continuation));
+                self.read_modules = true;
                 self.job = None;
             }
             return;
@@ -289,10 +321,13 @@ impl Entry {
     }
 }
 
-/// A diagnostic ownership result belongs to one Cargo configuration and source revision.
+/// The targets that own source files of one workspace. After an edit the last
+/// answer stays in use until typing pauses and the next one arrives.
 struct DiagnosticOwners {
     query: Query,
     paths: Vec<PathBuf>,
+    /// When to ask for the current revision and paths, unless that was done.
+    due: Option<Instant>,
     pending: Option<Pending<Owners>>,
     targets: BTreeMap<SourceTreeTarget, Rc<[PathBuf]>>,
 }
@@ -310,58 +345,73 @@ struct Modules {
 
 impl Modules {
     fn update_diagnostic_owners(&self, shell: &Shell) {
-        let paths = self.projects.source_diagnostic_paths("cargo", shell);
+        let mut paths = self.projects.source_diagnostic_paths("cargo", shell);
+        paths.retain(|_, files| {
+            files.retain(|file| file.extension().is_some_and(|extension| extension == "rs"));
+            !files.is_empty()
+        });
         let mut owners = self.owners.borrow_mut();
         owners.retain(|root, _| paths.contains_key(root));
+        let now = Instant::now();
         for (root, paths) in paths {
             let Ok(revision) = self.servers.running_workspace_analysis(SERVER, &root) else {
                 owners.remove(&root);
                 continue;
             };
             let configuration = self.projects.build_configuration_for_root(&root);
-            if let Some(entry) = owners.get_mut(&root)
-                && entry.query.revision == revision
-                && entry.query.configuration == configuration
-                && entry.paths == paths
-            {
-                if let Some(result) = entry
-                    .pending
-                    .as_ref()
-                    .and_then(|reply| reply.lock().unwrap().take())
-                {
-                    entry.pending = None;
-                    if let Ok(targets) = result {
-                        entry.targets = targets
-                            .into_iter()
-                            .map(|(target, paths)| (target, paths.into()))
-                            .collect();
-                    }
-                }
-                continue;
-            }
-            // Drop stale replies before replacing the request. The worker skips
-            // queued queries whose receiver is gone.
-            owners.remove(&root);
-            let query = Query {
-                root: root.clone(),
-                revision,
-                configuration,
-            };
-            let files = paths.clone();
-            if let Ok(pending) =
-                self.queries
-                    .borrow_mut()
-                    .submit(query.clone(), shell, move |analysis| analysis.owners(files))
-            {
-                owners.insert(
-                    root,
-                    DiagnosticOwners {
-                        query,
-                        paths,
-                        pending: Some(pending),
-                        targets: BTreeMap::new(),
+            owners.retain(|known, entry| {
+                *known != root || entry.query.configuration == configuration
+            });
+            let entry = owners
+                .entry(root.clone())
+                .or_insert_with(|| DiagnosticOwners {
+                    query: Query {
+                        root,
+                        revision,
+                        configuration,
                     },
-                );
+                    paths: Vec::new(),
+                    due: None,
+                    pending: None,
+                    targets: BTreeMap::new(),
+                });
+            // Dropping a stale reply makes the worker skip its queued query.
+            if entry.query.revision != revision {
+                entry.query.revision = revision;
+                entry.paths = paths;
+                entry.pending = None;
+                entry.due = Some(now + SETTLE);
+            } else if entry.paths != paths {
+                entry.paths = paths;
+                entry.pending = None;
+                entry.due = entry.due.or(Some(now));
+            }
+            if let Some(result) = entry
+                .pending
+                .as_ref()
+                .and_then(|reply| reply.lock().unwrap().take())
+            {
+                entry.pending = None;
+                if let Ok(targets) = result {
+                    entry.targets = targets
+                        .into_iter()
+                        .map(|(target, paths)| (target, paths.into()))
+                        .collect();
+                }
+            }
+            if entry.due.is_some_and(|due| due <= now) {
+                let files = entry.paths.clone();
+                let submitted =
+                    self.queries
+                        .borrow_mut()
+                        .submit(entry.query.clone(), shell, move |analysis| {
+                            analysis.owners(files)
+                        });
+                entry.due = submitted.is_err().then(|| now + RETRY);
+                entry.pending = submitted.ok();
+            }
+            if let Some(due) = entry.due {
+                self.servers.wake_workspace_at(revision, due);
             }
         }
     }
@@ -382,6 +432,8 @@ impl ModuleResource for Modules {
 impl DocumentObserver for Modules {
     fn documents_changed(&self, shell: &Shell) {
         self.update_diagnostic_owners(shell);
+        // The owner of the active file decides which target opens below.
+        self.projects.source_trees_changed(shell);
         let targets = self.projects.expanded_source_trees("cargo");
         let mut entries = self.entries.borrow_mut();
         entries.retain(|key, entry| {
@@ -418,7 +470,11 @@ impl DocumentObserver for Modules {
                     .chain(&entry.restoring)
                     .cloned()
                     .collect();
-                *entry = Entry::new(analysis, &target, resume);
+                *entry = if entry.configuration == configuration {
+                    entry.reread(analysis, &target, resume)
+                } else {
+                    Entry::new(analysis, &target, resume)
+                };
                 entry.configuration = configuration;
             } else {
                 let selected = entry.page.take();
@@ -444,6 +500,8 @@ impl DocumentObserver for Modules {
                 self.servers.wake_workspace_at(analysis, when);
             }
         }
+        drop(entries);
+        self.projects.source_trees_changed(shell);
     }
 }
 
@@ -661,6 +719,8 @@ struct Node {
     depth: usize,
     children: Vec<usize>,
     definition: Option<(Uri, Position)>,
+    /// The file of an inactive module, which opens at its declaration.
+    inactive_file: Option<PathBuf>,
     context_error: Option<String>,
     scoped: bool,
 }
@@ -779,6 +839,13 @@ impl Job {
         answer: Result<queries::Answer, String>,
     ) -> Result<(), Failure> {
         let File { mut page, parent } = file;
+        if let (Some(parent), Ok(answer)) = (parent, &answer)
+            && answer.inactive_file.is_some()
+        {
+            self.nodes[parent]
+                .inactive_file
+                .clone_from(&answer.inactive_file);
+        }
         let fallback = parent.and_then(|parent| self.inactive_fallback.remove(&parent));
         if let Some((fallback_page, symbols)) = fallback
             && answer
@@ -837,6 +904,9 @@ impl Job {
                 inactive,
                 depth,
                 children: Vec::new(),
+                inactive_file: destination
+                    .filter(|_| inactive)
+                    .and_then(|location| path_of(&location.uri)),
                 definition: if inactive { None } else { definition },
                 context_error: None,
                 scoped: true,
@@ -910,6 +980,7 @@ impl Job {
                 depth,
                 children: Vec::new(),
                 definition: None,
+                inactive_file: None,
                 context_error: None,
                 scoped: false,
             });
@@ -1028,10 +1099,13 @@ impl Job {
                 let occurrence = names.entry(&node.name).or_insert(0);
                 *occurrence += 1;
                 let id = format!("{prefix}/{}:{}", node.name, occurrence);
-                let paths = std::iter::once(&node.declaration)
+                let paths: Vec<_> = std::iter::once(&node.declaration)
                     .chain(node.definition.iter().map(|(uri, _)| uri))
                     .filter_map(path_of)
                     .collect();
+                if let Some(body) = node.inactive_file.as_ref().or(paths.last()) {
+                    tree.sources.insert(id.clone(), body.clone());
+                }
                 tree.files.insert(id.clone(), paths);
                 if let Some(declaration) = links.source(node, &node.declaration, node.position) {
                     let implementation = node

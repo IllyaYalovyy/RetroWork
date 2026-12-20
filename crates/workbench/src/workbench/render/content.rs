@@ -186,7 +186,7 @@ impl Workbench {
     ) -> AnyElement {
         let input = self.render_view_input(&prefix, &target, model.input.as_ref(), window, cx);
         let nodes = model.visible();
-        let scroll = self.follow_caret(&prefix, &model, &nodes);
+        let scroll = self.follow_editor(&prefix, &model, &nodes, window, cx);
         if nodes.is_empty() {
             return div()
                 .size_full()
@@ -575,29 +575,52 @@ impl Workbench {
     }
 
     /// The scroll position of a tree that shows `nodes`. In a tree that follows
-    /// the caret, a move of either the caret or the selection brings the
-    /// selected node into view. Having no selected node is a place to move from.
-    fn follow_caret(
+    /// the editor, a change of the selection or of what it follows brings the
+    /// selected node into view, and so does showing the tree again after other
+    /// views. Having no selected node is a place to move from. A node in view
+    /// stays there when rows above it come and go.
+    fn follow_editor(
         &mut self,
         prefix: &str,
         model: &TreeModel,
         nodes: &[(usize, &TreeNode)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> ScrollHandle {
+        let frame = self.frame.borrow().frame;
         let state = self.scroll(prefix);
-        let followed = model.caret.map(|caret| (model.selected.clone(), caret));
+        if state.drawn.replace(frame) != Some(frame - 1) {
+            (state.followed, state.clicked) = (None, None);
+            // A scroll uses the area measured in the frame before it.
+            if model.follows.is_some() {
+                let workbench = cx.weak_entity();
+                window.defer(cx, move |_, cx| {
+                    let _ = workbench.update(cx, |_, cx| cx.notify());
+                });
+            }
+            return state.handle.clone();
+        }
+        let followed = (model.follows).map(|follows| (model.selected.clone(), follows));
+        let selected = followed
+            .as_ref()
+            .and_then(|(selected, _)| selected.as_ref());
+        let row = selected.and_then(|id| nodes.iter().position(|(_, node)| &node.id == id));
+        let was_shown = state.row.is_some_and(|row| state.shows(row));
         if state.followed != followed {
             let clicked = state.clicked.take();
-            if let Some((Some(selected), _)) = &followed
-                && let Some(row) = nodes.iter().position(|(_, node)| &node.id == selected)
+            if let Some(row) = row
                 // Moving a row the user just clicked would put another row
                 // under the second click of a double click. The click may be
                 // an old one that left the caret in place, so look again.
-                && !(clicked.as_ref() == Some(selected) && state.shows(row))
+                && !(clicked.as_ref() == selected && state.shows(row))
             {
                 state.handle.scroll_to_item(row);
             }
             state.followed = followed;
+        } else if let Some(row) = row.filter(|row| was_shown && state.row != Some(*row)) {
+            state.handle.scroll_to_item(row);
         }
+        state.row = row;
         state.handle.clone()
     }
 

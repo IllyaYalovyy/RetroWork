@@ -360,6 +360,20 @@ symbol in view after each jump, and again after scrolling Outline away and
 moving the caret off the symbol and back with Up and Down. Headless tests cover both renderers of a table
 in a dock dragged narrow and wide, and a tree that follows a caret.
 
+The native `follow-active-file` scenario opens two packages whose files have
+the same names, each in its own Git repository. With closed module trees it
+opens files by keyboard, one of them a module that the configuration turns off,
+switches tabs quickly, follows a definition, goes Back and Forward and opens a
+problem. It scrolls the file out of a low Files and Projects pane and returns
+to each. It cancels and then applies the code action that creates a module,
+applies one that creates nothing, and undoes a creation that changed on disk,
+each after closing the library in the tree. Each time exactly one row may be
+selected, in full view, or none for a clean file in Changes. It expects the
+caret's symbol in Outline, the current file in Files and Changes when they are
+chosen, typing to reach the editor without a click in it, and the run target to
+stay. A dropped click on the other project's tab, and one that lands on the tab
+of the same name beside it, must each fail it.
+
 The native `session-restore-across-restart` scenario starts the demo three
 times over one state directory. The first instance opens a Cargo project and
 two plain projects with Ctrl+O and the system picker, opens three files from

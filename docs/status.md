@@ -190,6 +190,12 @@ closed may require a new measurement.
   alone. View > Right Pane and the command palette show one view of the bottom
   dock in the right dock, or none; the one that was there returns to its place
   among the bottom tabs.
+- Projects, Files and Changes always follow the active file: the view in front
+  opens the branches above its row, selects it and scrolls to it. A view
+  without a row for the file selects nothing. The highlight never changes the
+  active project, the build scope or the worktree that Commit uses. Modules
+  beyond a page limit of the module tree and files reached through symbolic
+  links are not found in Projects.
 - A table too narrow for its columns, such as Problems or Navigation in the
   right dock, stacks the cells of each row: the message or location on top, the
   rest below, and all of them in the row's tooltip.
@@ -773,8 +779,8 @@ snapshots and traces and drops the opening shortcut in its negative control.
   test target, its program or test arguments, a working directory, its
   environment and optionally a pinned build configuration. Run launches the
   active one; a test target runs as Test, into Test Results. Without one,
-  "Selected target" runs the target selected in Projects as before. Build
-  and Test always use the selected scope with the active build configuration.
+  "Selected target" runs the target last clicked in Projects, which the
+  selector names. Build and Test always use the selected scope with the active build configuration.
 - **Cargo options.** Debug passes `--profile=dev` (Cargo would otherwise
   test with its `test` profile), Release `--release`, a custom profile
   `--profile=NAME`. Extra Cargo arguments that set what a setting or the

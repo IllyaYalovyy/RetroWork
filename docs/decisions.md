@@ -812,11 +812,17 @@ process-group cleanup. This change adds no dependencies or tools.
   tooltip. Scrolling sideways would hide the message of a problem or the place
   of a result behind a gesture on every row. The component library's table
   draws the same rows as one column, which keeps its keyboard control.
-- **Outline follows the caret.** A tree model can carry the caret that its
-  selected node follows. The workbench then scrolls the node into view when
-  either changes. It remembers a caret without a node too, so coming back to
-  the same place counts as a change. Other trees keep their position, because their selection also
-  changes by background work while the user reads elsewhere in them.
+- **Outline and the navigation trees follow the editor.** A tree model can say
+  what its selected node follows: the caret, or the active document. The
+  workbench then scrolls the node into view when either changes, and when the
+  tree is drawn again after a frame without it. It remembers a place without a
+  node too, so coming back to the same place counts as a change. Other trees
+  keep their position, because their selection also changes by background work
+  while the user reads elsewhere in them.
+- **Following does not select.** The followed row is a highlight beside the
+  user's selection. Selecting it would retarget Build, Run and Commit whenever
+  a definition in another package is opened. Since the highlighted row can
+  differ from the target, the *Run Configuration* selector names the target.
 - **Module versions are contracts.** A module states its version itself instead
   of taking it from the application, since `^0.1` in an installed package stops
   matching when the application goes to 0.2. It changes when something the

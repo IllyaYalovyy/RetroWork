@@ -23,6 +23,7 @@ mod definition;
 mod dependencies;
 mod dependency_changes;
 mod everyday;
+mod follow;
 mod git;
 mod git_sync;
 mod panes;
@@ -53,6 +54,11 @@ pub use everyday::{
     EVERYDAY_MODULE, apply_everyday_rename, build_and_debug_everyday, everyday_analyzer_issue,
     expect_everyday_analyzer_ready, expect_everyday_rename_unapplied, open_everyday_main,
     prepare_everyday_rename, recover_everyday_analyzer, recover_everyday_manifest, search_everyday,
+};
+use follow::follow_active_file;
+pub use follow::{
+    DROPPED_FOLLOWED_TAB, FOLLOW_FILE, MISAIMED_FOLLOWED_TAB, prepare_followed_tabs, seed_follow,
+    switch_followed_tab,
 };
 pub use git::{
     DROPPED_GIT_CHANGES, DROPPED_GIT_COMMIT, DROPPED_GIT_REVIEW, GIT_REVIEW, click_git_commit,
@@ -364,6 +370,12 @@ pub const SCENARIOS: &[Scenario] = &[
         proves: "navigation tabs switch above a visible Outline; the divider between them resizes both; View > Outline hides and shows only Outline; View > Right Pane and the command palette put one bottom pane at a time in a resizable right dock and return it to its place; Reset Layout restores every pane and the tabs of a fresh launch",
         run: side_panes,
         native_only: false,
+    },
+    Scenario {
+        name: FOLLOW_FILE,
+        proves: "opening files, quick tab changes, a definition, Back, Forward, a problem and a module-creating quick fix reveal the active file in Projects, between two projects with the same file names and under closed modules; Files and Changes show it when chosen, a clean file selects nothing in Changes, Outline follows the caret, typing reaches the editor and the run target stays",
+        run: follow_active_file,
+        native_only: true,
     },
     Scenario {
         name: "process-plugin-action",
@@ -2042,7 +2054,13 @@ fn expect_files_first_diagnostic(ui: &mut Ui<'_>) -> Outcome {
     expect_error_badge(ui, &file)?;
     ui.checkpoint("files-first-diagnostic")?;
 
+    // Projects opens the crate to show the active file. Closing it leaves the
+    // crate's own badge.
     prepare_module_tree(ui)?;
+    let module = project_node(&format!("{LIB_MODULES}/mod/renamed:1"));
+    ui.expect_selected(&module, true)?;
+    expect_error_badge(ui, &module)?;
+    ui.click(&format!("{}.disclosure", project_node(MODULE_LIB)))?;
     ui.expect_text(&project_node(MODULE_LIB), "collapsed")?;
     ui.expect_text(&project_node(MODULE_BIN), "collapsed")?;
     expect_crate_diagnostic(ui)?;
@@ -2093,8 +2111,8 @@ fn expect_module_diagnostic(ui: &mut Ui<'_>, module: &str) -> Outcome {
     ui.expect_text("doc.save-state", "Modified")?;
     ui.checkpoint("files-diagnostic")?;
     remove_missing_module(ui)?;
-    prepare_module_tree(ui)?;
-    expand_module_tree(ui)
+    ui.click(PROJECTS_TAB)?;
+    ui.expect_selected(module, true)
 }
 
 fn expect_error_badge(ui: &mut Ui<'_>, id: &str) -> Outcome {
@@ -3771,6 +3789,17 @@ pub fn file_node(path: &str) -> String {
 /// Opens Files and discloses the path's directory ancestors as needed.
 fn browse_files(ui: &mut Ui<'_>, directory: &str) -> Outcome {
     ui.click(FILES_TAB)?;
+    // Files opens the folders of the active source by itself. A click on one
+    // of them before that would close it.
+    ui.wait_for("Files to show the active source", |snapshot| {
+        let selected = |prefix| {
+            snapshot
+                .with_prefix(prefix)
+                .iter()
+                .any(|node| node.selected)
+        };
+        !selected("doc.tab.projects.source:") || selected("view.projects.files.node.")
+    })?;
     let ancestors: Vec<_> = Path::new(directory)
         .ancestors()
         .filter(|path| !path.as_os_str().is_empty() && *path != Path::new("."))
@@ -6567,7 +6596,7 @@ fn cargo_configuration_and_test_results(ui: &mut Ui<'_>) -> Outcome {
 pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     // Every Cargo project starts with Debug; Run runs the selected target.
     ui.expect_text(BUILD_SELECTOR, "Debug")?;
-    ui.expect_text(RUN_SELECTOR, "Selected target")?;
+    ui.expect_text(RUN_SELECTOR, "Selected target: workspace")?;
     ui.checkpoint("configurations")?;
 
     ui.click(PROJECTS_TAB)?;
@@ -6848,7 +6877,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.click("menu.run")?;
     ui.expect_text("menu.run.run-configuration", "Slow greeting")?;
     ui.click("menu.run.run-configuration.selected-target")?;
-    ui.expect_text(RUN_SELECTOR, "Selected target")?;
+    ui.expect_text(RUN_SELECTOR, "Selected target: app")?;
     ui.expect_trace(
         mark,
         &[
@@ -6860,7 +6889,9 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         ],
     )?;
     pick(ui, RUN_SELECTOR, "Slow greeting", "Slow greeting")?;
-    pick(ui, RUN_SELECTOR, "selected-target", "Selected target")?;
+    ui.click(RUN_SELECTOR)?;
+    ui.click(&format!("{RUN_SELECTOR}.selected-target"))?;
+    ui.expect_text(RUN_SELECTOR, "Selected target: app")?;
     pick(ui, BUILD_SELECTOR, "Debug", "Debug")?;
 
     // Stopping a test run keeps finished results and names what is missing.
@@ -7179,7 +7210,7 @@ pub fn edit_workspace_configurations(ui: &mut Ui<'_>) -> Outcome {
         ],
     )?;
     ui.expect_text(BUILD_SELECTOR, "Profiling")?;
-    ui.expect_text(RUN_SELECTOR, "Selected target")
+    ui.expect_text(RUN_SELECTOR, "Selected target: workspace")
 }
 
 /// Keeps an unsaved edit of `main.rs` while switching and editing build

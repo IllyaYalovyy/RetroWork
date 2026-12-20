@@ -136,6 +136,13 @@ pub struct Target {
     pub source: Option<PathBuf>,
 }
 
+impl Target {
+    /// The kind and name that rows and messages show.
+    pub(crate) fn label(&self) -> String {
+        format!("{} {}", self.kind.label(), self.name)
+    }
+}
+
 /// What kind of artifact a target is.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TargetKind {

@@ -1089,6 +1089,46 @@ fn workspace_dependencies_build_scripts_and_target_actions_work_together() {
 }
 
 #[test]
+fn projects_follow_a_dependency_source_to_its_row() {
+    const DEPENDENCY: &str = "p1/package:support/dependencies/0";
+    let (_keep, root) = fixture("dependencies");
+    let mut platform = opened(&root);
+    let shows = |platform: &Platform, row: &str| {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(VIEW_TREE))
+        else {
+            panic!("expected Projects tree");
+        };
+        tree.selected.as_deref() == Some(row)
+            && tree.visible().iter().any(|(_, node)| node.id == row)
+    };
+    let member = root.join("support/src/lib.rs");
+    let dependency = root.join("vendor/src/lib.rs");
+    for (path, row) in [
+        (&dependency, DEPENDENCY),
+        (&member, "p1/target:support:lib:support"),
+        (&dependency, DEPENDENCY),
+    ] {
+        retrowork_editor::open_source_file(platform.shell_mut(), path);
+        platform.flush_requests().unwrap();
+        assert!(shows(&platform, row), "{row}");
+    }
+
+    // A new dependency graph closes the lists. The current file's list opens.
+    let manifest = root.join("Cargo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, contents.replace(", \"nondefault\"", "")).unwrap();
+    let reload = CommandId::literal(retrowork_projects::COMMAND_RELOAD);
+    platform.execute(&reload, None).unwrap();
+    settle(
+        &mut platform,
+        "the package leaves the workspace",
+        Duration::from_secs(60),
+        |p| workspace(p).project().unwrap().units.len() == 2,
+    );
+    assert!(shows(&platform, DEPENDENCY));
+}
+
+#[test]
 fn dependency_commands_require_consent_and_reload_the_edited_manifest() {
     let (_keep, root) = fixture("dependencies");
     let manifest = root.join("app/Cargo.toml");
@@ -2101,7 +2141,7 @@ fn missing_saved_run_target_keeps_other_cargo_configurations() {
             .into_iter()
             .map(|choice| choice.label)
             .collect();
-        assert_eq!(names, ["Selected target", "Stable"]);
+        assert_eq!(names, ["Selected target: workspace", "Stable"]);
     };
 
     fs::write(&config, &with_missing).unwrap();

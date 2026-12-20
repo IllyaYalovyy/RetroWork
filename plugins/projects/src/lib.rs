@@ -43,6 +43,7 @@ mod coverage;
 mod dep_info;
 mod dependencies;
 mod discovery;
+mod follow;
 mod git;
 mod health;
 mod launch_save;
@@ -332,6 +333,7 @@ struct Session {
 /// Open projects and the one pending discovery operation.
 struct State {
     active: Session,
+    follow: follow::Follow,
     last_launch: Option<Rc<actions::LastLaunch>>,
     others: BTreeMap<u64, Session>,
     next_id: u64,
@@ -504,6 +506,7 @@ impl ProjectWorkspace {
             state: RefCell::new(State {
                 last_launch: None,
                 active: Session::default(),
+                follow: follow::Follow::default(),
                 others: BTreeMap::new(),
                 next_id: 0,
                 next_generation: 0,
@@ -806,27 +809,26 @@ impl ProjectWorkspace {
         };
         session.selected = Some(format!("p{}/{local}", session.id));
         session.scope = scope;
+        state.follow.pick();
+        Ok(())
+    }
+
+    /// Selects `node` for the user, who sees it selected until a document
+    /// comes to the front.
+    fn pick(&self, node: &str) -> Result<(), CommandError> {
+        self.select(node)?;
+        self.state.borrow_mut().follow.pick();
         Ok(())
     }
 
     /// Resolves a tree selection once, rejecting stale nodes instead of widening scope.
     fn select(&self, node: &str) -> Result<(), CommandError> {
-        let (project_id, local) = node
-            .split_once('/')
-            .ok_or_else(|| CommandError::failed("invalid project item"))?;
-        let project_id = project_id
-            .strip_prefix('p')
-            .and_then(|id| id.parse().ok())
-            .ok_or_else(|| CommandError::failed("invalid project identity"))?;
+        let (project_id, local) =
+            follow::split_node(node).ok_or_else(|| CommandError::failed("invalid project item"))?;
         let mut state = self.state.borrow_mut();
-        let session = if state.active.id == project_id {
-            &state.active
-        } else {
-            state
-                .others
-                .get(&project_id)
-                .ok_or_else(|| CommandError::failed("project is no longer open"))?
-        };
+        let session = state
+            .session(project_id)
+            .ok_or_else(|| CommandError::failed("project is no longer open"))?;
         let project = &session
             .current
             .as_ref()
@@ -866,60 +868,53 @@ impl ProjectWorkspace {
 }
 
 impl ProjectWorkspace {
-    /// The file that the item selected in Projects opens: a file of the
-    /// active project's folders, or the source of a target.
-    fn selected_source(&self) -> Result<PathBuf, String> {
+    /// The file that the item selected in Projects opens, and its project's root.
+    fn selected_source(&self) -> Result<(PathBuf, PathBuf), String> {
         let state = self.state.borrow();
-        let session = &state.active;
-        let local = (session.selected.as_deref())
-            .and_then(|node| node.split_once('/'))
-            .map(|(_, local)| local)
+        let (session, local) = state
+            .highlighted_item()
             .ok_or("Select a file in Projects")?;
-        let project = &session
+        let root = &session
             .current
             .as_ref()
             .ok_or("No project is open")?
-            .project;
+            .project
+            .root;
+        let file = Self::row_source(session, local).ok_or("The selected item is not a file")?;
+        Ok((file, root.clone()))
+    }
+
+    /// The file that the row `local` opens: a file of the project's folders,
+    /// the source of a dependency or the source of a target.
+    fn row_source(session: &Session, local: &str) -> Option<PathBuf> {
+        let project = &session.current.as_ref()?.project;
         if let Some(path) = packages::dependency(project, local).and_then(|edge| edge.file.clone())
         {
-            return Ok(path);
+            return Some(path);
         }
-        session
-            .navigation
-            .leaf(local)
-            .or_else(|| {
-                project.units.iter().find_map(|unit| {
-                    unit.targets
-                        .iter()
-                        .find(|target| target_node(&unit.id, target) == local)
-                        .and_then(|target| target.source.clone())
-                })
+        session.navigation.leaf(local).or_else(|| {
+            project.units.iter().find_map(|unit| {
+                unit.targets
+                    .iter()
+                    .find(|target| target_node(&unit.id, target) == local)
+                    .and_then(|target| target.source.clone())
             })
-            .ok_or_else(|| "The selected item is not a file".into())
+        })
     }
 
     /// Captures only a file entry from the tree, independent of build targets.
     fn selected_file(&self) -> Result<PathBuf, String> {
         let state = self.state.borrow();
-        let session = &state.active;
-        let local = session
-            .selected
-            .as_deref()
-            .and_then(|node| node.split_once('/'))
-            .map(|(_, local)| local)
-            .ok_or("Select a file")?;
+        let (session, local) = state.highlighted_item().ok_or("Select a file")?;
         session.navigation.rename_leaf(local)
     }
 
     fn selected_files_directory(&self) -> Result<PathBuf, String> {
         let state = self.state.borrow();
-        let session = &state.active;
-        session
-            .selected
-            .as_deref()
-            .and_then(|node| node.split_once('/'))
+        state
+            .highlighted_item()
             .filter(|(_, id)| navigation::is_disk_id(id))
-            .and_then(|(_, id)| {
+            .and_then(|(session, id)| {
                 session
                     .navigation
                     .directory(id)
@@ -951,13 +946,10 @@ impl ProjectWorkspace {
             if source.file_name().is_some_and(|original| original == name) {
                 return Ok(());
             }
-            let (id, old) = {
-                let state = self.state.borrow();
-                (
-                    state.active.id,
-                    state.active.selected.clone().expect("selected file"),
-                )
-            };
+            let old = (self.state.borrow().highlighted())
+                .expect("selected file")
+                .to_owned();
+            let (id, _) = follow::split_node(&old).expect("selected file");
             retrowork_editor::rename_source(
                 &source,
                 name,
@@ -968,10 +960,12 @@ impl ProjectWorkspace {
                 },
                 cx,
             )?;
-            self.state.borrow_mut().active.rename_selection = Some(RenameSelection {
-                old,
-                destination: None,
-            });
+            if let Some(session) = self.state.borrow_mut().session_mut(id) {
+                session.rename_selection = Some(RenameSelection {
+                    old,
+                    destination: None,
+                });
+            }
             return Ok(());
         }
         cx.shell
@@ -985,7 +979,7 @@ impl ProjectWorkspace {
     /// Opens the item selected in Projects in the editor.
     fn open_selected(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let Some(open) = self.selected_source_tree_link(false) {
-            if let Some(selected) = self.state.borrow().active.selected.as_deref() {
+            if let Some(selected) = self.state.borrow().highlighted() {
                 cx.shell
                     .trace_mut()
                     .record("project.source-tree-opened", selected);
@@ -993,10 +987,8 @@ impl ProjectWorkspace {
             open(cx.shell);
             return Ok(());
         }
-        let file = self.selected_source().map_err(CommandError::Failed)?;
-        if let Some(project) = self.project() {
-            cx.shell.use_dependency_workspace(&file, &project.root);
-        }
+        let (file, root) = self.selected_source().map_err(CommandError::Failed)?;
+        cx.shell.use_dependency_workspace(&file, &root);
         retrowork_editor::open_source(cx.shell, &file, TextPoint::default());
         Ok(())
     }

@@ -35,7 +35,7 @@ use retrowork_platform::{
     TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider,
     document_session::{Diagnostic, DocumentSession},
     task::Cancellation,
-    workspace_edit::{DiskCompletion, PreviewDecision, WorkspaceEdit},
+    workspace_edit::{self, DiskCompletion, PreviewDecision, PublishedFiles, WorkspaceEdit},
 };
 use serde_json::Value;
 
@@ -264,6 +264,15 @@ struct Shown {
 struct Preview {
     edit: WorkspaceEdit,
     applied_summary: String,
+    created: Option<Created>,
+}
+
+/// The only source file that a code action creates. It opens once it is
+/// written, and Undo Language Edit closes it again.
+struct Created {
+    path: PathBuf,
+    /// The document that the action was asked for in.
+    origin: DocumentId,
 }
 
 /// The document revision and server analysis for which a probe is valid.
@@ -390,6 +399,7 @@ impl Assist {
             let result = self.ask(action, spot.clone(), "", cx);
             if result.is_ok() {
                 self.publish_choices(action, &spot, Vec::new(), None, cx.shell);
+                follow_editor(cx.shell);
                 cx.shell.request_focus(FocusTarget::DocumentEditor);
             }
             return result;
@@ -603,6 +613,7 @@ impl Assist {
                 move |result, cx| {
                     this.pending.take();
                     if let Some(choice) = choice {
+                        follow_editor(cx.shell);
                         let shown = result
                             .map_err(|error| error.to_string())
                             .and_then(|answer| answers::retried_code_action(answer.value, &choice))
@@ -922,6 +933,7 @@ impl Assist {
                 preview: Some(Preview {
                     edit,
                     applied_summary,
+                    created: None,
                 }),
                 ..Shown::default()
             });
@@ -931,6 +943,7 @@ impl Assist {
             *self.last_edit.borrow_mut() = Some(Preview {
                 edit,
                 applied_summary: applied_summary.clone(),
+                created: None,
             });
         }
         Ok(Shown {
@@ -944,6 +957,7 @@ impl Assist {
         let Some(mut preview) = self.shown.borrow_mut().preview.take() else {
             return Ok(());
         };
+        follow_editor(cx.shell);
         if preview.edit.has_disk_changes() {
             return self.start_disk(preview, true, cx);
         }
@@ -962,6 +976,10 @@ impl Assist {
             .borrow_mut()
             .summary
             .clone_from(&preview.applied_summary);
+        if let Some(created) = &preview.created {
+            // Naming a place gives the editor the keyboard once the file loads.
+            retrowork_editor::open_source(shell, &created.path, TextPoint::default());
+        }
         *self.last_edit.borrow_mut() = Some(preview);
         shell.set_status(&self.shown.borrow().summary);
         shell.request_focus(FocusTarget::DocumentEditor);
@@ -983,12 +1001,7 @@ impl Assist {
                     move |cx, published| {
                         let assist = cx.services.get::<Assist>()?;
                         let mut running = assist.disk_task.borrow_mut();
-                        Some(
-                            running
-                                .as_mut()?
-                                .edit
-                                .commit_buffers(cx.shell, forward, published),
-                        )
+                        Some(commit(running.as_mut()?, forward, published, cx.shell))
                     },
                     move |result, cx| {
                         if let Some(assist) = cx.services.get::<Assist>() {
@@ -1022,6 +1035,7 @@ impl Assist {
         let Some(mut preview) = self.disk_task.take() else {
             return;
         };
+        follow_editor(shell);
         match preview.edit.finish(result, shell) {
             Ok(_) if forward => self.record_applied(preview, shell),
             Ok(changed) => self.record_undone(changed, &preview.applied_summary, shell),
@@ -1058,6 +1072,7 @@ impl Assist {
         if shown.preview.take().is_some() {
             shown.summary = "Language edit cancelled".into();
             shell.set_status(&shown.summary);
+            follow_editor(shell);
             shell.request_focus(FocusTarget::DocumentEditor);
         }
     }
@@ -1089,6 +1104,7 @@ impl Assist {
         let not_applied = |reason: &dyn std::fmt::Display| {
             CommandError::failed(format!("`{}` was not applied: {reason}", choice.label))
         };
+        follow_editor(cx.shell);
         if cx.shell.active_document().map(|document| document.id) != Some(asked.spot.document) {
             return Err(not_applied(&format!(
                 "it was offered for {}; ask again in this document",
@@ -1138,9 +1154,15 @@ impl Assist {
         } else {
             format!("Applied `{}` in {}", choice.label, files_text(plan.len()))
         };
-        let shown = self
+        let mut shown = self
             .offer(plan, summary, asked.action == Action::CodeActions, cx.shell)
             .map_err(|e| not_applied(&e))?;
+        if let Some(preview) = &mut shown.preview {
+            preview.created = self.created_source(&choice.files).map(|path| Created {
+                path,
+                origin: asked.spot.document,
+            });
+        }
         cx.shell.set_status(&shown.summary);
         if shown.preview.is_some() {
             self.show(shown, cx.shell);
@@ -1148,6 +1170,21 @@ impl Assist {
             cx.shell.request_focus(FocusTarget::DocumentEditor);
         }
         Ok(())
+    }
+
+    /// The source file that `files` create, unless another file is new too.
+    fn created_source(&self, files: &[Operation]) -> Option<PathBuf> {
+        let mut new = files
+            .iter()
+            .filter(|operation| matches!(operation, Operation::Create(_) | Operation::Rename(..)));
+        match (new.next(), new.next()) {
+            (Some(Operation::Create(path)), None)
+                if self.servers.handles_extension(path).is_some() =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        }
     }
 
     /// Asks the server to rename the symbol where Rename Symbol was run.
@@ -1185,6 +1222,7 @@ impl Assist {
         let Some(mut applied) = applied else {
             return Err(CommandError::failed("No language edit to undo"));
         };
+        follow_editor(cx.shell);
         if applied.edit.has_disk_changes() {
             return self.start_disk(applied, false, cx);
         }
@@ -1300,6 +1338,33 @@ impl ModuleResource for Assist {
     fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
         self.shutdown();
         self.worker.take().map(Into::into)
+    }
+}
+
+/// Commits the open documents of `running`. Where that closes the current
+/// document, the one that the edit was asked for in comes to the front.
+fn commit(
+    running: &mut Preview,
+    forward: bool,
+    published: &PublishedFiles,
+    shell: &mut Shell,
+) -> Result<(), workspace_edit::EditError> {
+    let current = shell.active_document().map(|document| document.id);
+    let result = running.edit.commit_buffers(shell, forward, published);
+    if let Some(Created { origin, .. }) = &running.created
+        && current.is_some_and(|id| shell.document(id).is_none())
+    {
+        shell.activate_open_document(*origin);
+        shell.request_focus(FocusTarget::DocumentEditor);
+    }
+    result
+}
+
+/// Makes the navigation views follow the current editor again. Whatever comes
+/// of a language edit, a row that the user clicked before it no longer stays.
+fn follow_editor(shell: &mut Shell) {
+    if let Some(current) = shell.active_document().map(|document| document.id) {
+        shell.activate_open_document(current);
     }
 }
 

@@ -1,6 +1,8 @@
 //! Project tree rows for workspace packages, build targets and dependencies.
 
 use super::*;
+use std::collections::VecDeque;
+
 use crate::model::{PackageDependency, WorkspaceDetails};
 
 const MAX_DEPENDENCY_DEPTH: usize = 32;
@@ -29,7 +31,7 @@ pub(super) fn units(
                     status: None,
                     kind: Some(RowKind::Target),
                     id: target_node(&unit.id, target),
-                    label: format!("{} {}", target.kind.label(), target.name),
+                    label: target.label(),
                     is_folder: false,
                     expanded: false,
                     children: vec![],
@@ -55,7 +57,7 @@ pub(super) fn units(
                         rows.append(&mut group);
                     } else {
                         rows.push(folder(
-                            format!("package:{}/{}", unit.id, kind.label()),
+                            group_id(&unit.id, kind),
                             group_name(kind).into(),
                             true,
                             group,
@@ -97,6 +99,11 @@ pub(super) fn units(
             row
         })
         .collect()
+}
+
+/// The row that groups a unit's targets of one kind, when it has several.
+pub(super) fn group_id(unit: &str, kind: &TargetKind) -> String {
+    format!("package:{unit}/{}", kind.label())
 }
 
 fn group_name(kind: &TargetKind) -> &str {
@@ -256,6 +263,39 @@ impl Page {
         })
     }
 
+    /// The page that lists the dependency row `id` once the rows above it are
+    /// open. Keeps the page `shown` if it does. None is needed for a row among
+    /// the workspace packages.
+    pub(super) fn listing(shown: Option<Self>, id: &str) -> Option<Self> {
+        let (unit, route) = id.split_once("/dependencies/")?;
+        let mut branch = format!("{unit}/dependencies");
+        let mut page = shown.filter(|page| {
+            id.strip_prefix(&page.branch)
+                .is_some_and(|below| below.starts_with('/'))
+        });
+        for index in route.split('/').map_while(|index| index.parse().ok()) {
+            let listed = match &page {
+                // The page replaces the lists above its own.
+                Some(page) if branch.len() < page.branch.len() => true,
+                Some(page) if branch == page.branch => {
+                    if !(page.start..page.start + DEPENDENCIES_PER_PAGE).contains(&index) {
+                        return Self::listing(None, id);
+                    }
+                    true
+                }
+                _ => index < DEPENDENCIES_PER_PAGE,
+            };
+            if !listed {
+                page = Some(Self {
+                    branch: branch.clone(),
+                    start: index - index % DEPENDENCIES_PER_PAGE,
+                });
+            }
+            branch.push_str(&format!("/{index}"));
+        }
+        page
+    }
+
     /// Renders a bounded list independently of other expanded packages.
     pub(super) fn rows(
         &self,
@@ -299,6 +339,33 @@ pub(super) fn dependency<'a>(project: &'a Project, id: &str) -> Option<&'a Packa
         match parts.peek() {
             None | Some(&"source") => return Some(edge),
             _ => edges = workspace.graph.get(edge.package.as_ref()?)?,
+        }
+    }
+    None
+}
+
+/// The row of the dependency whose main source is `file`, in the nearest list
+/// to a workspace package.
+pub(super) fn dependency_row(project: &Project, file: &Path) -> Option<String> {
+    let workspace = project.workspace.as_ref()?;
+    let mut lists: VecDeque<_> = (project.units.iter())
+        .filter_map(|unit| {
+            let edges = workspace.members.get(&unit.id)?;
+            Some((format!("package:{}/dependencies", unit.id), edges))
+        })
+        .collect();
+    let mut listed = BTreeSet::new();
+    while let Some((branch, edges)) = lists.pop_front() {
+        for (index, edge) in edges.iter().enumerate() {
+            if (edge.file.as_ref()).is_some_and(|source| source.as_os_str() == file.as_os_str()) {
+                return Some(format!("{branch}/{index}"));
+            }
+            if let Some(package) = &edge.package
+                && let Some(edges) = workspace.graph.get(package)
+                && listed.insert(package)
+            {
+                lists.push_back((format!("{branch}/{index}"), edges));
+            }
         }
     }
     None
@@ -354,6 +421,64 @@ mod tests {
             next.iter()
                 .any(|row| row.label.starts_with("dependency-0 "))
         );
+    }
+
+    #[test]
+    fn the_page_that_lists_a_dependency_is_found_from_its_source() {
+        let source = |index| PathBuf::from(format!("/cache/{index}/lib.rs"));
+        let with_source = |index| PackageDependency {
+            file: Some(source(index)),
+            ..edge(index)
+        };
+        let workspace = WorkspaceDetails {
+            members: [("app".into(), (0..40).map(with_source).collect())].into(),
+            graph: [
+                (edge(2).name, vec![with_source(50)]),
+                (edge(35).name, (60..100).map(with_source).collect()),
+            ]
+            .into(),
+            ..WorkspaceDetails::default()
+        };
+        let mut project = project(workspace);
+        project.units.push(Unit {
+            id: "app".into(),
+            name: "app".into(),
+            version: None,
+            manifest: "/workspace/Cargo.toml".into(),
+            targets: Vec::new(),
+            features: Vec::new(),
+        });
+        for (index, row, page) in [
+            (3, "3", None),
+            (50, "2/0", None),
+            (36, "36", Some(("", 32))),
+            (61, "35/1", Some(("", 32))),
+            (95, "35/35", Some(("/35", 32))),
+        ] {
+            let id = dependency_row(&project, &source(index)).unwrap();
+            assert_eq!(id, format!("{BRANCH}/{row}"));
+            let listing = Page::listing(None, &id);
+            assert_eq!(
+                listing
+                    .as_ref()
+                    .map(|page| (page.branch.clone(), page.start)),
+                page.map(|(list, start)| (format!("{BRANCH}{list}"), start))
+            );
+            let Some(page) = listing else { continue };
+            let open = id.match_indices('/').map(|(end, _)| id[..end].to_owned());
+            let rows = page.rows(&project, &open.collect()).unwrap();
+            let listed = |rows: &[TreeNode]| rows.iter().any(|row| row.id == id);
+            assert!(listed(&rows) || rows.iter().any(|row| listed(&row.children)));
+        }
+        assert_eq!(dependency_row(&project, &source(200)), None);
+
+        // The user's page stays while it lists the row.
+        let shown = || Page::from_node(&project, &format!("{BRANCH}/page:7"));
+        let start = |row: &str| Page::listing(shown(), &format!("{BRANCH}/{row}")).map(|p| p.start);
+        assert_eq!(start("38"), Some(7));
+        assert_eq!(start("35/1"), Some(7));
+        assert_eq!(start("3"), None);
+        assert_eq!(start("39/35"), Some(32));
     }
 
     #[test]

@@ -98,12 +98,8 @@ pub(super) fn badge(row: &mut TreeNode, severity: Option<Severity>) {
 
 fn qualify(node: &mut TreeNode, session: &Session) {
     node.kind.get_or_insert(RowKind::Unknown);
-    let starts_closed = navigation::is_file_id(&node.id)
-        || packages::starts_collapsed(&node.id)
-        || source_trees::is_source_tree(&node.id)
-        || node.kind == Some(RowKind::Target);
     node.expanded = node.is_folder
-        && if starts_closed {
+        && if follow::starts_closed(&node.id) {
             session.collapsed.contains(&node.id)
         } else {
             !session.collapsed.contains(&node.id) && node.expanded
@@ -161,9 +157,12 @@ impl ViewProvider for TreeView {
                     }),
             );
         }
+        let view = if self.files { VIEW_FILES } else { VIEW_TREE };
+        let (selected, follows) = (state.follow).shown(view, state.active.selected.as_deref());
         ViewContent::Tree(TreeModel {
             roots,
-            selected: state.active.selected.clone(),
+            selected,
+            follows,
             empty_hint: state
                 .open_error
                 .clone()
@@ -292,10 +291,13 @@ impl TreeView {
             // Folders toggle on click; they are also what the user selects to
             // build a unit or the whole project.
             ViewEvent::TreeToggle(node) => {
-                self.workspace.select(&node)?;
-                let local = node.split_once('/').unwrap().1.to_owned();
-                if navigation::is_file_id(&local) {
-                    self.workspace.expand(&local, cx);
+                self.workspace.pick(&node)?;
+                let (project, local) = follow::split_node(&node).expect("selected tree item");
+                let local = local.to_owned();
+                if navigation::is_file_id(&local)
+                    && let Err(limit) = self.workspace.read_folder(project, &local, cx)
+                {
+                    cx.shell.set_status(limit);
                 }
                 let mut state = self.workspace.state.borrow_mut();
                 let dependency = packages::starts_collapsed(&local);
@@ -324,20 +326,19 @@ impl TreeView {
             }
             ViewEvent::TreeSelect(node) => {
                 if let Some(project) = git::deleted_project(&node) {
-                    self.workspace.select(&format!("{project}/{PROJECT_NODE}"))
+                    self.workspace.pick(&format!("{project}/{PROJECT_NODE}"))
                 } else {
-                    self.workspace.select(&node)
+                    self.workspace.pick(&node)
                 }
             }
             ViewEvent::TreeActivate(node) => {
                 if let Some(project) = git::deleted_project(&node) {
-                    self.workspace
-                        .select(&format!("{project}/{PROJECT_NODE}"))?;
+                    self.workspace.pick(&format!("{project}/{PROJECT_NODE}"))?;
                     return Err(CommandError::failed(
                         "This deleted file has no working copy to open",
                     ));
                 }
-                self.workspace.select(&node)?;
+                self.workspace.pick(&node)?;
                 let (_, local) = node.split_once('/').expect("selected tree item");
                 if packages::starts_collapsed(local) {
                     let mut state = self.workspace.state.borrow_mut();

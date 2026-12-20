@@ -1732,6 +1732,34 @@ fn rust_analyzer_fills_missing_trait_members_and_match_arms() {
     );
 }
 
+/// Asks for code actions at the cursor until one titled `title`, or starting
+/// with it, is offered, and accepts it.
+fn code_action(platform: &mut Platform, title: &str) -> SourceChoiceEvent {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "no `{title}` action: {:?}",
+            platform.shell().source_choices().map(|list| &list.rows)
+        );
+        platform
+            .execute(&CommandId::literal(COMMAND_CODE_ACTIONS), None)
+            .unwrap();
+        settle(platform, "a code action answer", |platform| {
+            let status = platform.shell().status();
+            !status.contains("reading the workspace") && !status.contains("asking about")
+        });
+        if let Some(list) = platform.shell().source_choices()
+            && let Some(row) = (list.rows.iter()).position(|label| label.starts_with(title))
+        {
+            return SourceChoiceEvent::Accept {
+                presentation: list.presentation,
+                row,
+            };
+        }
+    }
+}
+
 #[test]
 fn rust_analyzer_extracts_an_inline_module_after_confirmation() {
     let workspace = package();
@@ -1750,32 +1778,7 @@ fn rust_analyzer_extracts_an_inline_module_after_confirmation() {
         .session()
         .unwrap()
         .set_cursor(TextPoint::new(1, 6));
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let choice = loop {
-        assert!(
-            Instant::now() < deadline,
-            "no extract module action: {:?}",
-            assistance(&platform)
-        );
-        platform
-            .execute(&CommandId::literal(COMMAND_CODE_ACTIONS), None)
-            .unwrap();
-        settle(&mut platform, "a code action answer", |platform| {
-            let status = platform.shell().status();
-            !status.contains("reading the workspace") && !status.contains("asking about")
-        });
-        if let Some(list) = platform.shell().source_choices()
-            && let Some(row) = list
-                .rows
-                .iter()
-                .position(|label| label == "Extract module to file")
-        {
-            break SourceChoiceEvent::Accept {
-                presentation: list.presentation,
-                row,
-            };
-        }
-    };
+    let choice = code_action(&mut platform, "Extract module to file");
     assistance_event(&mut platform, choice.into()).unwrap();
     let Some(ViewContent::EditPreview(files)) =
         platform.view_content(&ViewId::literal(VIEW_ASSIST))
@@ -5528,6 +5531,8 @@ fn target_badges_follow_module_ownership_through_collapse() {
     };
     let files = ViewId::literal(retrowork_projects::VIEW_FILES);
     let files_target = ViewTarget::View(files.clone());
+    platform.shell_mut().show_view(files.clone());
+    platform.flush_requests().unwrap();
     let implementation = "p1/files/file:src/alternate/implementation.rs";
     for (directory, child) in [
         (".", "p1/files/file:src"),
@@ -5654,6 +5659,151 @@ fn target_badges_follow_module_ownership_through_collapse() {
             row(p, &module).is_some_and(|row| row.status.as_deref() == Some("[error]"))
         });
     }
+}
+
+#[test]
+fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
+    const LIBRARY: &str = "p1/target:module-tree:lib:module_tree";
+    const MODULES: &str = "p1/source-trees/target:module-tree:lib:module_tree/mod";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    copy_module_tree_fixture(&root);
+    fs::create_dir(root.join("src/disabled_file")).unwrap();
+    fs::write(root.join("src/disabled_file/below.rs"), "").unwrap();
+    fs::write(root.join("src/disabled_file.rs"), "pub mod below;\n").unwrap();
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let toggle_library = |platform: &mut Platform| {
+        platform
+            .view_event(
+                &ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_TREE)),
+                ViewEvent::TreeToggle(LIBRARY.into()),
+            )
+            .unwrap();
+    };
+    let tree = |platform: &Platform| {
+        let view = ViewId::literal(retrowork_projects::VIEW_TREE);
+        match platform.view_content(&view) {
+            Some(ViewContent::Tree(tree)) => tree,
+            _ => panic!("expected Projects tree"),
+        }
+    };
+    let shows = |platform: &Platform, row: &str| {
+        let tree = tree(platform);
+        tree.selected.as_deref() == Some(row)
+            && tree.visible().iter().any(|(_, node)| node.id == row)
+    };
+    let nested = format!("{MODULES}/nested:1");
+    let deeper = format!("{nested}/deeper:1");
+
+    let document = open(&mut platform, &root.join("src/nested/deeper.rs"));
+    assert_eq!(tree(&platform).selected, None);
+    settle(&mut platform, "the module's row is revealed", |p| {
+        shows(p, &deeper)
+    });
+
+    // Reading the modules again after an edit does not move the highlight.
+    edit_policy_source(&mut platform, document, "pub mod typed {}\n");
+    settle(&mut platform, "the edited module shows its child", |p| {
+        assert!(shows(p, &deeper));
+        (tree(p).visible().iter()).any(|(_, node)| node.id == deeper && node.is_folder)
+    });
+
+    // The build configuration turns the disabled module and the one below it off.
+    let disabled = format!("{MODULES}/disabled_file:1");
+    for (path, row) in [
+        ("src/main.rs", "p1/target:module-tree:bin:module-tree"),
+        ("src/disabled_file.rs", &disabled),
+        ("src/disabled_file/below.rs", &format!("{disabled}/below:1")),
+        ("src/lib.rs", LIBRARY),
+        ("src/nested/deeper.rs", &deeper),
+    ] {
+        if (tree(&platform).visible().iter()).any(|(_, node)| node.id == LIBRARY && node.expanded) {
+            toggle_library(&mut platform);
+        }
+        open(&mut platform, &root.join(path));
+        settle(&mut platform, "the open file's row is highlighted", |p| {
+            shows(p, row)
+        });
+    }
+    open(&mut platform, &root.join("Cargo.toml"));
+    assert_eq!(tree(&platform).selected, None);
+
+    let parent = open(&mut platform, &root.join("src/nested/mod.rs"));
+    settle(&mut platform, "the parent module is highlighted", |p| {
+        shows(p, &nested)
+    });
+    edit_policy_source(
+        &mut platform,
+        parent,
+        "pub mod deeper;\npub mod fresh;\npub struct Plain;\n",
+    );
+    let created = root.join("src/nested/fresh.rs");
+    let preview = |platform: &mut Platform, (title, line)| {
+        let source = platform.shell().document(parent).unwrap();
+        let session = source.provider.session().unwrap();
+        session.set_cursor(TextPoint::new(line, 12));
+        let choice = code_action(platform, title);
+        assistance_event(platform, choice.into()).unwrap();
+        // The user looks around in the tree before deciding.
+        toggle_library(platform);
+        assert!(!shows(platform, &nested));
+    };
+    let create = ("Create module at", 2);
+
+    // Without a created file to go to, the tree returns to the editor's file.
+    preview(&mut platform, create);
+    assistance_event(&mut platform, PreviewDecision::Cancel.into()).unwrap();
+    settle(&mut platform, "the tree follows after Cancel", |p| {
+        shows(p, &nested)
+    });
+    preview(&mut platform, ("Generate impl for", 3));
+    assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+    settle(&mut platform, "the tree follows after an edit", |p| {
+        shows(p, &nested)
+    });
+    preview(&mut platform, create);
+    fs::write(&created, "").unwrap();
+    assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+    settle(&mut platform, "the tree follows after a failure", |p| {
+        p.shell().status().starts_with("Cannot apply") && shows(p, &nested)
+    });
+    assert_eq!(platform.shell().active_document().unwrap().id, parent);
+    fs::remove_file(&created).unwrap();
+
+    // The quick fix opens the module it creates, under a closed target.
+    preview(&mut platform, create);
+    assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+    settle(&mut platform, "the created module is current", |p| {
+        let active = p.shell().active_document().unwrap();
+        active.backing_file() == Some(created.as_path()) && active.provider.session().is_some()
+    });
+    settle(&mut platform, "the created module is revealed", |p| {
+        shows(p, &format!("{nested}/fresh:1"))
+    });
+    assert_eq!(
+        platform
+            .services()
+            .get::<ProjectWorkspace>()
+            .unwrap()
+            .scope(),
+        Scope::Target {
+            unit: "module-tree".into(),
+            target: "lib:module_tree".into()
+        },
+        "only the click on the target changed what Build applies to"
+    );
+
+    platform
+        .execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)
+        .unwrap();
+    settle(&mut platform, "undo removes the module", |_| {
+        !created.exists()
+    });
+    assert_eq!(platform.shell().active_document().unwrap().id, parent);
+    settle(&mut platform, "the parent is highlighted again", |p| {
+        shows(p, &nested)
+    });
 }
 
 #[test]
@@ -5815,6 +5965,9 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         "the module remains selectable after opening its declaration",
         |p| has(p, &renamed, "renamed"),
     );
+    platform
+        .view_event(&target, ViewEvent::TreeSelect(renamed.clone()))
+        .unwrap();
     platform
         .execute(
             &CommandId::literal(retrowork_projects::COMMAND_OPEN_ITEM),

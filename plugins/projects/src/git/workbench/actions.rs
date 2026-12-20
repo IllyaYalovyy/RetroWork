@@ -313,10 +313,9 @@ impl Git {
     fn action_target(&self, action: Action, shell: &Shell) -> Result<Target, CommandError> {
         self.idle()?;
         let target = if action.file() {
-            self.selection
-                .borrow()
-                .selected
-                .as_deref()
+            let selection = self.selection.borrow();
+            (selection.follow)
+                .highlighted(selection.selected.as_deref())
                 .and_then(|row| self.repositories.borrow().change_target(row))
         } else {
             self.comparison_target(shell)

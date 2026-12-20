@@ -1412,6 +1412,8 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
         Some(ViewContent::Tree(tree)) => tree,
         _ => panic!("expected Files tree"),
     };
+    platform.shell_mut().show_view(ViewId::literal(VIEW_FILES));
+    platform.flush_requests().unwrap();
     platform
         .view_event(
             &view(VIEW_FILES),
@@ -1828,6 +1830,12 @@ fn rename_to_a_matching_display_name_selects_only_the_destination_after_restart(
     reopened
         .view_event(&view(VIEW_TREE), ViewEvent::TreeSelect(raw_id.clone()))
         .unwrap();
+    // Without an open document the tree shows what the user selected.
+    execute(
+        &mut reopened,
+        retrowork_platform::core::COMMAND_CLOSE_DOCUMENT,
+    )
+    .unwrap();
     drop(reopened);
     assert_eq!(
         tree(&restarted(state.path(), false)).selected.as_deref(),
@@ -1847,6 +1855,137 @@ fn show_source_rows(platform: &mut Platform, count: usize) {
             .iter()
             .any(|(_, node)| node.id == SOURCE && node.children.len() == count)
     });
+}
+
+#[test]
+fn both_trees_highlight_the_active_file_and_leave_the_build_scope_alone() {
+    use retrowork_projects::VIEW_FILES;
+
+    let directories = [project("echo ok"), project("echo ok")];
+    let [first, second] = directories
+        .each_ref()
+        .map(|directory| directory.path().canonicalize().unwrap());
+    for root in [&first, &second] {
+        fs::create_dir_all(root.join("src/deep")).unwrap();
+        fs::write(root.join("src/deep/same.txt"), "text").unwrap();
+    }
+    let mut platform = platform();
+    open(&mut platform, &first);
+    open(&mut platform, &second);
+    let select = |platform: &mut Platform, tree, row: &str| {
+        platform
+            .view_event(&view(tree), ViewEvent::TreeSelect(row.into()))
+            .unwrap();
+    };
+    select(&mut platform, VIEW_TREE, "p1/target:core:bin:tool");
+    let show = |platform: &mut Platform, path: &Path| {
+        retrowork_editor::open_source_file(platform.shell_mut(), path);
+        platform.flush_requests().unwrap();
+        platform.shell().active_document().unwrap().id
+    };
+    let highlighted = |platform: &Platform, view| {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(view)) else {
+            panic!("expected a tree");
+        };
+        let selected = tree.selected.clone()?;
+        let visible = tree.visible().iter().any(|(_, row)| row.id == selected);
+        visible.then_some(selected)
+    };
+    let reveals = |platform: &mut Platform, view, row: &str| {
+        settle(platform, row, |platform| {
+            highlighted(platform, view).as_deref() == Some(row)
+        });
+    };
+
+    // Files with the same name in two projects, in folders never opened.
+    let ours = show(&mut platform, &first.join("src/deep/same.txt"));
+    reveals(&mut platform, VIEW_TREE, "p1/file:src/deep/same.txt");
+    let theirs = show(&mut platform, &second.join("src/deep/same.txt"));
+    reveals(&mut platform, VIEW_TREE, "p2/file:src/deep/same.txt");
+    for document in [ours, theirs, ours, theirs, ours] {
+        platform.activate_document(document);
+    }
+    assert_eq!(
+        highlighted(&platform, VIEW_TREE).as_deref(),
+        Some("p1/file:src/deep/same.txt")
+    );
+
+    // A view in front catches up, and the user's own click lasts until a file
+    // comes to the front again, even if it is the same one.
+    platform.shell_mut().show_view(ViewId::literal(VIEW_FILES));
+    platform.flush_requests().unwrap();
+    reveals(&mut platform, VIEW_FILES, "p1/files/file:src/deep/same.txt");
+    platform
+        .view_event(
+            &view(VIEW_FILES),
+            ViewEvent::TreeToggle("p1/files/file:src".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        highlighted(&platform, VIEW_FILES).as_deref(),
+        Some("p1/files/file:src")
+    );
+    platform.activate_document(ours);
+    reveals(&mut platform, VIEW_FILES, "p1/files/file:src/deep/same.txt");
+    select(&mut platform, VIEW_TREE, "p1/target:core:bin:tool");
+
+    // A file that the tree does not list yet appears once it is read again.
+    let fresh = second.join("src/deep/fresh.txt");
+    fs::write(&fresh, "fresh").unwrap();
+    show(&mut platform, &fresh);
+    reveals(
+        &mut platform,
+        VIEW_FILES,
+        "p2/files/file:src/deep/fresh.txt",
+    );
+    fs::remove_file(&fresh).unwrap();
+    settle(
+        &mut platform,
+        "the deleted file's row is gone",
+        |platform| highlighted(platform, VIEW_FILES).is_none(),
+    );
+
+    // A folder too large to list is read once, and no other row looks current.
+    let many = first.join("src/many");
+    fs::create_dir(&many).unwrap();
+    for index in 0..=2000 {
+        fs::write(many.join(index.to_string()), "").unwrap();
+    }
+    show(&mut platform, &many.join("7"));
+    settle(&mut platform, "the folder is too large", |platform| {
+        platform.shell().status().contains("navigation limit")
+    });
+    platform.shell_mut().set_status("quiet");
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    assert_eq!(platform.shell().status(), "quiet");
+    assert_eq!(highlighted(&platform, VIEW_FILES), None);
+
+    // A target stands for its source. A file of no project has no row.
+    platform.shell_mut().show_view(ViewId::literal(VIEW_TREE));
+    platform.flush_requests().unwrap();
+    show(&mut platform, &second.join("tool.src"));
+    reveals(&mut platform, VIEW_TREE, "p2/target:core:bin:tool");
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    show(&mut platform, outside.path());
+    assert_eq!(tree(&platform).selected, None);
+
+    let workspace = workspace(&platform);
+    assert_eq!(workspace.project().unwrap().root, first);
+    assert_eq!(
+        workspace.scope(),
+        Scope::Target {
+            unit: "core".into(),
+            target: "bin:tool".into()
+        }
+    );
+    assert_eq!(
+        choices(&platform, COMMAND_SELECT_RUN)[0].0,
+        "Selected target: bin tool (demo)"
+    );
 }
 
 #[test]
@@ -2371,7 +2510,7 @@ fn the_active_build_configuration_decides_every_action_and_is_kept_locally() {
     );
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN),
-        [("Selected target".to_owned(), true)]
+        [("Selected target: demo".to_owned(), true)]
     );
     // The provider's defaults are not written until something changes.
     assert!(!shared_file(directory.path()).contains("[[build]]"));
@@ -2645,7 +2784,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN),
         [
-            ("Selected target".to_owned(), false),
+            ("Selected target: bin tool".to_owned(), false),
             ("tool".to_owned(), true)
         ]
     );
@@ -2780,7 +2919,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     activate(&mut platform, "r/second/delete").unwrap();
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN)[0],
-        ("Selected target".to_owned(), true)
+        ("Selected target: core".to_owned(), true)
     );
 }
 
@@ -3076,7 +3215,7 @@ fn run_refuses_a_missing_named_selection_until_the_user_chooses() {
     assert!(!task_started_since(&platform, mark));
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN)[0],
-        ("Selected target".into(), false)
+        ("Selected target: bin tool".into(), false)
     );
 
     activate(&mut platform, "r-default").unwrap();

@@ -613,6 +613,7 @@ impl Workbench {
                             return;
                         }
                         this.platform.activate_document(index);
+                        this.clicked_tab = Some(index);
                         this.after_change(window, cx);
                     }))
                     .child(

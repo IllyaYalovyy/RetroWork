@@ -162,15 +162,24 @@ impl TreeNode {
     }
 }
 
+/// The place in the editor that a tree's selected node stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Followed {
+    /// The caret of the active source.
+    Caret(TextPoint),
+    /// The active document, at this count of [`Shell::document_activations`].
+    Document(u64),
+}
+
 /// Content of a tree view: folders and leaves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TreeModel {
     pub roots: Vec<TreeNode>,
     pub selected: Option<String>,
-    /// The caret, in a tree whose selected node follows it. The node is
-    /// scrolled into view whenever the caret or the selection moves, and when
-    /// the caret returns from a place without a node.
-    pub caret: Option<TextPoint>,
+    /// What the selected node follows, in a tree that follows the editor. The
+    /// node is scrolled into view whenever this or the selection changes, and
+    /// when the editor returns from a place without a node.
+    pub follows: Option<Followed>,
     /// Shown instead of an empty tree.
     pub empty_hint: String,
     /// A single-line field above the tree. Pressing Enter in it reports

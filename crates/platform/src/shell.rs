@@ -355,6 +355,7 @@ pub struct Shell {
     resource_sequence: u64,
     documents: Vec<Document>,
     active_document: Option<usize>,
+    document_activations: u64,
     comparison: Option<(DocumentId, crate::ComparisonModel)>,
     source_choices: Option<SourceChoices>,
     /// The views modules registered for a dock, in display order.
@@ -399,6 +400,7 @@ impl Default for Shell {
             resource_sequence: 0,
             documents: Vec::new(),
             active_document: None,
+            document_activations: 0,
             comparison: None,
             source_choices: None,
             dockable_views: Vec::new(),
@@ -840,6 +842,12 @@ impl Shell {
         self.active_document.map(|index| &self.documents[index])
     }
 
+    /// How often a document was brought to the front. It also grows when the
+    /// document already was there, as after a jump within it.
+    pub fn document_activations(&self) -> u64 {
+        self.document_activations
+    }
+
     /// Shows an immutable comparison beside the named document.
     pub fn set_comparison(&mut self, comparison: Option<(DocumentId, crate::ComparisonModel)>) {
         self.comparison = comparison;
@@ -862,7 +870,11 @@ impl Shell {
 
     /// Makes the document at `index` the active one. Out-of-range is ignored.
     pub(crate) fn activate_document(&mut self, index: usize) {
-        if index < self.documents.len() && self.active_document != Some(index) {
+        if index >= self.documents.len() {
+            return;
+        }
+        self.document_activations += 1;
+        if self.active_document != Some(index) {
             self.active_document = Some(index);
             let document = &self.documents[index];
             self.trace.record(
@@ -890,7 +902,7 @@ impl Shell {
     }
 
     /// Removes an approved document and selects its neighbour.
-    fn remove_document(&mut self, index: usize) {
+    pub(crate) fn remove_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
         if self
             .comparison

@@ -4590,6 +4590,113 @@ fn an_action_creates_moves_and_deletes_closed_files_and_undo_restores_them() {
 }
 
 #[test]
+fn a_code_action_opens_the_only_source_it_creates_and_undo_closes_it() {
+    let mut pair = Pair::new(&[]);
+    let created = pair.project.file("new.fake");
+    let create = |name: &str| json!({ "kind": "create", "uri": pair.project.uri(name) });
+    let text = pair.file_edit(
+        "new.fake",
+        json!(null),
+        json!([replace_at(0, 0, "new text")]),
+    );
+    answering(
+        &pair.project,
+        &json!({ "textDocument/codeAction": [
+            { "title": "One", "edit": { "documentChanges": [create("new.fake"), text] } },
+            { "title": "Two", "edit": { "documentChanges": [
+                create("new.fake"), create("other.fake"),
+            ] } },
+            { "title": "Note", "edit": { "documentChanges": [create("new.txt")] } },
+        ]}),
+    );
+    let main = pair.main;
+    let active = |pair: &Pair| pair.platform.shell().active_document().unwrap().id;
+    let preview = |pair: &mut Pair, choice| {
+        run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "3 code actions");
+        pick_code_action(&mut pair.platform, choice).unwrap();
+        pair.wait_for_status("Review changes");
+    };
+
+    // Whatever comes of the action, the navigation views follow the editor
+    // again, which the count of activations tells them.
+    let activations = |pair: &Pair| pair.platform.shell().document_activations();
+    let expect_followed = |pair: &Pair, before| {
+        assert_eq!(active(pair), main);
+        assert!(activations(pair) > before);
+    };
+
+    // Cancelled, or without one source to show, the action leaves the editor.
+    preview(&mut pair, 0);
+    let before = activations(&pair);
+    assist_event(&mut pair.platform, PreviewDecision::Cancel.into()).unwrap();
+    assert!(!created.exists());
+    expect_followed(&pair, before);
+    for choice in [1, 2] {
+        preview(&mut pair, choice);
+        assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+        let before = activations(&pair);
+        pair.wait_for_status("Applied");
+        expect_followed(&pair, before);
+        run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        pair.wait_for_status("Undid the language edit");
+    }
+    // A file that appeared meanwhile makes the action fail.
+    preview(&mut pair, 0);
+    fs::write(&created, "taken").unwrap();
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    let before = activations(&pair);
+    pair.wait_for_status("Cannot apply the language edit");
+    expect_followed(&pair, before);
+    fs::remove_file(&created).unwrap();
+
+    let apply = |pair: &mut Pair| {
+        preview(pair, 0);
+        assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+        settle(&mut pair.platform, "the created source opens", |platform| {
+            session(platform, platform.shell().active_document().unwrap().id)
+                .is_some_and(|session| session.text() == "new text")
+        });
+        active(pair)
+    };
+    let opened = apply(&mut pair);
+    assert_ne!(opened, main);
+    assert!(pair.platform.shell().status().starts_with("Applied"));
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    pair.wait_for_status("Undid the language edit");
+    assert!(!created.exists() && pair.platform.shell().document(opened).is_none());
+    assert_eq!(active(&pair), main);
+
+    // An undo that fails keeps the tab, however late the conflict shows.
+    let opened = apply(&mut pair);
+    let path = created.clone();
+    (pair.platform.shell_mut()).before_workspace_check(move |_| fs::write(&path, "changed"));
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    pair.wait_for_status("Cannot undo the language edit");
+    assert_eq!(active(&pair), opened);
+    pair.platform.shell_mut().before_workspace_check(|_| Ok(()));
+    assert_eq!(fs::read_to_string(&created).unwrap(), "changed");
+    run(
+        &mut pair.platform,
+        retrowork_platform::core::COMMAND_CLOSE_DOCUMENT,
+    )
+    .unwrap();
+    fs::remove_file(&created).unwrap();
+
+    // Text typed into the created source is never lost to undo, even when the
+    // file is already being deleted.
+    let opened = apply(&mut pair);
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    edit(&mut pair.platform, opened, "new text, typed");
+    pair.wait_for_status("Cannot undo the language edit");
+    assert_eq!(active(&pair), opened);
+    assert_eq!(fs::read_to_string(&created).unwrap(), "new text");
+    let error = run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap_err();
+    assert!(error.contains("the document changed"), "{error}");
+    assert_eq!(active(&pair), opened);
+    assert_eq!(pair.text(opened), "new text, typed");
+}
+
+#[test]
 fn open_resource_operations_keep_dirty_text_and_undo_the_session_moves() {
     for dirty in [false, true] {
         let mut pair = Pair::new(&[]);

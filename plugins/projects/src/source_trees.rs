@@ -18,6 +18,8 @@ pub struct TargetSourceTree {
     pub declarations: BTreeMap<String, SourceLink>,
     /// Source paths with diagnostics that belong to each row.
     pub files: BTreeMap<String, Vec<PathBuf>>,
+    /// The file that holds each module's body, where it is known.
+    pub sources: BTreeMap<String, PathBuf>,
 }
 
 /// Cargo or another provider's target identity and canonical crate source.
@@ -80,7 +82,8 @@ impl ProjectWorkspace {
             .collect()
     }
 
-    /// Lists diagnosed paths to resolve in each open project for this provider.
+    /// Lists the paths whose targets are needed in each open project of this
+    /// provider: diagnosed files, and the active one until Projects shows it.
     pub fn source_diagnostic_paths(
         &self,
         provider: &str,
@@ -100,11 +103,17 @@ impl ProjectWorkspace {
                 diagnostics.add_project(session);
                 let paths: BTreeSet<_> = diagnostics
                     .paths()
-                    .chain(open.paths().filter(|path| {
-                        path.starts_with(root)
-                            || shell.dependency_workspace(path) == Some(root.as_path())
-                    }))
-                    .cloned()
+                    .map(PathBuf::as_path)
+                    .chain(
+                        open.paths()
+                            .map(PathBuf::as_path)
+                            .chain(state.follow.unplaced())
+                            .filter(|path| {
+                                path.starts_with(root)
+                                    || shell.dependency_workspace(path) == Some(root.as_path())
+                            }),
+                    )
+                    .map(Path::to_owned)
                     .collect();
                 (!paths.is_empty()).then(|| (root.clone(), paths.into_iter().collect()))
             })
@@ -205,13 +214,24 @@ impl ProjectWorkspace {
 
     pub(super) fn selected_source_tree_link(&self, declaration: bool) -> Option<SourceLink> {
         let state = self.state.borrow();
-        let session = &state.active;
-        let (_, local) = session.selected.as_deref()?.split_once('/')?;
+        let (session, local) = state.highlighted_item()?;
         self.source_tree_link(&session.current.as_ref()?.project, local, declaration)
+    }
+
+    /// The file that holds the body of the module at row `local`.
+    pub(super) fn module_file(&self, project: &Project, local: &str) -> Option<PathBuf> {
+        let trees = self.source_trees.get(&project.provider)?;
+        let (branch, row) = branch_and_row(local)?;
+        let (unit, target, source) = find_target(project, branch)?;
+        let target = describe_target(project, unit, target, source);
+        (trees.tree)(&project.root, &target)
+            .sources
+            .get(row?)
+            .cloned()
     }
 }
 
-fn describe_target(
+pub(super) fn describe_target(
     project: &Project,
     unit: &Unit,
     target: &Target,
@@ -229,7 +249,7 @@ fn describe_target(
     }
 }
 
-fn targets(project: &Project) -> impl Iterator<Item = (&Unit, &Target, &Path)> {
+pub(super) fn targets(project: &Project) -> impl Iterator<Item = (&Unit, &Target, &Path)> {
     project.units.iter().flat_map(|unit| {
         unit.targets
             .iter()
@@ -237,7 +257,7 @@ fn targets(project: &Project) -> impl Iterator<Item = (&Unit, &Target, &Path)> {
     })
 }
 
-fn branch_id(unit: &Unit, target: &Target) -> String {
+pub(super) fn branch_id(unit: &Unit, target: &Target) -> String {
     format!(
         "{PREFIX}{}",
         target_node(&unit.id, target)

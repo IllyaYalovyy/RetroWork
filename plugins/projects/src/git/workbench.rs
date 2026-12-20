@@ -164,8 +164,10 @@ impl Repositories {
 
 #[derive(Default)]
 struct ChangesSelection {
+    /// The row the user chose last. It decides which worktree to commit.
     selected: Option<String>,
     collapsed: BTreeSet<String>,
+    follow: follow::Follow,
 }
 
 type GutterResult = Result<Vec<(usize, Kind)>, String>;
@@ -420,6 +422,7 @@ impl DocumentObserver for Git {
             .collect();
         let mut request = self.request.lock().expect("Git request");
         let review_changed = self.update_review(&mut request, cx.shell);
+        self.follow_document(cx.shell);
         let active = cx.shell.active_document().and_then(|document| {
             Some((
                 document.id,
@@ -690,12 +693,13 @@ impl ViewProvider for Git {
                 ));
             }
         }
+        let (selected, follows) = (selection.follow).shown(VIEW, selection.selected.as_deref());
         ViewContent::Tree(TreeModel {
             roots,
-            selected: selection.selected.clone(),
+            selected,
+            follows,
             input: self.commit_input(shell),
             empty_hint: "Open a project inside a Git worktree.".into(),
-            ..TreeModel::default()
         })
     }
 
@@ -726,9 +730,60 @@ impl ViewProvider for Git {
                 selection.selected = Some(id);
             }
             ViewEvent::TreeSelect(id) => selection.selected = Some(id),
-            _ => {}
+            _ => return Ok(()),
         }
+        selection.follow.pick();
         Ok(())
+    }
+}
+
+impl Git {
+    /// Highlights the change of the active document and opens the rows above it.
+    fn follow_document(&self, shell: &Shell) {
+        let mut selection = self.selection.borrow_mut();
+        if selection.follow.update(shell, &[VIEW]).is_none() {
+            return;
+        }
+        let change = self.active_change(shell, &selection);
+        let row = change.map(|(group, key, path)| {
+            selection.collapsed.remove(&format!("repo:{key}"));
+            selection.collapsed.remove(&format!("{group}:{key}"));
+            change_row_id(group, &key, &path)
+        });
+        selection.follow.row = row;
+    }
+
+    /// The group, worktree key and path of the active document's change. The
+    /// compared side comes first, then the side the user chose.
+    fn active_change(
+        &self,
+        shell: &Shell,
+        selection: &ChangesSelection,
+    ) -> Option<(&'static str, String, PathBuf)> {
+        let repos = self.repositories.borrow();
+        let file = |target: &Target| target.root.join(&target.path);
+        let compared = self.comparison_target(shell);
+        let path = match &compared {
+            Some(target) => file(target),
+            None => selection.follow.path()?.to_owned(),
+        };
+        let staged = compared
+            .or_else(|| repos.change_target(selection.selected.as_deref()?))
+            .is_some_and(|target| target.staged && file(&target) == path);
+        let (root, status) = repos
+            .worktrees
+            .iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())?;
+        let status = status.as_ref().ok()?;
+        let relative = path.strip_prefix(root).ok()?;
+        let side = [staged, !staged].into_iter().find(|&side| {
+            changed_files(status, side)
+                .take(MAX_VIEW_ROWS)
+                .any(|(changed, _)| changed == relative)
+        })?;
+        let group = if side { "Staged" } else { "Unstaged" };
+        Some((group, navigation::file_id(root), relative.to_owned()))
     }
 }
 
@@ -965,6 +1020,100 @@ mod tests {
         *service.repositories.borrow_mut() = Arc::new(Repositories::read(&[project]));
         change(&platform, VIEW, "nested/generated/model.rs", "[Deleted]");
         change(&platform, VIEW_TREE, relative, "[Deleted]");
+    }
+
+    #[test]
+    fn the_change_of_the_active_file_is_highlighted_and_the_commit_worktree_stays() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let roots = ["first", "second"].map(|name| {
+            let root = dir.path().canonicalize().unwrap().join(name);
+            fs::create_dir(&root).unwrap();
+            init(&root);
+            for name in ["clean.txt", "same.txt", "both.txt"] {
+                fs::write(root.join(name), "saved\n").unwrap();
+            }
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "Track files"]);
+            fs::write(root.join("both.txt"), "staged\n").unwrap();
+            git(&root, &["add", "."]);
+            fs::write(root.join("both.txt"), "changed\n").unwrap();
+            fs::write(root.join("same.txt"), "changed\n").unwrap();
+            root
+        });
+        let [first, second] = &roots;
+        let row = |group, root: &Path, name: &str| {
+            change_row_id(group, &navigation::file_id(root), Path::new(name))
+        };
+        let mut platform = platform();
+        let service = platform.services().get::<Git>().unwrap();
+        *service.repositories.borrow_mut() = Arc::new(Repositories::read(&roots));
+        platform.shell_mut().show_view(ViewId::literal(VIEW));
+        platform.flush_requests().unwrap();
+        // The row shown as selected. It is visible, and the worktree to commit
+        // stays the one the user chose below.
+        let highlighted = |platform: &Platform| {
+            let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(VIEW))
+            else {
+                panic!("Changes must be a tree");
+            };
+            let caption = tree.input.as_ref().unwrap().caption.as_deref();
+            assert!(caption.unwrap().starts_with("Commit to first"));
+            let selected = tree.selected.clone()?;
+            assert!(tree.visible().iter().any(|(_, row)| row.id == selected));
+            Some(selected)
+        };
+
+        let group = format!("Unstaged:{}", navigation::file_id(first));
+        platform
+            .view_event(
+                &ViewTarget::View(ViewId::literal(VIEW)),
+                ViewEvent::TreeToggle(group.clone()),
+            )
+            .unwrap();
+        assert_eq!(highlighted(&platform), Some(group));
+        for (root, name, change) in [
+            (first, "same.txt", Some("Unstaged")),
+            (second, "same.txt", Some("Unstaged")),
+            (second, "clean.txt", None),
+            (first, "both.txt", Some("Unstaged")),
+        ] {
+            open_session(&mut platform, &root.join(name));
+            assert_eq!(
+                highlighted(&platform),
+                change.map(|group| row(group, root, name))
+            );
+        }
+
+        // The compared side stays highlighted, also after another tab.
+        activate(&mut platform, row("Staged", first, "both.txt")).unwrap();
+        let compared = await_review(&mut platform, "hunk");
+        let staged = Some(row("Staged", first, "both.txt"));
+        assert_eq!(highlighted(&platform), staged);
+        open_session(&mut platform, &second.join("same.txt"));
+        platform
+            .view_event(
+                &ViewTarget::View(ViewId::literal(VIEW)),
+                ViewEvent::TreeSelect(row("Unstaged", first, "both.txt")),
+            )
+            .unwrap();
+        platform.activate_document(compared);
+        assert_eq!(highlighted(&platform), staged);
+
+        // File actions apply to the change that is highlighted.
+        open_session(&mut platform, &second.join("same.txt"));
+        platform
+            .execute(&CommandId::literal("git.stage-file"), None)
+            .unwrap();
+        await_git(&mut platform, |platform| {
+            platform.shell().status().starts_with("Staged file")
+        });
+        let status = Repositories::read(&roots);
+        let staged = |root: &PathBuf| {
+            let status = status.worktrees[root].as_ref().unwrap();
+            status.files[Path::new("same.txt")].staged.is_some()
+        };
+        assert!(staged(second) && !staged(first));
     }
 
     #[test]

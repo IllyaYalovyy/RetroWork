@@ -331,6 +331,14 @@ impl Workbench {
             }
             editor.reveal = model.reveal;
         }
+        // The click left the keyboard with the window. While the source was
+        // loading, the user may have given it to another control.
+        if self.clicked_tab == Some(id) && model.editing.is_some() {
+            self.clicked_tab = None;
+            if self.focus.is_focused(window) {
+                (editor.input).update(cx, |input, cx| input.focus(window, cx));
+            }
+        }
         let protected = model
             .editing
             .as_ref()

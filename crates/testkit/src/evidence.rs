@@ -750,6 +750,26 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "side-panes",
     },
     Subject {
+        scenario: crate::scenarios::FOLLOW_FILE,
+        control: crate::scenarios::DROPPED_FOLLOWED_TAB,
+        checkpoints: &[
+            "closed-modules-revealed",
+            "same-name-in-the-other-project",
+            "after-quick-tab-changes",
+            "files-view",
+            "returned-to-scrolled-view",
+            "clean-file-in-changes",
+            "changed-file-in-changes",
+            "definition-revealed",
+            "inactive-module-revealed",
+            "problem-revealed",
+            "cancelled-fix-revealed",
+            "created-module-revealed",
+            "rejected-undo",
+        ],
+        prefix: "follow-active-file",
+    },
+    Subject {
         scenario: "session-restore-across-restart",
         control: "dropped-pointer-reopening-a-recent-project",
         checkpoints: &[
@@ -975,31 +995,23 @@ pub struct Review<'a> {
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[
     Review {
-        scenario: crate::scenarios::SIDE_PANES,
-        checkpoints: &[
-            "default-panes",
-            "changes-above-outline",
-            "outline-hidden",
-            "right-pane-submenu",
-            "problems-on-the-right",
-            "before-reset",
-            "panes-reset",
-        ],
+        scenario: crate::scenarios::FOLLOW_FILE,
+        checkpoints: &[],
         pickers: false,
     },
     Review {
-        scenario: crate::scenarios::RUST_OUTLINE,
-        checkpoints: &["outline-follows-up", "outline-follows-back"],
-        pickers: false,
-    },
-    Review {
-        scenario: "rust-analyzer-diagnostics-and-navigation",
-        checkpoints: &["navigation-on-the-right", "problems-on-the-right"],
+        scenario: crate::scenarios::CARGO_DEPENDENCIES,
+        checkpoints: &["dependency-definition"],
         pickers: false,
     },
     Review {
         scenario: crate::scenarios::GIT_REVIEW,
-        checkpoints: &["grouped-changes", "head-addition"],
+        checkpoints: &["project-deleted"],
+        pickers: false,
+    },
+    Review {
+        scenario: "cargo-configuration-and-test-results",
+        checkpoints: &["configurations"],
         pickers: false,
     },
 ];

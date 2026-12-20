@@ -675,7 +675,7 @@ impl ViewProvider for FollowingTree {
             roots: (0..SYMBOLS).map(node).collect(),
             selected: (caret.filter(|caret| caret.line % 2 == 0))
                 .map(|caret| (caret.line / 2 - 1).to_string()),
-            caret,
+            follows: caret.map(retrowork_platform::Followed::Caret),
             ..Default::default()
         })
     }
@@ -811,6 +811,13 @@ fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext)
     ui.press("right").unwrap();
     assert_eq!(seen(&mut ui, 0), SHOWN);
     ui.press("left").unwrap();
+
+    // Showing the tree again finds the node, though the caret did not move.
+    look_elsewhere(&mut ui);
+    ui.press("ctrl-b").unwrap();
+    ui.expect_absent("dock.left-lower").unwrap();
+    ui.press("ctrl-b").unwrap();
+    assert_eq!(seen(&mut ui, 0), SHOWN);
 
     // Leaving the symbol and coming back to the same place is a move too.
     look_elsewhere(&mut ui);
@@ -3651,20 +3658,20 @@ fn palette_rows_stay_distinct_for_a_configuration_named_like_a_choice(cx: &mut T
     );
     let mut ui = Ui::new(&mut window);
     ui.allowing(Duration::from_secs(600), |ui| {
-        ui.expect_text(scenarios::RUN_SELECTOR, "Selected target")
+        ui.expect_text(scenarios::RUN_SELECTOR, "Selected target: workspace")
     })
     .unwrap();
     let built_in = "palette.item.projects.select-run-configuration~selected-target";
     let configured = "palette.item.projects.select-run-configuration#1";
     for (row, label, selected) in [
         (configured, "selected-target", "selected-target"),
-        (built_in, "Selected target", "Selected target"),
+        (built_in, "Selected target", "Selected target: workspace"),
     ] {
         ui.press("ctrl-shift-p").unwrap();
         ui.type_text("run configuration").unwrap();
         // Each snapshot is validated, so duplicate row ids fail here.
         for (row, label) in [
-            (built_in, "Selected target"),
+            (built_in, "Selected target: workspace"),
             (configured, "selected-target"),
         ] {
             let path = format!("Run › Run Configuration: {label}");
@@ -3712,22 +3719,29 @@ target = "bin:app"
     let mut ui = Ui::new(&mut window);
     let selector = scenarios::RUN_SELECTOR;
     ui.allowing(Duration::from_secs(600), |ui| {
-        ui.expect_text(selector, "Selected target")
+        ui.expect_text(selector, "Selected target: workspace")
     })
     .unwrap();
 
-    for (opener, control, choice, selected) in [
+    for (opener, control, choice, chosen, selected) in [
         (
             "menu.run",
             "menu.run.run-configuration",
             "selected-target#2",
             "selected-target",
+            "selected-target",
         ),
-        (selector, selector, "selected-target", "Selected target"),
+        (
+            selector,
+            selector,
+            "selected-target",
+            "Selected target",
+            "Selected target: workspace",
+        ),
     ] {
         ui.click(opener).unwrap();
         for (suffix, label) in [
-            ("selected-target", "Selected target"),
+            ("selected-target", "Selected target: workspace"),
             ("selected-target#2", "selected-target"),
             ("selected-target#1", "selected-target#1"),
         ] {
@@ -3743,7 +3757,7 @@ target = "bin:app"
                 ("ui.activate", control),
                 (
                     "configuration.selected",
-                    &format!("Run configuration: {selected}"),
+                    &format!("Run configuration: {chosen}"),
                 ),
             ],
         )

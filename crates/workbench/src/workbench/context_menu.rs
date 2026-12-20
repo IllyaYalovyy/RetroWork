@@ -6,7 +6,9 @@
 //! clicked place itself, so the commands and their availability rules see
 //! the item under the pointer rather than an older selection. The menu key
 //! and Shift+F10 open the menu of what has the keyboard: the editor while it
-//! is focused, otherwise the item selected in the tree or list clicked last.
+//! is focused, otherwise the item selected in the tree or list clicked last. A
+//! node that a tree only highlights for the editor is selected first, as by a
+//! right-click.
 //!
 //! An item runs its command as a menu bar item does. Escape and a click
 //! outside close the menu without running anything.
@@ -188,6 +190,11 @@ impl Workbench {
             return;
         };
         self.activated(&format!("key.{}", action.key));
+        if let Some((target, node)) = self.followed_node(&context)
+            && !self.view_event(&target, ViewEvent::TreeSelect(node), window, cx)
+        {
+            return;
+        }
         self.open_context_menu(context, position, None, window, cx);
     }
 
@@ -196,6 +203,17 @@ impl Workbench {
         (self.platform.shell().active_document())
             .and_then(|document| self.source_editors.get(&document.id))
             .is_some_and(|editor| editor.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// The node of `context` that its tree highlights to follow the editor.
+    fn followed_node(&self, context: &MenuContext) -> Option<(ViewTarget, String)> {
+        let view = context.view()?;
+        match self.platform.view_content(view)? {
+            ViewContent::Tree(tree) if tree.follows.is_some() => {
+                Some((ViewTarget::View(view.clone()), tree.selected?))
+            }
+            _ => None,
+        }
     }
 
     /// Below the node or row of `context` that its view has selected, as the

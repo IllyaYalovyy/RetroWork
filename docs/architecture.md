@@ -415,8 +415,9 @@ A front end:
   in the bottom dock. The right dock shows at most one view of the bottom dock,
   which the user chooses and the layout records, and is not drawn without one.
   The view keeps its scroll position and its context there, and returns to its
-  place among the bottom tabs. A tree whose model carries
-  a caret keeps its selected node in view as the caret moves, and a table stacks
+  place among the bottom tabs. A tree whose model says what it follows, the
+  caret or the active document, keeps its selected node in view as that
+  changes and whenever the tree is shown again, and a table stacks
   the cells of its rows when the dock is too narrow for its columns.
   The workbench draws the docks in the component library's resizable panels
   and observes each shown dock as `dock.<location>`. Rows of tabs
@@ -433,6 +434,31 @@ header. The workbench and the native search renderer use the same mapping
 to GPUI Component icons. An unknown kind draws a generic file outline. A line
 at the left edge of the active project row remains visible when another row
 is selected.
+
+Projects, Files and Changes highlight the active document's row. `Follow`
+(`plugins/projects/src/follow.rs`) keeps that highlight apart from the user's
+selection, which alone decides the active project, the build scope and the
+worktree that Commit uses, and which alone is saved. Selecting a row shows the
+user's selection until a document is activated or another navigation view
+comes to the front. `Shell::document_activations` counts activations, so a jump
+within the active document is followed too. Each step that decides a language
+edit activates the current document again, so that cancelling, a failure and
+an edit without a file to go to end with the trees on that document.
+
+The highlight is found again after every platform turn, when a folder has been
+read, and when a source-tree provider calls
+`ProjectWorkspace::source_trees_changed`. Folders above the file are read one
+at a time. A closed target is opened when its provider names the file among its
+sources; only then are its module rows read. The Rust provider names a file
+that no target compiles for the targets that declare it and turn it off. Until
+the row exists nothing is highlighted. The innermost open project around a file
+owns it, so equal names in two projects are never confused. The main source of
+a dependency has the row nearest to a package, in the workspace from which the
+file was reached, and the tree turns to the page of dependencies that lists it.
+The Rust provider gives the file behind each module row
+(`TargetSourceTree::sources`) and keeps its rows while it reads the modules
+again after an edit. Modules past the tree's page limits and files reached
+through symbolic links have no row to highlight.
 The label retains health warnings. Git status has its own space beside the
 path, so a shortened path keeps its status visible. Git rows use the
 configured generated roots, including when a file is deleted from disk.
@@ -1424,7 +1450,11 @@ restores the disk and tab together if both baselines still match. Recovery
 offers detached text as a copy because the draft has no backing file. The workbench shows
 each changed buffer with one `replace_all`, preserving local undo and the
 completion cursor. Undo Language Edit checks the entire transaction again
-before changing any file.
+before changing any file. A code action whose only new file is a source opens
+it after the write. Undoing a creation closes the file's tab in the UI turn
+that commits the edit, and only if the tab still holds what the edit wrote. An
+undo refused earlier or later leaves every tab open. If the closed tab was
+current, the document where the action was asked for comes to the front.
 
 ### Navigation
 
