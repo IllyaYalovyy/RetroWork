@@ -60,11 +60,11 @@ impl SourceGutter {
         {
             return;
         }
-        self.width = if marks.iter().any(|mark| menus.contains(&mark.mark.kind)) {
-            WIDTH + ACTION_WIDTH
-        } else {
-            WIDTH
-        };
+        // An edit removes menu buttons until their plugin has read the new text.
+        // Their room stays, so the marks and the text do not move meanwhile.
+        if marks.iter().any(|mark| menus.contains(&mark.mark.kind)) {
+            self.width = WIDTH + ACTION_WIDTH;
+        }
         input.update(cx, |state, cx| {
             state.set_gutter_decorations_width(self.width, cx)
         });
@@ -131,7 +131,7 @@ impl SourceGutter {
             move |_, window, cx| {
                 let state = input.read(cx);
                 let (Some(text), Some(height)) = (state.text_bounds(), state.line_height()) else {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 };
                 let editor = state.input_bounds();
                 let viewport = editor.intersect(&window.content_mask().bounds);
@@ -140,6 +140,7 @@ impl SourceGutter {
                 let end = (((viewport.bottom() - text.top()) / height).ceil() as usize)
                     .min(map.display_row_count());
                 let mut controls = Vec::new();
+                let mut covers = Vec::new();
                 for row in first..end {
                     let map = input.read(cx).display_map();
                     let line = map.display_row_to_buffer_line(row) + 1;
@@ -173,6 +174,14 @@ impl SourceGutter {
                         .join("\n");
                     if !clickable && descriptions.is_empty() && action.is_none() {
                         continue;
+                    }
+                    let beside = Bounds::new(
+                        point(editor.left() + WIDTH, bounds.top()),
+                        size(width - WIDTH, bounds.size.height),
+                    )
+                    .intersect(&viewport);
+                    if !descriptions.is_empty() && beside.size.width > px(0.) {
+                        covers.push(beside);
                     }
                     let id = format!("doc.gutter.{line}");
                     Probe::new(
@@ -216,31 +225,31 @@ impl SourceGutter {
                         cx,
                     );
                     controls.push(element);
-                    if let Some(action) = action {
-                        let bounds = Bounds::new(
-                            point(editor.left() + WIDTH, bounds.top()),
-                            size(ACTION_WIDTH, bounds.size.height),
-                        )
-                        .intersect(&viewport);
-                        if bounds.size.width > px(0.) {
-                            let id = format!("doc.gutter-action.{line}");
-                            Probe::new(&id, Role::Button, action.mark.description.clone())
-                                .record(&frame, bounds, viewport);
-                            let mut button =
-                                action_button(action, click, id, bounds, workbench.clone(), cx);
-                            button.prepaint_as_root(
-                                bounds.origin,
-                                bounds.size.map(AvailableSpace::Definite),
-                                window,
-                                cx,
-                            );
-                            controls.push(button);
-                        }
+                    if let Some(action) = action
+                        && beside.size.width > px(0.)
+                    {
+                        let id = format!("doc.gutter-action.{line}");
+                        Probe::new(&id, Role::Button, action.mark.description.clone())
+                            .record(&frame, beside, viewport);
+                        let mut button =
+                            action_button(action, click, id, beside, workbench.clone(), cx);
+                        button.prepaint_as_root(
+                            beside.origin,
+                            beside.size.map(AvailableSpace::Definite),
+                            window,
+                            cx,
+                        );
+                        controls.push(button);
                     }
                 }
-                controls
+                (covers, controls)
             },
-            |_, mut rows, window, cx| {
+            |_, (covers, mut rows), window, cx| {
+                // The editor paints a mark as wide as the whole strip. Covering the
+                // button column keeps its width when a button comes or goes.
+                for cover in covers {
+                    window.paint_quad(gpui::fill(cover, cx.theme().background));
+                }
                 for row in &mut rows {
                     row.paint(window, cx);
                 }

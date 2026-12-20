@@ -805,7 +805,7 @@ fn launch_shared_app<'a>(
             )?;
             return App::launch(server, setup, &state, directory, "app");
         }
-        scenarios::GIT_REVIEW => {
+        scenarios::GIT_REVIEW | scenarios::GIT_MARKS => {
             let workspace = directory.join("git-project");
             scenarios::seed_git(&workspace)?;
             let open = serde_json::json!([{ "root": workspace }]);
@@ -1531,6 +1531,9 @@ fn run_shared(
                 ui.expect_text_contains("status.message", "Run configuration: Terminal test")?;
             }
             (scenario.run)(&mut ui)?;
+            if scenario.name == scenarios::GIT_MARKS {
+                scenarios::check_git_marks(&mut ui, &directory.join("git-project"))?;
+            }
             if scenario.name == scenarios::GIT_SYNC {
                 scenarios::recover_git_sync(&mut ui, &directory)?;
             }
@@ -2887,6 +2890,11 @@ fn run_negative_controls(
             scenarios::GIT_REVIEW,
         ),
         (
+            scenarios::DROPPED_MARKED_EDIT,
+            Fault::DropKeyboard,
+            scenarios::GIT_MARKS,
+        ),
+        (
             scenarios::DROPPED_BRANCH_PICKER,
             Fault::DropKeyboard,
             scenarios::GIT_SYNC,
@@ -3139,6 +3147,9 @@ fn run_negative_controls(
                 if scenario == scenarios::PROJECT_REPLACEMENT {
                     scenarios::prepare_project_replacement(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::GIT_MARKS {
+                    scenarios::prepare_git_marks(&mut Ui::new(&mut app))?;
+                }
                 if name == scenarios::DROPPED_GIT_REVIEW {
                     scenarios::prepare_git_review(&mut Ui::new(&mut app))?;
                 }
@@ -3165,6 +3176,7 @@ fn run_negative_controls(
                             scenarios::click_git_commit(&mut ui)
                         }
                         (scenarios::GIT_REVIEW, _) => scenarios::next_git_change(&mut ui),
+                        (scenarios::GIT_MARKS, _) => scenarios::extend_marked_line(&mut ui),
                         (scenarios::GIT_SYNC, _) => scenarios::open_branch_shortcut(&mut ui),
                         (scenarios::FOLLOW_FILE, _) => scenarios::switch_followed_tab(&mut ui),
                         (scenarios::PROJECT_TEXT_SEARCH, _) => {
@@ -3295,6 +3307,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_GIT_REVIEW => {
                             "trace has no `ui.activate key.ctrl-alt-j`"
+                        }
+                        scenarios::DROPPED_MARKED_EDIT => {
+                            "timed out waiting for Ln 7, Col 9"
                         }
                         scenarios::DROPPED_FOLLOWED_TAB | scenarios::MISAIMED_FOLLOWED_TAB => {
                             "timed out waiting for `view.projects.tree.node.` to show Some(\"p2/"

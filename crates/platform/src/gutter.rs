@@ -429,7 +429,8 @@ impl GutterMarks {
             .filter(|anchor| match &anchor.position {
                 Position::Live(byte) => {
                     !typing
-                        && deletion.map_or(*byte >= key.start, |span| span.before.contains(byte))
+                        && *byte >= key.start
+                        && deletion.is_none_or(|span| *byte <= span.before.end)
                 }
                 Position::Deleted(deleted) => {
                     if let Some((span, inverse)) = deletion.zip(inverse.as_ref()) {
@@ -692,12 +693,31 @@ impl Anchor {
         if byte < before.start {
             return false;
         }
+        let row = self.mark.line - 1;
+        let first = row_at(old, before.start);
+        let start = line_start(old, row);
+        let end = start + line_text(old.line(row, LINE_ENDING)).len();
+        if start == end && *before == (start..start) {
+            return self.place(new, line_start(new, empty_row_after(new, &splice.after)));
+        }
+        if splice.after.is_empty()
+            && (line_start(old, first) + 1..start).contains(&before.start)
+            && before.end == end
+        {
+            // The row above keeps its beginning and takes this row's place.
+            // Nothing is left of this row to join it.
+            return self.hide(
+                old,
+                splice.after.start,
+                row - first,
+                generation,
+                removed.rank(old, row..row + 1, row, |_| true),
+            );
+        }
         if byte >= before.end {
             return self.place(new, splice.project(byte, true));
         }
 
-        let row = self.mark.line - 1;
-        let first = row_at(old, before.start);
         let last = row_at(old, before.end);
         if row == last && before.end < old.len() {
             // The part of this row beyond the replaced selection still exists.
@@ -804,6 +824,19 @@ fn row_at(text: &Rope, byte: usize) -> usize {
 
 fn line_start(text: &Rope, row: usize) -> usize {
     text.line_to_byte_idx(row, LINE_ENDING)
+}
+
+/// The row of `text` that continues an empty row after `inserted` was put there.
+/// Text without a line break becomes the row's own. Enter leaves the row above
+/// its break, and whole lines leave it below them.
+fn empty_row_after(text: &Rope, inserted: &Range<usize>) -> usize {
+    let (first, last) = (row_at(text, inserted.start), row_at(text, inserted.end));
+    let empty = |row| line_text(text.line(row, LINE_ENDING)).len() == 0;
+    if empty(first) && (last == first + 1 || !empty(last)) {
+        first
+    } else {
+        last
+    }
 }
 
 /// Rows whose starts lie in the inserted bytes, excluding unchanged edges.

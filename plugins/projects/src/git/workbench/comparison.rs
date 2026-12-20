@@ -32,6 +32,16 @@ impl ReviewKey {
             && self.read_only.is_none()
             && self.unavailable.is_none()
     }
+
+    /// Names the base of the working document's marks. A staged patch has none
+    /// because it compares the index instead of the working text.
+    pub(super) fn mark_base(&self, target: &Target) -> Option<&'static str> {
+        match (self.staged_patch, target.staged) {
+            (true, _) => None,
+            (false, true) => Some("HEAD"),
+            (false, false) => Some(INDEX),
+        }
+    }
 }
 
 struct Selection {
@@ -79,13 +89,8 @@ impl Git {
                     PREVIOUS => review.step(Direction::Previous, cx),
                     REVERT => review.revert(cx),
                     _ => {
-                        if let Some(document) = cx.shell.active_document().map(|doc| doc.id) {
-                            let _ = cx.clear_gutter_marks(document);
-                            if cx
-                                .shell
-                                .active_document()
-                                .is_some_and(|doc| doc.kind.as_str() == MISSING)
-                            {
+                        if let Some(document) = cx.shell.active_document() {
+                            if document.kind.as_str() == MISSING {
                                 cx.shell.run_command(
                                     CommandId::literal(
                                         retrowork_platform::core::COMMAND_CLOSE_DOCUMENT,
@@ -294,7 +299,7 @@ impl Git {
             review.result = Some((key, result));
             return;
         }
-        if let Some(revision) = key.revision {
+        if let Some((revision, base)) = key.revision.zip(key.mark_base(&selection.target)) {
             Self::show_marks(
                 key.document,
                 revision,
@@ -303,11 +308,7 @@ impl Git {
                     .iter()
                     .flat_map(|hunk| hunk.marks())
                     .take(MAX_GUTTER_MARKS),
-                if selection.target.staged {
-                    "HEAD"
-                } else {
-                    "index"
-                },
+                base,
                 cx,
             );
         }

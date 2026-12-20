@@ -29,6 +29,8 @@ const POLL: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const MAX_VIEW_ROWS: usize = 500;
 const DELETED: &str = "git-deleted:";
+const INDEX: &str = "index";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Source {
     document: DocumentId,
@@ -183,6 +185,8 @@ pub(crate) struct Git {
     selection: RefCell<ChangesSelection>,
     source: RefCell<Option<Source>>,
     source_error: RefCell<Option<String>>,
+    /// The file and base that each open document's marks were compared with.
+    marked: RefCell<BTreeMap<DocumentId, (PathBuf, Option<&'static str>)>>,
     review: RefCell<ReviewState>,
     actions: actions::Actions,
     sync: sync::Sync,
@@ -202,6 +206,7 @@ impl Git {
             selection: RefCell::default(),
             source: RefCell::default(),
             source_error: RefCell::default(),
+            marked: RefCell::default(),
             review: RefCell::default(),
             actions: actions::Actions::new(cx.inbox().clone()),
             sync: sync::Sync::default(),
@@ -353,9 +358,31 @@ impl Git {
             source.document,
             source.revision,
             result.unwrap_or_default(),
-            "index",
+            INDEX,
             cx,
         );
+    }
+
+    /// Clears the active document's marks when they describe another file or
+    /// base. Marks of the same comparison stay: the platform moves them with
+    /// each edit until the refreshed comparison replaces them.
+    fn drop_unrelated_marks(&self, request: &Request, cx: &mut CommandContext<'_>) {
+        let mut marked = self.marked.borrow_mut();
+        marked.retain(|document, _| cx.shell.document(*document).is_some());
+        let Some((source, _)) = &request.source else {
+            return;
+        };
+        let base = request
+            .review
+            .as_ref()
+            .map_or(Some(INDEX), |(key, target)| key.mark_base(target));
+        let subject = (source.path.clone(), base);
+        if marked
+            .insert(source.document, subject.clone())
+            .is_some_and(|previous| previous != subject)
+        {
+            let _ = cx.clear_gutter_marks(source.document);
+        }
     }
 
     fn show_marks(
@@ -455,13 +482,9 @@ impl DocumentObserver for Git {
                     session.text(),
                 )
             });
-            if let Some(previous) = current.as_ref() {
-                let _ = cx.clear_gutter_marks(previous.document);
-            }
             *current = request.source.as_ref().map(|(source, _)| source.clone());
-        } else if review_changed && let Some(source) = current.as_ref() {
-            let _ = cx.clear_gutter_marks(source.document);
         }
+        self.drop_unrelated_marks(&request, cx);
         request.projects = projects;
         drop(request);
         self.wake(cx);
@@ -557,17 +580,8 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
                 (source.clone(), result)
             });
             if last_gutter != gutter || left_review {
-                let publish = gutter.as_ref().is_some_and(|(source, result)| {
-                    !matches!(result, Ok(marks) if marks.is_empty())
-                        || last_gutter.as_ref().is_some_and(|(old, result)| {
-                            old.document == source.document
-                                && old.path == source.path
-                                && !matches!(result, Ok(marks) if marks.is_empty())
-                        })
-                });
                 last_gutter.clone_from(&gutter);
-                if publish
-                    && let Some((source, result)) = gutter
+                if let Some((source, result)) = gutter
                     && inbox
                         .post_blocking(Box::new(move |cx| {
                             if let Some(git) = cx.services.get::<Git>() {
@@ -1114,6 +1128,48 @@ mod tests {
             status.files[Path::new("same.txt")].staged.is_some()
         };
         assert!(staged(second) && !staged(first));
+    }
+
+    #[test]
+    fn marks_wait_for_the_next_comparison_and_follow_staging_in_the_background() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init(&root);
+        for name in ["note.txt", "other.txt"] {
+            fs::write(root.join(name), "one\ntwo\n").unwrap();
+        }
+        git(&root, &["add", "."]);
+        fs::write(root.join("note.txt"), "one\nchanged\n").unwrap();
+        let mut platform = platform();
+        let (note, session) = open_session(&mut platform, &root.join("note.txt"));
+        let lines = || -> Vec<usize> {
+            (session.gutter_marks().iter())
+                .map(|item| item.mark.line)
+                .collect()
+        };
+        await_git(&mut platform, |_| lines() == [2]);
+
+        platform
+            .source_edits(
+                note,
+                &[retrowork_platform::document_session::SourceEdit {
+                    old_range: 0..0,
+                    new_end: 4,
+                    text: ropey::Rope::from("new\none\nchanged\n"),
+                }],
+            )
+            .unwrap();
+        assert_eq!(lines(), [3], "the edit moves the mark and hides nothing");
+        await_git(&mut platform, |_| lines() == [1, 3]);
+
+        // Unsaved text equal to the index has no marks when the tab returns.
+        open_session(&mut platform, &root.join("other.txt"));
+        assert_eq!(lines(), [1, 3]);
+        fs::write(root.join("note.txt"), "new\none\nchanged\n").unwrap();
+        git(&root, &["add", "note.txt"]);
+        platform.activate_document(note);
+        await_git(&mut platform, |_| lines().is_empty());
     }
 
     #[test]

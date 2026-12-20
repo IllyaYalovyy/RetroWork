@@ -29,9 +29,9 @@ use gpui::{
 use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, LoadOutcome, MenuId, Module,
-    ModuleManifest, Package, Platform, PlatformBuilder, PropertyModel, Shell, StateStore, Tone,
-    TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider,
+    ActivationContext, ActivationError, CommandId, Dependency, GutterMark, LoadOutcome,
+    MenuContext, MenuId, Module, ModuleManifest, Package, Platform, PlatformBuilder, PropertyModel,
+    Shell, StateStore, Tone, TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{COMMAND_CLEAR_OUTPUT, MENU_TOOLS, VIEW_OUTPUT},
 };
 use retrowork_testkit::{
@@ -466,8 +466,8 @@ fn pass(name: &str, cx: &mut TestAppContext) {
     }
 }
 
-#[gpui::test]
-fn editable_git_review_through_project_view_and_editor(cx: &mut TestAppContext) {
+/// Opens the Git fixture as a project. The directory holds `git-project`.
+fn launch_git_project(cx: &mut TestAppContext) -> (tempfile::TempDir, Headless) {
     cx.background_executor.allow_parking();
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("git-project");
@@ -499,6 +499,100 @@ fn editable_git_review_through_project_view_and_editor(cx: &mut TestAppContext) 
     }
     let mut driver = Headless::launch(cx, platform);
     driver.files = Some(fixture.path().to_owned());
+    (fixture, driver)
+}
+
+#[gpui::test]
+fn git_marks_stay_in_every_frame_while_editing(cx: &mut TestAppContext) {
+    let (fixture, mut driver) = launch_git_project(cx);
+    run(scenarios::GIT_MARKS, &mut driver).unwrap();
+    let root = fixture.path().join("git-project");
+    scenarios::check_git_marks(&mut Ui::new(&mut driver), &root).unwrap();
+}
+
+/// Adds a button beside the first line, which the next edit removes until the
+/// plugin has looked at the text again.
+struct LineAction;
+
+impl Module for LineAction {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(
+            "test.line-action",
+            "Line Action",
+            semver::Version::new(0, 1, 0),
+        )
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.on_gutter_click(|_, _| Ok(()))?;
+        let command = CommandId::literal("test.line-action.show");
+        cx.command(command.clone(), "Show Line Action", |cx| {
+            let document = cx.shell.active_document().expect("an open source");
+            let revision = document.provider.session().expect("a source").revision();
+            let mark = GutterMark {
+                line: 1,
+                kind: "test-line-action".into(),
+                description: "Line action".into(),
+            };
+            cx.set_gutter_snapshot(document.id, revision, vec![(mark, Tone::Info)])
+        })?;
+        cx.context_menu_item(
+            MenuContext::Gutter("test-line-action".into()),
+            "run",
+            "Run",
+            command.clone(),
+            None,
+            10,
+        )?;
+        cx.key_binding("ctrl-alt-shift-y", command, None)
+    }
+}
+
+#[gpui::test]
+fn typing_moves_no_text_while_gutter_buttons_are_refreshed(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    fs::write(&path, "note\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(LineAction)
+        .build();
+    retrowork_editor::open_source_file(platform.shell_mut(), &path);
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("ctrl-alt-shift-y").unwrap();
+    ui.visible("doc.gutter-action.1").unwrap();
+    let before = ui.visible("doc.caret").unwrap().bounds.x;
+    ui.type_text("x").unwrap();
+    ui.expect_absent("doc.gutter-action.1").unwrap();
+    let typed = ui.visible("doc.caret").unwrap().bounds.x;
+    assert!(
+        (before..before + 15.).contains(&typed),
+        "{before} then {typed}"
+    );
+}
+
+#[gpui::test]
+fn a_dropped_key_beside_git_marks_is_noticed(cx: &mut TestAppContext) {
+    let (_fixture, mut driver) = launch_git_project(cx);
+    scenarios::prepare_git_marks(&mut Ui::new(&mut driver)).unwrap();
+    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(300));
+    let error = scenarios::extend_marked_line(&mut Ui::new(&mut broken)).unwrap_err();
+    assert!(
+        error.contains("timed out waiting for Ln 7, Col 9"),
+        "{error}"
+    );
+}
+
+#[gpui::test]
+fn editable_git_review_through_project_view_and_editor(cx: &mut TestAppContext) {
+    let (fixture, mut driver) = launch_git_project(cx);
+    let root = fixture.path().join("git-project");
     scenarios::review_git_changes(&mut Ui::new(&mut driver)).unwrap();
 
     let output = std::process::Command::new("git")

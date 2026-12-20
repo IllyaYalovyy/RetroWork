@@ -532,6 +532,18 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "git-review",
     },
     Subject {
+        scenario: crate::scenarios::GIT_MARKS,
+        control: crate::scenarios::DROPPED_MARKED_EDIT,
+        checkpoints: &[
+            "marks-before-typing",
+            "marks-after-typing",
+            "marks-after-insertion",
+            "marks-after-deletion",
+            "marks-after-tab-changes",
+        ],
+        prefix: "git-marks",
+    },
+    Subject {
         scenario: crate::scenarios::GIT_SYNC,
         control: crate::scenarios::DROPPED_BRANCH_PICKER,
         checkpoints: &[
@@ -1012,18 +1024,11 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[
-    Review {
-        scenario: crate::scenarios::OPEN_FOLDER,
-        checkpoints: &[],
-        pickers: false,
-    },
-    Review {
-        scenario: crate::scenarios::OPEN_CARGO_CHECKOUT,
-        checkpoints: &[],
-        pickers: false,
-    },
-];
+pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
+    scenario: crate::scenarios::GIT_MARKS,
+    checkpoints: &[],
+    pickers: false,
+}];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

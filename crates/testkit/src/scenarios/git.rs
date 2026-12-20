@@ -483,7 +483,7 @@ fn base_selection_start(value: Option<&str>) -> Option<usize> {
     value?.split_once("..=")?.0.parse().ok()
 }
 
-fn git_menu(ui: &mut Ui<'_>, item: &str) -> Outcome {
+pub(super) fn git_menu(ui: &mut Ui<'_>, item: &str) -> Outcome {
     ui.click("menu.view")?;
     let mark = ui.trace_mark()?;
     let control = format!("menu.view.{item}");

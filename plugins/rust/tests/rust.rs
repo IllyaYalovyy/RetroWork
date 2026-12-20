@@ -5797,10 +5797,9 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
     platform
         .execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)
         .unwrap();
-    settle(&mut platform, "undo removes the module", |_| {
-        !created.exists()
+    settle(&mut platform, "undo removes the module and its tab", |p| {
+        !created.exists() && p.shell().active_document().unwrap().id == parent
     });
-    assert_eq!(platform.shell().active_document().unwrap().id, parent);
     settle(&mut platform, "the parent is highlighted again", |p| {
         shows(p, &nested)
     });

@@ -107,7 +107,10 @@ One worker coalesces edits and saves for 120 ms and polls every two seconds
 while projects or an editor file are open. A fresh read picks up externally
 replaced indexes and refs, including those outside the visible project tree.
 The platform inbox hands results back to the UI, which checks the project set
-or the document identity and revision before applying them. Gutter comparison
+or the document identity and revision before applying them. Shown marks stay
+while a comparison is pending and after a tab change. The platform moves them
+with each edit, and the next result replaces them. They are cleared first only
+when the document's file or the base of the comparison changes. Gutter comparison
 uses the in-memory text and applies built-in Git normalization before comparing
 it with stage zero. Deletions are anchored on the next surviving line or the
 last line of the buffer. Repository errors retain their reason in Changes or
@@ -837,7 +840,9 @@ strip, including unmarked rows. The platform checks the active document,
 line and revision before delivering the event in module ID order. Marks on
 the same line share one indicator, and its tooltip lists them by module ID,
 kind and description. The gutter uses the editor's display layout and
-decoration strip. Changing a mark leaves the text and caret in place.
+decoration strip. Once a document has shown a menu button in the gutter, the
+button's room stays, so refreshing the buttons after an edit moves neither the
+marks nor the text. Changing a mark leaves the text and caret in place.
 
 The editing session tracks byte positions through typing and undo so marks
 can return to their original lines after a join is undone. The document
@@ -847,7 +852,10 @@ changes share a group, up to 1,000 changes. Edits share identical position
 snapshots. To bound memory, the document also drops the oldest groups when
 it would exceed 256,000 saved positions. An inverse edit restores the
 positions from the latest record. A reload resets the history. Whole lines
-that disappear hide their marks. Both sides of the deletion gap track edits.
+that disappear hide their marks, including an empty line joined to the text
+above it. A marked empty line keeps its mark when text is typed on it and when
+whole lines above it are inserted or deleted. Both sides of the deletion gap
+track edits.
 Matching lines added to the gap or returned by a replacement can restore
 hidden marks and their columns.
 Each returning line restores marks from one original row, including marks

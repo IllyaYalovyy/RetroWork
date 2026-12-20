@@ -376,6 +376,17 @@ unfinished and then to one whose configuration is invalid, and
 checks that no configuration is written and that the broken manifests stay as
 they were.
 
+The `git-marks-while-typing` scenario runs native and as a headless test. It
+types on marked lines in a comparison and in the ordinary editor, breaks,
+inserts, deletes and undoes lines, saves, and switches tabs while a comparison
+is pending. It reads the marks of every frame it observes. Each file may show
+only the marks from before an edit, those the edit moved, and the refreshed
+ones, in that order, so a mark that blinks fails it. The sequences are saved as
+`*-frames.json` beside the screenshots. At the end the marks must match `git
+diff`. Staging the file and taking it back then removes the marks for a moment,
+which the same check must reject although the first and last frames are equal. A
+dropped key must fail the scenario too.
+
 The native `follow-active-file` scenario opens two packages whose files have
 the same names, each in its own Git repository. With closed module trees it
 opens files by keyboard, one of them a module that the configuration turns off,

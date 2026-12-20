@@ -25,6 +25,7 @@ mod dependency_changes;
 mod everyday;
 mod follow;
 mod git;
+mod git_marks;
 mod git_sync;
 mod open_folder;
 mod panes;
@@ -65,6 +66,9 @@ pub use git::{
     DROPPED_GIT_CHANGES, DROPPED_GIT_COMMIT, DROPPED_GIT_REVIEW, GIT_REVIEW, click_git_commit,
     commit_everyday, expect_git_commit_undelivered, git_fixture, next_git_change, open_git_changes,
     prepare_git_commit, prepare_git_review, review_git_changes, seed_git, seed_row_icons_git,
+};
+pub use git_marks::{
+    DROPPED_MARKED_EDIT, GIT_MARKS, check_git_marks, extend_marked_line, prepare_git_marks,
 };
 pub use git_sync::{
     DROPPED_BRANCH_PICKER, GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync,
@@ -205,6 +209,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: GIT_REVIEW,
         proves: "opens HEAD and index comparisons, navigates and reverts hunks, undoes the revert, and edits and saves through the ordinary source",
         run: git::git_changes,
+        native_only: true,
+    },
+    Scenario {
+        name: GIT_MARKS,
+        proves: "keeps existing Git marks in every observed frame while typing in and outside a comparison, inserting, deleting, undoing, saving and switching tabs; matches the settled marks with git diff and rejects marks that briefly disappear",
+        run: git_marks::git_marks,
         native_only: true,
     },
     Scenario {

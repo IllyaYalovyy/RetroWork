@@ -535,6 +535,74 @@ fn undo_splits_joined_marks_back_to_their_own_lines() {
 }
 
 #[test]
+fn marks_follow_new_empty_rows_and_leave_with_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    fs::write(&path, "alpha\n\nbeta\n").unwrap();
+    let (mut platform, _) = platform();
+    let (document, session) = open(&mut platform, &path);
+    manage(&mut platform, "marker.a.manage", "added").unwrap();
+    let rows = || -> Vec<usize> { marked_rows(&session).iter().map(|row| row.1).collect() };
+
+    // Text typed on the empty row keeps its mark when the row is broken.
+    edit(&mut platform, document, 6..6, "x");
+    edit(&mut platform, document, 7..7, "\n");
+    assert_eq!(rows(), [2]);
+    edit(&mut platform, document, 7..8, "");
+    edit(&mut platform, document, 6..7, "");
+    assert_eq!(rows(), [2]);
+
+    // Nothing of the row is left to mark the row above, until undo.
+    edit(&mut platform, document, 5..6, "");
+    assert_eq!(session.text(), "alpha\nbeta\n");
+    assert!(rows().is_empty());
+    edit(&mut platform, document, 5..5, "\n");
+    assert_eq!(rows(), [2]);
+
+    // A row goes the same way together with its text.
+    edit(&mut platform, document, 6..6, "x");
+    edit(&mut platform, document, 5..7, "");
+    assert!(rows().is_empty());
+    edit(&mut platform, document, 5..5, "\nx");
+    assert_eq!(rows(), [2]);
+
+    // Joined text takes its mark along.
+    edit(&mut platform, document, 5..6, "");
+    assert_eq!(session.text(), "alphax\nbeta\n");
+    assert_eq!(rows(), [1]);
+}
+
+#[test]
+fn whole_lines_above_a_marked_empty_row_come_and_go_without_its_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    fs::write(&path, "\n\nbeta\n").unwrap();
+    let (mut platform, _) = platform();
+    let (document, session) = open(&mut platform, &path);
+    manage(&mut platform, "marker.a.manage", "added").unwrap();
+    let rows = || -> Vec<usize> { marked_rows(&session).iter().map(|row| row.1).collect() };
+
+    // The lines are removed and pasted back in other pieces, so that undo
+    // history cannot answer for the edits.
+    edit(&mut platform, document, 0..0, "A\n");
+    for (lines, row) in [("B\n", 4), ("\nC\n", 5), ("D\r\nE\r\n", 5)] {
+        edit(&mut platform, document, 3..3, lines);
+        assert_eq!(rows(), [row], "{lines:?} pasted");
+        edit(&mut platform, document, 2..3 + lines.len(), "");
+        assert_eq!(session.text(), "A\n\nbeta\n");
+        assert_eq!(rows(), [2], "{lines:?} deleted");
+        edit(&mut platform, document, 2..2, "\n\n");
+        assert_eq!(rows(), [4]);
+        edit(&mut platform, document, 2..3, "");
+        assert_eq!(rows(), [3]);
+    }
+
+    // Enter keeps the row above the break.
+    edit(&mut platform, document, 3..3, "\n  ");
+    assert_eq!(rows(), [3]);
+}
+
+#[test]
 fn replacing_whole_and_partial_lines_keeps_the_surviving_suffix_mark() {
     let (mut platform, _) = platform();
     let directory = tempfile::tempdir().unwrap();

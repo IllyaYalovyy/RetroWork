@@ -114,6 +114,13 @@ pub trait UiDriver {
         Ok(())
     }
 
+    /// Keeps `record`, such as a sequence of frames, as JSON evidence under
+    /// `name`, if the driver can.
+    fn record(&mut self, name: &str, record: serde_json::Value) -> Outcome {
+        let _ = (name, record);
+        Ok(())
+    }
+
     /// The RGB colours painted inside the visible part of element `id`, read
     /// from a captured frame that matches the semantic snapshot.
     fn painted(&mut self, id: &str) -> Outcome<Vec<[u8; 3]>> {
@@ -566,6 +573,12 @@ impl<'a> Ui<'a> {
     /// Asks the driver to keep evidence, such as a screenshot, under `name`.
     pub fn checkpoint(&mut self, name: &str) -> Outcome {
         self.driver.checkpoint(name)
+    }
+
+    /// Asks the driver to keep what a scenario observed, under `name`.
+    pub(crate) fn record(&mut self, name: &str, record: &impl serde::Serialize) -> Outcome {
+        let record = serde_json::to_value(record).map_err(|error| error.to_string())?;
+        self.driver.record(name, record)
     }
 }
 

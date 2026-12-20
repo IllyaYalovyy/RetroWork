@@ -94,8 +94,9 @@ closed may require a new measurement.
   panes scroll independently and hunk navigation reveals both positions.
   Submodule commit changes appear in the parent project.
 - The editable source gutter marks added, modified and deleted lines relative to
-  the Git index, including unsaved edits. Background refresh also picks up
-  external staging, commits and checkouts. Binary and conflicted files and
+  the Git index, including unsaved edits. The marks stay in place while typing
+  and move with their lines until the next refresh. Background refresh also
+  picks up external staging, commits and checkouts. Binary and conflicted files and
   text over 1 MiB omit gutter marks. Status and the gutter report when a path
   requires an external clean filter. Files beneath collapsed sparse index
   directories omit gutter marks and show the reason.

@@ -1903,6 +1903,16 @@ impl UiDriver for App<'_> {
         self.screenshot(name).map(drop)
     }
 
+    fn record(&mut self, name: &str, record: serde_json::Value) -> Outcome {
+        let file = format!("{name}.json");
+        text(std::fs::write(
+            self.evidence.join(&file),
+            text(serde_json::to_vec_pretty(&record))?,
+        ))?;
+        self.screenshots.push(file);
+        Ok(())
+    }
+
     fn painted(&mut self, id: &str) -> Outcome<Vec<[u8; 3]>> {
         let (width, height, rgba, snapshot) = self.matched_frame(id)?;
         let area = snapshot

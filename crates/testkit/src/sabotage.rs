@@ -186,6 +186,10 @@ impl UiDriver for Sabotage<'_> {
         self.inner.checkpoint(name)
     }
 
+    fn record(&mut self, name: &str, record: serde_json::Value) -> Outcome {
+        self.inner.record(name, record)
+    }
+
     fn painted(&mut self, id: &str) -> Outcome<Vec<[u8; 3]>> {
         self.inner.painted(id)
     }
