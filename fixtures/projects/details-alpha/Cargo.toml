@@ -1,0 +1,10 @@
+[package]
+name = "details-alpha"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+extra = []
+
+# A standalone package: do not join a workspace in a parent directory.
+[workspace]

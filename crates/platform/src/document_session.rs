@@ -144,6 +144,34 @@ pub struct Diagnostic {
     pub message: String,
     /// The tool that reported it, such as `rust-analyzer`.
     pub source: String,
+    /// The rest of the tool's report, shown in Problem Details.
+    pub details: Arc<DiagnosticDetails>,
+}
+
+/// What a tool reported about a problem besides its message. Shared, so
+/// that copying a list of problems does not copy their reports.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DiagnosticDetails {
+    /// The tool's name for this kind of problem, such as `E0308`.
+    pub code: Option<String>,
+    /// Address of a page that explains the code.
+    pub link: Option<String>,
+    /// The tool's own explanation of the code, possibly on several lines.
+    pub explanation: Option<String>,
+    /// The whole report as the tool printed it, possibly on several lines.
+    pub rendered: Option<String>,
+    /// Labelled places, notes, help and suggestions, in the tool's order.
+    pub related: Vec<RelatedInformation>,
+}
+
+/// One remark of a [`DiagnosticDetails`], possibly about another place.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RelatedInformation {
+    /// The kind of remark, such as `note` or `help`; empty for a label of a place.
+    pub kind: String,
+    pub message: String,
+    /// The file and the point that the remark is about.
+    pub place: Option<(PathBuf, TextPoint)>,
 }
 
 /// Shared document text and save state, independent of editor views and undo engines.

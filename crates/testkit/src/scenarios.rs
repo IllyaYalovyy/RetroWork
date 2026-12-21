@@ -30,6 +30,7 @@ mod git_sync;
 mod module_recovery;
 mod open_folder;
 mod panes;
+mod problem_details;
 mod shortcuts;
 mod terminal;
 mod verification;
@@ -84,6 +85,11 @@ pub use open_folder::{
 };
 use panes::side_panes;
 pub use panes::{DROPPED_PANE_DIVIDER, MISAIMED_PANE_DIVIDER, SIDE_PANES, choose_right_pane};
+pub use problem_details::{
+    DETAILS_PROJECTS, DROPPED_PROBLEM_DETAILS, PROBLEM_DETAILS, exercise_problem_details,
+    expect_problem_details_closed, open_problem_by_enter, prepare_problem_details,
+    select_problem_by_keyboard,
+};
 pub use shortcuts::{DROPPED_SHORTCUT, KEYBOARD_SHORTCUTS, open_by_shortcut};
 pub use terminal::*;
 pub use verification::{
@@ -449,6 +455,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "project-diagnostics",
         proves: "a failed build lists its error in Problems, which opens the file at the line",
         run: project_diagnostics,
+        native_only: true,
+    },
+    Scenario {
+        name: PROBLEM_DETAILS,
+        proves: "Problems lists Cargo's errors before rust-analyzer's notes; a double-click and Enter open Problem Details for a real Cargo error, with its project, code, span labels, note, help, rustc's text and its explanation of the code, and for rust-analyzer's error in the second of two projects with the same file names, with its code and explanation; their places open, and after an edit and a rebuild the details and their place still belong to that project",
+        run: exercise_problem_details,
         native_only: true,
     },
     Scenario {

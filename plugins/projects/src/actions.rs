@@ -934,7 +934,6 @@ impl ProjectWorkspace {
                     .push(PRIVATE_TOOL_PATH_NOTE.into(), Tone::Muted);
             }
             session.problems.clear();
-            session.selected_problem = None;
             if showing_results {
                 let mut results = testing::TestRun::new(
                     generation,

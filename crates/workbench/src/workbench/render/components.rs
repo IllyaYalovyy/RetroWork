@@ -4,13 +4,29 @@ use super::{
     tables::{STACKED_ROW_HEIGHT, rest_width, stacked_row, stacked_title},
     *,
 };
-use gpui::component::{
-    Sizable as _,
-    list::ListItem,
-    table::{Column, DataTable, TableDelegate, TableEvent, TableState},
-    tree::{TreeEvent, TreeItem, TreeState, tree},
+use gpui::{
+    KeyBinding,
+    component::{
+        Sizable as _,
+        list::ListItem,
+        table::{Column, DataTable, TableDelegate, TableEvent, TableState},
+        tree::{TreeEvent, TreeItem, TreeState, tree},
+    },
 };
 use std::cell::Cell;
+
+/// Key context of the component library's tables.
+const TABLE_CONTEXT: &str = "DataTable";
+
+/// Opens the selected row of a component table, as a double click does.
+#[derive(Clone, Debug, Default, PartialEq, Action)]
+#[action(namespace = retrowork, no_json)]
+struct OpenRow;
+
+/// Binds Enter in component tables to [`OpenRow`].
+pub(in crate::workbench) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("enter", OpenRow, Some(TABLE_CONTEXT))]);
+}
 
 pub(in crate::workbench) struct ComponentTree {
     model: TreeModel,
@@ -147,17 +163,21 @@ impl Workbench {
                 let state = cx.new(|cx| TableState::new(delegate, window, cx).sortable(false));
                 let synced_selections = Rc::new(Cell::new(0_usize));
                 let pending = synced_selections.clone();
+                let target = target.clone();
                 let events = cx.subscribe_in(
                     &state,
                     window,
-                    move |this, _, event: &TableEvent, window, cx| {
-                        if let TableEvent::SelectRow(row) = event {
-                            if pending.get() > 0 {
-                                pending.set(pending.get() - 1);
-                            } else {
-                                this.view_event(&target, ViewEvent::RowSelect(*row), window, cx);
-                            }
+                    move |this, _, event: &TableEvent, window, cx| match event {
+                        TableEvent::SelectRow(_) if pending.get() > 0 => {
+                            pending.set(pending.get() - 1);
                         }
+                        TableEvent::SelectRow(row) => {
+                            this.view_event(&target, ViewEvent::RowSelect(*row), window, cx);
+                        }
+                        TableEvent::DoubleClickedRow(row) => {
+                            this.view_event(&target, ViewEvent::RowActivate(*row), window, cx);
+                        }
+                        _ => {}
                     },
                 );
                 ComponentTable {
@@ -191,6 +211,14 @@ impl Workbench {
         }
         let state = table.state.clone();
         let summary = state.read(cx).delegate().model.summary.clone();
+        let open = cx.listener({
+            let state = state.clone();
+            move |this, _: &OpenRow, window, cx| {
+                if let Some(row) = state.read(cx).selected_row() {
+                    this.view_event(&target, ViewEvent::RowActivate(row), window, cx);
+                }
+            }
+        });
         let table_view = self.fill_width(cx, move |_, width, _, cx| {
             let stacked = state.update(cx, |state, cx| {
                 // The table has a border on both sides.
@@ -210,6 +238,11 @@ impl Workbench {
                 table.into_any_element()
             }
         });
+        let table_view = div()
+            .size_full()
+            .on_action(open)
+            .child(table_view)
+            .into_any_element();
         if summary.is_empty() {
             return table_view;
         }

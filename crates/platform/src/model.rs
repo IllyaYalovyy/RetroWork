@@ -135,6 +135,9 @@ pub enum RowKind {
     Match,
     /// An explanation shown in full, on several lines in a narrow tree.
     Message,
+    /// A line of tool output shown in full as the tool printed it, in a
+    /// fixed-width font so that marks under a quoted line stay aligned.
+    Output,
     /// Tries a failed operation again. One click activates it, like a button,
     /// and its label is shown in full.
     Retry,
@@ -499,6 +502,8 @@ pub enum ViewEvent {
     TreeToggle(String),
     /// A table row was selected.
     RowSelect(usize),
+    /// A table row was opened (double click or Enter).
+    RowActivate(usize),
     /// The text of the view's filter changed.
     FilterChanged(String),
     /// Enter was pressed in the view's input field, with this text.

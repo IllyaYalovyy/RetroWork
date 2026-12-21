@@ -1543,6 +1543,7 @@ mod tests {
             severity: Severity::Error,
             message: "error".into(),
             source: "test".into(),
+            details: Default::default(),
         };
         let diagnostics = [
             diagnostic(length - 1, length),
@@ -1586,6 +1587,7 @@ mod tests {
             severity: Severity::Warning,
             message: "warning".into(),
             source: "test".into(),
+            details: Default::default(),
         };
         let diagnostics = [diagnostic(1, 99_999), diagnostic(2, 2)];
         let selection = TextPoint::new(2, 1)..TextPoint::new(2, 9);

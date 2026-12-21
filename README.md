@@ -340,8 +340,13 @@ for restoring into the same tabs.
 Select a package or target under *Workspace Packages* for Cargo or *Build Targets* for Ninja,
 then Build (`F11`), Run (`F6`), Test (`Alt+F6`) or Stop (`Ctrl+F2`) from the
 Run menu or toolbar. *Build Output* streams the tool's output with its state;
-*Problems* lists compiler errors, and selecting one opens the file at that
-line.
+*Problems* lists errors first, then warnings and notes, and selecting one
+opens the file at that line. Double-click a problem or press `Enter` on it to
+open *Problem Details*: its project, the tool that reported it, its code
+with the compiler's explanation or the language server's link, every
+labelled span, note, help and suggestion, and the compiler's complete text
+line for line. Click a place in the details to open it. The details keep following the selected problem when a build or the
+language server refreshes Problems, and are empty once it is gone.
 
 ### Check, lint, clean and document Cargo projects
 

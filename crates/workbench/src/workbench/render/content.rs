@@ -216,7 +216,8 @@ impl Workbench {
             let target_disclosure = is_folder && node.kind == Some(RowKind::Target);
             let opens_source = node.kind == Some(RowKind::Module);
             let retries = node.kind == Some(RowKind::Retry);
-            let wraps = retries || node.kind == Some(RowKind::Message);
+            let output = node.kind == Some(RowKind::Output);
+            let wraps = retries || output || node.kind == Some(RowKind::Message);
             let target = target.clone();
             let disclosure_target = target.clone();
             let disclosure_node = node_id.clone();
@@ -325,7 +326,7 @@ impl Workbench {
                                 )
                         })
                 }))
-                .children(node.kind.map(|kind| {
+                .children(node.kind.filter(|_| !output).map(|kind| {
                     div()
                         .h(px(ROW_HEIGHT))
                         .flex_none()
@@ -347,6 +348,9 @@ impl Workbench {
                             } else {
                                 label.truncate()
                             }
+                        })
+                        .when(output, |label| {
+                            label.font_family(cx.theme().mono_font_family.clone())
                         })
                         .child(node.label.clone()),
                 )

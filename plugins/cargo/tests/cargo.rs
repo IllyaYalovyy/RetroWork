@@ -768,6 +768,7 @@ fn projects_and_files_share_documents_and_report_diagnostics() {
                 line: 1,
                 column: 1,
             }),
+            details: Default::default(),
         }],
     );
 

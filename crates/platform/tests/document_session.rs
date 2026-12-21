@@ -534,6 +534,7 @@ fn the_cursor_and_diagnostics_are_shared_by_every_view_of_the_session() {
         severity: Severity::Warning,
         message: "unused".into(),
         source: "checker".into(),
+        details: Default::default(),
     };
     session.set_diagnostics(vec![diagnostic.clone()]);
     let shown = other_view.diagnostics();

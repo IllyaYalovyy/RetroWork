@@ -27,7 +27,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind,
     FocusTarget, MenuId, Module, ModuleManifest, Platform, SourceChoiceEvent, TableModel,
     TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
-    document_session::{DocumentSession, SourceEvent},
+    document_session::{DiagnosticDetails, DocumentSession, RelatedInformation, SourceEvent},
     task::Cancellation,
 };
 use semver::Version;
@@ -3342,7 +3342,7 @@ fn platform_with_problems(project: &Project, flags: &[&str]) -> Platform {
 /// The messages in the Problems view.
 fn problems(platform: &Platform) -> Vec<String> {
     match platform.view_content(&ViewId::literal(retrowork_projects::VIEW_PROBLEMS)) {
-        Some(ViewContent::Table(table)) => (table.rows.iter())
+        Some(ViewContent::ComponentTable(table)) => (table.rows.iter())
             .map(|row| row.cells[1].clone())
             .collect(),
         other => panic!("not a table: {other:?}"),
@@ -3396,6 +3396,69 @@ fn diagnostics_of_an_older_version_never_reach_the_editor_or_problems() {
         diagnostic_params(&project, 1, "about version 1"),
     );
     assert_eq!(problems(&platform), ["about version 2"]);
+}
+
+#[test]
+fn diagnostics_keep_their_code_explanation_and_related_places() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "🚀 bad").unwrap();
+    let mut platform = project.platform(&[]);
+    let id = open_ready(&mut platform, &project);
+    let related = |name: &str, message: &str| json!({ "location": { "uri": project.uri(name), "range": range(0, 3) }, "message": message });
+    publish(
+        &mut platform,
+        id,
+        json!({
+            "uri": project.uri("main.fake"),
+            "diagnostics": [{
+                "range": range(0, 3),
+                "message": "`bad` found",
+                "code": 42,
+                "codeDescription": { "href": "https://example.invalid/42" },
+                "relatedInformation": [related("main.fake", "here"), related("notes.txt", "there")],
+            }, {
+                "range": range(0, 0),
+                "message": "plain",
+                "code": "named",
+            }],
+        }),
+    );
+    let diagnostics = session(&platform, id).unwrap().diagnostics();
+    let details: Vec<_> = (diagnostics.iter())
+        .map(|diagnostic| (diagnostic.message.as_str(), (*diagnostic.details).clone()))
+        .collect();
+    let remark = |name: &str, message: &str, column| RelatedInformation {
+        kind: String::new(),
+        message: message.into(),
+        place: Some((project.file(name), TextPoint::new(1, column))),
+    };
+    assert_eq!(
+        details,
+        [
+            (
+                "plain",
+                DiagnosticDetails {
+                    code: Some("named".into()),
+                    ..DiagnosticDetails::default()
+                }
+            ),
+            (
+                "`bad` found",
+                DiagnosticDetails {
+                    code: Some("42".into()),
+                    link: Some("https://example.invalid/42".into()),
+                    explanation: None,
+                    rendered: None,
+                    // The rocket takes two UTF-16 units of the document's text;
+                    // the text of another file is not read.
+                    related: vec![
+                        remark("main.fake", "here", 3),
+                        remark("notes.txt", "there", 4)
+                    ],
+                }
+            ),
+        ]
+    );
 }
 
 #[test]

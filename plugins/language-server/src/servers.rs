@@ -9,6 +9,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,11 +21,12 @@ use lsp_types::{
     DidCloseTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
     DocumentSymbolClientCapabilities, GeneralClientCapabilities, GotoCapability,
     HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams, MarkupKind,
-    ParameterInformationSettings, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
-    ReferenceClientCapabilities, RenameClientCapabilities, SignatureHelpClientCapabilities,
-    SignatureInformationSettings, TextDocumentClientCapabilities, TextDocumentIdentifier,
-    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri,
-    WorkspaceClientCapabilities, WorkspaceEditClientCapabilities, WorkspaceFolder,
+    NumberOrString, ParameterInformationSettings, PublishDiagnosticsClientCapabilities,
+    PublishDiagnosticsParams, ReferenceClientCapabilities, RenameClientCapabilities,
+    SignatureHelpClientCapabilities, SignatureInformationSettings, TextDocumentClientCapabilities,
+    TextDocumentIdentifier, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
+    TextDocumentSyncKind, Uri, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
+    WorkspaceFolder,
     notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
     request::{DocumentDiagnosticRequest, Initialize, Request as _},
 };
@@ -32,7 +34,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Document, DocumentId, DocumentObserver,
     Inbox, ModuleResource, OutputLog, Registry, Severity, Shell, StatusLabel, TextLine, TextModel,
     Tone,
-    document_session::{Diagnostic, DocumentSession},
+    document_session::{Diagnostic, DiagnosticDetails, DocumentSession, RelatedInformation},
     task::ProcessSpec,
 };
 use serde_json::Value;
@@ -2435,6 +2437,7 @@ fn show(
     diagnostics: Vec<lsp_types::Diagnostic>,
 ) {
     let text = session.text();
+    let path = session.path();
     let mut diagnostics: Vec<Diagnostic> = (diagnostics.into_iter().take(MAX_DIAGNOSTICS))
         .map(|diagnostic| Diagnostic {
             start: text::point(Some(&text), diagnostic.range.start, encoding),
@@ -2444,6 +2447,7 @@ fn show(
                 Some(DiagnosticSeverity::WARNING) => Severity::Warning,
                 Some(_) => Severity::Note,
             },
+            details: Arc::new(details(&diagnostic, (&path, &text), encoding)),
             message: diagnostic.message,
             source: diagnostic.source.unwrap_or_else(|| source.to_owned()),
         })
@@ -2451,6 +2455,39 @@ fn show(
     // Editors and lists expect them in the order of the text.
     diagnostics.sort_by_key(|diagnostic| (diagnostic.start, diagnostic.end));
     session.set_diagnostics(diagnostics);
+}
+
+/// The code, its description and the related places of a server's
+/// diagnostic about the document at `path` with `text`. Columns of places in
+/// other files count UTF-16 units as characters, because their text is not
+/// read.
+fn details(
+    diagnostic: &lsp_types::Diagnostic,
+    (path, text): (&Path, &ropey::Rope),
+    encoding: Encoding,
+) -> DiagnosticDetails {
+    let related = (diagnostic.related_information.iter().flatten()).map(|related| {
+        let location = &related.location;
+        let file = path_of(&location.uri);
+        let text = (file.as_deref() == Some(path)).then_some(text);
+        let point = text::point(text, location.range.start, encoding);
+        RelatedInformation {
+            kind: String::new(),
+            message: related.message.clone(),
+            place: file.map(|file| (file, point)),
+        }
+    });
+    DiagnosticDetails {
+        code: diagnostic.code.as_ref().map(|code| match code {
+            NumberOrString::Number(number) => number.to_string(),
+            NumberOrString::String(text) => text.clone(),
+        }),
+        link: (diagnostic.code_description.as_ref())
+            .map(|description| description.href.to_string()),
+        explanation: None,
+        rendered: None,
+        related: related.collect(),
+    }
 }
 
 /// Removes a document's diagnostics, if it has any.

@@ -42,8 +42,9 @@ use retrowork_platform::{
     },
 };
 use retrowork_projects::{
-    ActionId, BuildConfiguration, DependencyFiles, Diagnostic, Interpretation, Location, Project,
-    ProjectProvider, ProjectRegistry, Request, Scope, SettingField, Severity, Target, TargetKind,
+    ActionId, BuildConfiguration, DependencyFiles, Diagnostic, DiagnosticDetails, Interpretation,
+    Location, Project, ProjectProvider, ProjectRegistry, RelatedInformation, Request, Scope,
+    SettingField, Severity, Target, TargetKind,
 };
 use semver::Version;
 use serde_json::Value;
@@ -190,29 +191,15 @@ fn compiler_diagnostic(
     let primary = message
         .get("spans")
         .and_then(Value::as_array)
-        .and_then(|spans| {
-            spans
-                .iter()
-                .find(|span| span.get("is_primary").and_then(Value::as_bool) == Some(true))
-        })?;
-    let number = |key: &str| {
-        primary
-            .get(key)
-            .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(1)
-    };
-    let location = primary
-        .get("file_name")
-        .and_then(Value::as_str)
-        .map(|file| Location {
-            file: retrowork_platform::document_file::identity(&project.root.join(file)),
-            line: number("line_start"),
-            column: number("column_start"),
-        });
+        .and_then(|spans| spans.iter().find(|span| is_primary(span)))?;
+    let location = span_place(project, primary).map(|(file, start)| Location {
+        file,
+        line: start.line,
+        column: start.column,
+    });
     let end = location
         .as_ref()
-        .map(|_| TextPoint::new(number("line_end"), number("column_end")));
+        .map(|_| TextPoint::new(number(primary, "line_end"), number(primary, "column_end")));
     let mut text = message["message"].as_str().unwrap_or_default().to_owned();
     if let Some(code) = message["code"]["code"]
         .as_str()
@@ -225,9 +212,96 @@ fn compiler_diagnostic(
             severity,
             message: text,
             location,
+            details: Arc::new(compiler_details(project, message)),
         },
         end,
     ))
+}
+
+/// What a compiler message says besides its text: its code and rustc's
+/// explanation of it, the labels of its spans, its notes, help and
+/// suggestions, and the whole message as rustc printed it.
+fn compiler_details(project: &Project, message: &Value) -> DiagnosticDetails {
+    fn spans(value: &Value) -> impl Iterator<Item = &Value> {
+        value
+            .get("spans")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    }
+    let mut related: Vec<_> = spans(message)
+        .filter_map(|span| {
+            let label = span
+                .get("label")?
+                .as_str()
+                .filter(|label| !label.is_empty())?;
+            Some(RelatedInformation {
+                kind: String::new(),
+                message: label.to_owned(),
+                place: span_place(project, span),
+            })
+        })
+        .collect();
+    let children = message.get("children").and_then(Value::as_array);
+    for child in children.into_iter().flatten() {
+        let mut text = child["message"].as_str().unwrap_or_default().to_owned();
+        let replacements: Vec<_> = spans(child)
+            .filter_map(|span| span.get("suggested_replacement")?.as_str())
+            .filter(|replacement| !replacement.is_empty())
+            .map(|replacement| format!("`{replacement}`"))
+            .collect();
+        if !replacements.is_empty() {
+            text.push_str(&format!(": {}", replacements.join(", ")));
+        }
+        related.push(RelatedInformation {
+            kind: child["level"].as_str().unwrap_or_default().to_owned(),
+            message: text,
+            place: (spans(child).find(|span| is_primary(span)))
+                .or_else(|| spans(child).next())
+                .and_then(|span| span_place(project, span)),
+        });
+    }
+    DiagnosticDetails {
+        code: message["code"]["code"].as_str().map(str::to_owned),
+        link: None,
+        explanation: text_block(&message["code"]["explanation"]),
+        rendered: text_block(&message["rendered"]),
+        related,
+    }
+}
+
+/// Text of several lines from a compiler message, with each line cut as in
+/// the build output, or `None` when it is missing or blank.
+fn text_block(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim_end();
+    if text.is_empty() {
+        return None;
+    }
+    let lines: Vec<_> = (text.lines())
+        .map(|line| displayed_line(line, false))
+        .collect();
+    Some(lines.join("\n"))
+}
+
+fn is_primary(span: &Value) -> bool {
+    span.get("is_primary").and_then(Value::as_bool) == Some(true)
+}
+
+/// The file and the start of a span of a compiler message.
+fn span_place(project: &Project, span: &Value) -> Option<(PathBuf, TextPoint)> {
+    let file = span.get("file_name")?.as_str()?;
+    Some((
+        retrowork_platform::document_file::identity(&project.root.join(file)),
+        TextPoint::new(number(span, "line_start"), number(span, "column_start")),
+    ))
+}
+
+/// A one-based line or column of a span; 1 when it is missing.
+fn number(span: &Value, key: &str) -> usize {
+    span.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(1)
 }
 
 /// Reads a compiler or Clippy diagnostic and its end point from Cargo's JSON.
@@ -2270,30 +2344,83 @@ mod tests {
 
     #[test]
     fn compiler_messages_become_rendered_lines_and_a_located_diagnostic() {
+        let span = |line: u64, column: u64, primary: bool, label: Option<&str>| {
+            json!({
+                "file_name": "app/src/main.rs", "line_start": line, "line_end": line,
+                "column_start": column, "column_end": column + 3, "is_primary": primary,
+                "label": label, "suggested_replacement": null
+            })
+        };
+        let mut suggestion = span(3, 32, true, None);
+        suggestion["suggested_replacement"] = json!(".to_string()");
         let message = json!({
             "reason": "compiler-message",
             "message": {
                 "level": "error",
                 "message": "mismatched types",
-                "rendered": "error[E0308]: mismatched types\n --> app/src/main.rs:3:18\n",
+                "code": { "code": "E0308", "explanation": "Expected type did not match." },
+                "rendered": "error[E0308]: mismatched types\n --> app/src/main.rs:2:22\n\n",
                 "spans": [
-                    { "file_name": "app/src/other.rs", "line_start": 9, "column_start": 1, "is_primary": false },
-                    { "file_name": "app/src/main.rs", "line_start": 3, "column_start": 18, "is_primary": true }
+                    span(2, 17, false, Some("arguments to this function are incorrect")),
+                    span(2, 22, true, Some("expected `u32`, found floating-point number")),
+                    span(2, 30, false, Some("")),
+                ],
+                "children": [
+                    { "level": "note", "message": "function defined here",
+                      "spans": [span(6, 9, false, Some("")), span(6, 4, true, None)] },
+                    { "level": "help", "message": "try using a conversion method",
+                      "spans": [suggestion] },
+                    { "level": "note", "message": "required by a bound", "spans": [] }
                 ]
             }
         });
+        let file = PathBuf::from("/work/app/src/main.rs");
+        let remark =
+            |kind: &str, message: &str, place: Option<(usize, usize)>| RelatedInformation {
+                kind: kind.into(),
+                message: message.into(),
+                place: place.map(|(line, column)| (file.clone(), TextPoint::new(line, column))),
+            };
         assert_eq!(
             interpret(stdout(&message.to_string())),
             [
                 line("error[E0308]: mismatched types", Tone::Error),
-                line(" --> app/src/main.rs:3:18", Tone::Error),
+                line(" --> app/src/main.rs:2:22", Tone::Error),
+                line("", Tone::Error),
                 Interpretation::Diagnostic(Diagnostic {
                     severity: Severity::Error,
                     message: "mismatched types".into(),
                     location: Some(Location {
-                        file: PathBuf::from("/work/app/src/main.rs"),
-                        line: 3,
-                        column: 18,
+                        file: file.clone(),
+                        line: 2,
+                        column: 22,
+                    }),
+                    details: Arc::new(DiagnosticDetails {
+                        code: Some("E0308".into()),
+                        link: None,
+                        explanation: Some("Expected type did not match.".into()),
+                        rendered: Some(
+                            "error[E0308]: mismatched types\n --> app/src/main.rs:2:22".into()
+                        ),
+                        related: vec![
+                            remark(
+                                "",
+                                "arguments to this function are incorrect",
+                                Some((2, 17))
+                            ),
+                            remark(
+                                "",
+                                "expected `u32`, found floating-point number",
+                                Some((2, 22))
+                            ),
+                            remark("note", "function defined here", Some((6, 4))),
+                            remark(
+                                "help",
+                                "try using a conversion method: `.to_string()`",
+                                Some((3, 32))
+                            ),
+                            remark("note", "required by a bound", None),
+                        ],
                     }),
                 }),
             ]
@@ -2334,6 +2461,7 @@ mod tests {
                     line: 1,
                     column: 1
                 }),
+                details: Arc::default(),
             })]
         );
     }

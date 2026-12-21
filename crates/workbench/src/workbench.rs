@@ -80,6 +80,7 @@ pub fn init(cx: &mut App) {
     gpui::init(cx);
     Theme::change(ThemeMode::Light, None, cx);
     context_menu::bind_keys(cx);
+    render::bind_table_keys(cx);
 }
 
 /// Opens a window showing `platform`.

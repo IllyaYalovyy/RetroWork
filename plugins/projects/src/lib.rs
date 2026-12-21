@@ -51,6 +51,7 @@ pub mod model;
 mod module_tests;
 mod navigation;
 mod packages;
+mod problems;
 mod refresh;
 mod registry;
 mod session;
@@ -64,11 +65,12 @@ pub use coverage::{CoverageCounts, CoverageFile, CoverageRead, CoverageReport};
 pub use dep_info::{CompilerInputs, DependencyFiles};
 pub use dependencies::DependencyPackage;
 pub use health::ProjectIssue;
+use problems::{ProblemDetailsView, ProblemsView};
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
 pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree};
 pub use verification::{CargoOutput, VerificationOutcome, VerificationRun};
-use views::{OutputView, ProblemsView, TreeView};
+use views::{OutputView, TreeView};
 #[cfg(test)]
 use {actions::summary, discovery::resolve_directory};
 
@@ -96,10 +98,10 @@ use retrowork_platform::{
 use semver::Version;
 
 pub use crate::model::{
-    ActionDefinition, ActionId, BuildConfiguration, Diagnostic, Interpretation, Location, Project,
-    ProjectProvider, Request, STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity,
-    SourceRunnable, SourceTest, Target, TargetKind, TestCounts, TestEvent, TestModulePlan,
-    TestOutcome, Unit,
+    ActionDefinition, ActionId, BuildConfiguration, Diagnostic, DiagnosticDetails, Interpretation,
+    Location, Project, ProjectProvider, RelatedInformation, Request, STANDARD_ACTIONS, Scope,
+    SettingField, SettingKind, Severity, SourceRunnable, SourceTest, Target, TargetKind,
+    TestCounts, TestEvent, TestModulePlan, TestOutcome, Unit,
 };
 
 /// Module id that build-tool plugins depend on.
@@ -110,6 +112,8 @@ pub const VIEW_TREE: &str = "projects.tree";
 pub const VIEW_FILES: &str = "projects.files";
 /// Id of the Problems view in the bottom dock.
 pub const VIEW_PROBLEMS: &str = "projects.problems";
+/// Id of the view that shows everything known about the selected problem.
+pub const VIEW_PROBLEM_DETAILS: &str = "projects.problem-details";
 /// Id of the Project Health view.
 pub const VIEW_HEALTH: &str = "projects.health";
 
@@ -318,7 +322,8 @@ struct Session {
     problems: Vec<Diagnostic>,
     tool_commands: BTreeMap<&'static str, TextLine>,
     background_problems: Option<(&'static str, Vec<Diagnostic>)>,
-    selected_problem: Option<usize>,
+    /// The problem last selected in Problems, kept while other rows come and go.
+    selected_problem: Option<problems::ProblemKey>,
     /// The build and run configurations and the active choices.
     configured: configured::Configured,
     argument_saves: argument_save::ArgumentSaves,
@@ -611,7 +616,6 @@ impl ProjectWorkspace {
     ) {
         if let Some(session) = self.state.borrow_mut().session_for_root_mut(root) {
             session.background_problems = Some((source, diagnostics));
-            session.selected_problem = None;
         }
     }
 
@@ -1080,6 +1084,13 @@ impl Module for ProjectsModule {
             ViewLocation::Bottom,
             30,
             Rc::new(ProblemsView(Rc::clone(&workspace))),
+        )?;
+        cx.view(
+            ViewId::literal(VIEW_PROBLEM_DETAILS),
+            "Problem Details",
+            ViewLocation::Bottom,
+            31,
+            Rc::new(ProblemDetailsView(Rc::clone(&workspace))),
         )?;
         cx.view(
             ViewId::literal(VIEW_OUTPUT),
@@ -1651,6 +1662,7 @@ mod tests {
             severity,
             message: "m".into(),
             location: None,
+            details: Default::default(),
         }
     }
 

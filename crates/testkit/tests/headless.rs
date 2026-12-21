@@ -3285,6 +3285,54 @@ fn source_test_gutter_rejects_a_click_on_the_sibling(cx: &mut TestAppContext) {
     scenarios::detect_wrong_source_test(&mut driver).unwrap();
 }
 
+/// A window with both Problem Details projects open and the first one active.
+fn problem_details_window(cx: &mut TestAppContext, directory: &Path) -> Headless {
+    cx.background_executor.allow_parking();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects");
+    let roots = scenarios::DETAILS_PROJECTS.map(|project| directory.join(project));
+    for root in &roots {
+        copy_dir(&fixtures.join(root.file_name().unwrap()), root);
+    }
+    let mut layout = retrowork_platform::DockLayout::default();
+    // Room for every problem of the scenario at once.
+    layout.bottom.size = 320.;
+    let store = StateStore::new(directory.join("state/state.json"));
+    store
+        .save(&serde_json::json!({
+            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
+            "active_views": { "left": "projects.tree" },
+            "layout": layout,
+            "modules": { "retrowork.projects": {
+                "open": [{ "root": roots[0] }, { "root": roots[1] }],
+                "active": roots[0],
+            }},
+        }))
+        .unwrap();
+    let platform = rust_modules()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .state_store(store)
+        .build();
+    Headless::launch(cx, platform)
+}
+
+#[gpui::test]
+fn problem_details_open_from_problems_and_ignore_a_dropped_enter(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = fs::canonicalize(directory.path()).unwrap();
+    let mut driver = problem_details_window(cx, &directory);
+    run(scenarios::PROBLEM_DETAILS, &mut driver).unwrap();
+
+    let mut ui = Ui::new(&mut driver);
+    ui.click(scenarios::PROBLEMS_TAB).unwrap();
+    scenarios::select_problem_by_keyboard(&mut ui).unwrap();
+    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
+    expect_failure(
+        scenarios::open_problem_by_enter(&mut Ui::new(&mut broken)),
+        "trace has no `ui.key_down enter`",
+    );
+    scenarios::expect_problem_details_closed(&mut Ui::new(&mut driver)).unwrap();
+}
+
 #[gpui::test]
 fn rust_analyzer_diagnostics_and_navigation_work_through_the_controls(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();

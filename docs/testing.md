@@ -246,6 +246,21 @@ native `rust-analyzer-lifecycle` scenario opens the workspace fixture's
 document, restarts it through the Tools menu with XTEST input and waits until
 it is Ready again with the document reopened.
 
+The `problem-details` scenario opens the `details-alpha` and `details-beta`
+fixtures, whose `src/main.rs` files are the same, and builds the first with
+real Cargo. It checks that Problems lists Cargo's and rust-analyzer's errors
+before the notes, double-clicks Cargo's multiline error and reads its
+project, code, span labels, note and rustc's text in Problem Details, opens
+the note's place, reads the help and suggestion of the second error, and
+scrolls Problem Details to rustc's explanation of E0308. It
+then selects rust-analyzer's error in the second project with the arrow keys
+and opens it with Enter, reads its project, code and explanation link, opens
+its place, edits that file and rebuilds, and checks that the details, their
+place and the selected row still belong to the second project. Its
+`dropped-keyboard-opening-problem-details` control drops the Enter and
+expects the details to stay closed. It runs natively with XTEST input and
+headlessly with the same steps.
+
 `scenarios::diagnose_and_navigate_rust` runs with real rust-analyzer in both
 drivers: natively as the `rust-analyzer-diagnostics-and-navigation` scenario
 with XTEST input, and headlessly on a copy of the workspace fixture. It types

@@ -186,6 +186,12 @@ impl Session {
         shell.view_context::<ResultContext>(view) == Some(&ResultContext(self.id))
     }
 
+    /// The context that makes a view show this project's displayed check or
+    /// build result.
+    pub(super) fn result_context(&self) -> NativeValue {
+        NativeValue::new(ResultContext(self.id))
+    }
+
     fn begin_verification(&mut self, mut run: Run) -> VerificationRun {
         self.verification.next += 1;
         run.source_revision = self.verification.source_revision;
@@ -357,7 +363,6 @@ impl ProjectWorkspace {
     pub fn invalidate_save_check(&self, root: &Path) {
         if let Some(session) = self.state.borrow_mut().session_for_root_mut(root) {
             session.background_problems = None;
-            session.selected_problem = None;
             if let Some(inputs) = &mut session.verification.automatic_inputs {
                 inputs.complete = false;
             }
@@ -927,10 +932,8 @@ pub(super) fn contribute(
                 session.verification.show_result()
             };
         if view != VIEW_HEALTH && session.verification.shown.is_some() {
-            cx.shell.show_view_with_context(
-                ViewId::literal(view),
-                NativeValue::new(ResultContext(session.id)),
-            );
+            cx.shell
+                .show_view_with_context(ViewId::literal(view), session.result_context());
         } else {
             cx.shell.show_view(ViewId::literal(view));
         }

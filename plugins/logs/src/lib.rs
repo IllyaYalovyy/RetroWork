@@ -429,6 +429,7 @@ impl ViewProvider for SourcesView {
                 self.0.state.borrow_mut().selected_node = Some(node);
             }
             ViewEvent::RowSelect(_)
+            | ViewEvent::RowActivate(_)
             | ViewEvent::FilterChanged(_)
             | ViewEvent::Reveal(_)
             | ViewEvent::Jump(_)
@@ -497,7 +498,8 @@ impl ViewProvider for LogDocumentView {
                     cx.shell.show_view(ViewId::literal(VIEW_RECORD));
                 }
             }
-            ViewEvent::TreeSelect(_)
+            ViewEvent::RowActivate(_)
+            | ViewEvent::TreeSelect(_)
             | ViewEvent::TreeActivate(_)
             | ViewEvent::TreeToggle(_)
             | ViewEvent::Reveal(_)

@@ -14,7 +14,7 @@ mod components;
 mod content;
 mod docks;
 mod tables;
-pub(super) use components::{ComponentTable, ComponentTree};
+pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_table_keys};
 pub(super) use docks::ShownDocks;
 
 /// Keeps the first occurrence of each choice id and gives duplicates numbered

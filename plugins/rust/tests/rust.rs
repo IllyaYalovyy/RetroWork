@@ -3275,7 +3275,7 @@ fn saving_a_shared_target_checks_both_projects_but_an_excluded_package_checks_ne
 }
 
 fn problem_rows(platform: &Platform) -> Vec<Vec<String>> {
-    let ViewContent::Table(table) = platform
+    let ViewContent::ComponentTable(table) = platform
         .view_content(&ViewId::literal(retrowork_projects::VIEW_PROBLEMS))
         .unwrap()
     else {
@@ -5540,6 +5540,7 @@ fn target_badges_follow_module_ownership_through_collapse() {
             line: 1,
             column: 1,
         }),
+        details: Default::default(),
     };
     let files = ViewId::literal(retrowork_projects::VIEW_FILES);
     let files_target = ViewTarget::View(files.clone());

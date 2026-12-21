@@ -10,6 +10,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub use crate::configurations::{BuildConfiguration, SettingField, SettingKind};
@@ -253,7 +254,10 @@ pub struct Request<'a> {
     pub facts: &'a serde_json::Value,
 }
 
-pub use retrowork_platform::Severity;
+pub use retrowork_platform::{
+    Severity,
+    document_session::{DiagnosticDetails, RelatedInformation},
+};
 
 /// A place in a source file; line and column count from 1.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -269,6 +273,8 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,
     pub location: Option<Location>,
+    /// The rest of the tool's report, shown in Problem Details.
+    pub details: Arc<DiagnosticDetails>,
 }
 
 /// What one line of tool output means.

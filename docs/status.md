@@ -447,7 +447,10 @@ closed may require a new measurement.
   Output identify the created path and point to Open Folder or Reload
   Project.
 - rust-analyzer's diagnostics are underlined in the editor and listed in
-  Problems after the build's problems. The Go menu offers Definition,
+  Problems after the build's problems of the same severity, errors first.
+  Double-click or Enter on a problem opens Problem Details with its project,
+  source, code with rustc's explanation or the server's link, related places,
+  span labels, notes, help, suggestions and Cargo's complete compiler text. The Go menu offers Definition,
   Declaration, Type Definition, Implementations, Call Hierarchy, References,
   and Document Symbols. Call Hierarchy lists direct incoming and outgoing
   calls. Ctrl+T opens a live symbol search in Navigation for the workspace
@@ -1112,6 +1115,40 @@ coverage of platform, editor, projects, cargo, ninja, language-server, rust,
 logs and log-stats was 95.07% of lines (11,845 of 12,459), measured with
 `scripts/coverage.sh`; this does not measure the whole application.
 Performance tests remain suspended. No commits or pushes were made.
+
+### Problem Details
+
+Problems uses the component table in both of its modes, so the arrow keys
+move the selection, and a double click or Enter opens Problem Details in the
+bottom dock, or wherever the user moved it. Cargo's parser keeps rustc's code
+and its explanation, span labels, child notes and help with their
+suggestions, and the rendered text on each diagnostic; the Language Servers module keeps the code, its
+explanation link and related locations. Nothing is read back from Build
+Output. The rendered text and the explanation are shown line for line in the
+fixed-width font so the marks under a quoted line stay aligned. Problems
+lists errors, then warnings, then notes, each in reported order. The
+selection is kept by project, source and everything the diagnostic reported,
+so reports that share a message and place but differ in code, notes or
+places each open their own details; a refresh keeps it on the same problem
+without opening its file again, and once that problem is gone nothing is
+selected and the details are empty. Only fully identical problems resolve to
+the first of them. The details look the selection up only in the list
+Problems applies, so a retained check or build result opened earlier from
+the Cargo indicator cannot bring back a problem that ordinary Problems no
+longer lists.
+
+Tests: `plugins/cargo/src/lib.rs` checks the details parsed from a rustc
+message; `plugins/language-server/tests/language_server.rs` checks codes,
+explanation links and related locations with UTF-16 columns;
+`plugins/projects/tests/projects.rs` checks ordering, details, places and the
+selection across refreshes in two projects with the same file names, reports
+that differ only in their details, and a retained check result that must not
+come back after a successful build.
+`crates/testkit/tests/headless.rs` runs the `problem-details` scenario on the
+`details-alpha` and `details-beta` fixtures with real Cargo and
+rust-analyzer, then drops the Enter that would open the details; the native
+scenario and its `dropped-keyboard-opening-problem-details` control use XTEST
+input.
 
 ### Rust declarations, types, implementations, calls and workspace symbols
 

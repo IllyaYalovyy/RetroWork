@@ -1025,6 +1025,20 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "rust-status",
     },
+    Subject {
+        scenario: crate::scenarios::PROBLEM_DETAILS,
+        control: crate::scenarios::DROPPED_PROBLEM_DETAILS,
+        checkpoints: &[
+            "errors-before-notes",
+            "cargo-error-details",
+            "note-opened",
+            "cargo-help-details",
+            "cargo-explanation",
+            "language-server-details",
+            "details-after-refresh",
+        ],
+        prefix: "problem-details",
+    },
 ];
 
 /// Selects evidence from one scenario after the gate verifies it in full.
@@ -1041,7 +1055,11 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[];
+pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
+    scenario: crate::scenarios::PROBLEM_DETAILS,
+    checkpoints: &[],
+    pickers: false,
+}];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

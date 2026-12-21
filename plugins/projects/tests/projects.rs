@@ -19,11 +19,11 @@ use retrowork_platform::{
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_CLOSE, COMMAND_EDIT_CONFIGURATIONS,
     COMMAND_OPEN, COMMAND_OPEN_ITEM, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN,
-    COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST, Diagnostic,
-    Interpretation, Location, MAX_OUTPUT_LINES, Project, ProjectProvider, ProjectRegistry,
-    ProjectWorkspace, ProjectsModule, Request, Scope, SettingField, SettingKind, Severity, Target,
-    TargetKind, TestEvent, TestOutcome, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS,
-    VIEW_TESTS, VIEW_TREE,
+    COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST, CompilerInputs,
+    Diagnostic, Interpretation, Location, MAX_OUTPUT_LINES, Project, ProjectProvider,
+    ProjectRegistry, ProjectWorkspace, ProjectsModule, Request, Scope, SettingField, SettingKind,
+    Severity, Target, TargetKind, TestEvent, TestOutcome, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT,
+    VIEW_PROBLEM_DETAILS, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome,
 };
 use semver::Version;
 
@@ -261,6 +261,7 @@ impl ProjectProvider for FakeProvider {
                     line: number.parse().unwrap_or(1),
                     column: 1,
                 }),
+                details: Default::default(),
             }));
         }
         items
@@ -392,7 +393,7 @@ fn revealed(source: &SourceModel) -> Option<TextPoint> {
 
 fn problems(platform: &Platform) -> TableModel {
     match platform.view_content(&ViewId::literal(VIEW_PROBLEMS)) {
-        Some(ViewContent::Table(table)) => table,
+        Some(ViewContent::ComponentTable(table)) => table,
         other => panic!("not a table: {other:?}"),
     }
 }
@@ -777,6 +778,7 @@ fn diagnostics_of_open_documents_follow_the_task_problems_and_open_their_place()
         severity,
         message: message.into(),
         source: "checker".into(),
+        details: Default::default(),
     };
     sessions[0]
         .1
@@ -820,6 +822,260 @@ fn diagnostics_of_open_documents_follow_the_task_problems_and_open_their_place()
     // Closing a document removes its diagnostics from the list.
     platform.close_document(sessions[1].0);
     assert_eq!(problems(&platform).rows.len(), 2);
+}
+
+/// The labels of Problem Details, top to bottom.
+fn problem_details(platform: &Platform) -> Vec<String> {
+    match platform.view_content(&ViewId::literal(VIEW_PROBLEM_DETAILS)) {
+        Some(ViewContent::Tree(tree)) => (tree.visible().into_iter())
+            .map(|(_, node)| node.label.clone())
+            .collect(),
+        other => panic!("not a tree: {other:?}"),
+    }
+}
+
+#[test]
+fn problem_details_follow_the_selected_problem_through_refreshes() {
+    let first = project("echo 'E main.src:3 cannot compile'; exit 2\n");
+    let second = project("echo ok\n");
+    let mut platform = platform();
+    open(&mut platform, second.path());
+    open(&mut platform, first.path());
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    // Each project has a main.src, and a checker reports the same error in both.
+    let mut sessions = Vec::new();
+    for root in [first.path(), second.path()] {
+        retrowork_editor::open_source(
+            platform.shell_mut(),
+            &root.join("main.src"),
+            TextPoint::default(),
+        );
+        platform.flush_requests().unwrap();
+        let id = platform.shell().active_document().unwrap().id;
+        settle(&mut platform, "the source loads", |platform| {
+            platform
+                .shell()
+                .document(id)
+                .unwrap()
+                .provider
+                .session()
+                .is_some()
+        });
+        sessions.push(
+            platform
+                .shell()
+                .document(id)
+                .unwrap()
+                .provider
+                .session()
+                .unwrap(),
+        );
+    }
+    let opened = platform.shell().active_document().unwrap().id;
+    let diagnostic = |line, severity, message: &str| document_session::Diagnostic {
+        start: TextPoint::new(line, 2),
+        end: TextPoint::new(line, 4),
+        severity,
+        message: message.into(),
+        source: "checker".into(),
+        details: Arc::new(document_session::DiagnosticDetails {
+            code: Some("E1".into()),
+            link: Some("https://example.invalid/E1".into()),
+            explanation: Some("E1 means it does not compile.\n\n    example".into()),
+            rendered: Some(format!("{message}\n  | third")),
+            related: vec![document_session::RelatedInformation {
+                kind: "note".into(),
+                message: "declared here".into(),
+                place: Some((second.path().join("main.src"), TextPoint::new(1, 1))),
+            }],
+        }),
+    };
+    let error = || diagnostic(3, Severity::Error, "cannot compile");
+    let note = || diagnostic(1, Severity::Note, "consider this");
+    sessions[0].set_diagnostics(vec![error()]);
+    sessions[1].set_diagnostics(vec![note(), error()]);
+    let rows = |platform: &Platform| {
+        (problems(platform).rows.iter())
+            .map(|row| row.cells[..3].join(" "))
+            .collect::<Vec<_>>()
+    };
+    let elsewhere = second.path().join("main.src").display().to_string();
+    // Errors come first, also before a note reported above them.
+    assert_eq!(
+        rows(&platform),
+        [
+            "error cannot compile main.src:3:1".to_owned(),
+            "error cannot compile main.src:3:2".to_owned(),
+            format!("error cannot compile {elsewhere}:3:2"),
+            format!("note consider this {elsewhere}:1:2"),
+        ]
+    );
+
+    // Opening a row shows everything about it, with the project that owns its file.
+    platform
+        .view_event(&view(VIEW_PROBLEMS), ViewEvent::RowActivate(2))
+        .unwrap();
+    platform.flush_requests().unwrap();
+    assert_eq!(
+        platform.shell().active_view(ViewLocation::Bottom),
+        Some(&ViewId::literal(VIEW_PROBLEM_DETAILS))
+    );
+    assert_eq!(platform.shell().active_document().unwrap().id, opened);
+    let expected = [
+        "error: cannot compile".to_owned(),
+        format!("Project: demo ({})", second.path().display()),
+        "Source: checker".into(),
+        "Location: main.src:3:2".into(),
+        "Code: E1".into(),
+        "Explanation: https://example.invalid/E1".into(),
+        "main.src:1:1: note: declared here".into(),
+        "Output of checker:".into(),
+        "cannot compile".into(),
+        "  | third".into(),
+        "Explanation of E1:".into(),
+        "E1 means it does not compile.".into(),
+        "".into(),
+        "    example".into(),
+    ];
+    assert_eq!(problem_details(&platform), expected);
+    assert_eq!(problems(&platform).selected, Some(2));
+
+    // A remark with a place opens it in that project's file.
+    platform
+        .view_event(
+            &view(VIEW_PROBLEM_DETAILS),
+            ViewEvent::TreeSelect("related.0".into()),
+        )
+        .unwrap();
+    platform.flush_requests().unwrap();
+    let active = platform.shell().active_document().unwrap();
+    assert_eq!(
+        PathBuf::from(&active.resource),
+        second.path().join("main.src")
+    );
+    let source = match platform.document_content(active.id) {
+        Some(ViewContent::Source(source)) => source,
+        other => panic!("not source: {other:?}"),
+    };
+    assert_eq!(revealed(&source), Some(TextPoint::new(1, 1)));
+
+    // A new row above it moves the selection with the problem, not the index.
+    sessions[0].set_diagnostics(vec![note(), diagnostic(2, Severity::Error, "new"), error()]);
+    assert_eq!(problems(&platform).selected, Some(3));
+    assert_eq!(problem_details(&platform), expected);
+
+    // While it is gone, nothing is selected and the details are empty.
+    platform
+        .shell_mut()
+        .show_view(ViewId::literal(VIEW_PROBLEMS));
+    platform.flush_requests().unwrap();
+    sessions[1].set_diagnostics(vec![note()]);
+    assert_eq!(problems(&platform).rows.len(), 5);
+    assert_eq!(problems(&platform).selected, None);
+    assert!(problem_details(&platform).is_empty());
+    // A different problem at the same place is not it.
+    sessions[1].set_diagnostics(vec![note(), diagnostic(3, Severity::Error, "other")]);
+    assert_eq!(problems(&platform).selected, None);
+
+    // When it comes back it is selected again, without opening anything.
+    let before = platform.shell().active_document().unwrap().id;
+    sessions[1].set_diagnostics(vec![note(), error()]);
+    platform.flush_requests().unwrap();
+    assert_eq!(problems(&platform).selected, Some(3));
+    assert_eq!(problem_details(&platform), expected);
+    assert_eq!(platform.shell().active_document().unwrap().id, before);
+    assert_eq!(
+        platform.shell().active_view(ViewLocation::Bottom),
+        Some(&ViewId::literal(VIEW_PROBLEMS))
+    );
+
+    // Choosing another row replaces it; the task's problem belongs to the active project.
+    platform
+        .view_event(&view(VIEW_PROBLEMS), ViewEvent::RowSelect(0))
+        .unwrap();
+    assert_eq!(problems(&platform).selected, Some(0));
+    let details = problem_details(&platform);
+    assert_eq!(
+        details[1],
+        format!("Project: demo ({})", first.path().display())
+    );
+    assert_eq!(details[2], "Source: Fake");
+
+    // Reports with the same message and place but their own details each
+    // open what they reported.
+    let coded = |code: &str| {
+        let mut diagnostic = error();
+        Arc::make_mut(&mut diagnostic.details).code = Some(code.into());
+        diagnostic
+    };
+    sessions[1].set_diagnostics(vec![coded("E2"), coded("E3")]);
+    for (row, code) in [(4, "Code: E3"), (3, "Code: E2")] {
+        platform
+            .view_event(&view(VIEW_PROBLEMS), ViewEvent::RowActivate(row))
+            .unwrap();
+        platform.flush_requests().unwrap();
+        assert_eq!(problems(&platform).selected, Some(row));
+        assert_eq!(problem_details(&platform)[4], code);
+    }
+
+    // The other project keeps its own selection, which is none.
+    platform
+        .view_event(&view(VIEW_TREE), ViewEvent::TreeSelect("p1/project".into()))
+        .unwrap();
+    assert_eq!(problems(&platform).selected, None);
+    assert!(problem_details(&platform).is_empty());
+}
+
+#[test]
+fn problem_details_keep_to_the_list_problems_applies() {
+    let directory = project("echo ok\n");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    // A failed check whose result the Cargo indicator shows in Problems.
+    let error = Diagnostic {
+        severity: Severity::Error,
+        message: "cannot compile".into(),
+        location: Some(Location {
+            file: directory.path().join("main.src"),
+            line: 3,
+            column: 1,
+        }),
+        details: Default::default(),
+    };
+    let token = (workspace(&platform))
+        .begin_save_check(directory.path(), "cargo check", None)
+        .unwrap();
+    assert!(workspace(&platform).finish_verification(
+        token,
+        VerificationOutcome::SourceErrors,
+        [&error],
+        CompilerInputs::default()
+    ));
+    execute(&mut platform, "projects.show-cargo-status").unwrap();
+    assert_eq!(problems(&platform).rows.len(), 1);
+
+    // Its details take the place of Problems and keep to that result.
+    platform
+        .view_event(&view(VIEW_PROBLEMS), ViewEvent::RowActivate(0))
+        .unwrap();
+    platform.flush_requests().unwrap();
+    assert_eq!(
+        platform.shell().active_view(ViewLocation::Bottom),
+        Some(&ViewId::literal(VIEW_PROBLEM_DETAILS))
+    );
+    assert_eq!(problem_details(&platform)[0], "error: cannot compile");
+
+    // After a successful build, ordinary Problems does not list the error,
+    // and the retained result does not bring its details back.
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    for shown in [VIEW_PROBLEMS, VIEW_PROBLEM_DETAILS] {
+        platform.shell_mut().show_view(ViewId::literal(shown));
+        platform.flush_requests().unwrap();
+        assert!(problems(&platform).rows.is_empty());
+        assert!(problem_details(&platform).is_empty());
+    }
 }
 
 #[test]

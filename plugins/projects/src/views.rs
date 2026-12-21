@@ -1,4 +1,4 @@
-//! Project tree, task output and diagnostics views.
+//! Project tree and task output views.
 
 use super::*;
 
@@ -365,6 +365,7 @@ impl TreeView {
             | ViewEvent::Jump(_)
             | ViewEvent::Native(_)
             | ViewEvent::RowSelect(_)
+            | ViewEvent::RowActivate(_)
             | ViewEvent::FilterChanged(_)
             | ViewEvent::InputEdited(_)
             | ViewEvent::InputAction { .. } => Ok(()),
@@ -416,161 +417,4 @@ fn output(log: &BoundedLog, mut header: TextLine, empty_hint: &str) -> ViewConte
         header: Some(header),
         selected: None,
     })
-}
-
-pub(super) struct ProblemsView(pub(super) Rc<ProjectWorkspace>);
-
-/// A row of the Problems view and who reported it.
-struct Problem {
-    diagnostic: Diagnostic,
-    source: String,
-}
-
-impl ProblemsView {
-    fn location_text(root: &Path, location: &Location) -> String {
-        let file = location.file.strip_prefix(root).unwrap_or(&location.file);
-        format!("{}:{}:{}", file.display(), location.line, location.column)
-    }
-
-    /// The diagnostics of the active project's last task, then those of every
-    /// open document in tab order. Task rows come first so their indices stay
-    /// put while documents open and close.
-    fn problems(&self, shell: &Shell) -> (Vec<Problem>, Option<String>) {
-        let state = self.0.state.borrow();
-        if state.active.shows_verification(shell, VIEW_PROBLEMS)
-            && let Some((summary, source, diagnostics)) = state.active.verification.shown_problems()
-        {
-            let rows = diagnostics
-                .iter()
-                .cloned()
-                .map(|diagnostic| Problem {
-                    diagnostic,
-                    source: source.to_owned(),
-                })
-                .collect();
-            return (rows, Some(summary));
-        }
-        let tool = match &state.active.current {
-            Some(ProjectSession {
-                provider: Some(provider),
-                ..
-            }) => provider.name(),
-            _ => "",
-        };
-        let mut problems: Vec<Problem> = (state.active.problems.iter())
-            .map(|diagnostic| Problem {
-                diagnostic: diagnostic.clone(),
-                source: tool.to_owned(),
-            })
-            .collect();
-        if let Some((source, diagnostics)) = &state.active.background_problems {
-            problems.extend(diagnostics.iter().cloned().map(|diagnostic| Problem {
-                diagnostic,
-                source: (*source).to_owned(),
-            }));
-        }
-        for session in shell
-            .documents()
-            .iter()
-            .filter_map(|document| document.provider.session())
-        {
-            let file = session.path();
-            problems.extend(
-                session
-                    .analysis_diagnostics()
-                    .iter()
-                    .map(|diagnostic| Problem {
-                        diagnostic: Diagnostic {
-                            severity: diagnostic.severity,
-                            message: diagnostic.message.clone(),
-                            location: Some(Location {
-                                file: file.clone(),
-                                line: diagnostic.start.line,
-                                column: diagnostic.start.column,
-                            }),
-                        },
-                        source: diagnostic.source.clone(),
-                    }),
-            );
-        }
-        (problems, None)
-    }
-}
-
-impl ViewProvider for ProblemsView {
-    fn content(&self, shell: &Shell) -> ViewContent {
-        let root = match &self.0.state.borrow().active.current {
-            Some(ProjectSession { project, .. }) => project.root.clone(),
-            _ => PathBuf::new(),
-        };
-        let (problems, summary) = self.problems(shell);
-        if let Some(summary) = summary {
-            ViewContent::ComponentTable(problem_table(problems, &root, None, summary))
-        } else {
-            ViewContent::Table(problem_table(
-                problems,
-                &root,
-                self.0.state.borrow().active.selected_problem,
-                String::new(),
-            ))
-        }
-    }
-
-    fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        if let ViewEvent::RowSelect(row) = event {
-            let (problems, summary) = self.problems(cx.shell);
-            let Some(problem) = problems.into_iter().nth(row) else {
-                return Ok(());
-            };
-            if summary.is_none() {
-                self.0.state.borrow_mut().active.selected_problem = Some(row);
-            }
-            if let Some(location) = problem.diagnostic.location {
-                let point = TextPoint::new(location.line, location.column);
-                retrowork_editor::open_source(cx.shell, &location.file, point);
-            }
-        }
-        Ok(())
-    }
-}
-
-fn problem_table(
-    problems: impl IntoIterator<Item = Problem>,
-    root: &Path,
-    selected: Option<usize>,
-    summary: String,
-) -> TableModel {
-    let rows = problems
-        .into_iter()
-        .map(|Problem { diagnostic, source }| TableRow {
-            kind: None,
-            tone: diagnostic.severity.tone(),
-            cells: vec![
-                diagnostic.severity.label().to_owned(),
-                diagnostic.message,
-                diagnostic
-                    .location
-                    .as_ref()
-                    .map(|location| ProblemsView::location_text(root, location))
-                    .unwrap_or_default(),
-                source,
-            ],
-        })
-        .collect();
-    let column = |title: &str, width: Option<f32>| TableColumn {
-        title: title.into(),
-        width,
-    };
-    TableModel {
-        columns: vec![
-            column("Severity", Some(80.)),
-            column("Message", None),
-            column("Location", Some(260.)),
-            column("Source", Some(110.)),
-        ],
-        rows: Rc::new(rows),
-        selected,
-        filter: None,
-        summary,
-    }
 }

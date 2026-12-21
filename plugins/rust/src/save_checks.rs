@@ -391,6 +391,7 @@ impl SaveChecks {
                             severity: Severity::Warning,
                             message: "Cargo diagnostics are incomplete because a Cargo output record exceeded the size limit.".into(),
                             location: None,
+                            details: Arc::default(),
                         }, None));
                         }
                         if omitted {
@@ -398,6 +399,7 @@ impl SaveChecks {
                                 severity: Severity::Warning,
                                 message: format!("Cargo diagnostics are incomplete because Cargo reported more than {MAX_DIAGNOSTICS} diagnostics."),
                                 location: None,
+                                details: Arc::default(),
                             }, None));
                         }
                         let _ = inbox.post_blocking(Box::new(move |cx| {
@@ -584,6 +586,7 @@ impl SaveChecks {
                         severity: diagnostic.severity,
                         message: diagnostic.message.clone(),
                         source: source.into(),
+                        details: Arc::clone(&diagnostic.details),
                     });
             }
         }
@@ -645,6 +648,7 @@ fn failure(tool: CheckTool, reason: &str) -> Diagnostic {
         severity: Severity::Error,
         message: format!("{}: {reason}", tool.label()),
         location: None,
+        details: Arc::default(),
     }
 }
 

@@ -1,0 +1,3 @@
+version = 1
+name = "details-beta"
+provider = "cargo"

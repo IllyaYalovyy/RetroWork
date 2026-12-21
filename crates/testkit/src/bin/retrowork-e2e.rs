@@ -939,6 +939,11 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }, { "root": broken }]);
             (workspace, open)
         }
+        scenarios::PROBLEM_DETAILS => {
+            let [alpha, beta] = scenarios::DETAILS_PROJECTS.map(|project| directory.join(project));
+            let open = serde_json::json!([{ "root": alpha }, { "root": beta }]);
+            (alpha, open)
+        }
         scenarios::LANGUAGE_HEALTH => {
             let workspace = directory.join("fixtures/workspace");
             let repairable = directory.join("fixtures/repairable");
@@ -955,8 +960,9 @@ fn launch_shared_app<'a>(
             "active": workspace,
         }},
     });
-    if scenario == scenarios::DEBUG_RUST {
+    if scenario == scenarios::DEBUG_RUST || scenario == scenarios::PROBLEM_DETAILS {
         let mut layout = retrowork_platform::DockLayout::default();
+        // Room for every problem of the scenario at once.
         layout.bottom.size = 320.;
         saved["layout"] = serde_json::to_value(layout).map_err(|error| error.to_string())?;
     }
@@ -3043,6 +3049,11 @@ fn run_negative_controls(
             scenarios::FOLLOW_FILE,
         ),
         (
+            scenarios::DROPPED_PROBLEM_DETAILS,
+            Fault::DropKeyboard,
+            scenarios::PROBLEM_DETAILS,
+        ),
+        (
             "misaimed-pointer-opening-settings",
             // 40 px lower is below the menu bar, so the File menu never opens.
             Fault::MisaimPointer { dx: 0., dy: 40. },
@@ -3168,6 +3179,11 @@ fn run_negative_controls(
                 if scenario == scenarios::CARGO_CREATION {
                     scenarios::prepare_cargo_creation(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::PROBLEM_DETAILS {
+                    let mut ui = Ui::new(&mut app);
+                    scenarios::prepare_problem_details(&mut ui)?;
+                    scenarios::select_problem_by_keyboard(&mut ui)?;
+                }
                 if name == scenarios::DROPPED_DEBUG_FRAME {
                     scenarios::prepare_debug_frame(&mut Ui::new(&mut app))?;
                 } else if name == scenarios::DROPPED_DEBUG_BREAKPOINT {
@@ -3210,6 +3226,7 @@ fn run_negative_controls(
                             scenarios::confirm_dependency_change(&mut ui)
                         }
                         (scenarios::CARGO_CREATION, _) => scenarios::choose_cargo_binary(&mut ui),
+                        (scenarios::PROBLEM_DETAILS, _) => scenarios::open_problem_by_enter(&mut ui),
                         (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_CHANGES => {
                             scenarios::open_git_changes(&mut ui)
                         }
@@ -3316,6 +3333,9 @@ fn run_negative_controls(
                 {
                     Ui::new(&mut app).expect_no_trace(0, "task.started")?;
                 }
+                if scenario == scenarios::PROBLEM_DETAILS && outcome.is_err() {
+                    scenarios::expect_problem_details_closed(&mut Ui::new(&mut app))?;
+                }
                 if name == scenarios::DROPPED_ATTACH && outcome.is_err() {
                     Ui::new(&mut app).expect_no_trace(0, "debug.attach")?;
                 }
@@ -3332,7 +3352,9 @@ fn run_negative_controls(
                         scenarios::DROPPED_SEMANTIC_SETTING => {
                             "timed out waiting for `doc.source` to read \"[editor]\""
                         }
-                        scenarios::DROPPED_ATTACH => "trace has no `ui.key_down enter`",
+                        scenarios::DROPPED_ATTACH | scenarios::DROPPED_PROBLEM_DETAILS => {
+                            "trace has no `ui.key_down enter`"
+                        }
                         scenarios::DROPPED_SHORTCUT => "trace has no `ui.activate key.ctrl-alt-shift-k`",
                         scenarios::DROPPED_CARGO_CHECK => "trace has no `ui.activate menu.run.cargo.check`",
                         scenarios::DROPPED_COVERAGE => "trace has no `ui.activate menu.run.cargo.coverage`",
