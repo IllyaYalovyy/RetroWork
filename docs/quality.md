@@ -22,6 +22,11 @@ its step with an installation hint.
 gate. Both keep their whole output in `target/check.log` and
 `target/check-fast.log`, and exit with the gate's status.
 
+Full and fast runs share `target/`, so each takes the lock `target/check.lock`
+before writing anything there. A second run in the same checkout waits up to 10
+seconds, then fails. The lock is released when the run and every process it
+started have exited.
+
 ## Code rules checked by tests
 
 `crates/testkit/tests/source_rules.rs` checks the whole workspace:

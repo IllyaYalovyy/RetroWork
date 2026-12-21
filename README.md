@@ -989,6 +989,8 @@ Evidence is written to `target/check.log` (the whole gate run), `target/e2e/`
 `target/perf/report.json` and `target/coverage/`. When `KTASK_ARTIFACT_DIR`
 is set, the gate also copies the native report, evidence for the scenarios
 under review and the coverage summary there as flat files.
+These files are shared by the whole checkout, so only one `scripts/check.sh`
+runs in it at a time; a second one fails after 10 seconds and changes nothing.
 [docs/testing.md](docs/testing.md) explains the test tiers and how to add a
 UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 

@@ -21,6 +21,15 @@ case "${1:-}" in
 esac
 
 mkdir -p target
+# Runs in one checkout share logs, fixtures and evidence, so only one may run.
+# Child processes inherit the lock: it lasts until nothing from a run is left.
+# The wait covers helpers of a finished run that are still shutting down.
+exec {check_lock}>>target/check.lock
+if ! flock -w 10 "$check_lock"; then
+    echo "check: cannot lock target/check.lock; another check may be running in this checkout." >&2
+    echo "       Wait for it to finish. \`fuser -v target/check.lock\` lists the processes holding it." >&2
+    exit 1
+fi
 if [ "$mode" = fast ]; then
     exec > >(tee target/check-fast.log) 2>&1
 else
@@ -112,7 +121,7 @@ if [[ -z ${RETROWORK_E2E_DISPLAY:-} ]]; then
         exit 1
     fi
     # Xvfb picks a free display and prints its number once it accepts clients.
-    exec {xvfb_out}< <(exec Xvfb -displayfd 1 -screen 0 1280x860x24 -nolisten tcp 2>/dev/null)
+    exec {xvfb_out}< <(exec Xvfb -displayfd 1 -screen 0 1280x860x24 -nolisten tcp 2>/dev/null {check_lock}>&-)
     xvfb_pid=$!
     if ! read -r -t 30 xvfb_number <&"$xvfb_out"; then
         echo "Xvfb did not start" >&2
