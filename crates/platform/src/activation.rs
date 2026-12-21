@@ -491,19 +491,19 @@ impl<'a> ActivationContext<'a> {
         self.status_indicator(None, None, move |shell| text(shell).map(StatusLabel::new));
     }
 
-    /// Adds a status indicator that opens an already registered menu.
-    /// Return `None` from `text` to hide the indicator.
+    /// Adds a status indicator, with an optional stable control id, that
+    /// opens an already registered menu. Return `None` from `label` to hide
+    /// the indicator.
     pub fn status_menu(
         &mut self,
+        id: Option<&'static str>,
         menu: MenuId,
-        text: impl Fn(&crate::Shell) -> Option<String> + 'static,
+        label: impl Fn(&crate::Shell) -> Option<StatusLabel> + 'static,
     ) -> Result<(), ActivationError> {
         if !self.menu_exists(&menu) {
             return Err(ActivationError::new(format!("unknown menu `{menu}`")));
         }
-        self.status_indicator(None, Some(StatusAction::Menu(menu)), move |shell| {
-            text(shell).map(StatusLabel::new)
-        });
+        self.status_indicator(id, Some(StatusAction::Menu(menu)), label);
         Ok(())
     }
 

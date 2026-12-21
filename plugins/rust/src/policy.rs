@@ -305,8 +305,14 @@ pub(crate) fn contribute(
             let project = projects
                 .project()
                 .filter(|project| project.provider == "cargo")?;
-            (Policy::at(&projects, &project.root).check == Check::Off)
-                .then(|| StatusLabel::new("Enable checks on save"))
+            (Policy::at(&projects, &project.root).check == Check::Off).then(|| {
+                let mut label = StatusLabel::new("Enable checks");
+                label.detail = Some(
+                    "Saved files are not checked with Cargo. Click to choose checks on save."
+                        .into(),
+                );
+                label
+            })
         },
     );
     let projects = Rc::clone(workspace);

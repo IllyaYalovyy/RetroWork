@@ -327,11 +327,23 @@ closed may require a new measurement.
   require build scripts. The dialog shows when generated code analysis is
   incomplete. Policy changes restart the workspace server with unsaved
   document text intact.
-- The status bar shows the project name, startup and current server-reported
-  work, then returns to **Analysis ready** when the work completes. It shows
-  **Analysis unavailable** if the server fails. If the selected project's
-  workspace lookup fails, the status includes its failure alongside any active
-  work from another project. Empty navigation or assistance answers during
+- The status bar shows startup and current server-reported work, then
+  returns to **Analysis ready** when the work completes. It names a project
+  only when the work belongs to one other than the active project, which the
+  workspace status already names. Work with a reported percentage shows a
+  bar, other work a spinner; both stop when the work ends, fails or the
+  server goes idle. It shows **Analysis unavailable** with an error icon if
+  the server fails and **Partial analysis** with a warning icon if it reports
+  missing parts. If the selected project's workspace lookup fails, the status
+  includes its failure alongside any active work from another project.
+- Status labels stay short and are never cut off: a narrow window hides the
+  transient message and the module count first. Scopes, configurations,
+  Cargo progress lines, full paths and what a click opens are in each label's
+  tooltip. The status message and the editor status line shorten absolute
+  paths to their last part and show the full text on hover. Errors and warnings use different icons, so they differ without
+  color. The editor status line keeps its cursor position after a long state
+  such as a failed save, which it shortens to **Save failed** with an error
+  icon; a conflict with the file on disk has a warning icon. Empty navigation or assistance answers during
   loading, including renames that change no files, say that results may be
   incomplete.
 - **Project Health** lists discovery failures, language-server failures and

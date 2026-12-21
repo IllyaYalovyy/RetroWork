@@ -31,6 +31,12 @@ pub trait UiDriver {
     /// Moves the pointer without pressing a button.
     fn pointer_move(&mut self, at: (f32, f32)) -> Outcome;
 
+    /// Moves the pointer to `at` and rests it there as long as a person
+    /// waits for a tooltip.
+    fn hover(&mut self, at: (f32, f32)) -> Outcome {
+        self.pointer_move(at)
+    }
+
     /// Presses or releases the Control modifier.
     fn control_key(&mut self, held: bool) -> Outcome;
 
@@ -346,6 +352,49 @@ impl<'a> Ui<'a> {
             snapshot.text(id).is_some_and(|text| text.contains(part))
         })
         .map(drop)
+    }
+
+    /// Points at element `id` and waits until its tooltip, element
+    /// `<id>.tooltip`, is drawn whole and contains `part`.
+    pub fn expect_tooltip(&mut self, id: &str, part: &str) -> Outcome {
+        let tooltip = format!("{id}.tooltip");
+        let deadline = Instant::now() + self.patience();
+        let mut aimed = None;
+        loop {
+            let snapshot = self.driver.snapshot()?;
+            let shown = snapshot
+                .find(&tooltip)
+                .filter(|node| node.visible == Some(node.bounds));
+            if shown.is_some_and(|node| node.label.contains(part)) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for the tooltip of `{id}` to contain {part:?}\n  \
+                     tooltip: {:?}\n  elements: {}",
+                    snapshot.find(&tooltip).map(|node| &node.label),
+                    describe(&snapshot)
+                ));
+            }
+            let target = snapshot.find(id).and_then(|node| node.visible);
+            // An open tooltip keeps the text it had when it appeared, and a
+            // status item can move when its neighbours change, so point at
+            // the element again as a person rereading it would.
+            match target {
+                Some(target) if shown.is_some() || aimed != Some(target.center()) => {
+                    if snapshot.find(&tooltip).is_some() {
+                        self.driver
+                            .pointer_move((target.center().0, target.y - target.height))?;
+                        self.wait_for(&format!("the tooltip of `{id}` to close"), |snapshot| {
+                            snapshot.find(&tooltip).is_none()
+                        })?;
+                    }
+                    aimed = Some(target.center());
+                    self.driver.hover(target.center())?;
+                }
+                _ => self.driver.pause(),
+            }
+        }
     }
 
     /// Waits until element `id` is drawn with the given selection state.

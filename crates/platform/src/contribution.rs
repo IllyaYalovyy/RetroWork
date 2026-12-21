@@ -13,7 +13,7 @@ use crate::{
     activation::ExtensionPointHandler,
     command::{CommandContext, CommandError, CommandSpec, RegisteredCommand},
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
-    model::ViewProvider,
+    model::{Severity, ViewProvider},
     shell::Shell,
 };
 
@@ -418,20 +418,43 @@ impl fmt::Display for KeyChord {
 }
 
 /// A visible status label and its optional hover detail.
+///
+/// Keep `text` short enough to stay whole in a narrow window. Paths, scopes,
+/// progress messages and what a click does belong in `detail`.
 pub struct StatusLabel {
     pub text: String,
     pub detail: Option<String>,
-    /// The named operation is waiting and has no determinate progress.
-    pub spinning: bool,
+    /// Work the label names that is still going on, if any.
+    pub progress: Option<StatusProgress>,
+    /// Marks the label as reporting an error or a warning. The status bar
+    /// draws a different icon for each, so they differ without color.
+    pub severity: Option<Severity>,
+}
+
+/// How far the work a status label names has come.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StatusProgress {
+    /// The length of the work is not known. Drawn as a spinner.
+    Unknown,
+    /// The completed share, from 0.0 to 1.0. Drawn as a bar.
+    Known(f32),
 }
 
 impl StatusLabel {
-    /// A label with no separate detail or animation.
+    /// A label with no separate detail, progress or severity.
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             detail: None,
-            spinning: false,
+            progress: None,
+            severity: None,
+        }
+    }
+
+    /// Raises the label's severity to `severity` unless it is already higher.
+    pub fn mark(&mut self, severity: Severity) {
+        if self.severity.is_none_or(|current| severity < current) {
+            self.severity = Some(severity);
         }
     }
 }

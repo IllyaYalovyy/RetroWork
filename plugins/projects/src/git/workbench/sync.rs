@@ -380,7 +380,9 @@ impl Git {
     ) -> Result<(), ActivationError> {
         cx.menu(MenuId::literal(MENU), "Git", 170)?;
         let git = self.clone();
-        cx.status_menu(MenuId::literal(MENU), move |_| git.status_text())?;
+        cx.status_menu(Some("status.git"), MenuId::literal(MENU), move |_| {
+            git.status_label()
+        })?;
         for (order, (operation, name, label)) in Operation::ALL.into_iter().enumerate() {
             let id = CommandId::new(&format!("git.{name}")).expect("valid Git command");
             let git = self.clone();

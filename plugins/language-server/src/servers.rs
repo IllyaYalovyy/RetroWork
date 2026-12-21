@@ -32,8 +32,8 @@ use lsp_types::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Document, DocumentId, DocumentObserver,
-    Inbox, ModuleResource, OutputLog, Registry, Severity, Shell, StatusLabel, TextLine, TextModel,
-    Tone,
+    Inbox, ModuleResource, OutputLog, Registry, Severity, Shell, StatusLabel, StatusProgress,
+    TextLine, TextModel, Tone,
     document_session::{Diagnostic, DiagnosticDetails, DocumentSession, RelatedInformation},
     task::ProcessSpec,
 };
@@ -746,7 +746,9 @@ impl LanguageServers {
             .collect()
     }
 
-    /// Shows the active analysis state first, followed by work in another project.
+    /// Shows the active analysis state first, followed by work in another
+    /// project. The active project is named by the workspace status, so only
+    /// other projects are named here.
     pub(crate) fn status_label(&self, shell: &Shell) -> Option<StatusLabel> {
         let projects = self.projects();
         let state = self.state.borrow();
@@ -754,22 +756,19 @@ impl LanguageServers {
             .active_document()
             .and_then(|tab| state.documents.get(&tab.id))
             .and_then(|tracked| tracked.candidate.as_ref());
-        let failed_name = if let Some((root, name)) = projects.first() {
+        let failed = if let Some((root, _)) = projects.first() {
             state
                 .roots
                 .failures()
                 .any(|(_, folder, _)| {
                     owning_project(&state.open_projects, folder) == Some(root.as_path())
                 })
-                .then(|| format!("{name}: Analysis unavailable · Project Health"))
+                .then(|| failed_label(None, PROJECT_HEALTH))
         } else {
             candidate
                 .filter(|candidate| state.roots.failure(candidate).is_some())
                 .map(|candidate| {
-                    format!(
-                        "{}: Analysis unavailable · Restart Language Servers",
-                        folder_name(candidate.folder())
-                    )
+                    failed_label(Some(&folder_name(candidate.folder())), LANGUAGE_SERVERS)
                 })
         };
         let active = active_server(&state, shell, &projects);
@@ -785,26 +784,23 @@ impl LanguageServers {
                     owning_project(&state.open_projects, candidate.folder()) == Some(root.as_path())
                 })
         });
-        let mut label = match (active_label, failed_name) {
-            (Some(mut label), Some(failure)) => {
-                label.text.push_str(" | ");
-                label.text.push_str(&failure);
-                label
-            }
+        let mut label = match (active_label, failed) {
+            (Some(label), Some(failure)) => join(label, failure),
             (Some(label), None) => label,
-            (None, Some(failure)) => StatusLabel::new(failure),
+            (None, Some(failure)) => failure,
             (None, None) => {
-                let name = projects
-                    .first()
-                    .map(|(_, name)| name.clone())
-                    .or_else(|| candidate.map(|candidate| folder_name(candidate.folder())));
+                let name = if projects.is_empty() {
+                    candidate.map(|candidate| format!("{}: ", folder_name(candidate.folder())))
+                } else {
+                    Some(String::new())
+                };
                 if let Some(name) = name {
                     let mut label = StatusLabel::new(if pending {
-                        format!("{name}: Discovering Rust workspace")
+                        format!("{name}Discovering Rust workspace")
                     } else {
-                        format!("{name}: Rust analysis idle")
+                        format!("{name}Rust analysis idle")
                     });
-                    label.spinning = pending;
+                    label.progress = pending.then_some(StatusProgress::Unknown);
                     label
                 } else {
                     return background.map(|server| Self::server_label(&projects, server));
@@ -812,72 +808,82 @@ impl LanguageServers {
             }
         };
         if let Some(server) = background {
-            let work = Self::server_label(&projects, server);
-            label.text.push_str(" | ");
-            label.text.push_str(&work.text);
-            let mut detail = label.text.clone();
-            for reason in [label.detail.take(), work.detail].into_iter().flatten() {
-                detail.push('\n');
-                detail.push_str(&reason);
-            }
-            label.detail = Some(detail);
-            label.spinning |= work.spinning;
+            label = join(label, Self::server_label(&projects, server));
         }
         Some(label)
     }
 
+    /// The analysis state of `server`, named after its project unless that
+    /// is the active one.
     fn server_label(projects: &[(PathBuf, String)], server: &Server) -> StatusLabel {
         let project = project_name(projects, &server.root);
-        let destination = if project.is_some() {
-            "Project Health"
+        let click = if project.is_some() {
+            PROJECT_HEALTH
         } else {
-            "Restart Language Servers"
+            LANGUAGE_SERVERS
         };
-        let mut reason = None;
-        let mut spinning = false;
-        let mut detail = match server.status() {
+        let mut details = Vec::new();
+        let mut progress = None;
+        let mut severity = None;
+        let mut text = match server.status() {
             ServerState::Starting => {
-                spinning = true;
+                progress = Some(StatusProgress::Unknown);
                 "Starting analysis…".into()
             }
             ServerState::Failed(error) => {
-                reason = Some(error);
-                format!("Analysis unavailable · {destination}")
+                details.push(error);
+                severity = Some(Severity::Error);
+                "Analysis unavailable".into()
             }
-            ServerState::Ready => {
-                spinning = server.indexing() && !server.progress.has_percentage();
-                server.progress.current().unwrap_or_else(|| {
-                    if spinning {
-                        "Indexing Rust".into()
-                    } else {
-                        "Analysis ready".into()
-                    }
-                })
-            }
+            ServerState::Ready => match server.progress.current() {
+                Some((title, done, message)) => {
+                    progress = Some(done.map_or(StatusProgress::Unknown, StatusProgress::Known));
+                    details.extend(message.map(str::to_owned));
+                    title
+                }
+                None if server.indexing() => {
+                    progress = Some(StatusProgress::Unknown);
+                    "Indexing Rust".into()
+                }
+                None => "Analysis ready".into(),
+            },
         };
         if let Some((fatal, message)) = server.analyzer_issue() {
-            reason.get_or_insert(message);
-            let health = if fatal {
-                "Analysis unavailable"
+            let (health, level) = if fatal {
+                ("Analysis unavailable", Severity::Error)
             } else {
-                "Partial analysis"
+                ("Partial analysis", Severity::Warning)
             };
-            detail = if server.indexing() {
-                format!("{health} · {detail}")
+            severity.get_or_insert(level);
+            details.insert(0, message);
+            text = if server.indexing() {
+                format!("{health} · {text}")
             } else {
-                format!("{health} · {destination}")
+                health.into()
             };
-        } else if reason.is_none() {
-            reason = server
+        } else if details.is_empty()
+            && let Some(message) = server
                 .analyzer_status
                 .as_ref()
-                .and_then(|status| status.message.clone());
+                .and_then(|status| status.message.clone())
+        {
+            details.push(message);
         }
-        let name = project.map_or_else(|| folder_name(&server.root), str::to_owned);
+        if severity.is_some() {
+            details.push(click.into());
+        }
+        let named = projects
+            .first()
+            .is_none_or(|(active, _)| *active != server.root);
+        if named {
+            let name = project.map_or_else(|| folder_name(&server.root), str::to_owned);
+            text = format!("{name}: {text}");
+        }
         StatusLabel {
-            text: format!("{name}: {detail}"),
-            detail: reason,
-            spinning,
+            text,
+            detail: (!details.is_empty()).then(|| details.join("\n")),
+            progress,
+            severity,
         }
     }
 
@@ -2082,6 +2088,37 @@ fn project_name<'a>(projects: &'a [(PathBuf, String)], root: &Path) -> Option<&'
         .iter()
         .find(|(candidate, _)| candidate == root)
         .map(|(_, name)| name.as_str())
+}
+
+/// What a click on a failed analysis label opens, for its detail.
+const PROJECT_HEALTH: &str = "Click to open Project Health.";
+const LANGUAGE_SERVERS: &str = "Click to open Language Servers.";
+
+/// The label for a workspace whose analysis cannot start, named after
+/// `folder` when it belongs to no open project.
+fn failed_label(folder: Option<&str>, click: &str) -> StatusLabel {
+    let text = match folder {
+        Some(folder) => format!("{folder}: Analysis unavailable"),
+        None => "Analysis unavailable".into(),
+    };
+    let mut label = StatusLabel::new(text);
+    label.detail = Some(click.into());
+    label.severity = Some(Severity::Error);
+    label
+}
+
+/// Puts `second` after `first` in one label, keeping both details and the
+/// more serious severity. A label has one indicator: the first's progress,
+/// else the second's.
+fn join(mut first: StatusLabel, second: StatusLabel) -> StatusLabel {
+    first.text = format!("{} | {}", first.text, second.text);
+    let details = [first.detail.take(), second.detail].into_iter().flatten();
+    first.detail = Some(details.collect::<Vec<_>>().join("\n")).filter(|detail| !detail.is_empty());
+    first.progress = first.progress.or(second.progress);
+    if let Some(severity) = second.severity {
+        first.mark(severity);
+    }
+    first
 }
 
 fn folder_name(root: &Path) -> String {

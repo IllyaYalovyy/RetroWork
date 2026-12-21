@@ -742,9 +742,12 @@ fn launch_shared_app<'a>(
         scenarios::RUST_STATUS => {
             scenarios::seed_verification(directory)?;
             return App::launch_configured(server, setup, &state, directory, "app", |command| {
+                let (width, height) = scenarios::NARROW_WINDOW;
                 command
                     .env_remove("RUSTUP_TOOLCHAIN")
-                    .env_remove("RUSTUP_TOOLCHAIN_SOURCE");
+                    .env_remove("RUSTUP_TOOLCHAIN_SOURCE")
+                    .arg("--window-size")
+                    .arg(format!("{width}x{height}"));
             });
         }
         scenarios::SAMPLE_LANGUAGE => {
@@ -3517,6 +3520,12 @@ fn run_negative_controls(
             Fault::DropPointer,
         ),
         (
+            &STATUS_DETAILS_CONTROL,
+            scenarios::MISAIMED_STATUS_DETAILS,
+            // 40 px higher is the editor above the status bar.
+            Fault::MisaimPointer { dx: 0.0, dy: -40.0 },
+        ),
+        (
             &LANGUAGE_HEALTH_CONTROL,
             "dropped-pointer-opening-language-server-log",
             Fault::DropPointer,
@@ -3829,6 +3838,14 @@ const LANGUAGE_HEALTH_CONTROL: SourceControl = SourceControl {
 };
 
 /// Drops the Check now click after a compiler error in the second workspace.
+/// Points beside the Cargo status after the compiler error, so its scope stays hidden.
+const STATUS_DETAILS_CONTROL: SourceControl = SourceControl {
+    scenario: scenarios::RUST_STATUS,
+    named: &["status.cargo"],
+    prepare: scenarios::prepare_status_retry,
+    steps: scenarios::read_check_failure,
+};
+
 const STATUS_RETRY_CONTROL: SourceControl = SourceControl {
     scenario: scenarios::RUST_STATUS,
     named: &["status.check-now"],

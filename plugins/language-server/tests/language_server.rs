@@ -25,8 +25,8 @@ use retrowork_language_server::{
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind,
-    FocusTarget, MenuId, Module, ModuleManifest, Platform, SourceChoiceEvent, TableModel,
-    TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    FocusTarget, MenuId, Module, ModuleManifest, Platform, SourceChoiceEvent, StatusProgress,
+    TableModel, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
     document_session::{DiagnosticDetails, DocumentSession, RelatedInformation, SourceEvent},
     task::Cancellation,
 };
@@ -2441,7 +2441,7 @@ fn call_hierarchy_refuses_an_empty_direction_during_indexing_and_retries_when_re
                 .any(|status| status == expected)
         };
         settle(&mut platform, "the fake is indexing", |platform| {
-            status_is(platform, "project: Indexing 42% · workspace crates")
+            status_is(platform, "project: Indexing 42%")
         });
 
         execute(&mut platform, COMMAND_CALL_HIERARCHY);
@@ -2506,7 +2506,7 @@ fn call_hierarchy_does_not_treat_a_full_direction_as_an_empty_reply() {
         platform
             .contributions()
             .status_items(platform.shell())
-            .any(|status| status == "project: Indexing 42% · workspace crates")
+            .any(|status| status == "project: Indexing 42%")
     });
 
     execute(&mut platform, COMMAND_CALL_HIERARCHY);
@@ -5931,8 +5931,15 @@ fn progress_names_the_project_and_empty_answers_during_work_are_incomplete() {
             .next()
     };
     settle(&mut platform, "the progress report", |platform| {
-        status(platform).as_deref() == Some("project: Indexing 42% · workspace crates")
+        status(platform).as_deref() == Some("project: Indexing 42%")
     });
+    let (_, label, _) = platform
+        .contributions()
+        .status_entries(platform.shell())
+        .find(|(id, _, _)| *id == Some("status.analysis"))
+        .unwrap();
+    assert_eq!(label.progress, Some(StatusProgress::Known(0.42)));
+    assert_eq!(label.detail.as_deref(), Some("workspace crates"));
     execute(&mut platform, COMMAND_DEFINITION);
     settle(&mut platform, "the incomplete answer", |platform| {
         platform
@@ -6006,7 +6013,7 @@ fn an_empty_rename_reports_incomplete_only_during_indexing() {
             .any(|text| text == expected)
     };
     settle(&mut pair.platform, "indexing starts", |p| {
-        status(p, "project: Indexing 42% · workspace crates")
+        status(p, "project: Indexing 42%")
     });
     pair.answer_rename(json!({ "changes": {} }));
     pair.rename("hello").unwrap();
@@ -6130,19 +6137,14 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
     open_project(&mut platform, &indexing);
     let document = open_ready(&mut platform, &indexing);
     settle(&mut platform, "the first project indexes", |p| {
-        status(p, "Indexing project: Indexing 42% · workspace crates")
+        status(p, "Indexing 42%")
     });
     open_project(&mut platform, &ready);
     open(&mut platform, &ready.file("main.fake"));
     settle(
         &mut platform,
         "the active project stays visible during another project's work",
-        |p| {
-            status(
-                p,
-                "Ready project: Analysis ready | Indexing project: Indexing 42% · workspace crates",
-            )
-        },
+        |p| status(p, "Analysis ready | Indexing project: Indexing 42%"),
     );
     open_project(&mut platform, &broken);
     let broken_document = open(&mut platform, &broken.file("main.fake"));
@@ -6164,12 +6166,7 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
     settle(
         &mut platform,
         "indexing and the lookup failure are both visible",
-        |p| {
-            status(
-                p,
-                "Broken project: Analysis unavailable · Project Health | Indexing project: Indexing 42% · workspace crates",
-            )
-        },
+        |p| status(p, "Analysis unavailable | Indexing project: Indexing 42%"),
     );
     assert_recovery(&platform);
 
@@ -6189,7 +6186,7 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
     settle(
         &mut platform,
         "the lookup failure remains after indexing ends",
-        |p| status(p, "Broken project: Analysis unavailable · Project Health"),
+        |p| status(p, "Analysis unavailable"),
     );
     assert_eq!(
         platform.shell().active_document().unwrap().id,
@@ -6468,7 +6465,7 @@ fn analyzer_health_and_quiescence_are_persistent_and_recover() {
             )
             .unwrap();
     };
-    let status_is = |platform: &Platform, text: &str, reason: Option<&str>, spinning: bool| {
+    let status_is = |platform: &Platform, text: &str, reason: Option<&str>, working: bool| {
         platform
             .contributions()
             .status_entries(platform.shell())
@@ -6476,7 +6473,7 @@ fn analyzer_health_and_quiescence_are_persistent_and_recover() {
                 id == Some("status.analysis")
                     && label.text.contains(text)
                     && label.detail.as_deref() == reason
-                    && label.spinning == spinning
+                    && label.progress.is_some() == working
             })
     };
     assert!(project.received().iter().any(|message| {
@@ -6488,13 +6485,18 @@ fn analyzer_health_and_quiescence_are_persistent_and_recover() {
         status_is(
             p,
             "Partial analysis · Indexing Rust",
-            Some("a dependency is missing"),
+            Some("a dependency is missing\nClick to open Language Servers."),
             true,
         )
     });
     report(&platform, "error", true, Some("invalid manifest"));
     settle(&mut platform, "failed analysis with no pending work", |p| {
-        status_is(p, "Analysis unavailable", Some("invalid manifest"), false)
+        status_is(
+            p,
+            "Analysis unavailable",
+            Some("invalid manifest\nClick to open Language Servers."),
+            false,
+        )
     });
     report(&platform, "ok", true, None);
     settle(&mut platform, "healthy and idle analysis", |p| {

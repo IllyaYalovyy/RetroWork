@@ -78,6 +78,17 @@ impl UiDriver for Sabotage<'_> {
         }
     }
 
+    fn hover(&mut self, (x, y): (f32, f32)) -> Outcome {
+        match self.fault {
+            Fault::DropPointer => self.inject(),
+            Fault::MisaimPointer { dx, dy } => {
+                self.injected = true;
+                self.inner.hover((x + dx, y + dy))
+            }
+            _ => self.inner.hover((x, y)),
+        }
+    }
+
     fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome {
         match self.fault {
             Fault::DropPointer => self.inject(),

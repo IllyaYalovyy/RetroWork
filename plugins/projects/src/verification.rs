@@ -1,6 +1,8 @@
 //! Cargo verification belongs to the session, configuration and saved sources it ran on.
 
-use retrowork_platform::{NativeValue, StatusAction, StatusLabel, task::OutputLine};
+use retrowork_platform::{
+    NativeValue, Severity, StatusAction, StatusLabel, StatusProgress, task::OutputLine,
+};
 
 use super::*;
 
@@ -738,18 +740,26 @@ impl Verification {
         Some((run.header(), log))
     }
 
+    /// The Cargo status: the verdict and work in progress stay short, and
+    /// the scope, configuration and Cargo's own progress lines are detail.
     fn label(&self, session: &Session, shell: &Shell) -> StatusLabel {
         let failure = self.failure();
+        let mut label = StatusLabel::new("");
         let mut parts = Vec::new();
         let mut details = Vec::new();
-        let mut spinning = false;
         if let Some((_, run)) = self.running_with_source_errors() {
             parts.push(format!("{} source errors", run.operation()));
+            label.mark(Severity::Error);
         }
         if let Some(failure) = failure {
             let verdict = format!("{} {}", failure.run.operation(), failure.outcome.label());
             if !parts.contains(&verdict) {
                 parts.push(verdict);
+            }
+            match failure.outcome {
+                VerificationOutcome::Passed | VerificationOutcome::Cancelled => {}
+                VerificationOutcome::Incomplete => label.mark(Severity::Warning),
+                _ => label.mark(Severity::Error),
             }
             details.push(failure.header().text);
             if let Some(reason) = failure.outcome.reason() {
@@ -757,38 +767,24 @@ impl Verification {
             }
         }
         for run in self.running.values().rev() {
+            parts.push(run.activity().to_owned());
+            details.push(format!("{} · {}", run.activity(), run.coverage));
             if run.awaiting_sources {
-                parts.push(format!("{} · {}", run.activity(), run.coverage));
                 details.push(format!(
                     "{} finished. Resolving which saved files belong to this workspace.",
                     run.command
                 ));
-                continue;
-            }
-            let count = run
-                .progress
-                .as_deref()
-                .filter(|progress| progress.starts_with("Building ["))
-                .and_then(|progress| progress.split_once(']'))
-                .map(|(_, count)| count);
-            let activity = if let Some(count) = count {
-                format!("{} {}{count}", run.activity(), run.coverage)
             } else {
-                spinning = true;
-                match &run.progress {
-                    Some(progress) => format!("{} · {progress} · {}", run.activity(), run.coverage),
-                    None => format!("{} {}", run.activity(), run.coverage),
-                }
-            };
-            parts.push(activity);
-            details.push(format!(
-                "{} · {}",
-                run.command,
-                run.scope_and_configuration()
-            ));
-            if let Some(progress) = &run.progress {
-                details.push(progress.clone());
+                details.push(format!(
+                    "{} · {}",
+                    run.command,
+                    run.scope_and_configuration()
+                ));
+                details.extend(run.progress.clone());
             }
+            label
+                .progress
+                .get_or_insert_with(|| build_progress(run.progress.as_deref()));
         }
         if let Some(success) = self.success.as_ref() {
             let run = &success.run;
@@ -831,10 +827,8 @@ impl Verification {
             if failure.is_some() || !self.running.is_empty() {
                 last.insert_str(0, "Last ");
             }
-            last.push_str(" · ");
-            last.push_str(&run.scope_and_configuration());
-            parts.push(last.clone());
-            details.push(last);
+            details.push(format!("{last} · {}", run.scope_and_configuration()));
+            parts.push(last);
             if !success.inputs.complete {
                 details.push("Cargo's input list is incomplete. Edits in this workspace may affect the result.".into());
             }
@@ -846,12 +840,11 @@ impl Verification {
         if let Some(reason) = &session.refresh.cargo_inputs_error {
             parts.insert(0, "Source ownership lookup failed".into());
             details.insert(0, reason.clone());
+            label.mark(Severity::Error);
         }
-        StatusLabel {
-            text: format!("Cargo: {}", parts.join(" · ")),
-            detail: Some(details.join("\n")),
-            spinning,
-        }
+        label.text = format!("Cargo: {}", parts.join(" · "));
+        label.detail = Some(details.join("\n"));
+        label
     }
 
     pub(super) fn integration_failure(&self) -> Option<(&str, &str, &Scope, bool)> {
@@ -859,6 +852,22 @@ impl Verification {
         let reason = failed.outcome.reason()?;
         let run = &failed.run;
         Some((run.command, reason, &run.scope, run.automatic))
+    }
+}
+
+/// The share of a build done, from Cargo's `Building [=>  ] 3/10: …` line.
+/// Other lines give no share.
+fn build_progress(line: Option<&str>) -> StatusProgress {
+    let count = line
+        .and_then(|line| line.strip_prefix("Building ["))
+        .and_then(|line| line.split_once(']'))
+        .and_then(|(_, count)| count.trim().split(':').next())
+        .and_then(|count| count.split_once('/'));
+    match count
+        .and_then(|(done, total)| Some((done.parse::<f32>().ok()?, total.parse::<f32>().ok()?)))
+    {
+        Some((done, total)) if total > 0. => StatusProgress::Known(done / total),
+        _ => StatusProgress::Unknown,
     }
 }
 
@@ -907,15 +916,17 @@ pub(super) fn contribute(
                     None => format!("Discovering {}", folder(&discovery.directory)),
                 };
                 label.detail = Some(discovery.directory.display().to_string());
-                label.spinning = true;
+                label.progress = Some(StatusProgress::Unknown);
             } else if let Some(failure) = state.discovery_failures.last() {
                 label.text = match active {
                     Some(_) => format!("{} · Discovery failed: {}", label.text, failure.name()),
                     None => format!("Discovery failed: {}", failure.name()),
                 };
+                label.mark(Severity::Error);
             }
             if session.refresh.error.is_some() {
                 label.text.push_str(" · Reload failed");
+                label.mark(Severity::Error);
             }
             Some(label)
         },
@@ -955,13 +966,18 @@ pub(super) fn contribute(
                 label
                     .text
                     .insert_str("Cargo: ".len(), "Manifest or project reload failed · ");
+                label.mark(Severity::Error);
             }
             if let Some(launch) = shown.preparing.borrow().as_ref()
                 && let Some(owner) = launch.origin().and_then(|id| state.session(id))
                 && let Some(open) = &owner.current
                 && let Some(command) = cargo_action(&open.project.provider, launch.action.as_str())
             {
-                let activity = format!("Preparing {command} for {}", open.project.name);
+                let activity = if owner.id == session.id {
+                    format!("Preparing {command}")
+                } else {
+                    format!("{}: Preparing {command}", open.project.name)
+                };
                 if owner.id == session.id
                     && session.refresh.cargo_inputs_error.is_none()
                     && session.refresh.error.is_none()
@@ -976,10 +992,9 @@ pub(super) fn contribute(
                     label.text.push_str(&activity);
                 }
                 if let Some(detail) = &mut label.detail {
-                    detail.push('\n');
-                    detail.push_str(&activity);
+                    detail.push_str(&format!("\nPreparing {command} for {}", open.project.name));
                 }
-                label.spinning = true;
+                label.progress.get_or_insert(StatusProgress::Unknown);
             }
             Some(label)
         },
@@ -1007,6 +1022,21 @@ pub(super) fn contribute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_counted_build_line_is_known_progress() {
+        assert_eq!(
+            build_progress(Some("Building [=====>      ] 3/12: verify-alpha")),
+            StatusProgress::Known(0.25)
+        );
+        assert_eq!(
+            build_progress(Some(
+                "Compiling verify-alpha v0.1.0 (/projects/verify-alpha)"
+            )),
+            StatusProgress::Unknown
+        );
+        assert_eq!(build_progress(None), StatusProgress::Unknown);
+    }
 
     #[test]
     fn exit_zero_requires_a_complete_cargo_result() {

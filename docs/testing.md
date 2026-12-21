@@ -219,7 +219,10 @@ time. Ids:
 | `doc.tab.<kind>:<resource>`, `….close` | document tab and its close button |
 | `doc.filter`, `doc.summary`, `doc.row.<n>` | active document's filter field, summary, rows |
 | `doc.empty`, `view.<view>.empty` | placeholder text |
-| `status.message`, `status.modules` | status bar |
+| `status.message`, `status.modules` | status bar message with paths shortened to their last part, module count |
+| `status.<item>`, `….severity`, `….progress`, `….spinner` | status label (`workspace`, `git`, `cargo`, `analysis`, `check-now`, `enable-checks`), `error` or `warning` icon, bar with its percentage, spinner |
+| `doc.position`, `doc.save-state`, `doc.save-state.severity` | editor status line, full save state, its `error` or `warning` icon |
+| `<id>.tooltip` | the open tooltip of `status.message`, a status label, `doc.position` or an Output line; present only while it is drawn |
 
 The headless restart test also uses the real filesystem writer. It explicitly
 permits external I/O wakeups in GPUI's test scheduler and completes the first
@@ -299,7 +302,24 @@ by Escape and outside click, arrow selection, Tab, one-click acceptance of a
 different row, caret placement and one undo per insertion and import. A dropped
 pointer control must leave the source unchanged. In `rust-and-cargo-status`,
 Enter accepts an unsaved-buffer suggestion while the other workspace's Cargo
-check is held inside its compiler wrapper. Native checkpoints retain the
+check is held inside its compiler wrapper.
+
+`rust-and-cargo-status` runs in a 900 by 780 window on both drivers with two
+Git projects on different branches. With an analyzer failure and with a
+compiler error it requires the editor position, workspace, branch, Cargo and
+analysis labels to be drawn whole and apart. It checks the spinners of
+discovery, builds and checks, that they stop when the work ends or fails,
+error icons, and that scopes and Cargo progress lines are in the details.
+Scenarios read details by resting the pointer on the item until its tooltip
+appears; the headless driver advances its clock by the tooltip delay. A
+dropped hover in the headless pass and a misaimed one natively must leave the
+Cargo details unread.
+`language-server-progress-and-project-health` checks the bar at 42% and that
+it stops when analysis is ready; `external-changes-to-open-source` checks the
+warning icon of a disk conflict, the error icon of the refused save, the
+cursor position beside it, and a status message that names only the file,
+with the full path in its tooltip. Save As refusals and File > Reload name
+only the file in both status lines as well. Native checkpoints retain the
 screenshots, semantic snapshots and event traces.
 
 ## Projects in UI tests

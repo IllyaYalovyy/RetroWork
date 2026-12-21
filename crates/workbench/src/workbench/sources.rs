@@ -448,32 +448,51 @@ impl Workbench {
             }
         });
         let language = state.language_name();
-        let mut status = format!(
-            "{save_label} · Ln {}, Col {}",
-            position.line, position.column
-        );
+        let save_error = save.as_ref().and_then(|status| status.error.as_deref());
+        // The state stays first and may be cut short; the place after it
+        // never is. The full text of a long state is in the tooltip.
+        let shown_state = if !model.message.is_empty() {
+            render::compact_paths(&model.message).into_owned()
+        } else if save_error.is_some() {
+            "Save failed".to_owned()
+        } else {
+            render::compact_paths(&save_label).into_owned()
+        };
+        let severity = if save_error.is_some() {
+            Some(Severity::Error)
+        } else if save
+            .as_ref()
+            .is_some_and(|status| status.external.is_some())
+        {
+            Some(Severity::Warning)
+        } else {
+            None
+        };
+        let indentation = model.style.indentation;
+        let mut place = format!(" · Ln {}, Col {}", position.line, position.column);
         if !language.is_empty() {
-            status = format!("{status} · {language}");
+            place.push_str(&format!(" · {language}"));
         }
-        let indentation = model.style.indentation.to_string();
-        let semantic_status = if matches!(semantic, Some(SemanticHighlighting::Reduced)) {
-            " · Syntax only (semantic highlighting limit)"
-        } else {
-            ""
-        };
-        status = format!("{status} · {indentation}{semantic_status}");
-        let mut footer = if !model.message.is_empty() {
-            format!("{}{semantic_status}", model.message)
-        } else if let Some(error) = save.as_ref().and_then(|status| status.error.as_ref()) {
-            format!("{error}{semantic_status}")
-        } else {
-            status.clone()
-        };
+        let kind = if indentation.tabs { "Tabs" } else { "Spaces" };
+        place.push_str(&format!(" · {kind}: {}", indentation.width));
+        let reduced = matches!(semantic, Some(SemanticHighlighting::Reduced));
+        if reduced {
+            place.push_str(" · Syntax only");
+        }
+        let status = format!("{shown_state}{place}");
+        let indentation = indentation.to_string();
         let hint = definition_hint.then(|| definition::hint(cx));
-        if let Some(hint) = hint {
-            footer.push_str(" · ");
-            footer.push_str(hint);
-        }
+        let details = [
+            (!model.message.is_empty()).then(|| model.message.clone()),
+            save_error.map(str::to_owned),
+            save.as_ref()
+                .and_then(|status| status.external.as_ref())
+                .map(ToString::to_string),
+            Some(format!("Indentation: {indentation}")),
+            reduced.then(|| "Syntax only: the file exceeds the semantic highlighting limit".into()),
+            hint.map(str::to_owned),
+        ];
+        let details = details.into_iter().flatten().collect::<Vec<_>>().join("\n");
         // What the editor laid out, not what was asked for.
         let font = format!(
             "{} {}px, rows {}px",
@@ -539,9 +558,26 @@ impl Workbench {
             )
             .child(
                 div()
+                    .id("doc.footer")
                     .relative()
-                    .when(hint.is_some(), |div| div.truncate())
-                    .child(footer)
+                    .flex()
+                    .items_center()
+                    .text_color(text_muted())
+                    .tooltip(render::probed_tooltip(
+                        details,
+                        "doc.position.tooltip",
+                        &self.frame,
+                    ))
+                    .children(severity.and_then(|severity| {
+                        render::severity_mark(
+                            severity,
+                            "doc.save-state.severity".into(),
+                            &self.frame,
+                        )
+                        .map(|mark| mark.mr_1())
+                    }))
+                    .child(div().min_w_0().truncate().child(shown_state))
+                    .child(div().flex_none().whitespace_nowrap().child(place))
                     .when_some(hint, |div, hint| {
                         div.child(
                             Probe::new("doc.definition-gesture", Role::Text, hint)
@@ -559,9 +595,7 @@ impl Workbench {
                             "doc.save-state",
                             Role::Text,
                             if model.message.is_empty() {
-                                save.as_ref()
-                                    .and_then(|status| status.error.as_deref())
-                                    .unwrap_or(&save_label)
+                                save_error.unwrap_or(&save_label)
                             } else {
                                 &model.message
                             },

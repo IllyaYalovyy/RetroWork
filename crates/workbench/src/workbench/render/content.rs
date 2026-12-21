@@ -769,28 +769,11 @@ impl Workbench {
                                     this.text_color(theme::tone(line.tone))
                                 }
                             })
-                            .tooltip({
-                                let lines = lines.clone();
-                                let frame = this.frame.clone();
-                                let id = format!("{prefix}.line.{index}.tooltip");
-                                move |window, cx| {
-                                    let label = lines[index].text.clone();
-                                    let frame = frame.clone();
-                                    let id = id.clone();
-                                    Tooltip::element(move |_, _| {
-                                        div()
-                                            .relative()
-                                            .max_w(px(960.))
-                                            .whitespace_normal()
-                                            .child(label.clone())
-                                            .child(
-                                                Probe::new(id.clone(), Role::Text, label.clone())
-                                                    .element(&frame),
-                                            )
-                                    })
-                                    .build(window, cx)
-                                }
-                            })
+                            .tooltip(super::probed_tooltip(
+                                line.text.clone(),
+                                format!("{prefix}.line.{index}.tooltip"),
+                                &this.frame,
+                            ))
                             .child(div().truncate().child(line.text.clone()))
                             .child(
                                 Probe::new(

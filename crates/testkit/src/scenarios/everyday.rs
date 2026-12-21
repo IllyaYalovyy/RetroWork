@@ -256,7 +256,8 @@ fn retry_failed_check(ui: &mut Ui<'_>) -> Outcome {
     ui.double_click(&retry)?;
     ui.expect_trace(mark, &[("task.started", CHECK_COMMAND)])?;
     ui.allowing(CARGO_PATIENCE, |ui| {
-        ui.expect_text(CARGO_STATUS, "Cargo: Check passed · app · bin app · Debug")
+        ui.expect_text(CARGO_STATUS, "Cargo: Check passed")?;
+        ui.expect_tooltip(CARGO_STATUS, "Check passed · app · bin app · Debug")
     })?;
     dismiss_details(ui)?;
     ui.visible(CARGO_STATUS)?;
@@ -660,7 +661,7 @@ pub fn recover_everyday_analyzer(ui: &mut Ui<'_>, issue: &str, ready: &str) -> O
 /// Waits for the workspace analysis status to become ready.
 pub fn expect_everyday_analyzer_ready(ui: &mut Ui<'_>) -> Outcome {
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
-        ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")
+        ui.expect_text(ANALYSIS_STATUS, "Analysis ready")
     })
 }
 

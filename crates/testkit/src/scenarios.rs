@@ -93,8 +93,8 @@ pub use problem_details::{
 pub use shortcuts::{DROPPED_SHORTCUT, KEYBOARD_SHORTCUTS, open_by_shortcut};
 pub use terminal::*;
 pub use verification::{
-    DROPPED_STATUS_RETRY, RUST_STATUS, finish_status, prepare_status_retry, retry_status_check,
-    seed_verification,
+    DROPPED_STATUS_RETRY, MISAIMED_STATUS_DETAILS, NARROW_WINDOW, RUST_STATUS, finish_status,
+    prepare_status_retry, read_check_failure, retry_status_check, seed_verification,
 };
 
 /// One user workflow.
@@ -716,10 +716,7 @@ const WORKSPACE_FIXTURE: &str = "fixtures/workspace";
 
 /// Waits for a work-done report and opens Tools through pointer input.
 pub fn open_tools_during_analysis(ui: &mut Ui<'_>) -> Outcome {
-    ui.expect_text(
-        ANALYSIS_STATUS,
-        "workspace: Indexing 42% · workspace crates",
-    )?;
+    ui.expect_text(ANALYSIS_STATUS, "Indexing 42%")?;
     ui.click("menu.tools")
 }
 
@@ -738,10 +735,10 @@ pub fn open_health_main(ui: &mut Ui<'_>) -> Outcome {
 
 fn language_health(ui: &mut Ui<'_>) -> Outcome {
     open_health_main(ui)?;
-    ui.expect_text(
-        ANALYSIS_STATUS,
-        "workspace: Indexing 42% · workspace crates",
-    )?;
+    ui.expect_text(ANALYSIS_STATUS, "Indexing 42%")?;
+    ui.expect_text(&format!("{ANALYSIS_STATUS}.progress"), "42%")?;
+    ui.expect_tooltip(ANALYSIS_STATUS, "workspace crates")?;
+    ui.expect_absent(&format!("{ANALYSIS_STATUS}.spinner"))?;
     let mark = ui.trace_mark()?;
     ui.press("f12")?;
     ui.expect_text_contains("status.message", "results may be incomplete")?;
@@ -790,7 +787,8 @@ fn language_health(ui: &mut Ui<'_>) -> Outcome {
     )?;
     ui.click("doc.source")?;
     ui.press("f12")?;
-    ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")?;
+    ui.expect_text(ANALYSIS_STATUS, "Analysis ready")?;
+    ui.expect_absent(&format!("{ANALYSIS_STATUS}.progress"))?;
     ui.expect_text_contains("status.message", "results may be incomplete")?;
 
     let stall = format!("{WORKSPACE_FIXTURE}/.retrowork-e2e-stall");
@@ -808,10 +806,8 @@ fn language_health(ui: &mut Ui<'_>) -> Outcome {
             "did not answer textDocument/definition",
         )],
     )?;
-    ui.expect_text(
-        ANALYSIS_STATUS,
-        "workspace: Analysis unavailable · Project Health",
-    )?;
+    ui.expect_text(ANALYSIS_STATUS, "Analysis unavailable")?;
+    ui.expect_text(&format!("{ANALYSIS_STATUS}.severity"), "error")?;
     expect_label(ui, &project_node("project"), "⚠ workspace")?;
     reach_dock_tab(ui, "bottom", HEALTH_TAB)?;
     let server = health_entry(ui, "Language Server (rust-analyzer)", "did not answer")?;
@@ -825,7 +821,7 @@ fn language_health(ui: &mut Ui<'_>) -> Outcome {
         mark,
         &[("command.executed", "language-server.restart-server")],
     )?;
-    ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")?;
+    ui.expect_text(ANALYSIS_STATUS, "Analysis ready")?;
     ui.expect_absent(&server)?;
     expect_label(ui, &project_node("project"), "workspace (Cargo)")?;
     ui.checkpoint("analysis-restarted")?;
@@ -928,7 +924,7 @@ fn project_toolchain(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("selection-and-missing-component")?;
 
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
-        ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")
+        ui.expect_text(ANALYSIS_STATUS, "Analysis ready")
     })?;
     ui.expect_file("rustup/analyzer-selection", "beta")?;
     ui.expect_file("rustup/install-attempt", "")?;
@@ -996,7 +992,7 @@ fn project_toolchain(ui: &mut Ui<'_>) -> Outcome {
         "rustup component add rust-src --toolchain stable-",
     )?;
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
-        ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")
+        ui.expect_text(ANALYSIS_STATUS, "Analysis ready")
     })?;
     ui.expect_file("rustup/install-attempt", "")?;
     ui.expect_file("rustup/competing-cargo-used", "")?;
@@ -1060,7 +1056,7 @@ fn project_refresh(ui: &mut Ui<'_>) -> Outcome {
     let target = project_node("target:app:bin:app");
     ui.expect_selected(&target, true)?;
     ui.click(FILES_TAB)?;
-    ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")?;
+    ui.expect_text(ANALYSIS_STATUS, "Analysis ready")?;
     ui.change_file(
         "fixtures/workspace/app/src/refresh_added.rs",
         FileChange::Write("pub const VALUE: i32 = 1;\n"),
@@ -1145,7 +1141,7 @@ fn project_refresh(ui: &mut Ui<'_>) -> Outcome {
         ]);
         ui.expect_trace(mark, &expected)?;
     }
-    ui.expect_text(ANALYSIS_STATUS, "workspace: Analysis ready")?;
+    ui.expect_text(ANALYSIS_STATUS, "Analysis ready")?;
     ui.checkpoint("workspace-inputs")
 }
 
@@ -1187,10 +1183,7 @@ fn retry_workspace_lookup(ui: &mut Ui<'_>) -> Outcome {
     let target = "view.projects.tree.node.p2/target:broken:bin:broken";
     reveal_project_item(ui, target)?;
     ui.double_click(target)?;
-    ui.expect_text(
-        ANALYSIS_STATUS,
-        "broken: Analysis unavailable · Project Health",
-    )?;
+    ui.expect_text(ANALYSIS_STATUS, "Analysis unavailable")?;
     expect_label(ui, "view.projects.tree.node.p2/project", "⚠ broken")?;
     let lookup = health_entry(ui, "Workspace Lookup", "expected `]`")?;
     expect_label(ui, &format!("{lookup}/action"), "↻ Retry Workspace Lookup")?;
@@ -1208,7 +1201,7 @@ fn retry_workspace_lookup(ui: &mut Ui<'_>) -> Outcome {
         MANIFEST,
         FileChange::Write(include_str!("../../../fixtures/projects/broken/Cargo.toml")),
     )?;
-    ui.expect_text(ANALYSIS_STATUS, "broken: Analysis ready")?;
+    ui.expect_text(ANALYSIS_STATUS, "Analysis ready")?;
     expect_label(ui, "view.projects.tree.node.p2/project", "broken (Cargo)")?;
     ui.expect_absent(&lookup)?;
     ui.checkpoint("workspace-lookup-retried")
@@ -1761,7 +1754,7 @@ pub fn prepare_macro_expansion(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains("doc.source", "macro_rules! inner")?;
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
         ui.expect_text_contains("doc.diagnostics", "6:")?;
-        ui.expect_text(ANALYSIS_STATUS, "rust-policy: Analysis ready")
+        ui.expect_text(ANALYSIS_STATUS, "Analysis ready")
     })?;
     go_to(ui, "3:10", "Ln 3, Col 10", "outer!(42);")?;
     ui.press("backspace")?;
@@ -4218,7 +4211,13 @@ fn save_as_overwrite(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     save_as_by_menu(ui)?;
     ui.choose_save_path(Some(MAIN_FILE))?;
-    ui.expect_text_contains("status.message", "main.rs: it is open in another document")?;
+    let refused = "Cannot save as main.rs: it is open in another document";
+    ui.expect_text("status.message", refused)?;
+    ui.expect_text_contains("doc.position", &format!("{refused} · Ln "))?;
+    ui.expect_tooltip(
+        "doc.position",
+        "/app/src/main.rs: it is open in another document",
+    )?;
     ui.expect_absent("dialog.overwrite.confirm")?;
     ui.expect_trace_count(mark, "dialog.opened", "overwrite", 0)?;
     ui.expect_file(MAIN_FILE, &original)?;
@@ -5626,17 +5625,27 @@ fn external_changes_to_open_source(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.save-state", "Modified")?;
     ui.change_file(FILE, FileChange::Replace("replaced atomically\n"))?;
     ui.expect_text("doc.save-state", "Conflict: file changed on disk")?;
+    ui.expect_text("doc.save-state.severity", "warning")?;
     ui.expect_text("doc.source", "mine")?;
-    ui.expect_text_contains("status.message", "Conflict")?;
+    ui.expect_text("status.message", "main.rs: Conflict: file changed on disk")?;
+    ui.expect_tooltip(
+        "status.message",
+        "/app/src/main.rs: Conflict: file changed on disk",
+    )?;
     ui.checkpoint("conflict-keeps-edits")?;
 
     ui.press("ctrl-s")?;
     ui.expect_text_contains("doc.save-state", "changed on disk; reload")?;
+    ui.expect_text("doc.save-state.severity", "error")?;
+    ui.expect_text_contains("doc.position", "Save failed · Ln 1, Col 5")?;
     ui.expect_text("doc.source", "mine")?;
+    ui.expect_tooltip("doc.position", "changed on disk; reload")?;
+    ui.checkpoint("save-refused")?;
     ui.click("menu.file")?;
     ui.click("menu.file.reload")?;
     ui.click("dialog.discard.confirm")?;
     ui.expect_text("doc.source", "replaced atomically")?;
+    ui.expect_text("status.message", "Reloaded main.rs")?;
     ui.expect_text("doc.save-state", "Saved")?;
 
     ui.change_file(FILE, FileChange::Remove)?;
@@ -6101,8 +6110,7 @@ fn prepare_source_tests(ui: &mut Ui<'_>) -> Outcome<UiSnapshot> {
             "Rust analysis to be ready and both unit test gutter buttons to settle",
             |frame| {
                 // A new analysis cycle clears the runnables that back the gutter buttons.
-                let bounds = if frame.text(ANALYSIS_STATUS) == Some("source-tests: Analysis ready")
-                {
+                let bounds = if frame.text(ANALYSIS_STATUS) == Some("Analysis ready") {
                     unit_test_gutter_bounds(frame)
                 } else {
                     None
@@ -6175,7 +6183,7 @@ pub fn exercise_source_tests(ui: &mut Ui<'_>) -> Outcome {
     let failure = test_item(ui, "FAILED  same_case  src/lib.rs:3:5")?;
     ui.click(PROJECTS_TAB)?;
     ui.double_click(&project_node(INTEGRATION_SOURCE_TARGET))?;
-    ui.expect_text_contains("status.message", "tests/probe.rs")?;
+    ui.expect_tooltip("status.message", "tests/probe.rs")?;
     ui.click(TEST_RESULTS_TAB)?;
     ui.double_click(&format!("{failure}:location"))?;
     ui.expect_text_contains("doc.position", "Ln 3, Col 5")?;
@@ -9878,7 +9886,7 @@ fn editor_and_appearance_settings(ui: &mut Ui<'_>) -> Outcome {
     ui.press("tab")?;
     ui.expect_text("doc.source", "    ")?;
     ui.expect_trace(mark, &[("ui.key_down", "enter"), ("ui.key_down", "tab")])?;
-    ui.expect_text_contains("doc.position", "Spaces: 4 (settings)")?;
+    ui.expect_text_contains("doc.position", "Spaces: 4")?;
     ui.checkpoint("default-indentation")?;
 
     // Syntax colours and a rust-analyzer error in the light theme.
@@ -9944,7 +9952,7 @@ fn editor_and_appearance_settings(ui: &mut Ui<'_>) -> Outcome {
     save_source_as(ui, "fixtures/workspace/app/src/second.rs")?;
     ui.expect_text("doc.indentation", "Spaces: 3 (.editorconfig)")?;
     indent_after_brace(ui, "fn g() {", "   ", "      ")?;
-    ui.expect_text_contains("doc.position", "Spaces: 3 (.editorconfig)")?;
+    ui.expect_text_contains("doc.position", "Spaces: 3")?;
     ui.checkpoint("editorconfig-indentation")?;
 
     // A rustfmt.toml takes precedence over both.

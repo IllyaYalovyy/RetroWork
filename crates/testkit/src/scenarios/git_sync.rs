@@ -18,6 +18,7 @@ const HEAD: &str = "sync-project/.git/HEAD";
 const PAUSE: &str = "sync-project/.git/pause-push";
 const HEADER: &str = "view.git.output.header";
 const PICKER: &str = "view.git.switch-branch.input";
+const GIT_STATUS: &str = "status.git";
 const REMOTE_MAIN: &str = "remote.git/refs/heads/main";
 const LOCAL_MAIN: &str = "sync-project/.git/refs/heads/main";
 const BASE: &str = "base source\n";
@@ -96,19 +97,8 @@ fn path(path: &Path) -> Outcome<&str> {
 }
 
 fn branch_status(ui: &mut Ui<'_>, text: &str) -> Outcome<String> {
-    let snapshot = ui.wait_for(text, |frame| {
-        frame
-            .with_prefix("status.item.")
-            .iter()
-            .any(|node| node.label.contains(text))
-    })?;
-    Ok(snapshot
-        .with_prefix("status.item.")
-        .into_iter()
-        .find(|node| node.label.contains(text))
-        .ok_or("Missing branch indicator")?
-        .id
-        .clone())
+    ui.expect_text_contains(GIT_STATUS, text)?;
+    Ok(GIT_STATUS.into())
 }
 
 fn menu(ui: &mut Ui<'_>, item: &str, from: &str) -> Outcome {

@@ -67,15 +67,17 @@ fn expect_unusable_configuration(
     request_open_folder(ui)?;
     ui.choose_folder(Some(folder))?;
     ui.expect_trace(mark, &[("configuration.invalid", reason)])?;
+    let path = format!("/{folder}:");
     for part in [
         "Cannot use the configuration of ",
-        &format!("/{folder}:"),
         reason,
         "use File > Open Folder again",
     ] {
         ui.expect_text_contains("status.message", part)?;
         ui.expect_output_contains(part)?;
     }
+    ui.expect_tooltip("status.message", &path)?;
+    ui.expect_output_contains(&path)?;
     expect_focused_without_discovery(ui, mark, selected)
 }
 

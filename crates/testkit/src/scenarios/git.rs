@@ -99,12 +99,7 @@ pub(super) fn git_changes(ui: &mut Ui<'_>) -> Outcome {
 /// Exercises the editable comparison and project status controls.
 pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     open_git_changes(ui)?;
-    ui.wait_for("Git branch in the status bar", |frame| {
-        frame
-            .with_prefix("status.item.")
-            .iter()
-            .any(|node| node.label == "Git: git-fixture")
-    })?;
+    ui.expect_text("status.git", "Git: git-fixture")?;
     let unstaged = git_row(ui, ":file:src/note.txt")?;
     let staged_file = git_row(ui, ":file:src/staged.txt")?;
     let deleted = git_row(ui, ":file:src/removed.txt")?;

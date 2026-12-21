@@ -14,7 +14,9 @@ use std::{
     time::Instant,
 };
 
-use retrowork_platform::{DocumentId, DocumentObserver, GutterMark, Inbox, MAX_GUTTER_MARKS};
+use retrowork_platform::{
+    DocumentId, DocumentObserver, GutterMark, Inbox, MAX_GUTTER_MARKS, Severity, StatusLabel,
+};
 
 use super::{
     repository::{self, Kind, Status},
@@ -240,24 +242,19 @@ impl Git {
         Ok(git)
     }
 
-    fn status_text(&self) -> Option<String> {
+    /// The branch of the active project, with any operation in progress.
+    /// Limits, omitted filters and gutter errors are warnings with their
+    /// explanation in the detail.
+    fn status_label(&self) -> Option<StatusLabel> {
         let repos = self.repositories.borrow();
         let project = self.workspace.project();
         let status = project
             .as_ref()
             .and_then(|project| repos.status_for_project(&project.root));
         let gutter = self.source_error.borrow();
-        match status {
+        let gutter = gutter.as_ref().map(|error| format!("Gutter: {error}"));
+        let label = match status {
             Some(Ok(status)) => {
-                let suffix = if status.limited {
-                    " (status limit reached)"
-                } else {
-                    ""
-                };
-                let detail = gutter
-                    .as_ref()
-                    .map_or_else(String::new, |error| format!(" · Gutter: {error}"));
-                let filters = filter_warning(status);
                 let operation = project
                     .as_ref()
                     .and_then(|project| repos.projects.get(&project.root)?.as_ref().ok()?.as_ref())
@@ -267,14 +264,38 @@ impl Git {
                         Ok(None) => "",
                         Err(_) => " · Repository state unavailable",
                     });
-                Some(format!(
-                    "Git: {}{operation}{suffix}{filters}{detail}",
-                    status.branch
-                ))
+                let mut label = StatusLabel::new(format!("Git: {}{operation}", status.branch));
+                let warnings = [
+                    status.limited.then(|| "Status limit reached".to_owned()),
+                    filter_warning(status),
+                    gutter,
+                ];
+                let warnings = warnings.into_iter().flatten().collect::<Vec<_>>();
+                if !warnings.is_empty() {
+                    label.mark(Severity::Warning);
+                }
+                label.detail = Some(
+                    std::iter::once(format!("Branch {}{operation}", status.branch))
+                        .chain(warnings)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                label
             }
-            Some(Err(error)) => Some(format!("Git: {error}")),
-            None => gutter.as_ref().map(|error| format!("Git gutter: {error}")),
-        }
+            Some(Err(error)) => {
+                let mut label = StatusLabel::new("Git: unavailable");
+                label.detail = Some(error.to_string());
+                label.severity = Some(Severity::Error);
+                label
+            }
+            None => {
+                let mut label = StatusLabel::new("Git gutter: unavailable");
+                label.detail = Some(gutter?);
+                label.severity = Some(Severity::Warning);
+                label
+            }
+        };
+        Some(label)
     }
 
     /// Labels visible paths and lists tracked deletions after their disk rows disappear.
@@ -684,7 +705,13 @@ impl ViewProvider for Git {
                         ""
                     };
                     (
-                        format!("{}{suffix}{}", root.display(), filter_warning(status)),
+                        format!(
+                            "{}{suffix}{}",
+                            root.display(),
+                            filter_warning(status)
+                                .map(|warning| format!(" · {warning}"))
+                                .unwrap_or_default()
+                        ),
                         vec![group("Staged", true), group("Unstaged", false)],
                     )
                 }
@@ -816,15 +843,13 @@ fn change_row_id(group: &str, worktree_key: &str, relative: &Path) -> String {
     )
 }
 
-fn filter_warning(status: &Status) -> String {
-    if status.skipped_filters == 0 {
-        String::new()
-    } else {
+fn filter_warning(status: &Status) -> Option<String> {
+    (status.skipped_filters != 0).then(|| {
         format!(
-            " · Content status omitted for {} paths requiring external Git filters",
+            "Content status omitted for {} paths requiring external Git filters",
             status.skipped_filters
         )
-    }
+    })
 }
 
 /// Queues a checked open without following links. Returns false when the file is missing.

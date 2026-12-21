@@ -7,9 +7,11 @@ use gpui::component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Size,
     button::{Button, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    progress::Progress,
     spinner::Spinner,
 };
-use retrowork_platform::{Choice, StatusAction};
+use gpui::{assets::IconName, component::Icon};
+use retrowork_platform::{Choice, Severity, StatusAction, StatusLabel, StatusProgress};
 mod components;
 mod content;
 mod docks;
@@ -720,13 +722,14 @@ impl Workbench {
         }
     }
 
+    /// Keeps each status label whole: labels do not shrink unless one takes
+    /// more than 40% of the bar, so a narrow window first hides the
+    /// transient message and then the module count.
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui::component::Sizable as _;
-        let status = self.platform.shell().status().to_owned();
-        let items = self
-            .platform
-            .contributions()
-            .status_entries(self.platform.shell());
+        let shell = self.platform.shell();
+        let full = shell.status().to_owned();
+        let status = compact_paths(&full).into_owned();
+        let items = self.platform.contributions().status_entries(shell);
         let theme = cx.theme().mode.name();
         let modules = self.platform.modules();
         let active = modules.iter().filter(|module| module.is_active()).count();
@@ -746,76 +749,192 @@ impl Workbench {
             .border_color(border())
             .children(items.enumerate().map(|(index, (id, label, action))| {
                 let id = id.map_or_else(|| format!("status.item.{index}"), str::to_owned);
-                let text = label.text;
-                let (title, role) = match action {
-                    Some(StatusAction::Menu(_)) => (format!("{text} ▾"), Role::Menu),
-                    Some(StatusAction::Command(_)) => (text.clone(), Role::Button),
-                    None => (text.clone(), Role::Text),
-                };
-                let tooltip = label.detail.unwrap_or_else(|| text.clone());
-                div()
-                    .id(eid(id.clone()))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .max_w(gpui::relative(0.43))
-                    .min_w_0()
-                    .px_1()
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                    .when_some(action.cloned(), |item, action| {
-                        let item = item.cursor_pointer().hover(|style| style.bg(hover()));
-                        match action {
-                            StatusAction::Menu(menu) => item
-                                .capture_any_mouse_down(cx.listener(Self::remember_menu_focus))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.activated(&format!("status.menu.{menu}"));
-                                    this.menu_from_status = true;
-                                    this.open_menu = Some(menu.clone());
-                                    cx.notify();
-                                })),
-                            StatusAction::Command(command) => {
-                                let control = id.clone();
-                                item.on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        this.activated(&control);
-                                        this.execute(&command, None, window, cx);
-                                    },
-                                ))
-                            }
-                        }
-                    })
-                    .when(label.spinning, |item| {
-                        item.child(
-                            div()
-                                .flex_none()
-                                .child(Spinner::new().with_size(Size::XSmall)),
-                        )
-                    })
-                    .child(div().min_w_0().truncate().child(title))
-                    .child(Probe::new(id, role, text).element(&self.frame))
+                self.render_status_item(id, label, action, cx)
             }))
             .child(
                 div()
+                    .id("status.message")
                     .relative()
                     .flex_1()
                     .min_w_0()
                     .px_1()
                     .truncate()
+                    .tooltip(probed_tooltip(full, "status.message.tooltip", &self.frame))
                     .child(status.clone())
                     .child(Probe::new("status.message", Role::Text, status).element(&self.frame)),
             )
             .child(
                 div()
                     .relative()
-                    .flex_none()
+                    .min_w_0()
                     .pl_3()
+                    .truncate()
                     .text_color(text_muted())
                     .child(format!("{modules} · {theme} theme"))
                     .child(Probe::new("status.modules", Role::Text, modules).element(&self.frame))
                     .child(Probe::new("status.theme", Role::Text, theme).element(&self.frame)),
             )
     }
+
+    /// One status label with its severity icon, progress and click action.
+    /// Its detail, or its text when it has none, is the tooltip.
+    fn render_status_item(
+        &self,
+        id: String,
+        label: StatusLabel,
+        action: Option<&StatusAction>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        use gpui::component::Sizable as _;
+        let text = label.text;
+        let (title, role) = match action {
+            Some(StatusAction::Menu(_)) => (format!("{text} ▾"), Role::Menu),
+            Some(StatusAction::Command(_)) => (text.clone(), Role::Button),
+            None => (text.clone(), Role::Text),
+        };
+        let tooltip = label.detail.clone().unwrap_or_else(|| text.clone());
+        let severity = label
+            .severity
+            .and_then(|severity| severity_mark(severity, format!("{id}.severity"), &self.frame));
+        let progress = label.progress.map(|progress| {
+            let shown = match progress {
+                StatusProgress::Unknown => {
+                    div().child(Spinner::new().with_size(Size::XSmall)).child(
+                        Probe::new(format!("{id}.spinner"), Role::Text, "Working")
+                            .element(&self.frame),
+                    )
+                }
+                StatusProgress::Known(done) => {
+                    let percent = (done.clamp(0., 1.) * 100.).round();
+                    div()
+                        .w(px(48.))
+                        .child(
+                            Progress::new(eid(format!("{id}.progress")))
+                                .value(percent)
+                                .with_size(Size::XSmall),
+                        )
+                        .child(
+                            Probe::new(format!("{id}.progress"), Role::Text, format!("{percent}%"))
+                                .element(&self.frame),
+                        )
+                }
+            };
+            shown.relative().flex_none()
+        });
+        let probe = Probe::new(id.clone(), role, text);
+        div()
+            .id(eid(id.clone()))
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .max_w(gpui::relative(0.4))
+            .px_1()
+            .tooltip(probed_tooltip(
+                tooltip,
+                format!("{id}.tooltip"),
+                &self.frame,
+            ))
+            .when_some(action.cloned(), |item, action| {
+                let item = item.cursor_pointer().hover(|style| style.bg(hover()));
+                match action {
+                    StatusAction::Menu(menu) => item
+                        .capture_any_mouse_down(cx.listener(Self::remember_menu_focus))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.activated(&format!("status.menu.{menu}"));
+                            this.menu_from_status = true;
+                            this.open_menu = Some(menu.clone());
+                            cx.notify();
+                        })),
+                    StatusAction::Command(command) => {
+                        let control = id.clone();
+                        item.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.activated(&control);
+                            this.execute(&command, None, window, cx);
+                        }))
+                    }
+                }
+            })
+            .children(severity)
+            .children(progress)
+            .child(div().min_w_0().truncate().child(title))
+            .child(probe.element(&self.frame))
+    }
+}
+
+/// Room left beside a tooltip for its padding and border.
+const TOOLTIP_MARGIN: f32 = 32.;
+
+/// A tooltip that shows `text`, wrapped, and records it as element `id`
+/// while it is drawn, so tests see it only when a user would.
+pub(super) fn probed_tooltip(
+    text: String,
+    id: impl Into<String>,
+    frame: &SharedFrame,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let id = id.into();
+    let frame = Rc::clone(frame);
+    move |window, cx| {
+        let (text, id, frame) = (text.clone(), id.clone(), frame.clone());
+        Tooltip::element(move |window, _| {
+            // GPUI moves a tooltip back into the window but does not narrow
+            // it, so a wide one would be cut off in a narrow window.
+            let fits = window.viewport_size().width - px(TOOLTIP_MARGIN);
+            div()
+                .relative()
+                .max_w(px(960.).min(fits))
+                .whitespace_normal()
+                .child(text.clone())
+                .child(Probe::new(id.clone(), Role::Text, text.clone()).element(&frame))
+        })
+        .build(window, cx)
+    }
+}
+
+/// `text` with each absolute path of two or more parts shortened to its
+/// last part, such as `/home/me/app/src/main.rs:5:9` to `main.rs:5:9`, so
+/// directories do not crowd out what a status line says. Callers show the
+/// whole text on hover.
+pub(super) fn compact_paths(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut shown = String::new();
+    let mut changed = false;
+    for word in text.split_inclusive(char::is_whitespace) {
+        let body = word.trim_end_matches(char::is_whitespace);
+        let rest = body.trim_start_matches(['(', '[', '`', '\'', '"']);
+        let lead = &body[..body.len() - rest.len()];
+        let parts = rest
+            .strip_prefix('/')
+            .map(|path| path.trim_end_matches('/'));
+        match parts.and_then(|path| path.rsplit_once('/')) {
+            Some((_, last)) if !last.is_empty() => {
+                shown.push_str(lead);
+                shown.push_str(last);
+                shown.push_str(&word[body.len()..]);
+                changed = true;
+            }
+            _ => shown.push_str(word),
+        }
+    }
+    if changed { shown.into() } else { text.into() }
+}
+
+/// An icon whose shape tells an error from a warning, so the two differ
+/// without color. Its probe `id` is labelled with the severity. Notes have
+/// no mark.
+pub(super) fn severity_mark(severity: Severity, id: String, frame: &SharedFrame) -> Option<Div> {
+    let icon = match severity {
+        Severity::Error => IconName::CircleX,
+        Severity::Warning => IconName::TriangleAlert,
+        Severity::Note => return None,
+    };
+    Some(
+        div()
+            .relative()
+            .flex_none()
+            .child(Icon::new(icon).size(px(14.)))
+            .child(Probe::new(id, Role::Text, severity.label()).element(frame)),
+    )
 }
 
 impl Focusable for Workbench {
@@ -942,5 +1061,36 @@ impl Render for Workbench {
             .when(self.automation_enabled, |element| {
                 element.child(crate::semantics::frame_marker(&self.frame))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_paths;
+
+    #[test]
+    fn absolute_paths_are_shortened_to_their_last_part() {
+        assert_eq!(
+            compact_paths("Source: /home/me/app/src/main.rs:5:9"),
+            "Source: main.rs:5:9"
+        );
+        assert_eq!(
+            compact_paths("Cannot save as /home/me/app/main.rs: it is open in another document"),
+            "Cannot save as main.rs: it is open in another document"
+        );
+        assert_eq!(
+            compact_paths("Opening project /home/me/checkouts/verify-alpha…"),
+            "Opening project verify-alpha…"
+        );
+        assert_eq!(compact_paths("Renamed (`/a/b/c.rs`)"), "Renamed (`c.rs`)");
+        for unchanged in [
+            "Building 3/10",
+            "src/lib.rs:3:5",
+            "/tmp",
+            "https://x/y",
+            "a / b",
+        ] {
+            assert_eq!(compact_paths(unchanged), unchanged);
+        }
     }
 }

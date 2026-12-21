@@ -41,6 +41,9 @@ use retrowork_testkit::{
 };
 use retrowork_workbench::{Workbench, open_workbench, semantics::UiSnapshot};
 
+/// How long GPUI waits under a resting pointer before it shows a tooltip.
+const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
 struct Headless {
     cx: TestAppContext,
     window: AnyWindowHandle,
@@ -51,6 +54,15 @@ struct Headless {
 
 impl Headless {
     fn launch(cx: &mut TestAppContext, platform: Platform) -> Self {
+        Self::launch_sized(cx, platform, (1200, 780))
+    }
+
+    /// Opens the workbench in a window of `width` by `height` logical pixels.
+    fn launch_sized(
+        cx: &mut TestAppContext,
+        platform: Platform,
+        (width, height): (u16, u16),
+    ) -> Self {
         let (window, workbench) = cx.update(|cx| {
             retrowork_workbench::init(cx);
             open_workbench(
@@ -58,7 +70,7 @@ impl Headless {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(1200.), px(780.)),
+                        size: size(px(width.into()), px(height.into())),
                     })),
                     ..Default::default()
                 },
@@ -126,6 +138,16 @@ impl UiDriver for Headless {
             pressed_button: None,
             modifiers: self.modifiers,
         });
+        Ok(())
+    }
+
+    /// The test clock moves only when told to, so resting the pointer
+    /// advances it by GPUI's tooltip delay.
+    fn hover(&mut self, at: (f32, f32)) -> Outcome {
+        self.pointer_move(at)?;
+        self.frame();
+        self.cx.executor().advance_clock(TOOLTIP_DELAY);
+        self.frame();
         Ok(())
     }
 
@@ -406,7 +428,7 @@ fn pass(name: &str, cx: &mut TestAppContext) {
             settings: Some(fixture.path().join("config/settings.toml")),
             ..Options::default()
         });
-        let mut driver = Headless::launch(cx, platform);
+        let mut driver = Headless::launch_sized(cx, platform, scenarios::NARROW_WINDOW);
         driver.files = Some(fixture.path().to_owned());
         scenarios::prepare_status_retry(&mut Ui::new(&mut driver)).unwrap();
         {
@@ -417,11 +439,20 @@ fn pass(name: &str, cx: &mut TestAppContext) {
                 "status.check-now",
             );
         }
+        {
+            let mut broken =
+                Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(150));
+            expect_failure(
+                scenarios::read_check_failure(&mut Ui::new(&mut broken)),
+                "status.cargo",
+            );
+        }
         let mut ui = Ui::new(&mut driver);
         ui.expect_text("status.workspace", "Workspace: verify-beta")
             .unwrap();
         ui.expect_text("status.cargo", "Cargo: Check source errors")
             .unwrap();
+        scenarios::read_check_failure(&mut ui).unwrap();
         scenarios::finish_status(&mut ui).unwrap();
         return;
     }
@@ -2260,8 +2291,10 @@ fn save_picker_cancellation_and_response_keep_the_original_document_identity(
         assert_eq!(directory, Path::new("/tmp"));
         Some(directory.join("copy.rs"))
     });
-    Ui::new(&mut driver)
-        .expect_text("status.message", "Chosen for original: /tmp/copy.rs")
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("status.message", "Chosen for original: copy.rs")
+        .unwrap();
+    ui.expect_tooltip("status.message", "Chosen for original: /tmp/copy.rs")
         .unwrap();
 }
 
@@ -2582,7 +2615,7 @@ fn save_as_refuses_a_writable_file_open_in_the_log_viewer(cx: &mut TestAppContex
     for path in [&target, &alias] {
         choose(&mut driver, path);
         let mut ui = Ui::new(&mut driver);
-        ui.expect_text_contains(
+        ui.expect_tooltip(
             "status.message",
             &format!("{}: it is open in another document", path.display()),
         )
@@ -2609,14 +2642,14 @@ fn save_as_refuses_a_writable_file_open_in_the_log_viewer(cx: &mut TestAppContex
         "{}: it is open in another document",
         current_alias.display()
     );
-    ui.expect_text_contains("status.message", &refusal).unwrap();
+    ui.expect_tooltip("status.message", &refusal).unwrap();
 
     let second_alias = root.join("second-current-alias.log");
     fs::hard_link(&target, &second_alias).unwrap();
     let mark = ui.trace_mark().unwrap();
     choose(&mut driver, &second_alias);
     let mut ui = Ui::new(&mut driver);
-    ui.expect_text_contains(
+    ui.expect_tooltip(
         "status.message",
         &format!("{}: it is open in another document", second_alias.display()),
     )
@@ -4101,7 +4134,7 @@ fn tab_and_enter_insert_the_indentation_in_effect(cx: &mut TestAppContext) {
     ui.expect_text("doc.indentation", "Spaces: 2 (settings)")
         .unwrap();
     scenarios::indent_after_brace(&mut ui, "fn f() {", "  ", "    ").unwrap();
-    ui.expect_text_contains("doc.position", "Spaces: 2 (settings)")
+    ui.expect_text_contains("doc.position", "Spaces: 2")
         .unwrap();
 
     // A rustfmt.toml that asks for hard tabs overrides the spaces setting.
@@ -4294,7 +4327,7 @@ fn automation_draws_a_spinning_status_still(cx: &mut TestAppContext) {
         fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
             cx.status_indicator(Some("test.spinning"), None, |_| {
                 let mut label = retrowork_platform::StatusLabel::new("Waiting");
-                label.spinning = true;
+                label.progress = Some(retrowork_platform::StatusProgress::Unknown);
                 Some(label)
             });
             Ok(())
@@ -4405,8 +4438,8 @@ impl Module for ShortcutFixture {
             )
             .requires_arguments(),
         )?;
-        cx.status_menu(MenuId::literal(MENU_TOOLS), |_| {
-            Some("Shortcut tools".into())
+        cx.status_menu(None, MenuId::literal(MENU_TOOLS), |_| {
+            Some(retrowork_platform::StatusLabel::new("Shortcut tools"))
         })
     }
 }

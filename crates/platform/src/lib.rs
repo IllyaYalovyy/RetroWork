@@ -84,7 +84,7 @@ pub use command::{
 pub use contribution::{
     ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,
-    ToolbarItem, ViewLocation, ViewSpec,
+    StatusProgress, ToolbarItem, ViewLocation, ViewSpec,
 };
 pub use gutter::{
     GutterClick, GutterMark, MAX_GUTTER_MARKS, MAX_GUTTER_SNAPSHOT_MARKS, PlacedGutterMark,

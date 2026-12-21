@@ -1973,7 +1973,7 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
         platform
             .contributions()
             .status_items(platform.shell())
-            .any(|s| s == "Workspace retry: Analysis unavailable · Project Health")
+            .any(|s| s == "Analysis unavailable")
     );
     let mark = platform.shell().trace().last_seq();
     platform
@@ -2001,7 +2001,7 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
             tree(p, &health).roots == healthy
                 && p.contributions()
                     .status_items(p.shell())
-                    .any(|s| s == "Workspace retry: Analysis ready")
+                    .any(|s| s == "Analysis ready")
         },
     );
     assert!(
@@ -2520,11 +2520,16 @@ fn check_reports_when_the_diagnostic_limit_omits_records() {
     assert!(table.rows.iter().any(|row| row.cells[1] == "test error"));
 }
 
+/// Whether the Cargo status shows `text` or names it in its detail.
 fn cargo_status(platform: &Platform, text: &str) -> bool {
     platform
         .contributions()
-        .status_items(platform.shell())
-        .any(|label| label.starts_with("Cargo:") && label.contains(text))
+        .status_entries(platform.shell())
+        .any(|(id, label, _)| {
+            id == Some("status.cargo")
+                && (label.text.contains(text)
+                    || label.detail.is_some_and(|detail| detail.contains(text)))
+        })
 }
 
 fn cargo_result(platform: &mut Platform, view: &'static str) -> ViewContent {

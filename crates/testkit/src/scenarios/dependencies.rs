@@ -213,7 +213,7 @@ fn follow_dependency_definitions(ui: &mut Ui<'_>) -> Outcome {
         |ui| ui.press("f12"),
         |snapshot| selected_source(snapshot, "/git/checkouts/", "/package/src/detail.rs"),
     )?;
-    ui.expect_text_contains("doc.position", "Read-only · Ln 2, Col 8")?;
+    ui.expect_text_contains("doc.position", "Read-only file · Ln 2, Col 8")?;
     reach_dock_tab(ui, "bottom", LANGUAGE_SERVERS_TAB)?;
     expect_rust_analyzer_at(ui, "/fixtures/dependencies", "Ready", "4", "0")?;
     ui.checkpoint("definition-within-checkout")

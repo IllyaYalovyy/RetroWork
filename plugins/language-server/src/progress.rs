@@ -55,13 +55,21 @@ impl Progress {
         }
     }
 
-    /// The most recently started work stays visible until it ends.
-    pub(crate) fn current(&self) -> Option<String> {
-        self.0.last().map(Work::label)
-    }
-
-    pub(crate) fn has_percentage(&self) -> bool {
-        self.0.last().is_some_and(|work| work.percentage.is_some())
+    /// The most recently started work stays visible until it ends: its
+    /// title with any percentage, the share done from 0.0 to 1.0 if known,
+    /// and its latest message.
+    pub(crate) fn current(&self) -> Option<(String, Option<f32>, Option<&str>)> {
+        let work = self.0.last()?;
+        let mut title = work.title.clone();
+        if let Some(percent) = work.percentage {
+            title.push_str(&format!(" {percent}%"));
+        }
+        let message = work
+            .message
+            .as_deref()
+            .filter(|message| !message.is_empty());
+        let done = work.percentage.map(|percent| percent as f32 / 100.);
+        Some((title, done, message))
     }
 
     pub(crate) fn is_active(&self) -> bool {
