@@ -22,6 +22,9 @@
 //!   leaves it. When the task ends, by itself or by cancellation, every
 //!   process still in the group is killed before the task is reported
 //!   finished.
+//! - **No tool folder is left behind.** The private folder for
+//!   [`ProcessSpec::path_tools`] is removed as soon as the group is killed,
+//!   without waiting for a background thread that a program exit would end.
 //! - **Cancellation reaches the whole group.** Cancelling sends `SIGTERM` to
 //!   the group and `SIGKILL` after [`CANCEL_GRACE`] if the task has not
 //!   finished by then, whether or not the leader has already exited.
@@ -361,7 +364,8 @@ pub(crate) struct Group {
     pid: Pid,
     /// Taken by cleanup before releasing the lock and reaping the leader.
     leader: Mutex<Option<Child>>,
-    _tool_path: Option<tempfile::TempDir>,
+    /// The folder of selected tools, until the tool needs it no longer.
+    tool_path: Mutex<Option<tempfile::TempDir>>,
     adapter_status: Option<tempfile::NamedTempFile>,
     cleanup: Mutex<()>,
 }
@@ -475,7 +479,7 @@ impl Group {
             Arc::new(Self {
                 pid,
                 leader: Mutex::new(Some(child)),
-                _tool_path: tool_path,
+                tool_path: Mutex::new(tool_path),
                 adapter_status,
                 cleanup: Mutex::new(()),
             }),
@@ -497,6 +501,16 @@ impl Group {
             // Fails only when no process is left in the group.
             let _ = kill_process_group(self.pid, signal);
         }
+        drop(leader);
+        if signal == Signal::KILL {
+            self.remove_tools();
+        }
+    }
+
+    /// Removes the folder of selected tools. Does nothing the second time.
+    fn remove_tools(&self) {
+        let tools = &self.tool_path;
+        drop(tools.lock().unwrap_or_else(PoisonError::into_inner).take());
     }
 
     /// Waits for the leader to exit, then kills the group and reaps the leader.
@@ -553,7 +567,9 @@ impl Group {
             }
             child
         };
-        child.wait().ok()
+        let status = child.wait().ok();
+        self.remove_tools();
+        status
     }
 }
 
@@ -793,6 +809,14 @@ impl Process {
     /// reaps the process by dropping its last handle or calling `kill`.
     pub fn request_kill(&self) {
         self.group.signal(Signal::KILL);
+    }
+
+    /// Removes the folder of [`ProcessSpec::path_tools`] while the tool is
+    /// still exiting. Call this only after telling the tool to stop: it can
+    /// find none of the selected tools by name afterwards. A program exit
+    /// before the process is reaped then leaves nothing behind.
+    pub fn release_tools(&self) {
+        self.group.remove_tools();
     }
 
     /// Requests teardown without waiting for the Linux supervisor.

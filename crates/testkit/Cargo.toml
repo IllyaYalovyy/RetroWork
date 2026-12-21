@@ -16,6 +16,7 @@ retrowork-projects = { workspace = true }
 retrowork-workbench = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 toml = { workspace = true }
 url = { workspace = true }
 x11rb = { workspace = true }
@@ -32,7 +33,6 @@ retrowork-log-stats = { workspace = true }
 retrowork-rust = { workspace = true }
 semver = { workspace = true }
 syn = { workspace = true }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

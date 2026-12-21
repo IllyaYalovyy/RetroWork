@@ -657,6 +657,9 @@ pub struct App<'a> {
     pub startup: Duration,
     /// Where the application writes its [`ExitReport`] when it quits.
     exit_report: PathBuf,
+    /// The application's `TMPDIR`. Removing it with the instance also removes
+    /// what an application ended by `SIGKILL` could not.
+    _scratch: tempfile::TempDir,
 }
 
 impl Drop for App<'_> {
@@ -786,8 +789,10 @@ impl<'a> App<'a> {
         let socket = setup
             .sockets
             .join(format!("{}.sock", LAUNCHES.fetch_add(1, Ordering::Relaxed)));
+        let scratch = text(tempfile::tempdir())?;
         let mut command = Command::new(&setup.demo);
         command
+            .env("TMPDIR", scratch.path())
             .env_remove("RETROWORK_PACKAGES")
             .arg("--state-dir")
             .arg(state_dir)
@@ -897,6 +902,7 @@ impl<'a> App<'a> {
             screenshots: Vec::new(),
             startup: spawned.elapsed(),
             exit_report: evidence.join(format!("{tag}.exit-report.json")),
+            _scratch: scratch,
         })
     }
 

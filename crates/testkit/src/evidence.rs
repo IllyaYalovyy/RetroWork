@@ -1058,21 +1058,12 @@ pub struct Review<'a> {
 pub const UNDER_REVIEW: &[Review<'_>] = &[
     Review {
         scenario: crate::scenarios::RUST_STATUS,
-        checkpoints: &[
-            "discovering",
-            "unchecked",
-            "indexing-and-building",
-            "analyzer-stopped",
-            "compiler-error-dock-closed",
-            "check-failure-details",
-            "rechecked",
-            "completion-unsaved",
-        ],
+        checkpoints: &["analyzer-stopped"],
         pickers: false,
     },
     Review {
         scenario: crate::scenarios::LANGUAGE_HEALTH,
-        checkpoints: &["analysis-loading", "analysis-failed", "analysis-restarted"],
+        checkpoints: &["analysis-failed", "analysis-restarted"],
         pickers: false,
     },
 ];

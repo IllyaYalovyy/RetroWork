@@ -10,8 +10,8 @@ use std::{
 };
 
 use retrowork_platform::task::{
-    BATCH_LINES, Batch, CANCEL_GRACE, EXIT_GRACE, MAX_LINE_BYTES, MAX_PENDING_BATCHES, OutputLine,
-    ProcessSpec, Stream, TaskEvent, TaskHandle, TaskOutcome, capture, spawn,
+    self, BATCH_LINES, Batch, CANCEL_GRACE, EXIT_GRACE, MAX_LINE_BYTES, MAX_PENDING_BATCHES,
+    OutputLine, ProcessSpec, Stream, TaskEvent, TaskHandle, TaskOutcome, capture, spawn,
 };
 
 fn shell(script: &str, cwd: &Path) -> ProcessSpec {
@@ -678,6 +678,54 @@ fn cancelling_capture_reaps_its_process_and_pre_cancelled_work_never_starts() {
     let spec = shell(&format!("touch {}", marker.display()), directory.path());
     assert!(capture_with_cancel(&spec, 1024, Duration::from_secs(1), &cancellation).is_err());
     assert!(!marker.exists());
+}
+
+#[test]
+fn stopping_a_tool_removes_its_folder_before_any_other_thread_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    // The folder is the first entry of the tool's PATH.
+    let start = |name: &str| {
+        let path_file = directory.path().join(name);
+        let mut spec = shell(
+            &format!(
+                r#"printf '%s\n' "${{PATH%%:*}}" > {}; sleep 60"#,
+                path_file.display()
+            ),
+            directory.path(),
+        );
+        spec.path_tools
+            .insert("selected".into(), "/bin/true".into());
+        (spec, path_file)
+    };
+    let folder = |path_file: &Path| {
+        wait_until("the tool starts", Duration::from_secs(10), || {
+            fs::read_to_string(path_file).is_ok_and(|path| path.ends_with('\n'))
+        });
+        let folder = PathBuf::from(fs::read_to_string(path_file).unwrap().trim_end());
+        assert!(folder.join("selected").exists());
+        folder
+    };
+
+    let (spec, path_file) = start("task");
+    let (handle, _receiver) = run(&spec);
+    let task = folder(&path_file);
+    drop(handle);
+    assert!(!task.exists(), "dropping a task");
+
+    for (name, stop) in [
+        (
+            "requested",
+            task::Process::request_kill as fn(&task::Process),
+        ),
+        ("released", task::Process::release_tools),
+    ] {
+        let (spec, path_file) = start(name);
+        let (process, _input, _output) = task::Process::start(&spec).unwrap();
+        let tools = folder(&path_file);
+        stop(&process);
+        assert!(!tools.exists(), "{name}");
+        process.kill();
+    }
 }
 
 #[test]

@@ -287,6 +287,8 @@ impl Connection {
             self.process.kill();
             return;
         }
+        // The application may exit before the stopper thread has reaped it.
+        self.process.release_tools();
         let process = self.process.clone();
         let stopper = spawn("language-server-stop", move || {
             process.wait(STOP_GRACE);
