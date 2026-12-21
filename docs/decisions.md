@@ -1453,6 +1453,12 @@ target kind, which distinguishes a library and binary with the same name and
 root file.
 
 The snapshot lives in a child process started through the platform runner.
+The child is the application's own executable, which serves the analysis when
+its only argument is `--module-analysis`. A separate worker program was missing
+after `cargo run`, which builds one executable, and could be older than the
+application. The composition root gives the Rust module the path. The
+`retrowork-module-analysis` program remains for the Rust plugin's own tests,
+which cannot build the application.
 The child environment selects the workspace Cargo and rustc executables
 before the loader chooses its tools. Project build environment variables are
 excluded from the worker and its tool processes. The platform's bounded JSON

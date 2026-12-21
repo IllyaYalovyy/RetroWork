@@ -30,9 +30,13 @@ use serde_json::{Value, json};
 
 mod queries;
 
-use crate::module_analysis::{Declaration, Owners};
+use crate::{
+    ModuleAnalysisError,
+    module_analysis::{Declaration, Owners},
+};
 use queries::{Pending, Queries, Query, QueryKind};
 
+const READING: &str = "Reading modules…";
 const SERVER: &str = "rust-analyzer";
 const CRATE_CONTEXT: &str = "rust-analyzer/analyzerStatus";
 const MAX_MODULES: usize = 1024;
@@ -73,11 +77,14 @@ impl Entry {
         target: &SourceTreeTarget,
         resume: VecDeque<Page>,
     ) -> Self {
-        let label = match &analysis {
-            Ok(_) => "Reading modules…".into(),
-            Err(error) => format!("Analysis unavailable: {error}"),
+        let tree = match &analysis {
+            Ok(_) => status_tree(READING.into()),
+            Err(RequestError::Loading(server)) => status_tree(format!("Waiting for {server}…")),
+            Err(error) => Rc::new(TargetSourceTree {
+                rows: Failure::from(error).rows("").into(),
+                ..TargetSourceTree::default()
+            }),
         };
-        let tree = message(label);
         // The live binary traversal keeps paging through deep inline symbols
         // beyond the resolved crate graph. Shared sources still use the worker.
         let scoped_root = target.package_id.is_some() && !target.target.starts_with("bin:");
@@ -152,7 +159,10 @@ impl Entry {
 
     fn follow(&mut self, page: Page) {
         if page.is_continuation(self.crate_uri.as_ref().expect("page has a crate URI")) {
-            self.route.push(page.clone());
+            // Retrying a page leaves it where it is in the route.
+            if !(self.route.last()).is_some_and(|last| last.same_destination(&page)) {
+                self.route.push(page.clone());
+            }
         } else {
             self.route.clear();
         }
@@ -174,7 +184,12 @@ impl Entry {
             self.retries_left -= 1;
             self.retry = Some(Instant::now() + RETRY);
         } else {
-            self.tree = message(format!("Analysis unavailable: {}", failure.reason));
+            let mut tree = TargetSourceTree::default();
+            tree.rows = match &self.current_page {
+                Some(page) => retry_rows("", &failure, page, &self.page, &mut tree.links),
+                None => failure.rows("").into(),
+            };
+            self.tree = Rc::new(tree);
             self.read_modules = false;
         }
     }
@@ -242,22 +257,21 @@ impl Entry {
                     return;
                 }
             }
+            let page = self.current_page.as_ref().expect("a job has a page");
             let links = Links {
                 root,
                 encoding: analysis.encoding,
                 sources: &job.sources,
                 digests: &job.digests,
                 navigation: &modules.navigation,
-                page: &self.page,
+                requested: &self.page,
+                current: page,
                 crate_uri,
                 scoped_root: self.scoped_root,
             };
-            let continuation = self
-                .current_page
-                .as_ref()
-                .is_some_and(|page| page.is_continuation(links.crate_uri));
+            let continuation = page.is_continuation(crate_uri);
             if job.roots.is_empty() && continuation {
-                let root_page = Page::crate_root(links.crate_uri.clone(), self.scoped_root);
+                let root_page = Page::crate_root(crate_uri.clone(), self.scoped_root);
                 self.restoring.clear();
                 self.follow(root_page);
                 self.advance(modules, shell, root, target, reading);
@@ -283,6 +297,7 @@ impl Entry {
                 }) {
                 Ok(pending) => self.scoped = Some(pending),
                 Err(error) => self.fail(Failure {
+                    heading: "Module analysis unavailable",
                     reason: error,
                     retry: true,
                 }),
@@ -328,6 +343,8 @@ struct DiagnosticOwners {
     paths: Vec<PathBuf>,
     /// When to ask for the current revision and paths, unless that was done.
     due: Option<Instant>,
+    /// Whether the last question had no answer.
+    failed: bool,
     pending: Option<Pending<Owners>>,
     targets: BTreeMap<SourceTreeTarget, Rc<[PathBuf]>>,
 }
@@ -372,6 +389,7 @@ impl Modules {
                     },
                     paths: Vec::new(),
                     due: None,
+                    failed: false,
                     pending: None,
                     targets: BTreeMap::new(),
                 });
@@ -392,6 +410,7 @@ impl Modules {
                 .and_then(|reply| reply.lock().unwrap().take())
             {
                 entry.pending = None;
+                entry.failed = result.is_err();
                 if let Ok(targets) = result {
                     entry.targets = targets
                         .into_iter()
@@ -413,6 +432,16 @@ impl Modules {
             if let Some(due) = entry.due {
                 self.servers.wake_workspace_at(revision, due);
             }
+        }
+    }
+
+    /// Asks again who owns the diagnosed files of `root` if that failed. The
+    /// tree asks for this when it is opened or retried.
+    fn retry_owners(&self, root: &Path) {
+        if let Some(entry) = self.owners.borrow_mut().get_mut(root)
+            && std::mem::take(&mut entry.failed)
+        {
+            entry.due = Some(Instant::now());
         }
     }
 }
@@ -456,7 +485,10 @@ impl DocumentObserver for Modules {
             let configuration = self.projects.build_configuration_for_root(&root);
             let entry = entries
                 .entry((root.clone(), target.clone()))
-                .or_insert_with(|| Entry::new(analysis.clone(), &target, VecDeque::new()));
+                .or_insert_with(|| {
+                    self.retry_owners(&root);
+                    Entry::new(analysis.clone(), &target, VecDeque::new())
+                });
             busy -= usize::from(entry.pending.is_some() || entry.scoped.is_some());
             reads -= usize::from(entry.read.is_some());
             if analysis.is_err()
@@ -481,6 +513,10 @@ impl DocumentObserver for Modules {
                 if let Some(page) = selected {
                     entry.cancel(&self.servers);
                     entry.retries_left = 2;
+                    if !entry.read_modules {
+                        entry.tree = status_tree(READING.into());
+                    }
+                    self.retry_owners(&root);
                     entry.follow(page);
                 } else if entry.retry.is_some_and(|when| when <= Instant::now())
                     && let Some(page) = entry.current_page.clone()
@@ -509,6 +545,7 @@ pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     projects: &Rc<ProjectWorkspace>,
     servers: &Rc<LanguageServers>,
+    worker: PathBuf,
 ) -> Result<(), ActivationError> {
     let modules = Rc::new(Modules {
         projects: projects.clone(),
@@ -518,7 +555,8 @@ pub(super) fn contribute(
         navigation: cx.require_service()?,
         reader: SourceReader::new(cx.inbox()),
         queries: RefCell::new(
-            Queries::new(cx.inbox()).map_err(|error| ActivationError::new(error.to_string()))?,
+            Queries::new(cx.inbox(), worker)
+                .map_err(|error| ActivationError::new(error.to_string()))?,
         ),
     });
     let cache = Rc::downgrade(&modules);
@@ -540,7 +578,7 @@ pub(super) fn contribute(
                                     .clone(),
                             )
                         })
-                        .unwrap_or_else(|| message("Reading modules…".into()))
+                        .unwrap_or_else(|| status_tree(READING.into()))
                 }
             }),
             diagnostic_paths: Rc::new(move |root, target| {
@@ -559,11 +597,53 @@ pub(super) fn contribute(
     Ok(())
 }
 
-fn message(label: String) -> Rc<TargetSourceTree> {
+fn status_tree(label: String) -> Rc<TargetSourceTree> {
     Rc::new(TargetSourceTree {
         rows: vec![status_row(label)],
         ..TargetSourceTree::default()
     })
+}
+
+/// Explains a failure with ids below `parent` and offers to read `page` again.
+/// The offer precedes the reason, which can be long.
+fn retry_rows(
+    parent: &str,
+    failure: &Failure,
+    page: &Page,
+    requested: &Rc<RefCell<Option<Page>>>,
+    links: &mut BTreeMap<String, SourceLink>,
+) -> Vec<TreeNode> {
+    let mut retry = page_row(
+        requested,
+        page.clone(),
+        &format!("{parent}retry"),
+        "Retry module analysis",
+        links,
+    );
+    retry.kind = Some(RowKind::Retry);
+    let [heading, reason] = failure.rows(parent);
+    vec![heading, retry, reason]
+}
+
+/// A row that shows another page of the target's modules.
+fn page_row(
+    requested: &Rc<RefCell<Option<Page>>>,
+    page: Page,
+    id: &str,
+    label: &str,
+    links: &mut BTreeMap<String, SourceLink>,
+) -> TreeNode {
+    let requested = Rc::clone(requested);
+    links.insert(
+        id.into(),
+        Rc::new(move |_| {
+            requested.replace(Some(page.clone()));
+        }),
+    );
+    TreeNode {
+        id: id.into(),
+        ..status_row(label.into())
+    }
 }
 
 fn status_row(label: String) -> TreeNode {
@@ -578,24 +658,69 @@ fn status_row(label: String) -> TreeNode {
     }
 }
 
+/// Heads failures of the project itself, not of a tool that reads it.
+const CANNOT_READ: &str = "Cannot read modules";
+
+/// Why modules are not shown.
 #[derive(Debug)]
 struct Failure {
+    /// What failed and what to do: the worker, the language server or reading
+    /// this project.
+    heading: &'static str,
     reason: String,
+    /// Whether trying again by itself can help.
     retry: bool,
 }
 
 impl Failure {
     fn permanent(reason: impl Into<String>) -> Self {
         Self {
+            heading: CANNOT_READ,
             reason: reason.into(),
             retry: false,
+        }
+    }
+
+    /// What failed, then why, with ids that start with `parent`.
+    fn rows(&self, parent: &str) -> [TreeNode; 2] {
+        [("status", self.heading), ("reason", &self.reason)].map(|(id, label)| TreeNode {
+            id: format!("{parent}{id}"),
+            kind: Some(RowKind::Message),
+            ..status_row(label.into())
+        })
+    }
+}
+
+impl From<ModuleAnalysisError> for Failure {
+    fn from(error: ModuleAnalysisError) -> Self {
+        let (heading, reason) = match error {
+            ModuleAnalysisError::NotStarted(reason) => (
+                "Module analysis unavailable. Reinstall or rebuild RetroWork, then retry.",
+                reason,
+            ),
+            ModuleAnalysisError::Stopped(reason) => {
+                ("Module analysis unavailable. Its worker stopped.", reason)
+            }
+            ModuleAnalysisError::Workspace(reason) => (CANNOT_READ, reason),
+        };
+        Self {
+            heading,
+            reason,
+            retry: true,
         }
     }
 }
 
 impl From<RequestError> for Failure {
     fn from(error: RequestError) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl From<&RequestError> for Failure {
+    fn from(error: &RequestError) -> Self {
         Self {
+            heading: "Rust language server unavailable",
             reason: error.to_string(),
             retry: !matches!(
                 error,
@@ -721,7 +846,7 @@ struct Node {
     definition: Option<(Uri, Position)>,
     /// The file of an inactive module, which opens at its declaration.
     inactive_file: Option<PathBuf>,
-    context_error: Option<String>,
+    context_error: Option<Failure>,
     scoped: bool,
 }
 
@@ -787,7 +912,7 @@ impl Job {
                         self.steps.push(Step::Scoped(file, QueryKind::Children));
                     }
                     (Err(failure), Some(parent)) => {
-                        self.nodes[parent].context_error = Some(failure.reason);
+                        self.nodes[parent].context_error = Some(failure);
                     }
                     // A continuation can disappear after an edit. The empty job
                     // returns to the root page instead of publishing stale rows.
@@ -809,6 +934,7 @@ impl Job {
                         return Ok(());
                     }
                     return Err(Failure {
+                        heading: CANNOT_READ,
                         reason: "rust-analyzer has not linked this file to a crate".into(),
                         retry: true,
                     });
@@ -836,7 +962,7 @@ impl Job {
         &mut self,
         file: File,
         kind: QueryKind,
-        answer: Result<queries::Answer, String>,
+        answer: Result<queries::Answer, ModuleAnalysisError>,
     ) -> Result<(), Failure> {
         let File { mut page, parent } = file;
         if let (Some(parent), Ok(answer)) = (parent, &answer)
@@ -852,6 +978,11 @@ impl Job {
                 .as_ref()
                 .map_or(true, |answer| answer.declarations.is_empty())
         {
+            // The symbols lack descendants in other files, which the failed
+            // query would have found.
+            if let (Some(parent), Err(error)) = (parent, answer) {
+                self.nodes[parent].context_error = Some(error.into());
+            }
             self.add(fallback_page, parent, symbols, &[]);
             return Ok(());
         }
@@ -859,13 +990,10 @@ impl Job {
             Ok(answer) => answer,
             Err(error) => {
                 if let Some(parent) = parent {
-                    self.nodes[parent].context_error = Some(error);
+                    self.nodes[parent].context_error = Some(error.into());
                     return Ok(());
                 }
-                return Err(Failure {
-                    reason: error,
-                    retry: true,
-                });
+                return Err(error.into());
             }
         };
         page.scoped = Some(kind);
@@ -1071,7 +1199,8 @@ impl Job {
         if continuation {
             rows.insert(
                 0,
-                links.page_row(
+                page_row(
+                    links.requested,
                     Page::crate_root(links.crate_uri.clone(), links.scoped_root),
                     "back",
                     "Back to crate modules",
@@ -1120,16 +1249,14 @@ impl Job {
                     tree.declarations.insert(id.clone(), declaration);
                 }
                 let mut children = self.rows(Some(index), &id, links, tree);
-                if let Some(reason) = &node.context_error {
-                    children.push(TreeNode {
-                        status: None,
-                        kind: None,
-                        id: format!("{id}/status"),
-                        label: format!("Analysis unavailable: {reason}"),
-                        is_folder: false,
-                        expanded: false,
-                        children: Vec::new(),
-                    });
+                if let Some(failure) = &node.context_error {
+                    children.extend(retry_rows(
+                        &format!("{id}/"),
+                        failure,
+                        links.current,
+                        links.requested,
+                        &mut tree.links,
+                    ));
                 }
                 TreeNode {
                     status: None,
@@ -1147,7 +1274,8 @@ impl Job {
             })
             .collect();
         if let Some(page) = self.more.get(&parent) {
-            rows.push(links.page_row(
+            rows.push(page_row(
+                links.requested,
                 page.clone(),
                 &format!("{prefix}/more"),
                 "More modules…",
@@ -1165,7 +1293,10 @@ struct Links<'a> {
     sources: &'a SourceSnapshots,
     digests: &'a BTreeMap<PathBuf, String>,
     navigation: &'a Rc<Navigation>,
-    page: &'a Rc<RefCell<Option<Page>>>,
+    /// Where a row puts the page to show next.
+    requested: &'a Rc<RefCell<Option<Page>>>,
+    /// The page these rows belong to.
+    current: &'a Page,
     crate_uri: &'a Uri,
     scoped_root: bool,
 }
@@ -1191,31 +1322,6 @@ impl Links<'_> {
             Some(Rc::new(move |shell| {
                 navigation.open_location(&location, &root, shell)
             }))
-        }
-    }
-
-    fn page_row(
-        &self,
-        page: Page,
-        id: &str,
-        label: &str,
-        targets: &mut BTreeMap<String, SourceLink>,
-    ) -> TreeNode {
-        let requested = Rc::clone(self.page);
-        targets.insert(
-            id.into(),
-            Rc::new(move |_| {
-                requested.replace(Some(page.clone()));
-            }),
-        );
-        TreeNode {
-            status: None,
-            kind: None,
-            id: id.into(),
-            label: label.into(),
-            is_folder: false,
-            expanded: false,
-            children: Vec::new(),
         }
     }
 }
@@ -1247,6 +1353,7 @@ fn reported_context(status: &str) -> Result<(u32, u32), Failure> {
         (1, Some(file), Some(root)) => Ok((file, root)),
         (2.., _, _) => Err(Failure::permanent(SHARED_CONTEXT)),
         _ => Err(Failure {
+            heading: CANNOT_READ,
             reason: "rust-analyzer did not identify a crate for this module".into(),
             retry: true,
         }),
@@ -1350,6 +1457,7 @@ mod tests {
         entry.start(test_page());
         for _ in 0..2 {
             entry.fail(Failure {
+                heading: CANNOT_READ,
                 reason: "unlinked".into(),
                 retry: true,
             });
@@ -1358,11 +1466,16 @@ mod tests {
             entry.start(page);
         }
         entry.fail(Failure {
+            heading: CANNOT_READ,
             reason: "unlinked".into(),
             retry: true,
         });
         assert!(entry.retry.is_none());
-        assert_eq!(entry.tree.rows[0].label, "Analysis unavailable: unlinked");
+        let labels = entry.tree.rows.iter().map(|row| row.label.as_str());
+        assert_eq!(
+            labels.collect::<Vec<_>>(),
+            ["Cannot read modules", "Retry module analysis", "unlinked"]
+        );
         let reopened = Entry::new(Err(RequestError::NotServed), &target, VecDeque::new());
         assert_eq!(reopened.retries_left, 2);
     }

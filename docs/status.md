@@ -404,6 +404,8 @@ closed may require a new measurement.
   external declaration the tree shows the descendants resolved by the worker.
   That worker requires an offline Cargo graph with an existing lockfile and
   leaves build scripts and procedural macros disabled.
+  If modules cannot be read, the tree says whether the worker, the workspace or
+  the language server failed, and **Retry module analysis** reads them again.
   **More modules…** continues a large or deep tree.
   Macro-only modules are outside this view. The project's
   file groups remain usable while analysis is unavailable.

@@ -1098,8 +1098,10 @@ revision before querying it. The worker returns UTF-16 ranges and digests of
 the source it examined, which navigation checks against the editor or disk.
 Revisions supersede pending work. The worker requires an existing lockfile
 and offline Cargo metadata and leaves build scripts and procedural macros
-disabled. If scoped analysis is unavailable, the branch explains the
-failure. File groups have an independent data source, and the module tree
+disabled. It is the application's own executable, started with
+`--module-analysis`. If scoped analysis is unavailable, the branch explains
+whether the worker, the workspace or the language server failed and offers to
+read the same page again. File groups have an independent data source, and the module tree
 covers declarations in source.
 
 After the editor publishes a successful save and delivers its baseline, the

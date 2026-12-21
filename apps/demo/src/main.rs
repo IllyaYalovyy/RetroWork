@@ -22,8 +22,18 @@ fn main() -> ExitCode {
         println!("{BUILD_INFO}");
         return ExitCode::SUCCESS;
     }
+    if options.module_analysis {
+        return match retrowork_rust::run_module_analysis() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Ok(executable) = std::env::current_exe() {
         options.find_installed_samples(&executable);
+        options.module_worker = executable;
     }
 
     let application = gpui::application().with_assets(gpui::assets::AllAssets);

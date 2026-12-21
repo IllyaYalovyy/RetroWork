@@ -219,11 +219,10 @@ Pass `--prefix /absolute/path` to choose another prefix and run
 `PREFIX/bin/retrowork` directly or add its `bin` directory to PATH.
 
 The script builds for the host in Cargo's release profile and installs the
-`retrowork` binary, Rust module analysis worker, desktop launcher, icon,
-sample packages and third-party crate license inventories. Find
-`third-party-licenses.html` and `sample-plugin-licenses.html` in
-`PREFIX/share/retrowork`, alongside `retrowork-module-analysis`. Linux
-desktops discover the launcher when `PREFIX/share` is on the XDG data search path.
+`retrowork` binary, desktop launcher, icon, sample packages and third-party
+crate license inventories. Find `third-party-licenses.html` and
+`sample-plugin-licenses.html` in `PREFIX/share/retrowork`. Linux desktops
+discover the launcher when `PREFIX/share` is on the XDG data search path.
 RetroWork uses the system graphics stack and external development tools.
 The script provides a source-based local installation without an updater
 or distribution package.
@@ -774,11 +773,16 @@ Opening the inactive parent still jumps to its declaration. A file shared by
 several targets uses the selected target's cfg settings and module paths.
 The tree covers source declarations, including `#[path]` and `mod.rs`.
 Macro-only modules are outside this view. Resolving shared files and inactive
-descendants requires the module analysis worker and a Cargo workspace that
-can load offline with its lockfile. The worker leaves build scripts and
-procedural macros disabled. Installed builds include the worker. In a
-development checkout, build it with
-`cargo build -p retrowork-rust --bin retrowork-module-analysis`.
+descendants requires a Cargo workspace that can load offline with its lockfile,
+and leaves build scripts and procedural macros disabled. RetroWork starts its
+own executable as a background worker for this, so an installation and
+`cargo run` need nothing else. If the worker cannot run, for example because
+the executable was removed while RetroWork is open, the tree says **Module
+analysis unavailable** with the reason. Restore the executable and click
+**Retry module analysis**, or close and reopen the target. Problems in the
+workspace itself appear as **Cannot read modules**, and an unavailable
+rust-analyzer as **Rust language server unavailable**. Errors in the source
+keep their `[error]` badges.
 **More modules…** opens a continuation when a tree reaches a page limit.
 The file groups remain available when analysis is loading or unavailable.
 

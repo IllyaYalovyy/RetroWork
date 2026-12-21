@@ -1,9 +1,6 @@
 //! Native runs of an actual Linux installation and independent example packages.
 
-use std::{
-    ffi::OsStr,
-    process::{Command, Stdio},
-};
+use std::{ffi::OsStr, process::Command};
 
 use super::*;
 use retrowork_testkit::scenarios::{DROPPED_ABOUT, INSTALLED_APP, open_about_dialog};
@@ -15,7 +12,8 @@ const UNINSTALLER: &str = "bin/retrowork-uninstall";
 const WRAPPER: &str = "#!/bin/sh\nprintf 'user wrapper\\n'\n";
 const INVENTORY: &str = "share/retrowork/third-party-licenses.html";
 const SAMPLE_INVENTORY: &str = "share/retrowork/sample-plugin-licenses.html";
-const MODULE_ANALYSIS: &str = "share/retrowork/retrowork-module-analysis";
+/// The worker that earlier releases installed beside the application.
+const RETIRED_WORKER: &str = "share/retrowork/retrowork-module-analysis";
 
 fn prefix(setup: &Setup) -> PathBuf {
     install_home(setup).join(".local")
@@ -256,6 +254,15 @@ fn install_through_bin_alias(setup: &Setup, outside: &Path, tools: &OsStr) -> Ou
         ));
     }
     let version = installed_version(outside, &path)?;
+    let retired = prefix.join(RETIRED_WORKER);
+    io(fs::write(&retired, ""), "seed an earlier release's worker")?;
+    io(
+        fs::hard_link(
+            &retired,
+            (prefix.join(".retrowork-install-v1")).join(RETIRED_WORKER.replace('/', ":")),
+        ),
+        "record the earlier worker",
+    )?;
     let status = io(
         Command::new(prefix.join(UNINSTALLER))
             .env("PATH", path)
@@ -264,6 +271,7 @@ fn install_through_bin_alias(setup: &Setup, outside: &Path, tools: &OsStr) -> Ou
         "uninstall the PATH alias fixture",
     )?;
     if !status.success()
+        || retired.exists()
         || !home.join("on-path").is_symlink()
         || home.join("on-path/retrowork").exists()
     {
@@ -317,18 +325,6 @@ fn prepare(setup: &Setup, evidence: &Path) -> Outcome {
             return Err(format!("installed file {file} lacks {expected:?}"));
         }
     }
-    let worker = io(
-        Command::new(prefix.join(MODULE_ANALYSIS))
-            .current_dir(&outside)
-            .stdin(Stdio::null())
-            .status(),
-        "start the installed module analysis worker",
-    )?;
-    if !worker.success() {
-        return Err(format!(
-            "installed module analysis worker exited with {worker}"
-        ));
-    }
     let hard_link_refusal = preserve_hard_link(setup, &outside, &path)?;
     let version_text = installed_version(&outside, &path)?;
     io(
@@ -380,7 +376,7 @@ fn launch<'a>(
         },
         input: setup.input,
         sockets: setup.sockets.clone(),
-        fixtures: PathBuf::new(),
+        fixtures: setup.fixtures.clone(),
     };
     let tag = if external { "external" } else { "bundled" };
     App::launch_configured(
@@ -418,6 +414,7 @@ pub(super) fn run(
         let mut bundled = launch(server, setup, &directory, false)?;
         scenarios::run_process_sample(&mut Ui::new(&mut bundled))?;
         bundled.screenshot("bundled-plugin-output")?;
+        scenarios::browse_installed_modules(&mut Ui::new(&mut bundled))?;
         evidence.extend(bundled.screenshots().iter().cloned());
         drop(bundled);
 

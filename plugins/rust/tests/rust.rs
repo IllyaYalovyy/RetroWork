@@ -38,7 +38,8 @@ use retrowork_projects::{
     ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope, SourceTreeTarget,
 };
 use retrowork_rust::{
-    InactiveModuleSource, ModuleAnalysis, ModuleDeclaration, RustModule, cargo_root, rust_analyzer,
+    InactiveModuleSource, ModuleAnalysis, ModuleAnalysisError, ModuleDeclaration, RustModule,
+    cargo_root, rust_analyzer,
 };
 use serde_json::{Value, json};
 
@@ -105,7 +106,18 @@ fn platform_builder() -> retrowork_platform::PlatformBuilder {
         .module(retrowork_projects::ProjectsModule::default())
         .module(retrowork_cargo::CargoModule)
         .module(LanguageServerModule)
-        .module(RustModule)
+        .module(RustModule::new(module_analysis_worker()))
+}
+
+/// A platform whose crate modules are read by the program at `worker`.
+fn platform_with_worker(worker: &Path) -> Platform {
+    Platform::builder()
+        .module(EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_cargo::CargoModule)
+        .module(LanguageServerModule)
+        .module(RustModule::new(worker))
+        .build()
 }
 
 fn platform() -> Platform {
@@ -962,7 +974,7 @@ fn open_project_with_running_analysis(edit_config: bool) {
             });
         })))
         .module(LanguageServerModule)
-        .module(RustModule)
+        .module(RustModule::new(module_analysis_worker()))
         .build();
     let document = open(&mut platform, &root.join("src/lib.rs"));
     ready_roots(&mut platform, &[(&root, 1)]);
@@ -2356,7 +2368,7 @@ fn policy_consent_is_local_and_generated_rust_resolves_after_restart() {
             )))
             .module(retrowork_cargo::CargoModule)
             .module(LanguageServerModule)
-            .module(RustModule)
+            .module(RustModule::new(module_analysis_worker()))
             .build()
     };
     let mut platform = launch();
@@ -3055,7 +3067,7 @@ fn an_unresolved_save_releases_cargo_for_another_workspace() {
             }
         })))
         .module(LanguageServerModule)
-        .module(RustModule)
+        .module(RustModule::new(module_analysis_worker()))
         .build();
     open_project(&mut platform, second.path());
     open_policy(&mut platform);
@@ -5805,6 +5817,159 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
     });
 }
 
+fn open_module_source(platform: &mut Platform, path: &Path) -> DocumentId {
+    platform.shell_mut().open_document(
+        DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+    settle(platform, "the source opens", |p| {
+        (p.shell().active_document()).is_some_and(|document| document.provider.session().is_some())
+    });
+    platform.shell().active_document().unwrap().id
+}
+
+/// What the visible Projects row `id` shows.
+fn project_row_label(platform: &Platform, id: &str) -> Option<String> {
+    let view = ViewId::literal(retrowork_projects::VIEW_TREE);
+    let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+        panic!("expected Projects tree");
+    };
+    let rows = tree.visible();
+    let (_, row) = rows.iter().find(|(_, row)| row.id == id)?;
+    Some(row.display_label())
+}
+
+#[test]
+fn module_browsing_explains_an_unusable_worker_and_recovers_once_it_is_restored() {
+    const TARGET: &str = "p1/target:module-tree:lib:module_tree";
+    const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    copy_module_tree_fixture(&root);
+    let worker = directory.path().join("retrowork");
+    let mut platform = platform_with_worker(&worker);
+    open_project(&mut platform, &root);
+    let view = ViewId::literal(retrowork_projects::VIEW_TREE);
+    let send = |platform: &mut Platform, event: ViewEvent| {
+        platform
+            .view_event(&ViewTarget::View(view.clone()), event)
+            .unwrap();
+    };
+    let explanation = format!("{LIB}/status");
+    let retry = format!("{LIB}/retry");
+    let reason = format!("{LIB}/reason");
+    let nested = format!("{LIB}/mod/nested:1");
+
+    send(&mut platform, ViewEvent::TreeToggle(TARGET.into()));
+    settle(&mut platform, "the tree explains the missing worker", |p| {
+        project_row_label(p, &retry).is_some()
+    });
+    assert_eq!(
+        project_row_label(&platform, &explanation).unwrap(),
+        "Module analysis unavailable. Reinstall or rebuild RetroWork, then retry."
+    );
+    let text = project_row_label(&platform, &reason).unwrap();
+    assert!(
+        text.starts_with(&format!("Cannot open {}: No such file", worker.display())),
+        "{text}"
+    );
+    assert!(matches!(state(&platform), Some(ServerState::Ready)));
+
+    // The crate's own error stays on its row beside the explanation.
+    let source = root.join("src/lib.rs");
+    let saved = fs::read_to_string(&source).unwrap();
+    let document = open_module_source(&mut platform, &source);
+    edit_policy_source(&mut platform, document, &format!("mod missing;\n{saved}"));
+    settle(&mut platform, "the crate shows its source error", |p| {
+        project_row_label(p, TARGET).is_some_and(|label| label.ends_with("[error]"))
+            && project_row_label(p, &explanation)
+                .is_some_and(|label| label.starts_with("Module analysis unavailable"))
+    });
+    edit_policy_source(&mut platform, document, &saved);
+
+    // A worker that ends without an answer says why.
+    fs::write(
+        &worker,
+        "#!/bin/sh\necho 'no display library' >&2\nexit 3\n",
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    settle(&mut platform, "the source error clears", |p| {
+        project_row_label(p, TARGET).is_some_and(|label| !label.ends_with("[error]"))
+            && project_row_label(p, &retry).is_some()
+    });
+    send(&mut platform, ViewEvent::TreeActivate(retry.clone()));
+    settle(&mut platform, "the tree explains the failed worker", |p| {
+        project_row_label(p, &reason).is_some_and(|label| {
+            label.contains("exit status 3") && label.ends_with("no display library")
+        })
+    });
+    assert_eq!(
+        project_row_label(&platform, &explanation).unwrap(),
+        "Module analysis unavailable. Its worker stopped."
+    );
+
+    fs::remove_file(&worker).unwrap();
+    std::os::unix::fs::symlink(module_analysis_worker(), &worker).unwrap();
+    send(&mut platform, ViewEvent::TreeActivate(retry.clone()));
+    settle(&mut platform, "retrying shows the modules", |p| {
+        project_row_label(p, &nested).is_some()
+    });
+    assert_eq!(project_row_label(&platform, &explanation), None);
+    assert_eq!(project_row_label(&platform, &retry), None);
+}
+
+#[test]
+fn reopening_a_target_after_the_worker_returns_shows_modules_and_their_errors() {
+    const TARGET: &str = "p1/target:module-tree:lib:module_tree";
+    const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    copy_module_tree_fixture(&root);
+    let worker = directory.path().join("retrowork");
+    let mut platform = platform_with_worker(&worker);
+    open_project(&mut platform, &root);
+    let view = ViewId::literal(retrowork_projects::VIEW_TREE);
+    let toggle = |platform: &mut Platform| {
+        platform
+            .view_event(
+                &ViewTarget::View(view.clone()),
+                ViewEvent::TreeToggle(TARGET.into()),
+            )
+            .unwrap();
+    };
+    let source = root.join("src/nested/deeper.rs");
+    let document = open_module_source(&mut platform, &source);
+    let saved = fs::read_to_string(&source).unwrap();
+    edit_policy_source(&mut platform, document, &format!("mod missing;\n{saved}"));
+    toggle(&mut platform);
+    let retry = format!("{LIB}/retry");
+    settle(&mut platform, "the project keeps its error badge", |p| {
+        project_row_label(p, &retry).is_some()
+            && project_row_label(p, "p1/unit:module-tree")
+                .is_some_and(|label| label.ends_with("[error]"))
+    });
+
+    std::os::unix::fs::symlink(module_analysis_worker(), &worker).unwrap();
+    toggle(&mut platform);
+    settle(&mut platform, "the target closes", |p| {
+        project_row_label(p, &retry).is_none()
+    });
+    toggle(&mut platform);
+    settle(&mut platform, "the reopened target has modules", |p| {
+        project_row_label(p, &format!("{LIB}/mod/nested:1"))
+            .is_some_and(|label| label.ends_with("[error]"))
+            && project_row_label(p, TARGET).is_some_and(|label| label.ends_with("[error]"))
+    });
+}
+
 #[test]
 fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
     const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
@@ -5851,7 +6016,7 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
     assert!(
         labels(&platform)
             .iter()
-            .any(|(_, label)| label.starts_with("Analysis unavailable:"))
+            .any(|(_, label)| label == "Waiting for rust-analyzer…")
     );
 
     let renamed = format!("{LIB}/mod/renamed:1");
@@ -6964,7 +7129,10 @@ fn target_module_query_can_continue_after_an_oversized_reply() {
     let mut analysis = ModuleAnalysis::load(module_analysis_worker(), &root, None).unwrap();
 
     let error = analysis.children(&large, &[]).unwrap_err();
-    assert_eq!(error, "JSON frame exceeds the limit of 16777216 bytes");
+    assert_eq!(
+        error,
+        ModuleAnalysisError::Workspace("JSON frame exceeds the limit of 16777216 bytes".into())
+    );
     let declarations = analysis.children(&small, &[]).unwrap();
     let [shared] = declarations.as_slice() else {
         panic!("{declarations:?}")
@@ -7082,6 +7250,7 @@ fn target_module_query_uses_the_workspace_toolchain_and_preserves_the_lockfile()
     let error = ModuleAnalysis::load(&worker, &root, Some(&configuration))
         .err()
         .unwrap();
+    let error = error.to_string();
     assert!(
         error.contains("--locked") && error.contains("Cargo.lock"),
         "{error}"

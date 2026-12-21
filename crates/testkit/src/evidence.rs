@@ -181,7 +181,12 @@ pub const SUBJECTS: &[Subject] = &[
     Subject {
         scenario: crate::scenarios::INSTALLED_APP,
         control: crate::scenarios::DROPPED_ABOUT,
-        checkpoints: &["bundled-plugin-output", "about-build", "plugin-output"],
+        checkpoints: &[
+            "bundled-plugin-output",
+            "installed-modules",
+            "about-build",
+            "plugin-output",
+        ],
         prefix: "installed-application",
     },
     Subject {
@@ -954,6 +959,18 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "rust-module-tree",
     },
     Subject {
+        scenario: crate::scenarios::MODULE_RECOVERY,
+        control: crate::scenarios::DROPPED_MODULE_RETRY,
+        checkpoints: &[
+            "worker-missing",
+            "source-error-beside-explanation",
+            "nested-failure",
+            "nested-modules-after-retry",
+            "modules-after-reopening",
+        ],
+        prefix: "module-analysis-recovery",
+    },
+    Subject {
         scenario: crate::scenarios::RUST_MACRO_EXPANSION,
         control: crate::scenarios::DROPPED_MACRO_EXPANSION,
         checkpoints: &[
@@ -1024,11 +1041,18 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::GIT_MARKS,
-    checkpoints: &[],
-    pickers: false,
-}];
+pub const UNDER_REVIEW: &[Review<'_>] = &[
+    Review {
+        scenario: crate::scenarios::MODULE_RECOVERY,
+        checkpoints: &[],
+        pickers: false,
+    },
+    Review {
+        scenario: crate::scenarios::INSTALLED_APP,
+        checkpoints: &["installed-modules"],
+        pickers: false,
+    },
+];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

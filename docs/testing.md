@@ -387,6 +387,21 @@ diff`. Staging the file and taking it back then removes the marks for a moment,
 which the same check must reject although the first and last frames are equal. A
 dropped key must fail the scenario too.
 
+The native `module-analysis-recovery` scenario starts a private link to the
+application and moves it away, so no module worker can start. A narrow Projects
+pane must show the whole explanation and the retry row. Files still opens a
+source, and a typed error puts its badge on the crate beside the explanation.
+A retry before the application is back explains the problem again. The
+`module-recovery` fixture also nests a module turned off by configuration ten
+levels deep, with child files of its own. While the worker is missing, its
+module shows the explanation and retry row beside what it could read, still in
+full view. After the application is back, one click on that retry row shows the
+child modules, and reopening the library shows its modules. A dropped click on
+the retry row must leave the explanation in place. A headless test covers the
+explanation, the error badge, the nested failure and the dropped click, and the
+Rust plugin's tests cover a worker that fails and a target that is reopened. `installed-application` browses nested
+modules in the installed release build.
+
 The native `follow-active-file` scenario opens two packages whose files have
 the same names, each in its own Git repository. With closed module trees it
 opens files by keyboard, one of them a module that the configuration turns off,

@@ -28,6 +28,8 @@ pub fn row_icon(kind: RowKind) -> Icon {
         RowKind::File => IconName::FileText,
         RowKind::Repository => IconName::GitBranch,
         RowKind::Match => IconName::Search,
+        RowKind::Message => IconName::Info,
+        RowKind::Retry => IconName::RefreshCw,
         _ => IconName::File,
     };
     Icon::new(name).size(px(14.))

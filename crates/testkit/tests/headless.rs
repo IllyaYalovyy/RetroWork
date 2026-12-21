@@ -3151,7 +3151,50 @@ fn rust_modules() -> PlatformBuilder {
         .module(retrowork_projects::ProjectsModule::default())
         .module(retrowork_cargo::CargoModule)
         .module(retrowork_language_server::LanguageServerModule)
-        .module(retrowork_rust::RustModule)
+        // These tests read no crate modules, so they have no program for it.
+        .module(retrowork_rust::RustModule::new("/missing/retrowork"))
+}
+
+#[gpui::test]
+fn a_missing_module_worker_is_explained_in_a_narrow_tree_and_retried_by_one_click(
+    cx: &mut TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/module-recovery");
+    copy_dir(&fixture, &directory.path().join("fixtures/module-recovery"));
+    let store = retrowork_platform::StateStore::new(directory.path().join("state.json"));
+    let mut layout = retrowork_platform::DockLayout::default();
+    layout.left.size = 180.;
+    // Leaves room to see a long reason at once.
+    layout.left_lower.visible = false;
+    store
+        .save(&serde_json::json!({
+            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
+            "layout": layout,
+        }))
+        .unwrap();
+    let platform = rust_modules()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .state_store(store)
+        .build();
+    let mut driver = Headless::launch(cx, platform);
+    driver.files = Some(directory.path().to_owned());
+    let mut ui = Ui::new(&mut driver);
+    scenarios::explain_missing_worker(&mut ui).unwrap();
+    scenarios::use_project_without_modules(&mut ui).unwrap();
+
+    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(100));
+    expect_failure(
+        scenarios::retry_modules(&mut Ui::new(&mut broken)),
+        "trace has no `project.source-tree-opened",
+    );
+    let mut ui = Ui::new(&mut driver);
+    scenarios::expect_modules_unread(&mut ui).unwrap();
+    scenarios::retry_modules(&mut ui).unwrap();
+    scenarios::expect_modules_unread_after_retry(&mut ui).unwrap();
+    scenarios::explain_nested_failure(&mut ui).unwrap();
 }
 
 #[gpui::test]

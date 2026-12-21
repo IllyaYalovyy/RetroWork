@@ -133,6 +133,11 @@ pub enum RowKind {
     Repository,
     /// A text search match.
     Match,
+    /// An explanation shown in full, on several lines in a narrow tree.
+    Message,
+    /// Tries a failed operation again. One click activates it, like a button,
+    /// and its label is shown in full.
+    Retry,
 }
 
 /// A node of a [`TreeModel`].

@@ -27,6 +27,7 @@ mod follow;
 mod git;
 mod git_marks;
 mod git_sync;
+mod module_recovery;
 mod open_folder;
 mod panes;
 mod shortcuts;
@@ -72,6 +73,11 @@ pub use git_marks::{
 };
 pub use git_sync::{
     DROPPED_BRANCH_PICKER, GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync,
+};
+pub use module_recovery::{
+    APPLICATION, DROPPED_MODULE_RETRY, MODULE_RECOVERY, browse_installed_modules,
+    expect_modules_unread, expect_modules_unread_after_retry, explain_missing_worker,
+    explain_nested_failure, retry_modules, use_project_without_modules,
 };
 pub use open_folder::{
     DROPPED_OPEN_FOLDER, MISAIMED_OPEN_FOLDER, OPEN_FOLDER, choose_open_folder, prepare_open_folder,
@@ -201,7 +207,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: INSTALLED_APP,
-        proves: "launches outside the checkout, opens and closes About, and runs the bundled and separately installed process example commands",
+        proves: "launches outside the checkout, browses the nested modules of a crate, opens and closes About, and runs the bundled and separately installed process example commands",
         run: installed_application,
         native_only: true,
     },
@@ -551,6 +557,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: RUST_MODULE_TREE,
         proves: "fresh Projects and Files views browse a Cargo workspace, open module declarations and ordinary files, show diagnostics in both trees, and run same-named binaries from the selected package",
         run: rust_module_tree,
+        native_only: true,
+    },
+    Scenario {
+        name: MODULE_RECOVERY,
+        proves: "a narrow project tree shows why modules cannot be read and how to recover, below a library and below a disabled module six levels deep, keeps Files and source errors usable, and shows the modules in other files after the program is restored and Retry module analysis is clicked or the target reopened",
+        run: module_recovery::module_recovery,
         native_only: true,
     },
     Scenario {
@@ -3856,7 +3868,7 @@ pub fn project_node(node: &str) -> String {
 
 /// Scrolls the Projects tree until the named row can receive pointer input.
 pub fn reveal_project_item(ui: &mut Ui<'_>, id: &str) -> Outcome {
-    let area = ui.visible("dock.left")?.bounds.center();
+    let dock = ui.visible("dock.left")?.bounds;
     for _ in 0..12 {
         let snapshot = ui.wait_for(id, |snapshot| snapshot.find(id).is_some())?;
         let row = snapshot.find(id).expect("the row was found");
@@ -3864,8 +3876,8 @@ pub fn reveal_project_item(ui: &mut Ui<'_>, id: &str) -> Outcome {
         if (row.visible).is_some_and(|seen| seen.height >= row.bounds.height - 0.5) {
             return Ok(());
         }
-        let direction = if row.bounds.y > area.1 { 1 } else { -1 };
-        ui.scroll_at(area, direction)?;
+        let below = row.bounds.y + row.bounds.height > dock.y + dock.height;
+        ui.scroll_at(dock.center(), if below { 1 } else { -1 })?;
     }
     Err(format!("Could not scroll {id} into view"))
 }

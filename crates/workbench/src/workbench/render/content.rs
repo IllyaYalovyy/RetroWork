@@ -8,6 +8,10 @@ use crate::views::row_icon;
 use gpui::component::{Sizable as _, button::Button};
 use retrowork_platform::{MenuContext, RowKind, TableColumn, TableRow, TreeNode};
 
+/// The narrowest a wrapped tree label gets, so that a few words fit on each
+/// line however deep its row is.
+const WRAPPED_LABEL_WIDTH: f32 = 120.;
+
 impl Workbench {
     pub(in crate::workbench) fn render_content(
         &mut self,
@@ -211,6 +215,8 @@ impl Workbench {
             let (node_id, is_folder) = (node.id.clone(), node.is_folder);
             let target_disclosure = is_folder && node.kind == Some(RowKind::Target);
             let opens_source = node.kind == Some(RowKind::Module);
+            let retries = node.kind == Some(RowKind::Retry);
+            let wraps = retries || node.kind == Some(RowKind::Message);
             let target = target.clone();
             let disclosure_target = target.clone();
             let disclosure_node = node_id.clone();
@@ -226,12 +232,25 @@ impl Workbench {
             div()
                 .id(eid(element_id.clone()))
                 .relative()
-                .h(px(ROW_HEIGHT))
                 .flex()
-                .items_center()
+                .map(|row| {
+                    if wraps {
+                        row.min_h(px(ROW_HEIGHT)).items_start()
+                    } else {
+                        row.h(px(ROW_HEIGHT)).items_center()
+                    }
+                })
                 .gap_1()
-                .pl(px(6. + 16. * depth as f32))
                 .pr_2()
+                .map(|row| {
+                    let indent = 16. * depth as f32;
+                    if wraps {
+                        // Deep explanations give up indentation, not text.
+                        row.pl(px(6.)).child(div().w(px(indent)))
+                    } else {
+                        row.pl(px(6. + indent))
+                    }
+                })
                 .map(|this| {
                     if selected {
                         this.bg(selection()).text_color(selection_text())
@@ -264,7 +283,7 @@ impl Workbench {
                         && !(target_disclosure || opens_source && event.click_count() > 1)
                     {
                         ViewEvent::TreeToggle(node_id.clone())
-                    } else if event.click_count() > 1 {
+                    } else if retries || event.click_count() > 1 {
                         ViewEvent::TreeActivate(node_id.clone())
                     } else {
                         ViewEvent::TreeSelect(node_id.clone())
@@ -281,7 +300,8 @@ impl Workbench {
                         }),
                     )
                 })
-                .child({
+                // A wrapped label uses the room of the marker it never has.
+                .children((!wraps).then(|| {
                     let id = format!("{element_id}.disclosure");
                     div()
                         .id(eid(id.clone()))
@@ -304,13 +324,32 @@ impl Workbench {
                                         .element(&self.frame),
                                 )
                         })
-                })
-                .children(node.kind.map(row_icon))
+                }))
+                .children(node.kind.map(|kind| {
+                    div()
+                        .h(px(ROW_HEIGHT))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(row_icon(kind))
+                }))
                 .tooltip({
                     let label = label.clone();
                     move |window, cx| Tooltip::new(label.clone()).build(window, cx)
                 })
-                .child(div().min_w_0().truncate().child(node.label.clone()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .line_height(px(ROW_HEIGHT))
+                        .map(|label| {
+                            if wraps {
+                                label.flex_1().min_w(px(WRAPPED_LABEL_WIDTH))
+                            } else {
+                                label.truncate()
+                            }
+                        })
+                        .child(node.label.clone()),
+                )
                 .children(
                     node.status
                         .iter()

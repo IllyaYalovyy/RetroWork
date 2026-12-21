@@ -42,7 +42,8 @@ use semver::Version;
 use serde_json::{Value, json};
 
 pub use module_analysis::{
-    InactiveModuleSource, ModuleAnalysis, ModuleDeclaration, run_module_analysis,
+    InactiveModuleSource, MODULE_ANALYSIS_ARGUMENT, ModuleAnalysis, ModuleAnalysisError,
+    ModuleDeclaration, run_module_analysis,
 };
 
 /// Module id of the Rust module.
@@ -197,8 +198,20 @@ pub fn cargo_root(file: &Path) -> Option<PathBuf> {
 }
 
 /// The Rust module. It needs the Language Servers, Projects and Cargo modules.
-#[derive(Default)]
-pub struct RustModule;
+pub struct RustModule {
+    module_worker: PathBuf,
+}
+
+impl RustModule {
+    /// Starts the program at `module_worker` with [`MODULE_ANALYSIS_ARGUMENT`]
+    /// to read crate modules. The program must then call
+    /// [`run_module_analysis`], as the application's own executable does.
+    pub fn new(module_worker: impl Into<PathBuf>) -> Self {
+        Self {
+            module_worker: module_worker.into(),
+        }
+    }
+}
 
 impl Module for RustModule {
     fn manifest(&self) -> ModuleManifest {
@@ -280,7 +293,7 @@ impl Module for RustModule {
         }));
         servers.register(cx, analyzer)?;
         macro_expansion::contribute(cx, &servers, &workspace)?;
-        modules::contribute(cx, &workspace, &servers)?;
+        modules::contribute(cx, &workspace, &servers, self.module_worker.clone())?;
         let projects = Rc::downgrade(&workspace);
         servers.register_project_names(cx, move || {
             projects

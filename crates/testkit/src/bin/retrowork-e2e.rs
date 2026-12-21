@@ -843,6 +843,38 @@ fn launch_shared_app<'a>(
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
         }
+        scenarios::MODULE_RECOVERY => {
+            // The scenario moves this name away; the build keeps its own.
+            let demo = directory.join(scenarios::APPLICATION);
+            io(
+                fs::create_dir_all(demo.parent().expect("the application has a folder")),
+                "create the application folder",
+            )?;
+            if fs::hard_link(&setup.demo, &demo).is_err() {
+                io(fs::copy(&setup.demo, &demo), "copy the application")?;
+            }
+            let mut layout = retrowork_platform::DockLayout::default();
+            layout.left.size = 180.;
+            // Leaves room to see a long reason at once.
+            layout.left_lower.visible = false;
+            io(
+                retrowork_platform::StateStore::new(state.join("state.json")).save(
+                    &serde_json::json!({
+                        "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
+                        "layout": layout,
+                    }),
+                ),
+                "seed a narrow project tree",
+            )?;
+            let setup = Setup {
+                demo,
+                packages: setup.packages.clone(),
+                input: setup.input,
+                sockets: setup.sockets.clone(),
+                fixtures: setup.fixtures.clone(),
+            };
+            return App::launch(server, &setup, &state, directory, "app");
+        }
         scenarios::PROJECT_TEXT_SEARCH => {
             return App::launch_configured(server, setup, &state, directory, "app", |command| {
                 command.env(
@@ -2890,6 +2922,11 @@ fn run_negative_controls(
             scenarios::GIT_REVIEW,
         ),
         (
+            scenarios::DROPPED_MODULE_RETRY,
+            Fault::DropPointer,
+            scenarios::MODULE_RECOVERY,
+        ),
+        (
             scenarios::DROPPED_MARKED_EDIT,
             Fault::DropKeyboard,
             scenarios::GIT_MARKS,
@@ -3147,6 +3184,11 @@ fn run_negative_controls(
                 if scenario == scenarios::PROJECT_REPLACEMENT {
                     scenarios::prepare_project_replacement(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::MODULE_RECOVERY {
+                    let application = directory.join(scenarios::APPLICATION);
+                    io(fs::remove_file(application), "remove the application")?;
+                    scenarios::explain_missing_worker(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::GIT_MARKS {
                     scenarios::prepare_git_marks(&mut Ui::new(&mut app))?;
                 }
@@ -3176,6 +3218,7 @@ fn run_negative_controls(
                             scenarios::click_git_commit(&mut ui)
                         }
                         (scenarios::GIT_REVIEW, _) => scenarios::next_git_change(&mut ui),
+                        (scenarios::MODULE_RECOVERY, _) => scenarios::retry_modules(&mut ui),
                         (scenarios::GIT_MARKS, _) => scenarios::extend_marked_line(&mut ui),
                         (scenarios::GIT_SYNC, _) => scenarios::open_branch_shortcut(&mut ui),
                         (scenarios::FOLLOW_FILE, _) => scenarios::switch_followed_tab(&mut ui),
@@ -3262,6 +3305,9 @@ fn run_negative_controls(
                 if name == scenarios::DROPPED_GIT_COMMIT && outcome.is_err() {
                     scenarios::expect_git_commit_undelivered(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::MODULE_RECOVERY && outcome.is_err() {
+                    scenarios::expect_modules_unread(&mut Ui::new(&mut app))?;
+                }
                 if name == scenarios::DROPPED_PROJECT_REPLACEMENT && outcome.is_err() {
                     scenarios::expect_project_replacement_pending(&mut Ui::new(&mut app))?;
                 }
@@ -3307,6 +3353,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_GIT_REVIEW => {
                             "trace has no `ui.activate key.ctrl-alt-j`"
+                        }
+                        scenarios::DROPPED_MODULE_RETRY => {
+                            "trace has no `project.source-tree-opened"
                         }
                         scenarios::DROPPED_MARKED_EDIT => {
                             "timed out waiting for Ln 7, Col 9"

@@ -169,7 +169,6 @@ add_file 644 "$stage/demo-licenses.html" "$share/third-party-licenses.html"
 add_file 644 "$stage/external-sample-licenses.html" "$share/sample-plugin-licenses.html"
 add_file 644 "$root/LICENSE" "$share/LICENSE"
 add_file 644 "$root/scripts/retrowork.svg" "$icon"
-add_file 755 "$build/retrowork-module-analysis" "$share/retrowork-module-analysis"
 for name in api auth kernel; do
     path=sample-workspace/data/$name.log
     add_file 644 "$root/packages/$path" "$packages/$path"
@@ -181,6 +180,9 @@ done
 add_file 755 "$build/retrowork-plugin-sample" "$packages/sample-top-components/retrowork-plugin-sample"
 add_file 755 "$build/retrowork" bin/retrowork
 add_file 644 "$stage/retrowork.desktop" "$desktop"
+
+# Earlier releases installed a separate module analysis worker.
+retired=$share/retrowork-module-analysis
 
 check_parent() {
     local parent=${1%/*}
@@ -267,7 +269,7 @@ if [[ $action == install ]]; then
             [[ -s $output ]] || fail "cargo-about produced no inventory for $manifest"
         done
         cargo build --locked --release --target "$host" --target-dir "$root/target" \
-            -p retrowork-demo -p retrowork-plugin-sample -p retrowork-rust
+            -p retrowork-demo -p retrowork-plugin-sample
     )
     version=$("$build/retrowork" --version)
     [[ $version == *$'\nBuild profile: release\n'"Target: $host"$'\n'* ]] ||
@@ -293,6 +295,7 @@ EOF
     for index in "${!paths[@]}"; do
         install_file "$index"
     done
+    remove_file "$retired"
     if [[ -n $launcher ]]; then
         directory=${launcher%/*}
         [[ -O $directory && $(realpath -e -- "$directory") == "$directory" ]] ||
@@ -316,6 +319,7 @@ else
         for ((index=${#paths[@]}-1; index>0; index--)); do
             remove_file "${paths[index]}"
         done
+        remove_file "$retired"
         rmdir -- "$prefix/$packages/sample-workspace/data" "$prefix/$packages/sample-workspace" \
             "$prefix/$packages/sample-top-components" "$prefix/$packages" "$prefix/$share" 2>/dev/null || :
     fi

@@ -15,7 +15,7 @@ use retrowork_platform::{
 };
 use retrowork_projects::{BuildConfiguration, SourceTreeTarget};
 
-use crate::{ModuleAnalysis, ModuleDeclaration, module_analysis::Declaration};
+use crate::{ModuleAnalysis, ModuleAnalysisError, ModuleDeclaration, module_analysis::Declaration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum QueryKind {
@@ -37,7 +37,7 @@ pub(super) struct Answer {
     pub digests: BTreeMap<PathBuf, String>,
 }
 
-pub(super) type Pending<T> = Arc<Mutex<Option<Result<T, String>>>>;
+pub(super) type Pending<T> = Arc<Mutex<Option<Result<T, ModuleAnalysisError>>>>;
 type Overlays = Arc<BTreeMap<PathBuf, String>>;
 type Work = Box<dyn FnOnce(&WorkerState, &mut VecDeque<Workspace>) + Send>;
 
@@ -49,11 +49,16 @@ pub(super) struct Queries {
 }
 
 impl Queries {
-    /// Starts the background queue. The worker wakes the platform through the
+    /// Starts the background queue. It runs the program at `worker` to load
+    /// workspaces. The queue wakes the platform through the
     /// inbox when a query finishes.
-    pub fn new(inbox: Inbox) -> std::io::Result<Self> {
+    pub fn new(inbox: Inbox, worker: PathBuf) -> std::io::Result<Self> {
         let (sender, queue) = mpsc::sync_channel::<Work>(super::MAX_BUSY_TARGETS);
-        let state = Arc::new(WorkerState::default());
+        let state = Arc::new(WorkerState {
+            worker,
+            cancellation: Cancellation::default(),
+            processes: Mutex::default(),
+        });
         let worker_state = Arc::clone(&state);
         let thread = thread::Builder::new()
             .name("project-module-queries".into())
@@ -104,7 +109,7 @@ impl Queries {
         &mut self,
         query: Query,
         shell: &Shell,
-        execute: impl FnOnce(&mut ModuleAnalysis) -> Result<T, String> + Send + 'static,
+        execute: impl FnOnce(&mut ModuleAnalysis) -> Result<T, ModuleAnalysisError> + Send + 'static,
     ) -> Result<Pending<T>, String> {
         let overlays = if let Some((root, revision, overlays)) = &self.overlays
             && root == &query.root
@@ -145,8 +150,8 @@ impl Queries {
     }
 }
 
-#[derive(Default)]
 struct WorkerState {
+    worker: PathBuf,
     cancellation: Cancellation,
     processes: Mutex<BTreeMap<PathBuf, Process>>,
 }
@@ -188,8 +193,8 @@ fn answer<T>(
     cache: &mut VecDeque<Workspace>,
     query: Query,
     overlays: &BTreeMap<PathBuf, String>,
-    execute: impl FnOnce(&mut ModuleAnalysis) -> Result<T, String>,
-) -> Result<T, String> {
+    execute: impl FnOnce(&mut ModuleAnalysis) -> Result<T, ModuleAnalysisError>,
+) -> Result<T, ModuleAnalysisError> {
     let mut snapshot = match cache
         .iter()
         .position(|entry| entry.root == query.root)
@@ -221,10 +226,7 @@ fn answer<T>(
         }
     };
     let result = execute(&mut snapshot.analysis);
-    if result
-        .as_ref()
-        .is_err_and(|error| error.starts_with("Module analysis worker failed:"))
-    {
+    if matches!(result, Err(ModuleAnalysisError::Stopped(_))) {
         let root = snapshot.root.clone();
         drop(snapshot);
         state.retire(&root);
@@ -238,9 +240,9 @@ fn load(
     state: &WorkerState,
     query: &Query,
     overlays: &BTreeMap<PathBuf, String>,
-) -> Result<Workspace, String> {
+) -> Result<Workspace, ModuleAnalysisError> {
     let mut analysis = ModuleAnalysis::load_managed(
-        &worker_at(&std::env::current_exe().map_err(|error| error.to_string())?)?,
+        &state.worker,
         &query.root,
         query.configuration.as_ref(),
         &state.cancellation,
@@ -262,7 +264,7 @@ pub(super) fn module_rows(
     target: &SourceTreeTarget,
     kind: QueryKind,
     path: Vec<Declaration>,
-) -> Result<Answer, String> {
+) -> Result<Answer, ModuleAnalysisError> {
     let (inactive_file, declarations) = match kind {
         QueryKind::Children => (None, analysis.scoped_children(target, path)?),
         QueryKind::Inactive => {
@@ -282,75 +284,4 @@ pub(super) fn module_rows(
         declarations,
         digests,
     })
-}
-
-fn worker_at(exe: &Path) -> Result<PathBuf, String> {
-    const NAME: &str = "retrowork-module-analysis";
-    let directory = exe
-        .parent()
-        .ok_or("Application executable has no directory")?;
-    let worker = match directory.file_name().and_then(|name| name.to_str()) {
-        Some("bin") => directory.join("../share/retrowork").join(NAME),
-        Some("deps") => directory.join("..").join(NAME),
-        Some("out") => cargo_test_profile(directory)
-            .ok_or("Unrecognized Cargo test layout for module analysis")?
-            .join(NAME),
-        _ => directory.join(NAME),
-    };
-    worker.is_file().then_some(worker).ok_or_else(|| {
-        format!("Cannot find {NAME} in the application installation or Cargo output")
-    })
-}
-
-/// Cargo's isolated test build uses profile/build/retrowork-rust/HASH/out.
-fn cargo_test_profile(out: &Path) -> Option<&Path> {
-    let package = out.parent()?.parent()?;
-    let build = package.parent()?;
-    (package.file_name()? == "retrowork-rust" && build.file_name()? == "build")
-        .then(|| build.parent())
-        .flatten()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn worker_lookup_checks_only_the_supported_layout() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let name = "retrowork-module-analysis";
-        fs::write(root.join(name), "stray ancestor").unwrap();
-        let installed = root.join("prefix/bin/retrowork");
-        fs::create_dir_all(installed.parent().unwrap()).unwrap();
-        let helper = root.join("prefix/share/retrowork").join(name);
-        fs::create_dir_all(helper.parent().unwrap()).unwrap();
-        fs::write(&helper, "installed worker").unwrap();
-        assert_eq!(
-            worker_at(&installed).unwrap().canonicalize().unwrap(),
-            helper.canonicalize().unwrap()
-        );
-        fs::remove_file(helper).unwrap();
-        assert!(worker_at(&installed).is_err());
-
-        let profile = root.join("target/debug");
-        let helper = profile.join(name);
-        fs::create_dir_all(&profile).unwrap();
-        fs::write(&helper, "cargo worker").unwrap();
-        for exe in [
-            profile.join("retrowork"),
-            profile.join("deps/rust-hash"),
-            profile.join("build/retrowork-rust/hash/out/rust-hash"),
-        ] {
-            fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            assert_eq!(
-                worker_at(&exe).unwrap().canonicalize().unwrap(),
-                helper.canonicalize().unwrap()
-            );
-        }
-        let unrelated = profile.join("build/other/hash/out/retrowork");
-        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
-        assert!(worker_at(&unrelated).is_err());
-    }
 }

@@ -13,7 +13,7 @@ use lsp_types::Location;
 use retrowork_cargo::{CargoSettings, Toolchain};
 use retrowork_platform::{
     framing,
-    task::{Cancellation, Process, ProcessSpec},
+    task::{Cancellation, Process, ProcessSpec, TaskOutcome},
 };
 use retrowork_projects::{BuildConfiguration, SourceTreeTarget};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -44,6 +44,23 @@ pub struct InactiveModuleSource {
     pub declaration: ModuleDeclaration,
     /// Direct declarations in the resolved file, all inactive through the parent.
     pub children: Vec<ModuleDeclaration>,
+}
+
+/// The argument that starts the application as a module analysis worker.
+pub const MODULE_ANALYSIS_ARGUMENT: &str = "--module-analysis";
+
+/// Why a module query has no answer.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ModuleAnalysisError {
+    /// The worker program could not be started.
+    #[error("{0}")]
+    NotStarted(String),
+    /// The worker ended or stopped answering.
+    #[error("{0}")]
+    Stopped(String),
+    /// The worker cannot read this workspace or find the requested module.
+    #[error("{0}")]
+    Workspace(String),
 }
 
 const MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
@@ -109,7 +126,7 @@ impl Drop for ModuleAnalysis {
 }
 
 impl ModuleAnalysis {
-    /// Starts the installed `retrowork-module-analysis` worker at `worker`
+    /// Starts the program at `worker` with [`MODULE_ANALYSIS_ARGUMENT`]
     /// and waits for it to load the workspace at `root`. The worker resolves
     /// metadata offline with the workspace toolchain and existing lockfile.
     /// The snapshot uses Cargo settings from the build configuration. Build
@@ -122,7 +139,7 @@ impl ModuleAnalysis {
         worker: &Path,
         root: &Path,
         configuration: Option<&BuildConfiguration>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ModuleAnalysisError> {
         Self::load_managed(
             worker,
             root,
@@ -138,30 +155,35 @@ impl ModuleAnalysis {
         configuration: Option<&BuildConfiguration>,
         cancellation: &Cancellation,
         started: impl FnOnce(&Process),
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ModuleAnalysisError> {
+        use ModuleAnalysisError::{NotStarted, Stopped, Workspace};
+
         let root = root
             .canonicalize()
-            .map_err(|error| format!("Cannot open {}: {error}", root.display()))?;
+            .map_err(|error| Workspace(format!("Cannot open {}: {error}", root.display())))?;
         let worker = worker
             .canonicalize()
-            .map_err(|error| format!("Cannot open {}: {error}", worker.display()))?;
+            .map_err(|error| NotStarted(format!("Cannot open {}: {error}", worker.display())))?;
         let program = worker
             .to_str()
-            .ok_or("Module analysis executable path is not UTF-8")?;
+            .ok_or_else(|| NotStarted(format!("{} is not a UTF-8 path", worker.display())))?;
         let settings = configuration
             .map(CargoSettings::of)
-            .transpose()?
+            .transpose()
+            .map_err(Workspace)?
             .unwrap_or_default();
         let toolchain = Toolchain::probe(&root, cancellation);
         if cancellation.is_cancelled() {
-            return Err("Module analysis was cancelled".into());
+            return Err(Stopped("Module analysis was cancelled".into()));
         }
-        let cargo = toolchain.analysis_command(ProcessSpec::new("cargo", &root))?;
-        let mut spec = ProcessSpec::new(program, root);
+        let cargo = toolchain
+            .analysis_command(ProcessSpec::new("cargo", &root))
+            .map_err(Workspace)?;
+        let mut spec = ProcessSpec::new(program, root).args([MODULE_ANALYSIS_ARGUMENT]);
         spec.env_remove = cargo.env_remove;
         // The loader reads CARGO and RUSTC from its own process environment.
         spec.env = cargo.env;
-        let (process, mut input, output) = Process::start(&spec)?;
+        let (process, mut input, output) = Process::start(&spec).map_err(NotStarted)?;
         started(&process);
         let (exchanges, requests) = mpsc::sync_channel::<Exchange>(1);
         thread::Builder::new()
@@ -176,16 +198,14 @@ impl ModuleAnalysis {
                             framing::read_body_with_limit(&mut output, MESSAGE_LIMIT)
                                 .map_err(|error| error.to_string())
                         })
-                        .and_then(|data| {
-                            data.ok_or_else(|| "Module analysis worker closed its output".into())
-                        });
+                        .and_then(|data| data.ok_or_else(|| "It closed its output".into()));
                     let failed = response.is_err();
                     if reply.send(response).is_err() || failed {
                         break;
                     }
                 }
             })
-            .map_err(|error| format!("Cannot start module analysis I/O: {error}"))?;
+            .map_err(|error| NotStarted(format!("Cannot start its I/O thread: {error}")))?;
         let snapshot = Self {
             process,
             exchanges: Some(exchanges),
@@ -204,7 +224,7 @@ impl ModuleAnalysis {
         &mut self,
         target: &SourceTreeTarget,
         path: &[Location],
-    ) -> Result<Vec<ModuleDeclaration>, String> {
+    ) -> Result<Vec<ModuleDeclaration>, ModuleAnalysisError> {
         self.scoped_children(target, utf16_path(path))
     }
 
@@ -220,7 +240,7 @@ impl ModuleAnalysis {
         &mut self,
         target: &SourceTreeTarget,
         path: &[Location],
-    ) -> Result<InactiveModuleSource, String> {
+    ) -> Result<InactiveModuleSource, ModuleAnalysisError> {
         self.scoped_inactive(target, utf16_path(path))
     }
 
@@ -228,7 +248,7 @@ impl ModuleAnalysis {
         &self,
         target: &SourceTreeTarget,
         path: Vec<Declaration>,
-    ) -> Result<Vec<ModuleDeclaration>, String> {
+    ) -> Result<Vec<ModuleDeclaration>, ModuleAnalysisError> {
         self.exchange(&Request::Children(Query::new(target, path)))
     }
 
@@ -236,11 +256,14 @@ impl ModuleAnalysis {
         &self,
         target: &SourceTreeTarget,
         path: Vec<Declaration>,
-    ) -> Result<InactiveModuleSource, String> {
+    ) -> Result<InactiveModuleSource, ModuleAnalysisError> {
         self.exchange(&Request::InactiveSource(Query::new(target, path)))
     }
 
-    pub(super) fn overlays(&mut self, text: &BTreeMap<PathBuf, String>) -> Result<(), String> {
+    pub(super) fn overlays(
+        &mut self,
+        text: &BTreeMap<PathBuf, String>,
+    ) -> Result<(), ModuleAnalysisError> {
         // A JSON string can expand a source byte into six escaped bytes.
         const CHUNK_BYTES: usize = MESSAGE_LIMIT / 8;
         for (path, source) in text {
@@ -256,45 +279,61 @@ impl ModuleAnalysis {
         self.exchange(&Request::OverlaysReady)
     }
 
-    pub(super) fn digests(&self, files: Vec<PathBuf>) -> Result<BTreeMap<PathBuf, String>, String> {
+    pub(super) fn digests(
+        &self,
+        files: Vec<PathBuf>,
+    ) -> Result<BTreeMap<PathBuf, String>, ModuleAnalysisError> {
         self.exchange(&Request::Digests(files))
     }
 
-    pub(super) fn owners(&self, files: Vec<PathBuf>) -> Result<Owners, String> {
+    pub(super) fn owners(&self, files: Vec<PathBuf>) -> Result<Owners, ModuleAnalysisError> {
         self.exchange(&Request::Owners(files))
     }
 
-    fn exchange<T: DeserializeOwned>(&self, request: &impl Serialize) -> Result<T, String> {
+    fn exchange<T: DeserializeOwned>(
+        &self,
+        request: &impl Serialize,
+    ) -> Result<T, ModuleAnalysisError> {
         let mut bytes = Vec::new();
         framing::write_with_limit(&mut bytes, request, MESSAGE_LIMIT)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ModuleAnalysisError::Workspace(error.to_string()))?;
         let (reply, response) = mpsc::channel();
-        let result = self
-            .exchanges
+        self.exchanges
             .as_ref()
             .expect("the snapshot is still open")
             .try_send(Exchange {
                 request: bytes,
                 reply,
             })
-            .map_err(|_| "Module analysis worker is unavailable".to_owned())
+            .map_err(|_| "It is no longer running".to_owned())
             .and_then(|()| {
                 response
                     .recv_timeout(REPLY_TIMEOUT)
-                    .map_err(|error| error.to_string())
+                    .map_err(|_| format!("No answer in {} seconds", REPLY_TIMEOUT.as_secs()))
             })
             .and_then(|result| result)
             .and_then(|data| {
                 serde_json::from_slice::<Result<T, String>>(&data)
                     .map_err(|error| error.to_string())
-            });
-        match result {
-            Ok(result) => result,
-            Err(error) => {
-                self.process.kill();
-                Err(format!("Module analysis worker failed: {error}"))
-            }
+            })
+            .map_err(|error| ModuleAnalysisError::Stopped(self.stop(error)))?
+            .map_err(ModuleAnalysisError::Workspace)
+    }
+
+    /// Ends a worker that failed to answer. Returns `reason` with how the
+    /// worker ended and its last error output.
+    fn stop(&self, mut reason: String) -> String {
+        match self.process.wait(EXIT_TIMEOUT) {
+            Some(TaskOutcome::Exited(code)) => reason += &format!(" (exit status {code})"),
+            Some(TaskOutcome::Signalled(signal)) => reason += &format!(" (signal {signal})"),
+            Some(TaskOutcome::Cancelled) | None => {}
         }
+        self.process.kill();
+        for line in self.process.stderr_tail(EXIT_TIMEOUT) {
+            reason.push('\n');
+            reason += &line;
+        }
+        reason
     }
 }
 
@@ -317,9 +356,9 @@ fn respond(output: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     }
 }
 
-/// Serves one saved workspace snapshot on standard input and output.
+/// Serves one saved workspace snapshot on standard input and output. An
+/// application calls this when started with [`MODULE_ANALYSIS_ARGUMENT`].
 /// Returns on closed input or a protocol error.
-#[doc(hidden)]
 pub fn run_module_analysis() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
