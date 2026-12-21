@@ -1065,6 +1065,9 @@ fn project_refresh(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(&format!("doc.tab.projects.source:{main}"), true)?;
     ui.checkpoint("renamed-source")?;
     ui.click(FILES_TAB)?;
+    // Until Files shows the row, its absence would not prove the removal, and
+    // a later update could move Cargo.toml away from the pointer.
+    ui.expect_present(&renamed)?;
     ui.change_file(
         "fixtures/workspace/app/src/refresh_renamed.rs",
         FileChange::Remove,
