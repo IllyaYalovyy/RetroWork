@@ -1351,14 +1351,40 @@ impl Module for ProjectsModule {
             None,
             110,
         )?;
+        // Build and Run follow their configuration selectors on the toolbar.
         let actions = [
-            (ActionId::BUILD, "Build", COMMAND_BUILD, "build", "f11", 0),
-            (ActionId::RUN, "Run", COMMAND_RUN, "run", "f6", 10),
-            (ActionId::TEST, "Test", COMMAND_TEST, "test", "alt-f6", 20),
+            (
+                ActionId::BUILD,
+                "Build",
+                COMMAND_BUILD,
+                "build",
+                "f11",
+                0,
+                (35, "hammer"),
+            ),
+            (
+                ActionId::RUN,
+                "Run",
+                COMMAND_RUN,
+                "run",
+                "f6",
+                10,
+                (37, "play"),
+            ),
+            (
+                ActionId::TEST,
+                "Test",
+                COMMAND_TEST,
+                "test",
+                "alt-f6",
+                20,
+                (60, "flask-conical"),
+            ),
         ];
-        for (action, title, command, item, key, order) in actions {
+        for (action, title, command, item, key, order, (toolbar_order, icon)) in actions {
             let workspace = Rc::clone(&workspace);
             let availability = action.clone();
+            let described = action.clone();
             cx.register_command(
                 CommandDefinition::new(CommandId::literal(command), title, move |cx| {
                     if action == ActionId::RUN {
@@ -1376,6 +1402,16 @@ impl Module for ProjectsModule {
                     } else {
                         workspace.action_available(&availability)
                     }
+                })
+                .described_by(move |_, services| {
+                    let Some(workspace) = services.get::<ProjectWorkspace>() else {
+                        return title.to_owned();
+                    };
+                    if described == ActionId::RUN {
+                        workspace.describe_run()
+                    } else {
+                        workspace.describe_selection_action(title)
+                    }
                 }),
             )?;
             cx.menu_item(
@@ -1389,9 +1425,10 @@ impl Module for ProjectsModule {
             cx.toolbar_item(
                 &format!("projects.{item}"),
                 title,
+                Some(icon),
                 CommandId::literal(command),
                 None,
-                40 + order,
+                toolbar_order,
             )?;
             cx.context_menu_item(
                 project_items.clone(),
@@ -1504,6 +1541,7 @@ impl Module for ProjectsModule {
         cx.toolbar_item(
             "projects.stop",
             "Stop",
+            Some("square"),
             CommandId::literal(COMMAND_STOP),
             None,
             70,
@@ -1585,6 +1623,7 @@ impl ProjectsModule {
             cx.toolbar_item(
                 &format!("projects.{item}"),
                 title,
+                None,
                 CommandId::literal(command),
                 None,
                 order,

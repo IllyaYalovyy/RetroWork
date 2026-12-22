@@ -2172,7 +2172,7 @@ fn missing_saved_run_target_keeps_other_cargo_configurations() {
             .into_iter()
             .map(|choice| choice.label)
             .collect();
-        assert_eq!(names, ["Selected target: workspace", "Stable"]);
+        assert_eq!(names, ["Selection: workspace", "Stable"]);
     };
 
     fs::write(&config, &with_missing).unwrap();
@@ -2203,6 +2203,63 @@ fn missing_saved_run_target_keeps_other_cargo_configurations() {
     assert_eq!(lines[1], "Configuration: Odd");
     assert_choices(&platform);
     assert_eq!(fs::read_to_string(&config).unwrap(), with_missing);
+}
+
+/// What the Build and Run controls say, and why Run cannot start.
+fn toolbar(platform: &Platform) -> (String, String, Option<String>) {
+    let run = CommandId::literal(COMMAND_RUN);
+    let selection = (platform.command_choices(&CommandId::literal(COMMAND_SELECT_RUN)))
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        selection.unavailable,
+        platform.command_disabled_reason(&run, None)
+    );
+    (
+        platform
+            .command_description(&CommandId::literal(COMMAND_BUILD))
+            .unwrap(),
+        selection.label,
+        selection.unavailable,
+    )
+}
+
+#[test]
+fn the_toolbar_names_the_package_of_a_target_and_a_project_without_a_binary() {
+    // Two packages each have a test named `checks`.
+    let (_keep, root) = fixture("test-names");
+    let mut platform = opened(&root);
+    for package in ["alpha", "beta"] {
+        select(&mut platform, &format!("target:{package}:test:checks"));
+        let target = format!("test checks ({package}, test-names)");
+        assert_eq!(
+            toolbar(&platform),
+            (
+                format!("Build {target} with Debug"),
+                format!("Selection: {target}"),
+                Some("test checks cannot be run; select a binary or an example".to_owned())
+            )
+        );
+    }
+    let (header, lines) = act(&mut platform, COMMAND_BUILD);
+    assert!(header.contains("succeeded"), "{header}\n{lines:#?}");
+    assert!(lines[1].contains(" -p beta --test checks "), "{lines:#?}");
+
+    // A library alone gives Cargo nothing to run, also for the whole project.
+    let (_keep, root) = fixture("directories");
+    let mut platform = opened(&root);
+    select(&mut platform, "project");
+    assert_eq!(
+        toolbar(&platform),
+        (
+            "Build directories with Debug".to_owned(),
+            "Selection: directories".to_owned(),
+            Some(
+                "project `directories` has no binary to run; select an example explicitly"
+                    .to_owned()
+            )
+        )
+    );
 }
 
 #[test]

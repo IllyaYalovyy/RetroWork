@@ -16,6 +16,67 @@ impl ProjectWorkspace {
         }
     }
 
+    /// `scope` with its project, such as `bin app (workspace)`, and with its
+    /// package when the project has several, such as `test checks (alpha,
+    /// test-names)`; the project's name alone for the whole project.
+    pub(super) fn scope_label(project: &Project, scope: &Scope) -> String {
+        let name = Self::describe(project, scope);
+        match scope {
+            Scope::Project => name,
+            Scope::Target { unit, .. } if project.units.len() > 1 => {
+                let package = Self::describe(project, &Scope::Unit(unit.clone()));
+                format!("{name} ({package}, {})", project.name)
+            }
+            _ => format!("{name} ({})", project.name),
+        }
+    }
+
+    /// What `title`, Build or Test, on the selection would start now, such as
+    /// `Build bin app (app, workspace) with Debug`.
+    pub(super) fn describe_selection_action(&self, title: &str) -> String {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let Some(current) = &session.current else {
+            return title.to_owned();
+        };
+        let target = Self::scope_label(&current.project, &session.scope);
+        match session.configured.active_build() {
+            Some(build) => format!("{title} {target} with {}", build.name),
+            None => format!("{title} {target}"),
+        }
+    }
+
+    /// What Run would start now: the active run configuration and its target,
+    /// such as `Run Slow greeting: bin slow (slow, workspace) with Debug`, or the
+    /// selection.
+    pub(super) fn describe_run(&self) -> String {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let configured = &session.configured;
+        let Some(name) = configured.local.active_run.as_deref() else {
+            return self.describe_selection_action("Run");
+        };
+        let launch = (configured.set.run(name))
+            .ok_or_else(String::new)
+            .and_then(|run| Self::configured_launch(session, run));
+        let (Some(current), Ok((action, launch))) = (&session.current, launch) else {
+            return format!("Run {name}");
+        };
+        let title = if action == ActionId::TEST {
+            "Test"
+        } else {
+            "Run"
+        };
+        let target = Self::scope_label(&current.project, &launch.scope);
+        let build = (launch.run.as_ref())
+            .and_then(|run| run.build.as_deref())
+            .or_else(|| configured.active_build().map(|build| build.name.as_str()));
+        match build {
+            Some(build) => format!("{title} {name}: {target} with {build}"),
+            None => format!("{title} {name}: {target}"),
+        }
+    }
+
     /// Explains why an action cannot run against the current selection.
     pub(super) fn action_available(&self, action: &ActionId) -> Result<(), String> {
         let scope = self.state.borrow().active.scope.clone();
@@ -43,6 +104,16 @@ impl ProjectWorkspace {
 
     fn available_in(session: &Session, action: &ActionId, scope: &Scope) -> Result<(), String> {
         session.argument_saves.idle()?;
+        Self::supported_in(session, action, scope)
+    }
+
+    /// Explains why `action` cannot run on `scope` of the session's project
+    /// as the project is, whatever else is going on.
+    pub(super) fn supported_in(
+        session: &Session,
+        action: &ActionId,
+        scope: &Scope,
+    ) -> Result<(), String> {
         let current = session
             .current
             .as_ref()
@@ -373,6 +444,15 @@ impl ProjectWorkspace {
             format!("Run configuration `{name}` is missing. Choose a run configuration.")
         })?;
         session.argument_saves.check_run(&run.name)?;
+        Self::configured_launch(session, run)
+    }
+
+    /// What the run configuration `run` starts: Test for a test target, Run
+    /// otherwise. Fails when the project no longer has its target.
+    pub(super) fn configured_launch(
+        session: &Session,
+        run: &RunConfiguration,
+    ) -> Result<(ActionId, Launch), String> {
         let project = &(session.current.as_ref())
             .ok_or("no project is open")?
             .project;

@@ -2364,7 +2364,7 @@ fn both_trees_highlight_the_active_file_and_leave_the_build_scope_alone() {
     );
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN)[0].0,
-        "Selected target: bin tool (demo)"
+        "Selection: bin tool (demo)"
     );
 }
 
@@ -2890,7 +2890,7 @@ fn the_active_build_configuration_decides_every_action_and_is_kept_locally() {
     );
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN),
-        [("Selected target: demo".to_owned(), true)]
+        [("Selection: demo".to_owned(), true)]
     );
     // The provider's defaults are not written until something changes.
     assert!(!shared_file(directory.path()).contains("[[build]]"));
@@ -3164,7 +3164,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN),
         [
-            ("Selected target: bin tool".to_owned(), false),
+            ("Selection: bin tool (demo)".to_owned(), false),
             ("tool".to_owned(), true)
         ]
     );
@@ -3266,7 +3266,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     activate(&mut platform, "r-default").unwrap();
     assert_eq!(
         platform.shell().status(),
-        "Run configuration: Selected target"
+        "Run configuration follows the selection: core (demo)"
     );
     workspace(&platform)
         .set_scope(Scope::Unit("core".into()))
@@ -3299,7 +3299,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     activate(&mut platform, "r/second/delete").unwrap();
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN)[0],
-        ("Selected target: core".to_owned(), true)
+        ("Selection: core (demo)".to_owned(), true)
     );
 }
 
@@ -3569,6 +3569,94 @@ fn quit_reports_a_failed_argument_save_queued_for_the_ui() {
     assert_eq!(shared_file(directory.path()), saved);
 }
 
+/// What Build, Run and Test would start, as their controls describe it.
+fn descriptions(platform: &Platform) -> [String; 3] {
+    [COMMAND_BUILD, COMMAND_RUN, COMMAND_TEST]
+        .map(|id| platform.command_description(&command(id)).unwrap())
+}
+
+#[test]
+fn the_run_selector_names_project_and_target_and_marks_what_cannot_run() {
+    let directory = project("echo ok\n");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    let run_choices = |platform: &Platform| {
+        (platform
+            .command_choices(&command(COMMAND_SELECT_RUN))
+            .unwrap()
+            .into_iter())
+        .map(|choice| (choice.label, choice.unavailable))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        run_choices(&platform),
+        [("Selection: demo".to_owned(), None)]
+    );
+    assert_eq!(
+        descriptions(&platform),
+        [
+            "Build demo with FAST",
+            "Run demo with FAST",
+            "Test demo with FAST"
+        ]
+    );
+
+    workspace(&platform)
+        .set_scope(Scope::Target {
+            unit: "core".into(),
+            target: "lib:core".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        run_choices(&platform),
+        [(
+            "Selection: lib core (demo)".to_owned(),
+            Some("core cannot run".to_owned())
+        )]
+    );
+    assert_eq!(
+        platform.command_disabled_reason(&command(COMMAND_RUN), None),
+        Some("core cannot run".to_owned())
+    );
+    assert_eq!(descriptions(&platform)[1], "Run lib core (demo) with FAST");
+
+    // A run configuration, here named after the project, names itself and its
+    // target; Build and Test keep to the selection.
+    type_into(&mut platform, "r-new", "demo").unwrap();
+    activate(&mut platform, "r/demo/use").unwrap();
+    assert_eq!(
+        run_choices(&platform),
+        [
+            (
+                "Selection: lib core (demo)".to_owned(),
+                Some("core cannot run".to_owned())
+            ),
+            ("demo".to_owned(), None)
+        ]
+    );
+    assert_eq!(
+        descriptions(&platform),
+        [
+            "Build lib core (demo) with FAST",
+            "Run demo: bin tool (demo) with FAST",
+            "Test lib core (demo) with FAST"
+        ]
+    );
+    activate(&mut platform, "r/demo/build/1").unwrap();
+    assert_eq!(
+        descriptions(&platform)[1],
+        "Run demo: bin tool (demo) with SLOW"
+    );
+    workspace(&platform).set_scope(Scope::Project).unwrap();
+    assert_eq!(
+        run_choices(&platform),
+        [
+            ("Selection: demo".to_owned(), None),
+            ("demo".to_owned(), None)
+        ]
+    );
+}
+
 #[test]
 fn run_refuses_a_missing_named_selection_until_the_user_chooses() {
     let directory = project("echo ok\n");
@@ -3595,7 +3683,7 @@ fn run_refuses_a_missing_named_selection_until_the_user_chooses() {
     assert!(!task_started_since(&platform, mark));
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN)[0],
-        ("Selected target: bin tool".into(), false)
+        ("Selection: bin tool (demo)".into(), false)
     );
 
     activate(&mut platform, "r-default").unwrap();

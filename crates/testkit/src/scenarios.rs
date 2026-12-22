@@ -9,7 +9,7 @@
 use std::{cell::Cell, path::Path, time::Duration};
 
 use retrowork_platform::{DockLayout, ViewLocation};
-use retrowork_workbench::semantics::{Rect, UiSnapshot};
+use retrowork_workbench::semantics::{Rect, UiNode, UiSnapshot};
 
 use crate::{
     driver::{FileChange, Outcome, Ui, UiDriver},
@@ -33,6 +33,7 @@ mod panes;
 mod problem_details;
 mod shortcuts;
 mod terminal;
+mod toolbar;
 mod verification;
 pub use cargo_actions::{
     CARGO_ACTIONS, DROPPED_CARGO_CHECK, choose_cargo_check, prepare_cargo_check,
@@ -92,6 +93,10 @@ pub use problem_details::{
 };
 pub use shortcuts::{DROPPED_SHORTCUT, KEYBOARD_SHORTCUTS, open_by_shortcut};
 pub use terminal::*;
+pub use toolbar::{
+    MISAIMED_TOOLBAR_RUN, TOOLBAR_PROJECTS, TOOLBAR_TARGETS, prepare_toolbar_run, run_from_toolbar,
+    toolbar_at_narrow_width, toolbar_targets,
+};
 pub use verification::{
     DROPPED_STATUS_RETRY, MISAIMED_STATUS_DETAILS, NARROW_WINDOW, RUST_STATUS, finish_status,
     prepare_status_retry, read_check_failure, retry_status_check, seed_verification,
@@ -455,6 +460,12 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "project-diagnostics",
         proves: "a failed build lists its error in Problems, which opens the file at the line",
         run: project_diagnostics,
+        native_only: true,
+    },
+    Scenario {
+        name: TOOLBAR_TARGETS,
+        proves: "Build and Run follow their selectors, which name the project and target; Run starts the selected binary of one project while the other project's `main.rs` is shown, and both `main.rs` tabs name their folders; a library is marked as unable to run in the selector, its tooltip, its menu and Run; icons with tooltips, text below icons and text only fit wide and narrow windows, Build Configuration and Build work by keyboard in text only, and the chosen style is kept after a restart",
+        run: toolbar_targets,
         native_only: true,
     },
     Scenario {
@@ -6651,7 +6662,7 @@ fn cargo_configuration_and_test_results(ui: &mut Ui<'_>) -> Outcome {
 pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     // Every Cargo project starts with Debug; Run runs the selected target.
     ui.expect_text(BUILD_SELECTOR, "Debug")?;
-    ui.expect_text(RUN_SELECTOR, "Selected target: workspace")?;
+    ui.expect_text(RUN_SELECTOR, "Selection: workspace")?;
     ui.checkpoint("configurations")?;
 
     ui.click(PROJECTS_TAB)?;
@@ -6932,21 +6943,21 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.click("menu.run")?;
     ui.expect_text("menu.run.run-configuration", "Slow greeting")?;
     ui.click("menu.run.run-configuration.selected-target")?;
-    ui.expect_text(RUN_SELECTOR, "Selected target: app")?;
+    ui.expect_text(RUN_SELECTOR, "Selection: app (workspace)")?;
     ui.expect_trace(
         mark,
         &[
             ("ui.activate", "menu.run.run-configuration"),
             (
                 "configuration.selected",
-                "Run configuration: Selected target",
+                "Run configuration follows the selection: app (workspace)",
             ),
         ],
     )?;
     pick(ui, RUN_SELECTOR, "Slow greeting", "Slow greeting")?;
     ui.click(RUN_SELECTOR)?;
     ui.click(&format!("{RUN_SELECTOR}.selected-target"))?;
-    ui.expect_text(RUN_SELECTOR, "Selected target: app")?;
+    ui.expect_text(RUN_SELECTOR, "Selection: app (workspace)")?;
     pick(ui, BUILD_SELECTOR, "Debug", "Debug")?;
 
     // Stopping a test run keeps finished results and names what is missing.
@@ -7265,7 +7276,7 @@ pub fn edit_workspace_configurations(ui: &mut Ui<'_>) -> Outcome {
         ],
     )?;
     ui.expect_text(BUILD_SELECTOR, "Profiling")?;
-    ui.expect_text(RUN_SELECTOR, "Selected target: workspace")
+    ui.expect_text(RUN_SELECTOR, "Selection: workspace")
 }
 
 /// Keeps an unsaved edit of `main.rs` while switching and editing build

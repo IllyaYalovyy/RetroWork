@@ -155,33 +155,14 @@ pub(crate) type Change<'a> =
     dyn FnOnce(&mut Set, &mut Local, &Project) -> Result<String, String> + 'a;
 
 impl State {
-    /// Names what Run starts without a run configuration, and its project when
-    /// another open project has a package or target of the same name.
-    fn selected_target_label(&self) -> String {
-        let Some(current) = &self.active.current else {
-            return "Selected target".into();
-        };
-        let project = &current.project;
-        let name = ProjectWorkspace::describe(project, &self.active.scope);
-        let has_twin = |other: &Project| match &self.active.scope {
-            Scope::Project => false,
-            Scope::Unit(_) => other.units.iter().any(|unit| unit.name == name),
-            Scope::Target { .. } => other
-                .units
-                .iter()
-                .flat_map(|unit| &unit.targets)
-                .any(|target| target.label() == name),
-        };
-        let shared = self
-            .others
-            .values()
-            .filter_map(|session| session.current.as_ref())
-            .any(|other| has_twin(&other.project));
-        if shared {
-            format!("Selected target: {name} ({})", project.name)
-        } else {
-            format!("Selected target: {name}")
-        }
+    /// What Run starts without a run configuration: what is selected in
+    /// Projects, with its project, such as `bin app (workspace)`.
+    fn selection(&self) -> Option<String> {
+        let current = self.active.current.as_ref()?;
+        Some(ProjectWorkspace::scope_label(
+            &current.project,
+            &self.active.scope,
+        ))
     }
 }
 
@@ -419,6 +400,7 @@ impl ProjectWorkspace {
         self.reload(cx);
         let description = {
             let mut state = self.state.borrow_mut();
+            let selection = state.selection().unwrap_or_else(|| "No project".into());
             let configured = &mut state.active.configured;
             let previous = configured.local.clone();
             let description = match (kind, name) {
@@ -432,7 +414,7 @@ impl ProjectWorkspace {
                 }
                 (Kind::Run, None) => {
                     configured.local.active_run = None;
-                    "Run configuration: Selected target".to_owned()
+                    format!("Run configuration follows the selection: {selection}")
                 }
                 (_, name) => {
                     return Err(CommandError::Failed(format!(
@@ -458,37 +440,47 @@ impl ProjectWorkspace {
     }
 
     /// The configurations a selector of `kind` offers, with the active one
-    /// marked.
+    /// marked, and run choices whose target cannot be launched marked with
+    /// the reason.
     pub(crate) fn choices(&self, kind: Kind) -> Vec<Choice> {
         let state = self.state.borrow();
-        let configured = &state.active.configured;
-        let choice = |name: &str, selected| Choice {
+        let session = &state.active;
+        let configured = &session.configured;
+        let choice = |name: &str, selected, unavailable| Choice {
             id: name.to_owned(),
             label: name.to_owned(),
             args: json!({ "name": name }),
             selected,
+            unavailable,
         };
         match kind {
             Kind::Build => {
                 let active = configured.active_build().map(|build| build.name.as_str());
                 (configured.set.builds.iter())
-                    .map(|build| choice(&build.name, Some(build.name.as_str()) == active))
+                    .map(|build| choice(&build.name, Some(build.name.as_str()) == active, None))
                     .collect()
             }
             Kind::Run => {
                 let active = configured.local.active_run.as_deref();
                 let default = Choice {
                     id: "selected-target".into(),
-                    label: state.selected_target_label(),
+                    label: (state.selection()).map_or_else(
+                        || "No project".into(),
+                        |selection| format!("Selection: {selection}"),
+                    ),
                     args: json!({ "name": null }),
                     selected: active.is_none(),
+                    unavailable: Self::supported_in(session, &ActionId::RUN, &session.scope).err(),
                 };
-                std::iter::once(default)
-                    .chain(
-                        (configured.set.runs.iter())
-                            .map(|run| choice(&run.name, Some(run.name.as_str()) == active)),
-                    )
-                    .collect()
+                let configured_runs = configured.set.runs.iter().map(|run| {
+                    let unavailable = Self::configured_launch(session, run)
+                        .and_then(|(action, launch)| {
+                            Self::supported_in(session, &action, &launch.scope)
+                        })
+                        .err();
+                    choice(&run.name, Some(run.name.as_str()) == active, unavailable)
+                });
+                std::iter::once(default).chain(configured_runs).collect()
             }
         }
     }

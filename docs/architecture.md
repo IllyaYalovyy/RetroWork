@@ -394,7 +394,10 @@ A front end:
 - draws `platform.contributions()` (menus, toolbar, dock tabs) and
   `platform.shell()` (documents, active views, status); a command with
   choices (`platform.command_choices`) is drawn as a selector on the toolbar
-  and as marked items in menus, and a view at `ViewLocation::Dialog` opens in
+  and as marked items in menus, a choice with an `unavailable` reason is
+  marked with it, a toolbar item's `icon` names an icon of the front end's
+  catalog, a command's `platform.command_description` says what it would do
+  now, and a view at `ViewLocation::Dialog` opens in
   a modal dialog when shown and reports its closing with
   `platform.close_dialog()`;
 - asks providers for content with `view_content` and `document_content`;

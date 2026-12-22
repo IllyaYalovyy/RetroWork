@@ -16,8 +16,9 @@
 //! | `menu.<menu>` | menu title in the menu bar |
 //! | `menu.<menu>.<item>` | item of the open menu |
 //! | `menu.<menu>.<item>.<choice>` | choice of a choosing command in the open menu |
-//! | `toolbar.<item>` | toolbar button; for a selector, its value is the selected choice |
-//! | `toolbar.<item>.<choice>` | item of a toolbar selector's open dropdown |
+//! | `toolbar.<item>` | toolbar button, whose value says what it would do; for a selector, its value is the selected choice |
+//! | `toolbar.<item>.<choice>` | item of a toolbar selector's open dropdown; its value is why the choice cannot run |
+//! | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why a selector's choice cannot run |
 //! | `dialog.<view>.close` | Close button of a view's dialog |
 //! | `dialog.<question>.cancel`, `.confirm`, `.message` | buttons and wording of a yes-or-no question: `discard` or `overwrite` |
 //! | `dock.<left\|left-lower\|bottom\|right>` | a shown dock or pane of the left dock; its bounds are its size, and it is absent while hidden or empty |
@@ -29,7 +30,7 @@
 //! | `view.<view>.line.<n>` | text line |
 //! | `view.<view>.prop.<name>` | property row; value is the property value |
 //! | `view.<view>.empty` | hint shown for empty content |
-//! | `doc.tab.<kind>:<resource>` (`.close`) | document tab and its close button |
+//! | `doc.tab.<kind>:<resource>` (`.close`) | document tab, valued with the folders that tell apart tabs of the same name, and its close button |
 //! | `doc.filter` | filter field of the active document; value is its text |
 //! | `doc.summary` | summary line of the active document |
 //! | `doc.caret` | the caret of the active source, as the editor last laid it out |

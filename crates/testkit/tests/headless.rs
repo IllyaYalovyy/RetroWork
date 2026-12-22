@@ -29,7 +29,7 @@ use gpui::{
 use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, GutterMark, LoadOutcome,
+    ActivationContext, ActivationError, CommandId, Dependency, DockLayout, GutterMark, LoadOutcome,
     MenuContext, MenuId, Module, ModuleManifest, Package, Platform, PlatformBuilder, PropertyModel,
     Shell, StateStore, Tone, TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{COMMAND_CLEAR_OUTPUT, MENU_TOOLS, VIEW_OUTPUT},
@@ -1733,7 +1733,14 @@ impl Module for Impostor {
             None,
             10,
         )?;
-        cx.toolbar_item("logstats.summarize", "Summarize", command.clone(), None, 30)?;
+        cx.toolbar_item(
+            "logstats.summarize",
+            "Summarize",
+            None,
+            command.clone(),
+            None,
+            30,
+        )?;
         let bound = if self.shortcut_runs_other_command {
             CommandId::literal(COMMAND_CLEAR_OUTPUT)
         } else {
@@ -3319,33 +3326,47 @@ fn source_test_gutter_rejects_a_click_on_the_sibling(cx: &mut TestAppContext) {
 }
 
 /// A window with both Problem Details projects open and the first one active.
-fn problem_details_window(cx: &mut TestAppContext, directory: &Path) -> Headless {
-    cx.background_executor.allow_parking();
+/// Copies two fixture projects into `directory` and saves a session that
+/// opens both, the first one active, with `layout` when given.
+fn seed_two_projects(directory: &Path, projects: [&str; 2], layout: Option<DockLayout>) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects");
-    let roots = scenarios::DETAILS_PROJECTS.map(|project| directory.join(project));
+    let roots = projects.map(|project| directory.join(project));
     for root in &roots {
         copy_dir(&fixtures.join(root.file_name().unwrap()), root);
     }
-    let mut layout = retrowork_platform::DockLayout::default();
-    // Room for every problem of the scenario at once.
-    layout.bottom.size = 320.;
-    let store = StateStore::new(directory.join("state/state.json"));
-    store
-        .save(&serde_json::json!({
-            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
-            "active_views": { "left": "projects.tree" },
-            "layout": layout,
-            "modules": { "retrowork.projects": {
-                "open": [{ "root": roots[0] }, { "root": roots[1] }],
-                "active": roots[0],
-            }},
-        }))
+    let mut saved = serde_json::json!({
+        "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
+        "active_views": { "left": "projects.tree" },
+        "modules": { "retrowork.projects": {
+            "open": [{ "root": roots[0] }, { "root": roots[1] }],
+            "active": roots[0],
+        }},
+    });
+    if let Some(layout) = layout {
+        saved["layout"] = serde_json::to_value(layout).unwrap();
+    }
+    StateStore::new(directory.join("state/state.json"))
+        .save(&saved)
         .unwrap();
+}
+
+/// A window with the Rust modules and the workbench's own that keeps its
+/// session in `directory`.
+fn saved_rust_window(cx: &mut TestAppContext, directory: &Path) -> Headless {
+    cx.background_executor.allow_parking();
     let platform = rust_modules()
         .module(retrowork_workbench::views::WorkbenchModule)
-        .state_store(store)
+        .state_store(StateStore::new(directory.join("state/state.json")))
         .build();
     Headless::launch(cx, platform)
+}
+
+fn problem_details_window(cx: &mut TestAppContext, directory: &Path) -> Headless {
+    let mut layout = DockLayout::default();
+    // Room for every problem of the scenario at once.
+    layout.bottom.size = 320.;
+    seed_two_projects(directory, scenarios::DETAILS_PROJECTS, Some(layout));
+    saved_rust_window(cx, directory)
 }
 
 #[gpui::test]
@@ -3364,6 +3385,46 @@ fn problem_details_open_from_problems_and_ignore_a_dropped_enter(cx: &mut TestAp
         "trace has no `ui.key_down enter`",
     );
     scenarios::expect_problem_details_closed(&mut Ui::new(&mut driver)).unwrap();
+}
+
+#[gpui::test]
+fn toolbar_runs_the_selected_target_and_keeps_its_style_after_a_restart(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = fs::canonicalize(directory.path()).unwrap();
+    seed_two_projects(&directory, scenarios::TOOLBAR_PROJECTS, None);
+    let mut wide = saved_rust_window(cx, &directory);
+    run(scenarios::TOOLBAR_TARGETS, &mut wide).unwrap();
+    let persistence = wide.cx.read(|cx| {
+        let platform = wide.workbench.read(cx).platform();
+        platform.begin_shutdown().unwrap()
+    });
+    persistence.shutdown(Duration::from_secs(10)).unwrap();
+    wide.cx
+        .update_window(wide.window, |_, window, _| window.remove_window())
+        .unwrap();
+
+    let mut narrow = saved_rust_window(cx, &directory);
+    narrow.events().simulate_resize(size(px(760.), px(780.)));
+    scenarios::toolbar_at_narrow_width(&mut Ui::new(&mut narrow)).unwrap();
+}
+
+#[gpui::test]
+fn a_click_beside_run_opens_the_run_selector_and_starts_nothing(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = fs::canonicalize(directory.path()).unwrap();
+    seed_two_projects(&directory, scenarios::TOOLBAR_PROJECTS, None);
+    let mut driver = saved_rust_window(cx, &directory);
+    scenarios::prepare_toolbar_run(&mut Ui::new(&mut driver)).unwrap();
+    let fault = Fault::MisaimPointer { dx: -28., dy: 0. };
+    let mut broken = Sabotage::new(&mut driver, fault, Duration::from_millis(20));
+    expect_failure(
+        scenarios::run_from_toolbar(&mut Ui::new(&mut broken)),
+        "trace has no `ui.activate toolbar.projects.run`",
+    );
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_present("toolbar.projects.run-configuration.selected-target")
+        .unwrap();
+    ui.expect_no_trace(0, "task.started").unwrap();
 }
 
 #[gpui::test]
@@ -3876,20 +3937,28 @@ fn palette_rows_stay_distinct_for_a_configuration_named_like_a_choice(cx: &mut T
     );
     let mut ui = Ui::new(&mut window);
     ui.allowing(Duration::from_secs(600), |ui| {
-        ui.expect_text(scenarios::RUN_SELECTOR, "Selected target: workspace")
+        ui.expect_text(scenarios::RUN_SELECTOR, "Selection: workspace")
     })
     .unwrap();
     let built_in = "palette.item.projects.select-run-configuration~selected-target";
     let configured = "palette.item.projects.select-run-configuration#1";
-    for (row, label, selected) in [
-        (configured, "selected-target", "selected-target"),
-        (built_in, "Selected target", "Selected target: workspace"),
+    for (row, selected, chosen) in [
+        (
+            configured,
+            "selected-target",
+            "Run configuration: selected-target",
+        ),
+        (
+            built_in,
+            "Selection: workspace",
+            "Run configuration follows the selection: workspace",
+        ),
     ] {
         ui.press("ctrl-shift-p").unwrap();
         ui.type_text("run configuration").unwrap();
         // Each snapshot is validated, so duplicate row ids fail here.
         for (row, label) in [
-            (built_in, "Selected target: workspace"),
+            (built_in, "Selection: workspace"),
             (configured, "selected-target"),
         ] {
             let path = format!("Run › Run Configuration: {label}");
@@ -3902,13 +3971,7 @@ fn palette_rows_stay_distinct_for_a_configuration_named_like_a_choice(cx: &mut T
         ui.click(row).unwrap();
         ui.expect_trace(
             mark,
-            &[
-                ("ui.activate", row),
-                (
-                    "configuration.selected",
-                    &format!("Run configuration: {label}"),
-                ),
-            ],
+            &[("ui.activate", row), ("configuration.selected", chosen)],
         )
         .unwrap();
         ui.expect_text(scenarios::RUN_SELECTOR, selected).unwrap();
@@ -3937,7 +4000,7 @@ target = "bin:app"
     let mut ui = Ui::new(&mut window);
     let selector = scenarios::RUN_SELECTOR;
     ui.allowing(Duration::from_secs(600), |ui| {
-        ui.expect_text(selector, "Selected target: workspace")
+        ui.expect_text(selector, "Selection: workspace")
     })
     .unwrap();
 
@@ -3946,20 +4009,20 @@ target = "bin:app"
             "menu.run",
             "menu.run.run-configuration",
             "selected-target#2",
-            "selected-target",
+            "Run configuration: selected-target",
             "selected-target",
         ),
         (
             selector,
             selector,
             "selected-target",
-            "Selected target",
-            "Selected target: workspace",
+            "Run configuration follows the selection: workspace",
+            "Selection: workspace",
         ),
     ] {
         ui.click(opener).unwrap();
         for (suffix, label) in [
-            ("selected-target", "Selected target: workspace"),
+            ("selected-target", "Selection: workspace"),
             ("selected-target#2", "selected-target"),
             ("selected-target#1", "selected-target#1"),
         ] {
@@ -3971,13 +4034,7 @@ target = "bin:app"
         ui.click(&format!("{control}.{choice}")).unwrap();
         ui.expect_trace(
             mark,
-            &[
-                ("ui.activate", control),
-                (
-                    "configuration.selected",
-                    &format!("Run configuration: {chosen}"),
-                ),
-            ],
+            &[("ui.activate", control), ("configuration.selected", chosen)],
         )
         .unwrap();
         ui.expect_text(selector, selected).unwrap();

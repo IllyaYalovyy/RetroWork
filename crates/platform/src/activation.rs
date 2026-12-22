@@ -255,6 +255,7 @@ impl<'a> ActivationContext<'a> {
                 handler: definition.handler,
                 availability: definition.availability,
                 choices: definition.choices,
+                description: definition.description,
                 requires_arguments: definition.requires_arguments,
                 choices_in_submenu: definition.choices_in_submenu,
                 hide_when_unavailable: definition.hide_when_unavailable,
@@ -364,11 +365,13 @@ impl<'a> ActivationContext<'a> {
     }
 
     /// Adds a toolbar button that runs `command` with `args`. Buttons are shown
-    /// by ascending `order`, then id.
+    /// by ascending `order`, then id. `icon` names an icon of the front end's
+    /// catalog; see [`ToolbarItem::icon`].
     pub fn toolbar_item(
         &mut self,
         id: &str,
         title: &str,
+        icon: Option<&str>,
         command: CommandId,
         args: Option<Value>,
         order: i32,
@@ -388,6 +391,7 @@ impl<'a> ActivationContext<'a> {
         self.staged.toolbar.push(ToolbarItem {
             id: id.to_owned(),
             title: title.to_owned(),
+            icon: icon.map(str::to_owned),
             command,
             args,
             order,

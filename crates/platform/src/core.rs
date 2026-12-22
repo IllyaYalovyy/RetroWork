@@ -78,12 +78,14 @@ fn right_pane_choices(shell: &Shell) -> Vec<Choice> {
         label: "None".to_owned(),
         args: json!({"view": null}),
         selected: chosen.is_none(),
+        unavailable: None,
     };
     let views = shell.right_dock_choices().map(|view| Choice {
         id: view.id.to_string(),
         label: view.title.clone(),
         args: json!({"view": view.id}),
         selected: chosen == Some(&view.id),
+        unavailable: None,
     });
     std::iter::once(none).chain(views).collect()
 }

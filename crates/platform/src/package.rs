@@ -260,7 +260,14 @@ impl Module for Package {
             )?;
         }
         for item in self.toolbar_items.iter().cloned() {
-            cx.toolbar_item(&item.id, &item.title, item.command, item.args, item.order)?;
+            cx.toolbar_item(
+                &item.id,
+                &item.title,
+                None,
+                item.command,
+                item.args,
+                item.order,
+            )?;
         }
         for binding in self.key_bindings.iter().cloned() {
             cx.key_binding(&binding.key, binding.command, binding.args)?;

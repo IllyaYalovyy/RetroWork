@@ -376,7 +376,9 @@ if [ ! -e helper ]; then
     read request
     exec 3<&0
     sleep 60 <&3 3<&- &
-    echo $! > helper
+    # A subshell writes the record, so the leader's own stdout stays on the
+    # protocol pipe while the test inspects it.
+    (echo $! > helper)
     echo '{{"type":"result","request":1,"effects":[{{"type":"output","lines":["reply 1"]}}]}}'
     {after_reply}
     wait

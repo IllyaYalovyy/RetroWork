@@ -50,6 +50,7 @@ impl Module for Offers {
                         label: name.to_uppercase(),
                         args: json!({ "name": name }),
                         selected: false,
+                        unavailable: None,
                     })
                     .to_vec()
             }),
@@ -119,7 +120,7 @@ impl Module for Offers {
             None,
             0,
         )?;
-        cx.toolbar_item("t.button", "Push", id("t.button"), None, 0)
+        cx.toolbar_item("t.button", "Push", None, id("t.button"), None, 0)
     }
 }
 
@@ -290,6 +291,7 @@ impl Module for Variants {
                         label: name.into(),
                         args: json!({ "ok": ok }),
                         selected: false,
+                        unavailable: None,
                     })
                     .to_vec()
             })
@@ -306,6 +308,7 @@ impl Module for Variants {
                     label: number.to_string(),
                     args: json!(number),
                     selected: false,
+                    unavailable: None,
                 })
                 .to_vec()
         });
@@ -346,8 +349,8 @@ impl Module for Variants {
             Some(json!(-1)),
             1,
         )?;
-        cx.toolbar_item("zoom-out", "Out", id("v.zoom"), Some(json!(-1)), 0)?;
-        cx.toolbar_item("zoom-reset", "Reset", id("v.zoom"), Some(json!(0)), 1)?;
+        cx.toolbar_item("zoom-out", "Out", None, id("v.zoom"), Some(json!(-1)), 0)?;
+        cx.toolbar_item("zoom-reset", "Reset", None, id("v.zoom"), Some(json!(0)), 1)?;
         cx.key_binding("ctrl-alt-3", id("v.zoom"), Some(json!(0)))?;
         cx.key_binding("ctrl-alt-4", id("v.zoom"), None)
     }

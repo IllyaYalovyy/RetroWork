@@ -799,8 +799,30 @@ snapshots and traces and drops the opening shortcut in its negative control.
   test target, its program or test arguments, a working directory, its
   environment and optionally a pinned build configuration. Run launches the
   active one; a test target runs as Test, into Test Results. Without one,
-  "Selected target" runs the target last clicked in Projects, which the
-  selector names. Build and Test always use the selected scope with the active build configuration.
+  the "Selection" choice runs the target last clicked in Projects, which it
+  names with its package when the project has several and its project, such
+  as `Selection: bin app (app, workspace)`. Run is unavailable for a project
+  whose default members have no binary. Build and Test always use the selected scope with the active build configuration.
+- **Toolbar.** Build and Run follow the selectors they use and wrap with
+  them in a narrow window. Their tooltips and semantic values say what they
+  would start, such as `Run Slow greeting: bin slow (slow, workspace) with Debug`,
+  with the shortcut. A choice Run cannot start, such as a library, is marked
+  with a warning and its reason in the selector, its tooltip and its menu,
+  and Run is disabled with the reason. View > Toolbar chooses icons with
+  tooltips (the default), text below icons or text only; the choice is kept
+  in the session, also when documents are not reopened. Buttons use icons
+  of GPUI Kit's catalog; a package's toolbar item has none and shows its
+  title. Document tabs whose files have the same name show the fewest last
+  folders that tell them apart.
+- **Toolbar tests.** `plugins/projects/tests/projects.rs` checks the
+  selector's labels, the reason a library cannot run and what Build, Run
+  and Test say for the selection and for a run configuration; a unit test
+  in `crates/workbench/src/workbench/render.rs` checks the folders tabs
+  show. The `toolbar-build-and-run-targets` scenario, on the
+  `toolbar-alpha` and `toolbar-beta` fixtures, runs headlessly and with
+  XTEST input; its `misaimed-pointer-running-from-toolbar` control lands
+  the click on Run in the Run Configuration selector and expects nothing to
+  start.
 - **Cargo options.** Debug passes `--profile=dev` (Cargo would otherwise
   test with its `test` profile), Release `--release`, a custom profile
   `--profile=NAME`. Extra Cargo arguments that set what a setting or the

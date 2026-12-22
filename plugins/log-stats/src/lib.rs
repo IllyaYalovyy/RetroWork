@@ -174,6 +174,7 @@ impl Module for LogStatsModule {
         cx.toolbar_item(
             "logstats.summarize",
             "Summarize",
+            Some("chart-column"),
             CommandId::literal(COMMAND_SUMMARIZE),
             None,
             30,

@@ -262,6 +262,8 @@ fn run(args: Args) -> Outcome<bool> {
             run_source_files(&server, &setup, &artifacts, scenario, &mut seen)
         } else if scenario.name == scenarios::EVERYDAY_RUST {
             everyday::run(&server, &setup, &artifacts, scenario, &mut seen)
+        } else if scenario.name == scenarios::TOOLBAR_TARGETS {
+            run_toolbar(&server, &setup, &artifacts, scenario, &mut seen)
         } else {
             run_shared(&server, &setup, &artifacts, scenario, &mut seen)
         };
@@ -941,6 +943,11 @@ fn launch_shared_app<'a>(
             let broken = directory.join("fixtures/broken");
             let open = serde_json::json!([{ "root": workspace }, { "root": broken }]);
             (workspace, open)
+        }
+        scenarios::TOOLBAR_TARGETS => {
+            let [alpha, beta] = scenarios::TOOLBAR_PROJECTS.map(|project| directory.join(project));
+            let open = serde_json::json!([{ "root": alpha }, { "root": beta }]);
+            (alpha, open)
         }
         scenarios::PROBLEM_DETAILS => {
             let [alpha, beta] = scenarios::DETAILS_PROJECTS.map(|project| directory.join(project));
@@ -1685,6 +1692,52 @@ fn verify_terminal_lifetime(
         return Err(format!("Expected seven shell receipts, found {seen}"));
     }
     Ok(())
+}
+
+/// Runs the toolbar scenario in a wide window, exits, and checks the kept
+/// toolbar style in a narrow one.
+fn run_toolbar(
+    server: &XServer,
+    setup: &Setup,
+    artifacts: &Path,
+    scenario: &Scenario,
+    coverage: &mut Coverage,
+) -> ScenarioReport {
+    let started = Instant::now();
+    let directory = artifacts.join(scenario.name);
+    let state = directory.join("state");
+    let mut evidence = Vec::new();
+    let outcome = (|| {
+        let mut app = launch_shared_app(server, setup, &directory, scenario.name)?;
+        instance(&mut app, &directory, "app", &mut evidence, coverage, |ui| {
+            (scenario.run)(ui)?;
+            ui.click("menu.file")?;
+            ui.click("menu.file.exit")
+        })?;
+        confirm_exit(&mut app, &MENU_EXIT, coverage)?;
+        keep_state(&state, &directory, "app", &mut evidence)?;
+
+        let mut app =
+            App::launch_configured(server, setup, &state, &directory, "narrow", |command| {
+                command.arg("--window-size").arg("760x780");
+            })?;
+        instance(
+            &mut app,
+            &directory,
+            "narrow",
+            &mut evidence,
+            coverage,
+            scenarios::toolbar_at_narrow_width,
+        )
+    })();
+    finish(
+        scenario.name,
+        scenario.proves,
+        started,
+        outcome,
+        evidence,
+        &directory,
+    )
 }
 
 fn run_source_files(
@@ -3048,13 +3101,22 @@ fn run_negative_controls(
         ),
         (
             scenarios::MISAIMED_FOLLOWED_TAB,
-            Fault::MisaimPointer { dx: -120., dy: 0. },
+            // About one tab to the left is the middle of the first project's
+            // tab, which names the same file with its folders, clear of its
+            // close button.
+            Fault::MisaimPointer { dx: -210., dy: 0. },
             scenarios::FOLLOW_FILE,
         ),
         (
             scenarios::DROPPED_PROBLEM_DETAILS,
             Fault::DropKeyboard,
             scenarios::PROBLEM_DETAILS,
+        ),
+        (
+            scenarios::MISAIMED_TOOLBAR_RUN,
+            // 28 px left of Run's centre is inside the Run Configuration selector.
+            Fault::MisaimPointer { dx: -28., dy: 0. },
+            scenarios::TOOLBAR_TARGETS,
         ),
         (
             "misaimed-pointer-opening-settings",
@@ -3182,6 +3244,9 @@ fn run_negative_controls(
                 if scenario == scenarios::CARGO_CREATION {
                     scenarios::prepare_cargo_creation(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::TOOLBAR_TARGETS {
+                    scenarios::prepare_toolbar_run(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::PROBLEM_DETAILS {
                     let mut ui = Ui::new(&mut app);
                     scenarios::prepare_problem_details(&mut ui)?;
@@ -3230,6 +3295,7 @@ fn run_negative_controls(
                         }
                         (scenarios::CARGO_CREATION, _) => scenarios::choose_cargo_binary(&mut ui),
                         (scenarios::PROBLEM_DETAILS, _) => scenarios::open_problem_by_enter(&mut ui),
+                        (scenarios::TOOLBAR_TARGETS, _) => scenarios::run_from_toolbar(&mut ui),
                         (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_CHANGES => {
                             scenarios::open_git_changes(&mut ui)
                         }
@@ -3331,7 +3397,7 @@ fn run_negative_controls(
                 if name == scenarios::DROPPED_PROJECT_REPLACEMENT && outcome.is_err() {
                     scenarios::expect_project_replacement_pending(&mut Ui::new(&mut app))?;
                 }
-                if matches!(name, scenarios::DROPPED_DEPENDENCY_CONFIRM | scenarios::DROPPED_CARGO_CHECK | scenarios::DROPPED_COVERAGE)
+                if matches!(name, scenarios::DROPPED_DEPENDENCY_CONFIRM | scenarios::DROPPED_CARGO_CHECK | scenarios::DROPPED_COVERAGE | scenarios::MISAIMED_TOOLBAR_RUN)
                     && outcome.is_err()
                 {
                     Ui::new(&mut app).expect_no_trace(0, "task.started")?;
@@ -3357,6 +3423,9 @@ fn run_negative_controls(
                         }
                         scenarios::DROPPED_ATTACH | scenarios::DROPPED_PROBLEM_DETAILS => {
                             "trace has no `ui.key_down enter`"
+                        }
+                        scenarios::MISAIMED_TOOLBAR_RUN => {
+                            "trace has no `ui.activate toolbar.projects.run`"
                         }
                         scenarios::DROPPED_SHORTCUT => "trace has no `ui.activate key.ctrl-alt-shift-k`",
                         scenarios::DROPPED_CARGO_CHECK => "trace has no `ui.activate menu.run.cargo.check`",

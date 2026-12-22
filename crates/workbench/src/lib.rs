@@ -18,6 +18,7 @@ pub mod semantics;
 pub mod settings_view;
 mod shortcuts_view;
 mod theme;
+pub mod toolbar;
 mod workbench;
 
 pub use theme::{CHROME_HEIGHT, THEME_SETTING, ThemeChoice};

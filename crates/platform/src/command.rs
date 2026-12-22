@@ -169,11 +169,19 @@ pub struct Choice {
     pub args: Value,
     /// Whether this is the value in effect.
     pub selected: bool,
+    /// Why what this choice configures cannot run now, such as a target
+    /// that cannot be launched. The choice can still be picked.
+    pub unavailable: Option<String>,
 }
 
 /// Lists the values a command can currently run with. Called while rendering
 /// controls, so it must be cheap and must not change application state.
 pub type CommandChoices = Rc<dyn Fn(&Shell, &ServiceAccess<'_>) -> Vec<Choice>>;
+
+/// Says what running a command now would do, such as which target it builds.
+/// Called while rendering controls, so it must be cheap and must not change
+/// application state.
+pub type CommandDescription = Rc<dyn Fn(&Shell, &ServiceAccess<'_>) -> String>;
 
 /// One command registration, including its execution and availability policy.
 pub struct CommandDefinition {
@@ -182,6 +190,7 @@ pub struct CommandDefinition {
     pub(crate) handler: CommandHandler,
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
+    pub(crate) description: Option<CommandDescription>,
     pub(crate) choices_in_submenu: bool,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
@@ -199,6 +208,7 @@ impl CommandDefinition {
             handler: Rc::new(handler),
             availability: None,
             choices: None,
+            description: None,
             choices_in_submenu: false,
             requires_arguments: false,
             hide_when_unavailable: false,
@@ -239,6 +249,15 @@ impl CommandDefinition {
         self.choices_in_submenu = true;
         self
     }
+    /// Lets controls say what the command would do now, such as
+    /// `Build bin app (app, workspace) with Debug`, instead of only its title.
+    pub fn described_by(
+        mut self,
+        describe: impl Fn(&Shell, &ServiceAccess<'_>) -> String + 'static,
+    ) -> Self {
+        self.description = Some(Rc::new(describe));
+        self
+    }
 }
 
 /// A command and all policies committed with it during activation.
@@ -247,6 +266,7 @@ pub(crate) struct RegisteredCommand {
     pub(crate) handler: CommandHandler,
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
+    pub(crate) description: Option<CommandDescription>,
     pub(crate) choices_in_submenu: bool,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,

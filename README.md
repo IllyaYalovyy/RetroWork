@@ -116,7 +116,7 @@ the file, such as a clean file in Changes, it selects nothing. A row you click
 stays selected until a file comes to the front again or you decide on a code
 action, whether you apply or cancel it. Following moves only the highlight:
 Build, Run, Test and Commit keep applying to the row you last clicked, which
-the *Run Configuration* selector names as *Selected target*. Commands that work
+the *Run Configuration* selector names in its *Selection* choice. Commands that work
 on a file, such as **Rename File**, use the highlighted row. Clicking the tab
 of a source file puts the cursor in its editor.
 
@@ -339,7 +339,13 @@ for restoring into the same tabs.
 
 Select a package or target under *Workspace Packages* for Cargo or *Build Targets* for Ninja,
 then Build (`F11`), Run (`F6`), Test (`Alt+F6`) or Stop (`Ctrl+F2`) from the
-Run menu or toolbar. *Build Output* streams the tool's output with its state;
+Run menu or toolbar. On the toolbar, Build and Run sit beside the *Build
+Configuration* and *Run Configuration* selectors they use, and their tooltips
+say what they would start, such as `Run bin app (app, workspace) with Debug (F6)`.
+View > Toolbar shows the buttons as icons with tooltips, the default, as icons
+with their titles below, or as titles alone; the choice is kept with the
+session. Tabs of files with the same name also show the folders that tell
+them apart, such as `alpha/src`. *Build Output* streams the tool's output with its state;
 *Problems* lists errors first, then warnings and notes, and selecting one
 opens the file at that line. Double-click a problem or press `Enter` on it to
 open *Problem Details*: its project, the tool that reported it, its code
@@ -556,8 +562,12 @@ environment variables. A *run configuration* names a binary, example or test
 to launch, its arguments, working directory and environment, and may pin a
 build configuration; Run (`F6`) launches the one chosen in the *Run
 Configuration* selector, or the target you last clicked in Projects when
-*Selected target* is chosen. The selector names that target, with its project
-when another open project has a target of the same name. Run > Edit Configurations… (`Alt+Shift+F10`) opens a dialog
+its *Selection* choice is chosen. That choice names the target, its package
+when the project has several, and its project, such as `Selection: bin app
+(app, workspace)`, or the project alone when the project itself is selected. A
+choice that Run cannot start, such as a library or a project without a binary,
+is marked with a warning and the reason in the selector, its menu and Run's
+tooltip. Run > Edit Configurations… (`Alt+Shift+F10`) opens a dialog
 that creates, duplicates, renames, edits and deletes them: double-click an
 item to choose or switch it, or select it, type into the field above and
 press Enter. Each value says where it is stored: `[shared]` values go to

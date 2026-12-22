@@ -326,6 +326,7 @@ impl ProjectWorkspace {
                         label: root.display().to_string(),
                         args: serde_json::json!({ "directory": root }),
                         selected: false,
+                        unavailable: None,
                     })
                     .collect()
             }),

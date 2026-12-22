@@ -232,7 +232,7 @@ fn contributions_may_only_refer_to_commands_of_declared_dependencies() {
             cx.menu_item(tools(), "sneaky", "Run", command("owner.run"), None, 0)
         }))
         .module(module("typo", &[], |cx| {
-            cx.toolbar_item("typo", "Run", command("owner.rnu"), None, 0)
+            cx.toolbar_item("typo", "Run", None, command("owner.rnu"), None, 0)
         }))
         .module(module("no-such-menu", &[], |cx| {
             cx.command(command("no-such-menu.run"), "Run", |_| Ok(()))?;
@@ -247,7 +247,7 @@ fn contributions_may_only_refer_to_commands_of_declared_dependencies() {
         }))
         .module(module("uses-core", &[], |cx| {
             // Core commands need no declared dependency.
-            cx.toolbar_item("exit", "Exit", command(COMMAND_EXIT), None, 0)
+            cx.toolbar_item("exit", "Exit", None, command(COMMAND_EXIT), None, 0)
         }))
         .build();
 
@@ -1578,6 +1578,7 @@ fn choosing_commands_list_their_values_and_dialog_views_open_and_close() {
                             label: name.to_uppercase(),
                             args: json!({ "name": name }),
                             selected: *listed.borrow() == name,
+                            unavailable: None,
                         })
                         .to_vec()
                 }),

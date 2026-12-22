@@ -48,13 +48,16 @@ pub(super) enum Control {
     Stop,
 }
 
-const CONTROLS: &[(Control, &str, &str, &str, &str)] = &[
+/// Each debugger control: the command, its menu item, title, shortcut and
+/// toolbar icon.
+const CONTROLS: &[(Control, &str, &str, &str, &str, &str)] = &[
     (
         Control::Continue,
         "rust.debug.continue",
         "continue",
         "Continue",
         "f8",
+        "circle-play",
     ),
     (
         Control::Pause,
@@ -62,14 +65,23 @@ const CONTROLS: &[(Control, &str, &str, &str, &str)] = &[
         "pause",
         "Pause",
         "shift-f8",
+        "pause",
     ),
-    (Control::Over, "rust.debug.over", "over", "Step Over", "f10"),
+    (
+        Control::Over,
+        "rust.debug.over",
+        "over",
+        "Step Over",
+        "f10",
+        "redo-dot",
+    ),
     (
         Control::Into,
         "rust.debug.into",
         "into",
         "Step Into",
         "alt-f11",
+        "arrow-down-to-line",
     ),
     (
         Control::Out,
@@ -77,6 +89,7 @@ const CONTROLS: &[(Control, &str, &str, &str, &str)] = &[
         "out",
         "Step Out",
         "shift-f11",
+        "arrow-up-from-line",
     ),
     (
         Control::Stop,
@@ -84,6 +97,7 @@ const CONTROLS: &[(Control, &str, &str, &str, &str)] = &[
         "stop",
         "Stop Debugging",
         "shift-f2",
+        "bug-off",
     ),
 ];
 
@@ -661,7 +675,7 @@ pub(super) fn contribute(
         0,
     )?;
     cx.key_binding("f9", toggle, None)?;
-    for (index, &(control, id, item, title, shortcut)) in CONTROLS.iter().enumerate() {
+    for (index, &(control, id, item, title, shortcut, icon)) in CONTROLS.iter().enumerate() {
         let command = CommandId::literal(id);
         cx.register_command(
             CommandDefinition::new(command.clone(), title, {
@@ -686,7 +700,7 @@ pub(super) fn contribute(
         )?;
         let order = 10 + index as i32;
         cx.menu_item(menu.clone(), item, title, command.clone(), None, order)?;
-        cx.toolbar_item(id, title, command.clone(), None, 200 + order)?;
+        cx.toolbar_item(id, title, Some(icon), command.clone(), None, 200 + order)?;
         cx.key_binding(shortcut, command, None)?;
     }
     let detach = CommandId::literal("rust.debug.detach");

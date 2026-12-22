@@ -209,14 +209,15 @@ time. Ids:
 | `palette.query`, `palette.count`, `palette.empty` | command palette's search field (value is its text), count of matches and no-match hint |
 | `palette.item.<entry>` | palette row: label is the menu path, value the shortcut; selected while highlighted |
 | `doc.caret` | caret of the active source, where a right-click on that place aims |
-| `toolbar.<item>` | toolbar button |
+| `toolbar.<item>` | toolbar button or selector; a button's value says what it would start, a selector's is its choice |
+| `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why the selected choice cannot run |
 | `dock.<left\|left-lower\|bottom\|right>` | shown dock or left pane |
 | `dock.<location>.tab.<view>` | docked view tab |
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |
 | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
 | `view.<view>.stacked.<n>` | top cell of a row that stacks its cells in a narrow dock |
 | `view.<view>.line.<n>`, `view.<view>.prop.<name>` | text line, property row |
-| `doc.tab.<kind>:<resource>`, `….close` | document tab and its close button |
+| `doc.tab.<kind>:<resource>`, `….close` | document tab, valued with the folders that tell apart tabs of the same name, and its close button |
 | `doc.filter`, `doc.summary`, `doc.row.<n>` | active document's filter field, summary, rows |
 | `doc.empty`, `view.<view>.empty` | placeholder text |
 | `status.message`, `status.modules` | status bar message with paths shortened to their last part, module count |
@@ -263,6 +264,23 @@ place and the selected row still belong to the second project. Its
 `dropped-keyboard-opening-problem-details` control drops the Enter and
 expects the details to stay closed. It runs natively with XTEST input and
 headlessly with the same steps.
+
+The `toolbar-build-and-run-targets` scenario opens the `toolbar-alpha` and
+`toolbar-beta` fixtures, each with a `src/main.rs`, and checks that both tabs
+name their folders. It selects the first project's binary, shows the second
+project's file, reads Run's tooltip and clicks Run, and expects Cargo to run
+the first binary while the second file stays open. It selects the second
+project's library and reads the warning in the Run Configuration selector,
+its tooltip and its menu and Run's disabled reason. It chooses Text Only and
+Text Below Icons in View > Toolbar with the pointer, picks Release in the
+Build Configuration menu with the arrow keys and builds with F11. In every
+style each toolbar control must be shown in full, apart from the others and
+above the docks, with Build and Run right after their selectors. After a
+restart in a 760 px wide window the kept style and the tabs come back, and
+all three styles are checked again. Its
+`misaimed-pointer-running-from-toolbar` control moves the click on Run 28 px
+left, into the Run Configuration selector, and expects no task to start. It
+runs natively with XTEST input and headlessly with the same steps.
 
 `scenarios::diagnose_and_navigate_rust` runs with real rust-analyzer in both
 drivers: natively as the `rust-analyzer-diagnostics-and-navigation` scenario

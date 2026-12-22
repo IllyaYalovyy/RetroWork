@@ -163,15 +163,20 @@ impl Workbench {
         let strip = self.tab_strip(name, selected);
         let tabs = views.into_iter().map(|(id, title)| {
             let element_id = format!("dock.{name}.tab.{id}");
-            self.tab(element_id.clone(), &title, active.as_ref() == Some(&id))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.activated(&element_id);
-                    if this.shutdown.is_some() {
-                        return;
-                    }
-                    this.platform.activate_view(&id);
-                    this.after_change(window, cx);
-                }))
+            self.tab(
+                element_id.clone(),
+                &title,
+                None,
+                active.as_ref() == Some(&id),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.activated(&element_id);
+                if this.shutdown.is_some() {
+                    return;
+                }
+                this.platform.activate_view(&id);
+                this.after_change(window, cx);
+            }))
         });
         let strip = strip.children(tabs.collect::<Vec<_>>());
         let content = active.and_then(|view| {

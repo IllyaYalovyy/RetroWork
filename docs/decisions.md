@@ -1520,3 +1520,19 @@ Reuse the native XTEST driver, prepared-frame automation and performance
 budget code. The fixture extends the generated Cargo workspace with Rust
 modules and a local dependency to exercise a cross-crate completion.
 
+
+## Toolbar icons and styles
+
+- **Icons come from GPUI Kit's catalog.** `gpui::assets::IconName` lists
+  the Lucide icons that the application already registers with its assets,
+  and gpui-component's `Icon` draws them in the text colour, so a disabled
+  button's icon is muted with its title. A module names an icon by its file
+  name, such as `play`, which keeps the platform free of the toolkit; a name
+  the catalog lacks shows the title instead. No icon files are added.
+- **Tooltips are the component's.** The buttons and selectors use
+  gpui-component's `Tooltip`, which the workbench already uses, with the
+  command's description, its shortcut and why it cannot run.
+- **The style is a session value of the workbench module.** View > Toolbar
+  is a choosing command like Right Pane, drawn by the existing submenu. The
+  choice is kept through `SessionState`, not the settings file, because it
+  is a view of the window rather than a setting people edit.

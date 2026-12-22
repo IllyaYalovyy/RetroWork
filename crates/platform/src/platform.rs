@@ -534,6 +534,17 @@ impl Platform {
             .is_some_and(|command| command.choices_in_submenu)
     }
 
+    /// What running `command` now would do, or `None` for a command that
+    /// does not describe itself.
+    pub fn command_description(&self, command: &CommandId) -> Option<String> {
+        let command = self.contributions.commands.get(command)?;
+        let describe = command.description.as_ref()?;
+        Some(describe(
+            &self.shell,
+            &self.services.access(Some(&command.spec.owner)),
+        ))
+    }
+
     /// The values a choosing command can run with now, or `None` for a
     /// command that is not a choice.
     pub fn command_choices(&self, command: &CommandId) -> Option<Vec<crate::command::Choice>> {

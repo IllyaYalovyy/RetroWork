@@ -815,6 +815,7 @@ impl Module for LogsModule {
         cx.toolbar_item(
             "logs.clear-filter",
             "Clear Filter",
+            Some("funnel-x"),
             CommandId::literal(COMMAND_FILTER_CLEAR),
             None,
             20,
@@ -854,6 +855,7 @@ impl Module for LogsModule {
         cx.toolbar_item(
             "logs.reload",
             "Reload",
+            Some("refresh-cw"),
             CommandId::literal(COMMAND_RELOAD),
             None,
             10,

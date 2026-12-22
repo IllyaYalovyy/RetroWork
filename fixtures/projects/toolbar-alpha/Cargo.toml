@@ -1,0 +1,7 @@
+[package]
+name = "toolbar-alpha"
+version = "0.1.0"
+edition = "2024"
+
+# A standalone package: do not join a workspace in a parent directory.
+[workspace]

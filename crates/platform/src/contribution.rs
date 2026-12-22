@@ -100,6 +100,9 @@ pub struct ToolbarItem {
     /// Unique within the toolbar; part of the automation id `toolbar.<id>`.
     pub id: String,
     pub title: String,
+    /// The file name, without extension, of an icon in the front end's icon
+    /// catalog, such as `play`. An item without one shows its title.
+    pub icon: Option<String>,
     pub command: CommandId,
     pub args: Option<Value>,
     pub order: i32,

@@ -743,6 +743,24 @@ impl ProjectProvider for CargoProvider {
             return Err("select one Cargo target to debug".into());
         }
         match scope {
+            Scope::Project if *action == ActionId::RUN => {
+                // Cargo runs a binary of the default members, or of any member
+                // when it does not report default members.
+                let defaults = (project.workspace.as_ref())
+                    .map(|details| &details.default_members)
+                    .filter(|members| !members.is_empty());
+                let runnable = (project.units.iter())
+                    .filter(|unit| defaults.is_none_or(|members| members.contains(&unit.id)))
+                    .any(|unit| {
+                        (unit.targets.iter()).any(|target| target.kind == TargetKind::Binary)
+                    });
+                if !runnable {
+                    return Err(format!(
+                        "project `{}` has no binary to run; select an example explicitly",
+                        project.name
+                    ));
+                }
+            }
             Scope::Project => {}
             Scope::Unit(unit) => {
                 let package = project

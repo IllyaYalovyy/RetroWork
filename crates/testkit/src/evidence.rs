@@ -1039,6 +1039,23 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "problem-details",
     },
+    Subject {
+        scenario: crate::scenarios::TOOLBAR_TARGETS,
+        control: crate::scenarios::MISAIMED_TOOLBAR_RUN,
+        checkpoints: &[
+            "editor-differs-from-run-target",
+            "run-tooltip",
+            "ran-run-target",
+            "unavailable-target",
+            "unavailable-in-menu",
+            "text-only",
+            "text-below-icons",
+            "narrow-text-below-icons",
+            "narrow-text-only",
+            "narrow-icons",
+        ],
+        prefix: "toolbar",
+    },
 ];
 
 /// Selects evidence from one scenario after the gate verifies it in full.
@@ -1055,18 +1072,11 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[
-    Review {
-        scenario: crate::scenarios::RUST_STATUS,
-        checkpoints: &["analyzer-stopped"],
-        pickers: false,
-    },
-    Review {
-        scenario: crate::scenarios::LANGUAGE_HEALTH,
-        checkpoints: &["analysis-failed", "analysis-restarted"],
-        pickers: false,
-    },
-];
+pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
+    scenario: crate::scenarios::TOOLBAR_TARGETS,
+    checkpoints: &[],
+    pickers: false,
+}];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each

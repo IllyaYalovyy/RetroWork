@@ -1,6 +1,6 @@
 //! Workbench layout and chrome.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, ffi::OsStr, path::Path};
 
 use super::*;
 use gpui::component::{
@@ -16,6 +16,7 @@ mod components;
 mod content;
 mod docks;
 mod tables;
+mod toolbar;
 pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_table_keys};
 pub(super) use docks::ShownDocks;
 
@@ -37,6 +38,41 @@ fn choice_ids(choices: &[Choice]) -> Vec<String> {
                 .map(|suffix| format!("{id}#{suffix}"))
                 .find(|candidate| !reserved.contains(candidate.as_str()))
                 .expect("there are fewer choice ids than suffixes")
+        })
+        .collect()
+}
+
+/// For each tab, given its title and file, the fewest last folders of its file
+/// that no other tab of the same title shares, such as `app/src`. `None` for
+/// a tab whose title is unique or that has no file.
+fn distinguishing_folders(tabs: &[(&str, Option<&Path>)]) -> Vec<Option<String>> {
+    fn folders(path: Option<&Path>) -> Vec<&OsStr> {
+        (path.and_then(Path::parent))
+            .map(|folder| folder.iter().rev().collect())
+            .unwrap_or_default()
+    }
+    tabs.iter()
+        .enumerate()
+        .map(|(index, &(title, path))| {
+            let own = folders(Some(path?));
+            let others: Vec<_> = (tabs.iter().enumerate())
+                .filter(|&(other, &(name, _))| other != index && name == title)
+                .map(|(_, &(_, path))| folders(path))
+                .collect();
+            if others.is_empty() {
+                return None;
+            }
+            let depth = (1..=own.len()).find(|&depth| {
+                others
+                    .iter()
+                    .all(|other| other.get(..depth) != Some(&own[..depth]))
+            })?;
+            let shown: Vec<_> = own[..depth]
+                .iter()
+                .rev()
+                .map(|part| part.to_string_lossy())
+                .collect();
+            Some(shown.join("/"))
         })
         .collect()
 }
@@ -318,111 +354,6 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let items = self
-            .platform
-            .contributions()
-            .toolbar()
-            .into_iter()
-            .map(|item| {
-                let element_id = format!("toolbar.{}", item.id);
-                let (command, args) = (item.command.clone(), item.args.clone());
-                let disabled = self
-                    .platform
-                    .command_disabled_reason(&command, args.as_ref());
-                if let Some(choices) = self.platform.command_choices(&command) {
-                    return self
-                        .render_selector(element_id, &item.title, command, choices, disabled, cx)
-                        .into_any_element();
-                }
-                div()
-                    .id(eid(element_id.clone()))
-                    .relative()
-                    .h(px(22.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(border_light())
-                    .bg(surface())
-                    .hover(|style| style.bg(hover()).border_color(accent()))
-                    .active(|style| style.bg(chrome_dark()))
-                    .on_click(cx.listener({
-                        let control = element_id.clone();
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.activated(&control);
-                            this.execute(&command, args.as_ref(), window, cx);
-                        }
-                    }))
-                    .when_some(disabled.clone(), |style, reason| {
-                        style.text_color(text_muted()).tooltip(move |window, cx| {
-                            Tooltip::new(reason.clone()).build(window, cx)
-                        })
-                    })
-                    .child(item.title.clone())
-                    .child(
-                        Probe::new(element_id, Role::Button, item.title.clone())
-                            .disabled_reason(disabled)
-                            .element(&self.frame),
-                    )
-                    .into_any_element()
-            });
-        div()
-            .min_h(px(TOOLBAR_HEIGHT))
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py(px(4.))
-            .border_b_1()
-            .border_color(border())
-            .children(items)
-    }
-
-    /// A toolbar button of a choosing command: it shows the selected choice
-    /// and opens the component library's dropdown menu of all of them.
-    /// Picking one runs the command with that choice's arguments.
-    fn render_selector(
-        &self,
-        element_id: String,
-        title: &str,
-        command: CommandId,
-        choices: Vec<Choice>,
-        disabled: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let current = (choices.iter().find(|choice| choice.selected))
-            .map_or_else(|| title.to_owned(), |choice| choice.label.clone());
-        let items = self.choice_items(element_id.clone(), command, choices, cx);
-        let button = Button::new(eid(element_id.clone()))
-            .xsmall()
-            .outline()
-            .label(format!("{current} ▾"))
-            .disabled(disabled.is_some())
-            .dropdown_menu(move |menu, _, _| items(menu));
-        div()
-            .id(eid(format!("{element_id}.selector")))
-            .relative()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(div().text_color(text_muted()).child(format!("{title}:")))
-            .child(
-                div().relative().child(button).child(
-                    Probe::new(element_id, Role::Button, title.to_owned())
-                        .value(current)
-                        .disabled_reason(disabled.clone())
-                        .element(&self.frame),
-                ),
-            )
-            .when_some(disabled, |style, reason| {
-                style.tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
-            })
-    }
-
     /// Adds the choices of `command` to a menu of the component library. Picking
     /// one records `control` as operated and runs the command with it.
     fn choice_items(
@@ -438,17 +369,33 @@ impl Workbench {
             (choices.iter().zip(choice_ids(&choices))).fold(menu, |menu, (choice, id)| {
                 let id = format!("{control}.{id}");
                 let label = choice.label.clone();
+                let unavailable = choice.unavailable.clone();
                 let frame = Rc::clone(&frame);
                 let (owner, command, args) = (owner.clone(), command.clone(), choice.args.clone());
                 let control = control.clone();
                 let selected = choice.selected;
                 menu.item(
                     PopupMenuItem::element(move |_, _| {
-                        div().relative().child(label.clone()).child(
-                            Probe::new(id.clone(), Role::MenuItem, label.clone())
-                                .selected(selected)
-                                .element(&frame),
-                        )
+                        let row = div().flex().items_center().gap_1();
+                        let mut probe = Probe::new(id.clone(), Role::MenuItem, label.clone())
+                            .selected(selected);
+                        let Some(reason) = unavailable.clone() else {
+                            return div()
+                                .relative()
+                                .child(row.child(label.clone()))
+                                .child(probe.element(&frame));
+                        };
+                        probe = probe.value(reason.clone());
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                row.child(Icon::new(IconName::TriangleAlert).size(px(14.)))
+                                    .child(label.clone()),
+                            )
+                            .child(div().text_xs().text_color(text_muted()).child(reason))
+                            .child(probe.element(&frame))
                     })
                     .checked(selected)
                     .on_click(move |_, window, cx| {
@@ -518,7 +465,16 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn tab(&self, element_id: String, title: &str, selected: bool) -> Stateful<Div> {
+    /// A tab titled `title`. `detail`, such as the folder that tells two files
+    /// of the same name apart, is shown after the title and is the value of its
+    /// semantic node.
+    fn tab(
+        &self,
+        element_id: String,
+        title: &str,
+        detail: Option<String>,
+        selected: bool,
+    ) -> Stateful<Div> {
         div()
             .id(eid(element_id.clone()))
             .relative()
@@ -548,11 +504,15 @@ impl Workbench {
                 }
             })
             .child(title.to_owned())
-            .child(
-                Probe::new(element_id, Role::Tab, title)
-                    .selected(selected)
-                    .element(&self.frame),
-            )
+            .children((detail.clone()).map(|detail| div().text_color(text_muted()).child(detail)))
+            .child({
+                let probe = Probe::new(element_id, Role::Tab, title).selected(selected);
+                match detail {
+                    Some(detail) => probe.value(detail),
+                    None => probe,
+                }
+                .element(&self.frame)
+            })
     }
 
     /// The row of tabs named `key`. Tabs keep their width; what does not fit
@@ -586,10 +546,18 @@ impl Workbench {
     ) -> impl IntoElement + use<> {
         let shell = self.platform.shell();
         let active = shell.active_document().map(|document| document.id);
-        let documents: Vec<(retrowork_platform::DocumentId, String, String)> = shell
-            .documents()
-            .iter()
-            .map(|document| {
+        let folders = distinguishing_folders(
+            &(shell.documents().iter())
+                .map(|document| (document.title.as_str(), document.backing_file()))
+                .collect::<Vec<_>>(),
+        );
+        let documents: Vec<(
+            retrowork_platform::DocumentId,
+            String,
+            String,
+            Option<String>,
+        )> = (shell.documents().iter().zip(folders))
+            .map(|(document, folder)| {
                 (
                     document.id,
                     format!("doc.tab.{}:{}", document.kind, document.resource),
@@ -598,6 +566,7 @@ impl Workbench {
                     } else {
                         document.title.clone()
                     },
+                    folder,
                 )
             })
             .collect();
@@ -607,41 +576,51 @@ impl Workbench {
         .map(|position| (position, documents[position].1.as_str()));
         let tabs = self
             .tab_strip("doc", selected)
-            .children(documents.into_iter().map(|(index, element_id, title)| {
-                let close_id = format!("{element_id}.close");
-                self.tab(element_id, &title, active == Some(index))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        if this.shutdown.is_some() {
-                            return;
-                        }
-                        this.platform.activate_document(index);
-                        this.clicked_tab = Some(index);
-                        this.after_change(window, cx);
-                    }))
-                    .child(
-                        div()
-                            .id(eid(close_id.clone()))
-                            .relative()
-                            .px_1()
-                            .rounded(px(2.))
-                            .text_color(text_muted())
-                            .hover(|style| style.bg(chrome_dark()).text_color(text()))
+            .children(
+                documents
+                    .into_iter()
+                    .map(|(index, element_id, title, folder)| {
+                        let close_id = format!("{element_id}.close");
+                        self.tab(element_id, &title, folder, active == Some(index))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                // Do not let the tab under the button activate.
-                                cx.stop_propagation();
                                 if this.shutdown.is_some() {
                                     return;
                                 }
-                                this.platform.close_document(index);
+                                this.platform.activate_document(index);
+                                this.clicked_tab = Some(index);
                                 this.after_change(window, cx);
                             }))
-                            .child("×")
                             .child(
-                                Probe::new(close_id, Role::Button, format!("Close {title}"))
-                                    .element(&self.frame),
-                            ),
-                    )
-            }));
+                                div()
+                                    .id(eid(close_id.clone()))
+                                    .relative()
+                                    .px_1()
+                                    .rounded(px(2.))
+                                    .text_color(text_muted())
+                                    .hover(|style| style.bg(chrome_dark()).text_color(text()))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            // Do not let the tab under the button activate.
+                                            cx.stop_propagation();
+                                            if this.shutdown.is_some() {
+                                                return;
+                                            }
+                                            this.platform.close_document(index);
+                                            this.after_change(window, cx);
+                                        },
+                                    ))
+                                    .child("×")
+                                    .child(
+                                        Probe::new(
+                                            close_id,
+                                            Role::Button,
+                                            format!("Close {title}"),
+                                        )
+                                        .element(&self.frame),
+                                    ),
+                            )
+                    }),
+            );
         let content =
             match active.and_then(|index| Some((index, self.platform.document_content(index)?))) {
                 Some((index, content)) => {
@@ -1066,7 +1045,31 @@ impl Render for Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::compact_paths;
+    use super::*;
+
+    #[test]
+    fn tabs_of_the_same_name_show_the_folders_that_differ() {
+        let alpha = Path::new("/work/alpha/src/main.rs");
+        let beta = Path::new("/work/beta/src/main.rs");
+        let tool = Path::new("/work/alpha/src/bin/main.rs");
+        let tabs = [
+            ("main.rs", Some(alpha)),
+            ("lib.rs", Some(Path::new("/work/alpha/src/lib.rs"))),
+            ("main.rs", Some(beta)),
+            ("main.rs", Some(tool)),
+            ("Settings", None),
+        ];
+        assert_eq!(
+            distinguishing_folders(&tabs),
+            [
+                Some("alpha/src".to_owned()),
+                None,
+                Some("beta/src".to_owned()),
+                Some("bin".to_owned()),
+                None,
+            ]
+        );
+    }
 
     #[test]
     fn absolute_paths_are_shortened_to_their_last_part() {
