@@ -103,7 +103,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 step "API documentation (rustdoc, warnings are errors)"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --quiet
 
-step "Unit, integration, headless GPUI and source-rule tests"
+step "Unit, integration and source-rule tests (the headless GPUI suite runs after coverage)"
 if [[ "$mode" = fast ]]; then
     cargo test --workspace --locked
 else
@@ -115,8 +115,10 @@ else
         exclude+=(--exclude "$name")
         covered+=(-p "$name")
     done
-    cargo test --workspace --locked "${exclude[@]}"
-    cargo test --doc --locked "${covered[@]}"
+    # The headless UI suite is slow, so it runs after coverage, with the other UI tiers.
+    cargo test --workspace --locked "${exclude[@]}" --exclude retrowork-testkit
+    cargo test --locked -p retrowork-testkit --lib --bins --test source_rules
+    cargo test --doc --locked "${covered[@]}" -p retrowork-testkit
 fi
 
 if [ "$mode" = fast ]; then
@@ -126,6 +128,13 @@ fi
 
 step "License policy for private path dependencies"
 bash scripts/test-install-licenses.sh
+
+step "Line coverage (at least 90% across platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs and log-stats, and at least 90% across platform, projects, cargo, logs and log-stats)"
+bash scripts/test-coverage.sh
+bash scripts/coverage.sh
+
+step "Headless GPUI UI tests"
+cargo test --locked -p retrowork-testkit --test headless
 
 if [[ -z ${RETROWORK_E2E_DISPLAY:-} ]]; then
     step "Headless X server for UI tests"
@@ -151,16 +160,12 @@ step "Native end-to-end tests: real executable, real window, XTEST input"
 cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-testkit
 cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --artifacts "$PWD/target/e2e"
 
-step "Installed application, when the install script, application crate or Cargo manifests changed"
+step "Packaging: install the release build and run it, when the install script, application crate or Cargo manifests changed"
 if packaging_changed; then
     focused_native installed-application installed-application plugin-output
 else
     echo "Packaging inputs are unchanged since main; the installed application is not checked."
 fi
-
-step "Line coverage (at least 90% across platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs and log-stats, and at least 90% across platform, projects, cargo, logs and log-stats)"
-bash scripts/test-coverage.sh
-bash scripts/coverage.sh
 
 step "Evidence: required files present; those under review copied to \$KTASK_ARTIFACT_DIR when set, within budget"
 cargo run --locked -q -p retrowork-testkit --bin retrowork-evidence -- \
