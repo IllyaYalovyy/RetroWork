@@ -34,8 +34,8 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     AnyWindowHandle, App, Context, Entity, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ScrollDelta, ScrollEvent, Window, point, px,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    Window, point, px,
 };
 use retrowork_platform::TraceEvent;
 use serde::{Deserialize, Serialize};
@@ -56,8 +56,6 @@ pub enum Request {
     Snapshot,
     /// Trace events with a sequence number above `after`.
     Trace { after: u64 },
-    /// Ids of every contributed control; see [`Workbench::inventory`].
-    Inventory,
     /// The GPU adapter the window renders with, as the renderer reports it.
     Renderer,
     /// Hands `event` to the window's event dispatch.
@@ -70,8 +68,6 @@ pub enum Request {
 pub enum InjectedInput {
     /// Moves the pointer while preserving the current modifiers.
     Move { x: f32, y: f32 },
-    /// Presses or releases Control.
-    Control { held: bool },
     /// Move, press and release the left button at a window position.
     Click { x: f32, y: f32, count: usize },
     /// Move, press and release the right button at a window position.
@@ -92,7 +88,6 @@ pub enum InjectedInput {
 pub enum Response {
     Snapshot { snapshot: UiSnapshot },
     Trace { events: Vec<TraceEvent> },
-    Inventory { controls: Vec<String> },
     Renderer { renderer: Option<RendererInfo> },
     Done,
     Error { message: String },
@@ -256,9 +251,6 @@ impl Workbench {
             Request::Trace { after } => Response::Trace {
                 events: self.platform.shell().trace().since(after),
             },
-            Request::Inventory => Response::Inventory {
-                controls: self.inventory(),
-            },
             Request::Renderer => Response::Renderer {
                 renderer: window.gpu_specs().map(|specs| RendererInfo {
                     device: specs.device_name,
@@ -338,19 +330,6 @@ fn inject(event: InjectedInput, window: &mut Window, cx: &mut App) -> Result<(),
                     position: point(px(x), px(y)),
                     pressed_button: None,
                     modifiers: window.modifiers(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-        }
-        InjectedInput::Control { held } => {
-            window.dispatch_event(
-                ModifiersChangedEvent {
-                    modifiers: Modifiers {
-                        control: held,
-                        ..window.modifiers()
-                    },
-                    capslock: window.capslock(),
                 }
                 .to_platform_input(),
                 cx,

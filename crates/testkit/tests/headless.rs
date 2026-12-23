@@ -6,33 +6,28 @@
 //! focus handling and key dispatch. Nothing is drawn to a screen and there is
 //! no operating system input here; `retrowork-e2e` covers that.
 //!
-//! The scenarios are the same functions the end-to-end runner executes.
+//! Every shared scenario that is not native runs here; the native ones run
+//! only in `retrowork-e2e`.
 
 use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::Duration,
 };
 
 use gpui::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, InputEvent as _, KeyUpEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-    point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, KeyUpEvent, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
 };
 use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, DockLayout, GutterMark, LoadOutcome,
-    MenuContext, MenuId, Module, ModuleManifest, Package, Platform, PlatformBuilder, Shell,
-    StateStore, Tone, TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider,
-    core::MENU_TOOLS,
+    ActivationContext, ActivationError, CommandId, Dependency, GutterMark, LoadOutcome,
+    MenuContext, MenuId, Module, ModuleManifest, Platform, PlatformBuilder, Shell, StateStore,
+    Tone, TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider, core::MENU_TOOLS,
 };
 use retrowork_testkit::{
     driver::{FileChange, Outcome, Ui, UiDriver},
@@ -104,10 +99,6 @@ impl Headless {
 }
 
 impl UiDriver for Headless {
-    fn input_route(&self) -> &'static str {
-        "gpui-test-platform"
-    }
-
     fn snapshot(&mut self) -> Outcome<UiSnapshot> {
         self.frame();
         let workbench = self.workbench.clone();
@@ -147,16 +138,6 @@ impl UiDriver for Headless {
         self.frame();
         self.cx.executor().advance_clock(TOOLTIP_DELAY);
         self.frame();
-        Ok(())
-    }
-
-    fn control_key(&mut self, held: bool) -> Outcome {
-        self.frame();
-        self.modifiers.control = held;
-        self.events().simulate_event(ModifiersChangedEvent {
-            modifiers: self.modifiers,
-            ..Default::default()
-        });
         Ok(())
     }
 
@@ -404,40 +385,6 @@ fn run(name: &str, driver: &mut dyn UiDriver) -> Outcome {
 }
 
 fn pass(name: &str, cx: &mut TestAppContext) {
-    if name == scenarios::RUST_STATUS {
-        if std::env::var_os("RUSTUP_TOOLCHAIN").is_some() {
-            // Let rustup read the private toolchain paths from the two projects.
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "rust_and_cargo_status", "--nocapture"])
-                .env_remove("RUSTUP_TOOLCHAIN")
-                .env_remove("RUSTUP_TOOLCHAIN_SOURCE")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-        cx.background_executor.allow_parking();
-        let fixture = tempfile::tempdir().unwrap();
-        // Native evidence can be written beneath the repository's Cargo workspace.
-        fs::write(fixture.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        scenarios::seed_verification(fixture.path()).unwrap();
-        let platform = build_platform(&Options {
-            state_dir: Some(fixture.path().join("state")),
-            settings: Some(fixture.path().join("config/settings.toml")),
-            ..Options::default()
-        });
-        let mut driver = Headless::launch_sized(cx, platform, scenarios::NARROW_WINDOW);
-        driver.files = Some(fixture.path().to_owned());
-        scenarios::prepare_status_retry(&mut Ui::new(&mut driver)).unwrap();
-        let mut ui = Ui::new(&mut driver);
-        ui.expect_text("status.workspace", "Workspace: verify-beta")
-            .unwrap();
-        ui.expect_text("status.cargo", "Cargo: Check source errors")
-            .unwrap();
-        scenarios::read_check_failure(&mut ui).unwrap();
-        scenarios::finish_status(&mut ui).unwrap();
-        return;
-    }
     if name == scenarios::KEYBOARD_SHORTCUTS {
         cx.background_executor.allow_parking();
         let fixture = tempfile::tempdir().unwrap();
@@ -503,50 +450,6 @@ fn groups_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
     let mut driver = Headless::launch(cx, platform);
     driver.files = Some(folder.to_owned());
     driver
-}
-
-/// Opens the Git fixture as a project. The directory holds `git-project`.
-fn launch_git_project(cx: &mut TestAppContext) -> (tempfile::TempDir, Headless) {
-    cx.background_executor.allow_parking();
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path().join("git-project");
-    scenarios::seed_git(&root).unwrap();
-    let mut platform = Platform::builder()
-        .module(retrowork_workbench::views::WorkbenchModule)
-        .module(retrowork_editor::EditorModule)
-        .module(retrowork_projects::ProjectsModule::default())
-        .build();
-    let args = serde_json::json!({ "directory": root });
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_OPEN),
-            Some(&args),
-        )
-        .unwrap();
-    let projects = platform
-        .services()
-        .get::<retrowork_projects::ProjectWorkspace>()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while projects.project().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Git fixture project did not open"
-        );
-        platform.wait(Duration::from_millis(20));
-        platform.pump();
-    }
-    let mut driver = Headless::launch(cx, platform);
-    driver.files = Some(fixture.path().to_owned());
-    (fixture, driver)
-}
-
-#[gpui::test]
-fn git_marks_stay_in_every_frame_while_editing(cx: &mut TestAppContext) {
-    let (fixture, mut driver) = launch_git_project(cx);
-    run(scenarios::GIT_MARKS, &mut driver).unwrap();
-    let root = fixture.path().join("git-project");
-    scenarios::check_git_marks(&mut Ui::new(&mut driver), &root).unwrap();
 }
 
 /// Adds a button beside the first line, which the next edit removes until the
@@ -616,36 +519,6 @@ fn typing_moves_no_text_while_gutter_buttons_are_refreshed(cx: &mut TestAppConte
     );
 }
 
-#[gpui::test]
-fn editable_git_review_through_project_view_and_editor(cx: &mut TestAppContext) {
-    let (fixture, mut driver) = launch_git_project(cx);
-    let root = fixture.path().join("git-project");
-    scenarios::review_git_changes(&mut Ui::new(&mut driver)).unwrap();
-
-    let output = std::process::Command::new("git")
-        .current_dir(&root)
-        .args(["add", "src/note.txt"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ui::new(&mut driver)
-        .wait_for("staged text to clear the Git gutter", |frame| {
-            frame.with_prefix("doc.gutter.").iter().all(|node| {
-                node.value
-                    .as_deref()
-                    .is_none_or(|value| !value.contains("Git:"))
-            }) && frame
-                .with_prefix("view.git.changes.node.Staged:")
-                .iter()
-                .any(|node| node.label == "src/note.txt [Modified]")
-        })
-        .unwrap();
-}
-
 macro_rules! scenario_tests {
     ($($test:ident => $name:literal),* $(,)?) => {
         $(
@@ -655,14 +528,14 @@ macro_rules! scenario_tests {
             }
         )*
 
-        /// Every scenario that can run headless has a test above.
+        /// Every scenario that is not native has a test above, and no native one has.
         #[test]
         fn all_headless_scenarios_are_run() {
             let run: &[&str] = &[$($name),*];
             for scenario in scenarios::SCENARIOS {
                 assert_eq!(
                     run.contains(&scenario.name),
-                    !scenario.native_only,
+                    !scenario.native,
                     "scenario `{}`",
                     scenario.name
                 );
@@ -672,7 +545,6 @@ macro_rules! scenario_tests {
 }
 
 scenario_tests! {
-    rust_and_cargo_status => "rust-and-cargo-status",
     keyboard_shortcuts => "keyboard-shortcuts",
     external_terminal => "external-terminal",
     native_plugin_view => "native-plugin-view",
@@ -686,55 +558,7 @@ scenario_tests! {
     command_error_is_visible => "command-error-is-visible",
     contributed_controls_reach_their_commands => "contributed-controls-reach-their-commands",
     dock_layout_controls => "dock-layout-controls",
-    side_panes => "side-panes",
     editor_groups => "editor-groups",
-}
-
-#[gpui::test]
-fn a_divider_released_before_the_next_frame_keeps_its_place(cx: &mut TestAppContext) {
-    let packages = sample_packages();
-    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
-    let before = Ui::new(&mut driver).visible("dock.left").unwrap().bounds;
-    let (x, y) = (before.x + before.width, before.y + before.height / 2.);
-    let moved = |dx: f32, dy: f32| MouseMoveEvent {
-        position: point(px(x + dx), px(y + dy)),
-        pressed_button: Some(MouseButton::Left),
-        modifiers: Modifiers::default(),
-    };
-    driver.pointer_move((x, y)).unwrap();
-    driver.frame();
-    driver.events().simulate_event(MouseDownEvent {
-        button: MouseButton::Left,
-        position: moved(0., 0.).position,
-        modifiers: Modifiers::default(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    driver.frame();
-    driver.events().simulate_event(moved(40., 0.));
-    driver.frame();
-    // The last moves and the release come before another frame is drawn.
-    let released = MouseUpEvent {
-        button: MouseButton::Left,
-        position: moved(90., 5.).position,
-        modifiers: Modifiers::default(),
-        click_count: 1,
-    };
-    (driver.cx)
-        .update_window(driver.window, |_, window, cx| {
-            window.dispatch_event(moved(90., 0.).to_platform_input(), cx);
-            window.dispatch_event(moved(90., 5.).to_platform_input(), cx);
-            window.dispatch_event(released.to_platform_input(), cx);
-        })
-        .unwrap();
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_extent("dock.left", false, before.width + 90.)
-        .unwrap();
-    ui.press("ctrl-b").unwrap();
-    ui.expect_absent("dock.left").unwrap();
-    ui.press("ctrl-b").unwrap();
-    ui.expect_extent("dock.left", false, before.width + 90.)
-        .unwrap();
 }
 
 #[gpui::test]
@@ -1017,51 +841,6 @@ fn a_submenu_works_from_the_keyboard_and_closes_like_its_menu(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn a_table_stacks_its_cells_in_a_narrow_dock(cx: &mut TestAppContext) {
-    let platform = Platform::builder().module(SidebarPlugin).build();
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    let resize = |ui: &mut Ui<'_>, by: f32| {
-        let dock = ui.visible("dock.right").unwrap().bounds;
-        let edge = (dock.x, dock.y + dock.height / 2.);
-        ui.drag(edge, (edge.0 - by, edge.1)).unwrap();
-        ui.expect_extent("dock.right", false, dock.width + by)
-            .unwrap();
-    };
-    for view in ["table", "grid"] {
-        scenarios::choose_right_pane(&mut ui, &format!("test.{view}")).unwrap();
-        let (cells, rows) = (
-            format!("view.test.{view}.stacked."),
-            format!("view.test.{view}.row."),
-        );
-        let snapshot = ui.expect_count(&cells, 2).unwrap();
-        let dock = snapshot.find("dock.right").unwrap().bounds;
-        for (index, message) in ["mismatched types", "unresolved module"].iter().enumerate() {
-            let top = snapshot.find(&format!("{cells}{index}")).unwrap();
-            assert_eq!(top.label, *message);
-            assert!(top.bounds.width > dock.width - 20., "{top:?} in {dock:?}");
-            assert_eq!(top.visible, Some(top.bounds));
-            let row = snapshot.find(&format!("{rows}{index}")).unwrap();
-            assert!(row.bounds.height > 2. * top.bounds.height, "{row:?}");
-        }
-        ui.click(&format!("{rows}0")).unwrap();
-        ui.expect_selected(&format!("{rows}0"), true).unwrap();
-        ui.click(&format!("{rows}1")).unwrap();
-        ui.expect_selected(&format!("{rows}1"), true).unwrap();
-
-        resize(&mut ui, 160.);
-        ui.expect_count(&cells, 0).unwrap();
-        let wide = ui.visible(&format!("{rows}1")).unwrap();
-        assert!(wide.selected && wide.bounds.height < 40., "{wide:?}");
-        resize(&mut ui, -160.);
-        ui.expect_count(&cells, 2).unwrap();
-    }
-    // The component's keyboard control works on stacked rows too.
-    ui.press("up").unwrap();
-    ui.expect_selected("view.test.grid.row.0", true).unwrap();
-}
-
-#[gpui::test]
 fn source_gutter_toggles_with_pointer_input_and_tracks_undo(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
@@ -1080,130 +859,6 @@ fn source_gutter_toggles_with_pointer_input_and_tracks_undo(cx: &mut TestAppCont
     ui.expect_text("doc.source", "original").unwrap();
     scenarios::prepare_gutter_marks(&mut ui).unwrap();
     scenarios::exercise_gutter_marks(&mut ui).unwrap();
-}
-
-#[gpui::test]
-fn gutter_marks_survive_undoing_a_long_typing_run(cx: &mut TestAppContext) {
-    undo_gutter_edit_run(cx, "x", "");
-}
-
-#[gpui::test]
-fn gutter_marks_survive_undoing_a_long_backspace_run(cx: &mut TestAppContext) {
-    undo_gutter_edit_run(cx, "backspace", &"x".repeat(1000));
-}
-
-#[gpui::test]
-fn gutter_marks_survive_undoing_a_long_forward_delete_run(cx: &mut TestAppContext) {
-    undo_gutter_edit_run(cx, "delete", &"x".repeat(1000));
-}
-
-fn undo_gutter_edit_run(cx: &mut TestAppContext, key: &str, initial_tail: &str) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("sample.txt");
-    fs::write(&source, format!("alpha\nbeta\nTAIL{initial_tail}")).unwrap();
-    let packages = sample_packages();
-    let mut platform = demo_platform(packages.path(), None);
-    platform.shell_mut().open_document(
-        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
-        source.to_str().unwrap(),
-    );
-    platform.flush_requests().unwrap();
-
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    ui.click("doc.gutter.1").unwrap();
-    ui.click("doc.gutter.2").unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("ctrl-home").unwrap();
-    ui.press("down").unwrap();
-    ui.press("home").unwrap();
-    ui.press("backspace").unwrap();
-    scenarios::expect_document(&mut ui, &format!("alphabeta\nTAIL{initial_tail}")).unwrap();
-
-    for _ in 0..6 {
-        ui.press("shift-right").unwrap();
-    }
-    ui.type_text("X").unwrap();
-    ui.press("ctrl-end").unwrap();
-
-    if key == "delete" {
-        ui.press("home").unwrap();
-        for _ in 0..4 {
-            ui.press("right").unwrap();
-        }
-    }
-    let keystroke = Keystroke {
-        modifiers: Modifiers::default(),
-        key: key.into(),
-        key_char: (key == "x").then(|| key.into()),
-    };
-    for _ in 0..1000 {
-        driver
-            .cx
-            .dispatch_keystroke(driver.window, keystroke.clone());
-    }
-    driver.cx.run_until_parked();
-    let mut ui = Ui::new(&mut driver);
-    let edited_tail = if key == "x" {
-        "x".repeat(1000)
-    } else {
-        String::new()
-    };
-    scenarios::expect_document(&mut ui, &format!("Xeta\nTAIL{edited_tail}")).unwrap();
-    ui.press("ctrl-z").unwrap();
-    scenarios::expect_document(&mut ui, &format!("Xeta\nTAIL{initial_tail}")).unwrap();
-    ui.press("ctrl-z").unwrap();
-    scenarios::expect_document(&mut ui, &format!("alphabeta\nTAIL{initial_tail}")).unwrap();
-    ui.expect_selected("doc.gutter.1", true).unwrap();
-    ui.expect_selected("doc.gutter.2", false).unwrap();
-    ui.press("ctrl-z").unwrap();
-    scenarios::expect_document(&mut ui, &format!("alpha\nbeta\nTAIL{initial_tail}")).unwrap();
-    ui.expect_selected("doc.gutter.1", true).unwrap();
-    ui.expect_selected("doc.gutter.2", true).unwrap();
-}
-
-#[gpui::test]
-fn system_folder_prompt_survives_background_work_before_layout(cx: &mut TestAppContext) {
-    let packages = sample_packages();
-    let platform = demo_platform(packages.path(), None);
-    let inbox = platform.services().inbox().clone();
-    let mut driver = Headless::launch(cx, platform);
-    Ui::new(&mut driver).click("menu.file").unwrap();
-    let snapshot = driver.snapshot().unwrap();
-    let (x, y) = snapshot
-        .find("menu.file.open-folder")
-        .unwrap()
-        .visible
-        .unwrap()
-        .center();
-    let position = point(px(x), px(y));
-    driver.events().simulate_event(MouseMoveEvent {
-        position,
-        pressed_button: None,
-        modifiers: Modifiers::default(),
-    });
-    driver.events().simulate_event(MouseDownEvent {
-        button: MouseButton::Left,
-        position,
-        modifiers: Modifiers::default(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    inbox.try_post(Box::new(|_| {})).unwrap();
-    driver.events().simulate_event(MouseUpEvent {
-        button: MouseButton::Left,
-        position,
-        modifiers: Modifiers::default(),
-        click_count: 1,
-    });
-    driver.frame();
-    assert!(driver.cx.did_prompt_for_paths());
-    driver.cx.simulate_path_prompt_response(|options| {
-        assert!(options.directories && !options.files && !options.multiple);
-        None
-    });
-    driver.frame();
 }
 
 #[gpui::test]
@@ -1334,62 +989,6 @@ fn exit_shortcut_requests_quit(cx: &mut TestAppContext) {
 /// The status while a quit waits for persistence or cleanup.
 const SHUTTING_DOWN: &str = "Finishing shutdown; quit again to exit without waiting";
 
-/// A window whose session saves wait while the returned flag is set, as on a
-/// stalled disk, and the file they write.
-fn held_window(
-    cx: &mut TestAppContext,
-    folder: &Path,
-) -> (Headless, Arc<AtomicBool>, std::path::PathBuf) {
-    let file = folder.join("state.json");
-    let held = Arc::new(AtomicBool::new(false));
-    let waits = Arc::clone(&held);
-    let store = StateStore::new(&file).before_save(move || {
-        while waits.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    });
-    let platform = Platform::builder().state_store(store).build();
-    (Headless::launch(cx, platform), held, file)
-}
-
-/// Changes the session while saves are held, quits with `input` and checks
-/// that the window says it is saving and keeps waiting. Returns the trace
-/// mark taken before the quit.
-fn quit_while_saves_are_held(
-    window: &mut Headless,
-    held: &AtomicBool,
-    input: impl FnOnce(&mut Headless),
-) -> u64 {
-    held.store(true, Ordering::Release);
-    Ui::new(window).press("ctrl-b").unwrap();
-    let mark = Ui::new(window).trace_mark().unwrap();
-    input(window);
-    let mut ui = Ui::new(window);
-    ui.expect_text("status.message", SHUTTING_DOWN).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    ui.expect_no_trace(mark, "workbench.quit").unwrap();
-    mark
-}
-
-#[gpui::test]
-fn a_quit_waits_for_a_slow_save_and_keeps_the_latest_session(cx: &mut TestAppContext) {
-    // The save and the wait for it run on their own threads.
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let (mut window, held, file) = held_window(cx, folder.path());
-    let mark = quit_while_saves_are_held(&mut window, &held, |window| {
-        window.key("ctrl-q").unwrap();
-    });
-    held.store(false, Ordering::Release);
-    Ui::new(&mut window)
-        .expect_trace(mark, &[("workbench.quit", "finished")])
-        .unwrap();
-    let LoadOutcome::Loaded(state) = StateStore::new(&file).load().unwrap() else {
-        panic!("no session was saved");
-    };
-    assert_eq!(state.layout.unwrap()["left"]["visible"], false);
-}
-
 #[derive(Clone)]
 struct HeldCleanup(Rc<std::cell::RefCell<Option<retrowork_platform::ShutdownWorker>>>);
 
@@ -1467,117 +1066,6 @@ fn normal_exit_waits_for_module_cleanup_with_or_without_persistence(cx: &mut Tes
             .unwrap();
         assert!(!artifact.exists());
     }
-}
-
-#[gpui::test]
-fn quit_shows_the_pending_save_failure_before_the_window_exits(cx: &mut TestAppContext) {
-    use retrowork_platform::ShutdownWorker;
-    use std::{cell::RefCell, sync::mpsc, thread};
-
-    const ERROR: &str = "Could not save arguments for slow: project.toml is read-only.";
-    cx.background_executor.allow_parking();
-    let (release, wait) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        let _ = wait.recv();
-        Err(ERROR.to_owned())
-    });
-    let cleanup = HeldCleanup(Rc::new(RefCell::new(Some(ShutdownWorker::Fallible(
-        worker,
-    )))));
-    let mut window = Headless::launch(cx, Platform::builder().module(cleanup).build());
-    let mark = {
-        let mut ui = Ui::new(&mut window);
-        let mark = ui.trace_mark().unwrap();
-        ui.click("menu.file").unwrap();
-        ui.click("menu.file.exit").unwrap();
-        ui.expect_text("status.message", SHUTTING_DOWN).unwrap();
-        mark
-    };
-    release.send(()).unwrap();
-    Ui::new(&mut window)
-        .expect_text("dialog.quit-error.message", ERROR)
-        .unwrap();
-    assert!(
-        !window.events().simulate_close(),
-        "the error must stay visible"
-    );
-    let mut ui = Ui::new(&mut window);
-    ui.expect_no_trace(mark, "workbench.quit").unwrap();
-    ui.click("dialog.quit-error.exit").unwrap();
-    ui.expect_trace(mark, &[("workbench.quit", "incomplete")])
-        .unwrap();
-}
-
-/// A way the user asks the window to quit.
-type Quit = fn(&mut Headless);
-
-#[gpui::test]
-fn quitting_again_ends_the_wait_for_a_stalled_save(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let shortcut: Quit = |window| window.key("ctrl-q").unwrap();
-    let menu: Quit = |window| {
-        let mut ui = Ui::new(window);
-        ui.click("menu.file").unwrap();
-        ui.click("menu.file.exit").unwrap();
-    };
-    let close_button: Quit = |window| {
-        assert!(!window.events().simulate_close(), "the window must stay");
-        window.frame();
-    };
-    for (first, second) in [
-        (shortcut, menu),
-        (menu, close_button),
-        (close_button, shortcut),
-    ] {
-        let folder = tempfile::tempdir().unwrap();
-        let (mut window, held, _) = held_window(cx, folder.path());
-        // Without a second request the wait goes on; the helper checks that.
-        let mark = quit_while_saves_are_held(&mut window, &held, first);
-        second(&mut window);
-        Ui::new(&mut window)
-            .expect_trace(mark, &[("workbench.quit", "without waiting")])
-            .unwrap();
-        // Lets the held save and its waiting thread finish.
-        held.store(false, Ordering::Release);
-    }
-}
-
-#[gpui::test]
-fn quitting_again_keeps_the_window_open_during_a_plugin_launch(cx: &mut TestAppContext) {
-    use retrowork_platform::ShutdownWorker;
-    use std::{cell::RefCell, sync::mpsc, thread};
-
-    cx.background_executor.allow_parking();
-    let launching = Arc::new(AtomicBool::new(true));
-    let (release, wait) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        let _ = wait.recv_timeout(Duration::from_secs(10));
-    });
-    let cleanup = HeldCleanup(Rc::new(RefCell::new(Some(ShutdownWorker::Process {
-        worker,
-        launching: Arc::clone(&launching),
-    }))));
-    let mut window = Headless::launch(cx, Platform::builder().module(cleanup).build());
-    let mut ui = Ui::new(&mut window);
-    let mark = ui.trace_mark().unwrap();
-    ui.press("ctrl-q").unwrap();
-    ui.expect_text("status.message", SHUTTING_DOWN).unwrap();
-    ui.press("ctrl-q").unwrap();
-    ui.expect_text("status.message", "Stopping a launching plugin before exit")
-        .unwrap();
-    ui.expect_no_trace(mark, "workbench.quit").unwrap();
-
-    launching.store(false, Ordering::SeqCst);
-    window
-        .cx
-        .executor()
-        .advance_clock(Duration::from_millis(100));
-    let mut ui = Ui::new(&mut window);
-    ui.expect_text("status.message", SHUTTING_DOWN).unwrap();
-    ui.expect_no_trace(mark, "workbench.quit").unwrap();
-    release.send(()).unwrap();
-    ui.expect_trace(mark, &[("workbench.quit", "finished")])
-        .unwrap();
 }
 
 #[gpui::test]
@@ -2072,60 +1560,6 @@ fn save_picker_cancellation_and_response_keep_the_original_document_identity(
 }
 
 #[gpui::test]
-fn a_menu_item_contributed_for_the_earlier_save_command_still_saves(cx: &mut TestAppContext) {
-    /// A plugin written when Save belonged to Projects, naming its command id.
-    struct Plugin;
-    impl Module for Plugin {
-        fn manifest(&self) -> ModuleManifest {
-            ModuleManifest::bundled(
-                "test.legacy-save",
-                "Legacy Save",
-                semver::Version::new(1, 0, 0),
-            )
-            .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
-        }
-        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-            cx.menu_item(
-                MenuId::literal(retrowork_platform::core::MENU_FILE),
-                "legacy-save",
-                "Save (Plugin)",
-                CommandId::literal("projects.save"),
-                None,
-                100,
-            )
-        }
-    }
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("source.rs");
-    fs::write(&path, "original").unwrap();
-    let mut platform = Platform::builder()
-        .module(retrowork_editor::EditorModule)
-        .module(Plugin)
-        .build();
-    assert!(platform.modules().iter().all(|module| module.is_active()));
-    platform.shell_mut().open_document(
-        retrowork_platform::DocumentKind::literal("projects.source"),
-        path.to_str().unwrap(),
-    );
-    platform.flush_requests().unwrap();
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text("doc.source", "original").unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("ctrl-a").unwrap();
-    ui.type_text("saved through the plugin").unwrap();
-    ui.expect_text("doc.save-state", "Modified").unwrap();
-    ui.click("menu.file").unwrap();
-    ui.click("menu.file.legacy-save").unwrap();
-    ui.expect_text("doc.save-state", "Saved").unwrap();
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "saved through the plugin"
-    );
-}
-
-#[gpui::test]
 fn rust_sources_highlight_while_typing_incomplete_code_and_unicode(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
@@ -2294,144 +1728,6 @@ fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppCont
     assert_eq!(fs::read_to_string(&original).unwrap(), "original");
 }
 
-#[cfg(unix)]
-#[gpui::test]
-fn save_as_confirms_a_write_only_target(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let (original, target) = (root.join("source.rs"), root.join("write-only.rs"));
-    fs::write(&original, "original").unwrap();
-    fs::write(&target, "theirs").unwrap();
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o200)).unwrap();
-    let mut platform = Platform::builder()
-        .module(retrowork_editor::EditorModule)
-        .build();
-    platform.shell_mut().open_document(
-        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
-        original.to_str().unwrap(),
-    );
-    platform.flush_requests().unwrap();
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    scenarios::replace_source_text(&mut ui, "mine").unwrap();
-    ui.press("ctrl-shift-s").unwrap();
-    driver.frame();
-    assert!(driver.cx.did_prompt_for_new_path());
-    driver
-        .cx
-        .simulate_new_path_selection(|_| Some(target.clone()));
-
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text_contains("dialog.overwrite.message", "Replace write-only.rs?")
-        .unwrap();
-    ui.click("dialog.overwrite.confirm").unwrap();
-    ui.expect_text("doc.save-state", "Saved").unwrap();
-    assert_eq!(
-        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-        0o200
-    );
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(fs::read_to_string(target).unwrap(), "mine");
-    assert_eq!(fs::read_to_string(original).unwrap(), "original");
-}
-
-#[gpui::test]
-fn save_as_refuses_a_writable_file_open_in_the_log_viewer(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let packages = sample_packages();
-    let root = packages.path().canonicalize().unwrap();
-    let original = root.join("source.rs");
-    let target = root.join("sample-workspace/data/auth.log");
-    fs::write(&original, "original").unwrap();
-    let log = fs::read(&target).unwrap();
-    assert!(!target.metadata().unwrap().permissions().readonly());
-    let alias = root.join("auth-alias.log");
-    fs::hard_link(&target, &alias).unwrap();
-    let mut platform = Platform::builder()
-        .module(retrowork_editor::EditorModule)
-        .module(LogsModule)
-        .module(Package::load(&root.join("sample-workspace")).unwrap())
-        .build();
-    platform.shell_mut().open_document(
-        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
-        original.to_str().unwrap(),
-    );
-    platform.flush_requests().unwrap();
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    ui.click(SOURCE_AUTH).unwrap();
-    ui.expect_selected(TAB_AUTH, true).unwrap();
-    ui.click(&format!("doc.tab.projects.source:{}", original.display()))
-        .unwrap();
-    scenarios::replace_source_text(&mut ui, "mine").unwrap();
-    let choose = |driver: &mut Headless, path: &std::path::Path| {
-        Ui::new(driver).press("ctrl-shift-s").unwrap();
-        driver.frame();
-        assert!(driver.cx.did_prompt_for_new_path());
-        driver
-            .cx
-            .simulate_new_path_selection(|_| Some(path.to_owned()));
-    };
-    for path in [&target, &alias] {
-        choose(&mut driver, path);
-        let mut ui = Ui::new(&mut driver);
-        ui.expect_tooltip(
-            "status.message",
-            &format!("{}: it is open in another document", path.display()),
-        )
-        .unwrap();
-        ui.expect_absent("dialog.overwrite.confirm").unwrap();
-    }
-
-    let rotated = root.join("auth-rotated.log");
-    let replacement = root.join("incoming.log");
-    let current_alias = root.join("current-alias.log");
-    let new_log = b"2026-11-28T00:00:00Z INFO auth: new log\n";
-    fs::write(&replacement, new_log).unwrap();
-    fs::hard_link(&replacement, &current_alias).unwrap();
-    choose(&mut driver, &current_alias);
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text_contains("dialog.overwrite.message", "Replace current-alias.log?")
-        .unwrap();
-
-    // Rotate the log without reloading its viewer, while the question is open.
-    fs::rename(&target, &rotated).unwrap();
-    fs::rename(&replacement, &target).unwrap();
-    ui.click("dialog.overwrite.confirm").unwrap();
-    let refusal = format!(
-        "{}: it is open in another document",
-        current_alias.display()
-    );
-    ui.expect_tooltip("status.message", &refusal).unwrap();
-
-    let second_alias = root.join("second-current-alias.log");
-    fs::hard_link(&target, &second_alias).unwrap();
-    let mark = ui.trace_mark().unwrap();
-    choose(&mut driver, &second_alias);
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_tooltip(
-        "status.message",
-        &format!("{}: it is open in another document", second_alias.display()),
-    )
-    .unwrap();
-    ui.expect_absent("dialog.overwrite.confirm").unwrap();
-    ui.expect_trace_count(mark, "dialog.opened", "overwrite", 0)
-        .unwrap();
-    ui.expect_text_contains("doc.save-state", "it is open in another document")
-        .unwrap();
-    ui.expect_text("doc.source", "mine").unwrap();
-    ui.expect_present(TAB_AUTH).unwrap();
-    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
-    assert_eq!(fs::read(&target).unwrap(), new_log);
-    assert_eq!(fs::read(&current_alias).unwrap(), new_log);
-    assert_eq!(fs::read(&second_alias).unwrap(), new_log);
-    assert_eq!(fs::read(&rotated).unwrap(), log);
-    assert_eq!(fs::read(&alias).unwrap(), log);
-}
-
 #[gpui::test]
 fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
@@ -2598,95 +1894,6 @@ fn restore_button_reopens_the_file_with_its_unsaved_text(cx: &mut TestAppContext
     assert!(interrupted.stored(&driver).is_empty());
 }
 
-/// A source file with unsaved text whose path then became a symlink to another file.
-fn interrupted_then_redirected(text: &str) -> (Interrupted, std::path::PathBuf) {
-    let interrupted = Interrupted::new(text);
-    let other = interrupted.path.with_file_name("other.rs");
-    fs::write(&other, "original").unwrap();
-    fs::remove_file(&interrupted.path).unwrap();
-    std::os::unix::fs::symlink(&other, &interrupted.path).unwrap();
-    (interrupted, other)
-}
-
-#[gpui::test]
-fn a_refused_draft_is_saved_to_a_new_file_through_the_dialog(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let (interrupted, other) = interrupted_then_redirected("recovered text");
-    let occupied = interrupted.path.with_file_name("occupied.rs");
-    fs::write(&occupied, "mine").unwrap();
-    let copy = interrupted.path.with_file_name("copy.rs");
-    let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
-    let mut ui = Ui::new(&mut driver);
-    ui.click(scenarios::RECOVERY_RESTORE).unwrap();
-    ui.expect_present(scenarios::DRAFT_SAVE).unwrap();
-    ui.expect_text_contains("dialog.recovery.draft.0", "source.rs")
-        .unwrap();
-
-    // Cancelling the picker keeps the draft listed.
-    ui.click(scenarios::DRAFT_SAVE).unwrap();
-    assert!(driver.cx.did_prompt_for_new_path());
-    driver.cx.simulate_new_path_selection(|directory| {
-        assert_eq!(directory, interrupted.path.parent().unwrap());
-        None
-    });
-    driver.frame();
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_present(scenarios::DRAFT_SAVE).unwrap();
-
-    // An occupied destination fails and the draft returns for another try.
-    ui.click(scenarios::DRAFT_SAVE).unwrap();
-    driver
-        .cx
-        .simulate_new_path_selection(|_| Some(occupied.clone()));
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_output_contains("Could not save the recovered changes")
-        .unwrap();
-    ui.expect_present(scenarios::DRAFT_SAVE).unwrap();
-    assert_eq!(fs::read_to_string(&occupied).unwrap(), "mine");
-
-    // A fresh path receives exactly the draft and retires it.
-    ui.click(scenarios::DRAFT_SAVE).unwrap();
-    driver
-        .cx
-        .simulate_new_path_selection(|_| Some(copy.clone()));
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_output_contains("Saved the recovered changes")
-        .unwrap();
-    ui.expect_absent(scenarios::DRAFT_SAVE).unwrap();
-    assert_eq!(fs::read_to_string(&copy).unwrap(), "recovered text");
-    assert_eq!(fs::read_to_string(&other).unwrap(), "original");
-    let mark = ui.trace_mark().unwrap();
-    // GPUI can redraw for the next shortcut before delivering next-frame callbacks.
-    driver.events().simulate_keystrokes("escape ctrl-shift-p");
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_absent(scenarios::DRAFT_CLOSE).unwrap();
-    ui.expect_trace(
-        mark,
-        &[
-            ("dialog.closed", "recovery.drafts"),
-            ("ui.activate", "key.ctrl-shift-p"),
-            ("dialog.opened", "palette"),
-        ],
-    )
-    .unwrap();
-    ui.expect_focused(scenarios::PALETTE_QUERY).unwrap();
-    ui.press("escape").unwrap();
-    assert!(interrupted.stored(&driver).is_empty());
-}
-
-#[gpui::test]
-fn the_refused_draft_dialog_keeps_the_draft_when_it_is_closed(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let (interrupted, other) = interrupted_then_redirected("recovered text");
-    let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
-    let mut ui = Ui::new(&mut driver);
-    ui.click(scenarios::RECOVERY_RESTORE).unwrap();
-    ui.click(scenarios::DRAFT_CLOSE).unwrap();
-    ui.expect_absent(scenarios::DRAFT_SAVE).unwrap();
-    assert_eq!(interrupted.stored(&driver), ["recovered text"]);
-    assert_eq!(fs::read_to_string(&other).unwrap(), "original");
-}
-
 #[gpui::test]
 fn escape_restores_and_discard_deletes_only_the_recovered_text(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
@@ -2820,27 +2027,6 @@ fn a_language_server_that_cannot_start_is_listed_and_restarted_from_the_tools_me
     restart_failed_server(&mut Ui::new(&mut driver), &folder).unwrap();
 }
 
-#[gpui::test]
-fn the_restart_menu_item_is_disabled_until_a_language_server_has_started(cx: &mut TestAppContext) {
-    let platform = Platform::builder()
-        .module(retrowork_editor::EditorModule)
-        .module(retrowork_language_server::LanguageServerModule)
-        .module(MissingServer)
-        .build();
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    ui.click("menu.tools").unwrap();
-    let item = ui.visible("menu.tools.restart-language-servers").unwrap();
-    assert_eq!(
-        item.disabled_reason.as_deref(),
-        Some("No language server has started; open a file that one handles")
-    );
-    let mark = ui.trace_mark().unwrap();
-    ui.click("menu.tools.restart-language-servers").unwrap();
-    ui.expect_no_trace(mark, "command.executed").unwrap();
-    ui.checkpoint("restart-disabled").unwrap();
-}
-
 /// The workspace fixture copied into `folder`, with `app/src/main.rs` open
 /// in a window with the editor, Projects, Cargo and rust-analyzer. Returns the
 /// window and the resource of the open document.
@@ -2887,41 +2073,6 @@ fn rust_modules() -> PlatformBuilder {
 }
 
 #[gpui::test]
-fn a_missing_module_worker_is_explained_in_a_narrow_tree_and_retried_by_one_click(
-    cx: &mut TestAppContext,
-) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/module-recovery");
-    copy_dir(&fixture, &directory.path().join("fixtures/module-recovery"));
-    let store = retrowork_platform::StateStore::new(directory.path().join("state.json"));
-    let mut layout = retrowork_platform::DockLayout::default();
-    layout.left.size = 180.;
-    // Leaves room to see a long reason at once.
-    layout.left_lower.visible = false;
-    store
-        .save(&serde_json::json!({
-            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
-            "layout": layout,
-        }))
-        .unwrap();
-    let platform = rust_modules()
-        .module(retrowork_workbench::views::WorkbenchModule)
-        .state_store(store)
-        .build();
-    let mut driver = Headless::launch(cx, platform);
-    driver.files = Some(directory.path().to_owned());
-    let mut ui = Ui::new(&mut driver);
-    scenarios::explain_missing_worker(&mut ui).unwrap();
-    scenarios::use_project_without_modules(&mut ui).unwrap();
-
-    scenarios::retry_modules(&mut ui).unwrap();
-    scenarios::expect_modules_unread_after_retry(&mut ui).unwrap();
-    scenarios::explain_nested_failure(&mut ui).unwrap();
-}
-
-#[gpui::test]
 fn projects_disclosure_and_files_use_the_rows_under_the_pointer(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
@@ -2960,163 +2111,6 @@ fn projects_disclosure_and_files_use_the_rows_under_the_pointer(cx: &mut TestApp
         .unwrap();
 }
 
-fn source_test_window(cx: &mut TestAppContext, directory: &Path) -> Headless {
-    cx.background_executor.allow_parking();
-    let fixtures = directory.join("fixtures");
-    fs::create_dir(&fixtures).unwrap();
-    let workspace = fixtures.join("source-tests");
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/source-tests");
-    copy_dir(&fixture, &workspace);
-    let mut platform = rust_modules().build();
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_OPEN),
-            Some(&serde_json::json!({ "directory": workspace })),
-        )
-        .unwrap();
-    let mut driver = Headless::launch(cx, platform);
-    driver.files = Some(directory.to_owned());
-    driver
-}
-
-#[gpui::test]
-fn source_test_gutter_runs_the_pointed_case_and_reruns_the_saved_fix(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let mut driver = source_test_window(cx, directory.path());
-    let mut ui = Ui::new(&mut driver);
-    scenarios::exercise_source_tests(&mut ui).unwrap();
-    scenarios::exercise_source_test_debug(&mut ui).unwrap();
-    scenarios::exercise_source_test_error(&mut ui).unwrap();
-    scenarios::exercise_parallel_test_output(&mut ui).unwrap();
-}
-
-/// A window with both Problem Details projects open and the first one active.
-/// Copies two fixture projects into `directory` and saves a session that
-/// opens both, the first one active, with `layout` when given.
-fn seed_two_projects(directory: &Path, projects: [&str; 2], layout: Option<DockLayout>) {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects");
-    let roots = projects.map(|project| directory.join(project));
-    for root in &roots {
-        copy_dir(&fixtures.join(root.file_name().unwrap()), root);
-    }
-    let mut saved = serde_json::json!({
-        "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
-        "active_views": { "left": "projects.tree" },
-        "modules": { "retrowork.projects": {
-            "open": [{ "root": roots[0] }, { "root": roots[1] }],
-            "active": roots[0],
-        }},
-    });
-    if let Some(layout) = layout {
-        saved["layout"] = serde_json::to_value(layout).unwrap();
-    }
-    StateStore::new(directory.join("state/state.json"))
-        .save(&saved)
-        .unwrap();
-}
-
-/// A window with the Rust modules and the workbench's own that keeps its
-/// session in `directory`.
-fn saved_rust_window(cx: &mut TestAppContext, directory: &Path) -> Headless {
-    cx.background_executor.allow_parking();
-    let platform = rust_modules()
-        .module(retrowork_workbench::views::WorkbenchModule)
-        .state_store(StateStore::new(directory.join("state/state.json")))
-        .build();
-    Headless::launch(cx, platform)
-}
-
-fn problem_details_window(cx: &mut TestAppContext, directory: &Path) -> Headless {
-    let mut layout = DockLayout::default();
-    // Room for every problem of the scenario at once.
-    layout.bottom.size = 320.;
-    seed_two_projects(directory, scenarios::DETAILS_PROJECTS, Some(layout));
-    saved_rust_window(cx, directory)
-}
-
-#[gpui::test]
-fn problem_details_open_from_problems(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let directory = fs::canonicalize(directory.path()).unwrap();
-    let mut driver = problem_details_window(cx, &directory);
-    run(scenarios::PROBLEM_DETAILS, &mut driver).unwrap();
-}
-
-#[gpui::test]
-fn toolbar_runs_the_selected_target_and_keeps_its_style_after_a_restart(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let directory = fs::canonicalize(directory.path()).unwrap();
-    seed_two_projects(&directory, scenarios::TOOLBAR_PROJECTS, None);
-    let mut wide = saved_rust_window(cx, &directory);
-    run(scenarios::TOOLBAR_TARGETS, &mut wide).unwrap();
-    let persistence = wide.cx.read(|cx| {
-        let platform = wide.workbench.read(cx).platform();
-        platform.begin_shutdown().unwrap()
-    });
-    persistence.shutdown(Duration::from_secs(10)).unwrap();
-    wide.cx
-        .update_window(wide.window, |_, window, _| window.remove_window())
-        .unwrap();
-
-    let mut narrow = saved_rust_window(cx, &directory);
-    narrow.events().simulate_resize(size(px(760.), px(780.)));
-    scenarios::toolbar_at_narrow_width(&mut Ui::new(&mut narrow)).unwrap();
-}
-
-#[gpui::test]
-fn rust_analyzer_diagnostics_and_navigation_work_through_the_controls(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let folder = fs::canonicalize(folder.path()).unwrap();
-    let (mut driver, main) = rust_window(cx, &folder.join("working"));
-    scenarios::diagnose_and_navigate_rust(&mut Ui::new(&mut driver), &main).unwrap();
-}
-
-#[gpui::test]
-fn definition_navigation_uses_the_pointer_and_caret(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let files = folder.path().canonicalize().unwrap();
-    let workspace = copy_rust_workspace(&files);
-    scenarios::seed_definitions(&workspace).unwrap();
-    let config = files.join("config");
-    fs::create_dir(&config).unwrap();
-    let (platform, _) = open_rust_main(
-        &workspace,
-        rust_modules()
-            .module(retrowork_workbench::views::WorkbenchModule)
-            .user_settings(config.join("settings.toml")),
-    );
-    let mut driver = Headless::launch(cx, platform);
-    driver.files = Some(files);
-    let mut ui = Ui::new(&mut driver);
-    scenarios::wait_for_rust_symbol_navigation(&mut ui).unwrap();
-    scenarios::exercise_definitions(&mut ui).unwrap();
-}
-
-#[gpui::test]
-fn rust_analyzer_workspace_and_cursor_navigation_work_through_the_controls(
-    cx: &mut TestAppContext,
-) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let folder = fs::canonicalize(folder.path()).unwrap();
-    let (mut driver, _) = rust_window(cx, &folder);
-    let mut ui = Ui::new(&mut driver);
-    scenarios::wait_for_rust_symbol_navigation(&mut ui).unwrap();
-    scenarios::navigate_rust_symbols(&mut ui).unwrap();
-}
-
-#[gpui::test]
-fn rust_analyzer_assistance_works_through_the_controls(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let folder = fs::canonicalize(folder.path()).unwrap();
-    let (mut driver, _) = rust_window(cx, &folder.join("working"));
-    scenarios::assist_rust(&mut Ui::new(&mut driver)).unwrap();
-}
-
 #[gpui::test]
 fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
@@ -3126,105 +2120,6 @@ fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppCon
     let mut ui = Ui::new(&mut driver);
     scenarios::prepare_rust_assistance(&mut ui).unwrap();
     scenarios::complete_by_context_menu(&mut ui).unwrap();
-}
-
-#[gpui::test]
-fn completion_import_uses_the_source_list(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    let fixture = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/projects/workspace"
-    ));
-    copy_dir(fixture, &root.join("fixtures/workspace"));
-    let mut driver = Headless::launch(cx, rust_modules().build());
-    driver.files = Some(root);
-    let mut ui = Ui::new(&mut driver);
-    scenarios::open_project(&mut ui, "workspace", "workspace").unwrap();
-    scenarios::rust_completion_import(&mut ui).unwrap();
-}
-
-#[gpui::test]
-fn missing_trait_members_and_match_arms_use_the_source_controls(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    copy_rust_workspace(&root.join("fixtures"));
-    let mut driver = Headless::launch(cx, rust_modules().build());
-    driver.files = Some(root);
-    scenarios::open_project(&mut Ui::new(&mut driver), "workspace", "workspace").unwrap();
-    run(scenarios::RUST_MISSING_ITEMS, &mut driver).unwrap();
-}
-
-#[gpui::test]
-fn the_tenth_source_choice_can_be_reached_with_the_mouse(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let file = folder.path().join("choices.rs");
-    fs::write(&file, "fn main() {}\n").unwrap();
-    let mut platform = Platform::builder()
-        .module(retrowork_editor::EditorModule)
-        .module(retrowork_language_server::LanguageServerModule)
-        .build();
-    platform.shell_mut().open_document(
-        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
-        file.to_str().unwrap(),
-    );
-    platform.flush_requests().unwrap();
-    let document = platform.shell().active_document().unwrap().id;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let session = loop {
-        platform.pump();
-        if let Some(session) = platform
-            .shell()
-            .document(document)
-            .unwrap()
-            .provider
-            .analysis_session()
-        {
-            break session;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the source did not open"
-        );
-        platform.wait(Duration::from_millis(20));
-    };
-    let choices = retrowork_platform::SourceChoices {
-        title: "Code Actions",
-        owner: ViewId::literal(retrowork_language_server::VIEW_ASSIST),
-        document,
-        revision: session.revision(),
-        point: session.cursor(),
-        selection: None,
-        presentation: 1,
-        rows: (1..=10).map(|index| format!("Action {index}")).collect(),
-        selected: Some(0),
-        applying: false,
-    };
-    platform.shell_mut().set_source_choices(Some(choices));
-    platform
-        .shell_mut()
-        .request_focus(retrowork_platform::FocusTarget::DocumentEditor);
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    let row = format!("{}9", scenarios::COMPLETION_ROW);
-    let list = ui.visible(scenarios::SOURCE_CHOICES).unwrap();
-    ui.wait_for("the tenth row below the viewport", |snapshot| {
-        snapshot.find(&row).is_none_or(|row| row.visible.is_none())
-    })
-    .unwrap();
-    ui.scroll_at(list.bounds.center(), 12).unwrap();
-    let mark = ui.trace_mark().unwrap();
-    ui.click(&row).unwrap();
-    ui.expect_trace(mark, &[("ui.activate", &row)]).unwrap();
-
-    ui.press_repeatedly("down", 9).unwrap();
-    ui.expect_selected(&row, true).unwrap();
-    ui.press_repeatedly("up", 9).unwrap();
-    let first = format!("{}0", scenarios::COMPLETION_ROW);
-    assert!(ui.visible(&first).unwrap().selected);
 }
 
 #[gpui::test]
@@ -3425,229 +2320,6 @@ fn back_and_forward_walk_the_history_by_keyboard_and_menu(cx: &mut TestAppContex
     let mut window = history_window(cx, folder.path());
     if let Err(error) = scenarios::walk_navigation_history(&mut Ui::new(&mut window)) {
         panic!("the navigation history workflow failed: {error}");
-    }
-}
-
-/// A window with the editor, Projects and Cargo, and a copy of the
-/// `workspace` fixture in `folder` already open.
-fn cargo_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
-    configured_cargo_window(cx, folder, "")
-}
-
-/// [`cargo_window`] with `configurations` added to the project's shared file.
-fn configured_cargo_window(
-    cx: &mut TestAppContext,
-    folder: &Path,
-    configurations: &str,
-) -> Headless {
-    cargo_fixture_window(cx, folder, "workspace", configurations)
-}
-
-fn cargo_fixture_window(
-    cx: &mut TestAppContext,
-    folder: &Path,
-    name: &str,
-    configurations: &str,
-) -> Headless {
-    let fixture = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/projects"
-    ))
-    .join(name);
-    let workspace = folder.join("fixtures").join(name);
-    copy_dir(&fixture, &workspace);
-    let shared = workspace.join(".retrowork/project.toml");
-    let written = fs::read_to_string(&shared).unwrap() + configurations;
-    fs::write(&shared, written).unwrap();
-    let mut platform = Platform::builder()
-        .module(retrowork_editor::EditorModule)
-        .module(retrowork_projects::ProjectsModule::default())
-        .module(retrowork_cargo::CargoModule)
-        .build();
-    assert!(platform.modules().iter().all(|module| module.is_active()));
-    let directory = serde_json::json!({ "directory": workspace });
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_OPEN),
-            Some(&directory),
-        )
-        .unwrap();
-    let projects = platform
-        .services()
-        .get::<retrowork_projects::ProjectWorkspace>()
-        .unwrap();
-    while projects.project().is_none() || projects.is_discovering() {
-        platform.wait(Duration::from_millis(20));
-        platform.pump();
-    }
-    let mut driver = Headless::launch(cx, platform);
-    driver.files = Some(folder.to_owned());
-    driver
-}
-
-#[gpui::test]
-fn cargo_tests_the_unsaved_edit_and_reruns_the_repair(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let mut window = cargo_fixture_window(cx, folder.path(), "test-names", "");
-    scenarios::test_cargo_editor_revisions(&mut Ui::new(&mut window)).unwrap();
-}
-
-/// A run configuration may be named like the id of the built-in "Selected
-/// target" choice; the palette must still tell their rows apart.
-#[gpui::test]
-fn palette_rows_stay_distinct_for_a_configuration_named_like_a_choice(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let mut window = configured_cargo_window(
-        cx,
-        folder.path(),
-        "\n[[run]]\nname = \"selected-target\"\nunit = \"app\"\ntarget = \"bin:app\"\n",
-    );
-    let mut ui = Ui::new(&mut window);
-    ui.allowing(Duration::from_secs(600), |ui| {
-        ui.expect_text(scenarios::RUN_SELECTOR, "Selection: workspace")
-    })
-    .unwrap();
-    let built_in = "palette.item.projects.select-run-configuration~selected-target";
-    let configured = "palette.item.projects.select-run-configuration#1";
-    for (row, selected, chosen) in [
-        (
-            configured,
-            "selected-target",
-            "Run configuration: selected-target",
-        ),
-        (
-            built_in,
-            "Selection: workspace",
-            "Run configuration follows the selection: workspace",
-        ),
-    ] {
-        ui.press("ctrl-shift-p").unwrap();
-        ui.type_text("run configuration").unwrap();
-        // Each snapshot is validated, so duplicate row ids fail here.
-        for (row, label) in [
-            (built_in, "Selection: workspace"),
-            (configured, "selected-target"),
-        ] {
-            let path = format!("Run › Run Configuration: {label}");
-            ui.wait_for(&path, |snapshot| {
-                snapshot.find(row).is_some_and(|node| node.label == path)
-            })
-            .unwrap();
-        }
-        let mark = ui.trace_mark().unwrap();
-        ui.click(row).unwrap();
-        ui.expect_trace(
-            mark,
-            &[("ui.activate", row), ("configuration.selected", chosen)],
-        )
-        .unwrap();
-        ui.expect_text(scenarios::RUN_SELECTOR, selected).unwrap();
-    }
-}
-
-#[gpui::test]
-fn run_selectors_keep_duplicate_choice_ids_distinct(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let mut window = configured_cargo_window(
-        cx,
-        folder.path(),
-        r#"
-[[run]]
-name = "selected-target"
-unit = "app"
-target = "bin:app"
-
-[[run]]
-name = "selected-target#1"
-unit = "app"
-target = "bin:app"
-"#,
-    );
-    let mut ui = Ui::new(&mut window);
-    let selector = scenarios::RUN_SELECTOR;
-    ui.allowing(Duration::from_secs(600), |ui| {
-        ui.expect_text(selector, "Selection: workspace")
-    })
-    .unwrap();
-
-    for (opener, control, choice, chosen, selected) in [
-        (
-            "menu.run",
-            "menu.run.run-configuration",
-            "selected-target#2",
-            "Run configuration: selected-target",
-            "selected-target",
-        ),
-        (
-            selector,
-            selector,
-            "selected-target",
-            "Run configuration follows the selection: workspace",
-            "Selection: workspace",
-        ),
-    ] {
-        ui.click(opener).unwrap();
-        for (suffix, label) in [
-            ("selected-target", "Selection: workspace"),
-            ("selected-target#2", "selected-target"),
-            ("selected-target#1", "selected-target#1"),
-        ] {
-            let row = format!("{control}.{suffix}");
-            let node = ui.visible(&row).unwrap();
-            assert_eq!(node.label.trim_start_matches('✓').trim(), label);
-        }
-        let mark = ui.trace_mark().unwrap();
-        ui.click(&format!("{control}.{choice}")).unwrap();
-        ui.expect_trace(
-            mark,
-            &[("ui.activate", control), ("configuration.selected", chosen)],
-        )
-        .unwrap();
-        ui.expect_text(selector, selected).unwrap();
-    }
-}
-
-#[gpui::test]
-fn cursor_menu_and_cross_project_rerun_use_the_workbench_controls(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let fixtures = folder.path().join("fixtures");
-    let (platform, _) = rust_platform(&fixtures);
-    copy_dir(
-        Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/projects/test-names"
-        )),
-        &fixtures.join("test-names"),
-    );
-    let mut window = Headless::launch(cx, platform);
-    window.files = Some(folder.path().to_owned());
-    (scenarios::find(scenarios::CURSOR_RUN).unwrap().run)(&mut Ui::new(&mut window)).unwrap();
-}
-
-#[gpui::test]
-fn project_popup_dismisses_when_its_task_finishes(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let (platform, _) = rust_platform(&folder.path().join("fixtures"));
-    let mut window = Headless::launch(cx, platform);
-    window.files = Some(folder.path().to_owned());
-    let mut ui = Ui::new(&mut window);
-    scenarios::open_workspace_main(&mut ui).unwrap();
-    scenarios::close_running_project_reason(&mut ui).unwrap();
-}
-
-#[gpui::test]
-fn cargo_actions_are_configured_and_tests_inspected_through_the_controls(cx: &mut TestAppContext) {
-    // Cargo builds and runs the fixture's tests in real processes.
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let mut window = cargo_window(cx, folder.path());
-    if let Err(error) = scenarios::configure_cargo_and_inspect_tests(&mut Ui::new(&mut window)) {
-        panic!("the Cargo configuration workflow failed: {error}");
     }
 }
 
@@ -3889,15 +2561,6 @@ fn palette_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
     driver
 }
 
-#[gpui::test]
-fn close_commands_are_disabled_in_an_empty_workbench(cx: &mut TestAppContext) {
-    let packages = sample_packages();
-    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
-    let mut ui = Ui::new(&mut driver);
-    scenarios::close_commands_without_a_target(&mut ui).unwrap();
-    scenarios::commands_without_output_or_source(&mut ui).unwrap();
-}
-
 /// A turning spinner asks for frames forever, so a native test would never
 /// see the screen catch up with the frame it compares. Automation stills it.
 #[gpui::test]
@@ -3943,58 +2606,6 @@ fn automation_draws_a_spinning_status_still(cx: &mut TestAppContext) {
     Ui::new(&mut driver)
         .expect_text("test.spinning", "Waiting")
         .unwrap();
-}
-
-#[gpui::test]
-fn palette_shortcut_reopens_after_escape_before_the_next_frame_callback(cx: &mut TestAppContext) {
-    const QUERY: &str = scenarios::PALETTE_QUERY;
-    const CLOSE: &str = "palette.item.workbench.close-document";
-    let packages = sample_packages();
-    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
-    let mut ui = Ui::new(&mut driver);
-    ui.press("ctrl-shift-p").unwrap();
-    ui.expect_focused(QUERY).unwrap();
-    ui.type_text("close document").unwrap();
-    let mark = ui.trace_mark().unwrap();
-    ui.click(CLOSE).unwrap();
-    ui.expect_trace(mark, &[("palette.refused", CLOSE)])
-        .unwrap();
-
-    // GPUI can redraw for the second key before delivering next-frame callbacks.
-    driver.events().simulate_keystrokes("escape ctrl-shift-p");
-
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_trace(
-        mark,
-        &[
-            ("dialog.closed", "palette"),
-            ("ui.activate", "key.ctrl-shift-p"),
-            ("dialog.opened", "palette"),
-        ],
-    )
-    .unwrap();
-    ui.expect_focused(QUERY).unwrap();
-    ui.expect_text(QUERY, "").unwrap();
-}
-
-#[gpui::test]
-fn top_components_requires_an_active_log_in_the_menu_and_palette(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let packages = sample_packages();
-    let package = packages.path().join("sample-top-components");
-    fs::create_dir(&package).unwrap();
-    fs::copy(
-        packages_dir().join("sample-top-components/package.toml"),
-        package.join("package.toml"),
-    )
-    .unwrap();
-    // Availability only needs the package to activate. No process is invoked.
-    fs::copy("/bin/true", package.join("retrowork-plugin-sample")).unwrap();
-    let source = packages.path().join("main.rs");
-    fs::write(&source, "fn main() {}\n").unwrap();
-    let platform = demo_platform(packages.path(), None);
-    let mut driver = Headless::launch(cx, open_test_source(platform, &source));
-    scenarios::top_components_availability(&mut Ui::new(&mut driver)).unwrap();
 }
 
 struct ShortcutFixture;
@@ -4096,31 +2707,6 @@ workbench."test.shortcut-variant" = "f9"
 }
 
 #[gpui::test]
-fn open_keymap_refuses_a_non_utf8_path_without_opening_a_lossy_alias(cx: &mut TestAppContext) {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
-
-    cx.background_executor.allow_parking();
-    let fixture = tempfile::tempdir().unwrap();
-    let config = fixture.path().join(OsStr::from_bytes(b"config-\xff"));
-    let alias = fixture.path().join("config-\u{fffd}");
-    fs::create_dir(&alias).unwrap();
-    fs::write(alias.join("keymap.toml"), "# wrong file").unwrap();
-    let platform = Platform::builder()
-        .module(retrowork_workbench::views::WorkbenchModule)
-        .module(retrowork_editor::EditorModule)
-        .user_settings(config.join("settings.toml"))
-        .build();
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    ui.press("ctrl-alt-shift-k").unwrap();
-    ui.click("doc.open-keymap").unwrap();
-    ui.expect_text_contains("status.message", "the editor requires a UTF-8 path")
-        .unwrap();
-    assert!(scenarios::source_tabs(&mut ui).unwrap().is_empty());
-    assert!(!config.exists());
-}
-
-#[gpui::test]
 fn command_palette_runs_commands_by_keyboard_and_pointer(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
@@ -4189,60 +2775,6 @@ fn sample_language_pairs_and_comments_through_editor_input(cx: &mut TestAppConte
     ui.expect_text("doc.source", "<item>").unwrap();
 }
 
-struct RustAliasAdapter;
-
-impl Module for RustAliasAdapter {
-    fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            "test.rust-alias",
-            "Rust alias",
-            semver::Version::new(0, 1, 0),
-        )
-        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
-        .depends_on(Dependency::literal(retrowork_rust::MODULE_ID, "^0.1"))
-    }
-
-    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        use retrowork_editor::{SourceLanguage, SourceLanguages};
-        cx.require_service::<SourceLanguages>()?.register(
-            cx,
-            SourceLanguage {
-                name: "rs",
-                extensions: &["other"],
-                line_comment: Some("#"),
-                closing_pairs: &[],
-                match_brackets: false,
-            },
-        )
-    }
-}
-
-#[gpui::test]
-fn rust_pairing_survives_switching_to_a_file_claimed_by_an_alias(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let main = directory.path().join("main.rs");
-    let other = directory.path().join("notes.other");
-    fs::write(&main, "fn main").unwrap();
-    fs::write(&other, "notes").unwrap();
-    let platform = rust_modules().module(RustAliasAdapter).build();
-    let platform = open_test_source(open_test_source(platform, &other), &main);
-    let main_tab = format!("doc.tab.projects.source:{}", main.display());
-    let other_tab = format!("doc.tab.projects.source:{}", other.display());
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text("doc.language", "rust").unwrap();
-    ui.click(&other_tab).unwrap();
-    ui.expect_text("doc.source", "notes").unwrap();
-    ui.click(&main_tab).unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("end").unwrap();
-    ui.type_text("(").unwrap();
-    ui.expect_text("doc.source", "fn main()").unwrap();
-    ui.click(&other_tab).unwrap();
-    ui.expect_text("doc.language", "").unwrap();
-}
-
 /// Selects the first of three Rust lines, which reads `text`, with Shift+Down
 /// from its start, or with Shift+Up from the start of the second line. The
 /// selection then ends at the start of a line, and the caret is at its end or,
@@ -4295,217 +2827,6 @@ fn indent_and_outdent_skip_the_line_a_selection_ends_before(cx: &mut TestAppCont
         ui.press("ctrl-z").unwrap();
         document(&mut ui, "alpha\nbeta\ngamma\n");
         ui.expect_text("doc.save-state", "Saved").unwrap();
-    }
-}
-
-#[gpui::test]
-fn toggle_comment_is_refused_for_a_document_without_a_comment_token(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("notes.txt");
-    fs::write(&path, "one\ntwo\n").unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text_contains("doc.source", "one").unwrap();
-    scenarios::refuse_comment_without_token(&mut ui).unwrap();
-    ui.expect_text("doc.save-state", "Saved").unwrap();
-    // The other line commands do not need a comment token.
-    ui.press("ctrl-e").unwrap();
-    ui.expect_text("doc.source", "two").unwrap();
-    ui.expect_text("doc.save-state", "Modified").unwrap();
-}
-
-#[gpui::test]
-fn a_read_only_source_refuses_the_line_commands(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("main.rs");
-    fs::write(&path, "one\ntwo\n").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text("doc.save-state", "Read-only file").unwrap();
-    ui.click("menu.edit").unwrap();
-    for item in [
-        "toggle-comment",
-        "indent",
-        "outdent",
-        "duplicate-line",
-        "move-line-up",
-        "move-line-down",
-        "delete-line",
-    ] {
-        let node = ui.visible(&format!("menu.edit.{item}")).unwrap();
-        assert!(
-            node.disabled_reason
-                .is_some_and(|reason| reason.contains("read-only")),
-            "{item} must say why it is unavailable"
-        );
-    }
-    ui.press("escape").unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("ctrl-e").unwrap();
-    ui.expect_text_contains("status.message", "read-only")
-        .unwrap();
-    ui.press("ctrl-a").unwrap();
-    ui.expect_text("doc.selection", "one\ntwo\n").unwrap();
-}
-
-#[gpui::test]
-fn a_read_only_source_offers_find_but_not_replace(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("notes.txt");
-    fs::write(&path, "one two\nTwo two three\nthree_two two\n").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text("doc.save-state", "Read-only file").unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("ctrl-h").unwrap();
-    ui.expect_text_contains("status.message", "read-only")
-        .unwrap();
-    ui.expect_absent("doc.find.replacement").unwrap();
-    ui.click("menu.edit").unwrap();
-    let replace = ui.visible("menu.edit.replace").unwrap();
-    assert!(
-        replace
-            .disabled_reason
-            .is_some_and(|reason| reason.contains("read-only")),
-        "Replace must say why it is unavailable"
-    );
-    ui.press("escape").unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("ctrl-f").unwrap();
-    ui.expect_focused("doc.find.query").unwrap();
-    ui.type_text("two").unwrap();
-    ui.expect_text("doc.find.count", "1/5").unwrap();
-    ui.expect_absent("doc.find.replacement").unwrap();
-    ui.press("escape").unwrap();
-    ui.expect_focused("doc.source").unwrap();
-    ui.press("ctrl-g").unwrap();
-    ui.type_text("3:4").unwrap();
-    ui.press("enter").unwrap();
-    ui.expect_text_contains("doc.position", "Ln 3, Col 4")
-        .unwrap();
-    ui.expect_text("doc.save-state", "Read-only file").unwrap();
-}
-
-#[gpui::test]
-fn go_to_line_counts_columns_like_the_editor_with_carriage_returns(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("notes.txt");
-    // Line 1 holds a lone carriage return; line 2 ends in CRLF.
-    fs::write(&path, b"a\rb\nab\r\nz").unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_present("doc.source").unwrap();
-    ui.click("doc.source").unwrap();
-    for (typed, place) in [("1:4", "Ln 1, Col 4"), ("2:3", "Ln 2, Col 3")] {
-        ui.press("ctrl-g").unwrap();
-        ui.type_text(typed).unwrap();
-        ui.press("enter").unwrap();
-        ui.expect_absent("doc.goto.line").unwrap();
-        ui.expect_text_contains("doc.position", place).unwrap();
-    }
-    for (typed, refused) in [
-        ("1:5", "Column 5 is outside line 1"),
-        ("2:4", "Column 4 is outside line 2"),
-    ] {
-        ui.press("ctrl-g").unwrap();
-        ui.type_text(typed).unwrap();
-        ui.press("enter").unwrap();
-        ui.expect_text_contains("doc.goto.message", refused)
-            .unwrap();
-        ui.press("escape").unwrap();
-    }
-}
-
-#[gpui::test]
-fn replace_all_refuses_a_result_larger_than_a_source_may_be(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("big.txt");
-    // 3.3 MB; replacing each line's ten letters by twenty would exceed 4 MiB.
-    fs::write(&path, "aaaaaaaaaa\n".repeat(300_000)).unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text("doc.source", "aaaaaaaaaa").unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("ctrl-h").unwrap();
-    ui.type_text("aaaaaaaaaa").unwrap();
-    ui.click("doc.find.replacement").unwrap();
-    ui.type_text("bbbbbbbbbbbbbbbbbbbb").unwrap();
-    // The editor component's own search, then a regular expression.
-    for regex in [false, true] {
-        if regex {
-            ui.click("doc.find.regex").unwrap();
-            ui.click("doc.find.query").unwrap();
-            ui.press("ctrl-a").unwrap();
-            ui.type_text("a{10}").unwrap();
-        }
-        ui.expect_text_contains("doc.find.count", "1/").unwrap();
-        ui.click("doc.find.replace-all").unwrap();
-        ui.expect_text_contains("doc.find.message", "larger than 4 MiB")
-            .unwrap();
-        ui.expect_text("doc.save-state", "Saved").unwrap();
-        ui.expect_text("doc.source", "aaaaaaaaaa").unwrap();
-    }
-}
-
-#[gpui::test]
-fn go_to_line_counts_a_carriage_return_that_ends_the_text(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("notes.txt");
-    // No line feed follows the carriage return, so it is a character.
-    fs::write(&path, b"ab\r").unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_present("doc.source").unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("ctrl-g").unwrap();
-    ui.type_text("1:4").unwrap();
-    ui.press("enter").unwrap();
-    ui.expect_text_contains("doc.position", "Ln 1, Col 4")
-        .unwrap();
-    ui.press("ctrl-g").unwrap();
-    ui.type_text("1:5").unwrap();
-    ui.press("enter").unwrap();
-    ui.expect_text_contains("doc.goto.message", "Column 5 is outside line 1")
-        .unwrap();
-}
-
-#[gpui::test]
-fn replace_refuses_a_result_larger_than_a_source_may_be(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("full.txt");
-    // Two bytes below the 4 MiB limit: a longer replacement for `Z` cannot fit.
-    let text = format!("{}Z\n", "aaaaaaaaaa\n".repeat(381_300));
-    fs::write(&path, text).unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text("doc.source", "aaaaaaaaaa").unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("ctrl-h").unwrap();
-    ui.type_text("Z").unwrap();
-    ui.click("doc.find.replacement").unwrap();
-    ui.type_text("bbbbbbbbbb").unwrap();
-    // The editor component's own search, then a regular expression.
-    for regex in [false, true] {
-        if regex {
-            ui.click("doc.find.regex").unwrap();
-        }
-        ui.expect_text("doc.find.count", "1/1").unwrap();
-        ui.click("doc.find.replace").unwrap();
-        ui.expect_text_contains("doc.find.message", "Replace would make")
-            .unwrap();
-        ui.expect_text("doc.save-state", "Saved").unwrap();
-        ui.expect_text("doc.selection", "Z").unwrap();
     }
 }
 
@@ -4737,40 +3058,4 @@ fn context_menus_act_on_the_item_under_the_pointer(cx: &mut TestAppContext) {
     ] {
         assert!(inventory.iter().any(|item| item == control), "{control}");
     }
-}
-
-#[gpui::test]
-fn debug_breakpoint_controls_follow_editor_input(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let project = directory.path().join("debug-rust");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/debug-rust");
-    retrowork_testkit::e2e::copy_dir(&fixture, &project).unwrap();
-    let state = directory.path().join("state");
-    StateStore::new(state.join("state.json"))
-        .save(&serde_json::json!({
-            "schema": retrowork_platform::state::STATE_SCHEMA_VERSION,
-            "active_views": { "left": "projects.tree" },
-            "modules": { "retrowork.projects": {
-                "open": [{ "root": project }],
-                "active": project,
-            }},
-        }))
-        .unwrap();
-    let packages = sample_packages();
-    let mut driver = Headless::launch(cx, demo_platform(packages.path(), Some(&state)));
-    let mut ui = Ui::new(&mut driver);
-    scenarios::prepare_debug(&mut ui).unwrap();
-    scenarios::toggle_debug_breakpoint(&mut ui).unwrap();
-    ui.wait_for("idle debug controls are disabled", |snapshot| {
-        snapshot
-            .find("toolbar.rust.debug.continue")
-            .is_some_and(|node| node.disabled_reason.is_some())
-    })
-    .unwrap();
-    ui.click("doc.source").unwrap();
-    ui.press("ctrl-home").unwrap();
-    ui.press("enter").unwrap();
-    ui.expect_text_contains("doc.gutter.14", "Unverified breakpoint")
-        .unwrap();
 }

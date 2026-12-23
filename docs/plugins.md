@@ -319,7 +319,7 @@ trusted code: these contracts cannot detect an interactive element a plugin
 never declares.
 
 `apps/demo/src/custom_view.rs` demonstrates a counter driven by pointer,
-Enter and Space, with actual input tests and frame-matched screenshots. GPUI's focused
+Enter and Space, with headless input tests. GPUI's focused
 `on_click` controls already handle Enter/Space releases; do not add a second
 increment in a key-down listener.
 

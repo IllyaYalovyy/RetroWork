@@ -31,26 +31,18 @@ native workbench views still need to be compiled into the application.
 | Search and Git | Find text in open projects, including open editor revisions. Review, stage, discard, commit or amend changes, switch branches, fetch, fast-forward pull and push. Resolve conflicts in the editor and use Git to continue or abort an in-progress merge or rebase. |
 | Restore and recover | Restore projects, source tabs and saved breakpoint state after normal exit. Restore drafts durably recorded before interruption. Conflicting disk revisions require explicit resolution. Project Health reports bad manifests and missing tools and offers actions to retry discovery or restart analysis. |
 
-The `everyday-rust-edit-and-test` release scenario starts with the ordinary
-modules and a clean profile. It captures the default Projects and Output docks
-before opening the checkout with the system folder picker. It uses real
-rust-analyzer and real Cargo. Its offline workspace
-has a path dependency, procedural macro, build script, and unit and integration
-tests. The scenario follows a definition and returns to the calling editor,
-completes and extracts code, previews and undoes a two-file rename, and checks
-that Test at Cursor runs the edited test alone. The native search scenario opens
-projects through the picker and verifies the exact location of an unsaved match.
 Search covers open projects. Generated sources are excluded by default.
-
-After opening the workspace, the scenario closes the bottom dock with Ctrl+J.
-The analysis and Cargo indicators remain visible.
 Click the Cargo indicator after a compiler error to open Problems and jump to
 the reported source position. Build Output shows the compiler's full span.
-Close the dock with Ctrl+J. A tool failure can leave Problems empty. Project
-Health shows the failure and the Retry Check action. Cargo can execute build
-scripts and macros. Analysis of code that needs them requires workspace consent.
-The gate records screenshots, semantic snapshots and event traces from X11
-XTEST input.
+A tool failure can leave Problems empty. Project Health shows the failure and
+the Retry Check action. Cargo can execute build scripts and macros. Analysis
+of code that needs them requires workspace consent.
+
+The gate checks open and edit with analysis, build, run and test, debug,
+search, Git review and commit, restore and settings with one native scenario
+each, using real rust-analyzer, Cargo, GDB and Git and X11 XTEST input and
+recording screenshots, semantic snapshots and event traces; see
+[Testing](testing.md#scenarios).
 
 Local tool versions recorded for this update are Rust 1.100.0, Cargo 1.100.0,
 rust-analyzer 1.100.0, rustfmt 1.11.0-stable, GDB 18.1 and Git 2.56.1.
@@ -136,8 +128,6 @@ closed may require a new measurement.
   PID. Linux and GDB are required for attach. Debug > Detach and Shift+F2
   resume the process. The IDE reports ptrace denials and calls out missing
   source locations with guidance on rebuilding with debug information.
-  The native `debug-test-and-attach` scenario checks the three test entry
-  points, an attach denial, a retry and a continuing process after detach.
 - The Rust debugger provides persisted source breakpoints, verification and
   a current execution line. Continue, Pause, Step Over, Step Into, Step Out
   and Stop are available through the Debug menu, toolbar and shortcuts
@@ -372,19 +362,13 @@ closed may require a new measurement.
   project in the background even if the manifest is temporarily invalid.
   Existing tasks continue with their original launch. Known members use
   the workspace's Cargo for lookup. Restart Language Servers checks tools
-  again for standalone Cargo workspaces. The native `project-rust-toolchain`
-  scenario covers the Project Health menu, missing-component guidance,
-  command tooltips, analyzer subprocess selection, manual source recovery
-  and a toolchain-file change while the manifest is invalid.
+  again for standalone Cargo workspaces.
 - **Tools > Show Language Server Log** opens the active project's server
   stderr tail and a recent protocol trace. An interactive request that waits
   eight seconds for an answer is cancelled. Server-reported work gives the
   request a fixed thirty-second limit from when it was queued. Project Health
   shows the timeout until a new action gets a reply or the server is restarted.
   Results from a cancelled request or replaced process are discarded.
-  The native `language-server-progress-and-project-health` workflow covers
-  the log and the discovery, build, server and workspace lookup recovery actions. It uses a saved project that must be
-  reopened and a scripted server that can report progress and stop replying.
 - Closing a workspace project stops and reaps its rust-analyzer while
   keeping source tabs and unsaved text open. Reopening the project starts
   the workspace server again with those edits. Each server uses one
@@ -533,8 +517,7 @@ closed may require a new measurement.
   started Run or Test after confirmation, even from a
   different active project. Its captured settings survive configuration
   changes in the same app session. Closing the original project or removing
-  its target prevents replay. The native `rust-cursor-run-and-rerun`
-  scenario exercises the menus, shortcut, cancellation and cross-project replay.
+  its target prevents replay.
 - Ninja exercises the same project/task infrastructure, including provider-owned
   target IDs, targets without source paths, shared actions and a custom Clean
   action contributed without changing a central action enum.
@@ -560,13 +543,12 @@ closed may require a new measurement.
 
 ### Bounded gate evidence
 
-- **What is exported.** `retrowork-evidence` still requires every scenario in
-  `SUBJECTS` to have passed and its inspected checkpoints to exist. It also
-  requires detection and evidence of the four command palette input faults. It copies the end-to-end report and
-  the coverage summary, and the files of the scenarios in `UNDER_REVIEW` only:
-  now `command-palette`. A file with the
-  same bytes as one already exported is stored once, and the step names the
-  file that stands for it.
+- **What is exported.** `retrowork-evidence` requires every scenario in
+  `SUBJECTS` to have passed and its inspected checkpoints to exist. It copies
+  the end-to-end report, the coverage summary and the files of the scenarios
+  in `UNDER_REVIEW`, which is empty unless a change adds or alters a
+  scenario. A file with the same bytes as one already exported is stored
+  once, and the step names the file that stands for it.
 - **Budget.** An export over 120 files or 96 MiB is refused before anything is
   copied, with the count, the total, the five largest files and what to
   shorten. See [Evidence](testing.md#evidence).
@@ -687,12 +669,9 @@ closed may require a new measurement.
   through the close of the view that held it, shows a tool's change in the
   group without the focus while the keyboard stays in the focused one, and
   shows it in a view while the other view is covered. The `editor-groups`
-  scenario runs headlessly and with XTEST input; `retrowork-evidence`
-  requires its checkpoints `split-right`, `two-files`,
-  `problem-in-focused-group`, `one-file-twice`, `one-view-closed`,
-  `covered-tabs-keep-their-places`, `groups-resized`, `split-down` and
-  `one-group-again`. The restart scenarios
-  check a log shown below another with the lower group grown.
+  scenario runs headlessly. The headless restart test
+  `session_is_restored_into_the_window_after_a_restart` checks a log shown
+  below another with the lower group grown.
 - **Limits.** Tabs cannot be dragged between groups. A comparison and a
   table's filter field are shown in one group only.
 
@@ -772,11 +751,10 @@ and Editor scopes cover contributed commands. Project-specific maps, key
 sequences, and shortcuts internal to widgets are outside this feature. An
 unreadable file leaves the previous bindings in effect until the next change.
 
-The `keyboard-shortcuts` scenario runs through headless GPUI and native
-XTEST. It exercises the menu, default and edited shortcuts, search, and the
-file button. It checks warnings, context isolation, menu hints and recovery
-after an oversized replacement. The native runner saves screenshots, state
-snapshots and traces.
+The `keyboard-shortcuts` scenario runs through headless GPUI. It exercises
+the menu, default and edited shortcuts, search, and the file button. It
+checks warnings, context isolation, menu hints and recovery after an
+oversized replacement.
 
 ### Editor and appearance
 
@@ -811,22 +789,15 @@ snapshots and traces.
   (`end_of_line`, `charset`, `max_width` and the like). A value outside 1–16
   columns in them is ignored or shortened. A font family that is not installed
   is replaced by the text system's fallback font without a message. `system`
-  follows what GPUI reports for the window; a real desktop switch was not
-  exercised in the native test session, which reports light.
+  follows what GPUI reports for the window; a real desktop switch is not
+  tested, and the test window reports light.
 - **Tests.** `plugins/editor` unit and integration tests cover every
   precedence, malformed and oversized files, live settings and re-reading after
   an indentation file is saved. `crates/testkit/tests/headless.rs` types Tab
   and Enter through GPUI's key dispatch for settings, `.editorconfig` and
   `rustfmt.toml` and applies theme, font and tab width from a changed
-  settings file. The native XTEST scenario `editor-and-appearance-settings`
-  lists the settings, indents with real keys in a Rust source, saves a
-  settings file in the editor to switch to the dark theme, 18 px and tab
-  characters, checks syntax and rust-analyzer error colours in both themes in
-  screenshots, writes an `.editorconfig` and a `rustfmt.toml` and saves the
-  file under new names to see them take precedence, follows `system`, and
-  refuses an invalid theme. The editor's code is in the
-  line-coverage scope; the workbench is covered by the headless and native
-  suites. No performance run was made.
+  settings file. The editor's code is in the line-coverage scope; the
+  workbench is covered by the headless tests. No performance run was made.
 
 ### Build and run configurations
 
@@ -860,9 +831,7 @@ snapshots and traces.
   selector's labels, the reason a library cannot run and what Build, Run
   and Test say for the selection and for a run configuration; a unit test
   in `crates/workbench/src/workbench/render.rs` checks the folders tabs
-  show. The `toolbar-build-and-run-targets` scenario, on the
-  `toolbar-alpha` and `toolbar-beta` fixtures, runs headlessly and with
-  XTEST input.
+  show.
 - **Cargo options.** Debug passes `--profile=dev` (Cargo would otherwise
   test with its `test` profile), Release `--release`, a custom profile
   `--profile=NAME`. Extra Cargo arguments that set what a setting or the
@@ -931,12 +900,8 @@ snapshots and traces.
   hand-edited unknown profile, feature, triple and launch target, refused
   overriding Cargo arguments, a test run configuration whose test reads a
   file from its working directory in the `directories` fixture), unit
-  tests in `plugins/cargo/src/lib.rs`, the headless workflow, and the native
-  XTEST scenarios `cargo-configuration-and-test-results`,
-  `configurations-dialog-controls` and
-  `rust-analysis-follows-build-configuration`. The configurations dialog
-  scenario also enters a machine-local build variable, runs with it and checks
-  that the shared file lacks its value. No performance run was made.
+  tests in `plugins/cargo/src/lib.rs` and the native XTEST scenario
+  `cargo-configuration-and-test-results`. No performance run was made.
 
 ### Cargo configuration and test results
 
@@ -961,8 +926,7 @@ snapshots and traces.
 - **Tests.** Unit tests in `plugins/cargo/src/test_output.rs`,
   `plugins/projects/src/testing.rs` and the Cargo provider; Projects contract
   tests with a scripted provider; real-Cargo tests in
-  `plugins/cargo/tests/cargo.rs`; a headless workflow in
-  `crates/testkit/tests/headless.rs`; and the native XTEST scenario
+  `plugins/cargo/tests/cargo.rs`; and the native XTEST scenario
   `cargo-configuration-and-test-results`, whose checkpoints are
   checked, and exported as `cargo-tests-*` evidence while under review. The workspace fixture gained a `fixed`
   feature in `checks`, a `profiling` profile, an argument, environment and
@@ -1000,11 +964,9 @@ validated: Nucleo for matching, `ignore` for traversal and ignore rules, and
   still inside its project), and the project is checked again when the answer
   arrives. The file then opens through the Editor's `open_source`, so one file is
   one document however it was reached.
-- **Tests.** Unit and integration tests in `plugins/file-finder`; a headless GPUI
-  workflow in `crates/testkit/tests/headless.rs`; native XTEST scenarios
-  `file-finder-search-and-open` and `file-finder-live-changes`. Every
-  Find File menu item and shortcut is operated by those scenarios. The module is
-  inside the line-coverage scope. No performance run was made.
+- **Tests.** Unit and integration tests in `plugins/file-finder` and a headless
+  GPUI workflow in `crates/testkit/tests/headless.rs`. The module is inside the
+  line-coverage scope. No performance run was made.
 
 ### Project text search
 
@@ -1129,11 +1091,8 @@ cross-package renames, late changes, and create, rename and delete operations.
 Rust integration tests use rust-analyzer for cross-package renames with both
 sessions open and with a mix of open and closed files. They also cover a write
 failure with rollback and extracting an inline module into a new file.
-The native `language-edit-preview` scenario records screenshots, snapshots and
-traces for file disclosure, Cancel, Apply and Undo. The scripted `language-resource-preview` scenario records
-the changed lines for Create, both ends of Rename, and Delete in Assistance.
-The existing
-`rust-analyzer-assistance` scenario covers the other Code commands.
+The headless test `workspace_edit_preview_uses_the_real_apply_control`
+applies a previewed rename with the preview's Apply control.
 
 ### rust-analyzer diagnostics and navigation
 
@@ -1170,8 +1129,7 @@ with new fake-server options (`--diagnose`, `--utf32`, `--answers`,
 `--defer-answers`, `--pull`, `fake/publish`); `plugins/projects/tests/projects.rs` checks
 document diagnostics after task problems in Problems and their navigation;
 `plugins/rust/tests/rust.rs` checks diagnostics and cross-package navigation
-with real rust-analyzer; `crates/testkit/tests/headless.rs` runs the shared
-UI workflow with real rust-analyzer; the native
+with real rust-analyzer; the native
 `rust-analyzer-diagnostics-and-navigation` scenario uses XTEST input. The scenario's
 screenshots were reviewed: the underline sits under `mod missing;`, the
 Problems row names `app/src/main.rs:1:1` and rust-analyzer, and the
@@ -1211,9 +1169,6 @@ explanation links and related locations with UTF-16 columns;
 selection across refreshes in two projects with the same file names, reports
 that differ only in their details, and a retained check result that must not
 come back after a successful build.
-`crates/testkit/tests/headless.rs` runs the `problem-details` scenario on the
-`details-alpha` and `details-beta` fixtures with real Cargo and
-rust-analyzer; the native scenario uses XTEST input.
 
 ### Rust declarations, types, implementations, calls and workspace symbols
 
@@ -1228,10 +1183,6 @@ availability reflects the current server's initialization response.
 The language-server integration tests exercise these requests with the
 scripted server, including withdrawal of a symbol search, interruption and
 retry of a call chain, and partial capabilities in the menus and palette.
-The `rust-analyzer-symbol-navigation` scenario uses the Cargo workspace
-fixture and XTEST input. The headless UI test uses the same controls and
-fixture. Native checkpoints capture the Go menu, live filter and
-navigation destinations.
 
 ### rust-analyzer lifecycle and document synchronization
 
@@ -1267,9 +1218,7 @@ cross-package definitions, references and rename. An unsaved signature
 change in the library produces a type error at its caller in another
 package, and restoring the signature clears the error. Another test
 closes and reopens it while a nested workspace and an excluded package stay
-open. The native lifecycle scenario opens files from two packages, restarts
-the shared server and closes the project using XTEST input.
-Headless and native UI tests are described in
+open. Headless and native UI tests are described in
 [testing.md](testing.md#language-servers-in-ui-tests). `rust-analyzer` is a
 build prerequisite. Coverage now includes `retrowork-language-server` and
 `retrowork-rust`, excluding the fake server.
@@ -1283,10 +1232,10 @@ record nothing of their own. `plugins/editor/tests/history.rs` covers the
 order of Back and Forward, the nearby and distant rule, the limit of 50,
 closed, removed and unloaded files, a jump from a document that is not a
 source and a jump completed after loading. A language server test checks that
-a definition in a closed file leaves one place. The native
-`navigation-history` scenario and the same walk
-headless, operate both menu items and shortcuts; the diagnostics and
-navigation scenario returns from a definition and a listed result.
+a definition in a closed file leaves one place. The headless test
+`back_and_forward_walk_the_history_by_keyboard_and_menu` operates both menu
+items and shortcuts; the diagnostics and navigation scenario returns from a
+definition and a listed result.
 
 **Limits.** Places are line and column numbers: they do not follow later edits.
 The history is not saved with the session. Moving the cursor by hand, by Find
@@ -1344,10 +1293,10 @@ counts a carriage return in the middle of a line as a character and the one of
 a CRLF line break as part of the break. The component's own search is ASCII
 case-insensitive, and its built-in panel is turned off because it has no
 whole-word or regular-expression option. Selected text does not seed the
-query. The native scenario `find-replace-and-go-to-line` covers all
-controls with XTEST input; it does not cover a read-only source natively, which
-the headless test `a_read_only_source_offers_find_but_not_replace` and the editor
-tests cover.
+query. The headless test
+`find_and_replace_search_the_source_by_keyboard_and_pointer` operates the
+menu items, shortcuts, option toggles and buttons of the bar; the editor
+tests cover a read-only source.
 
 ### Command palette
 
@@ -1387,17 +1336,18 @@ while another dialog is open, and like other dialogs it ignores the window's
 close button until it is closed. The list is built again on each frame while the
 palette is open, bounded by the number of registered commands and choices.
 
-The native scenario `command-palette` opens the workspace fixture's `main.rs`,
-opens the palette by shortcut and by menu, runs Toggle Comment from a fuzzy
-query, closes it with Escape from the editor and from the find field and
-checks that the keyboard comes back, opens it over the editor's context menu,
-sees Copy refused with its reason by Enter and click and Clear Filter refused
-by Enter because no log is active, copies and pastes through the palette, moves the highlight
-with the arrow keys, runs rows by pointer, hides and shows the bottom dock,
-runs Go to Line, and clicks the search field, types a query without a match
-and closes by a click outside. The native scenario also detects four input faults: dropped key, typed text,
-click and misaimed click. The headless workflow runs with working input. Platform tests
-cover what is listed and how queries match.
+The headless test `command_palette_runs_commands_by_keyboard_and_pointer`
+opens a `main.rs`, opens the palette by shortcut and by menu, runs Toggle
+Comment from a fuzzy query, closes it with Escape from the editor and from
+the find field and checks that the keyboard comes back, opens it over the
+editor's context menu, sees Copy refused with its reason by Enter and click
+and Clear Filter refused by Enter because no log is active, copies and pastes
+through the palette, moves the highlight with the arrow keys, runs rows by
+pointer, hides and shows the bottom dock, runs Go to Line, and clicks the
+search field, types a query without a match and closes by a click outside.
+`command_palette_lists_every_registered_command` checks that the palette
+lists every registered command. Platform tests cover what is listed and how
+queries match.
 
 ### Context menus
 
@@ -1458,24 +1408,9 @@ whichever node was clicked. The items have no shortcuts of their own; the
 component's Ctrl+X,
 Ctrl+C and Ctrl+V are unchanged.
 
-The native scenario `context-menus` opens the workspace fixture with its app
-target selected, right-clicks the `checks` package and tests it from the
-menu (Open disabled with its reason), closes the `greeter` package's menu
-with Escape and builds it from the menu the Menu key opens, runs the app and
-opens `Cargo.toml` from their nodes, reruns the failed test and then the
-selected test from Test Results (the second by Shift+F10), selects the
-rust-analyzer row, opens its menu with the Menu key and closes it with Escape,
-restarts that server from its row's menu, copies a selection from a
-right-click inside it, sees Cut and Copy disabled after a right-click on
-unselected text, pastes where that right-click put the cursor and cuts by
-Shift+F10, and runs every Go and Code command from a right-click on the name
-it is about after moving the cursor elsewhere: definition, references,
-symbols, documentation, signature help, code actions, completion, rename and
-Undo Language Edit. It also selects `greeter::greeting`, right-clicks
-`greeter` inside the selection and sees the documentation asked about
-`greeter`, not about `greeting` where the caret is, with the selection kept. It ends by closing the project from its root node. A headless test runs a module's tree and
-list menus by pointer, Menu key, Shift+F10, Up, Enter and Escape, checks a
-disabled item's reason and the control inventory. An integration test of
+A headless test runs a module's tree and list menus by pointer, Menu key,
+Shift+F10, Up, Enter and Escape, checks a disabled item's reason and the
+control inventory. An integration test of
 the Language Servers module runs two servers, selects one row and restarts
 it: only that server's restart count grows, and the other server's waiting
 request is still answered.
@@ -1541,14 +1476,15 @@ Alt+Shift+Left and Right no longer select by word. The shortcuts take the key ev
 command is unavailable (a read-only source), which then reports why in the
 status bar.
 
-The native scenario `line-editing-and-brackets` operates every item of the
-menu with the pointer and every shortcut, on single lines and on a selection,
-reads the text back after each step, undoes a three-line comment with one
-Ctrl+Z, refuses Move Line Down on the last line, types Rust with brackets,
-quotes, a lifetime and a character literal that holds a bracket, moves the
-cursor over brackets, and saves the document as a text file to see Toggle
-Comment refused. Headless tests run the same workflow, the refusal for a
-text file, and the refusal in a read-only source.
+The headless test
+`line_commands_and_bracket_matching_work_by_keyboard_and_pointer` operates
+every item of the menu with the pointer and every shortcut, on single lines
+and on a selection, reads the text back after each step, undoes a three-line
+comment with one Ctrl+Z, refuses Move Line Down on the last line, types Rust
+with brackets, quotes, a lifetime and a character literal that holds a
+bracket, and moves the cursor over brackets. Editor tests cover Toggle
+Comment refused for a language without a line comment and every line
+command refused in a read-only source.
 
 ### Editor separated from Projects
 
@@ -1564,14 +1500,12 @@ The document kind and command IDs keep their earlier `projects.*` values, so
 tabs and recovery drafts saved by an earlier build reopen in the editor, and
 menu items and key bindings that name `projects.save` and the other commands
 still work. An editor-only upgrade test restores such a tab and draft and saves
-it; a headless test saves through a contributed menu item that names
-`projects.save`.
+it.
 
 Editing tests now run in applications without Projects: 24 integration tests
 in `plugins/editor/tests/editor.rs` build a platform from the editor module
-alone, the headless Save All, Reload and recovery UI tests use only the
-editor, and the file-finder native workflow edits a file and saves it with
-Ctrl+S through XTEST input. The Projects tests keep diagnostic and target
+alone, and the headless Save All, Reload and recovery UI tests use only the
+editor. The Projects tests keep diagnostic and target
 navigation into the editor and check that Projects is rejected without it.
 Coverage now includes `retrowork-editor`.
 
@@ -1599,7 +1533,7 @@ Manual clarity review covers reuse of the modal, editor reset and file worker,
 single-use consent, provider-owned delivery, retained state on errors and stale
 read rejection. Screenshot review caught a stale cancellation status after a
 successful reload; completion now reports the reloaded path or read error, and
-the integration, headless and native tests check the success message.
+the integration and headless tests check the success message.
 
 Local acceptance passed on 2026-11-19: formatting, strict Clippy, rustdoc and
 246 workspace tests, including 26 headless UI tests. All 22 native workflows,

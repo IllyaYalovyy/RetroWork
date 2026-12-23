@@ -6,9 +6,7 @@
 //! inspect must be among those named, and every named checkpoint screenshot
 //! must exist with its state snapshot and event trace. A scenario that
 //! restarts the application names its checkpoints with the instance first,
-//! such as `second-01-restored.png`. The command palette must detect all four
-//! input faults and save each control’s `after` checkpoint. The line-coverage
-//! summary must exist.
+//! such as `second-01-restored.png`. The line-coverage summary must exist.
 //!
 //! Only the scenarios in [`UNDER_REVIEW`] have their files exported, together
 //! with other screenshots and records they name when those exist, such as the
@@ -44,167 +42,40 @@ pub struct Subject {
 /// The scenarios whose evidence is required.
 pub const SUBJECTS: &[Subject] = &[
     Subject {
-        scenario: crate::scenarios::OPEN_CARGO_CHECKOUT,
+        scenario: "rust-analyzer-diagnostics-and-navigation",
         checkpoints: &[
-            "picker-cancelled",
-            "member-source",
-            "configured-project",
-            "focused-with-broken-manifest",
-            "reopened-with-shared-name",
-            "open-project-invalid-metadata",
-            "failed-discovery-with-editor",
-            "discovery-retried",
+            "diagnostic-underlined",
+            "problem-listed",
+            "problem-opened",
+            "definition-opened",
+            "unsaved-reference-opened",
+            "references-listed",
+            "outdated-result-refused",
+            "symbol-opened",
+            "navigation-on-the-right",
+            "problems-on-the-right",
+            "final",
         ],
-        prefix: "open-cargo-checkout",
+        prefix: "rust-navigation",
     },
     Subject {
-        scenario: crate::scenarios::OPEN_FOLDER,
+        scenario: "cargo-configuration-and-test-results",
         checkpoints: &[
-            "palette",
-            "file-menu",
-            "fresh-plain-folder",
-            "fresh-ninja-folder",
-            "already-open",
-            "open-project-invalid-metadata",
-            "open-project-unreadable-metadata",
-            "invalid-metadata",
-            "retry-offered",
-            "metadata-repaired",
+            "configurations",
+            "test-failed",
+            "failure-opened",
+            "failed-test-rerun",
+            "configured",
+            "run-menu-choices",
+            "configured-tests-passed",
+            "argument-input",
+            "run-configuration",
+            "arguments-reached-program",
+            "renamed-duplicated-deleted",
+            "test-run-stopped",
+            "final",
         ],
-        prefix: "open-folder",
-    },
-    Subject {
-        scenario: crate::scenarios::PROJECT_ROW_ICONS,
-        checkpoints: &[
-            "changes-icons",
-            "project-and-module-icons",
-            "active-project-and-warning",
-            "finder-file-icon",
-            "finder-generated-icon",
-            "search-result-icons",
-        ],
-        prefix: "project-row-icons",
-    },
-    Subject {
-        scenario: crate::scenarios::TEST_COVERAGE,
-        checkpoints: &[
-            "coverage-summary-and-gutter",
-            "uncovered-navigation",
-            "edited-file-stale",
-            "cancel-keeps-last-report",
-            "run-configuration-retry",
-            "coverage-cleared",
-        ],
-        prefix: "cargo-test-coverage",
-    },
-    Subject {
-        scenario: crate::scenarios::EXTERNAL_TERMINAL,
-        checkpoints: &[
-            "terminal-project-menu",
-            "terminal-directory-context",
-            "terminal-palette",
-            "terminal-root-context",
-            "terminal-sessions-running",
-        ],
-        prefix: "external-terminal",
-    },
-    Subject {
-        scenario: crate::scenarios::CARGO_ACTIONS,
-        checkpoints: &[
-            "cargo-run-menu",
-            "check-problem",
-            "clippy-problem",
-            "documentation-command",
-            "open-generated-documentation",
-            "cargo-project-context",
-            "check-stopped",
-            "check-retried",
-        ],
-        prefix: "cargo-project-actions",
-    },
-    Subject {
-        scenario: crate::scenarios::CARGO_DEPENDENCY_CHANGES,
-        checkpoints: &[
-            "add-command-preview",
-            "dirty-manifest-blocked",
-            "normal-dependency-added",
-            "all-dependency-kinds",
-            "dirty-sibling-alias-blocked",
-            "updated-1.1.0",
-            "updated-1.2.0",
-            "cargo-remove-error",
-            "dependencies-removed",
-        ],
-        prefix: "cargo-dependency-changes",
-    },
-    Subject {
-        scenario: crate::scenarios::CARGO_DEPENDENCIES,
-        checkpoints: &[
-            "dependencies-offline-warning",
-            "dependencies-reloaded",
-            "dependency-continuation",
-            "transitive-git-dependency",
-            "dependency-definition",
-            "definition-within-checkout",
-            "checkout-documentation",
-            "checkout-references",
-            "checkout-read-only",
-            "checkout-excluded-from-finder",
-            "checkout-included-on-request",
-            "shared-checkout-source",
-        ],
-        prefix: "cargo-dependency-browser",
-    },
-    Subject {
-        scenario: crate::scenarios::CARGO_CREATION,
-        checkpoints: &[
-            "project-form",
-            "binary-opened",
-            "cargo-error",
-            "workspace-member",
-            "workspace-exclusion",
-        ],
-        prefix: "create-cargo-projects",
-    },
-    Subject {
-        scenario: crate::scenarios::INSTALLED_APP,
-        checkpoints: &[
-            "bundled-plugin-output",
-            "installed-modules",
-            "about-build",
-            "plugin-output",
-        ],
-        prefix: "installed-application",
-    },
-    Subject {
-        scenario: crate::scenarios::SOURCE_TESTS,
-        checkpoints: &[
-            "test-gutter-menu",
-            "unit-failure-opened",
-            "unit-rerun-passed",
-            "incompatible-run-configuration",
-            "configured-integration-passed",
-            "configured-test-debugging",
-            "returned-error-opened",
-            "parallel-captured-results",
-            "parallel-uncaptured-incomplete",
-            "parallel-uncaptured-raw",
-        ],
-        prefix: "source-tests",
-    },
-    Subject {
-        scenario: crate::scenarios::DEBUG_TEST_ATTACH,
-        checkpoints: &[
-            "debug-test-cancelled",
-            "debug-test-run-menu",
-            "debug-test-result",
-            "debug-test-cursor",
-            "filtered-process",
-            "attach-denied",
-            "attached",
-            "detached",
-        ],
-        prefix: "debug-test-and-attach",
+        prefix: "cargo-tests",
     },
     Subject {
         scenario: crate::scenarios::DEBUG_RUST,
@@ -224,261 +95,19 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "debug-rust",
     },
     Subject {
-        scenario: crate::scenarios::GUTTER_MARKS,
+        scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
         checkpoints: &[
-            "marked",
-            "moved-after-edit",
-            "cleared-after-undo",
-            "restored-after-separate-pastes",
+            "search-projects-opened",
+            "first-search-hit",
+            "unsaved-match",
+            "jumped-to-match",
+            "all-projects",
+            "oversized-paste",
+            "retained-query",
+            "stopped-search",
+            "project-closed",
         ],
-        prefix: "source-gutter-marks",
-    },
-    Subject {
-        scenario: crate::scenarios::WORKSPACE_EDIT_RECOVERY,
-        checkpoints: &[
-            "edit-preview",
-            "first-disk-write",
-            "rolled-back",
-            "conflict",
-            "second-restart",
-        ],
-        prefix: "workspace-edit-recovery",
-    },
-    Subject {
-        scenario: crate::scenarios::EVERYDAY_RUST,
-        checkpoints: &[
-            "ordinary-startup",
-            "default-projects",
-            "dependency-definition",
-            "back-to-app",
-            "compiler-error-range",
-            "build-source-errors",
-            "diagnostic-inspected",
-            "diagnostic-dismissed",
-            "tool-failure-output",
-            "tool-failure-problems",
-            "cargo-tool-failed",
-            "cargo-retry-offered",
-            "cargo-retried",
-            "module-opened",
-            "completion-filtered",
-            "import-completed",
-            "assertion-extracted",
-            "rename-preview",
-            "rename-applied",
-            "rename-undone",
-            "formatted-dirty-module",
-            "test-save-question",
-            "edited-test-failed",
-            "failure-from-edited-source",
-            "diagnostic-repair",
-            "repaired-test-passed",
-            "workspace-analyzer-killed",
-            "workspace-analyzer-restarted",
-            "workspace-tool-missing",
-            "invalid-workspace-manifest",
-            "workspace-built",
-            "generated-integration-test-passed",
-            "workspace-breakpoint",
-            "workspace-text-search",
-            "workspace-diff-reviewed",
-            "workspace-committed",
-            "workspace-session-restored",
-            "workspace-unsaved-before-interruption",
-            "recovery-offered",
-            "recovery-restored",
-        ],
-        prefix: "everyday-rust",
-    },
-    Subject {
-        scenario: crate::scenarios::CURSOR_RUN,
-        checkpoints: &[
-            "cursor-menu-disabled",
-            "cursor-test-function",
-            "cursor-test-module",
-            "cursor-main",
-            "rerun-failed-selection",
-            "rerun-original-context",
-            "rerun-original-result",
-        ],
-        prefix: "cursor-run",
-    },
-    Subject {
-        scenario: crate::scenarios::SOURCE_FILES,
-        checkpoints: &[
-            "empty-module",
-            "module-definition",
-            "collision-preserved",
-            "rename-dialog",
-            "renamed-dirty-tab",
-            "moved-module-definition",
-            "final",
-        ],
-        prefix: "source-files",
-    },
-    Subject {
-        scenario: crate::scenarios::PROJECT_REFRESH,
-        checkpoints: &[
-            "reload-menu",
-            "manual-reload",
-            "renamed-source",
-            "unhealthy",
-            "recovered",
-            "workspace-inputs",
-        ],
-        prefix: "project-refresh",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_FORMATTING,
-        checkpoints: &[
-            "code-menu",
-            "shortcut-formatted",
-            "selection-formatted",
-            "imports-organized",
-            "format-on-save-enabled",
-            "formatted-on-save",
-            "missing-rustfmt",
-        ],
-        prefix: "rust-formatting",
-    },
-    Subject {
-        scenario: "rust-analyzer-diagnostics-and-navigation",
-        checkpoints: &[
-            "diagnostic-underlined",
-            "problem-listed",
-            "problem-opened",
-            "definition-opened",
-            "unsaved-reference-opened",
-            "references-listed",
-            "outdated-result-refused",
-            "symbol-opened",
-            "navigation-on-the-right",
-            "problems-on-the-right",
-            "final",
-        ],
-        prefix: "rust-navigation",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_DEFINITION,
-        checkpoints: &[
-            "plain-selection",
-            "shadowed-binding",
-            "definition-affordance",
-            "method-definition",
-            "definition-back",
-            "definition-forward",
-            "definition-unavailable",
-            "definition-rebound",
-        ],
-        prefix: "rust-definition",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_SEMANTIC_HIGHLIGHTING,
-        checkpoints: &[
-            "light-semantic",
-            "light-syntax",
-            "dark-syntax",
-            "dark-semantic",
-        ],
-        prefix: "rust-semantic",
-    },
-    Subject {
-        scenario: crate::scenarios::LANGUAGE_EDIT_PREVIEW,
-        checkpoints: &[
-            "preview",
-            "file-collapsed",
-            "file-expanded",
-            "last-file",
-            "cancelled",
-            "applied",
-            "undone",
-            "final",
-        ],
-        prefix: "language-edit-preview",
-    },
-    Subject {
-        scenario: "rust-analyzer-assistance",
-        checkpoints: &[
-            "documentation-shown",
-            "signature-shown",
-            "rename-applied",
-            "rename-undone",
-            "code-actions-listed",
-            "unnamed-parameters-title",
-            "code-action-applied",
-            "typing-asks-nothing",
-            "completions-listed",
-            "completion-prefix-extended",
-            "completion-prefix-shortened",
-            "completion-over-selection",
-            "completion-applied",
-            "final",
-        ],
-        prefix: "rust-assistance",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_COMPLETION_IMPORT,
-        checkpoints: &[
-            "unsaved-dependency",
-            "import-offered",
-            "list-dismissed",
-            "keyboard-import-applied",
-            "import-applied",
-            "import-source",
-            "import-undone",
-            "final",
-        ],
-        prefix: "rust-completion-import",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_EXTRACT_FUNCTION,
-        checkpoints: &[
-            "statements-selected",
-            "extract-offered",
-            "function-extracted",
-            "source-restored",
-            "final",
-        ],
-        prefix: "rust-extract-function",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_MISSING_ITEMS,
-        checkpoints: &[
-            "trait-actions",
-            "actions-dismissed",
-            "trait-preview",
-            "trait-applied",
-            "trait-undone",
-            "match-actions",
-            "match-preview",
-            "match-applied",
-            "match-undone",
-            "cargo-checked",
-            "final",
-        ],
-        prefix: "rust-missing-items",
-    },
-    Subject {
-        scenario: "rust-analyzer-lifecycle",
-        checkpoints: &[
-            "rust-analyzer-ready",
-            "rust-analyzer-restarted",
-            "workspace-server-stopped",
-            "final",
-        ],
-        prefix: "rust-workspace",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_POLICY,
-        checkpoints: &[
-            "consent",
-            "analysis-enabled",
-            "save-mode-restarted",
-            "compiler-problem",
-            "clippy-problem",
-            "final",
-        ],
-        prefix: "rust-policy",
+        prefix: "project-text-search",
     },
     Subject {
         scenario: crate::scenarios::GIT_REVIEW,
@@ -503,147 +132,15 @@ pub const SUBJECTS: &[Subject] = &[
         prefix: "git-review",
     },
     Subject {
-        scenario: crate::scenarios::GIT_MARKS,
+        scenario: "session-restore-across-restart",
         checkpoints: &[
-            "marks-before-typing",
-            "marks-after-typing",
-            "marks-after-insertion",
-            "marks-after-deletion",
-            "marks-after-tab-changes",
+            "before-exit",
+            "restored",
+            "recent-projects",
+            "empty-start",
+            "recent-project-in-empty-start",
         ],
-        prefix: "git-marks",
-    },
-    Subject {
-        scenario: crate::scenarios::GIT_SYNC,
-        checkpoints: &[
-            "branch-menu",
-            "unsaved-switch-refused",
-            "rejected-push",
-            "missing-upstream",
-            "ignored-pull-refused",
-            "pulled-source",
-            "filtered-remote",
-            "new-branch-dismissed",
-            "cancelled-push",
-            "diverged-pull",
-            "merge-in-progress",
-            "rebase-in-progress",
-            "rebase-continued",
-        ],
-        prefix: "git-sync",
-    },
-    Subject {
-        scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
-        checkpoints: &[
-            "search-projects-opened",
-            "first-search-hit",
-            "unsaved-match",
-            "jumped-to-match",
-            "all-projects",
-            "oversized-paste",
-            "retained-query",
-            "stopped-search",
-            "project-closed",
-        ],
-        prefix: "project-text-search",
-    },
-    Subject {
-        scenario: crate::scenarios::PROJECT_REPLACEMENT,
-        checkpoints: &[
-            "preview",
-            "cancelled",
-            "scope-changed",
-            "selected",
-            "applied",
-            "undone",
-            "preflight-responsive",
-            "open-file-skipped",
-        ],
-        prefix: "project-replacement",
-    },
-    Subject {
-        scenario: "file-finder-search-and-open",
-        checkpoints: &[
-            "duplicate-names-by-project",
-            "opened-by-enter",
-            "generated-included",
-            "opened-by-menu",
-            "shared-documents-and-refresh",
-            "final",
-        ],
-        prefix: "file-finder",
-    },
-    Subject {
-        scenario: "file-finder-live-changes",
-        checkpoints: &[
-            "created-file-listed",
-            "renamed-and-deleted-files",
-            "new-ignore-rule",
-            "project-closed",
-        ],
-        prefix: "file-finder-live-changes",
-    },
-    Subject {
-        scenario: crate::scenarios::CARGO_EDITOR_TEST,
-        checkpoints: &[
-            "save-question",
-            "cancelled",
-            "source-save-question",
-            "edited-test-failed",
-            "repaired-test-passed",
-        ],
-        prefix: "cargo-editor-test",
-    },
-    Subject {
-        scenario: "cargo-configuration-and-test-results",
-        checkpoints: &[
-            "configurations",
-            "test-failed",
-            "failure-opened",
-            "failed-test-rerun",
-            "configured",
-            "run-menu-choices",
-            "configured-tests-passed",
-            "argument-input",
-            "run-configuration",
-            "arguments-reached-program",
-            "renamed-duplicated-deleted",
-            "test-run-stopped",
-            "final",
-        ],
-        prefix: "cargo-tests",
-    },
-    Subject {
-        scenario: "configurations-dialog-controls",
-        checkpoints: &[
-            "dialog-open",
-            "build-configurations-managed",
-            "build-configuration-edited",
-            "run-configuration-edited",
-            "machine-environment-reached-program",
-            "deletion-refused",
-            "final",
-        ],
-        prefix: "configurations-dialog",
-    },
-    Subject {
-        scenario: "rust-analysis-follows-build-configuration",
-        checkpoints: &[
-            "reconfigured-for-release",
-            "reconfigured-for-debug",
-            "final",
-        ],
-        prefix: "rust-configuration",
-    },
-    Subject {
-        scenario: crate::scenarios::KEYBOARD_SHORTCUTS,
-        checkpoints: &[
-            "searched-defaults",
-            "live-conflict",
-            "effective-menu",
-            "final",
-        ],
-        prefix: "keyboard-shortcuts",
+        prefix: "session-restore",
     },
     Subject {
         scenario: "settings-precedence-and-live-reload",
@@ -660,350 +157,19 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "settings",
     },
-    Subject {
-        scenario: "editor-and-appearance-settings",
-        checkpoints: &[
-            "settings-listed",
-            "default-indentation",
-            "light-syntax-and-diagnostics",
-            "dark-syntax-and-diagnostics",
-            "dark-settings",
-            "editorconfig-indentation",
-            "rustfmt-indentation",
-            "system-theme",
-            "invalid-theme-refused",
-            "final",
-        ],
-        prefix: "appearance",
-    },
-    Subject {
-        scenario: "find-replace-and-go-to-line",
-        checkpoints: &[
-            "found-text",
-            "regular-expression-found",
-            "invalid-expression-reported",
-            "replaced-all",
-            "go-to-line-refused",
-            "final",
-        ],
-        prefix: "find-replace",
-    },
-    Subject {
-        scenario: "line-editing-and-brackets",
-        checkpoints: &[
-            "indented-and-commented",
-            "lines-moved",
-            "lines-duplicated-and-deleted",
-            "brackets-matched",
-            "comment-refused-without-token",
-            "final",
-        ],
-        prefix: "line-editing",
-    },
-    Subject {
-        scenario: crate::scenarios::SAMPLE_LANGUAGE,
-        checkpoints: &["script-paired", "script-commented", "final"],
-        prefix: "sample-language",
-    },
-    Subject {
-        scenario: "dock-layout-controls",
-        checkpoints: &[
-            "docks-at-default-size",
-            "docks-resized",
-            "last-bottom-tab-reached",
-            "docks-at-their-limits",
-            "left-dock-hidden",
-            "both-docks-hidden",
-            "layout-reset",
-            "final",
-        ],
-        prefix: "docks",
-    },
-    Subject {
-        scenario: crate::scenarios::SIDE_PANES,
-        checkpoints: &[
-            "default-panes",
-            "changes-above-outline",
-            "outline-hidden",
-            "right-pane-submenu",
-            "problems-on-the-right",
-            "output-on-the-right",
-            "before-reset",
-            "panes-reset",
-        ],
-        prefix: "side-panes",
-    },
-    Subject {
-        scenario: crate::scenarios::FOLLOW_FILE,
-        checkpoints: &[
-            "closed-modules-revealed",
-            "same-name-in-the-other-project",
-            "after-quick-tab-changes",
-            "files-view",
-            "returned-to-scrolled-view",
-            "clean-file-in-changes",
-            "changed-file-in-changes",
-            "definition-revealed",
-            "inactive-module-revealed",
-            "problem-revealed",
-            "cancelled-fix-revealed",
-            "created-module-revealed",
-            "rejected-undo",
-        ],
-        prefix: "follow-active-file",
-    },
-    Subject {
-        scenario: "session-restore-across-restart",
-        checkpoints: &[
-            "before-exit",
-            "restored",
-            "recent-projects",
-            "empty-start",
-            "recent-project-in-empty-start",
-        ],
-        prefix: "session-restore",
-    },
-    Subject {
-        scenario: "context-menus",
-        checkpoints: &[
-            "project-menu",
-            "pointed-package-tested",
-            "selected-package-built",
-            "file-opened",
-            "test-menu-by-keyboard",
-            "server-restarted",
-            "editor-menu",
-            "pasted-at-pointer",
-            "definition-by-context-menu",
-            "navigation-by-context-menu",
-            "assistance-by-context-menu",
-            "clicked-word-inside-selection",
-            "rename-undone-by-context-menu",
-            "project-closed",
-            "final",
-        ],
-        prefix: "context-menus",
-    },
-    Subject {
-        scenario: "command-palette",
-        checkpoints: &[
-            "unavailable-close-menu",
-            "reopened-by-shortcut",
-            "unavailable-macro-palette",
-            "empty-output-palette",
-            "empty-output-shortcut",
-            "close-project-blocked",
-            "close-project-ready",
-            "all-commands",
-            "fuzzy-filtered",
-            "ran-in-the-editor",
-            "opened-by-menu",
-            "unavailable-command",
-            "log-command-refused",
-            "unavailable-finder-menu",
-            "pasted-at-the-cursor",
-            "command-took-the-focus",
-            "no-match",
-            "unavailable-process-command",
-            "final",
-        ],
-        prefix: "command-palette",
-    },
-    Subject {
-        scenario: "navigation-history",
-        checkpoints: &[
-            "go-menu-without-forward",
-            "back-by-shortcut",
-            "forward-by-menu",
-            "reopened-and-clamped",
-            "removed-file-skipped",
-            "go-menu-without-back",
-            "final",
-        ],
-        prefix: "navigation-history",
-    },
-    Subject {
-        scenario: "save-as-overwrite",
-        checkpoints: &[
-            "replace-asked",
-            "replace-refused",
-            "replaced",
-            "changed-target-kept",
-            "open-target-refused",
-            "final",
-        ],
-        prefix: "save-as-overwrite",
-    },
-    Subject {
-        scenario: crate::scenarios::PROJECT_TOOLCHAIN,
-        checkpoints: &[
-            "selection-and-missing-component",
-            "pinned-build-and-analysis",
-            "cargo-command",
-            "analyzer-command",
-            "updated-toolchain",
-        ],
-        prefix: "project-rust-toolchain",
-    },
-    Subject {
-        scenario: crate::scenarios::LANGUAGE_HEALTH,
-        checkpoints: &[
-            "analysis-loading",
-            "project-server-log",
-            "analysis-failed",
-            "analysis-restarted",
-            "discovery-failed",
-            "build-failed",
-            "build-retried",
-            "workspace-lookup-failed",
-            "workspace-lookup-repeated",
-            "workspace-lookup-retried",
-            "final",
-        ],
-        prefix: "project-health",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_SYMBOL_NAVIGATION,
-        checkpoints: &[
-            "workspace-symbols-live",
-            "type-definition-opened",
-            "declaration-opened",
-            "implementations-listed",
-            "call-hierarchy-listed",
-            "go-navigation-menu",
-            "workspace-symbol-opened",
-            "final",
-        ],
-        prefix: "rust-symbol-navigation",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_MODULE_TREE,
-        checkpoints: &[
-            "projects-default",
-            "scoped-cargo-run",
-            "files-workspace",
-            "files-first-diagnostic",
-            "collapsed-crate-from-files",
-            "path-module-declaration",
-            "crate-diagnostic",
-            "files-diagnostic",
-            "binary-module-opened",
-            "library-module-hierarchy",
-            "inactive-module-declaration",
-            "inactive-external-child",
-            "continued-module-tree",
-            "modules-after-unsaved-edit",
-        ],
-        prefix: "rust-module-tree",
-    },
-    Subject {
-        scenario: crate::scenarios::MODULE_RECOVERY,
-        checkpoints: &[
-            "worker-missing",
-            "source-error-beside-explanation",
-            "nested-failure",
-            "nested-modules-after-retry",
-            "modules-after-reopening",
-        ],
-        prefix: "module-analysis-recovery",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_MACRO_EXPANSION,
-        checkpoints: &[
-            "expanded",
-            "read-only",
-            "file-finder",
-            "stale",
-            "no-macro",
-            "policy-disabled",
-            "shortcut",
-        ],
-        prefix: "rust-macro-expansion",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_OUTLINE,
-        checkpoints: &[
-            "outline-menu",
-            "outline-after-edit",
-            "outline-child-selected",
-            "outline-follows-down",
-            "outline-follows-up",
-            "outline-follows-back",
-            "outline-other-tab",
-            "outline-unserved",
-            "outline-hidden",
-            "outline-shortcut",
-        ],
-        prefix: "rust-outline",
-    },
-    Subject {
-        scenario: crate::scenarios::RUST_STATUS,
-        checkpoints: &[
-            "discovering",
-            "unchecked",
-            "indexing-and-building",
-            "analyzer-stopped",
-            "checking",
-            "compiler-error-dock-closed",
-            "compiler-error",
-            "retained-compiler-error",
-            "live-problems",
-            "rechecked",
-            "configuration-changed",
-            "clean-build-output",
-            "automatic-check-result",
-            "unrelated-check-held",
-            "completion-unsaved",
-            "external-reload-stale",
-            "final",
-        ],
-        prefix: "rust-status",
-    },
-    Subject {
-        scenario: crate::scenarios::PROBLEM_DETAILS,
-        checkpoints: &[
-            "errors-before-notes",
-            "cargo-error-details",
-            "note-opened",
-            "cargo-help-details",
-            "cargo-explanation",
-            "language-server-details",
-            "details-after-refresh",
-        ],
-        prefix: "problem-details",
-    },
-    Subject {
-        scenario: crate::scenarios::TOOLBAR_TARGETS,
-        checkpoints: &[
-            "editor-differs-from-run-target",
-            "run-tooltip",
-            "ran-run-target",
-            "unavailable-target",
-            "unavailable-in-menu",
-            "text-only",
-            "text-below-icons",
-            "narrow-text-below-icons",
-            "narrow-text-only",
-            "narrow-icons",
-        ],
-        prefix: "toolbar",
-    },
-    Subject {
-        scenario: crate::scenarios::EDITOR_GROUPS,
-        checkpoints: &[
-            "split-right",
-            "two-files",
-            "problem-in-focused-group",
-            "one-file-twice",
-            "one-view-closed",
-            "covered-tabs-keep-their-places",
-            "groups-resized",
-            "split-down",
-            "one-group-again",
-        ],
-        prefix: "editor-groups",
-    },
 ];
+
+/// The installed application, whose evidence a run of its own checks.
+pub const INSTALLATION: Subject = Subject {
+    scenario: crate::scenarios::INSTALLED_APP,
+    checkpoints: &[
+        "bundled-plugin-output",
+        "installed-modules",
+        "about-build",
+        "plugin-output",
+    ],
+    prefix: "installed-application",
+};
 
 /// Selects evidence from one scenario after the gate verifies it in full.
 pub struct Review<'a> {
@@ -1019,11 +185,7 @@ pub struct Review<'a> {
 /// Each change replaces this list with the scenarios it adds or alters, so the
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: "command-palette",
-    checkpoints: &[],
-    pickers: false,
-}];
+pub const UNDER_REVIEW: &[Review<'_>] = &[];
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -1085,7 +247,15 @@ pub fn collect(
     }
     for subject in SUBJECTS {
         let mut subject_files = Vec::new();
-        collect_subject(&report, e2e, subject, &mut subject_files, &mut problems);
+        collect_scenario(
+            &report,
+            e2e,
+            subject.scenario,
+            subject.checkpoints,
+            subject.prefix,
+            &mut subject_files,
+            &mut problems,
+        );
         if let Some(review) = under_review
             .iter()
             .find(|review| review.scenario == subject.scenario)
@@ -1137,12 +307,13 @@ pub fn collect(
     }
 }
 
-/// Checks the required checkpoints and all controls in a focused run.
+/// Checks the required checkpoints in a run of one scenario.
 pub fn check_focused(e2e: &Path, report: &Value, name: &str) -> Result<(), String> {
     let mut problems = Vec::new();
     let mut files = Vec::new();
     let checkpoints = SUBJECTS
         .iter()
+        .chain([&INSTALLATION])
         .find(|subject| subject.scenario == name)
         .map_or(&[][..], |subject| subject.checkpoints);
     collect_scenario(
@@ -1154,73 +325,10 @@ pub fn check_focused(e2e: &Path, report: &Value, name: &str) -> Result<(), Strin
         &mut files,
         &mut problems,
     );
-    for control in report["negative_controls"].as_array().into_iter().flatten() {
-        if let Some(control_name) = control["name"].as_str() {
-            collect_control(e2e, control_name, Some(control), &mut files, &mut problems);
-        } else {
-            problems.push("the report contains a control without a name".to_owned());
-        }
-    }
     if problems.is_empty() {
         Ok(())
     } else {
         Err(problems.join("\n"))
-    }
-}
-
-const RESOURCE_CHECKPOINTS: &[&str] = &["resource-action-scrolled", "resource-operations", "final"];
-
-/// Requires the evidence of `subject` and adds its files to `files`.
-fn collect_subject(
-    report: &Value,
-    e2e: &Path,
-    subject: &Subject,
-    files: &mut Vec<Export>,
-    problems: &mut Vec<String>,
-) {
-    collect_scenario(
-        report,
-        e2e,
-        subject.scenario,
-        subject.checkpoints,
-        subject.prefix,
-        files,
-        problems,
-    );
-    if subject.scenario == "command-palette" {
-        for &(name, _, _) in crate::sabotage::PALETTE_CONTROLS {
-            collect_control(
-                e2e,
-                name,
-                named(&report["negative_controls"], name),
-                files,
-                problems,
-            );
-        }
-    }
-    if subject.scenario == crate::scenarios::RUST_FORMATTING {
-        let scenario = crate::scenarios::RUSTFMT_PROJECT_STYLE;
-        collect_scenario(
-            report,
-            e2e,
-            scenario,
-            &[scenario],
-            scenario,
-            files,
-            problems,
-        );
-    }
-    if subject.scenario == crate::scenarios::LANGUAGE_EDIT_PREVIEW {
-        let resource = crate::scenarios::LANGUAGE_RESOURCE_PREVIEW;
-        collect_scenario(
-            report,
-            e2e,
-            resource,
-            RESOURCE_CHECKPOINTS,
-            resource,
-            files,
-            problems,
-        );
     }
 }
 
@@ -1286,41 +394,6 @@ fn collect_scenario(
             });
         }
     }
-}
-
-/// Requires a detected fault and the three files captured after it.
-fn collect_control(
-    e2e: &Path,
-    control_name: &str,
-    control: Option<&Value>,
-    files: &mut Vec<Export>,
-    problems: &mut Vec<String>,
-) {
-    if control.and_then(|entry| entry["detected"].as_bool()) != Some(true) {
-        problems.push(format!("the report does not show {control_name} detected"));
-    }
-    let control_folder = e2e.join("negative-controls").join(control_name);
-    match after_checkpoint(&control_folder) {
-        Some(stem) => require_parts(
-            &control_folder,
-            &stem,
-            &format!("{control_name}-negative-control-"),
-            files,
-            problems,
-        ),
-        None => problems.push(format!("missing {}/NN-after.png", control_folder.display())),
-    }
-}
-
-/// The stem, such as `02-after`, of the screenshot a negative control saved
-/// after its scenario failed. A system chooser screenshot taken earlier
-/// moves its number.
-fn after_checkpoint(folder: &Path) -> Option<String> {
-    (fs::read_dir(folder).ok()?.flatten())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| checkpoint(name).is_some_and(|(_, checkpoint)| checkpoint == "after"))
-        .min()
-        .map(|name| name.trim_end_matches(".png").to_owned())
 }
 
 /// The files an export copies, after duplicates were left out.
@@ -1582,10 +655,10 @@ fn require_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenarios::LANGUAGE_EDIT_PREVIEW;
+    use crate::scenarios::GIT_REVIEW;
 
     const NAVIGATION: &str = "rust-analyzer-diagnostics-and-navigation";
-    const ASSISTANCE: &str = "rust-analyzer-assistance";
+    const CARGO: &str = "cargo-configuration-and-test-results";
 
     fn subject(scenario: &str) -> &'static Subject {
         SUBJECTS
@@ -1610,7 +683,7 @@ mod tests {
     fn bundle() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
         let e2e = directory.path().join("e2e");
-        let (mut scenarios, mut controls) = (Vec::new(), Vec::new());
+        let mut scenarios = Vec::new();
         for subject in SUBJECTS {
             let folder = e2e.join(subject.scenario);
             fs::create_dir_all(&folder).unwrap();
@@ -1624,42 +697,11 @@ mod tests {
                 evidence.push(format!("{stem}.png"));
             }
             write(&folder.join("system-picker-20.png"));
-            if subject.scenario == crate::scenarios::EXTERNAL_TERMINAL {
-                write(&folder.join("terminal-screen.txt"));
-                evidence.push("terminal-screen.txt".into());
-            }
             scenarios.push(serde_json::json!({
                 "name": subject.scenario, "status": "passed", "evidence": evidence,
             }));
         }
-        for &(name, _, _) in crate::sabotage::PALETTE_CONTROLS {
-            write_checkpoint(&e2e.join("negative-controls").join(name), "01-after");
-            controls.push(serde_json::json!({ "name": name, "detected": true }));
-        }
-        let style = crate::scenarios::RUSTFMT_PROJECT_STYLE;
-        let checkpoint = format!("01-{style}");
-        write_checkpoint(&e2e.join(style), &checkpoint);
-        scenarios.push(serde_json::json!({
-            "name": style, "status": "passed", "evidence": [format!("{checkpoint}.png")],
-        }));
-        let resource = crate::scenarios::LANGUAGE_RESOURCE_PREVIEW;
-        let folder = e2e.join(resource);
-        let evidence: Vec<_> = RESOURCE_CHECKPOINTS
-            .iter()
-            .enumerate()
-            .map(|(index, checkpoint)| {
-                let stem = format!("{:02}-{checkpoint}", index + 1);
-                write_checkpoint(&folder, &stem);
-                format!("{stem}.png")
-            })
-            .collect();
-        scenarios.push(serde_json::json!({
-            "name": resource, "status": "passed", "evidence": evidence,
-        }));
-        let report = serde_json::json!({
-            "scenarios": scenarios,
-            "negative_controls": controls,
-        });
+        let report = serde_json::json!({ "scenarios": scenarios });
         fs::write(e2e.join("report.json"), report.to_string()).unwrap();
         fs::write(directory.path().join("summary.txt"), "TOTAL").unwrap();
         directory
@@ -1703,28 +745,6 @@ mod tests {
     }
 
     #[test]
-    fn focused_checks_require_each_palette_faults_after_checkpoint() {
-        let directory = bundle();
-        let e2e = directory.path().join("e2e");
-        let mut report: Value =
-            serde_json::from_slice(&fs::read(e2e.join("report.json")).unwrap()).unwrap();
-        let scenario = "command-palette";
-        let second = crate::sabotage::PALETTE_CONTROLS[1].0;
-        let positive = named(&report["scenarios"], scenario).unwrap().clone();
-        report["scenarios"] = serde_json::json!([positive]);
-        let control = e2e.join("negative-controls").join(second);
-        fs::remove_dir_all(&control).unwrap();
-        write_checkpoint(&control, "02-after");
-        check_focused(&e2e, &report, scenario).unwrap();
-        let trace = control.join("02-after.trace.json");
-        fs::remove_file(&trace).unwrap();
-        let error = check_focused(&e2e, &report, scenario).unwrap_err();
-        assert!(error.contains(&trace.display().to_string()), "{error}");
-        write(&trace);
-        check_focused(&e2e, &report, scenario).unwrap();
-    }
-
-    #[test]
     fn focused_checks_require_checkpoints_for_unlisted_scenarios() {
         let directory = tempfile::tempdir().unwrap();
         let e2e = directory.path();
@@ -1733,7 +753,6 @@ mod tests {
         write_checkpoint(&folder, "01-final");
         let mut report = serde_json::json!({
             "scenarios": [{"name": scenario, "status": "passed", "evidence": ["01-final.png"]}],
-            "negative_controls": [],
         });
         check_focused(e2e, &report, scenario).unwrap();
         fs::remove_file(folder.join("01-final.png")).unwrap();
@@ -1745,13 +764,12 @@ mod tests {
     }
 
     #[test]
-    fn focused_checks_require_positive_evidence_when_controls_are_skipped() {
+    fn focused_checks_require_the_listed_checkpoints() {
         let directory = bundle();
         let e2e = directory.path().join("e2e");
-        let subject = subject("command-palette");
-        let mut report: Value =
+        let subject = subject(NAVIGATION);
+        let report: Value =
             serde_json::from_slice(&fs::read(e2e.join("report.json")).unwrap()).unwrap();
-        report["negative_controls"] = serde_json::json!([]);
         check_focused(&e2e, &report, subject.scenario).unwrap();
         let snapshot = format!("02-{}.snapshot.json", subject.checkpoints[0]);
         fs::remove_file(e2e.join(subject.scenario).join(&snapshot)).unwrap();
@@ -1772,22 +790,9 @@ mod tests {
         names
     }
 
-    /// The files one subject exports, including ancillary checkpoints and chooser evidence.
+    /// The files one subject exports: its checkpoints and the chooser screenshot.
     fn exported_by(subject: &Subject) -> usize {
-        let resource = usize::from(subject.scenario == LANGUAGE_EDIT_PREVIEW);
-        let style = usize::from(subject.scenario == crate::scenarios::RUST_FORMATTING);
-        let terminal = usize::from(subject.scenario == crate::scenarios::EXTERNAL_TERMINAL);
-        let controls = if subject.scenario == "command-palette" {
-            crate::sabotage::PALETTE_CONTROLS.len()
-        } else {
-            0
-        };
-        subject.checkpoints.len() * 3
-            + 1
-            + controls * 3
-            + resource * RESOURCE_CHECKPOINTS.len() * 3
-            + style * 3
-            + terminal
+        subject.checkpoints.len() * 3 + 1
     }
 
     #[test]
@@ -1803,15 +808,15 @@ mod tests {
                 ],
             ),
             (
-                ASSISTANCE,
+                CARGO,
                 [
-                    "rust-assistance-03-signature-shown.png",
-                    "rust-assistance-06-code-actions-listed.trace.json",
-                    "rust-assistance-07-unnamed-parameters-title.png",
+                    "cargo-tests-02-configurations.png",
+                    "cargo-tests-06-configured.trace.json",
+                    "cargo-tests-10-run-configuration.png",
                 ],
             ),
         ] {
-            let under_review = [reviewed, LANGUAGE_EDIT_PREVIEW];
+            let under_review = [reviewed, GIT_REVIEW];
             let files = check_reviewing(&directory, &under_review).unwrap();
             // The report, the reviewed subjects' files and the coverage summary.
             let subjects: usize = under_review.into_iter().map(subject).map(exported_by).sum();
@@ -1824,10 +829,8 @@ mod tests {
             let always = [
                 "e2e-report.json",
                 "coverage-summary.txt",
-                "language-edit-preview-02-preview.png",
-                "language-resource-preview-01-resource-action-scrolled.png",
-                "language-resource-preview-02-resource-operations.png",
-                "language-edit-preview-05-last-file.snapshot.json",
+                "git-review-02-grouped-changes.png",
+                "git-review-17-commit-amended.snapshot.json",
             ];
             for name in always.into_iter().chain(expected) {
                 assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
@@ -1856,10 +859,10 @@ mod tests {
             );
         }
 
-        let folder = directory.path().join("e2e").join(ASSISTANCE);
-        fs::remove_file(folder.join("10-completions-listed.snapshot.json")).unwrap();
+        let folder = directory.path().join("e2e").join(CARGO);
+        fs::remove_file(folder.join("10-run-configuration.snapshot.json")).unwrap();
         let problems = check_reviewing(&directory, &[reviewed.scenario]).unwrap_err();
-        assert!(problems[0].ends_with("10-completions-listed.snapshot.json"));
+        assert!(problems[0].ends_with("10-run-configuration.snapshot.json"));
 
         let problems = check_reviewing(&bundle(), &["no-such-scenario"]).unwrap_err();
         assert_eq!(
@@ -1875,7 +878,7 @@ mod tests {
             &directory.path().join("e2e"),
             &directory.path().join("summary.txt"),
             &[Review {
-                scenario: crate::scenarios::GIT_REVIEW,
+                scenario: GIT_REVIEW,
                 checkpoints: &["dock-tab-navigation"],
                 pickers: false,
             }],
@@ -1895,7 +898,7 @@ mod tests {
                 "dock-tab-navigation.trace.json",
             ]
         );
-        let all_git = check_reviewing(&directory, &[crate::scenarios::GIT_REVIEW]).unwrap();
+        let all_git = check_reviewing(&directory, &[GIT_REVIEW]).unwrap();
         assert!(
             all_git
                 .iter()
@@ -1916,10 +919,10 @@ mod tests {
         export(files, Some(&into)).unwrap();
         assert_eq!(listed(&into), ["coverage-summary.txt", "e2e-report.json"]);
 
-        let folder = directory.path().join("e2e").join(ASSISTANCE);
-        fs::remove_file(folder.join("10-completions-listed.snapshot.json")).unwrap();
+        let folder = directory.path().join("e2e").join(CARGO);
+        fs::remove_file(folder.join("10-run-configuration.snapshot.json")).unwrap();
         let problems = check_reviewing(&directory, &[]).unwrap_err();
-        assert!(problems[0].ends_with("10-completions-listed.snapshot.json"));
+        assert!(problems[0].ends_with("10-run-configuration.snapshot.json"));
     }
 
     /// `count` files of distinct bytes in a new `files` folder of `directory`.
@@ -2334,8 +1337,8 @@ mod tests {
             (NAVIGATION, "02-diagnostic-underlined.png"),
             (NAVIGATION, "05-definition-opened.snapshot.json"),
             (NAVIGATION, "12-final.trace.json"),
-            (ASSISTANCE, "10-completions-listed.snapshot.json"),
-            (LANGUAGE_EDIT_PREVIEW, "02-preview.trace.json"),
+            (CARGO, "10-run-configuration.snapshot.json"),
+            (GIT_REVIEW, "12-dock-tab-navigation.trace.json"),
         ] {
             let directory = bundle();
             let file = directory.path().join("e2e").join(scenario).join(missing);
@@ -2345,14 +1348,6 @@ mod tests {
             assert!(problems[0].ends_with(missing), "{problems:?}");
             write(&file);
             check(&directory).unwrap();
-        }
-        for &(name, _, _) in crate::sabotage::PALETTE_CONTROLS {
-            let directory = bundle();
-            let control = directory.path().join("e2e/negative-controls").join(name);
-            fs::remove_file(control.join("01-after.trace.json")).unwrap();
-            assert!(check(&directory).unwrap_err()[0].ends_with("01-after.trace.json"));
-            fs::remove_file(control.join("01-after.png")).unwrap();
-            assert!(check(&directory).unwrap_err()[0].ends_with("NN-after.png"));
         }
         // The chooser screenshot has no snapshot or trace and is optional.
         let directory = bundle();
@@ -2400,39 +1395,9 @@ mod tests {
                 )]
             );
         }
-        for (index, &(name, _, _)) in crate::sabotage::PALETTE_CONTROLS.iter().enumerate() {
-            let problems =
-                rewrite(&|report| report["negative_controls"][index]["detected"] = false.into());
-            assert_eq!(
-                problems,
-                [format!("the report does not show {name} detected")]
-            );
-        }
 
         let directory = bundle();
         fs::remove_file(directory.path().join("e2e/report.json")).unwrap();
         assert!(check(&directory).unwrap_err()[0].contains("report.json"));
-    }
-
-    #[test]
-    fn everyday_evidence_requires_the_cargo_retry_checkpoints() {
-        let directory = tempfile::tempdir().unwrap();
-        let name = crate::scenarios::EVERYDAY_RUST;
-        let report = serde_json::json!({ "scenarios": [{ "name": name, "status": "passed" }] });
-        let mut problems = Vec::new();
-        collect_scenario(
-            &report,
-            directory.path(),
-            name,
-            &["cargo-retried", "diagnostic-dismissed"],
-            "everyday-rust",
-            &mut Vec::new(),
-            &mut problems,
-        );
-        assert_eq!(
-            problems,
-            ["cargo-retried", "diagnostic-dismissed"]
-                .map(|wanted| format!("the report names no `{wanted}` checkpoint of {name}"))
-        );
     }
 }

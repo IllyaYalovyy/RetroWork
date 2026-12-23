@@ -1,0 +1,8 @@
+# The test kit's binaries link the whole application. With debug information
+# each is about a gigabyte and its link needs about 4 GiB of memory, so a test
+# build that links eight of them at once runs out of memory and takes minutes.
+# Stripped, each is a few megabytes and links in seconds. Panic messages still
+# name the file and line; backtraces show function names only. The release
+# profile and every other package keep their debug information.
+[profile.dev.package.retrowork-testkit]
+strip = "debuginfo"

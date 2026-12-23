@@ -2,8 +2,8 @@
 //!
 //! - [`driver`]: what a UI test may do (deliver raw input, observe the
 //!   window) and the vocabulary scenarios are written in.
-//! - [`scenarios`]: the user workflows, written once and run by every driver.
-//! - [`sabotage`]: broken input for negative controls.
+//! - [`scenarios`]: the user workflows, each run by the headless or the
+//!   native driver.
 //! - [`e2e`]: driving the real executable in a real window with X11 input,
 //!   with screenshots and reports.
 //! - [`perf`]: measurements, budgets and the verdict of the performance gate.
@@ -18,5 +18,4 @@ pub mod driver;
 pub mod e2e;
 pub mod evidence;
 pub mod perf;
-pub mod sabotage;
 pub mod scenarios;

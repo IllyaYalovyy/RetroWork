@@ -669,34 +669,10 @@ impl Drop for App<'_> {
     }
 }
 
-/// Makes a fixture-local toolchain that shares the installed compiler, Cargo
-/// and standard library. Individual tool links may be replaced by a scenario.
-pub fn link_toolchain(directory: &Path) -> Outcome {
-    let result = text(Command::new("rustc").args(["--print", "sysroot"]).output())?;
-    if !result.status.success() {
-        return Err(String::from_utf8_lossy(&result.stderr).into_owned());
-    }
-    let output = text(String::from_utf8(result.stdout))?;
-    let sysroot = Path::new(output.trim());
-    let bin = directory.join("bin");
-    text(fs::create_dir_all(&bin))?;
-    for entry in text(fs::read_dir(sysroot.join("bin")))? {
-        let entry = text(entry)?;
-        text(std::os::unix::fs::symlink(
-            entry.path(),
-            bin.join(entry.file_name()),
-        ))?;
-    }
-    text(std::os::unix::fs::symlink(
-        sysroot.join("lib"),
-        directory.join("lib"),
-    ))?;
-    Ok(())
-}
-
 impl<'a> App<'a> {
-    /// Starts the application with `state_dir` and waits until its window is
-    /// drawn and has keyboard focus. `tag` names its log files.
+    /// Starts the application with the sample modules and packages and with
+    /// `state_dir`, and waits until its window is drawn and has keyboard
+    /// focus. `tag` names its log files.
     ///
     /// The application runs in `evidence` as its working directory, with the
     /// fixtures copied there the first time, Cargo offline and the
@@ -725,54 +701,9 @@ impl<'a> App<'a> {
         })
     }
 
-    /// Uses a fixture-local toolchain to run a deterministic language server.
-    pub fn launch_with_toolchain(
-        server: &'a XServer,
-        setup: &Setup,
-        state_dir: &Path,
-        evidence: &Path,
-        path: &Path,
-    ) -> Outcome<Self> {
-        Self::launch_configured(server, setup, state_dir, evidence, "app", |command| {
-            command.env("RUSTUP_TOOLCHAIN", path);
-        })
-    }
-
-    /// Starts a native test instance that pauses before the second workspace write.
-    pub fn launch_with_edit_pause(
-        server: &'a XServer,
-        setup: &Setup,
-        state_dir: &Path,
-        evidence: &Path,
-        tools: &Path,
-        marker: &Path,
-    ) -> Outcome<Self> {
-        Self::launch_configured(server, setup, state_dir, evidence, "first", |command| {
-            command
-                .env("RUSTUP_TOOLCHAIN", tools)
-                .env("RETROWORK_TEST_PAUSE_WORKSPACE_EDIT", marker);
-        })
-    }
-
-    /// Configures a native fixture with the sample modules and packages enabled.
+    /// Like [`Self::launch`], with `configure` applied to the command before
+    /// the application starts.
     pub fn launch_configured(
-        server: &'a XServer,
-        setup: &Setup,
-        state_dir: &Path,
-        evidence: &Path,
-        tag: &str,
-        configure: impl FnOnce(&mut Command),
-    ) -> Outcome<Self> {
-        Self::launch_ordinary(server, setup, state_dir, evidence, tag, |command| {
-            command
-                .arg("--samples")
-                .env("RETROWORK_PACKAGES", &setup.packages);
-            configure(command);
-        })
-    }
-
-    /// Starts the ordinary module set with private settings, state and automation.
-    pub fn launch_ordinary(
         server: &'a XServer,
         setup: &Setup,
         state_dir: &Path,
@@ -793,7 +724,8 @@ impl<'a> App<'a> {
         let mut command = Command::new(&setup.demo);
         command
             .env("TMPDIR", scratch.path())
-            .env_remove("RETROWORK_PACKAGES")
+            .env("RETROWORK_PACKAGES", &setup.packages)
+            .arg("--samples")
             .arg("--state-dir")
             .arg(state_dir)
             // Never the settings of the person running the tests.
@@ -1654,10 +1586,6 @@ fn find_window(server: &XServer, pid: u32) -> Outcome<Option<PlacedWindow>> {
 }
 
 impl UiDriver for App<'_> {
-    fn input_route(&self) -> &'static str {
-        self.input.name()
-    }
-
     fn snapshot(&mut self) -> Outcome<UiSnapshot> {
         match self.automation.request(&Request::Snapshot)? {
             Response::Snapshot { snapshot } => {
@@ -1686,29 +1614,6 @@ impl UiDriver for App<'_> {
             InputBackend::XTest => {
                 let (x, y) = self.device(x, y);
                 self.server.fake(MOTION_NOTIFY_EVENT, 0, x, y)
-            }
-        }
-    }
-
-    fn control_key(&mut self, held: bool) -> Outcome {
-        match self.input {
-            InputBackend::Injected => self
-                .automation
-                .request(&Request::Inject {
-                    event: InjectedInput::Control { held },
-                })
-                .map(drop),
-            InputBackend::XTest => {
-                let (code, _) = self.server.keymap.lookup(KEYSYM_CONTROL)?;
-                let event = if held {
-                    self.server.release_held_modifiers(0)?;
-                    KEY_PRESS_EVENT
-                } else {
-                    KEY_RELEASE_EVENT
-                };
-                self.server.fake(event, code, 0, 0)?;
-                self.control_held = held;
-                Ok(())
             }
         }
     }
@@ -1908,49 +1813,12 @@ impl UiDriver for App<'_> {
     fn checkpoint(&mut self, name: &str) -> Outcome {
         self.screenshot(name).map(drop)
     }
-
-    fn record(&mut self, name: &str, record: serde_json::Value) -> Outcome {
-        let file = format!("{name}.json");
-        text(std::fs::write(
-            self.evidence.join(&file),
-            text(serde_json::to_vec_pretty(&record))?,
-        ))?;
-        self.screenshots.push(file);
-        Ok(())
-    }
-
-    fn painted(&mut self, id: &str) -> Outcome<Vec<[u8; 3]>> {
-        let (width, height, rgba, snapshot) = self.matched_frame(id)?;
-        let area = snapshot
-            .find(id)
-            .and_then(|node| node.visible)
-            .ok_or_else(|| format!("`{id}` is not visible"))?;
-        let device = |position: f32, limit: u16| {
-            ((position * snapshot.scale).round().max(0.) as usize).min(usize::from(limit))
-        };
-        let (left, right) = (device(area.x, width), device(area.x + area.width, width));
-        let (top, bottom) = (device(area.y, height), device(area.y + area.height, height));
-        let row = usize::from(width) * 4;
-        Ok((top..bottom)
-            .flat_map(|y| {
-                rgba[y * row + left * 4..y * row + right * 4]
-                    .as_chunks::<4>()
-                    .0
-            })
-            .map(|pixel| [pixel[0], pixel[1], pixel[2]])
-            .collect())
-    }
 }
 
 impl App<'_> {
     /// Process id of the application.
     pub fn pid(&self) -> u32 {
         self.child.id()
-    }
-
-    /// The X window id of the application, for diagnostics.
-    pub fn window_id(&self) -> u32 {
-        self.window
     }
 
     /// The GPU adapter the application's window reports, as one line, or
@@ -1963,14 +1831,6 @@ impl App<'_> {
     /// Returns the window's GPU adapter or fails if it cannot be identified.
     pub fn require_renderer(&mut self) -> Outcome<String> {
         renderer_description(self.automation.request(&Request::Renderer)?)
-    }
-
-    /// Ids of every control the application's modules contributed.
-    pub fn inventory(&mut self) -> Outcome<Vec<String>> {
-        match self.automation.request(&Request::Inventory)? {
-            Response::Inventory { controls } => Ok(controls),
-            other => Err(format!("unexpected automation answer: {other:?}")),
-        }
     }
 }
 

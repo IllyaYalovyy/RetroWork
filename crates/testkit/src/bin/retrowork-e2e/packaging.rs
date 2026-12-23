@@ -396,7 +396,6 @@ pub(super) fn run(
     setup: &Setup,
     artifacts: &Path,
     scenario: &Scenario,
-    coverage: &mut Coverage,
 ) -> ScenarioReport {
     let started = Instant::now();
     let directory = artifacts.join(scenario.name);
@@ -421,7 +420,7 @@ pub(super) fn run(
         let outcome = (scenario.run)(&mut Ui::new(&mut app));
         let last = if outcome.is_ok() { "final" } else { "failure" };
         let shot = app.screenshot(last);
-        save_state(&mut app, &directory, "external", &mut evidence, coverage);
+        save_state(&mut app, &directory, "external", &mut evidence);
         evidence.extend(app.screenshots().iter().cloned());
         outcome.and(shot.map(drop))
     })();

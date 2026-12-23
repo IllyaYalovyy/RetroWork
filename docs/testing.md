@@ -18,48 +18,73 @@ another.
 | Language server tests | `plugins/language-server/tests/language_server.rs` | platform API, scripted fake server | Start-up parameters, document versions, Save As, close, requests, cancellation, outdated and restarted answers, crashes, start failures, a server that stops reading, shutdown; diagnostics with UTF-16 columns, stale, foreign, unversioned and excess diagnostics, and diagnostics after restart and Save As; definitions in another project and in the open document, references, nested and flat symbols, outdated results, withdrawn and outdated searches, invalid answers and availability; a closed `.rs` file in another project, with a non-BMP character before the target, opens at the exact character column from a UTF-16 server and its listed result is refused after a same-length rewrite that keeps the modification time; version 1 diagnostics delivered after version 2 was sent reach neither the session nor Problems, and a server that offers pulls is asked for current ones; an empty answer replaces listed results. Unit tests in `navigation.rs` deliver a queued cursor move after an edit, a close and a rename, and expect a refusal without reopening the old file; they also deliver read results after the asking document was edited, renamed or closed and expect no rows and no opened target. `files.rs` supersedes a blocked job three times with a controlled reader and expects one look at a time, the old job stopped and only the newest delivered, and a cancelled job stops without a newer one. With that reader, `navigation.rs` holds the look at a linked definition while the UI runs another command, then expects the linked file's document at the exact column; it starts a symbols search while a references search waits on its first file, then expects the second file never read and only the symbols listed; and it edits and saves an open definition target while the worker is held, then expects the cursor not moved and the listed result refused, after an unchanged target was revealed at its exact document, line and column. `crates/testkit/src/evidence.rs` removes single checkpoint files, report entries and outcomes from a complete bundle and expects each to fail the evidence check. A definition reached through a symlink opens the linked file's document at the exact column, also when it is already open. |
 | Rust tests | `plugins/rust/tests/rust.rs` | platform API, real `rust-analyzer` | Unsaved edits reach rust-analyzer before and after a restart; after shutdown it has been stopped and reaped. An unresolved module is reported as an error at its place; the definition of a function in another package opens there, its references and the document's symbols are listed. |
 | Headless GPUI | `crates/testkit/tests/headless.rs` | GPUI test platform events | The real `Workbench` with real layout, hit testing, focus and key dispatch. Nothing is drawn to a screen. |
-| Native E2E | `retrowork-e2e` (`cargo run -p retrowork-testkit --bin retrowork-e2e`) | X server events from XTEST | The demo executable in a real window on a private X server: platform input layer, rendering, process plugin, Cargo/Ninja projects, persistence across restart. |
+| Native E2E | `retrowork-e2e` (`cargo run -p retrowork-testkit --bin retrowork-e2e`) | X server events from XTEST | The demo executable in a real window on a private X server: one scenario for each everyday Rust workflow, with real rust-analyzer, Cargo, GDB and Git, and the installed application when packaging changes. |
 | Injected E2E | `retrowork-e2e --input injected` | GPUI event dispatch inside the running app | Same scenarios without the X input layer. Diagnostic only; not part of the gate. |
 | Performance | `retrowork-perf` (`cargo run --release -p retrowork-testkit --bin retrowork-perf`) | XTEST and direct calls | Release build against budgets; see [quality.md](quality.md). |
 
 ## Scenarios
 
-The Cargo configuration workflow (`configure_cargo_and_inspect_tests`) runs
-headless with the fixture already open and natively after opening it through
-the system picker. It tests a package with Alt+F6, opens a failure's place
-from Test Results, reruns failed tests from the Run menu after another
+User workflows are written once in `crates/testkit/src/scenarios.rs` against
+the `Ui` driver interface. A scenario can only send raw input (click a
+position, press a chord, type text) and observe the window (element snapshot,
+trace). It cannot call commands or handlers, so it passes only if input
+travels the real route. The native driver sends the motion and button events
+of one click or double click together and then waits once for the X server:
+GPUI counts a press towards a double click only when it handles it within
+400 ms of the previous one, so presses sent one round trip apart could be
+split by a slow frame on a busy host and arrive as two single clicks. A
+right-click is the motion, a button 3 press and its release sent the same
+way.
+
+Each scenario runs in one tier, and no behaviour is tested in both. The
+native tier keeps one scenario for each everyday workflow of the
+[Rust MVP](status.md#rust-mvp-support); `Scenario::native` marks them:
+
+| Workflow | Native scenario |
+|---|---|
+| Open and edit with analysis | `rust-analyzer-diagnostics-and-navigation` |
+| Build, run and test | `cargo-configuration-and-test-results` |
+| Debug | `debug-rust` |
+| Search | `project-text-search` |
+| Git review and commit | `editable-git-change-review` |
+| Restore and recovery | `session-restore-across-restart` |
+| Settings | `settings-precedence-and-live-reload` |
+
+Every other scenario runs only headless, from `scenario_tests!` in
+`crates/testkit/tests/headless.rs`, beside the headless tests of their own.
+Neither tier keeps tests of rare cases, exact wording or layouts at unusual
+window sizes, or tests that take longer than 15 seconds without being the
+only check of their workflow; such cases belong in unit and contract tests.
+
+`installed-application` installs a release build with `scripts/install.sh`
+and checks it outside the checkout. A full native run leaves it out, and
+`--only installed-application` runs it. The gate runs it only when the
+install script, the application crate in `apps/demo`, or a Cargo manifest or
+lock file outside `fixtures` differs from where the branch left `main`.
+Changed lines that only set a version do not count.
+
+The native `cargo-configuration-and-test-results` scenario opens its fixture
+through the system picker. It tests a package with Alt+F6, opens a failure's
+place from Test Results, reruns failed tests from the Run menu after another
 package was selected in Projects, opens the configurations dialog with
-Alt+Shift+F10 and adds a feature to Release, makes Release active from the
-Run menu, tests with the toolbar, reruns one selected test with Shift+F6,
-creates a run configuration with arguments, a machine-local variable and a
-pinned build configuration, runs it with F6 and checks what the program
-received, renames, duplicates and deletes run configurations, switches run
-configurations from the Run menu and both toolbar selectors, and stops a test run that never finishes.
+Alt+Shift+F10 and adds a feature to Release, makes Release active from the Run
+menu, tests with the toolbar, reruns one selected test with Shift+F6, creates
+a run configuration with arguments, a machine-local variable and a pinned
+build configuration, runs it with F6 and checks what the program received,
+renames, duplicates and deletes run configurations, switches run
+configurations from the Run menu and both toolbar selectors, and stops a test
+run that never finishes.
 
-The native `configurations-dialog-controls` scenario operates every kind of
-dialog item: new build configurations by double-click and by a typed name,
-rename, duplicate, delete, Use, profile choice, both feature flags, a
-refused and an accepted target triple, Cargo arguments, environment, a run
-configuration's target, shared and machine working directories, environment
-and pinned build configuration, a machine-local build variable that reaches the program and stays out of the shared file, the default run choice, the refused deletion
-of a pinned and of the last build configuration, and Escape to close. The native
-`rust-analysis-follows-build-configuration` scenario keeps an unsaved edit
-while switching build configurations by menu and toolbar and checks that
-rust-analyzer restarts only when its settings change.
-
-The source-editing workflow types into the actual editor, rejects dirty tab
-closure and Exit, saves through Ctrl+S and File → Save, checks undo/redo across
-Save, then closes and reopens the file to verify its disk contents. Headless
-interaction tests also cover initially empty documents. The `doc.save-state`
-probe exposes Saved, Modified, Saving and save errors alongside screenshots.
-Filesystem tests use the installed `setfacl` command to verify preservation of
-access ACLs and removal of unwanted inherited ACLs during replacement.
+A headless editing test types into the actual editor, in a document with text
+and in an initially empty one, keeps the tab open when a dirty close or Exit
+is cancelled, and checks undo and redo. The `doc.save-state` probe exposes
+Saved, Modified, Saving and save errors. Filesystem tests use the installed
+`setfacl` command to verify preservation of access ACLs and removal of
+unwanted inherited ACLs during replacement.
 
 Discard confirmation uses the component library's actual modal and buttons.
-Headless interaction tests cover Escape, pointer cancellation, blocked input
+The headless editing test covers Escape, pointer cancellation, blocked input
 behind the modal, explicit discard and cancelling a multi-document quit.
-The native editing workflow cancels close/quit, then discards through the
-button and reopens the file to verify that disk contents were unchanged.
 Contract tests reject consent for newer revisions, saves in progress and
 already closed documents. Modal checkpoints paint the existing automation
 frame marker above the backdrop so its shading cannot hide the evidence.
@@ -68,31 +93,26 @@ Save As tests cover no-clobber publication, unchanged originals, deferred
 session completion, edits arriving during a save, resource reservations,
 failed/stale results and persisted destination changes. The headless picker
 test validates cancellation and document-bound responses using GPUI's test
-platform; it does not claim to operate an OS dialog. The native editing
-workflow uses XTEST in the actual system Save As dialog, verifies the new tab
-name and undo/redo, saves again, then reopens the unchanged original.
+platform; it does not claim to operate an OS dialog.
 
 Save All tests cover multiple projects, inactive source tabs, concurrent Save As,
 independent disk-conflict failures, and retrying a captured document while another
-tab is active. Headless controls exercise both its shortcut and menu item; the
-native editing workflow edits two files, saves them together and reopens both
-from disk. Write errors must retain edits and identify the file in Output.
+tab is active. Headless controls exercise both its shortcut and menu item.
+Write errors must retain edits and identify the file in Output.
 
 Reload tests reject stale consent, newer edits during reads, concurrent writes,
 changed file targets and read-only replacements. Integration tests cover missing
 files, retry and saving against the reloaded baseline. Headless UI tests operate
-the menu and discard controls while the fixture changes on disk. The native
-editing workflow cancels and confirms Reload from Disk and checks that Undo
-cannot restore the discarded buffer.
+the menu and discard controls while the fixture changes on disk, cancel and
+confirm Reload from Disk, and check that Undo cannot restore the discarded
+buffer.
 
 External-change tests cover the watch registry (modification, deletion, atomic
 replacement, unrelated files, directory sharing and release on drop), the
 session rules (clean refresh, retained edits with a visible conflict, deletion,
 own-save echo and stale observations) and the Projects plugin through real
 files. A headless test shows the conflict state in the editor while the buffer
-keeps its text. The native `external-changes-to-open-source` scenario edits,
-replaces and deletes the open file from outside the application while XTEST input
-drives the editor, menu and discard dialog.
+keeps its text.
 
 Rust highlighting tests check that the editor module names the language of
 `.rs` files and drops it after Save As to a `.txt` name, that the bundled
@@ -101,11 +121,7 @@ splitting multi-byte characters, and that closing a document releases its
 editor while a background parse is pending. A headless test types incomplete
 code and Unicode into a file too large for a synchronous parse; GPUI's test
 clock never lets the background parse finish, so the typed text appearing shows
-input does not wait for it. The native `rust-syntax-highlighting` scenario
-reads the painted pixels of the editor in frames matched to their snapshots: it
-requires the theme's keyword and string colours on `main.rs`, the string colour
-to vanish and return as XTEST typing replaces the code with an unfinished call,
-and both colours to vanish after Save As to plain text.
+input does not wait for it.
 
 Crash-recovery tests cover the writer interval, bounded reads, session
 recovery outcomes (restored, already saved, stale conflict, rejected while
@@ -135,62 +151,37 @@ released once, the file keeps only the other, and both stay recoverable. A basel
 edits stay recoverable. State files above 16 MiB round trip. Projects tests restore through the real asynchronous loader before and
 after load, keep text for read-only and missing files, and keep text that a
 source with newer edits rejects. Headless tests operate
-the dialog's Restore and Discard buttons and Escape, check that shortcuts
-behind the modal do nothing. The native `recovery-after-forced-termination` workflow ends
-the demo with `SIGKILL` four times: it discards, restores with the button
-and saves, restores a file changed meanwhile with Escape and checks that Save
-refuses, edits and crashes again and checks that the restored conflict still
-refuses Save, and then sets a damaged recovery file aside.
+the dialog's Restore and Discard buttons and Escape, and check that shortcuts
+behind the modal do nothing.
 
 Refused-draft tests use files whose path became a symlink to another file with
 the same text, including a target whose name is not valid UTF-8. Projects tests check that the other file stays clean and unsaved,
 that an occupied destination keeps the draft through a restart, and that a
-fresh destination receives the exact draft and retires it. Headless tests
-operate the dialog's save button and the picker (cancel, occupied path, fresh
-path), Close and Escape.
-The native workflow repeats this through the system dialog after the fifth
-termination.
+fresh destination receives the exact draft and retires it.
 
 The File Finder plugin has unit tests for traversal, ignore rules, bounds and the
 worker, and integration tests through the platform with real projects and real
 filesystem notifications (duplicate names, generated policy, create/rename/delete,
 ignore changes, project closure, stale and vanished files). A headless GPUI test
-runs the whole Find File workflow with pointer, keyboard and menu input. The native scenarios
-`file-finder-search-and-open` and `file-finder-live-changes` in `retrowork-e2e`
-repeat it through XTEST with files changed by another program. Their evidence is in `target/e2e`, and
-the evidence step checks the first scenario's checkpoints. The module
-is inside the line-coverage scope.
+runs the whole Find File workflow with pointer, keyboard and menu input. The
+module is inside the line-coverage scope.
 
 On a shared desktop, prefer an isolated Xvfb display through
 `RETROWORK_E2E_DISPLAY`, with its cookie supplied through `XAUTHORITY`.
-The earlier file-finder experiment exposed desktop modifier contamination in nested
-Xwayland: injected `r` arrived as `super-r`, and screenshot/frame matching also
-failed during desktop activity. This is environmental interference, not proof
-of a matcher failure. Nested Xwayland keeps host modifiers after its window loses
-the host's focus, so before each chord the native driver presses and releases
-any Shift, Control, Alt or Super key the X server reports held, and fails if a
-modifier stays held.
-The isolated validation uses Xvfb with Mesa llvmpipe, selected through
-`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json` on this host.
-These are real XTEST interactions and software-rendered UI checks, not GPU
-performance measurements. Xvfb was unpacked from a signature-verified Fedora
-package into `/tmp` for this run; it was not installed system-wide.
-
-User workflows are written once in `crates/testkit/src/scenarios.rs` and run
-by both the headless and the native driver. A scenario can only send raw
-input (click a position, press a chord, type text) and observe the window
-(element snapshot, trace). It cannot call commands or handlers, so it passes
-only if input travels the real route. The native driver sends the motion and
-button events of one click or double click together and then waits once for
-the X server: GPUI counts a press towards a double click only when it handles
-it within 400 ms of the previous one, so presses sent one round trip apart
-could be split by a slow frame on a busy host and arrive as two single clicks.
-A right-click is the motion, a button 3 press and its release sent the same
-way.
+Desktop activity can disturb nested Xwayland: an injected `r` has arrived as
+`super-r`, and screenshot and frame matching have failed. This is
+environmental interference, not proof of a matcher failure. Nested Xwayland
+keeps host modifiers after its window loses the host's focus, so before each
+chord the native driver presses and releases any Shift, Control, Alt or Super
+key the X server reports held, and fails if a modifier stays held.
+On Xvfb the application renders with Mesa llvmpipe. These are real XTEST
+interactions and software-rendered UI checks, not GPU performance
+measurements.
 
 Scenarios find controls by semantic id and click the centre of their visible
 part. They wait for observable conditions with a deadline, never for a fixed
-time. Ids:
+time. To read a tooltip they rest the pointer on its item until it appears;
+the headless driver advances its clock by the tooltip delay. Ids:
 
 | Id | Element |
 |---|---|
@@ -222,240 +213,99 @@ permits external I/O wakeups in GPUI's test scheduler and completes the first
 instance's shutdown before starting another against that state directory.
 Persistence submission/coalescing/deadline tests use a controllable writer;
 they are contract tests, not UI interaction or performance measurements.
-Native restart workflows exercise the production worker wakeup and quit paths.
+The native `session-restore-across-restart` scenario exercises the production
+worker wakeup and quit paths.
 A headless flood test fills the completion queue, operates pointer and
 keyboard controls while work remains, and then checks that all work drains.
 Headless frames explicitly deliver GPUI next-frame callbacks. Key presses
 include release events, so GPUI's keyboard-to-click handling is exercised.
-Both drivers test counter focus, Enter and Space; observation tests reject missing
-and duplicate declared controls.
+The headless `native-plugin-view` scenario tests counter focus, Enter and
+Space; observation tests reject missing and duplicate declared controls.
 
 ## Language servers in UI tests
 
 The headless suite opens a file whose language server program does not exist,
 reads the failure from the Language Servers view and restarts it from the
-Tools menu with the pointer. Another headless test checks that the restart item is disabled, with its
-reason, until a server has started and that clicking it runs nothing. The
-native `rust-analyzer-lifecycle` scenario opens the workspace fixture's
-`main.rs`, waits up to a minute for rust-analyzer to be Ready with one
-document, restarts it through the Tools menu with XTEST input and waits until
-it is Ready again with the document reopened.
+Tools menu with the pointer.
 
-The `problem-details` scenario opens the `details-alpha` and `details-beta`
-fixtures, whose `src/main.rs` files are the same, and builds the first with
-real Cargo. It checks that Problems lists Cargo's and rust-analyzer's errors
-before the notes, double-clicks Cargo's multiline error and reads its
-project, code, span labels, note and rustc's text in Problem Details, opens
-the note's place, reads the help and suggestion of the second error, and
-scrolls Problem Details to rustc's explanation of E0308. It
-then selects rust-analyzer's error in the second project with the arrow keys
-and opens it with Enter, reads its project, code and explanation link, opens
-its place, edits that file and rebuilds, and checks that the details, their
-place and the selected row still belong to the second project. It runs natively with XTEST input and
-headlessly with the same steps.
+The headless `editor-groups` scenario uses real rust-analyzer and the
+`groups` fixture opened through the folder chooser. It opens both files from
+Files, splits right from a tab's context menu and clicks a tab of the other
+group. It checks that typing, Go to Line, Find, the Files selection and
+diagnostics belong to the group with the focus, and that a problem opens in
+that group at its place while the other group's caret stays. It shows the
+unsaved notes file in both groups, types in one view and undoes and redoes
+the word in one step from the other, saves, closes one view and keeps editing
+and undoing in the other, and checks that the other view's caret and
+scrolling did not move. It covers each view with another tab and brings it
+back, and opens the file in the other group while its tab there is covered,
+checking that every view keeps its caret and scrolling. It drags the divider,
+uses Grow, Shrink and Focus Other Group from the View menu, and closes and
+splits the groups with every shortcut, menu item and tab context menu item,
+ending with Reset Layout.
 
-The `toolbar-build-and-run-targets` scenario opens the `toolbar-alpha` and
-`toolbar-beta` fixtures, each with a `src/main.rs`, and checks that both tabs
-name their folders. It selects the first project's binary, shows the second
-project's file, reads Run's tooltip and clicks Run, and expects Cargo to run
-the first binary while the second file stays open. It selects the second
-project's library and reads the warning in the Run Configuration selector,
-its tooltip and its menu and Run's disabled reason. It chooses Text Only and
-Text Below Icons in View > Toolbar with the pointer, picks Release in the
-Build Configuration menu with the arrow keys and builds with F11. In every
-style each toolbar control must be shown in full, apart from the others and
-above the docks, with Build and Run right after their selectors. After a
-restart in a 760 px wide window the kept style and the tabs come back, and
-all three styles are checked again. It
-runs natively with XTEST input and headlessly with the same steps.
-
-The `editor-groups` scenario runs natively with XTEST input and headlessly
-with the same steps, real rust-analyzer and the `groups` fixture opened
-through the folder chooser. It opens both files from Files, splits right from
-a tab's context menu and clicks a tab of the other group. It checks that
-typing, Go to Line, Find, the Files selection and diagnostics belong to the
-group with the focus, and that a problem opens in that group at its place
-while the other group's caret stays. It shows the unsaved notes file in both
-groups, types in one view and undoes and redoes the word in one step from
-the other, saves, closes one view and keeps editing and undoing in the other,
-and checks that the other view's caret and scrolling did not move. It covers
-each view with another tab and brings it back, and opens the file in the
-other group while its tab there is covered, checking that every view keeps
-its caret and scrolling. It drags
-the divider, uses Grow, Shrink and Focus Other Group from the View menu, and
-closes and splits the groups with every shortcut, menu item and tab context
-menu item, ending with Reset Layout.
-
-`scenarios::diagnose_and_navigate_rust` runs with real rust-analyzer in both
-drivers: natively as the `rust-analyzer-diagnostics-and-navigation` scenario
-with XTEST input, and headlessly on a copy of the workspace fixture. It types
-`mod missing;`, waits for the error in the editor's `doc.diagnostics` element
-and in Problems, and clicks the problem to move the cursor to it. It moves the
-cursor onto `greeter::greeting` with the arrow keys, presses F12 and expects
-the greeter package's `lib.rs` at line 1, column 8. From there Go > Find
-References lists the call in the unsaved `main.rs` as outdated, because the
-greeter's server has not seen the edit, and clicking it is refused;
-Shift+F12 in `main.rs` lists the current call and declaration, and clicking
-each opens its place. Go > Go to Definition, Ctrl+Shift+O and Go > Document
-Symbols are used too; a symbol whose file is then edited is refused. Waits
-for rust-analyzer ask again while it answers with less than expected, for up
-to a minute. Checkpoints keep a screenshot, the semantic snapshot and the
-trace at each step.
-
-`scenarios::assist_rust` runs with real rust-analyzer in both drivers:
-natively as the `rust-analyzer-assistance` scenario with XTEST input and
-headlessly on a copy of the workspace fixture. It places the cursor with the
-arrow keys and shows the documentation and the signature of `greeting` with
-Ctrl+Alt+D, Ctrl+Shift+Space and the Code menu. After F12 opens the greeter
-library it presses F2, types `salutation` into the Assistance view's input and
-presses Enter, expects both open files renamed, and takes the rename back in
-both with Code > Undo Language Edit. It lists the code actions for `main` with
-Alt+Enter and from the menu, double-clicks Generate a documentation template
-and undoes it with one Ctrl+Z. It then types half a name and checks that no
-command ran and no result was shown. It opens the caret list with Ctrl+Space,
-types and backspaces with the list open, then opens it from the Code menu.
-It clicks `greeting`, types `(` at the insertion caret, and undoes both edits.
-
-The `rust-completion-import` scenario adds two types to the dependency's
-open buffer and verifies the file on disk is unchanged. It checks dismissal
-by Escape and outside click, arrow selection, Tab, one-click acceptance of a
-different row, caret placement and one undo per insertion and import. In `rust-and-cargo-status`,
-Enter accepts an unsaved-buffer suggestion while the other workspace's Cargo
-check is held inside its compiler wrapper.
-
-`rust-and-cargo-status` runs in a 900 by 780 window on both drivers with two
-Git projects on different branches. With an analyzer failure and with a
-compiler error it requires the editor position, workspace, branch, Cargo and
-analysis labels to be drawn whole and apart. It checks the spinners of
-discovery, builds and checks, that they stop when the work ends or fails,
-error icons, and that scopes and Cargo progress lines are in the details.
-Scenarios read details by resting the pointer on the item until its tooltip
-appears; the headless driver advances its clock by the tooltip delay.
-`language-server-progress-and-project-health` checks the bar at 42% and that
-it stops when analysis is ready; `external-changes-to-open-source` checks the
-warning icon of a disk conflict, the error icon of the refused save, the
-cursor position beside it, and a status message that names only the file,
-with the full path in its tooltip. Save As refusals and File > Reload name
-only the file in both status lines as well. Native checkpoints retain the
-screenshots, semantic snapshots and event traces.
+The native `rust-analyzer-diagnostics-and-navigation` scenario runs
+`scenarios::diagnose_and_navigate_rust` with real rust-analyzer and XTEST
+input on the workspace fixture. It types `mod missing;`, waits for the error
+in the editor's `doc.diagnostics` element and in Problems, and clicks the
+problem to move the cursor to it. It moves the cursor onto
+`greeter::greeting` with the arrow keys, presses F12 and expects the greeter
+package's `lib.rs` at line 1, column 8. From there Go > Find References lists
+the call on its new, unsaved line in `main.rs`, and clicking it opens that
+place; Shift+F12 in `main.rs` lists the call and the declaration, and
+clicking each opens its place. Go > Go to Definition, Ctrl+Shift+O and
+Go > Document Symbols are used too; a symbol whose file is then edited is
+refused. Waits for rust-analyzer ask again while it answers with less than
+expected, for up to three minutes. Checkpoints keep a screenshot, the
+semantic snapshot and the trace at each step.
 
 ## Projects in UI tests
 
-Project scenarios run only natively, because they need real processes and
-time. Each application instance starts in its own evidence directory, with
-`fixtures/projects/` copied to `fixtures/`; scenarios type `fixtures/workspace`
-or `fixtures/broken` into the project field. Cargo runs offline, and the
-runner removes variables that would leak the test environment into it
-(`RUSTFLAGS`, `CARGO_TARGET_DIR`, `LLVM_PROFILE_FILE` and similar). Steps that
-wait for Cargo may take up to three minutes; all other waits keep the
-driver's patience. The fixtures have no dependencies; tests never open a
-project outside them. The Ninja scenario opens `fixtures/ninja`, then uses
-Build, Run, Test and the contributed Clean menu item through real input.
+Each native scenario runs in its own evidence directory, and the first
+application instance there gets `fixtures/projects/` copied to `fixtures/`.
+Most scenarios open a project by choosing `fixtures/<name>` in the system
+folder picker; `debug-rust` and `editable-git-change-review` start from a
+saved session with their project open. Cargo runs offline, and the runner
+removes variables that would leak the test environment into it (`RUSTFLAGS`,
+`CARGO_TARGET_DIR`, `LLVM_PROFILE_FILE` and similar). Steps that wait for
+Cargo may take up to ten minutes; all other waits keep the driver's patience.
+The fixtures depend only on paths inside them; tests never open a project
+outside them.
 
-The Save As overwrite workflow (`save-as-overwrite`) runs natively only, since
-it needs the system save dialog. It creates a file beside an open source, asks
-Save As to put the edited source there by `Ctrl+Shift+S` and by File > Save As,
-and answers the question with Escape, Enter and the Cancel button, reading both
-files from disk each time. It then agrees with the Replace button and reads the
-result, undoes, redoes and saves to the new path. It changes another target
-while the question is open and requires the target to keep that change and the
-status bar to say nothing was overwritten, and chooses a file open in another
-tab, which is refused without a question. A headless test answers the same
-question with GPUI's simulated save dialog.
+A headless test answers Save As's question about an existing file with GPUI's
+simulated save dialog: after `Ctrl+Shift+S`, Escape, Enter and the Cancel
+button leave both files unchanged on disk, and the Replace button writes the
+edited source to the target.
 Platform and editor tests cover metadata preservation, atomic replacement, every
 refusal and each kind of change between inspection and writing.
 
-## Input driver checks
+## Workbench and editor UI tests
 
-A change does not add a negative control. The native `command-palette`
-scenario is the sole UI scenario with negative controls. It opens the source
-with working input and runs the same palette steps four times through
-`Sabotage`: dropping a click, aiming a click 32 px below its row, dropping a
-key and dropping typed text. Each must fail at the expected palette check
-and save matching pixels, semantic state and trace. The headless suite runs
-the working workflows.
+The headless `dock-layout-controls` scenario drags each dock's divider with
+the pointer, past both limits, hides, shows and resets the docks with View
+menu items and with Ctrl+B, Ctrl+J and Ctrl+0, turns the mouse wheel over a
+tab row to reach the last tab of each dock at its limits, and reads every
+size from the `dock.left` and `dock.bottom` bounds in the semantic snapshot.
 
-## Layout and navigation scenarios
-
-The `dock-layout-controls` scenario runs headless and native. It drags each
-dock's divider with the pointer, past both limits, hides, shows and resets
-the docks with View menu items and with Ctrl+B, Ctrl+J and Ctrl+0, turns the mouse wheel over a tab row to reach the last tab of each dock at
-its limits, and reads
-every size from the `dock.left` and `dock.bottom` bounds in the semantic
-snapshot.
-
-The `side-panes` scenario, also headless and native, drags the divider above
-Outline, switches the navigation tabs with Outline in view, and hides and shows
-Outline alone. It puts Problems on the right from the View menu and Output from
-the palette, and checks that each returns to its place among the bottom tabs.
-It resets the layout with the right dock in use, and again when only the front
-tabs differ, and expects the front tabs of a fresh launch. The native
-`persistence-across-restart` scenario resizes every dock, puts Problems on the
-right, brings the Projects view forward and hides Outline and then the left
-dock. It also shows a log below the other and grows the lower group. After
-the restart it checks that the right pane, the sizes, the hidden panes, the
-front views and the editor groups came back. The platform's `layout` tests cover limits,
-commands, the right pane, saving, a layout saved with two docks and the fallback
-for an outdated or damaged layout.
+The headless restart test
+`session_is_restored_into_the_window_after_a_restart` resizes every dock,
+puts Problems on the right, brings the Projects view forward and hides
+Outline and then the left dock. It also shows a log below the other and grows
+the lower group. After the restart it checks that the right pane, the sizes,
+the hidden panes, the front views and the editor groups came back. The
+platform's `layout` tests cover limits, commands, the right pane, saving, a
+layout saved with two docks and the fallback for an outdated or damaged
+layout.
 
 The native `rust-analyzer-diagnostics-and-navigation` scenario ends by putting
 Navigation and then Problems in the right dock at its first width, where each
-must show its location or message across the dock and open it. `rust-outline` adds
-more symbols than Outline has room for below Projects and expects the caret's
-symbol in view after each jump, and again after scrolling Outline away and
-moving the caret off the symbol and back with Up and Down. Headless tests cover both renderers of a table
-in a dock dragged narrow and wide, and a tree that follows a caret.
+must show its location or message across the dock and open it. It also
+returns from a definition and from a listed result with `Alt+Left` and
+`Alt+Right`. A headless test covers a tree that follows the caret.
 
-The native `open-folder` scenario finds no import choice in the File menu or the
-palette, then uses Open Folder from the palette, the menu and `Ctrl+O`. It opens
-a fresh plain folder and a fresh Ninja project and reads the configuration each
-got, opens the first again after its file was edited, and opens a folder whose
-configuration is invalid, reads the explanation, repairs the file and chooses
-Retry Discovery. It also returns twice to an open plain folder whose
-configuration became invalid and to an open Ninja project whose configuration
-cannot be read: each time the project must come forward with its selection and
-an explanation, until the file is repaired. Edited and invalid files and the Ninja manifest must stay as
-they were. `open-cargo-checkout` covers a fresh, configured and
-broken Cargo workspace, returns to an open one whose manifest is
-unfinished and then to one whose configuration is invalid, and
-checks that no configuration is written and that the broken manifests stay as
-they were.
-
-The `git-marks-while-typing` scenario runs native and as a headless test. It
-types on marked lines in a comparison and in the ordinary editor, breaks,
-inserts, deletes and undoes lines, saves, and switches tabs while a comparison
-is pending. It reads the marks of every frame it observes. Each file may show
-only the marks from before an edit, those the edit moved, and the refreshed
-ones, in that order, so a mark that blinks fails it. The sequences are saved as
-`*-frames.json` beside the screenshots. At the end the marks must match `git
-diff`.
-
-The native `module-analysis-recovery` scenario starts a private link to the
-application and moves it away, so no module worker can start. A narrow Projects
-pane must show the whole explanation and the retry row. Files still opens a
-source, and a typed error puts its badge on the crate beside the explanation.
-A retry before the application is back explains the problem again. The
-`module-recovery` fixture also nests a module turned off by configuration ten
-levels deep, with child files of its own. While the worker is missing, its
-module shows the explanation and retry row beside what it could read, still in
-full view. After the application is back, one click on that retry row shows the
-child modules, and reopening the library shows its modules. A headless test covers the
-explanation, the error badge and the nested failure, and the
-Rust plugin's tests cover a worker that fails and a target that is reopened. `installed-application` browses nested
+The Rust plugin's tests cover a module worker that fails and a target that is
+reopened after the worker returns. `installed-application` browses nested
 modules in the installed release build.
-
-The native `follow-active-file` scenario opens two packages whose files have
-the same names, each in its own Git repository. With closed module trees it
-opens files by keyboard, one of them a module that the configuration turns off,
-switches tabs quickly, follows a definition, goes Back and Forward and opens a
-problem. It scrolls the file out of a low Files and Projects pane and returns
-to each. It cancels and then applies the code action that creates a module,
-applies one that creates nothing, and undoes a creation that changed on disk,
-each after closing the library in the tree. Each time exactly one row may be
-selected, in full view, or none for a clean file in Changes. It expects the
-caret's symbol in Outline, the current file in Files and Changes when they are
-chosen, typing to reach the editor without a click in it, and the run target to
-stay.
 
 The native `session-restore-across-restart` scenario starts the demo three
 times over one state directory. The first instance opens a Cargo project and
@@ -470,107 +320,77 @@ the deleted project there and checks that it is removed. The third instance
 starts with `--no-restore`, must show no tabs and no project, and reopens a
 project from Recent Projects. Each instance's state file is kept, and the
 project configuration files must be unchanged at the end. The gate's
-`retrowork-evidence` step requires the scenario to pass and checks the checkpoints `before-exit`, `restored`,
-`recent-projects`, `empty-start` and `recent-project-in-empty-start`, each
-with its screenshot, snapshot and trace, together with each instance's state
-file and exit report, exported as
-`session-restore-*` files while the scenario is under review. Checkpoints of a restarted instance carry its name
-first, such as `second-01-restored.png`.
-
-The native `line-editing-and-brackets` scenario opens a Rust source, replaces
-its text with four lines and operates every line command from the Edit menu
-with the pointer and from its shortcut: Indent, Toggle Comment (the indentation
-must stay) and Outdent on one line, Move Line Down and Up (and the refusal on
-the last line), Toggle Comment on three selected lines undone by one Ctrl+Z,
-Duplicate Line, and Delete Line on one line and on two selected lines undone by
-one Ctrl+Z. Each step reads the cursor line and its number; the checkpoints that read the whole text with Select All (after the moves, the selected-lines comment and its undo, and the duplicates and deletes) are the ones that would show an unintended edit elsewhere. It then
-types a Rust function, checking the closing bracket and quote, stepping over
-them, the indentation Enter keeps, an unpaired lifetime quote and a bracket
-inside a character literal, and reads the `doc.brackets` element while moving
-the cursor over brackets. It saves the document as a text file and checks that
-Toggle Comment is disabled with its reason. The same workflow runs headless
-against a Rust file, with further headless tests for a text file and for a
-read-only source, and one that runs Indent and Outdent on a selection that ends at the
-start of a line, forward and reversed, and checks that the next line is untouched. The evidence step checks and exports the checkpoints
-`indented-and-commented`, `lines-moved`, `lines-duplicated-and-deleted`,
-`brackets-matched` and `comment-refused-without-token` as `line-editing-*`
-files.
-
-The native `context-menus` scenario opens the workspace fixture and operates
-every context menu item with the pointer: Test, Build, Run, Open and Close
-Project on Projects nodes, Rerun Failed Tests and Rerun Tests on a Test Results
-node, Restart Language Server on a Language Servers row, and Cut, Copy, Paste
-and every Go and Code command in the editor, each on a node, row or text place
-other than the one selected before the right-click, and Show Documentation on
-a word clicked inside a selection that ends on another word. It checks Cut and
-Copy disabled after a right-click on unselected text. It opens menus with the
-Menu key and Shift+F10 too, and closes one of the tree, one of a Language
-Servers row and one of the editor with Escape, checking that no command ran. To aim at a text place it moves the
-caret there with the keyboard, reads the `doc.caret` element, moves the caret
-away and right-clicks the recorded place. The evidence step checks and exports its checkpoints as
-`context-menus-*` files. A headless test drives a test module's tree and list
-menus the same way, without Cargo or rust-analyzer.
-
-The native `command-palette` scenario opens the workspace's `main.rs` and
-operates the palette with the keyboard and pointer: `Ctrl+Shift+P`,
-View > Command Palette…, typing in the search field and a click on it, `Up`,
-`Down`, `Enter`, `Escape`, clicks on rows and a click outside. It checks the
-count of listed commands, that the palette replaces an open context menu, the
-first match with its menu path and shortcut,
-that commands run on the editor's selection and cursor, that a refused entry
-runs nothing, and which part has the keyboard after each close. The evidence step checks and exports its checkpoints as
-`command-palette-*` files. A headless test runs the same workflow on a local
-file and another checks that the
-demo's every registered command is listed.
-
-The native `find-replace-and-go-to-line` scenario opens a source and operates
-Edit > Find, Replace and Go to Line by menu and by Ctrl+F, Ctrl+H and Ctrl+G.
-It types text, steps through matches with Enter, Shift+Enter and the previous
-and next buttons, toggles case, whole word and regular expression and reads the
-match count, enters an invalid expression and checks the document stays
-saved, runs Replace and Replace All and reads the changed lines with Go to
-Line, undoes each with one Ctrl+Z, and enters line numbers and columns outside
-the document. Escape and the close buttons must return the keyboard to the
-editor. The same workflow runs headless against a plain text file, and a second
-headless test checks that a read-only file offers search and Go to Line but
-not Replace; others cover a Replace All result over 4 MiB on both search
-routes and the columns of lines with carriage returns. The evidence step
-checks and exports its checkpoints `found-text`, `regular-expression-found`,
-`invalid-expression-reported`, `replaced-all` and `go-to-line-refused` as
-`find-replace-*` files.
-
-The native `navigation-history` scenario gives the two finder fixture
-projects readers of 60 lines and jumps between them with Find File and Go to
-Line. It walks back and forward with `Alt+Left`, `Alt+Right`, Go > Back and
-Go > Forward, checking the file, line and column each time, and sees each menu
-item disabled with its reason where there is nowhere to go. It closes a tab and
-returns to it, shortens a closed file so that a place in it lands at the end of
-the text, and removes a closed file so that its places are skipped with a
-message. The evidence step checks and exports
-its checkpoints as `navigation-history-*` files. A headless test walks the
-same history. The
-diagnostics and navigation scenario also returns from a definition and from a
-listed result with `Alt+Left` and `Alt+Right`.
+`retrowork-evidence` step requires the scenario to pass and checks the
+checkpoints `before-exit`, `restored`, `recent-projects`, `empty-start` and
+`recent-project-in-empty-start`, each with its screenshot, snapshot and trace.
+While the scenario is under review, the step exports them with each
+instance's state file and exit report as `session-restore-*` files.
+Checkpoints of a restarted instance carry its name first, such as
+`second-01-restored.png`.
 
 Every other native scenario starts with its own new state directory, so no
 scenario restores the session of another.
 
-## Control coverage
+The headless test
+`line_commands_and_bracket_matching_work_by_keyboard_and_pointer` opens a Rust
+source, replaces its text with four lines and operates every line command
+from the Edit menu with the pointer and from its shortcut: Indent, Toggle
+Comment (the indentation must stay) and Outdent on one line, Move Line Down
+and Up (and the refusal on the last line), Toggle Comment on three selected
+lines undone by one Ctrl+Z, Duplicate Line, and Delete Line on one line and
+on two selected lines undone by one Ctrl+Z. Each step reads the cursor line
+and its number, and Select All reads the whole text after the moves, the
+comment of the selected lines and its undo, and the duplicates and deletes.
+It then types a Rust function, checking the closing bracket and quote,
+stepping over them, the indentation Enter keeps, an unpaired lifetime quote
+and a bracket inside a character literal, and reads the `doc.brackets`
+element while moving the cursor over brackets. Another headless test runs
+Indent and Outdent on a selection that ends at the start of a line, forward
+and reversed, and checks that the next line is untouched.
 
-The native runner asks the application for every contributed control (menu
-items, toolbar buttons, dock tabs, shortcuts) and counts those a passing
-scenario operated, from `ui.activate` events. Controls operated just before
-the application quits are read from its exit report. A control no scenario
-operates fails the run. A new contributed control therefore needs a scenario
-step with an assertion on what it visibly does.
+A headless test drives a test module's tree and list menus by pointer, the
+Menu key and Shift+F10, without Cargo or rust-analyzer: a right-click acts on
+the node or row under the pointer, a disabled item shows its reason, and
+Escape runs nothing. `complete_from_the_editor_context_menu_uses_the_caret_list`
+asks rust-analyzer for completion from the editor's context menu. To aim at a
+text place it reads the `doc.caret` element there, moves the caret away and
+right-clicks the recorded place.
+
+The headless test `command_palette_runs_commands_by_keyboard_and_pointer`
+opens a local `main.rs` and operates the palette with the keyboard and
+pointer: `Ctrl+Shift+P`, View > Command Palette…, typing in the search field
+and a click on it, `Up`, `Down`, `Enter`, `Escape`, clicks on rows and a
+click outside. It checks the count of listed commands, that the palette
+replaces an open context menu, the first match with its menu path and
+shortcut, that commands run on the editor's selection and cursor, that a
+refused entry runs nothing, and which part has the keyboard after each close.
+Another headless test checks that every registered command of the demo is
+listed.
+
+The headless test `find_and_replace_search_the_source_by_keyboard_and_pointer`
+opens a plain text file and operates Edit > Find, Replace and Go to Line by
+menu and by Ctrl+F, Ctrl+H and Ctrl+G. It types text, steps through matches
+with Enter, Shift+Enter and the previous and next buttons, toggles case,
+whole word and regular expression and reads the match count, enters an
+invalid expression and checks the document stays saved, runs Replace and
+Replace All and reads the changed lines with Go to Line, undoes each with one
+Ctrl+Z, and enters line numbers and columns outside the document. Escape and
+the close buttons must return the keyboard to the editor. An editor test
+checks that a read-only file offers search and Go to Line but not Replace,
+and a platform test refuses a Replace All result over its size limit.
+
+The headless test `back_and_forward_walk_the_history_by_keyboard_and_menu`
+gives the two finder fixture projects readers of 60 lines and jumps between
+them with Find File and Go to Line. It walks back and forward with
+`Alt+Left`, `Alt+Right`, Go > Back and Go > Forward, checking the file, line
+and column each time.
 
 ## Evidence
 
 `target/e2e/` after a native run:
 
 - `report.json`: tier, input route, display, the GPU adapter the window
-  reported, every scenario with its outcome, duration and files, the negative
-  controls, and control coverage;
+  reported, and every scenario with its outcome, duration and files;
 - per scenario: numbered screenshots, each with its matching element snapshot
   and event trace (`*.snapshot.json`, `*.trace.json`), application logs and
   exit reports;
@@ -592,16 +412,15 @@ This correlates the X-server image with semantic evidence, not physical
 monitor presentation. Ordinary windows do not draw the automation marker.
 
 The gate's last step, `retrowork-evidence`, requires every scenario in
-`SUBJECTS` (`crates/testkit/src/evidence.rs`) to have passed, the checkpoints
-reviewers inspect to exist with their snapshot and trace, and the four command
-palette input faults to have been detected with their after checkpoints. It
-also requires the coverage summary. With
+`SUBJECTS` (`crates/testkit/src/evidence.rs`) to have passed, and the
+checkpoints reviewers inspect to exist with their snapshot and trace. It also
+requires the coverage summary. With
 `--into`, which the gate passes when `KTASK_ARTIFACT_DIR` is set, it exports
 for review:
 
 - `e2e-report.json` and `coverage-summary.txt`, always;
 - the checkpoints, other named screenshots and records of each scenario in
-  `UNDER_REVIEW` (including the four input-fault checkpoints for the palette), the short
+  `UNDER_REVIEW`, the short
   list of scenarios under review in the same file. Each change replaces that
   list with the scenarios it adds or alters. Evidence of other scenarios is
   still checked but stays in `target/e2e`. A change that adds or alters no
@@ -633,18 +452,16 @@ and log-stats.
 Stable rustdoc runs their doctests separately. The remaining workspace packages
 run normally, including the headless UI suite.
 
-A focused native run checks the selected scenario's checkpoints. Selecting
-`command-palette` also runs the four input faults and checks each after
-checkpoint, unless `--skip-negative-controls` is supplied. The full gate
-runs focused checks for the native plugin view and session restore, then the
-full native suite.
+A native run of one scenario, selected with `--only`, checks that scenario's
+checkpoints. The gate runs the full native suite and, when packaging
+changed, `installed-application` alone.
 
 ## Running
 
 ```sh
 cargo test --workspace                               # all cargo tests, including headless GPUI
-cargo run -p retrowork-testkit --bin retrowork-e2e                                # native suite with negative controls
-cargo run -p retrowork-testkit --bin retrowork-e2e -- --only command-palette --artifacts target/e2e-palette
+cargo run -p retrowork-testkit --bin retrowork-e2e                                # native suite
+cargo run -p retrowork-testkit --bin retrowork-e2e -- --only debug-rust --artifacts target/e2e-debug
 cargo run -p retrowork-testkit --bin retrowork-e2e -- --list
 cargo test -p retrowork-testkit --test headless filter_by_keyboard
 ```
@@ -655,8 +472,13 @@ set. The application then renders with Mesa's software Vulkan driver. Run
 directly, the native suite needs a Wayland session with Xwayland, or
 `RETROWORK_E2E_DISPLAY` naming an X display with XTEST, plus a Vulkan driver.
 Without them it exits with status 2 and says what is missing; the gate fails.
-Exit status 1 means a scenario failed, a negative control went undetected, or
-a control was not exercised.
+Exit status 1 means a scenario failed.
+
+Every test kit binary links the whole application. `.cargo/config.toml`
+builds them without debug information, so each is a few megabytes instead of
+about a gigabyte and a test build links them in seconds within the gate
+host's memory. Panic messages still name the file and line; backtraces show
+function names only.
 
 ## Adding a UI test
 
@@ -666,8 +488,9 @@ a control was not exercised.
 2. Add steps to a scenario, or a new `Scenario`, using only `Ui` operations.
    Assert on what the user would see: element text, selection, focus, Output
    lines, and the trace for cause and order.
-3. Add the scenario to `scenario_tests!` in `tests/headless.rs`, unless it
-   needs real processes or operating-system behavior.
+3. Add the scenario to `scenario_tests!` in `tests/headless.rs`. Mark it
+   `native` only when it is the one scenario of an everyday Rust workflow,
+   and then do not also run it headless.
 4. Run `cargo test --workspace` and `cargo run -p retrowork-testkit --bin retrowork-e2e`; look at the screenshots.
 
 ## System folder picker
@@ -691,6 +514,6 @@ System-picker PNGs capture the chooser's X drawable. They are external-window
 evidence, not workbench frame-marker snapshots. Project and editor checkpoints
 still require frame-matched workbench screenshots, state and trace. Native tests
 wait for the picker to close and its asynchronous result to reach the application
-before issuing another command. Filesystem-backed open workflows run in
-the native suite; GPUI's deterministic headless scheduler does not accept wakes
-from those real worker threads.
+before issuing another command. Headless tests that wait for real worker
+threads, such as filesystem-backed opens, call `allow_parking` so that GPUI's
+deterministic test scheduler accepts their wakes.

@@ -39,8 +39,10 @@ check_log_pid=$!
 xvfb_pid=
 trap 'check_status=$?; [[ -z $xvfb_pid ]] || kill "$xvfb_pid"; exec 1>&- 2>&-; wait "$check_log_pid"; exit "$check_status"' EXIT
 
+# Each heading says when its step started, so step durations can be read
+# from the log.
 step() {
-    printf '\n==> %s\n' "$*"
+    printf '\n==> %s (at %d s)\n' "$*" "$SECONDS"
 }
 
 focused_native() {
@@ -70,6 +72,23 @@ focused_native() {
         fi
     fi
     return "$status"
+}
+
+# Succeeds when the install script, the application crate or a Cargo manifest
+# differs from where this branch left main, in commits, uncommitted edits or
+# new files. Lines that only set a version do not count, so raising the
+# version does not package; a changed dependency still shows in other lines.
+# Fixture projects are not packaged. When the base is unknown, it succeeds.
+packaging_changed() {
+    local -a paths=(scripts/install.sh apps/demo ':(glob)**/Cargo.toml'
+        ':(glob)**/Cargo.lock' ':(exclude)fixtures')
+    local base diff
+    base=$(git merge-base HEAD main) || return 0
+    [[ -z $(git ls-files --others --exclude-standard -- "${paths[@]}") ]] || return 0
+    diff=$(git diff --unified=0 --text "$base" -- "${paths[@]}") || return 0
+    awk '/^(\+\+\+|---) / { next }
+        /^[-+]/ && !/^[-+]version = "[^"]*"$/ { changed = 1 }
+        END { exit !changed }' <<<"$diff"
 }
 
 step "Build prerequisites"
@@ -128,14 +147,16 @@ fi
 step "UI test prerequisites"
 bash scripts/prereqs.sh ui
 
-step "Focused native tests: real executable, real window, XTEST input"
-cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-testkit
-cargo build --locked -p retrowork-language-server --bin retrowork-fake-language-server
-focused_native focused-native-plugin-view native-plugin-view custom-control-updated
-focused_native focused-session-restore session-restore-across-restart restored
-
 step "Native end-to-end tests: real executable, real window, XTEST input"
+cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-testkit
 cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --artifacts "$PWD/target/e2e"
+
+step "Installed application, when the install script, application crate or Cargo manifests changed"
+if packaging_changed; then
+    focused_native installed-application installed-application plugin-output
+else
+    echo "Packaging inputs are unchanged since main; the installed application is not checked."
+fi
 
 step "Line coverage (at least 90% across platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs and log-stats, and at least 90% across platform, projects, cargo, logs and log-stats)"
 bash scripts/test-coverage.sh
@@ -147,4 +168,4 @@ cargo run --locked -q -p retrowork-testkit --bin retrowork-evidence -- \
     ${KTASK_ARTIFACT_DIR:+--into "$KTASK_ARTIFACT_DIR"}
 
 printf '\nPerformance tests disabled until exclusive host access is available.\n'
-printf 'check: passed. Evidence: target/e2e/report.json, target/coverage/summary.txt\n'
+printf 'check: passed in %d s. Evidence: target/e2e/report.json, target/coverage/summary.txt\n' "$SECONDS"

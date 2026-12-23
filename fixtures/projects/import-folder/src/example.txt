@@ -1,3 +1,0 @@
-A read-only document.
-Second line.
-Third line.

@@ -1002,7 +1002,7 @@ has no single default set.
 | `bash scripts/check.sh` | The full gate: all checks below except suspended performance tests. Fails if any step fails or cannot run. |
 | `bash scripts/check.sh --fast` | Formatting, Clippy, rustdoc, all `cargo test` suites. No window needed. |
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
-| `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST, including the installed release application. The installation scenario needs `cargo-about`. |
+| `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST: one scenario for each everyday Rust workflow. Add `-- --only installed-application` for the installed release application, which needs `cargo-about`. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |
 | `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the ten measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
 

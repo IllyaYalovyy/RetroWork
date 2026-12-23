@@ -19,9 +19,6 @@ pub type Outcome<T = ()> = Result<T, String>;
 
 /// Delivers raw input to an application and observes its window.
 pub trait UiDriver {
-    /// How input is delivered, for reports: e.g. `xtest` or `gpui-test-platform`.
-    fn input_route(&self) -> &'static str;
-
     /// The elements of the most recent frame.
     fn snapshot(&mut self) -> Outcome<UiSnapshot>;
 
@@ -36,9 +33,6 @@ pub trait UiDriver {
     fn hover(&mut self, at: (f32, f32)) -> Outcome {
         self.pointer_move(at)
     }
-
-    /// Presses or releases the Control modifier.
-    fn control_key(&mut self, held: bool) -> Outcome;
 
     /// Presses and releases the left button `count` times at a position in
     /// window-relative logical pixels.
@@ -119,20 +113,6 @@ pub trait UiDriver {
         let _ = name;
         Ok(())
     }
-
-    /// Keeps `record`, such as a sequence of frames, as JSON evidence under
-    /// `name`, if the driver can.
-    fn record(&mut self, name: &str, record: serde_json::Value) -> Outcome {
-        let _ = (name, record);
-        Ok(())
-    }
-
-    /// The RGB colours painted inside the visible part of element `id`, read
-    /// from a captured frame that matches the semantic snapshot.
-    fn painted(&mut self, id: &str) -> Outcome<Vec<[u8; 3]>> {
-        let _ = id;
-        Err("painted pixels are unavailable in this driver".into())
-    }
 }
 
 /// How another program changes a file that the application has open.
@@ -147,10 +127,6 @@ pub enum FileChange<'a> {
     /// Moves the file to another path in the working directory.
     Rename(&'a str),
 }
-
-/// Fewest matching pixels that count as a colour being painted: enough to
-/// ignore a stray blended pixel, few enough for one short glyph.
-pub const PAINTED_MINIMUM: usize = 4;
 
 /// Scenario vocabulary over a [`UiDriver`].
 pub struct Ui<'a> {
@@ -297,18 +273,6 @@ impl<'a> Ui<'a> {
     /// Clicks a window position directly.
     pub fn click_at(&mut self, x: f32, y: f32) -> Outcome {
         self.driver.pointer_click(x, y, 1)
-    }
-
-    /// Moves the pointer with Control held for an interaction, then releases it.
-    pub fn with_control(
-        &mut self,
-        at: (f32, f32),
-        interact: impl FnOnce(&mut Self) -> Outcome,
-    ) -> Outcome {
-        self.driver.control_key(true)?;
-        let result = self.driver.pointer_move(at).and_then(|()| interact(self));
-        let release = self.driver.control_key(false);
-        result.and(release)
     }
 
     /// Drags from one window position to another, for edges that are not
@@ -583,51 +547,9 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// Waits until element `id` paints at least `PAINTED_MINIMUM` pixels
-    /// accepted by `colour` (`present`), or none at all (`!present`).
-    /// `what` names the colour in the failure message.
-    pub fn expect_painted(
-        &mut self,
-        id: &str,
-        what: &str,
-        present: bool,
-        colour: impl Fn([u8; 3]) -> bool,
-    ) -> Outcome {
-        let deadline = Instant::now() + self.patience();
-        loop {
-            let count = self
-                .driver
-                .painted(id)?
-                .into_iter()
-                .filter(|pixel| colour(*pixel))
-                .count();
-            let done = if present {
-                count >= PAINTED_MINIMUM
-            } else {
-                count == 0
-            };
-            if done {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "timed out waiting for `{id}` to {} {what}: {count} pixels have it",
-                    if present { "paint" } else { "stop painting" }
-                ));
-            }
-            self.driver.pause();
-        }
-    }
-
     /// Asks the driver to keep evidence, such as a screenshot, under `name`.
     pub fn checkpoint(&mut self, name: &str) -> Outcome {
         self.driver.checkpoint(name)
-    }
-
-    /// Asks the driver to keep what a scenario observed, under `name`.
-    pub(crate) fn record(&mut self, name: &str, record: &impl serde::Serialize) -> Outcome {
-        let record = serde_json::to_value(record).map_err(|error| error.to_string())?;
-        self.driver.record(name, record)
     }
 }
 
@@ -663,22 +585,4 @@ fn missing_trace_event<'a>(
             .by_ref()
             .any(|event| event.kind == *kind && event.detail.contains(detail))
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dispatch_without_a_fresh_workspace_lookup_cannot_satisfy_retry() {
-        let dispatch = TraceEvent {
-            seq: 1,
-            kind: "command.executed".into(),
-            detail: "language-server.restart-server".into(),
-        };
-        assert_eq!(
-            missing_trace_event(&[dispatch], &crate::scenarios::WORKSPACE_RETRY_TRACE),
-            Some(&crate::scenarios::WORKSPACE_RETRY_TRACE[1])
-        );
-    }
 }

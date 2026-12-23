@@ -20,12 +20,6 @@ const NOTE: &str = "git-project/src/note.txt";
 const SCROLL: &str = "git-project/src/view-scroll.txt";
 const REJECT: &str = "git-project/.git/reject-commit";
 const WORKING: &str = "changed\nkeep\nalpha\nbeta\ngamma\nomega\nnew end\n";
-pub(super) const LONG_GENERATED_FILE: &str = concat!(
-    "generated/emitted_workspace_metadata_for_the_native_project_tree_fixture_",
-    "with_a_filename_long_enough_to_require_truncation_in_both_the_projects_dock_",
-    "and_the_git_changes_view_at_the_default_test_window_size.rs",
-);
-pub(super) const REMOVED_GENERATED_FILE: &str = "generated/removed.rs";
 
 /// Advances to the second hunk and checks that the shortcut reached it.
 pub fn next_git_change(ui: &mut Ui<'_>) -> Outcome {
@@ -478,32 +472,6 @@ fn io<T>(result: std::io::Result<T>, what: &str) -> Outcome<T> {
     result.map_err(|error| format!("{what}: {error}"))
 }
 
-/// Reviews and stages the saved Rust change before committing it through Changes.
-pub fn commit_everyday(ui: &mut Ui<'_>, message: &str) -> Outcome {
-    open_git_changes(ui)?;
-    let path = ":file:greeter/src/expectation.rs";
-    let row = group_row(ui, "Unstaged", path)?;
-    ui.double_click(&row)?;
-    ui.expect_text_contains(BASE, "index · greeter/src/expectation.rs")?;
-    ui.expect_present(BASE_SOURCE)?;
-    ui.click("doc.source")?;
-    ui.press("ctrl-home")?;
-    ui.press("down")?;
-    ui.expect_text_contains("doc.source", "pub struct ExpectedGreeting")?;
-    ui.expect_text_contains(DIFF, "hunk")?;
-    ui.checkpoint("workspace-diff-reviewed")?;
-    for path in [path, ":file:app/src/main.rs", ":file:app/src/workflow.rs"] {
-        let row = group_row(ui, "Unstaged", path)?;
-        file_action(ui, &row, "stage-file")?;
-        group_row(ui, "Staged", path)?;
-        ui.expect_absent(&row)?;
-    }
-    write_message(ui, message)?;
-    click_git_commit(ui)?;
-    ui.expect_text_contains("status.message", "Created commit")?;
-    ui.checkpoint("workspace-committed")
-}
-
 /// Runs Git against a private fixture with host Git configuration disabled.
 pub fn git_fixture(root: &Path, args: &[&str]) -> Outcome<String> {
     let output = io(
@@ -622,50 +590,5 @@ pub fn seed_git(root: &Path) -> Outcome {
     io(
         fs::set_permissions(hook, fs::Permissions::from_mode(0o700)),
         "enable commit hook",
-    )
-}
-
-/// Adds tracked generated paths that exercise status and truncation in tree rows.
-pub fn seed_row_icons_git(root: &Path) -> Outcome {
-    seed_git(root)?;
-    let config = ".retrowork/project.toml";
-    io(
-        fs::create_dir(root.join("generated")),
-        "create generated source root",
-    )?;
-    io(
-        fs::write(
-            root.join(config),
-            "version = 1\nname = \"git-project\"\nprovider = \"projects.files\"\n\n\
-             [[roots]]\ngroup = \"sources\"\npath = \"src\"\n\n\
-             [[roots]]\ngroup = \"generated\"\npath = \"generated\"\n",
-        ),
-        "configure generated source root",
-    )?;
-    for path in [LONG_GENERATED_FILE, REMOVED_GENERATED_FILE] {
-        io(
-            fs::write(root.join(path), "baseline\n"),
-            "write tracked generated source",
-        )?;
-    }
-    git_fixture(root, &["add", config, "generated"])?;
-    git_fixture(
-        root,
-        &[
-            "commit",
-            "-m",
-            "Track generated source fixture",
-            "--",
-            config,
-            "generated",
-        ],
-    )?;
-    io(
-        fs::write(root.join(LONG_GENERATED_FILE), "changed\n"),
-        "modify generated source",
-    )?;
-    io(
-        fs::remove_file(root.join(REMOVED_GENERATED_FILE)),
-        "delete generated source",
     )
 }

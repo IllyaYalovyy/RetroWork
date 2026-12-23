@@ -4,7 +4,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use super::*;
 
-/// Scenario name shared by the headless and native drivers.
+/// Name of the scenario that opens an external terminal from the workbench.
 pub const EXTERNAL_TERMINAL: &str = "external-terminal";
 
 const PROJECT: &str = "terminal-project";
@@ -186,9 +186,4 @@ pub fn external_terminal(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("terminal-root-context")?;
     launch(ui, PROJECT, |ui| ui.click(CONTEXT))?;
     Ok(())
-}
-
-/// Launches a shell while its predecessor and the IDE are still running.
-pub fn launch_terminal_shortcut(ui: &mut Ui<'_>) -> Outcome {
-    launch(ui, PROJECT, |ui| ui.press("alt-shift-t"))
 }

@@ -499,9 +499,8 @@ operated control (`ui.activate`) and every command in the trace. A test can
 therefore show that an outcome followed from input, in order.
 
 With `--automation-socket`, the demo serves an owner-only Unix socket that
-returns the snapshot, the trace, the list of contributed controls and the GPU
-adapter the window renders with, and can inject input into GPUI's event
-dispatch. It cannot run commands or
+returns the snapshot, the trace and the GPU adapter the window renders with,
+and can inject input into GPUI's event dispatch. It cannot run commands or
 change state. With `--exit-report`, the demo writes its trace and control
 list when it quits normally.
 
