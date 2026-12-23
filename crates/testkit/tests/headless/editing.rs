@@ -1,0 +1,914 @@
+//! Editing sources: typing, undo, saving, reloading, indentation, settings
+//! that change open editors, find and replace, and line commands.
+
+use super::*;
+
+/// Adds a button beside the first line, which the next edit removes until the
+/// plugin has looked at the text again.
+struct LineAction;
+
+impl Module for LineAction {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(
+            "test.line-action",
+            "Line Action",
+            semver::Version::new(0, 1, 0),
+        )
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.on_gutter_click(|_, _| Ok(()))?;
+        let command = CommandId::literal("test.line-action.show");
+        cx.command(command.clone(), "Show Line Action", |cx| {
+            let document = cx.shell.active_document().expect("an open source");
+            let revision = document.provider.session().expect("a source").revision();
+            let mark = GutterMark {
+                line: 1,
+                kind: "test-line-action".into(),
+                description: "Line action".into(),
+            };
+            cx.set_gutter_snapshot(document.id, revision, vec![(mark, Tone::Info)])
+        })?;
+        cx.context_menu_item(
+            MenuContext::Gutter("test-line-action".into()),
+            "run",
+            "Run",
+            command.clone(),
+            None,
+            10,
+        )?;
+        cx.key_binding("ctrl-alt-shift-y", command, None)
+    }
+}
+
+#[gpui::test]
+fn typing_moves_no_text_while_gutter_buttons_are_refreshed(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    fs::write(&path, "note\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(LineAction)
+        .build();
+    retrowork_editor::open_source_file(platform.shell_mut(), &path);
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("ctrl-alt-shift-y").unwrap();
+    ui.visible("doc.gutter-action.1").unwrap();
+    let before = ui.visible("doc.caret").unwrap().bounds.x;
+    ui.type_text("x").unwrap();
+    ui.expect_absent("doc.gutter-action.1").unwrap();
+    let typed = ui.visible("doc.caret").unwrap().bounds.x;
+    assert!(
+        (before..before + 15.).contains(&typed),
+        "{before} then {typed}"
+    );
+}
+
+#[gpui::test]
+fn source_gutter_toggles_with_pointer_input_and_tracks_undo(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("sample.txt");
+    fs::write(&source, "original\n").unwrap();
+    let packages = sample_packages();
+    let mut platform = demo_platform(packages.path(), None);
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        source.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "original").unwrap();
+    scenarios::prepare_gutter_marks(&mut ui).unwrap();
+    scenarios::exercise_gutter_marks(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_conflicts(
+    cx: &mut TestAppContext,
+) {
+    use retrowork_platform::{
+        DocumentFactory, DocumentKind, OpenedDocument, SourceModel, ViewEvent,
+        document_file::{Disk, DocumentFile},
+        document_session::{DocumentSession, SourceEvent},
+    };
+    #[derive(Clone)]
+    struct Source(SourceModel);
+    impl ViewProvider for Source {
+        fn content(&self, _: &Shell) -> ViewContent {
+            ViewContent::Source(self.0.clone())
+        }
+        fn can_close(&self) -> Result<(), retrowork_platform::CloseError> {
+            self.0.editing.as_ref().unwrap().can_close()
+        }
+        fn handle(
+            &self,
+            event: ViewEvent,
+            _: &mut retrowork_platform::CommandContext<'_>,
+        ) -> Result<(), retrowork_platform::CommandError> {
+            if let ViewEvent::Native(event) = event
+                && let Some(SourceEvent::Edited(text)) = event.get::<SourceEvent>()
+            {
+                self.0.editing.as_ref().unwrap().edit(text.clone());
+            }
+            Ok(())
+        }
+    }
+    impl DocumentFactory for Source {
+        fn open(
+            &self,
+            _: &str,
+            _: &mut retrowork_platform::CommandContext<'_>,
+        ) -> Result<OpenedDocument, retrowork_platform::CommandError> {
+            Ok(OpenedDocument {
+                title: "Source".into(),
+                provider: Rc::new(self.clone()),
+            })
+        }
+    }
+    struct Plugin(Source);
+    impl Module for Plugin {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.editing", "Editing", semver::Version::new(0, 1, 0))
+        }
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.document_factory(
+                DocumentKind::literal("test.source"),
+                Rc::new(self.0.clone()),
+            )?;
+            cx.command(CommandId::literal("test.open-source"), "Source", |cx| {
+                cx.shell
+                    .open_document(DocumentKind::literal("test.source"), "source");
+                Ok(())
+            })?;
+            cx.key_binding("ctrl-o", CommandId::literal("test.open-source"), None)?;
+            cx.command(
+                CommandId::literal("test.open-other"),
+                "Other source",
+                |cx| {
+                    cx.shell
+                        .open_document(DocumentKind::literal("test.source"), "other");
+                    Ok(())
+                },
+            )?;
+            cx.key_binding("ctrl-p", CommandId::literal("test.open-other"), None)
+        }
+    }
+    for original in ["original", ""] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.txt");
+        std::fs::write(&path, original).unwrap();
+        let file = DocumentFile::open(path, 128).unwrap();
+        let model = SourceModel {
+            text: file.text(),
+            editing: Some(DocumentSession::new(file)),
+            reveal: Some(retrowork_platform::Reveal {
+                point: retrowork_platform::TextPoint::new(1, 1),
+                serial: 1,
+            }),
+            message: String::new(),
+            language: None,
+            style: Default::default(),
+        };
+        let mut driver = Headless::launch(
+            cx,
+            Platform::builder().module(Plugin(Source(model))).build(),
+        );
+        let mut ui = Ui::new(&mut driver);
+        ui.press("ctrl-o").unwrap();
+        ui.click("doc.source").unwrap();
+        ui.press("ctrl-a").unwrap();
+        ui.type_text("x").unwrap();
+        ui.expect_text("doc.source", "x").unwrap();
+        ui.expect_text("doc.save-state", "Modified").unwrap();
+        ui.press("ctrl-w").unwrap();
+        ui.expect_present("doc.source").unwrap();
+        ui.expect_text_contains("status.message", "Unsaved changes")
+            .unwrap();
+        ui.expect_present("dialog.discard.cancel").unwrap();
+        ui.click("doc.source").unwrap();
+        ui.type_text("blocked").unwrap();
+        ui.expect_text("doc.source", "x").unwrap();
+        ui.press("escape").unwrap();
+        ui.expect_absent("dialog.discard.cancel").unwrap();
+        ui.press("ctrl-w").unwrap();
+        ui.expect_present("dialog.discard.cancel").unwrap();
+        ui.press("enter").unwrap();
+        ui.expect_absent("dialog.discard.cancel").unwrap();
+        ui.expect_text("doc.source", "x").unwrap();
+        ui.press("ctrl-q").unwrap();
+        ui.expect_present("doc.source").unwrap();
+        ui.click("dialog.discard.cancel").unwrap();
+        ui.expect_absent("dialog.discard.cancel").unwrap();
+        ui.click("doc.source").unwrap();
+        ui.press("ctrl-z").unwrap();
+        ui.expect_text("doc.source", original).unwrap();
+        ui.expect_text("doc.save-state", "Saved").unwrap();
+        ui.press("ctrl-y").unwrap();
+        ui.expect_text("doc.source", "x").unwrap();
+        ui.press("ctrl-z").unwrap();
+        ui.press("ctrl-w").unwrap();
+        ui.expect_absent("doc.source").unwrap();
+        ui.press("ctrl-o").unwrap();
+        ui.click("doc.source").unwrap();
+        ui.type_text("discard").unwrap();
+        ui.press("ctrl-w").unwrap();
+        ui.click("dialog.discard.confirm").unwrap();
+        ui.expect_absent("doc.source").unwrap();
+        ui.press("ctrl-o").unwrap();
+        ui.press("ctrl-p").unwrap();
+        ui.press("ctrl-q").unwrap();
+        ui.click("dialog.discard.confirm").unwrap();
+        ui.expect_absent("doc.tab.test.source:source").unwrap();
+        ui.expect_present("doc.tab.test.source:other").unwrap();
+        ui.click("dialog.discard.cancel").unwrap();
+        ui.expect_absent("dialog.discard.cancel").unwrap();
+        ui.expect_present("doc.tab.test.source:other").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("source.txt")).unwrap(),
+            original
+        );
+    }
+
+    // Another program changes the file while the buffer holds unsaved edits.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.txt");
+    std::fs::write(&path, "original").unwrap();
+    let file = DocumentFile::open(&path, 128).unwrap();
+    let session = DocumentSession::new(file);
+    let model = SourceModel {
+        text: "original".into(),
+        editing: Some(session.clone()),
+        reveal: Some(retrowork_platform::Reveal {
+            point: retrowork_platform::TextPoint::new(1, 1),
+            serial: 1,
+        }),
+        message: String::new(),
+        language: None,
+        style: Default::default(),
+    };
+    let mut driver = Headless::launch(
+        cx,
+        Platform::builder().module(Plugin(Source(model))).build(),
+    );
+    let mut ui = Ui::new(&mut driver);
+    ui.press("ctrl-o").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("mine").unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+    std::fs::write(&path, "theirs").unwrap();
+    let baseline = session
+        .baseline()
+        .load(std::sync::atomic::Ordering::Acquire);
+    session.observe(Disk::read(&path, 128), baseline);
+    ui.expect_text("doc.save-state", "Conflict: file changed on disk")
+        .unwrap();
+    ui.expect_text("doc.source", "mine").unwrap();
+    ui.press("ctrl-w").unwrap();
+    ui.expect_present("dialog.discard.cancel").unwrap();
+    ui.press("escape").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let baseline = session
+        .baseline()
+        .load(std::sync::atomic::Ordering::Acquire);
+    session.observe(Disk::read(&path, 128), baseline);
+    ui.expect_text("doc.save-state", "Conflict: file deleted on disk")
+        .unwrap();
+    ui.expect_text("doc.source", "mine").unwrap();
+    ui.checkpoint("conflict-keeps-edits").unwrap();
+}
+
+#[gpui::test]
+fn save_picker_cancellation_and_response_keep_the_original_document_identity(
+    cx: &mut TestAppContext,
+) {
+    use retrowork_platform::{
+        DocumentFactory, DocumentKind, OpenedDocument, SavePathRequest, TextModel,
+    };
+    struct Provider;
+    impl ViewProvider for Provider {
+        fn content(&self, _: &Shell) -> ViewContent {
+            ViewContent::Text(TextModel::default())
+        }
+    }
+    impl DocumentFactory for Provider {
+        fn open(
+            &self,
+            resource: &str,
+            _: &mut retrowork_platform::CommandContext<'_>,
+        ) -> Result<OpenedDocument, retrowork_platform::CommandError> {
+            Ok(OpenedDocument {
+                title: resource.into(),
+                provider: Rc::new(Provider),
+            })
+        }
+    }
+    struct Plugin;
+    impl Module for Plugin {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.picker", "Picker", semver::Version::new(0, 1, 0))
+        }
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            cx.document_factory(DocumentKind::literal("test.file"), Rc::new(Provider))?;
+            cx.command(CommandId::literal("test.open"), "Open", |cx| {
+                cx.shell
+                    .open_document(DocumentKind::literal("test.file"), "original");
+                Ok(())
+            })?;
+            cx.key_binding("ctrl-o", CommandId::literal("test.open"), None)?;
+            cx.command(CommandId::literal("test.save-as"), "Save As", |cx| {
+                if let Some(args) = cx.args {
+                    let id = serde_json::from_value(args["document"].clone()).unwrap();
+                    let resource = cx.shell.document(id).unwrap().resource.clone();
+                    cx.shell.set_status(format!(
+                        "Chosen for {resource}: {}",
+                        args["path"].as_str().unwrap()
+                    ));
+                } else {
+                    cx.shell.choose_save_path(SavePathRequest {
+                        document: cx.shell.active_document().unwrap().id,
+                        directory: "/tmp".into(),
+                        name: "copy.rs".into(),
+                        command: CommandId::literal("test.save-as"),
+                    });
+                }
+                Ok(())
+            })?;
+            cx.key_binding("ctrl-shift-s", CommandId::literal("test.save-as"), None)
+        }
+    }
+    let platform = Platform::builder().module(Plugin).build();
+    let inbox = platform.services().inbox().clone();
+    let mut driver = Headless::launch(cx, platform);
+    Ui::new(&mut driver).press("ctrl-o").unwrap();
+    Ui::new(&mut driver).press("ctrl-shift-s").unwrap();
+    assert!(driver.cx.did_prompt_for_new_path());
+    driver.cx.simulate_new_path_selection(|_| None);
+    driver.frame();
+    assert!(
+        !driver
+            .snapshot()
+            .unwrap()
+            .text("status.message")
+            .unwrap_or_default()
+            .starts_with("Chosen")
+    );
+    Ui::new(&mut driver).press("ctrl-shift-s").unwrap();
+    inbox
+        .try_post(Box::new(|cx| {
+            cx.shell
+                .open_document(DocumentKind::literal("test.file"), "other")
+        }))
+        .unwrap();
+    driver.frame();
+    driver.cx.simulate_new_path_selection(|directory| {
+        assert_eq!(directory, Path::new("/tmp"));
+        Some(directory.join("copy.rs"))
+    });
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("status.message", "Chosen for original: copy.rs")
+        .unwrap();
+    ui.expect_tooltip("status.message", "Chosen for original: /tmp/copy.rs")
+        .unwrap();
+}
+
+#[gpui::test]
+fn rust_sources_highlight_while_typing_incomplete_code_and_unicode(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let notes = directory.path().join("notes.txt");
+    let main = directory.path().join("main.rs");
+    // Larger than the editor parses on the UI thread, so every change leaves
+    // a background parse pending. GPUI's test clock never lets that parse
+    // finish here: typed text appearing proves input does not wait for it.
+    let large = "fn item() -> u32 { 1 }\n".repeat(12_000);
+    fs::write(&notes, "fn main() {}\n").unwrap();
+    fs::write(&main, &large).unwrap();
+    let mut platform = build_platform(&Options::default());
+    for path in [&notes, &main] {
+        platform.shell_mut().open_document(
+            retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+            path.to_str().unwrap(),
+        );
+        platform.flush_requests().unwrap();
+    }
+    let notes_tab = format!("doc.tab.projects.source:{}", notes.display());
+    let main_tab = format!("doc.tab.projects.source:{}", main.display());
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "fn item() -> u32 { 1 }")
+        .unwrap();
+    ui.expect_text("doc.language", "rust").unwrap();
+    ui.expect_text_contains("doc.position", "· rust").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-end").unwrap();
+    ui.type_text("fn é日本 { let s = 1").unwrap();
+    ui.expect_text_contains("doc.source", "fn é日本 { let s = 1")
+        .unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+    ui.expect_text_contains("doc.position", "Ln 12001,")
+        .unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.type_text("// ü ").unwrap();
+    ui.expect_text("doc.source", "// ü fn item() -> u32 { 1 }")
+        .unwrap();
+    ui.expect_text("doc.language", "rust").unwrap();
+
+    ui.click(&notes_tab).unwrap();
+    ui.expect_text("doc.source", "fn main() {}").unwrap();
+    ui.expect_text("doc.language", "").unwrap();
+    ui.wait_for("plain text without a language", |snapshot| {
+        snapshot
+            .text("doc.position")
+            .is_some_and(|status| !status.contains("rust"))
+    })
+    .unwrap();
+    ui.click(&main_tab).unwrap();
+    ui.expect_text("doc.language", "rust").unwrap();
+    ui.press("ctrl-w").unwrap();
+    ui.click("dialog.discard.confirm").unwrap();
+    ui.expect_absent(&main_tab).unwrap();
+    ui.expect_text("doc.language", "").unwrap();
+    assert_eq!(fs::read_to_string(&main).unwrap(), large);
+}
+
+#[gpui::test]
+fn save_all_operates_background_source_tabs_without_switching_them(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.rs");
+    let second = directory.path().join("second.rs");
+    fs::write(&first, "first").unwrap();
+    fs::write(&second, "second").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .build();
+    for path in [&first, &second] {
+        platform.shell_mut().open_document(
+            retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+            path.to_str().unwrap(),
+        );
+        platform.flush_requests().unwrap();
+    }
+    let first_tab = format!("doc.tab.projects.source:{}", first.display());
+    let second_tab = format!("doc.tab.projects.source:{}", second.display());
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "second").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("second edited").unwrap();
+    ui.click(&first_tab).unwrap();
+    ui.expect_text("doc.source", "first").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("first edited").unwrap();
+    ui.press("ctrl-alt-s").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    ui.expect_selected(&first_tab, true).unwrap();
+    ui.click(&second_tab).unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    assert_eq!(fs::read_to_string(&first).unwrap(), "first edited");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "second edited");
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+    ui.click("menu.file").unwrap();
+    ui.click("menu.file.save-all").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    assert_ne!(fs::read_to_string(&second).unwrap(), "second edited");
+}
+
+#[gpui::test]
+fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (original, target) = (root.join("source.rs"), root.join("target.rs"));
+    fs::write(&original, "original").unwrap();
+    fs::write(&target, "theirs").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .build();
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        original.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    scenarios::replace_source_text(&mut Ui::new(&mut driver), "mine").unwrap();
+    let ask = |driver: &mut Headless| {
+        Ui::new(driver).press("ctrl-shift-s").unwrap();
+        driver.frame();
+        assert!(driver.cx.did_prompt_for_new_path());
+        driver
+            .cx
+            .simulate_new_path_selection(|_| Some(target.clone()));
+        Ui::new(driver)
+            .expect_text_contains("dialog.overwrite.message", "Replace target.rs?")
+            .unwrap();
+    };
+    let unchanged = || {
+        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "theirs");
+    };
+
+    for refusal in ["escape", "enter", "dialog.overwrite.cancel"] {
+        ask(&mut driver);
+        let mut ui = Ui::new(&mut driver);
+        let mark = ui.trace_mark().unwrap();
+        match refusal {
+            "escape" | "enter" => ui.press(refusal).unwrap(),
+            button => ui.click(button).unwrap(),
+        }
+        ui.expect_absent("dialog.overwrite.confirm").unwrap();
+        ui.expect_trace(mark, &[("dialog.closed", "overwrite.cancel")])
+            .unwrap();
+        ui.expect_text("status.message", "Replace cancelled")
+            .unwrap();
+        ui.expect_text("doc.save-state", "Modified").unwrap();
+        unchanged();
+    }
+
+    ask(&mut driver);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("dialog.overwrite.confirm").unwrap();
+    ui.expect_absent("dialog.overwrite.confirm").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    ui.expect_present(&format!("doc.tab.projects.source:{}", target.display()))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+}
+
+#[gpui::test]
+fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.rs");
+    fs::write(&path, "original").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .build();
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+    let tab = format!("doc.tab.projects.source:{}", path.display());
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "original").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("mine").unwrap();
+    fs::write(&path, "external").unwrap();
+    ui.click("menu.file").unwrap();
+    ui.click("menu.file.reload").unwrap();
+    ui.click("dialog.discard.cancel").unwrap();
+    ui.expect_text("doc.source", "mine").unwrap();
+    ui.click("menu.file").unwrap();
+    ui.click("menu.file.reload").unwrap();
+    ui.click("dialog.discard.confirm").unwrap();
+    ui.expect_text("doc.source", "external").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    ui.expect_text_contains("status.message", "Reloaded")
+        .unwrap();
+    ui.expect_selected(&tab, true).unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.expect_text("doc.source", "external").unwrap();
+    fs::remove_file(&path).unwrap();
+    ui.click("menu.file").unwrap();
+    ui.click("menu.file.reload").unwrap();
+    ui.expect_text_contains("doc.save-state", "Cannot reload")
+        .unwrap();
+    ui.expect_text("doc.source", "external").unwrap();
+    fs::write(&path, "recovered").unwrap();
+    ui.click("menu.file").unwrap();
+    ui.click("menu.file.reload").unwrap();
+    ui.expect_text("doc.source", "recovered").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+}
+
+#[gpui::test]
+fn commands_act_on_the_cursor_the_editor_shows(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.rs");
+    fs::write(&path, "fn main() {}\nlet value = 1;\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .build();
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "fn main() {}").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    for _ in 0..4 {
+        ui.press("right").unwrap();
+    }
+    ui.expect_text_contains("doc.position", "Ln 2, Col 5")
+        .unwrap();
+    let session = driver.cx.read(|cx| {
+        let platform = driver.workbench.read(cx).platform();
+        let document = platform.shell().active_document().unwrap();
+        document.provider.session().unwrap()
+    });
+    // A cursor update the session missed, as a reveal can leave it.
+    session.set_cursor(retrowork_platform::TextPoint::new(1, 1));
+    driver.frame();
+    assert_eq!(session.cursor(), retrowork_platform::TextPoint::new(2, 5));
+}
+
+/// Opens each of `files` as a source document in a platform that has the
+/// editor and the workbench's settings, reading user settings from `settings`.
+fn editing_platform(settings: &Path, files: &[&Path]) -> Platform {
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .user_settings(settings)
+        .build();
+    for path in files {
+        platform.shell_mut().open_document(
+            retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+            path.to_str().unwrap(),
+        );
+        platform.flush_requests().unwrap();
+    }
+    platform
+}
+
+#[gpui::test]
+fn tab_and_enter_insert_the_indentation_in_effect(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    fs::write(&settings, "[editor]\ntab-width = 2\n").unwrap();
+    let project = directory.path().join("project");
+    let hard = project.join("hard");
+    let wide = project.join("wide");
+    fs::create_dir_all(&hard).unwrap();
+    fs::create_dir_all(&wide).unwrap();
+    fs::write(hard.join("rustfmt.toml"), "hard_tabs = true\n").unwrap();
+    fs::write(wide.join(".editorconfig"), "[*.rs]\nindent_size = 3\n").unwrap();
+    let files = [
+        project.join("plain.rs"),
+        hard.join("hard.rs"),
+        wide.join("wide.rs"),
+    ];
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let platform = editing_platform(&settings, &files.each_ref().map(|file| file.as_path()));
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let tab = |file: &Path| format!("doc.tab.projects.source:{}", file.display());
+
+    // The settings: two spaces. Enter after a brace indents one level and
+    // Tab adds another.
+    ui.click(&tab(&files[0])).unwrap();
+    ui.expect_text("doc.indentation", "Spaces: 2 (settings)")
+        .unwrap();
+    scenarios::indent_after_brace(&mut ui, "fn f() {", "  ", "    ").unwrap();
+    ui.expect_text_contains("doc.position", "Spaces: 2")
+        .unwrap();
+
+    // A rustfmt.toml that asks for hard tabs overrides the spaces setting.
+    ui.click(&tab(&files[1])).unwrap();
+    ui.expect_text("doc.indentation", "Tabs: 2 (rustfmt.toml)")
+        .unwrap();
+    scenarios::indent_after_brace(&mut ui, "fn f() {", "\t", "\t\t").unwrap();
+
+    // An .editorconfig width overrides the setting's width.
+    ui.click(&tab(&files[2])).unwrap();
+    ui.expect_text("doc.indentation", "Spaces: 3 (.editorconfig)")
+        .unwrap();
+    scenarios::indent_after_brace(&mut ui, "fn f() {", "   ", "      ").unwrap();
+}
+
+/// Waits for `condition`, which depends on a settings file being read in the
+/// background.
+fn wait_until(driver: &mut Headless, what: &str, condition: impl Fn(&mut Headless) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !condition(driver) {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+        driver.frame();
+    }
+}
+
+fn theme_is_dark(driver: &mut Headless) -> bool {
+    driver.cx.read(|cx| {
+        use gpui::component::ActiveTheme as _;
+        cx.theme().is_dark()
+    })
+}
+
+#[gpui::test]
+fn the_theme_font_and_tab_width_settings_apply_to_open_editors_without_restart(
+    cx: &mut TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    let file = directory.path().join("main.rs");
+    fs::write(&file, "fn main() {}\n").unwrap();
+    let platform = editing_platform(&settings, &[&file]);
+    let mut driver = Headless::launch(cx, platform);
+    Ui::new(&mut driver)
+        .expect_text("doc.indentation", "Spaces: 4 (settings)")
+        .unwrap();
+    assert!(!theme_is_dark(&mut driver), "the default theme is light");
+    let rows = |driver: &mut Headless| {
+        let snapshot = driver.snapshot().unwrap();
+        snapshot.text("doc.font").unwrap().to_owned()
+    };
+    let default_rows = rows(&mut driver);
+    assert!(default_rows.contains("13px, rows 20px"), "{default_rows}");
+    let light_chrome = driver.cx.read(|cx| {
+        use gpui::component::ActiveTheme as _;
+        cx.theme().tab_bar
+    });
+
+    fs::write(
+        &settings,
+        "[workbench]\ntheme = \"dark\"\n\n[editor]\nfont-size = 20\nfont-family = \"Noto Sans Mono\"\ntab-width = 8\ninsert-spaces = false\n",
+    )
+    .unwrap();
+    wait_until(&mut driver, "the dark theme applies", theme_is_dark);
+    wait_until(&mut driver, "the editor settings apply", |driver| {
+        rows(driver).contains("Noto Sans Mono 20px, rows 30px")
+    });
+    Ui::new(&mut driver)
+        .expect_text("doc.indentation", "Tabs: 8 (settings)")
+        .unwrap();
+    let dark_chrome = driver.cx.read(|cx| {
+        use gpui::component::ActiveTheme as _;
+        cx.theme().tab_bar
+    });
+    assert_ne!(light_chrome, dark_chrome);
+
+    // A value the setting refuses leaves everything as it was.
+    fs::write(&settings, "[workbench]\ntheme = \"purple\"\n").unwrap();
+    wait_until(&mut driver, "the file is refused", |driver| {
+        driver.cx.read(|cx| {
+            !driver
+                .workbench
+                .read(cx)
+                .platform()
+                .settings()
+                .problems()
+                .is_empty()
+        })
+    });
+    assert!(theme_is_dark(&mut driver));
+
+    // Following the system, which the test window reports as light.
+    fs::write(&settings, "[workbench]\ntheme = \"system\"\n").unwrap();
+    wait_until(&mut driver, "the theme follows the system", |driver| {
+        !theme_is_dark(driver)
+    });
+    fs::write(&settings, "[workbench]\ntheme = \"dark\"\n").unwrap();
+    wait_until(&mut driver, "the dark theme applies again", theme_is_dark);
+    fs::write(&settings, "[workbench]\ntheme = \"light\"\n").unwrap();
+    wait_until(&mut driver, "the light theme applies", |driver| {
+        !theme_is_dark(driver)
+    });
+}
+
+/// A platform whose only source document is `path`.
+fn platform_with_source(path: &Path) -> Platform {
+    let platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(LogsModule)
+        .build();
+    open_test_source(platform, path)
+}
+
+/// Opens the source before the test launches the window.
+pub(crate) fn open_test_source(mut platform: Platform, path: &Path) -> Platform {
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+    platform
+}
+
+#[gpui::test]
+fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, "one two\nTwo two three\nthree_two two\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "one two").unwrap();
+    scenarios::find_and_replace_in_active_source(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn line_commands_and_bracket_matching_work_by_keyboard_and_pointer(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("main.rs");
+    fs::write(&path, "fn main() {}\n").unwrap();
+    let platform = open_test_source(build_platform(&Options::default()), &path);
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "fn main()").unwrap();
+    scenarios::edit_lines(&mut ui).unwrap();
+    scenarios::type_rust_and_match_brackets(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn sample_language_pairs_and_comments_through_editor_input(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(scenarios::SAMPLE_SOURCE);
+    fs::write(&path, "start").unwrap();
+    let platform = open_test_source(
+        build_platform(&Options {
+            samples: true,
+            ..Options::default()
+        }),
+        &path,
+    );
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::type_sample_language(&mut ui).unwrap();
+    scenarios::comment_sample_language(&mut ui).unwrap();
+    ui.press("ctrl-shift-c").unwrap();
+    ui.expect_text("doc.source", "<item>").unwrap();
+}
+
+/// Selects the first of three Rust lines, which reads `text`, with Shift+Down
+/// from its start, or with Shift+Up from the start of the second line. The
+/// selection then ends at the start of a line, and the caret is at its end or,
+/// when `reversed`, at its start.
+fn select_first_line(ui: &mut Ui<'_>, reversed: bool, text: &str) {
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    if reversed {
+        ui.press("down").unwrap();
+        ui.press("shift-up").unwrap();
+    } else {
+        ui.press("shift-down").unwrap();
+    }
+    ui.expect_text("doc.selection", text).unwrap();
+}
+
+/// Indent and Outdent leave a line alone that the selection only ends before,
+/// keep the selection on the same text and its direction, and are one undo each.
+#[gpui::test]
+fn indent_and_outdent_skip_the_line_a_selection_ends_before(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("main.rs");
+    fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "alpha").unwrap();
+    let document = |ui: &mut Ui<'_>, text: &str| {
+        ui.press("ctrl-a").unwrap();
+        ui.expect_text("doc.selection", text).unwrap();
+    };
+    for reversed in [false, true] {
+        select_first_line(&mut ui, reversed, "alpha\n");
+        ui.press("alt-shift-right").unwrap();
+        // The selection keeps its text, and so its end at the start of line 2.
+        ui.expect_text("doc.selection", "alpha\n").unwrap();
+        document(&mut ui, "    alpha\nbeta\ngamma\n");
+        select_first_line(&mut ui, reversed, "    alpha\n");
+        ui.press("alt-shift-left").unwrap();
+        ui.expect_text("doc.selection", "alpha\n").unwrap();
+        // Shift+Down moves the caret: from the end of the selection it adds
+        // the next line, from the start it shrinks the selection to nothing.
+        ui.press("shift-down").unwrap();
+        let moved = if reversed { "" } else { "alpha\nbeta\n" };
+        ui.expect_text("doc.selection", moved).unwrap();
+        document(&mut ui, "alpha\nbeta\ngamma\n");
+        // One undo reverts the Outdent and one more the Indent.
+        ui.press("ctrl-z").unwrap();
+        document(&mut ui, "    alpha\nbeta\ngamma\n");
+        ui.press("ctrl-z").unwrap();
+        document(&mut ui, "alpha\nbeta\ngamma\n");
+        ui.expect_text("doc.save-state", "Saved").unwrap();
+    }
+}

@@ -1,25 +1,30 @@
-//! The evidence of a full gate run: which files it must hold, and which of
-//! them are copied out of the reusable `target` directory for review.
+//! The evidence of native UI runs: what each scenario must leave, and which
+//! files of a full gate run are copied out of the reusable `target`
+//! directory for review.
 //!
-//! The native report names what each scenario saved. For each scenario in
-//! [`SUBJECTS`], the scenario must have passed, the checkpoints reviewers
-//! inspect must be among those named, and every named checkpoint screenshot
-//! must exist with its state snapshot and event trace. A scenario that
-//! restarts the application names its checkpoints with the instance first,
-//! such as `second-01-restored.png`. The line-coverage summary must exist.
+//! A native scenario's report entry names the files it saved in its folder.
+//! A scenario that passed must have recorded each checkpoint it declares,
+//! and every checkpoint screenshot it recorded must have its state snapshot
+//! and event trace; the native runner checks this as each scenario finishes,
+//! through [`scenario_files`]. A scenario that restarts the application names
+//! its checkpoints with the instance first, such as `second-01-restored.png`.
 //!
-//! Only the scenarios in [`UNDER_REVIEW`] have their files exported, together
-//! with other screenshots and records they name when those exist, such as the
-//! system file chooser's screenshot, the whole run's event trace and the state
-//! file each instance left. The report and the coverage summary are always
-//! exported. A file with the same bytes as one already exported is not copied
-//! again. Files already in the export directory that the export does not
-//! overwrite count toward its budget, and an export that would leave the
-//! directory over [`MAX_FILES`] or [`MAX_BYTES`] is refused before anything
-//! is copied. The export directory may hold only regular files; an export
-//! into one holding a directory, a symbolic link or another kind of entry is
-//! refused before anything is copied. The list under review may be empty,
-//! leaving only the report and the summary.
+//! After a full run, [`collect`] requires every scenario of the native suite
+//! to have passed with that evidence, and the line-coverage summary to exist.
+//! The report and the summary are always exported. The scenarios under review
+//! are those whose modules differ from main; their checkpoints are exported
+//! with the other screenshots and records they name when those exist, such as
+//! the system file chooser's screenshot, the whole run's event trace and the
+//! state file each instance left. When that does not fit the budget, only the
+//! last declared checkpoint of each is exported instead.
+//!
+//! A file with the same bytes as one already exported is not copied again.
+//! Files already in the export directory that the export does not overwrite
+//! count toward its budget, and an export that would leave the directory over
+//! [`MAX_FILES`] or [`MAX_BYTES`] is refused before anything is copied. The
+//! export directory may hold only regular files; an export into one holding a
+//! directory, a symbolic link or another kind of entry is refused before
+//! anything is copied.
 
 use std::{
     fmt,
@@ -30,164 +35,7 @@ use std::{
 
 use serde_json::Value;
 
-/// A scenario whose evidence is required.
-pub struct Subject {
-    /// Name of the scenario in the run results.
-    pub scenario: &'static str,
-    /// The checkpoints that reviewers inspect, without their number.
-    pub checkpoints: &'static [&'static str],
-    /// Starts the names of its exported files.
-    pub prefix: &'static str,
-}
-
-/// The scenarios whose evidence is required.
-pub const SUBJECTS: &[Subject] = &[
-    Subject {
-        scenario: "rust-analyzer-diagnostics-and-navigation",
-        checkpoints: &[
-            "diagnostic-underlined",
-            "problem-listed",
-            "problem-opened",
-            "definition-opened",
-            "unsaved-reference-opened",
-            "references-listed",
-            "outdated-result-refused",
-            "symbol-opened",
-            "navigation-on-the-right",
-            "problems-on-the-right",
-            "final",
-        ],
-        prefix: "rust-navigation",
-    },
-    Subject {
-        scenario: "cargo-configuration-and-test-results",
-        checkpoints: &[
-            "configurations",
-            "test-failed",
-            "failure-opened",
-            "failed-test-rerun",
-            "configured",
-            "run-menu-choices",
-            "configured-tests-passed",
-            "argument-input",
-            "run-configuration",
-            "arguments-reached-program",
-            "renamed-duplicated-deleted",
-            "test-run-stopped",
-            "final",
-        ],
-        prefix: "cargo-tests",
-    },
-    Subject {
-        scenario: crate::scenarios::DEBUG_RUST,
-        checkpoints: &[
-            "debug-threads",
-            "debug-stack-end",
-            "debug-enum",
-            "debug-map",
-            "debug-variables",
-            "debug-watch-error",
-            "debug-console",
-            "debug-breakpoint-options",
-            "debug-stack",
-            "debug-watch-refreshed",
-            "debug-session-ended",
-        ],
-        prefix: "debug-rust",
-    },
-    Subject {
-        scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
-        checkpoints: &[
-            "search-projects-opened",
-            "first-search-hit",
-            "unsaved-match",
-            "jumped-to-match",
-            "all-projects",
-            "oversized-paste",
-            "retained-query",
-            "stopped-search",
-            "project-closed",
-        ],
-        prefix: "project-text-search",
-    },
-    Subject {
-        scenario: crate::scenarios::GIT_REVIEW,
-        checkpoints: &[
-            "grouped-changes",
-            "changes-deleted",
-            "head-addition",
-            "reverted-hunk",
-            "append-revealed",
-            "base-selection",
-            "index-gutter",
-            "project-deleted",
-            "saved-edit",
-            "ordinary-gutter",
-            "dock-tab-navigation",
-            "staged-hunk",
-            "confirm-discard-hunk",
-            "commit-hook-failed",
-            "commit-created",
-            "commit-amended",
-        ],
-        prefix: "git-review",
-    },
-    Subject {
-        scenario: "session-restore-across-restart",
-        checkpoints: &[
-            "before-exit",
-            "restored",
-            "recent-projects",
-            "empty-start",
-            "recent-project-in-empty-start",
-        ],
-        prefix: "session-restore",
-    },
-    Subject {
-        scenario: "settings-precedence-and-live-reload",
-        checkpoints: &[
-            "settings-listed",
-            "settings-filtered",
-            "user-value-applied",
-            "project-value-applied",
-            "find-file-limited",
-            "invalid-file-rejected",
-            "restart-pending",
-            "active-project-followed",
-            "final",
-        ],
-        prefix: "settings",
-    },
-];
-
-/// The installed application, whose evidence a run of its own checks.
-pub const INSTALLATION: Subject = Subject {
-    scenario: crate::scenarios::INSTALLED_APP,
-    checkpoints: &[
-        "bundled-plugin-output",
-        "installed-modules",
-        "about-build",
-        "plugin-output",
-    ],
-    prefix: "installed-application",
-};
-
-/// Selects evidence from one scenario after the gate verifies it in full.
-pub struct Review<'a> {
-    /// Name of the scenario in the run results.
-    pub scenario: &'a str,
-    /// Checkpoint names to export. An empty list exports the whole scenario.
-    pub checkpoints: &'a [&'a str],
-    /// Require system chooser screenshots and keep them with selected checkpoints.
-    pub pickers: bool,
-}
-
-/// The scenarios of [`SUBJECTS`] whose evidence is exported for review.
-///
-/// Each change replaces this list with the scenarios it adds or alters, so the
-/// export holds only what reviewers of that change inspect. Evidence of every
-/// other subject is still required but stays in the end-to-end directory.
-pub const UNDER_REVIEW: &[Review<'_>] = &[];
+use crate::scenarios::{self, NATIVE, NativeScenario};
 
 // The supervisor archives at most 256 files per check and 1 GiB per attempt,
 // and an attempt can pass the gate several times. These limits keep each
@@ -213,18 +61,25 @@ pub struct Export {
     pub name: String,
 }
 
-/// Checks the end-to-end evidence in `e2e` and the coverage summary at
-/// `coverage`, and returns the files to export: the report, the files of the
-/// scenarios named in `under_review` and the summary. Returns every problem
-/// found instead when evidence of any subject is missing or `under_review`
-/// names a scenario that is not a subject.
-pub fn collect(
-    e2e: &Path,
-    coverage: &Path,
-    under_review: &[Review<'_>],
-) -> Result<Vec<Export>, Vec<String>> {
-    let mut problems = Vec::new();
-    let mut files = Vec::new();
+/// What a full gate run exports for review.
+#[derive(Debug)]
+pub struct Selection {
+    /// The native scenarios under review, in the order the runner lists them.
+    pub under_review: Vec<&'static str>,
+    /// The report, every file of the scenarios under review and the coverage
+    /// summary.
+    pub whole: Vec<Export>,
+    /// The report, the last declared checkpoint of each scenario under
+    /// review and the coverage summary.
+    pub reduced: Vec<Export>,
+}
+
+/// Checks the evidence of a full native run in `e2e` and the coverage
+/// summary at `coverage`, and selects the files to export. The scenarios
+/// under review are those declared in the `changed` files, given relative to
+/// the workspace. Returns every problem found instead when a scenario of the
+/// suite did not pass or lacks evidence, or the summary is missing.
+pub fn collect(e2e: &Path, coverage: &Path, changed: &[String]) -> Result<Selection, Vec<String>> {
     let report_path = e2e.join("report.json");
     let report: Value = match fs::read(&report_path)
         .map_err(|error| error.to_string())
@@ -233,170 +88,118 @@ pub fn collect(
         Ok(report) => report,
         Err(error) => return Err(vec![format!("{}: {error}", report_path.display())]),
     };
-    files.push(Export {
+    let report_file = Export {
         source: report_path,
         name: "e2e-report.json".into(),
-    });
-
-    for review in under_review {
-        if !SUBJECTS
-            .iter()
-            .any(|subject| subject.scenario == review.scenario)
-        {
-            problems.push(format!(
-                "{} is under review but is not a subject",
-                review.scenario
-            ));
+    };
+    let mut selection = Selection {
+        under_review: Vec::new(),
+        whole: vec![report_file.clone()],
+        reduced: vec![report_file],
+    };
+    let mut problems = Vec::new();
+    for scenario in NATIVE.iter().filter(|scenario| !scenario.is_installed()) {
+        let entry = (report["scenarios"].as_array().into_iter().flatten())
+            .find(|entry| entry["name"].as_str() == Some(scenario.name));
+        if entry.and_then(|entry| entry["status"].as_str()) != Some("passed") {
+            problems.push(format!("the report does not show {} passed", scenario.name));
+        }
+        let evidence: Vec<&str> = (entry.and_then(|entry| entry["evidence"].as_array()))
+            .map(|names| names.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let files = match scenario_files(&e2e.join(scenario.name), scenario, &evidence) {
+            Ok(files) => files,
+            Err(mut missing) => {
+                problems.append(&mut missing);
+                continue;
+            }
+        };
+        let declared_in = |path: &String| {
+            scenarios::native_declared_in(path).is_some_and(|other| other.name == scenario.name)
+        };
+        if changed.iter().any(declared_in) {
+            let last = scenario.checkpoints.last().copied();
+            selection.under_review.push(scenario.name);
+            selection.reduced.extend(
+                (files.iter())
+                    .filter(|file| checkpoint_of_part(&file.source) == last)
+                    .cloned(),
+            );
+            selection.whole.extend(files);
         }
     }
-    for subject in SUBJECTS {
-        let mut subject_files = Vec::new();
-        collect_scenario(
-            &report,
-            e2e,
-            subject.scenario,
-            subject.checkpoints,
-            subject.prefix,
-            &mut subject_files,
-            &mut problems,
-        );
-        if let Some(review) = under_review
-            .iter()
-            .find(|review| review.scenario == subject.scenario)
-        {
-            let is_picker = |file: &Export| {
-                file.name.contains("-system-picker-") && file.name.ends_with(".png")
-            };
-            if review.pickers && !subject_files.iter().any(is_picker) {
-                problems.push(format!(
-                    "{} has no system chooser screenshots",
-                    subject.scenario
-                ));
-            }
-            if !review.checkpoints.is_empty() {
-                let prefixes: Vec<_> = review
-                    .checkpoints
-                    .iter()
-                    .map(|name| format!("-{name}."))
-                    .collect();
-                for (name, prefix) in review.checkpoints.iter().zip(&prefixes) {
-                    if !subject_files.iter().any(|file| file.name.contains(prefix)) {
-                        problems.push(format!(
-                            "{} has no review evidence for `{name}`",
-                            subject.scenario
-                        ));
-                    }
-                }
-                subject_files.retain(|file| {
-                    prefixes.iter().any(|prefix| file.name.contains(prefix))
-                        || (review.pickers && is_picker(file))
-                });
-            }
-            files.append(&mut subject_files);
-        }
-    }
-
     if coverage.is_file() {
-        files.push(Export {
+        let summary = Export {
             source: coverage.to_path_buf(),
             name: "coverage-summary.txt".into(),
-        });
+        };
+        selection.whole.push(summary.clone());
+        selection.reduced.push(summary);
     } else {
         problems.push(format!("missing {}", coverage.display()));
     }
     if problems.is_empty() {
-        Ok(files)
+        Ok(selection)
     } else {
         Err(problems)
     }
 }
 
-/// Checks the required checkpoints in a run of one scenario.
-pub fn check_focused(e2e: &Path, report: &Value, name: &str) -> Result<(), String> {
+/// The files that `scenario` saved in `folder`, which its report entry names
+/// in `evidence`, with export names that start with the scenario's name.
+/// These are its checkpoints with their screenshot, state snapshot and trace,
+/// and the other screenshots and records it names that exist. Returns every
+/// problem found instead: a declared checkpoint that is not among them, or a
+/// checkpoint part that is missing.
+pub fn scenario_files(
+    folder: &Path,
+    scenario: &NativeScenario,
+    evidence: &[&str],
+) -> Result<Vec<Export>, Vec<String>> {
+    let name = scenario.name;
     let mut problems = Vec::new();
     let mut files = Vec::new();
-    let checkpoints = SUBJECTS
-        .iter()
-        .chain([&INSTALLATION])
-        .find(|subject| subject.scenario == name)
-        .map_or(&[][..], |subject| subject.checkpoints);
-    collect_scenario(
-        report,
-        e2e,
-        name,
-        checkpoints,
-        name,
-        &mut files,
-        &mut problems,
-    );
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("\n"))
-    }
-}
-
-/// Requires the named checkpoints and checks every checkpoint the scenario recorded.
-fn collect_scenario(
-    report: &Value,
-    e2e: &Path,
-    name: &str,
-    checkpoints: &[&str],
-    prefix: &str,
-    files: &mut Vec<Export>,
-    problems: &mut Vec<String>,
-) {
-    let scenario = named(&report["scenarios"], name);
-    if scenario.and_then(|entry| entry["status"].as_str()) != Some("passed") {
-        problems.push(format!("the report does not show {name} passed"));
-    }
-    let evidence: Vec<&str> = (scenario.and_then(|entry| entry["evidence"].as_array()))
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let folder = e2e.join(name);
-    if checkpoints.is_empty() && !evidence.iter().any(|file| checkpoint(file).is_some()) {
-        problems.push(format!("the report names no checkpoints of {name}"));
-    }
-    for wanted in checkpoints {
+    for wanted in scenario.checkpoints {
         let listed = evidence
             .iter()
-            .any(|name| checkpoint(name).is_some_and(|(_, checkpoint)| checkpoint == *wanted));
+            .any(|file| (file.strip_suffix(".png")).and_then(checkpoint) == Some(*wanted));
         if !listed {
             problems.push(format!(
                 "the report names no `{wanted}` checkpoint of {name}"
             ));
         }
     }
-    if name == crate::scenarios::EXTERNAL_TERMINAL {
-        let screen = "terminal-screen.txt";
-        let source = folder.join(screen);
-        if evidence.contains(&screen)
-            && source
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    for file in evidence {
+        if let Some(stem) = file.strip_suffix(".png")
+            && checkpoint(stem).is_some()
         {
-            files.push(Export {
-                source,
-                name: format!("{prefix}-{screen}"),
-            });
-        } else {
-            problems.push("the external terminal shell recording is missing".into());
-        }
-    }
-    for file in &evidence {
-        if let Some((stem, _)) = checkpoint(file) {
-            require_parts(&folder, stem, &format!("{prefix}-"), files, problems);
+            for part in PARTS {
+                let source = folder.join(format!("{stem}.{part}"));
+                if source.is_file() {
+                    files.push(Export {
+                        name: format!("{name}-{stem}.{part}"),
+                        source,
+                    });
+                } else {
+                    problems.push(format!("missing {}", source.display()));
+                }
+            }
         } else if (file.ends_with(".png")
             || file.ends_with(".json")
             || file.ends_with(".killed.txt"))
-            && !is_checkpoint_part(file)
+            && checkpoint_of_part(Path::new(file)).is_none()
             && folder.join(file).is_file()
         {
             files.push(Export {
                 source: folder.join(file),
-                name: format!("{prefix}-{file}"),
+                name: format!("{name}-{file}"),
             });
         }
+    }
+    if problems.is_empty() {
+        Ok(files)
+    } else {
+        Err(problems)
     }
 }
 
@@ -443,14 +246,10 @@ impl Plan {
                 mebibytes(existing_bytes)
             ));
         }
-        message.push_str("Largest files:\n");
+        message.push_str("Largest files:");
         for (name, size) in all.into_iter().take(5) {
-            message.push_str(&format!("  {} {name}\n", mebibytes(size)));
+            message.push_str(&format!("\n  {} {name}", mebibytes(size)));
         }
-        message.push_str(
-            "Shorten UNDER_REVIEW, the list of scenarios under review in \
-             crates/testkit/src/evidence.rs, or reduce screenshot size.",
-        );
         Some(message)
     }
 }
@@ -600,17 +399,11 @@ pub fn mebibytes(bytes: u64) -> String {
     format!("{}.{} MiB", tenths / 10, tenths % 10)
 }
 
-/// The entry of `entries` with `name`.
-fn named<'a>(entries: &'a Value, name: &str) -> Option<&'a Value> {
-    (entries.as_array()?.iter()).find(|entry| entry["name"].as_str() == Some(name))
-}
-
-/// For a checkpoint screenshot such as `07-references-listed.png`, or
-/// `second-01-restored.png` from a named instance, its stem and its name
-/// without the instance and the number. A system chooser capture is never one:
-/// the number in its name follows the trace and can have two digits.
-fn checkpoint(name: &str) -> Option<(&str, &str)> {
-    let stem = name.strip_suffix(".png")?;
+/// For the stem of a checkpoint screenshot, such as `07-references-listed`
+/// or `second-01-restored` from a named instance, its name without the
+/// instance and the number. A system chooser capture is never one: the
+/// number in its name follows the trace and can have two digits.
+fn checkpoint(stem: &str) -> Option<&str> {
     if stem.contains("system-picker-") {
         return None;
     }
@@ -618,40 +411,18 @@ fn checkpoint(name: &str) -> Option<(&str, &str)> {
     loop {
         let (segment, after) = rest.split_once('-')?;
         if segment.len() == 2 && segment.bytes().all(|byte| byte.is_ascii_digit()) {
-            return (!after.is_empty()).then_some((stem, after));
+            return (!after.is_empty()).then_some(after);
         }
         rest = after;
     }
 }
 
-/// Whether `name` is the snapshot or trace of a checkpoint, which is
-/// exported with its screenshot.
-fn is_checkpoint_part(name: &str) -> bool {
-    PARTS[1..].iter().any(|part| {
-        (name.strip_suffix(part))
-            .and_then(|stem| stem.strip_suffix('.'))
-            .is_some_and(|stem| checkpoint(&format!("{stem}.png")).is_some())
-    })
-}
-
-/// Requires the screenshot, snapshot and trace of checkpoint `stem` in
-/// `folder`, to be exported with `prefix`.
-fn require_parts(
-    folder: &Path,
-    stem: &str,
-    prefix: &str,
-    files: &mut Vec<Export>,
-    problems: &mut Vec<String>,
-) {
-    for part in PARTS {
-        let source = folder.join(format!("{stem}.{part}"));
-        if source.is_file() {
-            files.push(Export {
-                name: format!("{prefix}{stem}.{part}"),
-                source,
-            });
-        } else {
-            problems.push(format!("missing {}", source.display()));
-        }
-    }
+/// The checkpoint whose screenshot, state snapshot or trace the file at
+/// `path` is.
+fn checkpoint_of_part(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let stem = PARTS
+        .iter()
+        .find_map(|part| name.strip_suffix(part)?.strip_suffix('.'))?;
+    checkpoint(stem)
 }

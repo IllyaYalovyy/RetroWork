@@ -2,6 +2,25 @@
 
 use super::*;
 
+pub(super) const SCENARIO: NativeScenario = NativeScenario {
+    name: "debug-rust",
+    proves: "starts a saved Cargo binary, inspects threads, stack and variables, edits watches and breakpoint rules, evaluates expressions, and controls execution through XTEST",
+    run: NativeRun::DebugProject(debug_rust),
+    checkpoints: &[
+        "debug-threads",
+        "debug-stack-end",
+        "debug-enum",
+        "debug-map",
+        "debug-variables",
+        "debug-watch-error",
+        "debug-console",
+        "debug-breakpoint-options",
+        "debug-stack",
+        "debug-watch-refreshed",
+        "debug-session-ended",
+    ],
+};
+
 const FIXTURE: &str = "fixtures/debug-rust";
 const DEBUG_PATIENCE: Duration = Duration::from_secs(45);
 const STACK_ROWS: &str = "view.rust.debug.stack.row.";

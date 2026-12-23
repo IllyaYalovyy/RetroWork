@@ -1,0 +1,260 @@
+//! Language servers and Rust: a server that cannot start, project trees,
+//! completion and workspace edits.
+
+use super::*;
+
+/// Registers a language server whose program does not exist, for `.fake`
+/// files analysed with their own folder.
+struct MissingServer;
+
+impl Module for MissingServer {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(
+            "test.missing-server",
+            "Missing",
+            semver::Version::new(1, 0, 0),
+        )
+        .depends_on(Dependency::literal(
+            retrowork_language_server::MODULE_ID,
+            "^0.1",
+        ))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let servers: Rc<retrowork_language_server::LanguageServers> = cx.require_service()?;
+        servers.register(
+            cx,
+            retrowork_language_server::ServerSpec {
+                process: None,
+                workspace_command: None,
+                name: "missing-server".into(),
+                language_id: "fake".into(),
+                extensions: vec!["fake".into()],
+                program: "/nonexistent/retrowork-language-server".into(),
+                args: Vec::new(),
+                initialization_options: std::rc::Rc::new(|_, _| serde_json::Value::Null),
+                root: |file| file.parent().map(Path::to_path_buf),
+                workspace_root: None,
+                start_timeout: Duration::from_secs(5),
+                install_hint: "Install it first.".into(),
+            },
+        )
+    }
+}
+
+/// A window with `source.fake` open, whose language server cannot start.
+fn missing_server_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    let path = folder.join("source.fake");
+    fs::write(&path, "text").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_language_server::LanguageServerModule)
+        .module(MissingServer)
+        .build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+    Headless::launch(cx, platform)
+}
+
+/// Shows the failed server in the Language Servers view, then restarts it
+/// through the Tools menu with the pointer.
+fn restart_failed_server(ui: &mut Ui<'_>, folder: &Path) -> Outcome {
+    const TAB: &str = "dock.bottom.tab.language-server.servers";
+    const ROW: &str = "view.language-server.servers.row.0";
+    const RESTART: &str = "menu.tools.restart-language-servers";
+    let failed = "Failed: cannot be started: cannot start `/nonexistent/retrowork-language-server`: \
+                  No such file or directory (os error 2). Install it first.";
+    let row = |restarts: &str| {
+        [
+            "missing-server",
+            &folder.display().to_string(),
+            failed,
+            "0",
+            restarts,
+        ]
+        .join("\t")
+    };
+    ui.click(TAB)?;
+    ui.expect_selected(TAB, true)?;
+    // The file is read on a worker thread before its server is started.
+    ui.allowing(Duration::from_secs(10), |ui| ui.expect_text(ROW, &row("0")))?;
+    ui.checkpoint("server-failed")?;
+    let mark = ui.trace_mark()?;
+    ui.click("menu.tools")?;
+    ui.click(RESTART)?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("ui.mouse_down", ""),
+            (
+                "command.executed",
+                retrowork_language_server::COMMAND_RESTART,
+            ),
+        ],
+    )?;
+    ui.expect_text(ROW, &row("1"))?;
+    ui.click("dock.bottom.tab.output")?;
+    ui.expect_output_contains("Use Tools > Restart Language Servers to start it again.")?;
+    ui.checkpoint("server-restarted")
+}
+
+#[gpui::test]
+fn a_language_server_that_cannot_start_is_listed_and_restarted_from_the_tools_menu(
+    cx: &mut TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = fs::canonicalize(folder.path()).unwrap();
+    let mut driver = missing_server_window(cx, &folder);
+    restart_failed_server(&mut Ui::new(&mut driver), &folder).unwrap();
+}
+
+/// The workspace fixture copied into `folder`, with `app/src/main.rs` open
+/// in a window with the editor, Projects, Cargo and rust-analyzer. Returns the
+/// window and the resource of the open document.
+fn rust_window(cx: &mut TestAppContext, folder: &Path) -> (Headless, String) {
+    let (platform, main) = rust_platform(folder);
+    (Headless::launch(cx, platform), main)
+}
+
+fn rust_platform(folder: &Path) -> (Platform, String) {
+    let workspace = copy_rust_workspace(folder);
+    open_rust_main(&workspace, rust_modules())
+}
+
+fn copy_rust_workspace(folder: &Path) -> PathBuf {
+    let fixture = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/projects/workspace"
+    ));
+    let workspace = folder.join("workspace");
+    copy_dir(fixture, &workspace);
+    workspace
+}
+
+fn open_rust_main(workspace: &Path, builder: PlatformBuilder) -> (Platform, String) {
+    let main = workspace.join("app/src/main.rs").display().to_string();
+    let mut platform = builder.build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        &main,
+    );
+    platform.flush_requests().unwrap();
+    (platform, main)
+}
+
+fn rust_modules() -> PlatformBuilder {
+    Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_cargo::CargoModule)
+        .module(retrowork_language_server::LanguageServerModule)
+        // These tests read no crate modules, so they have no program for it.
+        .module(retrowork_rust::RustModule::new("/missing/retrowork"))
+}
+
+#[gpui::test]
+fn projects_disclosure_and_files_use_the_rows_under_the_pointer(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("module-tree");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/module-tree");
+    retrowork_testkit::e2e::copy_dir(&fixture, &workspace).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_cargo::CargoModule)
+        .build();
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+            Some(&serde_json::json!({ "directory": workspace })),
+        )
+        .unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let library = scenarios::project_node("target:module-tree:lib:module_tree");
+    ui.expect_selected(scenarios::PROJECTS_TAB, true).unwrap();
+    ui.expect_text(&library, "collapsed").unwrap();
+    scenarios::expand_module_tree(&mut ui).unwrap();
+    ui.expect_present(&scenarios::project_node(
+        "source-trees/target:module-tree:lib:module_tree/status",
+    ))
+    .unwrap();
+    ui.click(&format!("{library}.disclosure")).unwrap();
+    ui.expect_text(&library, "collapsed").unwrap();
+
+    ui.click(scenarios::FILES_TAB).unwrap();
+    ui.click(&scenarios::file_node(".")).unwrap();
+    ui.double_click(&scenarios::file_node("workspace-notes.txt"))
+        .unwrap();
+    ui.expect_text_contains("doc.source", "Notes for the module workspace.")
+        .unwrap();
+}
+
+#[gpui::test]
+fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let (mut driver, _) = rust_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::prepare_rust_assistance(&mut ui).unwrap();
+    scenarios::complete_by_context_menu(&mut ui).unwrap();
+}
+
+#[gpui::test]
+fn workspace_edit_preview_uses_the_real_apply_control(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = fs::canonicalize(folder.path()).unwrap();
+    let (mut platform, _) = rust_platform(&folder);
+    let path = folder.join("workspace/greeter/src/lib.rs");
+    let original = fs::read_to_string(&path).unwrap();
+    let (entered, pause) = std::sync::mpsc::sync_channel(1);
+    let (resume, released) = std::sync::mpsc::sync_channel(1);
+    let released = std::sync::Mutex::new(released);
+    let target = path.clone();
+    platform.shell_mut().before_workspace_write(move |file| {
+        if file == target {
+            entered.send(()).map_err(std::io::Error::other)?;
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    });
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::enlarge_edit_preview(&mut ui).unwrap();
+    scenarios::prepare_workspace_rename(&mut ui, true).unwrap();
+    ui.expect_text_contains("doc.source", "greeter::greeting")
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    ui.click("view.language-server.assist.preview.apply")
+        .unwrap();
+    pause.recv_timeout(Duration::from_secs(10)).unwrap();
+    ui.expect_text("status.message", "Applying language edit…")
+        .unwrap();
+    ui.click("menu.view").unwrap();
+    ui.expect_present("menu.view.toggle-left-dock").unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_absent("menu.view.toggle-left-dock").unwrap();
+    resume.send(()).unwrap();
+    ui.expect_text("status.message", "Renamed `greeting` in 3 files")
+        .unwrap();
+    ui.expect_text_contains("doc.source", "greeter::salutation")
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original.replace("greeting", "salutation")
+    );
+}

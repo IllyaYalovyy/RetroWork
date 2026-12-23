@@ -1,0 +1,351 @@
+//! The headless driver: the workbench in a window of GPUI's test platform,
+//! with input delivered as platform events.
+
+use super::*;
+
+/// How long GPUI waits under a resting pointer before it shows a tooltip.
+const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+/// The workbench in a window of GPUI's test platform, as a [`UiDriver`].
+pub(crate) struct Headless {
+    pub(crate) cx: TestAppContext,
+    pub(crate) window: AnyWindowHandle,
+    pub(crate) workbench: Entity<Workbench>,
+    /// The folder whose files the steps may read and change; without it
+    /// they cannot.
+    pub(crate) files: Option<PathBuf>,
+    modifiers: Modifiers,
+}
+
+impl Headless {
+    pub(crate) fn launch(cx: &mut TestAppContext, platform: Platform) -> Self {
+        Self::launch_sized(cx, platform, (1200, 780))
+    }
+
+    /// Opens the workbench in a window of `width` by `height` logical pixels.
+    pub(crate) fn launch_sized(
+        cx: &mut TestAppContext,
+        platform: Platform,
+        (width, height): (u16, u16),
+    ) -> Self {
+        let (window, workbench) = cx.update(|cx| {
+            retrowork_workbench::init(cx);
+            open_workbench(
+                platform,
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width.into()), px(height.into())),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+            )
+            .expect("open the workbench window")
+        });
+        cx.run_until_parked();
+        Self {
+            cx: cx.clone(),
+            window,
+            workbench,
+            files: None,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    pub(crate) fn frame(&mut self) {
+        self.cx.run_until_parked();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("the test window is open");
+    }
+
+    fn events(&mut self) -> VisualTestContext {
+        VisualTestContext::from_window(self.window, &self.cx)
+    }
+}
+
+impl UiDriver for Headless {
+    fn snapshot(&mut self) -> Outcome<UiSnapshot> {
+        self.frame();
+        let workbench = self.workbench.clone();
+        let snapshot = self
+            .cx
+            .update_window(self.window, |_, window, cx| {
+                workbench.read(cx).snapshot(window)
+            })
+            .map_err(|error| error.to_string())?;
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    fn trace_since(&mut self, after: u64) -> Outcome<Vec<TraceEvent>> {
+        // The workbench yields between inbox batches until the next frame.
+        self.frame();
+        let workbench = self.workbench.clone();
+        Ok(self
+            .cx
+            .read(|cx| workbench.read(cx).platform().shell().trace().since(after)))
+    }
+
+    fn pointer_move(&mut self, (x, y): (f32, f32)) -> Outcome {
+        self.frame();
+        self.events().simulate_event(MouseMoveEvent {
+            position: point(px(x), px(y)),
+            pressed_button: None,
+            modifiers: self.modifiers,
+        });
+        Ok(())
+    }
+
+    /// The test clock moves only when told to, so resting the pointer
+    /// advances it by GPUI's tooltip delay.
+    fn hover(&mut self, at: (f32, f32)) -> Outcome {
+        self.pointer_move(at)?;
+        self.frame();
+        self.cx.executor().advance_clock(TOOLTIP_DELAY);
+        self.frame();
+        Ok(())
+    }
+
+    fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome {
+        let position = point(px(x), px(y));
+        let modifiers = self.modifiers;
+        self.pointer_move((x, y))?;
+        for click_count in 1..=count {
+            self.frame();
+            self.events().simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            });
+            self.frame();
+            self.events().simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count,
+            });
+        }
+        self.frame();
+        Ok(())
+    }
+
+    fn pointer_right_click(&mut self, x: f32, y: f32) -> Outcome {
+        let position = point(px(x), px(y));
+        let modifiers = Modifiers::default();
+        self.frame();
+        self.events().simulate_event(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        });
+        self.frame();
+        self.events().simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        self.frame();
+        self.events().simulate_event(MouseUpEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers,
+            click_count: 1,
+        });
+        self.frame();
+        Ok(())
+    }
+
+    fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome {
+        let at = |(x, y): (f32, f32)| point(px(x), px(y));
+        let modifiers = Modifiers::default();
+        self.frame();
+        self.events().simulate_event(MouseMoveEvent {
+            position: at(from),
+            pressed_button: None,
+            modifiers,
+        });
+        self.frame();
+        self.events().simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at(from),
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        for step in 1..=4 {
+            let share = step as f32 / 4.;
+            let position = at((
+                from.0 + (to.0 - from.0) * share,
+                from.1 + (to.1 - from.1) * share,
+            ));
+            self.frame();
+            self.events().simulate_event(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            });
+        }
+        self.frame();
+        self.events().simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at(to),
+            modifiers,
+            click_count: 1,
+        });
+        self.frame();
+        Ok(())
+    }
+
+    fn pointer_scroll(&mut self, at: (f32, f32), notches: i32) -> Outcome {
+        self.pointer_move(at)?;
+        self.frame();
+        if notches == 0 {
+            // A zero-notch gesture hovers at the pointer.
+            self.cx
+                .background_executor
+                .advance_clock(Duration::from_secs(1));
+            self.frame();
+            return Ok(());
+        }
+        let position = point(px(at.0), px(at.1));
+        self.events().simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -(notches as f32))),
+            ..ScrollEvent::default()
+        });
+        self.frame();
+        Ok(())
+    }
+
+    fn key(&mut self, chord: &str) -> Outcome {
+        self.frame();
+        let os = self.cx.read(|cx| cx.platform_info().os);
+        let keystroke = Keystroke::parse_with_os(chord, os).map_err(|error| error.to_string())?;
+        self.cx.dispatch_keystroke(self.window, keystroke.clone());
+        self.events().simulate_event(KeyUpEvent { keystroke });
+        self.frame();
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> Outcome {
+        self.frame();
+        for character in text.chars() {
+            let key = match character {
+                ' ' => "space".to_owned(),
+                other => other.to_string(),
+            };
+            self.cx.dispatch_keystroke(
+                self.window,
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key,
+                    key_char: Some(character.to_string()),
+                },
+            );
+            self.frame();
+        }
+        Ok(())
+    }
+
+    fn choose_folder(&mut self, path: Option<&str>) -> Outcome {
+        self.frame();
+        if !self.cx.did_prompt_for_paths() {
+            return Err("the workbench did not open a folder picker".into());
+        }
+        let folder = self.files.as_ref().ok_or("no private fixture directory")?;
+        let choice = path.map(|path| vec![folder.join(path)]);
+        self.cx.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            choice
+        });
+        self.frame();
+        Ok(())
+    }
+
+    fn change_file(&mut self, path: &str, change: FileChange<'_>) -> Outcome {
+        let folder = self.files.as_ref().ok_or("no private fixture directory")?;
+        let path = folder.join(path);
+        match change {
+            FileChange::Write(contents) => fs::write(path, contents),
+            FileChange::Replace(contents) => tempfile::NamedTempFile::new_in(
+                path.parent().expect("fixture file"),
+            )
+            .and_then(|mut file| {
+                file.write_all(contents.as_bytes())?;
+                file.persist(path)?;
+                Ok(())
+            }),
+            FileChange::Remove => fs::remove_file(path),
+            FileChange::Rename(destination) => fs::rename(path, folder.join(destination)),
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    fn read_file(&mut self, path: &str) -> Outcome<String> {
+        let folder = self.files.as_ref().ok_or("no private fixture directory")?;
+        fs::read_to_string(folder.join(path)).map_err(|error| error.to_string())
+    }
+
+    fn pause(&mut self) {
+        self.cx.run_until_parked();
+    }
+
+    fn patience(&self) -> Duration {
+        // Conditions that wait for a worker thread (saving, reading files)
+        // depend on wall-clock time, and a loaded machine can take far longer
+        // than the executor needs. Waits that succeed return at once, so
+        // only a failing wait pays this.
+        Duration::from_secs(10)
+    }
+}
+
+fn packages_dir() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages"))
+}
+
+pub(crate) fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A packages directory with the sample workspace only. The process-plugin
+/// package is left out: its executable is not built for headless tests.
+pub(crate) fn sample_packages() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    copy_dir(
+        &packages_dir().join("sample-workspace"),
+        &directory.path().join("sample-workspace"),
+    );
+    directory
+}
+
+pub(crate) fn demo_platform(packages: &Path, state_dir: Option<&Path>) -> Platform {
+    let platform = build_platform(&Options {
+        samples: true,
+        packages: Some(packages.to_owned()),
+        state_dir: state_dir.map(Path::to_owned),
+        ..Options::default()
+    });
+    for module in platform.modules() {
+        assert!(module.is_active(), "{:?}", module.state);
+    }
+    platform
+}

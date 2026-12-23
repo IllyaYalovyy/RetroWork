@@ -390,48 +390,37 @@ fn launch<'a>(
     )
 }
 
-/// Exercises discovery of shipped packages, then the externally located examples.
+/// Installs the application, performs `bundled` in it with the packages it
+/// ships, then `external` with the separately located examples, saving
+/// evidence in `directory` and adding it to `evidence`.
 pub(super) fn run(
     server: &XServer,
     setup: &Setup,
-    artifacts: &Path,
-    scenario: &Scenario,
-) -> ScenarioReport {
-    let started = Instant::now();
-    let directory = artifacts.join(scenario.name);
-    let mut evidence = Vec::new();
-    let outcome = (|| {
-        io(
-            fs::create_dir(&directory),
-            "create installation evidence directory",
-        )?;
-        prepare(setup, &directory)?;
-        evidence.push("unowned-wrapper.json".to_owned());
-        evidence.push("installed-version.json".to_owned());
-        evidence.push("path-updates.json".to_owned());
-        let mut bundled = launch(server, setup, &directory, false)?;
-        scenarios::run_process_sample(&mut Ui::new(&mut bundled))?;
-        bundled.screenshot("bundled-plugin-output")?;
-        scenarios::browse_installed_modules(&mut Ui::new(&mut bundled))?;
-        evidence.extend(bundled.screenshots().iter().cloned());
-        drop(bundled);
+    directory: &Path,
+    bundled: Steps,
+    external: Steps,
+    evidence: &mut Vec<String>,
+) -> Outcome {
+    io(
+        fs::create_dir(directory),
+        "create installation evidence directory",
+    )?;
+    prepare(setup, directory)?;
+    evidence.push("unowned-wrapper.json".to_owned());
+    evidence.push("installed-version.json".to_owned());
+    evidence.push("path-updates.json".to_owned());
+    let mut app = launch(server, setup, directory, false)?;
+    bundled(&mut Ui::new(&mut app))?;
+    evidence.extend(app.screenshots().iter().cloned());
+    drop(app);
 
-        let mut app = launch(server, setup, &directory, true)?;
-        let outcome = (scenario.run)(&mut Ui::new(&mut app));
-        let last = if outcome.is_ok() { "final" } else { "failure" };
-        let shot = app.screenshot(last);
-        save_state(&mut app, &directory, "external", &mut evidence);
-        evidence.extend(app.screenshots().iter().cloned());
-        outcome.and(shot.map(drop))
-    })();
-    finish(
-        scenario.name,
-        scenario.proves,
-        started,
-        outcome,
-        evidence,
-        &directory,
-    )
+    let mut app = launch(server, setup, directory, true)?;
+    let outcome = external(&mut Ui::new(&mut app));
+    let last = if outcome.is_ok() { "final" } else { "failure" };
+    let shot = app.screenshot(last);
+    save_state(&mut app, directory, "external", evidence);
+    evidence.extend(app.screenshots().iter().cloned());
+    outcome.and(shot.map(drop))
 }
 
 /// Exercises replacement files, interrupted removal and explicit purge.

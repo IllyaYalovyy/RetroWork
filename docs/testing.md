@@ -17,15 +17,23 @@ another.
 | Ninja tests | `plugins/ninja/tests/ninja.rs` | platform API, real `ninja` and C compiler | Discovery, shared actions, custom Clean, missing targets and invalid options. |
 | Language server tests | `plugins/language-server/tests/language_server.rs` | platform API, scripted fake server | Start-up parameters, document versions, Save As, close, requests, cancellation, outdated and restarted answers, crashes, start failures, a server that stops reading, shutdown; diagnostics with UTF-16 columns, stale, foreign, unversioned and excess diagnostics, and diagnostics after restart and Save As; definitions in another project and in the open document, references, nested and flat symbols, outdated results, withdrawn and outdated searches, invalid answers and availability; a closed `.rs` file in another project, with a non-BMP character before the target, opens at the exact character column from a UTF-16 server and its listed result is refused after a same-length rewrite that keeps the modification time; version 1 diagnostics delivered after version 2 was sent reach neither the session nor Problems, and a server that offers pulls is asked for current ones; an empty answer replaces listed results. Unit tests in `navigation.rs` deliver a queued cursor move after an edit, a close and a rename, and expect a refusal without reopening the old file; they also deliver read results after the asking document was edited, renamed or closed and expect no rows and no opened target. `files.rs` supersedes a blocked job three times with a controlled reader and expects one look at a time, the old job stopped and only the newest delivered, and a cancelled job stops without a newer one. With that reader, `navigation.rs` holds the look at a linked definition while the UI runs another command, then expects the linked file's document at the exact column; it starts a symbols search while a references search waits on its first file, then expects the second file never read and only the symbols listed; and it edits and saves an open definition target while the worker is held, then expects the cursor not moved and the listed result refused, after an unchanged target was revealed at its exact document, line and column. `crates/testkit/src/evidence.rs` removes single checkpoint files, report entries and outcomes from a complete bundle and expects each to fail the evidence check. A definition reached through a symlink opens the linked file's document at the exact column, also when it is already open. |
 | Rust tests | `plugins/rust/tests/rust.rs` | platform API, real `rust-analyzer` | Unsaved edits reach rust-analyzer before and after a restart; after shutdown it has been stopped and reaped. An unresolved module is reported as an error at its place; the definition of a function in another package opens there, its references and the document's symbols are listed. |
-| Headless GPUI | `crates/testkit/tests/headless.rs` | GPUI test platform events | The real `Workbench` with real layout, hit testing, focus and key dispatch. Nothing is drawn to a screen. |
+| Headless GPUI | `crates/testkit/tests/headless/` | GPUI test platform events | The real `Workbench` with real layout, hit testing, focus and key dispatch. Nothing is drawn to a screen. |
 | Native E2E | `retrowork-e2e` (`cargo run -p retrowork-testkit --bin retrowork-e2e`) | X server events from XTEST | The demo executable in a real window on a private X server: one scenario for each everyday Rust workflow, with real rust-analyzer, Cargo, GDB and Git, and the installed application when packaging changes. |
 | Injected E2E | `retrowork-e2e --input injected` | GPUI event dispatch inside the running app | Same scenarios without the X input layer. Diagnostic only; not part of the gate. |
 | Performance | `retrowork-perf` (`cargo run --release -p retrowork-testkit --bin retrowork-perf`) | XTEST and direct calls | Release build against budgets; see [quality.md](quality.md). |
 
 ## Scenarios
 
-User workflows are written once in `crates/testkit/src/scenarios.rs` against
-the `Ui` driver interface. A scenario can only send raw input (click a
+User workflows are written once in `crates/testkit/src/scenarios/` against
+the `Ui` driver interface. Each scenario is one value, `SCENARIO`, in a module
+named after it: its name, what it proves, what its application starts with,
+its steps and, for a native scenario, the checkpoints a passing run must
+record. `scenario_modules!` in `crates/testkit/src/scenarios.rs` lists the
+modules by tier; the native list, the headless tests and the scenarios whose
+evidence is required are all derived from it, and the build fails when a
+module is not named after its scenario or a native scenario declares no
+checkpoint. Helpers that several scenarios share live in the other modules of
+that folder. A scenario can only send raw input (click a
 position, press a chord, type text) and observe the window (element snapshot,
 trace). It cannot call commands or handlers, so it passes only if input
 travels the real route. The native driver sends the motion and button events
@@ -38,7 +46,8 @@ way.
 
 Each scenario runs in one tier, and no behaviour is tested in both. The
 native tier keeps one scenario for each everyday workflow of the
-[Rust MVP](status.md#rust-mvp-support); `Scenario::native` marks them:
+[Rust MVP](status.md#rust-mvp-support); the `native` list of the registry
+holds them, in the order the runner deals them to its workers:
 
 | Workflow | Native scenario |
 |---|---|
@@ -50,8 +59,9 @@ native tier keeps one scenario for each everyday workflow of the
 | Restore and recovery | `session-restore-across-restart` |
 | Settings | `settings-precedence-and-live-reload` |
 
-Every other scenario runs only headless, from `scenario_tests!` in
-`crates/testkit/tests/headless.rs`, beside the headless tests of their own.
+Every other scenario is in the `headless` list and runs only headless, as a
+test named after its module in `crates/testkit/tests/headless/main.rs`; the
+other modules there hold the headless tests of their own, by feature.
 Neither tier keeps tests of rare cases, exact wording or layouts at unusual
 window sizes, or tests that take longer than 15 seconds without being the
 only check of their workflow; such cases belong in unit and contract tests.
@@ -320,11 +330,11 @@ the deleted project there and checks that it is removed. The third instance
 starts with `--no-restore`, must show no tabs and no project, and reopens a
 project from Recent Projects. Each instance's state file is kept, and the
 project configuration files must be unchanged at the end. The gate's
-`retrowork-evidence` step requires the scenario to pass and checks the
-checkpoints `before-exit`, `restored`, `recent-projects`, `empty-start` and
-`recent-project-in-empty-start`, each with its screenshot, snapshot and trace.
-While the scenario is under review, the step exports them with each
-instance's state file and exit report as `session-restore-*` files.
+scenario declares the checkpoints `before-exit`, `restored`,
+`recent-projects`, `empty-start` and `recent-project-in-empty-start`, each
+of which must have its screenshot, snapshot and trace. While the scenario is
+under review, the gate exports them with each instance's state file and exit
+report as `session-restore-across-restart-*` files.
 Checkpoints of a restarted instance carry its name first, such as
 `second-01-restored.png`.
 
@@ -415,21 +425,22 @@ snapshots and the trace for diagnosis; these are never accepted checkpoints.
 This correlates the X-server image with semantic evidence, not physical
 monitor presentation. Ordinary windows do not draw the automation marker.
 
-The gate's last step, `retrowork-evidence`, requires every scenario in
-`SUBJECTS` (`crates/testkit/src/evidence.rs`) to have passed, and the
-checkpoints reviewers inspect to exist with their snapshot and trace. It also
-requires the coverage summary. With
-`--into`, which the gate passes when `KTASK_ARTIFACT_DIR` is set, it exports
-for review:
+The gate's last step, `retrowork-evidence`, requires every scenario of the
+native suite to have passed, which includes its evidence check, and requires
+the coverage summary. With `--into`, which the gate passes when
+`KTASK_ARTIFACT_DIR` is set, it exports for review:
 
 - `e2e-report.json` and `coverage-summary.txt`, always;
-- the checkpoints, other named screenshots and records of each scenario in
-  `UNDER_REVIEW`, the short
-  list of scenarios under review in the same file. Each change replaces that
-  list with the scenarios it adds or alters. Evidence of other scenarios is
-  still checked but stays in `target/e2e`. A change that adds or alters no
-  scenario leaves the list empty, and only the report and the summary are
-  exported.
+- the checkpoints, other named screenshots and records of each scenario under
+  review, named after the scenario. A native scenario is under review when its
+  module in `crates/testkit/src/scenarios/` changed since main: in commits
+  after the branch left main, in uncommitted edits or as a new file.
+  `scripts/check.sh` lists those files, the same way it decides whether
+  packaging changed, and passes them as `--changed`. Changes to the shared
+  helper modules put no scenario under review. Evidence of other scenarios is
+  still checked but stays in `target/e2e`. When no scenario module changed, or
+  the gate cannot find where the branch left main, only the report and the
+  summary are exported.
 
 A file whose bytes equal a file already exported in the same run is not copied
 again; the step prints which exported name stands for it, so a repeated final
@@ -442,11 +453,12 @@ export name is replaced by a new file, so another name linked to it keeps its
 bytes. The export
 directory may hold only regular files: if it holds a directory, a symbolic link
 or any other kind of entry, the step copies nothing and fails, naming the
-entry. Over either limit
-the step copies nothing, fails, and prints the file count, the total size, how
-much of it was already in the directory, and the five largest files. Then shorten
-the list of scenarios under review or reduce screenshot size; do not raise the
-budget.
+entry. When the whole scenarios under review do not fit, the step prints the
+file count, the total size, how much of it was already in the directory and
+the five largest files, then exports only the last checkpoint each of them
+declares, with its snapshot and trace, and names the scenarios it reduced.
+Only when that is still over either limit does it copy nothing and fail; then
+reduce screenshot size, and do not raise the budget.
 
 The full gate runs the unit and integration tests for platform, editor, Projects,
 file finder, Cargo, Ninja, language server, Rust, logs and log-stats under
@@ -456,9 +468,11 @@ and log-stats.
 Stable rustdoc runs their doctests separately. The remaining workspace packages
 run normally, including the headless UI suite.
 
-A native run of one scenario, selected with `--only`, checks that scenario's
-checkpoints. The gate runs the full native suite and, when packaging
-changed, `installed-application` alone.
+Every native run checks each scenario's evidence as the scenario finishes:
+a scenario whose steps passed fails when a checkpoint it declares was not
+recorded, or a recorded checkpoint lacks its screenshot, snapshot or trace.
+The gate runs the full native suite and, when packaging changed,
+`installed-application` alone.
 
 ## Running
 
@@ -496,12 +510,15 @@ function names only.
 1. Give every new control a stable id through the workbench's semantic
    registration (contributed menus, toolbar items, tabs and shortcuts get one
    automatically).
-2. Add steps to a scenario, or a new `Scenario`, using only `Ui` operations.
-   Assert on what the user would see: element text, selection, focus, Output
-   lines, and the trace for cause and order.
-3. Add the scenario to `scenario_tests!` in `tests/headless.rs`. Mark it
-   `native` only when it is the one scenario of an everyday Rust workflow,
-   and then do not also run it headless.
+2. Add steps to a scenario, or a new scenario module, using only `Ui`
+   operations. Assert on what the user would see: element text, selection,
+   focus, Output lines, and the trace for cause and order. A new module named
+   after its scenario holds `SCENARIO`, a `HeadlessScenario` or a
+   `NativeScenario`, and the steps only it uses.
+3. Declare the module in `crates/testkit/src/scenarios.rs` and add its name to
+   the `headless` list of `scenario_modules!`, or to the `native` list only
+   when it is the one scenario of an everyday Rust workflow. The headless test
+   or the native run, and its required evidence, follow from that.
 4. Run `cargo test --workspace` and `cargo run -p retrowork-testkit --bin retrowork-e2e`; look at the screenshots.
 
 ## System folder picker

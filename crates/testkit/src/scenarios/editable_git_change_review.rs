@@ -2,10 +2,32 @@
 
 use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
+use super::{NativeRun, NativeScenario};
 use crate::driver::{FileChange, Outcome, Ui};
 
-/// Opens grouped Git status and changes a tracked source.
-pub const GIT_REVIEW: &str = "editable-git-change-review";
+pub(super) const SCENARIO: NativeScenario = NativeScenario {
+    name: "editable-git-change-review",
+    proves: "opens HEAD and index comparisons, navigates and reverts hunks, undoes the revert, and edits and saves through the ordinary source",
+    run: NativeRun::GitProject(git_changes),
+    checkpoints: &[
+        "grouped-changes",
+        "changes-deleted",
+        "head-addition",
+        "reverted-hunk",
+        "append-revealed",
+        "base-selection",
+        "index-gutter",
+        "project-deleted",
+        "saved-edit",
+        "ordinary-gutter",
+        "dock-tab-navigation",
+        "staged-hunk",
+        "confirm-discard-hunk",
+        "commit-hook-failed",
+        "commit-created",
+        "commit-amended",
+    ],
+};
 
 const CHANGES: &str = "view.git.changes.node.";
 const PROJECT: &str = "view.projects.tree.node.p1/";

@@ -2,8 +2,12 @@
 
 use super::*;
 
-/// Splits the document area, works in both groups and arranges them.
-pub const EDITOR_GROUPS: &str = "editor-groups";
+pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
+    name: "editor-groups",
+    proves: "a tab's context menu, the View menu and their shortcuts split the editor area right and down; files open in the group with the focus from Files and Problems; a click or a shortcut moves the focus, and typing, Go to Line, Find, Files and diagnostics follow it; one unsaved file shown twice shares its text, save state and undo, while each view keeps its caret and scrolling, and the other view stays usable when one closes; the divider and Grow and Shrink Group resize the groups; Close Group, closing a group's last tab and Reset Layout leave one group with every document open",
+    start: HeadlessStart::EditorGroups,
+    steps: editor_groups,
+};
 
 /// The prefixes of the ids in the first and in the second group.
 const FIRST: &str = "doc";

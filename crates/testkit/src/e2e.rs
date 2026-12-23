@@ -80,6 +80,11 @@ fn text<T, E: std::fmt::Display>(result: Result<T, E>) -> Outcome<T> {
     result.map_err(|error| error.to_string())
 }
 
+/// An I/O result as an [`Outcome`] whose error message starts with `what`.
+pub fn io<T>(result: std::io::Result<T>, what: &str) -> Outcome<T> {
+    result.map_err(|error| format!("{what}: {error}"))
+}
+
 /// Polls `probe` until it yields a value. Used only for conditions outside
 /// the application (a socket appearing, a process exiting).
 fn poll<T>(
@@ -538,6 +543,38 @@ pub struct Setup {
     /// `fixtures/<name>`, so scenarios can open them by relative path and
     /// build them without touching the originals.
     pub fixtures: PathBuf,
+}
+
+/// What the steps of a scenario that starts the application more than once
+/// work with.
+pub struct Restarts<'a> {
+    /// The X server the application's windows open on.
+    pub server: &'a XServer,
+    /// Where the things a run needs are.
+    pub setup: &'a Setup,
+    /// The scenario's evidence folder, which is also the working directory of
+    /// each instance; the first instance gets the fixtures copied there.
+    pub directory: PathBuf,
+    /// The files the scenario saved in `directory`, as its report names them.
+    pub evidence: Vec<String>,
+}
+
+/// Saves the elements of `app`'s last frame and its event trace in
+/// `directory` as `<tag>.snapshot.json` and `<tag>.trace.json`, and adds the
+/// names of those it could write to `evidence`.
+pub fn save_state(app: &mut App<'_>, directory: &Path, tag: &str, evidence: &mut Vec<String>) {
+    if let Ok(snapshot) = app.snapshot()
+        && let Ok(json) = serde_json::to_vec_pretty(&snapshot)
+        && fs::write(directory.join(format!("{tag}.snapshot.json")), json).is_ok()
+    {
+        evidence.push(format!("{tag}.snapshot.json"));
+    }
+    if let Ok(trace) = app.trace_since(0)
+        && let Ok(json) = serde_json::to_vec_pretty(&trace)
+        && fs::write(directory.join(format!("{tag}.trace.json")), json).is_ok()
+    {
+        evidence.push(format!("{tag}.trace.json"));
+    }
 }
 
 /// Variables of the test environment that must not reach Cargo inside the

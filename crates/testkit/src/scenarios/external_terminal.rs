@@ -4,8 +4,12 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use super::*;
 
-/// Name of the scenario that opens an external terminal from the workbench.
-pub const EXTERNAL_TERMINAL: &str = "external-terminal";
+pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
+    name: "external-terminal",
+    proves: "opens shells from the Project menu, palette, shortcut and both tree contexts in the correct directory",
+    start: HeadlessStart::TerminalProject,
+    steps: external_terminal,
+};
 
 const PROJECT: &str = "terminal-project";
 const DIRECTORY: &str = "space λ $;[]";

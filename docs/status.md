@@ -543,15 +543,17 @@ closed may require a new measurement.
 
 ### Bounded gate evidence
 
-- **What is exported.** `retrowork-evidence` requires every scenario in
-  `SUBJECTS` to have passed and its inspected checkpoints to exist. It copies
-  the end-to-end report, the coverage summary and the files of the scenarios
-  in `UNDER_REVIEW`, which is empty unless a change adds or alters a
-  scenario. A file with the same bytes as one already exported is stored
-  once, and the step names the file that stands for it.
-- **Budget.** An export over 120 files or 96 MiB is refused before anything is
-  copied, with the count, the total, the five largest files and what to
-  shorten. See [Evidence](testing.md#evidence).
+- **What is exported.** The native runner fails a scenario whose declared
+  checkpoints are missing as it finishes. `retrowork-evidence` requires every
+  scenario of the native suite to have passed with that evidence. It copies
+  the end-to-end report, the coverage summary and the files of the native
+  scenarios whose modules changed since main. A file with the same bytes as
+  one already exported is stored once, and the step names the file that
+  stands for it.
+- **Budget.** An export over 120 files or 96 MiB is not copied. The step then
+  exports only the last declared checkpoint of each changed scenario and names
+  them; if that is still over, it fails with the count, the total and the five
+  largest files. See [Evidence](testing.md#evidence).
 - **Measured.** In one passing gate run on 2026-11-25 with
   `KTASK_ARTIFACT_DIR` set, when the list held the two editing scenarios, the
   step printed `46 files, 25.1 MiB` copied,
@@ -627,7 +629,8 @@ closed may require a new measurement.
   fails unless the scenario passed and the five checkpoints `before-exit`, `restored`, `recent-projects`,
   `empty-start` and `recent-project-in-empty-start` each have a screenshot,
   snapshot and trace; while the scenario is under review it exports them, the
-  state files and exit reports of the three instances as `session-restore-*`.
+  state files and exit reports of the three instances as
+  `session-restore-across-restart-*`.
 - **Limits.** While projects reopen, Open Folder reports that discovery is
   running and Recent Projects is disabled. Window size, collapsed tree
   folders, editor scroll positions and selections other than the cursor are
@@ -793,7 +796,7 @@ oversized replacement.
   tested, and the test window reports light.
 - **Tests.** `plugins/editor` unit and integration tests cover every
   precedence, malformed and oversized files, live settings and re-reading after
-  an indentation file is saved. `crates/testkit/tests/headless.rs` types Tab
+  an indentation file is saved. `crates/testkit/tests/headless/editing.rs` types Tab
   and Enter through GPUI's key dispatch for settings, `.editorconfig` and
   `rustfmt.toml` and applies theme, font and tab width from a changed
   settings file. The editor's code is in the line-coverage scope; the
@@ -928,7 +931,7 @@ oversized replacement.
   tests with a scripted provider; real-Cargo tests in
   `plugins/cargo/tests/cargo.rs`; and the native XTEST scenario
   `cargo-configuration-and-test-results`, whose checkpoints are
-  checked, and exported as `cargo-tests-*` evidence while under review. The workspace fixture gained a `fixed`
+  checked, and exported as `cargo-configuration-and-test-results-*` evidence while under review. The workspace fixture gained a `fixed`
   feature in `checks`, a `profiling` profile, an argument, environment and
   directory echo in `slow` and a `slow` test that runs until stopped. The `test-names` fixture has `smoke` tests in three targets
   of one package and in a same-named target of another, for rerun
@@ -965,7 +968,7 @@ validated: Nucleo for matching, `ignore` for traversal and ignore rules, and
   arrives. The file then opens through the Editor's `open_source`, so one file is
   one document however it was reached.
 - **Tests.** Unit and integration tests in `plugins/file-finder` and a headless
-  GPUI workflow in `crates/testkit/tests/headless.rs`. The module is inside the
+  GPUI workflow in `crates/testkit/tests/headless/search.rs`. The module is inside the
   line-coverage scope. No performance run was made.
 
 ### Project text search

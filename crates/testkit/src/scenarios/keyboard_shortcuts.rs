@@ -1,9 +1,13 @@
 //! Exercises user shortcut changes through the workbench and source editor.
 
-use super::{FileChange, Outcome, Ui, selected_document};
+use super::{FileChange, HeadlessScenario, HeadlessStart, Outcome, Ui, selected_document};
 
-/// Opens, searches, edits and reloads keyboard shortcuts.
-pub const KEYBOARD_SHORTCUTS: &str = "keyboard-shortcuts";
+pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
+    name: "keyboard-shortcuts",
+    proves: "opens and searches Keyboard Shortcuts, edits the keymap, verifies contextual dispatch, warnings and menu hints, and retries after an unreadable replacement",
+    start: HeadlessStart::Settings,
+    steps: run,
+};
 
 const MENU: &str = "menu.tools.keyboard-shortcuts";
 const TAB: &str = "doc.tab.workbench.shortcuts:all";

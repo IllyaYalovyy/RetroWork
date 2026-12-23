@@ -155,17 +155,36 @@ focused_native() {
     return "$status"
 }
 
+# Prints the commit where this branch left main; fails when there is none.
+# Changes since main are commits after it, uncommitted edits and new files.
+main_base() {
+    git merge-base HEAD main
+}
+
+# Lists the new files under the given paths that Git does not track yet.
+new_files() {
+    git ls-files --others --exclude-standard -- "$@"
+}
+
+# Lists the files under the given paths that changed since main; fails when
+# the base is unknown.
+changed_since_main() {
+    local base
+    base=$(main_base) || return
+    git diff --name-only "$base" -- "$@" && new_files "$@"
+}
+
 # Succeeds when the install script, the application crate or a Cargo manifest
-# differs from where this branch left main, in commits, uncommitted edits or
-# new files. Lines that only set a version do not count, so raising the
-# version does not package; a changed dependency still shows in other lines.
-# Fixture projects are not packaged. When the base is unknown, it succeeds.
+# changed since main. Lines that only set a version do not count, so raising
+# the version does not package; a changed dependency still shows in other
+# lines. Fixture projects are not packaged. When the base is unknown, it
+# succeeds.
 packaging_changed() {
     local -a paths=(scripts/install.sh apps/demo ':(glob)**/Cargo.toml'
         ':(glob)**/Cargo.lock' ':(exclude)fixtures')
     local base diff
-    base=$(git merge-base HEAD main) || return 0
-    [[ -z $(git ls-files --others --exclude-standard -- "${paths[@]}") ]] || return 0
+    base=$(main_base) || return 0
+    [[ -z $(new_files "${paths[@]}") ]] || return 0
     diff=$(git diff --unified=0 --text "$base" -- "${paths[@]}") || return 0
     awk '/^(\+\+\+|---) / { next }
         /^[-+]/ && !/^[-+]version = "[^"]*"$/ { changed = 1 }
@@ -249,9 +268,18 @@ else
     echo "Packaging inputs are unchanged since main; the installed application is not checked."
 fi
 
-step "Evidence: required files present; those under review copied to \$KTASK_ARTIFACT_DIR when set, within budget"
-cargo run --locked -q -p retrowork-testkit --bin retrowork-evidence -- \
-    --e2e target/e2e --coverage target/coverage/summary.txt \
+step "Evidence: required files present; those of changed scenario modules copied to \$KTASK_ARTIFACT_DIR when set, within budget"
+# A native scenario is under review when its module changed since main.
+evidence_args=(--e2e target/e2e --coverage target/coverage/summary.txt)
+if scenario_listing=$(changed_since_main crates/testkit/src/scenarios); then
+    mapfile -t scenario_files <<<"$scenario_listing"
+    for file in "${scenario_files[@]}"; do
+        [[ -z $file ]] || evidence_args+=(--changed "$file")
+    done
+else
+    echo "Cannot find where this branch left main, so no scenario is under review."
+fi
+cargo run --locked -q -p retrowork-testkit --bin retrowork-evidence -- "${evidence_args[@]}" \
     ${KTASK_ARTIFACT_DIR:+--into "$KTASK_ARTIFACT_DIR"}
 
 printf '\nPerformance tests disabled until exclusive host access is available.\n'

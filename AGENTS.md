@@ -48,7 +48,7 @@ Native XTEST scenarios cannot start Xwayland inside the worker sandbox; leave th
 
 - Do not copy, clone or build a second copy of the workspace, and never point `CARGO_TARGET_DIR` into `TMPDIR`: the supervisor stops the task when `TMPDIR` passes its quota.
 - Keep temporary, debug and log files small and delete them before finishing.
-- Each change replaces the list of scenarios under review (`UNDER_REVIEW` in `crates/testkit/src/evidence.rs`) with its own.
+- The evidence of a native scenario is exported for review when its module in `crates/testkit/src/scenarios/` changed since main; keep no list of scenarios under review.
 - When the evidence budget is exceeded, reduce what is exported instead of raising the budget.
 
 ## MVP scope
