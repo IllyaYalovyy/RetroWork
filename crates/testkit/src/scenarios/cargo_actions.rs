@@ -4,8 +4,6 @@ use super::*;
 
 /// Exercises Cargo project actions, their diagnostics and documentation.
 pub const CARGO_ACTIONS: &str = "cargo-project-actions";
-/// Drops the click that starts Check from the Run menu.
-pub const DROPPED_CARGO_CHECK: &str = "dropped-cargo-check-menu-item";
 
 const PROJECT: &str = "cargo-actions";
 const SOURCE: &str = "cargo-actions/tool/src/main.rs";

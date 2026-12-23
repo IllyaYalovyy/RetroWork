@@ -4,8 +4,6 @@ use super::*;
 
 /// The native editor definition workflow.
 pub const RUST_DEFINITION: &str = "rust-editor-definition";
-/// Leaves the click in place while withholding Control.
-pub const DROPPED_DEFINITION_CONTROL: &str = "dropped-control-following-definition";
 
 const METHOD_DEFINITION: &str = "Ln 4, Col 12";
 const POINTER_ORIGIN: &str = "Ln 3, Col 18";

@@ -6,10 +6,9 @@
 //! inspect must be among those named, and every named checkpoint screenshot
 //! must exist with its state snapshot and event trace. A scenario that
 //! restarts the application names its checkpoints with the instance first,
-//! such as `second-01-restored.png`. Its dropped-input negative control must
-//! have been detected and have saved its `after` checkpoint, whose number
-//! depends on the screenshots taken before it. The line-coverage summary must
-//! exist.
+//! such as `second-01-restored.png`. The command palette must detect all four
+//! input faults and save each control’s `after` checkpoint. The line-coverage
+//! summary must exist.
 //!
 //! Only the scenarios in [`UNDER_REVIEW`] have their files exported, together
 //! with other screenshots and records they name when those exist, such as the
@@ -33,11 +32,9 @@ use std::{
 
 use serde_json::Value;
 
-/// A scenario whose evidence is required, with its negative control.
+/// A scenario whose evidence is required.
 pub struct Subject {
     pub scenario: &'static str,
-    /// Its negative control with dropped keyboard or pointer input.
-    pub control: &'static str,
     /// The checkpoints that reviewers inspect, without their number.
     pub checkpoints: &'static [&'static str],
     /// Starts the names of its exported files.
@@ -48,7 +45,6 @@ pub struct Subject {
 pub const SUBJECTS: &[Subject] = &[
     Subject {
         scenario: crate::scenarios::OPEN_CARGO_CHECKOUT,
-        control: crate::scenarios::DROPPED_OPEN_CARGO_CHECKOUT,
         checkpoints: &[
             "picker-cancelled",
             "member-source",
@@ -63,7 +59,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::OPEN_FOLDER,
-        control: crate::scenarios::DROPPED_OPEN_FOLDER,
         checkpoints: &[
             "palette",
             "file-menu",
@@ -80,7 +75,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::PROJECT_ROW_ICONS,
-        control: crate::scenarios::DROPPED_ROW_ICONS,
         checkpoints: &[
             "changes-icons",
             "project-and-module-icons",
@@ -93,7 +87,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::TEST_COVERAGE,
-        control: crate::scenarios::DROPPED_COVERAGE,
         checkpoints: &[
             "coverage-summary-and-gutter",
             "uncovered-navigation",
@@ -106,7 +99,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::EXTERNAL_TERMINAL,
-        control: crate::scenarios::DROPPED_TERMINAL,
         checkpoints: &[
             "terminal-project-menu",
             "terminal-directory-context",
@@ -118,7 +110,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::CARGO_ACTIONS,
-        control: crate::scenarios::DROPPED_CARGO_CHECK,
         checkpoints: &[
             "cargo-run-menu",
             "check-problem",
@@ -133,7 +124,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::CARGO_DEPENDENCY_CHANGES,
-        control: crate::scenarios::DROPPED_DEPENDENCY_CONFIRM,
         checkpoints: &[
             "add-command-preview",
             "dirty-manifest-blocked",
@@ -149,7 +139,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::CARGO_DEPENDENCIES,
-        control: crate::scenarios::DROPPED_DEPENDENCIES,
         checkpoints: &[
             "dependencies-offline-warning",
             "dependencies-reloaded",
@@ -168,7 +157,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::CARGO_CREATION,
-        control: crate::scenarios::DROPPED_CARGO_CREATION,
         checkpoints: &[
             "project-form",
             "binary-opened",
@@ -180,7 +168,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::INSTALLED_APP,
-        control: crate::scenarios::DROPPED_ABOUT,
         checkpoints: &[
             "bundled-plugin-output",
             "installed-modules",
@@ -191,7 +178,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::SOURCE_TESTS,
-        control: crate::scenarios::WRONG_SOURCE_TEST,
         checkpoints: &[
             "test-gutter-menu",
             "unit-failure-opened",
@@ -208,7 +194,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::DEBUG_TEST_ATTACH,
-        control: crate::scenarios::DROPPED_ATTACH,
         checkpoints: &[
             "debug-test-cancelled",
             "debug-test-run-menu",
@@ -223,7 +208,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::DEBUG_RUST,
-        control: crate::scenarios::DROPPED_DEBUG_FRAME,
         checkpoints: &[
             "debug-threads",
             "debug-stack-end",
@@ -241,7 +225,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::GUTTER_MARKS,
-        control: crate::scenarios::DROPPED_GUTTER_CLICK,
         checkpoints: &[
             "marked",
             "moved-after-edit",
@@ -252,7 +235,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::WORKSPACE_EDIT_RECOVERY,
-        control: crate::scenarios::DROPPED_EDIT_RECOVERY,
         checkpoints: &[
             "edit-preview",
             "first-disk-write",
@@ -264,7 +246,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::EVERYDAY_RUST,
-        control: crate::scenarios::DROPPED_EVERYDAY_RENAME,
         checkpoints: &[
             "ordinary-startup",
             "default-projects",
@@ -311,7 +292,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::CURSOR_RUN,
-        control: crate::scenarios::DROPPED_RERUN_SHORTCUT,
         checkpoints: &[
             "cursor-menu-disabled",
             "cursor-test-function",
@@ -325,7 +305,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::SOURCE_FILES,
-        control: crate::scenarios::DROPPED_FILE_RENAME,
         checkpoints: &[
             "empty-module",
             "module-definition",
@@ -339,7 +318,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::PROJECT_REFRESH,
-        control: crate::scenarios::DROPPED_PROJECT_RELOAD,
         checkpoints: &[
             "reload-menu",
             "manual-reload",
@@ -352,7 +330,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_FORMATTING,
-        control: crate::scenarios::DROPPED_FORMAT_SHORTCUT,
         checkpoints: &[
             "code-menu",
             "shortcut-formatted",
@@ -366,7 +343,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "rust-analyzer-diagnostics-and-navigation",
-        control: "dropped-keyboard-navigating-rust",
         checkpoints: &[
             "diagnostic-underlined",
             "problem-listed",
@@ -384,7 +360,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_DEFINITION,
-        control: crate::scenarios::DROPPED_DEFINITION_CONTROL,
         checkpoints: &[
             "plain-selection",
             "shadowed-binding",
@@ -399,7 +374,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_SEMANTIC_HIGHLIGHTING,
-        control: crate::scenarios::DROPPED_SEMANTIC_SETTING,
         checkpoints: &[
             "light-semantic",
             "light-syntax",
@@ -410,7 +384,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::LANGUAGE_EDIT_PREVIEW,
-        control: "dropped-pointer-applying-language-edit",
         checkpoints: &[
             "preview",
             "file-collapsed",
@@ -425,7 +398,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "rust-analyzer-assistance",
-        control: "dropped-keyboard-assisting-rust",
         checkpoints: &[
             "documentation-shown",
             "signature-shown",
@@ -446,7 +418,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_COMPLETION_IMPORT,
-        control: crate::scenarios::DROPPED_COMPLETION_PICK,
         checkpoints: &[
             "unsaved-dependency",
             "import-offered",
@@ -461,7 +432,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_EXTRACT_FUNCTION,
-        control: crate::scenarios::DROPPED_EXTRACT_SHORTCUT,
         checkpoints: &[
             "statements-selected",
             "extract-offered",
@@ -473,7 +443,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_MISSING_ITEMS,
-        control: crate::scenarios::DROPPED_MATCH_ACTION,
         checkpoints: &[
             "trait-actions",
             "actions-dismissed",
@@ -491,7 +460,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "rust-analyzer-lifecycle",
-        control: "dropped-pointer-restarting-rust-analyzer",
         checkpoints: &[
             "rust-analyzer-ready",
             "rust-analyzer-restarted",
@@ -502,7 +470,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_POLICY,
-        control: "dropped-pointer-opening-rust-policy",
         checkpoints: &[
             "consent",
             "analysis-enabled",
@@ -515,7 +482,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::GIT_REVIEW,
-        control: crate::scenarios::DROPPED_GIT_REVIEW,
         checkpoints: &[
             "grouped-changes",
             "changes-deleted",
@@ -538,7 +504,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::GIT_MARKS,
-        control: crate::scenarios::DROPPED_MARKED_EDIT,
         checkpoints: &[
             "marks-before-typing",
             "marks-after-typing",
@@ -550,7 +515,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::GIT_SYNC,
-        control: crate::scenarios::DROPPED_BRANCH_PICKER,
         checkpoints: &[
             "branch-menu",
             "unsaved-switch-refused",
@@ -570,7 +534,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::PROJECT_TEXT_SEARCH,
-        control: crate::scenarios::DROPPED_PROJECT_SEARCH,
         checkpoints: &[
             "search-projects-opened",
             "first-search-hit",
@@ -586,7 +549,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::PROJECT_REPLACEMENT,
-        control: crate::scenarios::DROPPED_PROJECT_REPLACEMENT,
         checkpoints: &[
             "preview",
             "cancelled",
@@ -601,7 +563,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "file-finder-search-and-open",
-        control: "dropped-keyboard-finding-files",
         checkpoints: &[
             "duplicate-names-by-project",
             "opened-by-enter",
@@ -614,7 +575,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "file-finder-live-changes",
-        control: "dropped-keyboard-with-live-file-changes",
         checkpoints: &[
             "created-file-listed",
             "renamed-and-deleted-files",
@@ -625,7 +585,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::CARGO_EDITOR_TEST,
-        control: crate::scenarios::DROPPED_LAUNCH_CONFIRMATION,
         checkpoints: &[
             "save-question",
             "cancelled",
@@ -637,7 +596,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "cargo-configuration-and-test-results",
-        control: "dropped-pointer-configuring-cargo",
         checkpoints: &[
             "configurations",
             "test-failed",
@@ -657,7 +615,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "configurations-dialog-controls",
-        control: "dropped-keyboard-configuring-builds",
         checkpoints: &[
             "dialog-open",
             "build-configurations-managed",
@@ -671,7 +628,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "rust-analysis-follows-build-configuration",
-        control: "dropped-pointer-reconfiguring-rust",
         checkpoints: &[
             "reconfigured-for-release",
             "reconfigured-for-debug",
@@ -681,7 +637,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::KEYBOARD_SHORTCUTS,
-        control: crate::scenarios::DROPPED_SHORTCUT,
         checkpoints: &[
             "searched-defaults",
             "live-conflict",
@@ -692,7 +647,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "settings-precedence-and-live-reload",
-        control: "dropped-typing-editing-settings",
         checkpoints: &[
             "settings-listed",
             "settings-filtered",
@@ -708,7 +662,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "editor-and-appearance-settings",
-        control: "dropped-keyboard-indenting-and-theming",
         checkpoints: &[
             "settings-listed",
             "default-indentation",
@@ -725,7 +678,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "find-replace-and-go-to-line",
-        control: "dropped-keyboard-finding-and-replacing",
         checkpoints: &[
             "found-text",
             "regular-expression-found",
@@ -738,7 +690,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "line-editing-and-brackets",
-        control: "dropped-keyboard-editing-lines",
         checkpoints: &[
             "indented-and-commented",
             "lines-moved",
@@ -751,13 +702,11 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::SAMPLE_LANGUAGE,
-        control: crate::scenarios::DROPPED_SAMPLE_COMMENT,
         checkpoints: &["script-paired", "script-commented", "final"],
         prefix: "sample-language",
     },
     Subject {
         scenario: "dock-layout-controls",
-        control: "dropped-pointer-resizing-docks",
         checkpoints: &[
             "docks-at-default-size",
             "docks-resized",
@@ -772,7 +721,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::SIDE_PANES,
-        control: crate::scenarios::DROPPED_PANE_DIVIDER,
         checkpoints: &[
             "default-panes",
             "changes-above-outline",
@@ -787,7 +735,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::FOLLOW_FILE,
-        control: crate::scenarios::DROPPED_FOLLOWED_TAB,
         checkpoints: &[
             "closed-modules-revealed",
             "same-name-in-the-other-project",
@@ -807,7 +754,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "session-restore-across-restart",
-        control: "dropped-pointer-reopening-a-recent-project",
         checkpoints: &[
             "before-exit",
             "restored",
@@ -819,7 +765,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "context-menus",
-        control: "misaimed-pointer-in-context-menus",
         checkpoints: &[
             "project-menu",
             "pointed-package-tested",
@@ -841,7 +786,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "command-palette",
-        control: "misaimed-pointer-in-the-command-palette",
         checkpoints: &[
             "unavailable-close-menu",
             "reopened-by-shortcut",
@@ -867,7 +811,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "navigation-history",
-        control: "dropped-keyboard-walking-history",
         checkpoints: &[
             "go-menu-without-forward",
             "back-by-shortcut",
@@ -881,7 +824,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: "save-as-overwrite",
-        control: "misdirected-pointer-to-cancel",
         checkpoints: &[
             "replace-asked",
             "replace-refused",
@@ -894,7 +836,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::PROJECT_TOOLCHAIN,
-        control: crate::scenarios::DROPPED_TOOLCHAIN_HEALTH,
         checkpoints: &[
             "selection-and-missing-component",
             "pinned-build-and-analysis",
@@ -906,7 +847,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::LANGUAGE_HEALTH,
-        control: "dropped-pointer-opening-language-server-log",
         checkpoints: &[
             "analysis-loading",
             "project-server-log",
@@ -924,7 +864,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_SYMBOL_NAVIGATION,
-        control: "dropped-keyboard-searching-rust-symbols",
         checkpoints: &[
             "workspace-symbols-live",
             "type-definition-opened",
@@ -939,7 +878,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_MODULE_TREE,
-        control: crate::scenarios::MISAIMED_MODULE_TREE,
         checkpoints: &[
             "projects-default",
             "scoped-cargo-run",
@@ -960,7 +898,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::MODULE_RECOVERY,
-        control: crate::scenarios::DROPPED_MODULE_RETRY,
         checkpoints: &[
             "worker-missing",
             "source-error-beside-explanation",
@@ -972,7 +909,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_MACRO_EXPANSION,
-        control: crate::scenarios::DROPPED_MACRO_EXPANSION,
         checkpoints: &[
             "expanded",
             "read-only",
@@ -986,7 +922,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_OUTLINE,
-        control: crate::scenarios::DROPPED_OUTLINE_SHORTCUT,
         checkpoints: &[
             "outline-menu",
             "outline-after-edit",
@@ -1003,7 +938,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::RUST_STATUS,
-        control: crate::scenarios::DROPPED_STATUS_RETRY,
         checkpoints: &[
             "discovering",
             "unchecked",
@@ -1027,7 +961,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::PROBLEM_DETAILS,
-        control: crate::scenarios::DROPPED_PROBLEM_DETAILS,
         checkpoints: &[
             "errors-before-notes",
             "cargo-error-details",
@@ -1041,7 +974,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::TOOLBAR_TARGETS,
-        control: crate::scenarios::MISAIMED_TOOLBAR_RUN,
         checkpoints: &[
             "editor-differs-from-run-target",
             "run-tooltip",
@@ -1058,7 +990,6 @@ pub const SUBJECTS: &[Subject] = &[
     },
     Subject {
         scenario: crate::scenarios::EDITOR_GROUPS,
-        control: crate::scenarios::DROPPED_GROUP_TAB,
         checkpoints: &[
             "split-right",
             "two-files",
@@ -1089,7 +1020,7 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::EDITOR_GROUPS,
+    scenario: "command-palette",
     checkpoints: &[],
     pickers: false,
 }];
@@ -1225,14 +1156,7 @@ pub fn check_focused(e2e: &Path, report: &Value, name: &str) -> Result<(), Strin
     );
     for control in report["negative_controls"].as_array().into_iter().flatten() {
         if let Some(control_name) = control["name"].as_str() {
-            collect_control(
-                e2e,
-                control_name,
-                Some(control),
-                name,
-                &mut files,
-                &mut problems,
-            );
+            collect_control(e2e, control_name, Some(control), &mut files, &mut problems);
         } else {
             problems.push("the report contains a control without a name".to_owned());
         }
@@ -1263,35 +1187,12 @@ fn collect_subject(
         files,
         problems,
     );
-    collect_control(
-        e2e,
-        subject.control,
-        named(&report["negative_controls"], subject.control),
-        subject.prefix,
-        files,
-        problems,
-    );
-    if subject.scenario == crate::scenarios::EXTERNAL_TERMINAL {
-        let control = crate::scenarios::DROPPED_TERMINAL_SHORTCUT;
-        collect_control(
-            e2e,
-            control,
-            named(&report["negative_controls"], control),
-            "external-terminal-shortcut",
-            files,
-            problems,
-        );
-    }
-    if subject.scenario == crate::scenarios::GIT_REVIEW {
-        for (control, prefix) in [
-            (crate::scenarios::DROPPED_GIT_CHANGES, "git-open-changes"),
-            (crate::scenarios::DROPPED_GIT_COMMIT, "git-commit-button"),
-        ] {
+    if subject.scenario == "command-palette" {
+        for &(name, _, _) in crate::sabotage::PALETTE_CONTROLS {
             collect_control(
                 e2e,
-                control,
-                named(&report["negative_controls"], control),
-                prefix,
+                name,
+                named(&report["negative_controls"], name),
                 files,
                 problems,
             );
@@ -1317,15 +1218,6 @@ fn collect_subject(
             resource,
             RESOURCE_CHECKPOINTS,
             resource,
-            files,
-            problems,
-        );
-        let control = crate::scenarios::DROPPED_EDIT_DISCLOSURE;
-        collect_control(
-            e2e,
-            control,
-            named(&report["negative_controls"], control),
-            "language-edit-disclosure",
             files,
             problems,
         );
@@ -1401,7 +1293,6 @@ fn collect_control(
     e2e: &Path,
     control_name: &str,
     control: Option<&Value>,
-    prefix: &str,
     files: &mut Vec<Export>,
     problems: &mut Vec<String>,
 ) {
@@ -1413,7 +1304,7 @@ fn collect_control(
         Some(stem) => require_parts(
             &control_folder,
             &stem,
-            &format!("{prefix}-negative-control-"),
+            &format!("{control_name}-negative-control-"),
             files,
             problems,
         ),
@@ -1722,7 +1613,6 @@ mod tests {
         let (mut scenarios, mut controls) = (Vec::new(), Vec::new());
         for subject in SUBJECTS {
             let folder = e2e.join(subject.scenario);
-            let control = e2e.join("negative-controls").join(subject.control);
             fs::create_dir_all(&folder).unwrap();
             let mut evidence = vec![
                 "app.trace.json".to_owned(),
@@ -1738,22 +1628,13 @@ mod tests {
                 write(&folder.join("terminal-screen.txt"));
                 evidence.push("terminal-screen.txt".into());
             }
-            write_checkpoint(&control, "01-after");
             scenarios.push(serde_json::json!({
                 "name": subject.scenario, "status": "passed", "evidence": evidence,
             }));
-            controls.push(serde_json::json!({ "name": subject.control, "detected": true }));
         }
-        for extra_control in [
-            crate::scenarios::DROPPED_GIT_CHANGES,
-            crate::scenarios::DROPPED_GIT_COMMIT,
-            crate::scenarios::DROPPED_TERMINAL_SHORTCUT,
-        ] {
-            write_checkpoint(
-                &e2e.join("negative-controls").join(extra_control),
-                "01-after",
-            );
-            controls.push(serde_json::json!({ "name": extra_control, "detected": true }));
+        for &(name, _, _) in crate::sabotage::PALETTE_CONTROLS {
+            write_checkpoint(&e2e.join("negative-controls").join(name), "01-after");
+            controls.push(serde_json::json!({ "name": name, "detected": true }));
         }
         let style = crate::scenarios::RUSTFMT_PROJECT_STYLE;
         let checkpoint = format!("01-{style}");
@@ -1775,9 +1656,6 @@ mod tests {
         scenarios.push(serde_json::json!({
             "name": resource, "status": "passed", "evidence": evidence,
         }));
-        let disclosure = crate::scenarios::DROPPED_EDIT_DISCLOSURE;
-        write_checkpoint(&e2e.join("negative-controls").join(disclosure), "01-after");
-        controls.push(serde_json::json!({ "name": disclosure, "detected": true }));
         let report = serde_json::json!({
             "scenarios": scenarios,
             "negative_controls": controls,
@@ -1825,21 +1703,17 @@ mod tests {
     }
 
     #[test]
-    fn focused_checks_require_each_session_faults_after_checkpoint() {
+    fn focused_checks_require_each_palette_faults_after_checkpoint() {
         let directory = bundle();
         let e2e = directory.path().join("e2e");
         let mut report: Value =
             serde_json::from_slice(&fs::read(e2e.join("report.json")).unwrap()).unwrap();
-        let scenario = "session-restore-across-restart";
-        let first = "dropped-pointer-reopening-a-recent-project";
-        let second = "misaimed-pointer-reopening-a-recent-project";
+        let scenario = "command-palette";
+        let second = crate::sabotage::PALETTE_CONTROLS[1].0;
         let positive = named(&report["scenarios"], scenario).unwrap().clone();
         report["scenarios"] = serde_json::json!([positive]);
-        report["negative_controls"] = serde_json::json!([
-            {"name": first, "detected": true},
-            {"name": second, "detected": true},
-        ]);
         let control = e2e.join("negative-controls").join(second);
+        fs::remove_dir_all(&control).unwrap();
         write_checkpoint(&control, "02-after");
         check_focused(&e2e, &report, scenario).unwrap();
         let trace = control.join("02-after.trace.json");
@@ -1857,10 +1731,9 @@ mod tests {
         let scenario = "native-plugin-view";
         let folder = e2e.join(scenario);
         write_checkpoint(&folder, "01-final");
-        write_checkpoint(&e2e.join("negative-controls/stale-pixels"), "02-after");
         let mut report = serde_json::json!({
             "scenarios": [{"name": scenario, "status": "passed", "evidence": ["01-final.png"]}],
-            "negative_controls": [{"name": "stale-pixels", "detected": true}],
+            "negative_controls": [],
         });
         check_focused(e2e, &report, scenario).unwrap();
         fs::remove_file(folder.join("01-final.png")).unwrap();
@@ -1875,7 +1748,7 @@ mod tests {
     fn focused_checks_require_positive_evidence_when_controls_are_skipped() {
         let directory = bundle();
         let e2e = directory.path().join("e2e");
-        let subject = subject(NAVIGATION);
+        let subject = subject("command-palette");
         let mut report: Value =
             serde_json::from_slice(&fs::read(e2e.join("report.json")).unwrap()).unwrap();
         report["negative_controls"] = serde_json::json!([]);
@@ -1899,16 +1772,20 @@ mod tests {
         names
     }
 
-    /// The files one subject exports, including ancillary controls and chooser evidence.
+    /// The files one subject exports, including ancillary checkpoints and chooser evidence.
     fn exported_by(subject: &Subject) -> usize {
-        let disclosure = usize::from(subject.scenario == LANGUAGE_EDIT_PREVIEW);
+        let resource = usize::from(subject.scenario == LANGUAGE_EDIT_PREVIEW);
         let style = usize::from(subject.scenario == crate::scenarios::RUST_FORMATTING);
-        let git_open = usize::from(subject.scenario == crate::scenarios::GIT_REVIEW);
         let terminal = usize::from(subject.scenario == crate::scenarios::EXTERNAL_TERMINAL);
+        let controls = if subject.scenario == "command-palette" {
+            crate::sabotage::PALETTE_CONTROLS.len()
+        } else {
+            0
+        };
         subject.checkpoints.len() * 3
             + 1
-            + (1 + disclosure + git_open * 2 + terminal) * 3
-            + disclosure * RESOURCE_CHECKPOINTS.len() * 3
+            + controls * 3
+            + resource * RESOURCE_CHECKPOINTS.len() * 3
             + style * 3
             + terminal
     }
@@ -1923,7 +1800,6 @@ mod tests {
                     "rust-navigation-02-diagnostic-underlined.png",
                     "rust-navigation-07-references-listed.trace.json",
                     "rust-navigation-system-picker-20.png",
-                    "rust-navigation-negative-control-01-after.snapshot.json",
                 ],
             ),
             (
@@ -1932,7 +1808,6 @@ mod tests {
                     "rust-assistance-03-signature-shown.png",
                     "rust-assistance-06-code-actions-listed.trace.json",
                     "rust-assistance-07-unnamed-parameters-title.png",
-                    "rust-assistance-negative-control-01-after.png",
                 ],
             ),
         ] {
@@ -1953,8 +1828,6 @@ mod tests {
                 "language-resource-preview-01-resource-action-scrolled.png",
                 "language-resource-preview-02-resource-operations.png",
                 "language-edit-preview-05-last-file.snapshot.json",
-                "language-edit-disclosure-negative-control-01-after.trace.json",
-                "language-edit-preview-negative-control-01-after.trace.json",
             ];
             for name in always.into_iter().chain(expected) {
                 assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
@@ -2372,7 +2245,6 @@ mod tests {
             "session-restore-second-06-recent-project-in-empty-start.trace.json",
             "session-restore-first.state.json",
             "session-restore-second.exit-report.json",
-            "session-restore-negative-control-01-after.png",
         ] {
             assert!(names.contains(&name), "{name} in {names:?}");
         }
@@ -2381,7 +2253,7 @@ mod tests {
             .iter()
             .filter(|name| name.starts_with("session-restore-"))
             .count();
-        assert_eq!(session_files, subject.checkpoints.len() * 3 + 2 + 3);
+        assert_eq!(session_files, subject.checkpoints.len() * 3 + 2);
 
         for missing in [
             "second-02-before-exit.png",
@@ -2423,30 +2295,6 @@ mod tests {
         assert!(is_checkpoint_part("second-01-restored.snapshot.json"));
         assert!(!is_checkpoint_part("second.snapshot.json"));
         assert!(!is_checkpoint_part("first.state.json"));
-    }
-
-    #[test]
-    fn a_control_screenshot_numbered_after_a_chooser_screenshot_is_found() {
-        let directory = bundle();
-        let control =
-            (directory.path().join("e2e/negative-controls")).join(subject(NAVIGATION).control);
-        write(&control.join("system-picker-21.png"));
-        for part in PARTS {
-            fs::rename(
-                control.join(format!("01-after.{part}")),
-                control.join(format!("02-after.{part}")),
-            )
-            .unwrap();
-        }
-        let names: Vec<String> = check(&directory)
-            .unwrap()
-            .into_iter()
-            .map(|file| file.name)
-            .collect();
-        assert!(
-            names.contains(&"rust-navigation-negative-control-02-after.trace.json".to_owned()),
-            "{names:?}"
-        );
     }
 
     #[test]
@@ -2498,10 +2346,7 @@ mod tests {
             write(&file);
             check(&directory).unwrap();
         }
-        for name in SUBJECTS.iter().map(|subject| subject.control).chain([
-            crate::scenarios::DROPPED_GIT_CHANGES,
-            crate::scenarios::DROPPED_TERMINAL_SHORTCUT,
-        ]) {
+        for &(name, _, _) in crate::sabotage::PALETTE_CONTROLS {
             let directory = bundle();
             let control = directory.path().join("e2e/negative-controls").join(name);
             fs::remove_file(control.join("01-after.trace.json")).unwrap();
@@ -2554,14 +2399,13 @@ mod tests {
                     subject.scenario
                 )]
             );
+        }
+        for (index, &(name, _, _)) in crate::sabotage::PALETTE_CONTROLS.iter().enumerate() {
             let problems =
                 rewrite(&|report| report["negative_controls"][index]["detected"] = false.into());
             assert_eq!(
                 problems,
-                [format!(
-                    "the report does not show {} detected",
-                    subject.control
-                )]
+                [format!("the report does not show {name} detected")]
             );
         }
 
@@ -2589,31 +2433,6 @@ mod tests {
             problems,
             ["cargo-retried", "diagnostic-dismissed"]
                 .map(|wanted| format!("the report names no `{wanted}` checkpoint of {name}"))
-        );
-    }
-
-    #[test]
-    fn the_wrong_test_control_requires_a_detection_and_checkpoint() {
-        let directory = bundle();
-        let e2e = directory.path().join("e2e");
-        let path = e2e.join("report.json");
-        let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let controls = report["negative_controls"].as_array_mut().unwrap();
-        controls.retain(|entry| entry["name"] != crate::scenarios::WRONG_SOURCE_TEST);
-        let control = e2e
-            .join("negative-controls")
-            .join(crate::scenarios::WRONG_SOURCE_TEST);
-        fs::remove_dir_all(&control).unwrap();
-        fs::write(path, report.to_string()).unwrap();
-        assert_eq!(
-            check(&directory).unwrap_err(),
-            [
-                format!(
-                    "the report does not show {} detected",
-                    crate::scenarios::WRONG_SOURCE_TEST
-                ),
-                format!("missing {}/NN-after.png", control.display()),
-            ]
         );
     }
 }

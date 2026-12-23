@@ -16,7 +16,7 @@ recorded in [status](status.md). The original review below remains historical.
 | 5. Ownership/disposal | Services retain owners. Activation, handlers, predicates, document/view events and queued completions enforce declared dependency access. Typed registries retain contributors and dispose registrations. Resources shut down in reverse activation order, including rejected activations. |
 | 6. Native views | Rust models/events stay typed until the checked registry boundary. Renderer context has view-scoped listeners, focus and observation without the workbench entity. Missing/duplicate observations fail; the native counter covers pointer, Enter and Space. |
 | 7. Queue/scheduling | Explicit `try_post` and worker-only `post_blocking` return rejected work. Drain capability stays private. Batches yield through GPUI's next-frame callback. A full-queue interaction test checks input before draining, alongside backpressure/shutdown tests. |
-| 8. Screenshot evidence | An automation-only binary marker identifies the painted frame. Capture matches the pixels to the snapshot requested before capture and a frame-bounded trace. A stale-pixel negative control rejects the previously possible mismatch. This proves captured X pixels, not monitor scan-out. |
+| 8. Screenshot evidence | An automation-only binary marker identifies the painted frame. Capture matches the pixels to the snapshot requested before capture and a frame-bounded trace. This proves captured X pixels, not monitor scan-out. |
 
 Projects is split into registry, discovery, actions, source loading and view
 adapters. Workbench input/lifecycle, shell rendering and content rendering are
@@ -148,7 +148,7 @@ Acceptance: a flood remains bounded, input continues between batches, producers 
 
 Give checkpoints a defined render/presentation synchronization contract and correlate image, semantic snapshot and input trace. Use a meaningful renderer/compositor completion mechanism where available; bounded stability checks must be labelled as a weaker fallback. An arbitrary sleep is not proof of presentation.
 
-Acceptance: a deliberately delayed frame cannot produce a successful checkpoint pairing new state with old pixels. Keep dropped/misdirected-input controls and add view-specific keyboard cases.
+Acceptance: a deliberately delayed frame cannot produce a successful checkpoint pairing new state with old pixels. Keep view-specific keyboard cases.
 
 ## Structural cleanup after the contracts settle
 

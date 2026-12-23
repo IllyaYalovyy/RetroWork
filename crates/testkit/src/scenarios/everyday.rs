@@ -66,17 +66,6 @@ pub(super) fn everyday_rust(ui: &mut Ui<'_>) -> Outcome {
     test_new_module(ui, &renamed)
 }
 
-/// Opens the same two-file rename preview with the pre-edit fixture state.
-pub fn prepare_everyday_rename(ui: &mut Ui<'_>) -> Outcome {
-    let main = ui.read_file(MAIN)?;
-    ui.change_file(MAIN, FileChange::Write(&format!("mod workflow;\n{main}")))?;
-    ui.change_file(MODULE, FileChange::Write(&extracted_source()))?;
-    open_workspace(ui)?;
-    find_workspace_file(ui, "app/src/workflow.rs", "rename-module-found")?;
-    expect_everyday_analyzer_ready(ui)?;
-    preview_everyday_rename(ui)
-}
-
 fn open_workspace(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     request_open_folder(ui)?;
@@ -92,17 +81,6 @@ fn open_workspace(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(PROJECTS_TAB, true)?;
     expect_label(ui, &project_node("project"), "workspace (Cargo)")?;
     ui.expect_present(&project_node("unit:greeter"))
-}
-
-fn find_workspace_file(ui: &mut Ui<'_>, path: &str, checkpoint: &str) -> Outcome {
-    ui.press("ctrl-p")?;
-    ui.expect_focused("doc.filter")?;
-    find_files(ui, path, 1)?;
-    ui.expect_text_contains("doc.row.0", path)?;
-    ui.checkpoint(checkpoint)?;
-    let mark = ui.trace_mark()?;
-    ui.press("enter")?;
-    ui.expect_trace(mark, &[("ui.key_down", "enter"), ("document.opened", path)])
 }
 
 fn navigate_from_projects(ui: &mut Ui<'_>) -> Outcome<String> {

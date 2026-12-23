@@ -4,8 +4,6 @@ use super::*;
 
 /// The native workspace and dependency source workflow.
 pub const CARGO_DEPENDENCIES: &str = "cargo-dependency-browser";
-/// Drops the click that should expand the package's Dependencies row.
-pub const DROPPED_DEPENDENCIES: &str = "dropped-dependency-expansion";
 
 const DEPENDENCIES: &str = "package:workspace-app/dependencies";
 /// The row of the Git dependency whose source a definition opens.

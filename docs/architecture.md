@@ -45,8 +45,7 @@ that the saved source and Git commit survive a normal restart. After an
 interruption, it checks that Restore recreates the dirty editor revision,
 leaving the committed disk revision intact until Save. Manifest and analysis
 faults use Project Health during the original session. Fault injection changes
-only the private fixture or its subprocesses. The positive workflow and the
-dropped Rename Apply click use real XTEST input for the workbench controls.
+only the private fixture or its subprocesses. The workflow uses real XTEST input for the workbench controls.
 The coverage gate measures the production packages listed by
 `scripts/coverage.sh`. The fixture crates and visual workflow are outside
 that line-coverage measurement.
@@ -491,7 +490,7 @@ so a click goes through real hit testing.
 Automation windows paint a small binary frame marker into the actual GPUI
 scene. Screenshot capture decodes that marker, including its complement row, and
 requires it to match the snapshot requested immediately before capture. The saved PNG, snapshot and trace (bounded by that frame's trace sequence)
-form one checkpoint. A stale-pixel negative control must fail this check.
+form one checkpoint.
 This proves correspondence in the X-server image. It does not claim physical
 monitor scan-out, compositor timing or native Wayland coverage.
 

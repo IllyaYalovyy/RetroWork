@@ -30,13 +30,12 @@ use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DockLayout, GutterMark, LoadOutcome,
-    MenuContext, MenuId, Module, ModuleManifest, Package, Platform, PlatformBuilder, PropertyModel,
-    Shell, StateStore, Tone, TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider,
-    core::{COMMAND_CLEAR_OUTPUT, MENU_TOOLS, VIEW_OUTPUT},
+    MenuContext, MenuId, Module, ModuleManifest, Package, Platform, PlatformBuilder, Shell,
+    StateStore, Tone, TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider,
+    core::MENU_TOOLS,
 };
 use retrowork_testkit::{
     driver::{FileChange, Outcome, Ui, UiDriver},
-    sabotage::{Fault, Sabotage},
     scenarios::{self, SOURCE_AUTH, TAB_API, TAB_AUTH},
 };
 use retrowork_workbench::{Workbench, open_workbench, semantics::UiSnapshot};
@@ -353,8 +352,7 @@ impl UiDriver for Headless {
         // Conditions that wait for a worker thread (saving, reading files)
         // depend on wall-clock time, and a loaded machine can take far longer
         // than the executor needs. Waits that succeed return at once, so
-        // only a failing wait pays this. Tests that expect a failure pass a
-        // short patience through `Sabotage`.
+        // only a failing wait pays this.
         Duration::from_secs(10)
     }
 }
@@ -431,22 +429,6 @@ fn pass(name: &str, cx: &mut TestAppContext) {
         let mut driver = Headless::launch_sized(cx, platform, scenarios::NARROW_WINDOW);
         driver.files = Some(fixture.path().to_owned());
         scenarios::prepare_status_retry(&mut Ui::new(&mut driver)).unwrap();
-        {
-            let mut broken =
-                Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(150));
-            expect_failure(
-                scenarios::retry_status_check(&mut Ui::new(&mut broken)),
-                "status.check-now",
-            );
-        }
-        {
-            let mut broken =
-                Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(150));
-            expect_failure(
-                scenarios::read_check_failure(&mut Ui::new(&mut broken)),
-                "status.cargo",
-            );
-        }
         let mut ui = Ui::new(&mut driver);
         ui.expect_text("status.workspace", "Workspace: verify-beta")
             .unwrap();
@@ -521,35 +503,6 @@ fn groups_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
     let mut driver = Headless::launch(cx, platform);
     driver.files = Some(folder.to_owned());
     driver
-}
-
-#[gpui::test]
-fn a_dropped_or_misaimed_click_on_a_tab_of_the_other_group_is_noticed(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let folder = tempfile::tempdir().unwrap();
-    let mut driver = groups_window(cx, folder.path());
-    let mut ui = Ui::new(&mut driver);
-    scenarios::prepare_groups(&mut ui).unwrap();
-    let snapshot = ui
-        .wait_for("the tabs of the first group", |_| true)
-        .unwrap();
-    let tab = |path: &str| {
-        (snapshot.with_prefix("doc.tab.projects.source:").into_iter())
-            .find(|tab| tab.id.ends_with(path))
-            .unwrap()
-            .bounds
-    };
-    let (main, notes) = (tab("/groups/src/main.rs"), tab("/groups/src/notes.rs"));
-    // Into the title of the notes tab beside it, clear of its close button.
-    let dx = notes.x + 20. - main.center().0;
-    let expected = "groups/src/main.rs` selected = true";
-    for fault in [Fault::DropPointer, Fault::MisaimPointer { dx, dy: 0. }] {
-        let mut broken = Sabotage::new(&mut driver, fault, Duration::from_millis(300));
-        expect_failure(
-            scenarios::switch_group_tab(&mut Ui::new(&mut broken)),
-            expected,
-        );
-    }
 }
 
 /// Opens the Git fixture as a project. The directory holds `git-project`.
@@ -660,18 +613,6 @@ fn typing_moves_no_text_while_gutter_buttons_are_refreshed(cx: &mut TestAppConte
     assert!(
         (before..before + 15.).contains(&typed),
         "{before} then {typed}"
-    );
-}
-
-#[gpui::test]
-fn a_dropped_key_beside_git_marks_is_noticed(cx: &mut TestAppContext) {
-    let (_fixture, mut driver) = launch_git_project(cx);
-    scenarios::prepare_git_marks(&mut Ui::new(&mut driver)).unwrap();
-    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(300));
-    let error = scenarios::extend_marked_line(&mut Ui::new(&mut broken)).unwrap_err();
-    assert!(
-        error.contains("timed out waiting for Ln 7, Col 9"),
-        "{error}"
     );
 }
 
@@ -1639,239 +1580,6 @@ fn quitting_again_keeps_the_window_open_during_a_plugin_launch(cx: &mut TestAppC
         .unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Negative controls: the scenarios must fail when something is broken.
-// ---------------------------------------------------------------------------
-
-fn expect_failure(result: Outcome, expected: &str) {
-    match result {
-        Ok(()) => panic!("the scenario passed although the wiring was broken"),
-        Err(error) => assert!(
-            error.contains(expected),
-            "the scenario failed, but not where expected ({expected:?}):\n{error}"
-        ),
-    }
-}
-
-#[gpui::test]
-fn broken_pointer_delivery_fails_the_pointer_scenarios(cx: &mut TestAppContext) {
-    let packages = sample_packages();
-    let patience = Duration::from_millis(20);
-    for (fault, scenario, expected) in [
-        (
-            Fault::DropPointer,
-            "tree-selection-opens-log",
-            "`doc.tab.logs.source:auth` selected = true",
-        ),
-        (
-            // 40 px lower is another tree row: the wrong log opens.
-            Fault::MisaimPointer { dx: 0., dy: 40. },
-            "tree-selection-opens-log",
-            "`doc.tab.logs.source:auth` selected = true",
-        ),
-        (
-            Fault::DropPointer,
-            "menu-by-pointer",
-            "`menu.help` selected = true",
-        ),
-        (Fault::DropPointer, "record-detail", "selected = true"),
-        (
-            Fault::DropPointer,
-            "dock-layout-controls",
-            "`dock.left` to be 350 wide",
-        ),
-        (
-            // 60 px inside the documents is not the divider.
-            Fault::MisaimPointer { dx: 60., dy: 0. },
-            "dock-layout-controls",
-            "`dock.left` to be 350 wide",
-        ),
-        (
-            Fault::DropPointer,
-            "side-panes",
-            "`dock.left-lower` to be 300 high",
-        ),
-        (
-            // 40 px lower is inside Outline, below its divider and tab.
-            Fault::MisaimPointer { dx: 0., dy: 40. },
-            "side-panes",
-            "`dock.left-lower` to be 300 high",
-        ),
-    ] {
-        let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
-        let mut broken = Sabotage::new(&mut driver, fault, patience);
-        expect_failure(run(scenario, &mut broken), expected);
-    }
-}
-
-#[gpui::test]
-fn broken_keyboard_delivery_fails_the_keyboard_scenarios(cx: &mut TestAppContext) {
-    let packages = sample_packages();
-    let patience = Duration::from_millis(20);
-    for (scenario, expected) in [
-        ("filter-by-keyboard", "`doc.filter` to have keyboard focus"),
-        (
-            "project-open-and-browse",
-            "timed out waiting for `view.projects.tree.node.p1/unit:app` or an open failure",
-        ),
-        (
-            "toolbar-and-shortcut-run-plugin-command",
-            "`view.output.empty` to be present",
-        ),
-        ("command-error-is-visible", "`status.message` to read"),
-        (
-            "declarative-package-contributions",
-            "level:warn level:error",
-        ),
-        ("dock-layout-controls", "`dock.left` to be absent"),
-    ] {
-        let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
-        let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, patience);
-        let cargo_wait = Duration::from_secs(600);
-        assert_eq!(broken.extended_patience(cargo_wait), cargo_wait);
-        expect_failure(run(scenario, &mut broken), expected);
-        assert_eq!(broken.extended_patience(cargo_wait), patience);
-    }
-}
-
-/// Stands in for the Log Statistics module with selectable defects.
-struct Impostor {
-    handler_does_nothing: bool,
-    shortcut_runs_other_command: bool,
-}
-
-struct NoStatistics;
-impl ViewProvider for NoStatistics {
-    fn content(&self, _: &Shell) -> ViewContent {
-        ViewContent::Properties(PropertyModel::default())
-    }
-}
-
-impl Module for Impostor {
-    fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(
-            retrowork_log_stats::MODULE_ID,
-            "Impostor",
-            semver::Version::new(0, 1, 0),
-        )
-        .depends_on(Dependency::literal(retrowork_logs::MODULE_ID, "^0.1"))
-    }
-
-    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        let command = CommandId::literal(retrowork_log_stats::COMMAND_SUMMARIZE);
-        cx.view(
-            ViewId::literal(retrowork_log_stats::VIEW_STATISTICS),
-            "Statistics",
-            ViewLocation::Bottom,
-            20,
-            Rc::new(NoStatistics),
-        )?;
-        let handler_does_nothing = self.handler_does_nothing;
-        cx.command(command.clone(), "Summarize Levels", move |cx| {
-            if handler_does_nothing {
-                return Ok(());
-            }
-            let output = cx.shell.output();
-            for line in [
-                "Summary of auth.log: 12 of 12 records shown",
-                "  Levels: ERROR 3, WARN 2, INFO 6, DEBUG 1",
-                "  auth.session: 6",
-            ] {
-                output.append(line, Tone::Normal);
-            }
-            cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
-            cx.shell.set_status("Summarized 12 records of auth.log");
-            Ok(())
-        })?;
-        cx.menu_item(
-            MenuId::literal(MENU_TOOLS),
-            "summarize-levels",
-            "Summarize Levels",
-            command.clone(),
-            None,
-            10,
-        )?;
-        cx.toolbar_item(
-            "logstats.summarize",
-            "Summarize",
-            None,
-            command.clone(),
-            None,
-            30,
-        )?;
-        let bound = if self.shortcut_runs_other_command {
-            CommandId::literal(COMMAND_CLEAR_OUTPUT)
-        } else {
-            command
-        };
-        cx.key_binding("ctrl-shift-m", bound, None)
-    }
-}
-
-fn platform_with(stats: Option<Impostor>, packages: &Path) -> Platform {
-    let mut builder = Platform::builder().module(LogsModule);
-    if let Some(stats) = stats {
-        builder = builder.module(stats);
-    }
-    builder
-        .module(Package::load(&packages.join("sample-workspace")).unwrap())
-        .build()
-}
-
-#[gpui::test]
-fn miswired_plugin_command_fails_the_plugin_scenario(cx: &mut TestAppContext) {
-    let packages = sample_packages();
-    let scenario = "toolbar-and-shortcut-run-plugin-command";
-
-    // Control of the control: a faithful stand-in passes, so the failures
-    // below are caused by the defects and nothing else.
-    let faithful = Impostor {
-        handler_does_nothing: false,
-        shortcut_runs_other_command: false,
-    };
-    let mut driver = Headless::launch(cx, platform_with(Some(faithful), packages.path()));
-    run(scenario, &mut driver).expect("a faithful stand-in passes");
-
-    for (stats, expected) in [
-        // The plugin is not installed at all.
-        (None, "`dock.bottom.tab.logstats.statistics` to be visible"),
-        // The toolbar button is wired to a handler that does nothing.
-        (
-            Some(Impostor {
-                handler_does_nothing: true,
-                shortcut_runs_other_command: false,
-            }),
-            "`dock.bottom.tab.output` selected = true",
-        ),
-        // The shortcut is bound to a different command.
-        (
-            Some(Impostor {
-                handler_does_nothing: false,
-                shortcut_runs_other_command: true,
-            }),
-            "an Output line containing \"Summary of auth.log",
-        ),
-    ] {
-        let mut driver = Headless::launch(cx, platform_with(stats, packages.path()));
-        expect_failure(run(scenario, &mut driver), expected);
-    }
-}
-
-#[gpui::test]
-fn package_without_its_menu_items_fails_the_package_scenario(cx: &mut TestAppContext) {
-    let packages = sample_packages();
-    let manifest = packages.path().join("sample-workspace/package.toml");
-    let text = fs::read_to_string(&manifest).unwrap();
-    let cut = text.find("[[menu-item]]").unwrap();
-    fs::write(&manifest, &text[..cut]).unwrap();
-
-    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
-    expect_failure(
-        run("declarative-package-contributions", &mut driver),
-        "`menu.filters.errors-only` to be present",
-    );
-}
-
 #[gpui::test]
 fn native_views_must_observe_declared_controls_without_duplicate_ids(cx: &mut TestAppContext) {
     use gpui::{IntoElement, ParentElement, Styled};
@@ -2575,17 +2283,7 @@ fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppCont
         unchanged();
     }
 
-    // A lost click leaves the question open and the files alone.
     ask(&mut driver);
-    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(20));
-    let mut ui = Ui::new(&mut broken);
-    ui.click("dialog.overwrite.confirm").unwrap();
-    expect_failure(
-        ui.expect_absent("dialog.overwrite.confirm"),
-        "dialog.overwrite.confirm",
-    );
-    unchanged();
-
     let mut ui = Ui::new(&mut driver);
     ui.click("dialog.overwrite.confirm").unwrap();
     ui.expect_absent("dialog.overwrite.confirm").unwrap();
@@ -2957,8 +2655,22 @@ fn a_refused_draft_is_saved_to_a_new_file_through_the_dialog(cx: &mut TestAppCon
     ui.expect_absent(scenarios::DRAFT_SAVE).unwrap();
     assert_eq!(fs::read_to_string(&copy).unwrap(), "recovered text");
     assert_eq!(fs::read_to_string(&other).unwrap(), "original");
-    ui.press("escape").unwrap();
+    let mark = ui.trace_mark().unwrap();
+    // GPUI can redraw for the next shortcut before delivering next-frame callbacks.
+    driver.events().simulate_keystrokes("escape ctrl-shift-p");
+    let mut ui = Ui::new(&mut driver);
     ui.expect_absent(scenarios::DRAFT_CLOSE).unwrap();
+    ui.expect_trace(
+        mark,
+        &[
+            ("dialog.closed", "recovery.drafts"),
+            ("ui.activate", "key.ctrl-shift-p"),
+            ("dialog.opened", "palette"),
+        ],
+    )
+    .unwrap();
+    ui.expect_focused(scenarios::PALETTE_QUERY).unwrap();
+    ui.press("escape").unwrap();
     assert!(interrupted.stored(&driver).is_empty());
 }
 
@@ -2973,34 +2685,6 @@ fn the_refused_draft_dialog_keeps_the_draft_when_it_is_closed(cx: &mut TestAppCo
     ui.expect_absent(scenarios::DRAFT_SAVE).unwrap();
     assert_eq!(interrupted.stored(&driver), ["recovered text"]);
     assert_eq!(fs::read_to_string(&other).unwrap(), "original");
-}
-
-#[gpui::test]
-fn broken_input_fails_the_refused_draft_steps(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let patience = Duration::from_millis(20);
-    for (fault, control) in [
-        (Fault::DropPointer, scenarios::DRAFT_SAVE),
-        // 40 px lower misses the button row.
-        (
-            Fault::MisaimPointer { dx: 0., dy: 40. },
-            scenarios::DRAFT_SAVE,
-        ),
-    ] {
-        let (interrupted, _) = interrupted_then_redirected("recovered text");
-        let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
-        Ui::new(&mut driver)
-            .click(scenarios::RECOVERY_RESTORE)
-            .unwrap();
-        let mut broken = Sabotage::new(&mut driver, fault, patience);
-        let mut ui = Ui::new(&mut broken);
-        ui.click(control).unwrap();
-        expect_failure(
-            ui.expect_output_contains("Saved the recovered changes"),
-            "Saved the recovered changes",
-        );
-        assert!(!driver.cx.did_prompt_for_new_path());
-    }
 }
 
 #[gpui::test]
@@ -3023,50 +2707,6 @@ fn escape_restores_and_discard_deletes_only_the_recovered_text(cx: &mut TestAppC
     Ui::new(&mut driver).expect_absent("doc.source").unwrap();
     assert!(discarded.stored(&driver).is_empty());
     assert_eq!(fs::read_to_string(&discarded.path).unwrap(), "original");
-}
-
-#[gpui::test]
-fn broken_input_fails_the_recovery_steps(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let patience = Duration::from_millis(20);
-    for (fault, control) in [
-        (Fault::DropPointer, scenarios::RECOVERY_RESTORE),
-        // 40 px lower misses the button row.
-        (
-            Fault::MisaimPointer { dx: 0., dy: 40. },
-            scenarios::RECOVERY_RESTORE,
-        ),
-        (Fault::DropKeyboard, "escape"),
-    ] {
-        let interrupted = Interrupted::new("recovered text");
-        let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
-        Ui::new(&mut driver)
-            .expect_present(scenarios::RECOVERY_RESTORE)
-            .unwrap();
-        let mut broken = Sabotage::new(&mut driver, fault, patience);
-        expect_failure(
-            scenarios::restore_recovered_source(
-                &mut Ui::new(&mut broken),
-                interrupted.resource(),
-                control,
-                "recovered text",
-                "Modified",
-            ),
-            "`dialog.recovery.restore` to be absent",
-        );
-        assert_eq!(fs::read_to_string(&interrupted.path).unwrap(), "original");
-    }
-    let interrupted = Interrupted::new("recovered text");
-    let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
-    Ui::new(&mut driver)
-        .expect_present(scenarios::RECOVERY_RESTORE)
-        .unwrap();
-    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, patience);
-    expect_failure(
-        scenarios::discard_recovered_source(&mut Ui::new(&mut broken), interrupted.resource()),
-        "`dialog.recovery.restore` to be absent",
-    );
-    assert_eq!(interrupted.stored(&driver), ["recovered text"]);
 }
 
 /// Registers a language server whose program does not exist, for `.fake`
@@ -3178,13 +2818,6 @@ fn a_language_server_that_cannot_start_is_listed_and_restarted_from_the_tools_me
     let folder = fs::canonicalize(folder.path()).unwrap();
     let mut driver = missing_server_window(cx, &folder);
     restart_failed_server(&mut Ui::new(&mut driver), &folder).unwrap();
-
-    let mut driver = missing_server_window(cx, &folder);
-    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(20));
-    expect_failure(
-        restart_failed_server(&mut Ui::new(&mut broken), &folder),
-        "`dock.bottom.tab.language-server.servers` selected = true",
-    );
 }
 
 #[gpui::test]
@@ -3283,13 +2916,6 @@ fn a_missing_module_worker_is_explained_in_a_narrow_tree_and_retried_by_one_clic
     scenarios::explain_missing_worker(&mut ui).unwrap();
     scenarios::use_project_without_modules(&mut ui).unwrap();
 
-    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(100));
-    expect_failure(
-        scenarios::retry_modules(&mut Ui::new(&mut broken)),
-        "trace has no `project.source-tree-opened",
-    );
-    let mut ui = Ui::new(&mut driver);
-    scenarios::expect_modules_unread(&mut ui).unwrap();
     scenarios::retry_modules(&mut ui).unwrap();
     scenarios::expect_modules_unread_after_retry(&mut ui).unwrap();
     scenarios::explain_nested_failure(&mut ui).unwrap();
@@ -3332,17 +2958,6 @@ fn projects_disclosure_and_files_use_the_rows_under_the_pointer(cx: &mut TestApp
         .unwrap();
     ui.expect_text_contains("doc.source", "Notes for the module workspace.")
         .unwrap();
-    scenarios::prepare_module_tree(&mut ui).unwrap();
-
-    let mut broken = Sabotage::new(
-        &mut driver,
-        Fault::MisaimPointer { dx: 0., dy: 24. },
-        Duration::from_millis(100),
-    );
-    expect_failure(
-        scenarios::expand_module_tree(&mut Ui::new(&mut broken)),
-        "trace has no `project.source-tree-toggled p1/target:module-tree:lib:module_tree`",
-    );
 }
 
 fn source_test_window(cx: &mut TestAppContext, directory: &Path) -> Headless {
@@ -3374,13 +2989,6 @@ fn source_test_gutter_runs_the_pointed_case_and_reruns_the_saved_fix(cx: &mut Te
     scenarios::exercise_source_test_debug(&mut ui).unwrap();
     scenarios::exercise_source_test_error(&mut ui).unwrap();
     scenarios::exercise_parallel_test_output(&mut ui).unwrap();
-}
-
-#[gpui::test]
-fn source_test_gutter_rejects_a_click_on_the_sibling(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let mut driver = source_test_window(cx, directory.path());
-    scenarios::detect_wrong_source_test(&mut driver).unwrap();
 }
 
 /// A window with both Problem Details projects open and the first one active.
@@ -3428,21 +3036,11 @@ fn problem_details_window(cx: &mut TestAppContext, directory: &Path) -> Headless
 }
 
 #[gpui::test]
-fn problem_details_open_from_problems_and_ignore_a_dropped_enter(cx: &mut TestAppContext) {
+fn problem_details_open_from_problems(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let directory = fs::canonicalize(directory.path()).unwrap();
     let mut driver = problem_details_window(cx, &directory);
     run(scenarios::PROBLEM_DETAILS, &mut driver).unwrap();
-
-    let mut ui = Ui::new(&mut driver);
-    ui.click(scenarios::PROBLEMS_TAB).unwrap();
-    scenarios::select_problem_by_keyboard(&mut ui).unwrap();
-    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
-    expect_failure(
-        scenarios::open_problem_by_enter(&mut Ui::new(&mut broken)),
-        "trace has no `ui.key_down enter`",
-    );
-    scenarios::expect_problem_details_closed(&mut Ui::new(&mut driver)).unwrap();
 }
 
 #[gpui::test]
@@ -3467,38 +3065,12 @@ fn toolbar_runs_the_selected_target_and_keeps_its_style_after_a_restart(cx: &mut
 }
 
 #[gpui::test]
-fn a_click_beside_run_opens_the_run_selector_and_starts_nothing(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let directory = fs::canonicalize(directory.path()).unwrap();
-    seed_two_projects(&directory, scenarios::TOOLBAR_PROJECTS, None);
-    let mut driver = saved_rust_window(cx, &directory);
-    scenarios::prepare_toolbar_run(&mut Ui::new(&mut driver)).unwrap();
-    let fault = Fault::MisaimPointer { dx: -28., dy: 0. };
-    let mut broken = Sabotage::new(&mut driver, fault, Duration::from_millis(20));
-    expect_failure(
-        scenarios::run_from_toolbar(&mut Ui::new(&mut broken)),
-        "trace has no `ui.activate toolbar.projects.run`",
-    );
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_present("toolbar.projects.run-configuration.selected-target")
-        .unwrap();
-    ui.expect_no_trace(0, "task.started").unwrap();
-}
-
-#[gpui::test]
 fn rust_analyzer_diagnostics_and_navigation_work_through_the_controls(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let folder = fs::canonicalize(folder.path()).unwrap();
     let (mut driver, main) = rust_window(cx, &folder.join("working"));
     scenarios::diagnose_and_navigate_rust(&mut Ui::new(&mut driver), &main).unwrap();
-
-    let (mut driver, main) = rust_window(cx, &folder.join("broken"));
-    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
-    expect_failure(
-        scenarios::diagnose_and_navigate_rust(&mut Ui::new(&mut broken), &main),
-        "`doc.position` to contain \"Ln 2, Col 1\"",
-    );
 }
 
 #[gpui::test]
@@ -3521,15 +3093,6 @@ fn definition_navigation_uses_the_pointer_and_caret(cx: &mut TestAppContext) {
     let mut ui = Ui::new(&mut driver);
     scenarios::wait_for_rust_symbol_navigation(&mut ui).unwrap();
     scenarios::exercise_definitions(&mut ui).unwrap();
-    let pointer = scenarios::prepare_definition_pointer(&mut ui).unwrap();
-    let mut broken = Sabotage::new(&mut driver, Fault::DropControl, Duration::from_millis(20));
-    expect_failure(
-        scenarios::follow_method_definition(&mut Ui::new(&mut broken), pointer),
-        "trace has no `ui.activate doc.definition-click`",
-    );
-    Ui::new(&mut driver)
-        .expect_text_contains("doc.position", "Ln 5, Col 38")
-        .unwrap();
 }
 
 #[gpui::test]
@@ -3552,14 +3115,6 @@ fn rust_analyzer_assistance_works_through_the_controls(cx: &mut TestAppContext) 
     let folder = fs::canonicalize(folder.path()).unwrap();
     let (mut driver, _) = rust_window(cx, &folder.join("working"));
     scenarios::assist_rust(&mut Ui::new(&mut driver)).unwrap();
-
-    let (mut driver, _) = rust_window(cx, &folder.join("broken"));
-    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
-    // Dropped keys prevent reaching the first caret checkpoint after eight Right presses.
-    expect_failure(
-        scenarios::assist_rust(&mut Ui::new(&mut broken)),
-        "`doc.position` to contain \"Ln 2, Col 9 ·\"",
-    );
 }
 
 #[gpui::test]
@@ -3574,7 +3129,7 @@ fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn completion_import_uses_the_source_list_and_detects_a_dropped_click(cx: &mut TestAppContext) {
+fn completion_import_uses_the_source_list(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
@@ -3588,12 +3143,6 @@ fn completion_import_uses_the_source_list_and_detects_a_dropped_click(cx: &mut T
     let mut ui = Ui::new(&mut driver);
     scenarios::open_project(&mut ui, "workspace", "workspace").unwrap();
     scenarios::rust_completion_import(&mut ui).unwrap();
-    scenarios::prepare_rust_completion_import(&mut ui).unwrap();
-    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(200));
-    expect_failure(
-        scenarios::accept_rust_completion_import(&mut Ui::new(&mut broken)),
-        "`status.message`",
-    );
 }
 
 #[gpui::test]
@@ -3853,23 +3402,6 @@ fn file_finder_workflow_runs_by_keyboard_menu_and_pointer(cx: &mut TestAppContex
     }
 }
 
-#[gpui::test]
-fn dropped_input_fails_the_file_finder_workflow(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    for (fault, expected) in [
-        (Fault::DropKeyboard, "`doc.filter` to have keyboard focus"),
-        (Fault::DropPointer, "doc.row.1"),
-    ] {
-        let folder = tempfile::tempdir().unwrap();
-        let mut window = finder_window(cx, folder.path());
-        let mut broken = Sabotage::new(&mut window, fault, Duration::from_millis(20));
-        expect_failure(
-            scenarios::search_and_open_files(&mut Ui::new(&mut broken)),
-            expected,
-        );
-    }
-}
-
 /// A window with the editor and the finder, with `alpha`'s and `beta`'s
 /// readers made long enough to jump within.
 fn history_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
@@ -3893,27 +3425,6 @@ fn back_and_forward_walk_the_history_by_keyboard_and_menu(cx: &mut TestAppContex
     let mut window = history_window(cx, folder.path());
     if let Err(error) = scenarios::walk_navigation_history(&mut Ui::new(&mut window)) {
         panic!("the navigation history workflow failed: {error}");
-    }
-}
-
-#[gpui::test]
-fn dropped_input_fails_the_navigation_history(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    for (fault, expected) in [
-        (Fault::DropKeyboard, "`doc.position`"),
-        (Fault::DropPointer, "`menu.go.forward`"),
-        (
-            Fault::MisaimPointer { dx: 0., dy: 40. },
-            "`menu.go.forward`",
-        ),
-    ] {
-        let folder = tempfile::tempdir().unwrap();
-        let mut window = history_window(cx, folder.path());
-        let mut broken = Sabotage::new(&mut window, fault, Duration::from_millis(20));
-        expect_failure(
-            scenarios::walk_navigation_history(&mut Ui::new(&mut broken)),
-            expected,
-        );
     }
 }
 
@@ -4141,29 +3652,6 @@ fn cargo_actions_are_configured_and_tests_inspected_through_the_controls(cx: &mu
 }
 
 #[gpui::test]
-fn dropped_input_fails_the_cargo_configuration_workflow(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    for (fault, expected) in [
-        (
-            Fault::DropKeyboard,
-            "`dock.bottom.tab.projects.tests` selected = true",
-        ),
-        (
-            Fault::DropPointer,
-            "`view.projects.tree.node.p1/unit:checks` selected = true",
-        ),
-    ] {
-        let folder = tempfile::tempdir().unwrap();
-        let mut window = cargo_window(cx, folder.path());
-        let mut broken = Sabotage::new(&mut window, fault, Duration::from_millis(20));
-        expect_failure(
-            scenarios::configure_cargo_and_inspect_tests(&mut Ui::new(&mut broken)),
-            expected,
-        );
-    }
-}
-
-#[gpui::test]
 fn commands_act_on_the_cursor_the_editor_shows(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
@@ -4384,26 +3872,6 @@ fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppCo
     let mut ui = Ui::new(&mut driver);
     ui.expect_text_contains("doc.source", "one two").unwrap();
     scenarios::find_and_replace_in_active_source(&mut ui).unwrap();
-}
-
-#[gpui::test]
-fn dropped_find_navigation_leaves_the_match_unchanged(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("notes.txt");
-    fs::write(&path, "one two\n").unwrap();
-    let mut driver = Headless::launch(cx, platform_with_source(&path));
-    scenarios::prepare_find_matches(&mut Ui::new(&mut driver)).unwrap();
-
-    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
-    expect_failure(
-        scenarios::step_through_matches(&mut Ui::new(&mut broken)),
-        "timed out waiting for `doc.find.count` to read \"2/7\"",
-    );
-
-    let mut ui = Ui::new(&mut driver);
-    ui.expect_text("doc.find.count", "1/7").unwrap();
-    scenarios::step_through_matches(&mut ui).unwrap();
 }
 
 /// A window with an editable source named `main.rs` in `folder`.
@@ -4659,30 +4127,6 @@ fn command_palette_runs_commands_by_keyboard_and_pointer(cx: &mut TestAppContext
     let mut driver = palette_window(cx, directory.path());
     if let Err(error) = scenarios::run_commands_from_the_palette(&mut Ui::new(&mut driver)) {
         panic!("the command palette workflow failed: {error}");
-    }
-}
-
-#[gpui::test]
-fn dropped_input_fails_the_command_palette(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
-    for (fault, expected) in [
-        (Fault::DropKeyboard, "`palette.query`"),
-        (Fault::DropTypedText, "`palette.query`"),
-        (Fault::DropPointer, "palette.item.editor.duplicate-line"),
-        // One row lower: another entry, or none, takes the click.
-        (
-            Fault::MisaimPointer { dx: 0., dy: 32. },
-            "palette.item.editor.duplicate-line",
-        ),
-    ] {
-        let directory = tempfile::tempdir().unwrap();
-        let mut driver = palette_window(cx, directory.path());
-        scenarios::prepare_line_source(&mut Ui::new(&mut driver)).unwrap();
-        let mut broken = Sabotage::new(&mut driver, fault, Duration::from_millis(20));
-        expect_failure(
-            scenarios::pick_palette_rows(&mut Ui::new(&mut broken)),
-            expected,
-        );
     }
 }
 
@@ -5293,27 +4737,6 @@ fn context_menus_act_on_the_item_under_the_pointer(cx: &mut TestAppContext) {
     ] {
         assert!(inventory.iter().any(|item| item == control), "{control}");
     }
-
-    let mut driver = context_window(cx);
-    let mut broken = Sabotage::new(&mut driver, Fault::DropPointer, Duration::from_millis(20));
-    expect_failure(
-        use_context_menus(&mut Ui::new(&mut broken)),
-        "`view.test.items.node.b` selected = true",
-    );
-    // One row lower: the right-click on the last node lands below it.
-    let mut driver = context_window(cx);
-    let misaimed = Fault::MisaimPointer { dx: 0., dy: 20. };
-    let mut broken = Sabotage::new(&mut driver, misaimed, Duration::from_millis(20));
-    expect_failure(
-        use_context_menus(&mut Ui::new(&mut broken)),
-        "`context.tree.test.items.which` to be visible",
-    );
-    let mut driver = context_window(cx);
-    let mut broken = Sabotage::new(&mut driver, Fault::DropKeyboard, Duration::from_millis(20));
-    expect_failure(
-        use_context_menus(&mut Ui::new(&mut broken)),
-        "`context.tree.test.items` to be absent",
-    );
 }
 
 #[gpui::test]

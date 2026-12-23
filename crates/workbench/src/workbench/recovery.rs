@@ -171,7 +171,6 @@ impl Workbench {
                 .footer(DialogFooter::new().child(div().relative().child(
                     Button::new("dialog.recovery.drafts.close").label("Close").on_click(
                         move |_, window, cx| {
-                            window.close_dialog(cx);
                             let _ = close.update(cx, |this, cx| this.finish_drafts(window, cx));
                         },
                     ),
@@ -184,32 +183,27 @@ impl Workbench {
                 })
                 .on_cancel(move |_, window, cx| {
                     let _ = cancel.update(cx, |this, cx| this.finish_drafts(window, cx));
-                    true
+                    false
                 })
                 .on_ok(move |_, window, cx| {
                     let _ = enter.update(cx, |this, cx| this.finish_drafts(window, cx));
-                    true
+                    false
                 })
         });
     }
 
-    /// Lets the library finish dismissal before another dialog can open.
+    /// Releases the modal guard as soon as the dialog returns keyboard focus.
     fn finish_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dialog_open {
             return;
         }
+        window.close_dialog(cx);
         self.platform
             .shell_mut()
             .trace_mut()
             .record("dialog.closed", "recovery.drafts");
-        let owner = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
-            let _ = owner.update(cx, |this, cx| {
-                this.dialog_open = false;
-                this.after_change(window, cx);
-            });
-        });
-        cx.notify();
+        self.dialog_open = false;
+        self.after_change(window, cx);
     }
 
     /// Asks where to save `draft` and starts writing it there. Cancelling leaves

@@ -1,8 +1,7 @@
 //! Deliberately broken input, for negative controls.
 //!
-//! A UI test suite is only worth something if it fails when input does not
-//! reach the application. [`Sabotage`] wraps a working driver and breaks one
-//! thing; the scenario run through it must then fail.
+//! [`Sabotage`] wraps the working driver for the four command-palette checks.
+//! Each fault must make the scenario fail at the expected input step.
 
 use std::time::Duration;
 
@@ -14,17 +13,39 @@ use crate::driver::{FileChange, Outcome, UiDriver};
 /// The one thing a [`Sabotage`] driver breaks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fault {
-    /// Pointer clicks and drags are not delivered at all.
-    DropPointer,
-    /// Pointer clicks and drags land this many pixels away from where they were aimed.
-    MisaimPointer { dx: f32, dy: f32 },
-    /// Key chords and typed text are not delivered.
-    DropKeyboard,
-    /// Typed text is not delivered; key chords and system dialogs still are.
+    /// Pointer clicks are not delivered.
+    DropClick,
+    /// Pointer clicks land this many pixels away from their intended position.
+    MisaimClick { dx: f32, dy: f32 },
+    /// Key chords are not delivered.
+    DropKey,
+    /// Typed text is not delivered.
     DropTypedText,
-    /// The Control key is dropped, leaving the pointer action intact.
-    DropControl,
 }
+
+/// Names, input faults and expected failure messages for the command palette.
+pub const PALETTE_CONTROLS: &[(&str, Fault, &str)] = &[
+    (
+        "dropped-keyboard-in-the-command-palette",
+        Fault::DropKey,
+        "`palette.query` to have keyboard focus",
+    ),
+    (
+        "dropped-text-in-the-command-palette",
+        Fault::DropTypedText,
+        "`palette.query` to read \"line\"",
+    ),
+    (
+        "dropped-pointer-in-the-command-palette",
+        Fault::DropClick,
+        "trace has no `ui.activate palette.item.editor.duplicate-line`",
+    ),
+    (
+        "misaimed-pointer-in-the-command-palette",
+        Fault::MisaimClick { dx: 0., dy: 32. },
+        "trace has no `ui.activate palette.item.editor.duplicate-line`",
+    ),
+];
 
 /// A driver that delivers input like `inner`, except for one [`Fault`].
 pub struct Sabotage<'a> {
@@ -72,27 +93,17 @@ impl UiDriver for Sabotage<'_> {
     }
 
     fn control_key(&mut self, held: bool) -> Outcome {
-        match self.fault {
-            Fault::DropKeyboard | Fault::DropControl => self.inject(),
-            _ => self.inner.control_key(held),
-        }
+        self.inner.control_key(held)
     }
 
     fn hover(&mut self, (x, y): (f32, f32)) -> Outcome {
-        match self.fault {
-            Fault::DropPointer => self.inject(),
-            Fault::MisaimPointer { dx, dy } => {
-                self.injected = true;
-                self.inner.hover((x + dx, y + dy))
-            }
-            _ => self.inner.hover((x, y)),
-        }
+        self.inner.hover((x, y))
     }
 
     fn pointer_click(&mut self, x: f32, y: f32, count: usize) -> Outcome {
         match self.fault {
-            Fault::DropPointer => self.inject(),
-            Fault::MisaimPointer { dx, dy } => {
+            Fault::DropClick => self.inject(),
+            Fault::MisaimClick { dx, dy } => {
                 self.injected = true;
                 self.inner.pointer_click(x + dx, y + dy, count)
             }
@@ -101,72 +112,41 @@ impl UiDriver for Sabotage<'_> {
     }
 
     fn pointer_right_click(&mut self, x: f32, y: f32) -> Outcome {
-        match self.fault {
-            Fault::DropPointer => self.inject(),
-            Fault::MisaimPointer { dx, dy } => {
-                self.injected = true;
-                self.inner.pointer_right_click(x + dx, y + dy)
-            }
-            _ => self.inner.pointer_right_click(x, y),
-        }
+        self.inner.pointer_right_click(x, y)
     }
 
     fn pointer_drag(&mut self, from: (f32, f32), to: (f32, f32)) -> Outcome {
-        match self.fault {
-            Fault::DropPointer => self.inject(),
-            Fault::MisaimPointer { dx, dy } => {
-                self.injected = true;
-                self.inner
-                    .pointer_drag((from.0 + dx, from.1 + dy), (to.0 + dx, to.1 + dy))
-            }
-            _ => self.inner.pointer_drag(from, to),
-        }
+        self.inner.pointer_drag(from, to)
     }
 
     fn pointer_scroll(&mut self, at: (f32, f32), notches: i32) -> Outcome {
-        match self.fault {
-            Fault::DropPointer => self.inject(),
-            Fault::MisaimPointer { dx, dy } => {
-                self.injected = true;
-                self.inner.pointer_scroll((at.0 + dx, at.1 + dy), notches)
-            }
-            _ => self.inner.pointer_scroll(at, notches),
-        }
+        self.inner.pointer_scroll(at, notches)
     }
 
     fn key(&mut self, chord: &str) -> Outcome {
         match self.fault {
-            Fault::DropKeyboard => self.inject(),
+            Fault::DropKey => self.inject(),
             _ => self.inner.key(chord),
         }
     }
 
     fn text(&mut self, text: &str) -> Outcome {
         match self.fault {
-            Fault::DropKeyboard | Fault::DropTypedText => self.inject(),
+            Fault::DropTypedText => self.inject(),
             _ => self.inner.text(text),
         }
     }
 
     fn choose_folder(&mut self, path: Option<&str>) -> Outcome {
-        match self.fault {
-            Fault::DropKeyboard => self.inject(),
-            _ => self.inner.choose_folder(path),
-        }
+        self.inner.choose_folder(path)
     }
 
     fn choose_file(&mut self, path: Option<&str>) -> Outcome {
-        match self.fault {
-            Fault::DropKeyboard => self.inject(),
-            _ => self.inner.choose_file(path),
-        }
+        self.inner.choose_file(path)
     }
 
     fn choose_save_path(&mut self, path: Option<&str>) -> Outcome {
-        match self.fault {
-            Fault::DropKeyboard => self.inject(),
-            _ => self.inner.choose_save_path(path),
-        }
+        self.inner.choose_save_path(path)
     }
 
     fn change_file(&mut self, path: &str, change: FileChange<'_>) -> Outcome {

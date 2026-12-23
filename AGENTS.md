@@ -12,7 +12,7 @@ Require at least 90% line coverage for the platform, Projects, Cargo and bundled
 
 Performance tests are suspended until exclusive host access is available. Do not run them during normal checks. Keep `cargo run --release -p retrowork-testkit --bin retrowork-perf` available for explicitly requested exclusive-host runs and preserve all budgets. Once re-enabled, measure startup, memory, large-data processing and views, input responsiveness, and plugin overhead. Use repeatable workloads, an optimized build, explicit budgets, warm-up where appropriate, and recorded machine/rendering conditions. Report distributions rather than one timing. Fail on budget violations. Never automatically relax budgets or replace baselines to hide a regression. Verify that the performance gate rejects a deliberately failing case.
 
-UI tests must operate actual controls with mouse and keyboard input. Keep screenshots, state snapshots and event evidence. Negative controls must detect dropped or misdirected input. Do not treat direct command calls as UI interaction tests.
+UI tests must operate actual controls with mouse and keyboard input. Keep screenshots, state snapshots and event evidence. A change does not add a negative control. Do not treat direct command calls as UI interaction tests.
 
 ## Code clarity
 

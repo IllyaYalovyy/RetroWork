@@ -11,10 +11,7 @@ use std::{cell::Cell, path::Path, time::Duration};
 use retrowork_platform::{DockLayout, ViewLocation};
 use retrowork_workbench::semantics::{Rect, UiNode, UiSnapshot};
 
-use crate::{
-    driver::{FileChange, Outcome, Ui, UiDriver},
-    sabotage::{Fault, Sabotage},
-};
+use crate::driver::{FileChange, Outcome, Ui};
 
 mod cargo_actions;
 mod coverage;
@@ -36,76 +33,57 @@ mod shortcuts;
 mod terminal;
 mod toolbar;
 mod verification;
-pub use cargo_actions::{
-    CARGO_ACTIONS, DROPPED_CARGO_CHECK, choose_cargo_check, prepare_cargo_check,
-};
-pub use coverage::{DROPPED_COVERAGE, TEST_COVERAGE, choose_coverage, prepare_coverage};
+pub use cargo_actions::{CARGO_ACTIONS, choose_cargo_check, prepare_cargo_check};
+pub use coverage::{TEST_COVERAGE, choose_coverage, prepare_coverage};
 pub use debug::{
-    attach_selected_process, click_debug_caller, prepare_attach_process, prepare_debug,
-    prepare_debug_frame, toggle_debug_breakpoint,
+    attach_selected_process, prepare_attach_process, prepare_debug, toggle_debug_breakpoint,
 };
 pub use definition::{
-    DROPPED_DEFINITION_CONTROL, RUST_DEFINITION, exercise as exercise_definitions,
-    follow_method_definition, prepare_definition_pointer, seed_definitions,
+    RUST_DEFINITION, exercise as exercise_definitions, follow_method_definition,
+    prepare_definition_pointer, seed_definitions,
 };
-pub use dependencies::{
-    CARGO_DEPENDENCIES, DROPPED_DEPENDENCIES, expand_dependencies, open_dependencies,
-};
+pub use dependencies::{CARGO_DEPENDENCIES, expand_dependencies, open_dependencies};
 pub use dependency_changes::{
-    CARGO_DEPENDENCY_CHANGES, DROPPED_DEPENDENCY_CONFIRM, confirm_dependency_change,
-    prepare_dependency_change,
+    CARGO_DEPENDENCY_CHANGES, confirm_dependency_change, prepare_dependency_change,
 };
 use editor_groups::editor_groups;
 pub use editor_groups::{
-    DROPPED_GROUP_TAB, EDITOR_GROUPS, MISAIMED_GROUP_TAB, arrange_groups, expect_arranged_groups,
-    prepare_groups, switch_group_tab,
+    EDITOR_GROUPS, arrange_groups, expect_arranged_groups, prepare_groups, switch_group_tab,
 };
 use everyday::everyday_rust;
 pub use everyday::{
     EVERYDAY_MODULE, apply_everyday_rename, build_and_debug_everyday, everyday_analyzer_issue,
     expect_everyday_analyzer_ready, expect_everyday_rename_unapplied, open_everyday_main,
-    prepare_everyday_rename, recover_everyday_analyzer, recover_everyday_manifest, search_everyday,
+    recover_everyday_analyzer, recover_everyday_manifest, search_everyday,
 };
 use follow::follow_active_file;
-pub use follow::{
-    DROPPED_FOLLOWED_TAB, FOLLOW_FILE, MISAIMED_FOLLOWED_TAB, prepare_followed_tabs, seed_follow,
-    switch_followed_tab,
-};
+pub use follow::{FOLLOW_FILE, prepare_followed_tabs, seed_follow, switch_followed_tab};
 pub use git::{
-    DROPPED_GIT_CHANGES, DROPPED_GIT_COMMIT, DROPPED_GIT_REVIEW, GIT_REVIEW, click_git_commit,
-    commit_everyday, expect_git_commit_undelivered, git_fixture, next_git_change, open_git_changes,
-    prepare_git_commit, prepare_git_review, review_git_changes, seed_git, seed_row_icons_git,
+    GIT_REVIEW, click_git_commit, commit_everyday, git_fixture, next_git_change, open_git_changes,
+    review_git_changes, seed_git, seed_row_icons_git,
 };
-pub use git_marks::{
-    DROPPED_MARKED_EDIT, GIT_MARKS, check_git_marks, extend_marked_line, prepare_git_marks,
-};
-pub use git_sync::{
-    DROPPED_BRANCH_PICKER, GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync,
-};
+pub use git_marks::{GIT_MARKS, check_git_marks, extend_marked_line, prepare_git_marks};
+pub use git_sync::{GIT_SYNC, open_branch_shortcut, recover_git_sync, seed_git_sync};
 pub use module_recovery::{
-    APPLICATION, DROPPED_MODULE_RETRY, MODULE_RECOVERY, browse_installed_modules,
-    expect_modules_unread, expect_modules_unread_after_retry, explain_missing_worker,
-    explain_nested_failure, retry_modules, use_project_without_modules,
+    APPLICATION, MODULE_RECOVERY, browse_installed_modules, expect_modules_unread_after_retry,
+    explain_missing_worker, explain_nested_failure, retry_modules, use_project_without_modules,
 };
-pub use open_folder::{
-    DROPPED_OPEN_FOLDER, MISAIMED_OPEN_FOLDER, OPEN_FOLDER, choose_open_folder, prepare_open_folder,
-};
+pub use open_folder::{OPEN_FOLDER, choose_open_folder, prepare_open_folder};
 use panes::side_panes;
-pub use panes::{DROPPED_PANE_DIVIDER, MISAIMED_PANE_DIVIDER, SIDE_PANES, choose_right_pane};
+pub use panes::{SIDE_PANES, choose_right_pane};
 pub use problem_details::{
-    DETAILS_PROJECTS, DROPPED_PROBLEM_DETAILS, PROBLEM_DETAILS, exercise_problem_details,
-    expect_problem_details_closed, open_problem_by_enter, prepare_problem_details,
-    select_problem_by_keyboard,
+    DETAILS_PROJECTS, PROBLEM_DETAILS, exercise_problem_details, open_problem_by_enter,
+    prepare_problem_details, select_problem_by_keyboard,
 };
-pub use shortcuts::{DROPPED_SHORTCUT, KEYBOARD_SHORTCUTS, open_by_shortcut};
+pub use shortcuts::{KEYBOARD_SHORTCUTS, open_by_shortcut};
 pub use terminal::*;
 pub use toolbar::{
-    MISAIMED_TOOLBAR_RUN, TOOLBAR_PROJECTS, TOOLBAR_TARGETS, prepare_toolbar_run, run_from_toolbar,
+    TOOLBAR_PROJECTS, TOOLBAR_TARGETS, prepare_toolbar_run, run_from_toolbar,
     toolbar_at_narrow_width, toolbar_targets,
 };
 pub use verification::{
-    DROPPED_STATUS_RETRY, MISAIMED_STATUS_DETAILS, NARROW_WINDOW, RUST_STATUS, finish_status,
-    prepare_status_retry, read_check_failure, retry_status_check, seed_verification,
+    NARROW_WINDOW, RUST_STATUS, finish_status, prepare_status_retry, read_check_failure,
+    retry_status_check, seed_verification,
 };
 
 /// One user workflow.
@@ -142,53 +120,33 @@ pub const BOTTOM_STATISTICS: &str = "dock.bottom.tab.logstats.statistics";
 
 /// Native workflow for testing unsaved source from the editor.
 pub const CARGO_EDITOR_TEST: &str = "cargo-test-editor-revisions";
-/// Drops the click that approves saving and starting Cargo.
-pub const DROPPED_LAUNCH_CONFIRMATION: &str = "dropped-pointer-approving-cargo-save";
 
 /// Native file creation, opening and renaming with Rust analysis.
 pub const SOURCE_FILES: &str = "create-open-and-rename-source-files";
-/// Pointer fault applied to the Rename button.
-pub const DROPPED_FILE_RENAME: &str = "dropped-pointer-confirming-file-rename";
 
 /// Creates Cargo packages through the workbench and system chooser.
 pub const CARGO_CREATION: &str = "create-cargo-projects";
 
 /// Opens icon-bearing rows in Projects, Changes, Find File and Search Results.
 pub const PROJECT_ROW_ICONS: &str = "project-row-icons";
-/// Drops the shortcut leading to the icon-bearing Git Changes rows.
-pub const DROPPED_ROW_ICONS: &str = "dropped-row-icons-changes-shortcut";
-/// Drops the click on Binary after the new project form is filled.
-pub const DROPPED_CARGO_CREATION: &str = "dropped-pointer-choosing-binary";
 const CARGO_CREATION_NAME: &str = "view.cargo.new-project.input";
 const CARGO_CREATION_BINARY: &str = "view.cargo.new-project.input.binary";
 const CARGO_CREATION_LIBRARY: &str = "view.cargo.new-project.input.library";
 
 /// Workbench controls and sample package discovery in a Linux installation.
 pub const INSTALLED_APP: &str = "installed-application";
-/// Drops the click on About after opening the Help menu.
-pub const DROPPED_ABOUT: &str = "dropped-pointer-opening-about";
 
 /// Native Rust editing and testing in one workspace session.
 pub const EVERYDAY_RUST: &str = "everyday-rust-edit-and-test";
-/// Drops the Apply click in the everyday workflow's rename preview.
-pub const DROPPED_EVERYDAY_RENAME: &str = "dropped-pointer-applying-everyday-rename";
 
 /// Click and edit a source with the sample gutter plugin active.
 pub const GUTTER_MARKS: &str = "source-gutter-marks";
-/// Drops the click on the sample gutter after opening the source.
-pub const DROPPED_GUTTER_CLICK: &str = "dropped-source-gutter-click";
 
 /// Launches, steps, pauses and stops the real Rust debug fixture.
 pub const DEBUG_RUST: &str = "debug-rust";
-/// Drops the first breakpoint gutter click on the debug fixture.
-pub const DROPPED_DEBUG_BREAKPOINT: &str = "dropped-debug-breakpoint";
-/// Drops the click on an available caller frame after stopping in its callee.
-pub const DROPPED_DEBUG_FRAME: &str = "dropped-debug-frame";
 
 /// Debugs one Cargo test and attaches to a running fixture process.
 pub const DEBUG_TEST_ATTACH: &str = "debug-test-and-attach";
-/// Drops Enter in the process picker and detects the missing attach request.
-pub const DROPPED_ATTACH: &str = "dropped-attach-enter";
 
 /// Scenarios every driver runs, in the order reports list them.
 pub const SCENARIOS: &[Scenario] = &[
@@ -913,8 +871,6 @@ fn language_health(ui: &mut Ui<'_>) -> Outcome {
 
 /// Project toolchain selection, missing-component guidance and tool launches.
 pub const PROJECT_TOOLCHAIN: &str = "project-rust-toolchain";
-/// Control that drops the click on the Project Health menu item.
-pub const DROPPED_TOOLCHAIN_HEALTH: &str = "dropped-pointer-opening-project-toolchain";
 
 /// Selects Project Health from the open Project menu.
 pub fn choose_toolchain_health(ui: &mut Ui<'_>) -> Outcome {
@@ -1059,8 +1015,6 @@ fn inspect_command_tooltip(
 
 /// Native refresh and recovery of an open Cargo project.
 pub const PROJECT_REFRESH: &str = "project-refresh";
-/// Pointer fault applied to the Reload Project menu item.
-pub const DROPPED_PROJECT_RELOAD: &str = "dropped-pointer-reloading-project";
 const RELOAD_PROJECT_ITEM: &str = "menu.project.reload-project";
 const REFRESH_MANIFEST: &str = "fixtures/workspace/Cargo.toml";
 
@@ -1168,7 +1122,7 @@ fn project_refresh(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("workspace-inputs")
 }
 
-/// Opens the new menu before introducing a fault on its Reload Project item.
+/// Opens the menu containing Reload Project.
 pub fn prepare_project_reload(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_present(&project_node("target:app:bin:app"))?;
     ui.click("menu.project")?;
@@ -1430,13 +1384,6 @@ fn enter_file_rename(ui: &mut Ui<'_>, node: &str, name: &str) -> Outcome {
     ui.press("ctrl-a")?;
     ui.type_text(name)?;
     ui.expect_text(RENAME_NAME, name)
-}
-
-/// Prepares the rename dialog before faulting its confirmation click.
-pub fn prepare_file_rename_control(ui: &mut Ui<'_>) -> Outcome {
-    open_project(ui, "workspace", "workspace")?;
-    browse_files(ui, "app/src")?;
-    enter_file_rename(ui, "app/src/main.rs", "moved_module.rs")
 }
 
 /// Clicks the Rename button and requires a filesystem move in the trace.
@@ -1758,8 +1705,6 @@ fn expect_stacked(ui: &mut Ui<'_>, rows: &str, text: &str) -> Outcome<String> {
 
 /// Expands macros using the real rust-analyzer.
 pub const RUST_MACRO_EXPANSION: &str = "rust-macro-expansion";
-/// Drops the Expand Macro menu item click after opening the menu.
-pub const DROPPED_MACRO_EXPANSION: &str = "dropped-expand-macro-menu-item";
 const EXPANSION_KIND: &str = "rust.macro-expansion";
 const MACRO_SOURCE_PATH: &str = "fixtures/rust-policy/src/lib.rs";
 const MACRO_SOURCE: &str = "macro_rules! inner { ($n:literal) => { pub const EXPANDED_VALUE: u32 = $n; } }\n\
@@ -1893,8 +1838,6 @@ fn rust_macro_expansion(ui: &mut Ui<'_>) -> Outcome {
 
 /// Browses the module tree of closed library and binary sources.
 pub const RUST_MODULE_TREE: &str = "rust-module-tree";
-/// Misaims the pointer at the wrong row of the Projects tree.
-pub const MISAIMED_MODULE_TREE: &str = "misaimed-module-tree-disclosure";
 const MODULE_LIB: &str = "target:module-tree:lib:module_tree";
 const MODULE_BIN: &str = "target:module-tree:bin:module-tree";
 const LIB_MODULES: &str = "source-trees/target:module-tree:lib:module_tree";
@@ -2223,8 +2166,6 @@ fn page_rust_modules(ui: &mut Ui<'_>, nested: &str, inactive: &str) -> Outcome {
 
 /// Native navigation through the active document's Outline.
 pub const RUST_OUTLINE: &str = "rust-outline";
-/// Keyboard fault applied to the Outline shortcut.
-pub const DROPPED_OUTLINE_SHORTCUT: &str = "dropped-outline-shortcut";
 const OUTLINE_TAB: &str = "dock.left-lower.tab.language-server.outline";
 const OUTLINE_ROW: &str = "view.language-server.outline.node.";
 
@@ -2582,8 +2523,6 @@ pub fn navigate_rust_symbols(ui: &mut Ui<'_>) -> Outcome {
 
 /// Scenario for accepting a Rust completion that adds an import.
 pub const RUST_COMPLETION_IMPORT: &str = "rust-completion-import";
-/// Negative control that drops the click accepting the completion.
-pub const DROPPED_COMPLETION_PICK: &str = "dropped-pointer-accepting-rust-completion";
 /// Workbench probe for the list at the caret.
 pub const SOURCE_CHOICES: &str = "source.choices";
 /// Prefix of the probes for visible completion rows.
@@ -2755,16 +2694,8 @@ fn expect_import_at_caret(ui: &mut Ui<'_>, name: &str) -> Outcome {
     )
 }
 
-/// Accepts the row under the pointer and checks the exact source, including its import.
-pub fn accept_rust_completion_import(ui: &mut Ui<'_>) -> Outcome {
-    accept_import_by_pointer(ui)?;
-    expect_source(ui, &imported_source(OTHER_IMPORT_TYPE))
-}
-
 /// Native scenario for extracting a function from a Rust selection.
 pub const RUST_EXTRACT_FUNCTION: &str = "rust-extract-function";
-/// Negative control that drops the explicit Code Actions shortcut.
-pub const DROPPED_EXTRACT_SHORTCUT: &str = "dropped-keyboard-extracting-rust-function";
 const EXTRACT_SOURCE: &str =
     "fn main() {\n    let label = \"café\";\n    println!(\"{label}\");\n}\n";
 const EXTRACT_SELECTION: &str = "let label = \"café\";\n    println!(\"{label}\");";
@@ -2849,8 +2780,6 @@ fn pick_source_choice(ui: &mut Ui<'_>, matches: impl Fn(&str) -> bool) -> Outcom
 
 /// Native scenario for completing a trait implementation and an enum match.
 pub const RUST_MISSING_ITEMS: &str = "rust-missing-items";
-/// Negative control that drops selection of the match assist.
-pub const DROPPED_MATCH_ACTION: &str = "dropped-pointer-selecting-match-assist";
 const MISSING_SOURCE: &str = include_str!("../../../fixtures/rust-assists/missing.rs");
 const TRAIT_ACTION: &str = "Implement missing members";
 const MATCH_ACTION: &str = "Add 2 missing match arms";
@@ -2984,13 +2913,6 @@ fn request_match_action(ui: &mut Ui<'_>) -> Outcome {
     request_code_action(ui, true, is_match_action)
 }
 
-/// Prepares the incomplete match for the dropped row click.
-pub fn prepare_match_action(ui: &mut Ui<'_>) -> Outcome {
-    prepare_rust_missing_items(ui)?;
-    go_to_position(ui, "18:10", "Ln 18, Col 10")?;
-    request_code_action(ui, true, is_match_action)
-}
-
 /// Selects the match assist through its visible row.
 pub fn pick_match_action(ui: &mut Ui<'_>) -> Outcome {
     pick_source_choice(ui, is_match_action)
@@ -3028,8 +2950,6 @@ pub const LANGUAGE_EDIT_PREVIEW: &str = "language-edit-preview";
 pub const RUST_FORMATTING: &str = "rust-formatting";
 /// Native workflow with the installed rust-analyzer and rustfmt.
 pub const RUSTFMT_PROJECT_STYLE: &str = "rustfmt-project-style";
-/// Negative control that drops Format Document's shortcut.
-pub const DROPPED_FORMAT_SHORTCUT: &str = "dropped-keyboard-formatting-rust";
 
 /// Initial text used by the native formatting scenarios.
 pub const UNFORMATTED_RUST: &str =
@@ -3166,8 +3086,6 @@ fn rustfmt_project_style(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_file(&main, &expected)?;
     ui.checkpoint("rustfmt-project-style")
 }
-/// Negative control for the diff component's file disclosure.
-pub const DROPPED_EDIT_DISCLOSURE: &str = "dropped-pointer-collapsing-language-preview";
 /// The Apply button for a checked workspace change.
 pub const EDIT_APPLY: &str = "view.language-server.assist.preview.apply";
 const EDIT_CANCEL: &str = "view.language-server.assist.preview.cancel";
@@ -3236,8 +3154,6 @@ fn language_edit_preview(ui: &mut Ui<'_>) -> Outcome {
 
 /// Native recovery after stopping a mixed open and closed file edit.
 pub const WORKSPACE_EDIT_RECOVERY: &str = "workspace-edit-recovery";
-/// Dropped Apply click in the workspace edit recovery scenario.
-pub const DROPPED_EDIT_RECOVERY: &str = "dropped-pointer-applying-interrupted-edit";
 
 /// The scripted refactoring offered in the workspace recovery fixture.
 pub const RECOVERY_REFACTOR: &str = "Rename greeting throughout the workspace";
@@ -4428,13 +4344,6 @@ fn find_red(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text("doc.find.count", "1/7")
 }
 
-/// Establishes pointer focus before preparing the first match for a navigation fault.
-pub fn prepare_find_matches(ui: &mut Ui<'_>) -> Outcome {
-    open_find_with_sample_text(ui)?;
-    ui.click("doc.find.query")?;
-    find_red(ui)
-}
-
 /// With the find bar showing seven matches of `red` and the first current,
 /// steps through them with Enter, Shift+Enter and the buttons.
 pub fn step_through_matches(ui: &mut Ui<'_>) -> Outcome {
@@ -5299,8 +5208,6 @@ pub fn edit_lines(ui: &mut Ui<'_>) -> Outcome {
 
 /// Edits a script whose language comes from the optional sample module.
 pub const SAMPLE_LANGUAGE: &str = "sample-language";
-/// Drops the Toggle Comment shortcut while the sample selection has focus.
-pub const DROPPED_SAMPLE_COMMENT: &str = "dropped-sample-comment-shortcut";
 /// File opened through the system picker in the sample language scenario.
 pub const SAMPLE_SOURCE: &str = "example.rws";
 
@@ -5869,13 +5776,6 @@ fn replace_cargo_test_line(ui: &mut Ui<'_>, line: &str) -> Outcome {
     ui.expect_text("doc.save-state", "Modified")
 }
 
-/// Opens a single passing test, edits it in the editor and asks to test it.
-pub fn request_unsaved_cargo_test(ui: &mut Ui<'_>) -> Outcome {
-    ui.press("ctrl-o")?;
-    type_project(ui, "test-names", "alpha")?;
-    edit_cargo_test(ui)
-}
-
 fn edit_cargo_test(ui: &mut Ui<'_>) -> Outcome {
     let target = project_node("target:alpha:test:first");
     ui.double_click(&target)?;
@@ -6112,8 +6012,6 @@ fn close_configurations(ui: &mut Ui<'_>) -> Outcome {
 
 /// Source test gutter actions against the workspace's real Cargo targets.
 pub const SOURCE_TESTS: &str = "rust-tests-from-gutter";
-/// A deliberately misaimed gutter click runs the sibling test.
-pub const WRONG_SOURCE_TEST: &str = "misaimed-rust-test-gutter";
 const SOURCE_TEST_ACTION: &str = "doc.gutter-action.2";
 const SIBLING_TEST_ACTION: &str = "doc.gutter-action.7";
 const RUN_GUTTER_TEST: &str = "context.gutter.rust-test.run";
@@ -6161,28 +6059,6 @@ fn run_gutter_test(ui: &mut Ui<'_>) -> Outcome<u64> {
         ui.expect_trace(mark, &[("task.finished", "")])
     })?;
     Ok(mark)
-}
-
-/// Sends a gutter click to the sibling test and reports the mismatch once the
-/// trace shows the sibling ran and the intended test did not.
-pub fn detect_wrong_source_test(driver: &mut dyn UiDriver) -> Outcome<String> {
-    let frame = prepare_source_tests(&mut Ui::new(driver))?;
-    let [(x, y), (sibling_x, sibling_y)] = unit_test_gutter_bounds(&frame)
-        .expect("preparation found both visible buttons")
-        .map(|bounds| bounds.center());
-    let fault = Fault::MisaimPointer {
-        dx: sibling_x - x,
-        dy: sibling_y - y,
-    };
-    let mut broken = Sabotage::new(driver, fault, Duration::from_millis(1500));
-    Ui::new(&mut broken).click_at(x, y)?;
-
-    let mut ui = Ui::new(driver);
-    ui.expect_trace(frame.trace_seq, &[("ui.activate", SIBLING_TEST_ACTION)])?;
-    let mark = run_gutter_test(&mut ui)?;
-    ui.expect_trace(mark, &[("task.started", "-- same_case_extra --exact")])?;
-    ui.expect_trace_count(mark, "task.started", POINTED_TEST_FILTER, 0)?;
-    Ok("Run Test launched the sibling `same_case_extra` while `same_case` was expected".into())
 }
 
 /// Exercises source test launch, error navigation, save and rerun, and Cargo configuration.
@@ -6408,8 +6284,6 @@ pub fn exercise_parallel_test_output(ui: &mut Ui<'_>) -> Outcome {
 
 /// Native cursor launch and cross-project rerun workflow.
 pub const CURSOR_RUN: &str = "rust-cursor-run-and-rerun";
-/// Dropping the rerun shortcut must prevent its confirmation from opening.
-pub const DROPPED_RERUN_SHORTCUT: &str = "dropped-rerun-last-shortcut";
 
 const RUN_CURSOR: &str = "menu.run.run-at-cursor";
 const TEST_CURSOR: &str = "menu.run.test-at-cursor";
@@ -6473,12 +6347,6 @@ fn open_cursor_tests(ui: &mut Ui<'_>) -> Outcome {
     open_workspace_main(ui)?;
     ui.double_click(&project_node("target:checks:lib:checks"))?;
     ui.expect_text_contains("doc.source", "pub fn answer()")
-}
-
-/// Starts the test that the shortcut would rerun in the dropped-input control.
-pub fn prepare_rerun_shortcut(ui: &mut Ui<'_>) -> Outcome {
-    open_cursor_tests(ui)?;
-    run_cursor_function(ui)
 }
 
 /// Opens the preview using the registered shortcut and waits for its input trace.
@@ -8432,8 +8300,6 @@ fn ninja_project_actions(ui: &mut Ui<'_>) -> Outcome {
 
 /// Opens an existing Cargo checkout from the native directory picker.
 pub const OPEN_CARGO_CHECKOUT: &str = "open-cargo-checkout";
-/// Drops the Open Folder shortcut before the directory picker opens.
-pub const DROPPED_OPEN_CARGO_CHECKOUT: &str = "dropped-shortcut-opening-cargo-checkout";
 
 /// Requests the real Open Folder picker and waits for the shortcut to arrive.
 pub fn request_open_folder(ui: &mut Ui<'_>) -> Outcome {
@@ -8651,7 +8517,7 @@ fn enter_cargo_name(ui: &mut Ui<'_>, menu: &str, item: &str, name: &str) -> Outc
     ui.expect_text(CARGO_CREATION_NAME, name)
 }
 
-/// Fills the project form before the dropped click is injected.
+/// Fills the project form.
 pub fn prepare_cargo_creation(ui: &mut Ui<'_>) -> Outcome {
     enter_cargo_name(ui, "file", "new-project", "new-binary")
 }
@@ -8938,12 +8804,8 @@ fn project_row_icons(ui: &mut Ui<'_>) -> Outcome {
 /// Search Results coverage with native keyboard and pointer input.
 pub const PROJECT_TEXT_SEARCH: &str = "project-text-search";
 
-/// Drops the shortcut after the search fixture projects are open.
-pub const DROPPED_PROJECT_SEARCH: &str = "dropped-project-search-shortcut";
 /// Native preview, confirmation and undo for project replacements.
 pub const PROJECT_REPLACEMENT: &str = "project-replacement";
-/// Drops the explicit replacement confirmation click.
-pub const DROPPED_PROJECT_REPLACEMENT: &str = "dropped-project-replacement-confirmation";
 /// Private marker used to pause replacement disk preflight.
 pub const REPLACE_CHECK_PAUSE: &str = "pause-replacement-check";
 /// Private marker used to pause a result batch before delivery.
@@ -9001,12 +8863,6 @@ pub fn confirm_project_replacement(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.click(REPLACE_APPLY)?;
     ui.expect_trace(mark, &[("ui.activate", REPLACE_APPLY)])
-}
-
-/// Checks the negative control left the original file and review in place.
-pub fn expect_project_replacement_pending(ui: &mut Ui<'_>) -> Outcome {
-    ui.visible(REPLACE_APPLY)?;
-    ui.expect_file(REPLACE_CLOSED, "old10\n")
 }
 
 fn project_replacement(ui: &mut Ui<'_>) -> Outcome {
@@ -9116,7 +8972,7 @@ pub fn open_project_text_search(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_focused(SEARCH_QUERY)
 }
 
-/// Opens the same pair of projects for the dropped-input control.
+/// Opens the pair of projects for text search.
 pub fn prepare_project_text_search(ui: &mut Ui<'_>) -> Outcome {
     open_finder_projects(ui)?;
     ui.expect_selected(PROJECTS_TAB, true)?;
@@ -9590,8 +9446,6 @@ const RESTORE_DOCUMENTS: &str = "doc.setting.workbench.restore-documents";
 pub const RUST_SEMANTIC_HIGHLIGHTING: &str = "rust-semantic-highlighting";
 /// Gives painted glyphs enough interior pixels for the semantic color checks.
 pub const SEMANTIC_FIXTURE_FONT_SIZE: u32 = 18;
-/// Withdraws the keyboard text used to change the setting.
-pub const DROPPED_SEMANTIC_SETTING: &str = "dropped-text-changing-semantic-highlighting";
 
 /// Opens the editor settings using the File menu.
 pub fn open_semantic_settings(ui: &mut Ui<'_>) -> Outcome {

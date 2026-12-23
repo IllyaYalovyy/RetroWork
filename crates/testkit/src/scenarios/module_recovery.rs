@@ -4,8 +4,6 @@ use super::*;
 
 /// Opens crates while the application's executable is missing, then restores it.
 pub const MODULE_RECOVERY: &str = "module-analysis-recovery";
-/// Drops the click on Retry module analysis.
-pub const DROPPED_MODULE_RETRY: &str = "dropped-pointer-retrying-modules";
 /// The application's own executable, which also analyzes modules.
 pub const APPLICATION: &str = "application/retrowork";
 const MOVED: &str = "application/moved-away";
@@ -106,12 +104,6 @@ pub fn explain_missing_worker(ui: &mut Ui<'_>) -> Outcome {
 /// Clicks the library's retry row once.
 pub fn retry_modules(ui: &mut Ui<'_>) -> Outcome {
     Failure::at(ROOT_FAILURE).click(ui)
-}
-
-/// The modules stay unread after a click that did not arrive.
-pub fn expect_modules_unread(ui: &mut Ui<'_>) -> Outcome {
-    ui.expect_no_trace(0, "project.source-tree-opened")?;
-    Failure::at(ROOT_FAILURE).expect(ui)
 }
 
 /// A retry while the program is still missing explains the same problem again.

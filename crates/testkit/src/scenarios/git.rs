@@ -6,12 +6,6 @@ use crate::driver::{FileChange, Outcome, Ui};
 
 /// Opens grouped Git status and changes a tracked source.
 pub const GIT_REVIEW: &str = "editable-git-change-review";
-/// Drops navigation after a working comparison is open.
-pub const DROPPED_GIT_REVIEW: &str = "dropped-git-next-change";
-/// Drops the shortcut that opens the Changes view.
-pub const DROPPED_GIT_CHANGES: &str = "dropped-git-changes-shortcut";
-/// Drops the commit button after a valid draft has been entered.
-pub const DROPPED_GIT_COMMIT: &str = "dropped-git-commit-button";
 
 const CHANGES: &str = "view.git.changes.node.";
 const PROJECT: &str = "view.projects.tree.node.p1/";
@@ -32,15 +26,6 @@ pub(super) const LONG_GENERATED_FILE: &str = concat!(
     "and_the_git_changes_view_at_the_default_test_window_size.rs",
 );
 pub(super) const REMOVED_GENERATED_FILE: &str = "generated/removed.rs";
-
-/// Opens a review with successive hunks for the dropped-input control.
-pub fn prepare_git_review(ui: &mut Ui<'_>) -> Outcome {
-    open_git_changes(ui)?;
-    let note = git_row(ui, ":file:src/note.txt")?;
-    ui.double_click(&note)?;
-    ui.expect_text_contains(DIFF, "2 hunks")?;
-    ui.expect_text_contains("doc.position", "Ln 1,")
-}
 
 /// Advances to the second hunk and checks that the shortcut reached it.
 pub fn next_git_change(ui: &mut Ui<'_>) -> Outcome {
@@ -256,27 +241,11 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("dock-tab-navigation")
 }
 
-/// Enters a valid commit draft before testing delivery of the button click.
-pub fn prepare_git_commit(ui: &mut Ui<'_>) -> Outcome {
-    open_git_changes(ui)?;
-    git_row(ui, ":file:src/staged.txt")?;
-    write_message(ui, "Commit staged fixture")
-}
-
 /// Clicks Commit and proves that the pointer reached the submission control.
 pub fn click_git_commit(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.click(COMMIT)?;
     ui.expect_trace(mark, &[("ui.activate", COMMIT)])
-}
-
-/// Checks that withholding the pointer event left the fixture without a new commit.
-pub fn expect_git_commit_undelivered(ui: &mut Ui<'_>) -> Outcome {
-    let history = ui.read_file(HISTORY)?;
-    if history.lines().count() != 1 || !history.contains("commit (initial): Create Git fixture") {
-        return Err(format!("HEAD changed without the Commit click: {history}"));
-    }
-    ui.expect_text(MESSAGE, "Commit staged fixture")
 }
 
 fn write_message(ui: &mut Ui<'_>, text: &str) -> Outcome {

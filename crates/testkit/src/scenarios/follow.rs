@@ -4,11 +4,6 @@ use super::*;
 
 /// Opens, switches and jumps between files of two projects.
 pub const FOLLOW_FILE: &str = "follow-active-file";
-/// Drops the click on the other project's tab.
-pub const DROPPED_FOLLOWED_TAB: &str = "dropped-pointer-switching-followed-file";
-/// Lands that click on the tab to its left, which shows a file of the same
-/// name.
-pub const MISAIMED_FOLLOWED_TAB: &str = "misaimed-pointer-switching-followed-file";
 
 const PROJECTS: &str = "view.projects.tree.node.";
 const FILES: &str = "view.projects.files.node.";

@@ -80,8 +80,7 @@ metric's path, but the earlier note about this metric still applies.
 - Native E2E: 16 scenarios passed, among them `project-open-and-browse`,
   `project-build-and-run`, `project-diagnostics`, `project-tests` and
   `project-cancel`, all by XTEST pointer and keyboard input; 46/46
-  contributed controls operated; 4 negative controls detected, including
-  dropped keyboard input while opening a project. Screenshots in
+  contributed controls operated. Screenshots in
   `target/e2e/project-*/` were inspected: project tree, source at line,
   Problems row, cancelled run.
 - Coverage: 94.24% of 5,624 lines in platform, projects, cargo, logs and

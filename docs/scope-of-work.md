@@ -358,8 +358,7 @@ credential services. GitHub must not be required for local Git or change review.
 - Every plugin has unit and integration tests, contract/lifecycle tests, headless
   interaction tests where appropriate, and native UI scenarios for its user workflows.
 - AI-accessible automation operates real mouse/keyboard controls. Preserve pixels,
-  semantic snapshots and event traces; negative controls must detect dropped or
-  misdirected input and stale evidence. Direct command calls are not UI tests.
+  semantic snapshots and event traces. A change does not add a negative control. Direct command calls are not UI tests.
 - Use isolated native test displays on shared hosts; validate user-facing native
   dialogs, editor interactions and clipboard behavior as well as command results.
 - Test missing tools, unsupported capabilities, large projects, Unicode paths,

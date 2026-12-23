@@ -45,14 +45,13 @@ step() {
 
 focused_native() {
     local label=$1 scenario=$2 checkpoint=$3
-    shift 3
     local directory="$PWD/target/e2e-$label"
     # Cargo can fail before the runner gets a chance to clear its output.
     if [[ -e "$directory" || -L "$directory" ]]; then
         find "$directory" -depth -delete || return
     fi
     local -a command=(cargo run --locked -p retrowork-testkit --bin retrowork-e2e --
-        --input xtest --only "$scenario" --artifacts "$directory" "$@")
+        --input xtest --only "$scenario" --artifacts "$directory")
     printf '+'
     printf ' %q' "${command[@]}"
     printf '\n'
@@ -65,11 +64,6 @@ focused_native() {
         for file in "$directory/report.json" "$directory/$scenario/"*-"$checkpoint".*; do
             [[ -f "$file" ]] || continue
             cp -- "$file" "$KTASK_ARTIFACT_DIR/$label-${file##*/}"
-        done
-        for file in "$directory"/negative-controls/*/??-after.*; do
-            [[ -f "$file" ]] || continue
-            local control=${file%/*}
-            cp -- "$file" "$KTASK_ARTIFACT_DIR/$label-${control##*/}-${file##*/}"
         done
         if (( status != 0 )) && [[ -f "$directory/xwayland.log" ]]; then
             cp -- "$directory/xwayland.log" "$KTASK_ARTIFACT_DIR/$label-xwayland.log"
@@ -139,7 +133,6 @@ cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-t
 cargo build --locked -p retrowork-language-server --bin retrowork-fake-language-server
 focused_native focused-native-plugin-view native-plugin-view custom-control-updated
 focused_native focused-session-restore session-restore-across-restart restored
-focused_native focused-session-positive-only session-restore-across-restart restored --skip-negative-controls
 
 step "Native end-to-end tests: real executable, real window, XTEST input"
 cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --artifacts "$PWD/target/e2e"

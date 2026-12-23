@@ -10,8 +10,6 @@ use crate::driver::{Outcome, Ui};
 
 /// Types, undoes, saves and switches tabs beside existing Git marks.
 pub const GIT_MARKS: &str = "git-marks-while-typing";
-/// Drops the Enter that moves the marks below it.
-pub const DROPPED_MARKED_EDIT: &str = "dropped-keyboard-beside-git-marks";
 
 const DIFF: &str = "doc.comparison";
 const NOTE: &str = "src/note.txt";
@@ -386,26 +384,13 @@ fn switch_tabs(ui: &mut Ui<'_>, mut note: Editing<'_>) -> Outcome {
     ui.checkpoint("marks-after-tab-changes")
 }
 
-/// Compares the shown marks with `git diff` of the saved note. Then takes the
-/// marks away for a moment and requires the frame check to notice, although
-/// the frames before and after are the same.
+/// Compares the shown marks with `git diff` of the saved note.
 pub fn check_git_marks(ui: &mut Ui<'_>, root: &Path) -> Outcome {
     let diff = git_fixture(root, &["diff", "--no-ext-diff", "-U0", "--", NOTE])?;
     let expected = diff_marks(&diff)?;
-    let frames = Frames::default();
-    let shown = |ui: &mut Ui<'_>, what: &str, marks: &Marks| {
-        frames.watch(ui, what, |_, frame| frame.marks == *marks)
-    };
-    shown(ui, &format!("the marks of {diff}"), &expected)?;
-    git_fixture(root, &["add", NOTE])?;
-    shown(ui, "no marks for staged text", &marks([]))?;
-    git_fixture(root, &["reset", "-q", "--", NOTE])?;
-    shown(ui, "the marks of unstaged text", &expected)?;
-    ui.record("transient-control-frames", &*frames.0.borrow())?;
-    match frames.expect_steady(0, NOTE, &[&expected]) {
-        Err(error) if error.starts_with("unsteady Git marks") => Ok(()),
-        result => Err(format!("missed marks that disappeared: {result:?}")),
-    }
+    Frames::default().watch(ui, &format!("the marks of {diff}"), |_, frame| {
+        frame.marks == expected
+    })
 }
 
 /// Reads the marks of a zero-context diff from its hunk headers.

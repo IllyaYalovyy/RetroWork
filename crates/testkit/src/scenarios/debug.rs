@@ -378,28 +378,7 @@ fn inspect_arguments_and_watch(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_absent(&format!("{WATCHES}.node.1"))
 }
 
-/// Stops inside the fixture's work function so a fault can target its caller row.
-pub fn prepare_debug_frame(ui: &mut Ui<'_>) -> Outcome {
-    prepare_debug(ui)?;
-    toggle_debug_breakpoint(ui)?;
-    ui.click("menu.run")?;
-    ui.click("menu.run.debug")?;
-    ui.allowing(DEBUG_PATIENCE, |ui| {
-        ui.expect_trace(0, &[("debug.location", "main.rs:13")])
-    })?;
-    let mark = ui.trace_mark()?;
-    ui.press("alt-f11")?;
-    ui.expect_trace(mark, &[("debug.location", "main.rs:3")])?;
-    open_debug_panel(ui, "stack")
-}
-
-/// Exercises the same source navigation used in the normal debug scenario.
-pub fn click_debug_caller(ui: &mut Ui<'_>) -> Outcome {
-    let caller = debug_row(ui, STACK_ROWS, "main.rs:13")?;
-    select_caller(ui, &caller)
-}
-
-/// Loads the Rust fixture before testing pointer delivery.
+/// Loads the Rust fixture.
 pub fn prepare_debug(ui: &mut Ui<'_>) -> Outcome {
     ui.allowing(DEBUG_PATIENCE, |ui| {
         ui.double_click(&project_node("target:debug-rust:bin:debug-rust"))

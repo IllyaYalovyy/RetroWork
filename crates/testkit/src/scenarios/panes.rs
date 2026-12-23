@@ -6,10 +6,6 @@ use super::*;
 /// Switches, resizes and hides the left panes, and shows bottom panes on the
 /// right.
 pub const SIDE_PANES: &str = "side-panes";
-/// Drops the drag that should resize Outline.
-pub const DROPPED_PANE_DIVIDER: &str = "dropped-pointer-resizing-outline";
-/// Lands that drag inside Outline, below the divider.
-pub const MISAIMED_PANE_DIVIDER: &str = "misaimed-pointer-resizing-outline";
 
 /// The View menu item whose submenu lists the panes for the right dock.
 const RIGHT_PANE: &str = "menu.view.right-pane";

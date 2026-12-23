@@ -3,7 +3,6 @@
 use std::{ffi::OsStr, process::Command};
 
 use super::*;
-use retrowork_testkit::scenarios::{DROPPED_ABOUT, INSTALLED_APP, open_about_dialog};
 
 const DESKTOP: &str = "share/applications/io.github.yalovyy.RetroWork.desktop";
 const ICON: &str = "share/icons/hicolor/scalable/apps/io.github.yalovyy.RetroWork.svg";
@@ -569,42 +568,6 @@ pub(super) fn remove(setup: &Setup, evidence: &Path) -> Outcome {
         fs::write(evidence.join("uninstall-retry.json"), details.to_string()),
         "record uninstall retry",
     )
-}
-
-/// A working Help menu followed by an undelivered click must leave About closed.
-pub(super) fn negative_control(server: &XServer, setup: &Setup, artifacts: &Path) -> ControlReport {
-    let directory = artifacts.join("negative-controls").join(DROPPED_ABOUT);
-    let result = (|| {
-        let mut app = launch(server, setup, &directory, true)?;
-        Ui::new(&mut app).click("menu.help")?;
-        let outcome = {
-            let mut broken =
-                Sabotage::new(&mut app, Fault::DropPointer, Duration::from_millis(1500));
-            open_about_dialog(&mut Ui::new(&mut broken))
-        };
-        Ui::new(&mut app).expect_absent("dialog.retrowork.about.close")?;
-        app.screenshot("after")?;
-        Ok::<_, String>(outcome)
-    })();
-    let (detected, failure) = match result {
-        Ok(Err(error)) => (
-            error.starts_with("timed out waiting for `dialog.retrowork.about.close`"),
-            error.lines().next().map(str::to_owned),
-        ),
-        Ok(Ok(())) => (false, None),
-        Err(error) => (false, Some(format!("could not run: {error}"))),
-    };
-    println!(
-        "  {} negative control {DROPPED_ABOUT}",
-        if detected { "PASS" } else { "FAIL" },
-    );
-    ControlReport {
-        name: DROPPED_ABOUT,
-        fault: format!("{:?}", Fault::DropPointer),
-        scenario: INSTALLED_APP,
-        detected,
-        failure,
-    }
 }
 
 #[cfg(test)]

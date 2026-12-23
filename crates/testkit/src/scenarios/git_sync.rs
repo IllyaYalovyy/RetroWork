@@ -8,8 +8,6 @@ use crate::driver::{FileChange, Outcome, Ui};
 
 /// Switches branches and exchanges commits with a local bare remote.
 pub const GIT_SYNC: &str = "git-branches-and-remotes";
-/// Drops the shortcut that opens the branch picker.
-pub const DROPPED_BRANCH_PICKER: &str = "dropped-git-branch-picker";
 
 const ROOT: &str = "sync-project";
 const NOTE: &str = "sync-project/note.txt";

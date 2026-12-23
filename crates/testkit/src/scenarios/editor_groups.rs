@@ -4,10 +4,6 @@ use super::*;
 
 /// Splits the document area, works in both groups and arranges them.
 pub const EDITOR_GROUPS: &str = "editor-groups";
-/// Drops the click on a tab of the group without the focus.
-pub const DROPPED_GROUP_TAB: &str = "dropped-pointer-switching-group-tab";
-/// Lands that click on the tab beside it in the same group.
-pub const MISAIMED_GROUP_TAB: &str = "misaimed-pointer-switching-group-tab";
 
 /// The prefixes of the ids in the first and in the second group.
 const FIRST: &str = "doc";

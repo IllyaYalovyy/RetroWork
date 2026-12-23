@@ -6,10 +6,6 @@ use super::*;
 
 /// Scenario name shared by the headless and native drivers.
 pub const EXTERNAL_TERMINAL: &str = "external-terminal";
-/// Drops the click in the open directory context menu.
-pub const DROPPED_TERMINAL: &str = "dropped-terminal-context-click";
-/// Drops the terminal keyboard shortcut.
-pub const DROPPED_TERMINAL_SHORTCUT: &str = "dropped-terminal-shortcut";
 
 const PROJECT: &str = "terminal-project";
 const DIRECTORY: &str = "space λ $;[]";

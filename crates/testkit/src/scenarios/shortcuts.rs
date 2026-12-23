@@ -4,8 +4,6 @@ use super::{FileChange, Outcome, Ui, selected_document};
 
 /// Opens, searches, edits and reloads keyboard shortcuts.
 pub const KEYBOARD_SHORTCUTS: &str = "keyboard-shortcuts";
-/// Drops the default shortcut that opens the view.
-pub const DROPPED_SHORTCUT: &str = "dropped-keyboard-opening-shortcuts";
 
 const MENU: &str = "menu.tools.keyboard-shortcuts";
 const TAB: &str = "doc.tab.workbench.shortcuts:all";

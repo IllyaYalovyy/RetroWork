@@ -294,7 +294,7 @@ impl<'a> Ui<'a> {
         self.click_times(id, 2)
     }
 
-    /// Clicks a window position directly, for negative controls.
+    /// Clicks a window position directly.
     pub fn click_at(&mut self, x: f32, y: f32) -> Outcome {
         self.driver.pointer_click(x, y, 1)
     }

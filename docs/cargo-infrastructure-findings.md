@@ -33,7 +33,7 @@ The reusable project API still uses Cargo-shaped package/target examples. A seco
 
 ## Validation and performance policy
 
-Performance runs are suspended until exclusive host access is available. The default gate retains formatting, strict Clippy, rustdoc, unit/integration tests, headless interaction tests, native input tests, negative controls and at least 90% coverage in the measured crates. Manual performance tooling and budgets are unchanged. This pass makes no new speed or regression claim.
+Performance runs are suspended until exclusive host access is available. The default gate retains formatting, strict Clippy, rustdoc, unit/integration tests, headless interaction tests, native input tests, the command palette input checks and at least 90% coverage in the measured crates. Manual performance tooling and budgets are unchanged. This pass makes no new speed or regression claim.
 
 Local `bash scripts/check.sh` passed on 2026-11-18: 165 unit/integration/headless/source-rule tests, 17 native workflows, 46/46 contributed controls and four detected broken-input controls. Line coverage is 94.26% across platform, Projects, Cargo and the log plugins; this is not whole-application coverage. The new native workflow screenshots were also inspected. Evidence: `target/check.log`, `target/e2e/report.json`, `target/e2e/project-workspace-dependencies/`, and `target/coverage/summary.txt`.
 

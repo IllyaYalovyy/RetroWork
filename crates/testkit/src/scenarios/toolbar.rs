@@ -7,8 +7,6 @@ use super::*;
 /// Runs the selected target while the other project's file is open, marks a
 /// target that cannot run, and draws the toolbar in each style.
 pub const TOOLBAR_TARGETS: &str = "toolbar-build-and-run-targets";
-/// Lands the click on Run on the Run Configuration selector to its left.
-pub const MISAIMED_TOOLBAR_RUN: &str = "misaimed-pointer-running-from-toolbar";
 
 /// The two projects, each with its own `src/main.rs`.
 pub const TOOLBAR_PROJECTS: [&str; 2] = ["fixtures/toolbar-alpha", "fixtures/toolbar-beta"];

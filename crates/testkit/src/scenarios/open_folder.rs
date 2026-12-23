@@ -4,10 +4,6 @@ use super::*;
 
 /// Opens fresh, configured, repeated and unusable folders.
 pub const OPEN_FOLDER: &str = "open-folder";
-/// Drops the click on File > Open Folder.
-pub const DROPPED_OPEN_FOLDER: &str = "dropped-pointer-choosing-open-folder";
-/// Lands that click on the menu item below.
-pub const MISAIMED_OPEN_FOLDER: &str = "misaimed-pointer-choosing-open-folder";
 
 const MENU_ITEM: &str = "menu.file.open-folder";
 const PALETTE_ITEM: &str = "palette.item.projects.open";

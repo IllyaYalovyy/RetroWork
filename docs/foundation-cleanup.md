@@ -34,7 +34,7 @@ screenshot evidence. See [status](status.md) for current limits.
 
 ## Validation
 
-The earlier cleanup gate passed on 2026-11-18: 169 unit/integration/headless/source-rule tests, 19 native XTEST workflows, 47/47 contributed controls, four detected negative controls, and 93.99% line coverage across platform, Projects, Cargo and log plugins. Formatting, strict Clippy and rustdoc also passed. This is not whole-application coverage. The native plugin's final screenshot was visually inspected and shows the expected updated counter.
+The earlier cleanup gate passed on 2026-11-18: 169 unit/integration/headless/source-rule tests, 19 native XTEST workflows, 47/47 contributed controls, and 93.99% line coverage across platform, Projects, Cargo and log plugins. Formatting, strict Clippy and rustdoc also passed. This is not whole-application coverage. The native plugin's final screenshot was visually inspected and shows the expected updated counter.
 
 The first sandboxed run could not create Xwayland's socket. The complete gate was then rerun with desktop access and passed. Evidence is in `target/check.log`, `target/e2e/report.json`, `target/e2e/native-plugin-view/02-final.png` and `target/coverage/summary.txt`.
 

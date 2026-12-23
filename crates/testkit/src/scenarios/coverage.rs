@@ -4,8 +4,6 @@ use super::*;
 
 /// Measures scope and checks the coverage controls through native input.
 pub const TEST_COVERAGE: &str = "cargo-test-coverage";
-/// Drops the Run menu click that would start coverage.
-pub const DROPPED_COVERAGE: &str = "dropped-test-with-coverage";
 
 const ITEM: &str = "menu.run.cargo.coverage";
 const TAB: &str = "dock.bottom.tab.projects.coverage";

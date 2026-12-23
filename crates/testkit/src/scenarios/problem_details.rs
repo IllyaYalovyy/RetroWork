@@ -8,8 +8,6 @@ use super::{PROBLEMS_TAB, RUST_ANALYZER_PATIENCE, expect_task, reveal_project_it
 
 /// Opens a Cargo error and a rust-analyzer error in Problem Details.
 pub const PROBLEM_DETAILS: &str = "problem-details";
-/// Drops the Enter that opens a selected problem.
-pub const DROPPED_PROBLEM_DETAILS: &str = "dropped-keyboard-opening-problem-details";
 
 /// The two projects, each with its own `src/main.rs`.
 pub const DETAILS_PROJECTS: [&str; 2] = ["fixtures/details-alpha", "fixtures/details-beta"];
@@ -162,11 +160,6 @@ pub fn open_problem_by_enter(ui: &mut Ui<'_>) -> Outcome {
         ],
     )?;
     ui.expect_selected(DETAILS_TAB, true)
-}
-
-/// Checks that dropped input left Problem Details closed.
-pub fn expect_problem_details_closed(ui: &mut Ui<'_>) -> Outcome {
-    ui.expect_selected(DETAILS_TAB, false)
 }
 
 /// With both projects open and the first one active:

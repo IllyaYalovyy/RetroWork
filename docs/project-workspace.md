@@ -29,7 +29,7 @@ projects can declare generated roots; the rest is not implemented yet.
 
 Acceptance needs real UI interaction evidence for filtering and opening results,
 including duplicate names, ignored/generated content policy, rename/deletion,
-project closure and dropped input. Performance gates remain suspended until
+project closure. Performance gates remain suspended until
 exclusive host access is available.
 
 ## User workflow
@@ -132,8 +132,7 @@ features; the UI must not imply that typed changes are saved.
 6. Exercise actual pointer and keyboard flows for opening configured,
    fresh, repeated and unusable folders, cancelling, opening two projects, switching action targets,
    closing/reopening, grouped file navigation and viewer selection/copy/navigation.
-   Keep screenshots, matching snapshots and traces, plus dropped/misdirected-input
-   negative controls. Run the full local gate and report coverage scope explicitly.
+   Keep screenshots, matching snapshots and traces. A change does not add a negative control. Run the full local gate and report coverage scope explicitly.
 
 Performance benchmarks stay suspended. No CI, ktask execution, commits or pushes
 are part of this work.

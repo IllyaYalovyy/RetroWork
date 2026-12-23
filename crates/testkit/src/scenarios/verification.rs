@@ -16,10 +16,6 @@ pub const RUST_STATUS: &str = "rust-and-cargo-status";
 /// The window of the status scenario, in logical pixels: about half of a
 /// wide screen, where every label must still be whole.
 pub const NARROW_WINDOW: (u16, u16) = (900, 780);
-/// Drops the click that retries a failed Cargo check in the second workspace.
-pub const DROPPED_STATUS_RETRY: &str = "dropped-cargo-status-retry";
-/// Points beside the Cargo status instead of at it, so its details stay hidden.
-pub const MISAIMED_STATUS_DETAILS: &str = "misaimed-pointer-reading-cargo-details";
 const WORKSPACE: &str = "status.workspace";
 const CARGO: &str = "status.cargo";
 const CHECK: &str = "status.check-now";

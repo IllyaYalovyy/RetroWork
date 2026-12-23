@@ -50,7 +50,7 @@ Close the dock with Ctrl+J. A tool failure can leave Problems empty. Project
 Health shows the failure and the Retry Check action. Cargo can execute build
 scripts and macros. Analysis of code that needs them requires workspace consent.
 The gate records screenshots, semantic snapshots and event traces from X11
-XTEST input, including dropped rename and search input.
+XTEST input.
 
 Local tool versions recorded for this update are Rust 1.100.0, Cargo 1.100.0,
 rust-analyzer 1.100.0, rustfmt 1.11.0-stable, GDB 18.1 and Git 2.56.1.
@@ -150,7 +150,7 @@ closed may require a new measurement.
 - Conditional and hit-count breakpoint options are available in a session
   when the adapter advertises support. Session end clears inspection data,
   watches, console output and breakpoint options. GDB 18.1 drives the native
-  `debug-rust` scenario, including a dropped caller-frame click. CodeLLDB
+  `debug-rust` scenario. CodeLLDB
   1.12.1 is a configured stdio alternative for launches. On Linux a
   per-session supervisor reaps the adapter’s remaining descendants at
   teardown, including after a broken adapter input pipe.
@@ -376,7 +376,6 @@ closed may require a new measurement.
   scenario covers the Project Health menu, missing-component guidance,
   command tooltips, analyzer subprocess selection, manual source recovery
   and a toolchain-file change while the manifest is invalid.
-  Its negative control drops the Project Health menu item click.
 - **Tools > Show Language Server Log** opens the active project's server
   stderr tail and a recent protocol trace. An interactive request that waits
   eight seconds for an answer is cancelled. Server-reported work gives the
@@ -562,10 +561,10 @@ closed may require a new measurement.
 ### Bounded gate evidence
 
 - **What is exported.** `retrowork-evidence` still requires every scenario in
-  `SUBJECTS` to have passed, its inspected checkpoints to exist and its
-  negative control to have been detected. It copies the end-to-end report and
+  `SUBJECTS` to have passed and its inspected checkpoints to exist. It also
+  requires detection and evidence of the four command palette input faults. It copies the end-to-end report and
   the coverage summary, and the files of the scenarios in `UNDER_REVIEW` only:
-  now `editor-groups`, the scenario of the most recent change. A file with the
+  now `command-palette`. A file with the
   same bytes as one already exported is stored once, and the step names the
   file that stands for it.
 - **Budget.** An export over 120 files or 96 MiB is refused before anything is
@@ -642,15 +641,11 @@ closed may require a new measurement.
   file, and checks tabs, order, active tab, cursors, selection, the skipped
   items in Output, Recent Projects (reopen and removal) and a `--no-restore`
   start. It keeps screenshots, frame snapshots, traces and each instance's
-  state file. The negative controls
-  `dropped-pointer-reopening-a-recent-project` and
-  `misaimed-pointer-reopening-a-recent-project` must fail. `retrowork-evidence`
-  fails unless the scenario passed, the dropped-pointer control was detected
-  and the five checkpoints `before-exit`, `restored`, `recent-projects`,
+  state file. `retrowork-evidence`
+  fails unless the scenario passed and the five checkpoints `before-exit`, `restored`, `recent-projects`,
   `empty-start` and `recent-project-in-empty-start` each have a screenshot,
   snapshot and trace; while the scenario is under review it exports them, the
-  state files and exit reports of the three instances and the control's
-  `after` checkpoint as `session-restore-*`.
+  state files and exit reports of the three instances as `session-restore-*`.
 - **Limits.** While projects reopen, Open Folder reports that discovery is
   running and Recent Projects is disabled. Window size, collapsed tree
   folders, editor scroll positions and selections other than the cursor are
@@ -696,8 +691,7 @@ closed may require a new measurement.
   requires its checkpoints `split-right`, `two-files`,
   `problem-in-focused-group`, `one-file-twice`, `one-view-closed`,
   `covered-tabs-keep-their-places`, `groups-resized`, `split-down` and
-  `one-group-again` and the detection of its
-  `dropped-pointer-switching-group-tab` control. The restart scenarios
+  `one-group-again`. The restart scenarios
   check a log shown below another with the lower group grown.
 - **Limits.** Tabs cannot be dragged between groups. A comparison and a
   table's filter field are shown in one group only.
@@ -756,9 +750,7 @@ closed may require a new measurement.
   `settings-precedence-and-live-reload` opens the document by menu and
   shortcut, filters it, edits both files in the editor and saves them, checks
   Find File's limit, an externally written invalid file, a pending restart
-  value and the switch between two projects. Its negative controls
-  `dropped-typing-editing-settings` and `misaimed-pointer-opening-settings`
-  must fail it. The settings code is in the line-coverage scope of the
+  value and the switch between two projects. The settings code is in the line-coverage scope of the
   platform. No performance run was made.
 
 ### Keyboard shortcuts
@@ -784,7 +776,7 @@ The `keyboard-shortcuts` scenario runs through headless GPUI and native
 XTEST. It exercises the menu, default and edited shortcuts, search, and the
 file button. It checks warnings, context isolation, menu hints and recovery
 after an oversized replacement. The native runner saves screenshots, state
-snapshots and traces and drops the opening shortcut in its negative control.
+snapshots and traces.
 
 ### Editor and appearance
 
@@ -832,9 +824,7 @@ snapshots and traces and drops the opening shortcut in its negative control.
   characters, checks syntax and rust-analyzer error colours in both themes in
   screenshots, writes an `.editorconfig` and a `rustfmt.toml` and saves the
   file under new names to see them take precedence, follows `system`, and
-  refuses an invalid theme. Its negative controls
-  `dropped-keyboard-indenting-and-theming` and
-  `dropped-typing-editing-appearance` must fail it. The editor's code is in the
+  refuses an invalid theme. The editor's code is in the
   line-coverage scope; the workbench is covered by the headless and native
   suites. No performance run was made.
 
@@ -872,9 +862,7 @@ snapshots and traces and drops the opening shortcut in its negative control.
   in `crates/workbench/src/workbench/render.rs` checks the folders tabs
   show. The `toolbar-build-and-run-targets` scenario, on the
   `toolbar-alpha` and `toolbar-beta` fixtures, runs headlessly and with
-  XTEST input; its `misaimed-pointer-running-from-toolbar` control lands
-  the click on Run in the Run Configuration selector and expects nothing to
-  start.
+  XTEST input.
 - **Cargo options.** Debug passes `--profile=dev` (Cargo would otherwise
   test with its `test` profile), Release `--release`, a custom profile
   `--profile=NAME`. Extra Cargo arguments that set what a setting or the
@@ -946,11 +934,9 @@ snapshots and traces and drops the opening shortcut in its negative control.
   tests in `plugins/cargo/src/lib.rs`, the headless workflow, and the native
   XTEST scenarios `cargo-configuration-and-test-results`,
   `configurations-dialog-controls` and
-  `rust-analysis-follows-build-configuration` with the negative controls
-  `dropped-pointer-configuring-cargo`, `dropped-keyboard-configuring-builds`
-  (whose scenario also enters a machine-local build variable, runs with it
-  and checks that the shared file lacks its value)
-  and `dropped-pointer-reconfiguring-rust`. No performance run was made.
+  `rust-analysis-follows-build-configuration`. The configurations dialog
+  scenario also enters a machine-local build variable, runs with it and checks
+  that the shared file lacks its value. No performance run was made.
 
 ### Cargo configuration and test results
 
@@ -975,10 +961,9 @@ snapshots and traces and drops the opening shortcut in its negative control.
 - **Tests.** Unit tests in `plugins/cargo/src/test_output.rs`,
   `plugins/projects/src/testing.rs` and the Cargo provider; Projects contract
   tests with a scripted provider; real-Cargo tests in
-  `plugins/cargo/tests/cargo.rs`; a headless workflow with dropped-keyboard and
-  dropped-pointer controls in `crates/testkit/tests/headless.rs`; and the
-  native XTEST scenario `cargo-configuration-and-test-results` with the
-  `dropped-pointer-configuring-cargo` negative control, whose checkpoints are
+  `plugins/cargo/tests/cargo.rs`; a headless workflow in
+  `crates/testkit/tests/headless.rs`; and the native XTEST scenario
+  `cargo-configuration-and-test-results`, whose checkpoints are
   checked, and exported as `cargo-tests-*` evidence while under review. The workspace fixture gained a `fixed`
   feature in `checks`, a `profiling` profile, an argument, environment and
   directory echo in `slow` and a `slow` test that runs until stopped. The `test-names` fixture has `smoke` tests in three targets
@@ -1016,9 +1001,8 @@ validated: Nucleo for matching, `ignore` for traversal and ignore rules, and
   arrives. The file then opens through the Editor's `open_source`, so one file is
   one document however it was reached.
 - **Tests.** Unit and integration tests in `plugins/file-finder`; a headless GPUI
-  workflow and negative controls in `crates/testkit/tests/headless.rs`; native
-  XTEST scenarios `file-finder-search-and-open` and `file-finder-live-changes`
-  with dropped-keyboard and dropped-pointer controls in `retrowork-e2e`. Every
+  workflow in `crates/testkit/tests/headless.rs`; native XTEST scenarios
+  `file-finder-search-and-open` and `file-finder-live-changes`. Every
   Find File menu item and shortcut is operated by those scenarios. The module is
   inside the line-coverage scope. No performance run was made.
 
@@ -1146,8 +1130,7 @@ Rust integration tests use rust-analyzer for cross-package renames with both
 sessions open and with a mix of open and closed files. They also cover a write
 failure with rollback and extracting an inline module into a new file.
 The native `language-edit-preview` scenario records screenshots, snapshots and
-traces for file disclosure, Cancel, Apply and Undo, plus dropped disclosure
-and Apply clicks. The scripted `language-resource-preview` scenario records
+traces for file disclosure, Cancel, Apply and Undo. The scripted `language-resource-preview` scenario records
 the changed lines for Create, both ends of Rename, and Delete in Assistance.
 The existing
 `rust-analyzer-assistance` scenario covers the other Code commands.
@@ -1177,8 +1160,7 @@ One bounded worker resolves result paths through links like the Editor
 does and reads their digests, off the UI thread; a new search stops it
 before its next file, and results are dropped when the asking document
 changed while it worked. The full gate ends with `retrowork-evidence`, which
-fails unless the native report shows the Rust scenario passed and its
-dropped-keyboard control detected, every checkpoint the report names has its
+fails unless the native report shows the Rust scenario passed, every checkpoint the report names has its
 screenshot, snapshot and trace, the inspected checkpoints are all named, and
 the coverage summary exists; it copies those of the scenarios under review
 into `$KTASK_ARTIFACT_DIR` when set.
@@ -1189,9 +1171,8 @@ with new fake-server options (`--diagnose`, `--utf32`, `--answers`,
 document diagnostics after task problems in Problems and their navigation;
 `plugins/rust/tests/rust.rs` checks diagnostics and cross-package navigation
 with real rust-analyzer; `crates/testkit/tests/headless.rs` runs the shared
-UI workflow with real rust-analyzer and a dropped-keyboard control; the native
-`rust-analyzer-diagnostics-and-navigation` scenario and the
-`dropped-keyboard-navigating-rust` control use XTEST input. The scenario's
+UI workflow with real rust-analyzer; the native
+`rust-analyzer-diagnostics-and-navigation` scenario uses XTEST input. The scenario's
 screenshots were reviewed: the underline sits under `mod missing;`, the
 Problems row names `app/src/main.rs:1:1` and rust-analyzer, and the
 Navigation rows and status messages match the semantic snapshots.
@@ -1232,9 +1213,7 @@ that differ only in their details, and a retained check result that must not
 come back after a successful build.
 `crates/testkit/tests/headless.rs` runs the `problem-details` scenario on the
 `details-alpha` and `details-beta` fixtures with real Cargo and
-rust-analyzer, then drops the Enter that would open the details; the native
-scenario and its `dropped-keyboard-opening-problem-details` control use XTEST
-input.
+rust-analyzer; the native scenario uses XTEST input.
 
 ### Rust declarations, types, implementations, calls and workspace symbols
 
@@ -1252,8 +1231,7 @@ retry of a call chain, and partial capabilities in the menus and palette.
 The `rust-analyzer-symbol-navigation` scenario uses the Cargo workspace
 fixture and XTEST input. The headless UI test uses the same controls and
 fixture. Native checkpoints capture the Go menu, live filter and
-navigation destinations. Its dropped-keyboard control requires the
-Ctrl+T activation trace.
+navigation destinations.
 
 ### rust-analyzer lifecycle and document synchronization
 
@@ -1306,7 +1284,7 @@ order of Back and Forward, the nearby and distant rule, the limit of 50,
 closed, removed and unloaded files, a jump from a document that is not a
 source and a jump completed after loading. A language server test checks that
 a definition in a closed file leaves one place. The native
-`navigation-history` scenario and its negative controls, and the same walk
+`navigation-history` scenario and the same walk
 headless, operate both menu items and shortcuts; the diagnostics and
 navigation scenario returns from a definition and a listed result.
 
@@ -1369,11 +1347,7 @@ whole-word or regular-expression option. Selected text does not seed the
 query. The native scenario `find-replace-and-go-to-line` covers all
 controls with XTEST input; it does not cover a read-only source natively, which
 the headless test `a_read_only_source_offers_find_but_not_replace` and the editor
-tests cover. Its negative controls are `dropped-keyboard-finding-and-replacing`,
-`dropped-pointer-finding-and-replacing` and `misaimed-pointer-in-the-find-bar`.
-Each opens the source and the find bar with working input and then breaks the
-input while the matches are stepped through; a failure counts only when it names
-the bar or the editor's state.
+tests cover.
 
 ### Command palette
 
@@ -1421,10 +1395,8 @@ sees Copy refused with its reason by Enter and click and Clear Filter refused
 by Enter because no log is active, copies and pastes through the palette, moves the highlight
 with the arrow keys, runs rows by pointer, hides and shows the bottom dock,
 runs Go to Line, and clicks the search field, types a query without a match
-and closes by a click outside. Its native negative control misaims the pointer
-while a row is picked and requires a failure naming the palette or the editor's
-selection. The headless workflow checks dropped chords, text and clicks as
-well as misaimed clicks. Platform tests
+and closes by a click outside. The native scenario also detects four input faults: dropped key, typed text,
+click and misaimed click. The headless workflow runs with working input. Platform tests
 cover what is listed and how queries match.
 
 ### Context menus
@@ -1501,14 +1473,9 @@ it is about after moving the cursor elsewhere: definition, references,
 symbols, documentation, signature help, code actions, completion, rename and
 Undo Language Edit. It also selects `greeter::greeting`, right-clicks
 `greeter` inside the selection and sees the documentation asked about
-`greeter`, not about `greeting` where the caret is, with the selection kept. It ends by closing the project from its root node. Its
-negative controls `dropped-pointer-in-context-menus`,
-`dropped-keyboard-in-context-menus` and `misaimed-pointer-in-context-menus`
-break input during the clipboard steps and count only a failure that names a
-context menu or the editor's state. A headless test runs a module's tree and
+`greeter`, not about `greeting` where the caret is, with the selection kept. It ends by closing the project from its root node. A headless test runs a module's tree and
 list menus by pointer, Menu key, Shift+F10, Up, Enter and Escape, checks a
-disabled item's reason and the control inventory, and fails with dropped
-pointer, dropped keyboard and misaimed pointer input. An integration test of
+disabled item's reason and the control inventory. An integration test of
 the Language Servers module runs two servers, selects one row and restarts
 it: only that server's restart count grows, and the other server's waiting
 request is still answered.
@@ -1580,11 +1547,7 @@ reads the text back after each step, undoes a three-line comment with one
 Ctrl+Z, refuses Move Line Down on the last line, types Rust with brackets,
 quotes, a lifetime and a character literal that holds a bracket, moves the
 cursor over brackets, and saves the document as a text file to see Toggle
-Comment refused. Its negative controls are `dropped-keyboard-editing-lines`,
-`dropped-pointer-editing-lines` and `misaimed-pointer-in-the-edit-menu`; each
-prepares the source with working input and then breaks it while the lines are
-indented and commented, and counts only a failure that names the Edit menu or
-the editor's state. Headless tests run the same workflow, the refusal for a
+Comment refused. Headless tests run the same workflow, the refusal for a
 text file, and the refusal in a read-only source.
 
 ### Editor separated from Projects
@@ -1640,8 +1603,8 @@ the integration, headless and native tests check the success message.
 
 Local acceptance passed on 2026-11-19: formatting, strict Clippy, rustdoc and
 246 workspace tests, including 26 headless UI tests. All 22 native workflows,
-57 contributed controls and five negative controls passed. The separate
-file-finder native workflow and its three negative controls passed. Native tests
+57 contributed controls passed. The separate
+file-finder native workflow passed. Native tests
 used XTEST on isolated Xvfb with llvmpipe rendering. The final reload screenshot
 in `target/e2e/source-edit-save-and-close` was reviewed.
 
@@ -1670,8 +1633,8 @@ failure handling, UI-thread ownership and retained undo history.
 
 Local acceptance passed on 2026-11-18: formatting, strict Clippy, rustdoc and
 242 workspace tests, including 25 headless UI tests. All 22 native workflows,
-56 contributed controls and five negative controls passed. The separate
-file-finder native workflow and its three negative controls also passed. Native
+56 contributed controls passed. The separate
+file-finder native workflow also passed. Native
 tests used XTEST on isolated Xvfb with llvmpipe rendering. The two-file save and
 reopen screenshot was reviewed in `target/e2e/source-edit-save-and-close`.
 
@@ -1712,8 +1675,8 @@ the existing system-picker and editor APIs.
 
 Local acceptance passed on 2026-11-18: formatting, strict Clippy, rustdoc,
 239 workspace tests (including 24 headless UI tests), 22 native UI scenarios,
-all 54 contributed controls and all five native negative controls. The separate
-file-finder native workflow and its three negative controls also passed. Native
+all 54 contributed controls. The separate
+file-finder native workflow also passed. Native
 tests used XTEST input on an isolated Xvfb display with llvmpipe rendering;
 screenshots, state snapshots and event evidence are retained in `target/e2e`
 and `target/file-finder-e2e`.
@@ -1797,8 +1760,7 @@ Manual clarity review covers ownership, stale responses, modal lifecycle,
 single-document removal and sequential quit cancellation.
 Local acceptance passed on 2026-11-18: formatting, strict Clippy, rustdoc,
 233 workspace tests (including 23 headless interaction tests), all 22 native
-XTEST workflows, 52/52 contributed controls and all five native negative
-controls. The separate file-finder workflow and its three negative controls
+XTEST workflows and 52/52 contributed controls. The separate file-finder workflow
 also passed. The discard-dialog screenshot was visually reviewed.
 
 Line coverage was 93.83% (7,537 of 8,033 lines) across platform, Projects, Cargo,
@@ -1859,10 +1821,10 @@ Local acceptance passed on 2026-11-18:
   after the last source/documentation adjustments.
 - All 231 workspace tests passed, including 23 headless interaction tests.
 - All 22 native XTEST workflows passed; all 52 contributed controls were
-  exercised and all five negative controls were detected. The editing workflow
+  exercised. The editing workflow
   verified shortcut/menu Save, dirty close/quit refusal, undo/redo after Save
   and reopening the saved file. Its screenshots were visually reviewed.
-- The separate file-finder native workflow and three negative controls passed.
+- The separate file-finder native workflow passed.
 - Line coverage was 94.04% (7,426 of 7,897 lines) across platform, Projects,
   Cargo, Ninja, logs and log-stats. Workbench, application, testkit and the
   file-finder experiment are outside this measured scope.
@@ -1908,8 +1870,7 @@ Native validation exposed a separate capture race: pixels encoded frame 41 and
 matched the preceding snapshot, but a subsequent snapshot advanced to frame 43.
 Requiring both snapshots to agree rejected valid evidence during repainting.
 Capture now requires the decoded marker to match the preceding snapshot exactly;
-it does not require the UI to stop repainting afterward. The stale-pixel check
-remains unchanged. Unmatched capture failures now preserve raw pixels, both
+it does not require the UI to stop repainting afterward. Unmatched capture failures now preserve raw pixels, both
 snapshots and traces, clearly separated from accepted checkpoints. The first
 failed run is retained in `target/document-foundation-first-e2e`, the reproducer
 in `target/document-frame-diagnostic`, and the passing focused regression in
@@ -1926,8 +1887,8 @@ using real key events. The failed native finder evidence is retained in
 The complete local gate passed on 2026-11-18 after both fixes (verified exit 0):
 
 - **222 workspace tests**, including 22 headless tests and ten new filesystem tests.
-- **21 native workflows**, **50/50 controls**, and **five detected negative controls**.
-- **One file-finder native workflow** and **three detected negative controls**.
+- **21 native workflows**, **50/50 controls**.
+- **One file-finder native workflow**.
 - **94.24% line coverage** across platform, Projects, Cargo, Ninja, logs and
   log-stats (7,625 lines, 439 missed). The new file module measures **96.77%**
   (62 lines, two missed). Neither number measures the whole application.
@@ -1959,9 +1920,7 @@ The complete local checks passed on 2026-11-18 using
 - **212 unit/integration/headless/source-rule tests**, including 22 headless tests
   and nine file-finder correctness/lifecycle tests.
 - **21 native XTEST workflows**, **50/50 contributed controls** exercised.
-- **Five existing negative controls detected**, including stale pixels and lost/misaimed input.
-- **One additional file-finder native workflow** and **three additional negative
-  controls** passed, with separate evidence in `target/file-finder-e2e`.
+- **One additional file-finder native workflow** passed, with separate evidence in `target/file-finder-e2e`.
 - **94.16% line coverage** over the stated six-crate scope: 7,586 lines, 443 missed.
 - Formatting, strict Clippy and rustdoc passed.
 

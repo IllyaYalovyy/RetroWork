@@ -4,8 +4,6 @@ use super::*;
 
 /// Mutates a workspace member's dependencies through Cargo.
 pub const CARGO_DEPENDENCY_CHANGES: &str = "cargo-dependency-changes";
-/// Drops the click that approves a prepared Cargo invocation.
-pub const DROPPED_DEPENDENCY_CONFIRM: &str = "dropped-cargo-dependency-confirm";
 
 const WORKSPACE: &str = "dependency-edit";
 const MANIFEST: &str = "dependency-edit/member/Cargo.toml";
@@ -58,7 +56,7 @@ fn add(ui: &mut Ui<'_>, dependency: &str, features: &str, kind: &str) -> Outcome
     ui.click(&format!("{INPUT}.{kind}"))
 }
 
-/// Prepares the Add command preview before the negative control drops confirmation.
+/// Prepares the Add command preview.
 pub fn prepare_dependency_change(ui: &mut Ui<'_>) -> Outcome {
     wait_for_workspace(ui)?;
     let mark = ui.trace_mark()?;
