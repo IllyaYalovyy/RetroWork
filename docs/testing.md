@@ -205,7 +205,7 @@ time. Ids:
 | Id | Element |
 |---|---|
 | `menu.<menu>`, `menu.<menu>.<item>` | menu title, item of the open menu |
-| `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tree.<view>`, `list.<view>`) and its item |
+| `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tab`, `tree.<view>`, `list.<view>`) and its item |
 | `palette.query`, `palette.count`, `palette.empty` | command palette's search field (value is its text), count of matches and no-match hint |
 | `palette.item.<entry>` | palette row: label is the menu path, value the shortcut; selected while highlighted |
 | `doc.caret` | caret of the active source, where a right-click on that place aims |
@@ -218,6 +218,8 @@ time. Ids:
 | `view.<view>.stacked.<n>` | top cell of a row that stacks its cells in a narrow dock |
 | `view.<view>.line.<n>`, `view.<view>.prop.<name>` | text line, property row |
 | `doc.tab.<kind>:<resource>`, `….close` | document tab, valued with the folders that tell apart tabs of the same name, and its close button |
+| `doc.group`, `doc2.group`, `doc.divider` | first and second editor group, selected while it has the focus; the divider between them, recorded when a drag resizes them |
+| `doc2.…` | every `doc.…` id of a document's controls, in the second editor group |
 | `doc.filter`, `doc.summary`, `doc.row.<n>` | active document's filter field, summary, rows |
 | `doc.empty`, `view.<view>.empty` | placeholder text |
 | `status.message`, `status.modules` | status bar message with paths shortened to their last part, module count |
@@ -281,6 +283,26 @@ all three styles are checked again. Its
 `misaimed-pointer-running-from-toolbar` control moves the click on Run 28 px
 left, into the Run Configuration selector, and expects no task to start. It
 runs natively with XTEST input and headlessly with the same steps.
+
+The `editor-groups` scenario runs natively with XTEST input and headlessly
+with the same steps, real rust-analyzer and the `groups` fixture opened
+through the folder chooser. It opens both files from Files, splits right from
+a tab's context menu and clicks a tab of the other group. It checks that
+typing, Go to Line, Find, the Files selection and diagnostics belong to the
+group with the focus, and that a problem opens in that group at its place
+while the other group's caret stays. It shows the unsaved notes file in both
+groups, types in one view and undoes and redoes the word in one step from
+the other, saves, closes one view and keeps editing and undoing in the other,
+and checks that the other view's caret and scrolling did not move. It covers
+each view with another tab and brings it back, and opens the file in the
+other group while its tab there is covered, checking that every view keeps
+its caret and scrolling. It drags
+the divider, uses Grow, Shrink and Focus Other Group from the View menu, and
+closes and splits the groups with every shortcut, menu item and tab context
+menu item, ending with Reset Layout. Its `dropped-pointer-switching-group-tab`
+control drops the click on the other group's tab and its
+`misaimed-pointer-switching-group-tab` control lands it on the title of the
+tab beside it; both must fail before the tab comes to the front.
 
 `scenarios::diagnose_and_navigate_rust` runs with real rust-analyzer in both
 drivers: natively as the `rust-analyzer-diagnostics-and-navigation` scenario
@@ -400,8 +422,9 @@ tabs differ, and expects the front tabs of a fresh launch. Dropped pointer input
 each fail it without changing the layout. The native
 `persistence-across-restart` scenario resizes every dock, puts Problems on the
 right, brings the Projects view forward and hides Outline and then the left
-dock. After the restart it checks that the right pane, the sizes, the hidden
-panes and the front views came back. The platform's `layout` tests cover limits,
+dock. It also shows a log below the other and grows the lower group. After
+the restart it checks that the right pane, the sizes, the hidden panes, the
+front views and the editor groups came back. The platform's `layout` tests cover limits,
 commands, the right pane, saving, a layout saved with two docks and the fallback
 for an outdated or damaged layout.
 

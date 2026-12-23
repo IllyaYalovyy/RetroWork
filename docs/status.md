@@ -191,6 +191,12 @@ closed may require a new measurement.
   alone. View > Right Pane and the command palette show one view of the bottom
   dock in the right dock, or none; the one that was there returns to its place
   among the bottom tabs.
+- Split Right and Split Down, in the View menu, a document tab's context menu
+  and their shortcuts, divide the document area into two editor groups. Every
+  way of opening a file, including Files, Find File and Problems, opens it in
+  the group with the focus, and commands act there. A file shown in both
+  groups has one text, save state and undo history; each view keeps its caret
+  and scrolling. See [Editor groups](#editor-groups).
 - Projects, Files and Changes always follow the active file: the view in front
   opens the branches above its row, selects it and scrolls to it. A view
   without a row for the file selects nothing. The highlight never changes the
@@ -559,7 +565,7 @@ closed may require a new measurement.
   `SUBJECTS` to have passed, its inspected checkpoints to exist and its
   negative control to have been detected. It copies the end-to-end report and
   the coverage summary, and the files of the scenarios in `UNDER_REVIEW` only:
-  now `save-as-overwrite`, the scenario of the most recent change. A file with the
+  now `editor-groups`, the scenario of the most recent change. A file with the
   same bytes as one already exported is stored once, and the step names the
   file that stands for it.
 - **Budget.** An export over 120 files or 96 MiB is refused before anything is
@@ -649,6 +655,52 @@ closed may require a new measurement.
   running and Recent Projects is disabled. Window size, collapsed tree
   folders, editor scroll positions and selections other than the cursor are
   not restored. Only one instance should use a state directory at a time.
+
+### Editor groups
+
+- **Groups.** There are one or two groups. Splitting shows the active
+  document in the other group, created on the right or below, and gives it
+  the focus; splitting again with two groups changes the direction. A group
+  gets the focus from a click anywhere in it, from Focus Other Group
+  (Ctrl+Alt+Shift+O) or from a command that opens a file there. Its front
+  tab carries the accent colour.
+- **Sizes.** The divider changes the first group's share of the area, and
+  View > Grow Group and Shrink Group change the focused group's by 10%; each
+  group keeps at least 15%. The share, the direction, each group's tabs and front tab and the
+  focus are saved with the session.
+- **Closing.** Close Group (Ctrl+Alt+Shift+W) moves the group's tabs into the
+  other group, after its own, and a document both show keeps one tab.
+  Closing a tab of a document that the other group also shows closes only
+  that view, without asking to save. A group left without tabs closes, and
+  Reset Layout leaves one group.
+- **One file twice.** Each view has its own editor. One holds the undo
+  history and reports edits once; the other is read-only and receives each
+  batch of edits as one change. The editor with the history is in the group
+  with the focus when that group shows the document in front, and else in a
+  group that does, so text that formatting or another tool puts in the
+  document is shown at once. Moving there, it trades places, carets and
+  scrolling with the other editor. A view behind another tab keeps its caret
+  and scrolling, also while the other group opens the file for the first
+  time. When a view closes, the editor with the history takes the remaining
+  view's caret and scrolling. A tool's change moves the caret of a view
+  without giving it the keyboard unless its group has the focus. A Find or
+  Go to Line bar follows the editor with the history.
+- **Tests.** `crates/platform/src/groups.rs` and
+  `crates/platform/tests/platform.rs` cover splitting, focus, sizes,
+  closing, saving and restoring; `crates/workbench/src/workbench/sources.rs`
+  undoes in one step a word typed in the other view, keeps the history
+  through the close of the view that held it, shows a tool's change in the
+  group without the focus while the keyboard stays in the focused one, and
+  shows it in a view while the other view is covered. The `editor-groups`
+  scenario runs headlessly and with XTEST input; `retrowork-evidence`
+  requires its checkpoints `split-right`, `two-files`,
+  `problem-in-focused-group`, `one-file-twice`, `one-view-closed`,
+  `covered-tabs-keep-their-places`, `groups-resized`, `split-down` and
+  `one-group-again` and the detection of its
+  `dropped-pointer-switching-group-tab` control. The restart scenarios
+  check a log shown below another with the lower group grown.
+- **Limits.** Tabs cannot be dragged between groups. A comparison and a
+  table's filter field are shown in one group only.
 
 ### Settings
 
@@ -1794,7 +1846,7 @@ originally remained in Projects alongside its source factory; it now belongs to
 the Editor module.
 
 Limits: there is no crash recovery, autosave, merge of
-external changes, versioned multi-file editing or independent split-view undo integration yet. The 4 MiB file limit still applies to reading and saving;
+external changes or versioned multi-file editing yet. The 4 MiB file limit still applies to reading and saving;
 oversized edits remain in memory and report a save error. Performance acceptance
 is suspended. Normal close protection is not crash-recovery evidence.
 
@@ -1843,9 +1895,9 @@ durability remain outstanding. The disk check and rename are not a
 compare-and-swap against other processes.
 The component's `set_value` clears undo and resets selection/scroll, so it now
 runs only for initial content; save completions never reload the active buffer.
-The component currently keeps text, history and view state together, so shared
-split/diff editing needs a focused reuse assessment before promising independent
-views with one history.
+The component keeps text, history and view state together, so two views of one
+file use two editors, of which only the one with the focus holds the history;
+see [Editor groups](#editor-groups).
 
 Manual clarity review covered the four-operation interface, immutable snapshot
 ownership, worker-only I/O, failure ordering, byte limits, replacement semantics
@@ -1940,8 +1992,8 @@ prove semantic clarity.
   sandbox and cannot supply views.
 - Refresh and launch configuration UI remain future features. Document IDs identify one live
   platform lifetime; provider IDs do not yet define refresh reconciliation.
-- A dock cannot be dragged closed, tabs cannot be rearranged, and
-  the window size is not saved. Language-server progress and
+- A dock cannot be dragged closed, tabs cannot be rearranged or dragged
+  between editor groups, and the window size is not saved. Language-server progress and
   coverage UI are not implemented.
 - Native UI tests exercise selected X11 workflows on Xwayland and Xvfb. They do not establish
   native Wayland, IME, accessibility, scaling or other-platform support. Declared

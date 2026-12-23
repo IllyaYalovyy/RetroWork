@@ -13,8 +13,9 @@
 
 mod definition;
 mod gutter;
+mod mirror;
 
-use super::{find::SearchBar, *};
+use super::{find::SearchBar, render::DocumentView, *};
 use gpui::component::{
     ActiveTheme as _, Rope,
     highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity},
@@ -26,8 +27,8 @@ use gpui::component::{
     },
 };
 use retrowork_platform::{
-    DocumentId, Indentation, Reveal, Severity, SourceLanguage, SourceLanguages, SourceModel,
-    TextPoint,
+    DocumentId, EditorGroup, GroupId, Indentation, Reveal, Severity, SourceLanguage,
+    SourceLanguages, SourceModel, TextPoint,
     brackets::{MAX_SCANNED_BYTES, matching_bracket},
     document_session::{
         Diagnostic, DocumentSession, SemanticColor, SemanticHighlighting, SemanticKind, SourceEdit,
@@ -36,10 +37,17 @@ use retrowork_platform::{
 use std::sync::Arc;
 
 /// Editor state retained only while its document remains open.
+///
+/// Each open source document has one editor that holds its undo history and
+/// reports to its editing session. When both editor groups show the document,
+/// the other group shows a mirror of it, an editor of the same type that has
+/// no bar and takes no input of its own.
 pub(super) struct SourceEditor {
     pub(super) input: Entity<EditorState>,
-    /// Find, Replace and Go to Line.
-    pub(super) bar: SearchBar,
+    /// The editor group that shows this editor.
+    group: GroupId,
+    /// Find, Replace and Go to Line; `None` for a mirror.
+    pub(super) bar: Option<SearchBar>,
     read_only: bool,
     text: Arc<str>,
     language: Option<&'static str>,
@@ -56,8 +64,14 @@ pub(super) struct SourceEditor {
     semantic_colors: Option<(Rc<[SemanticColor]>, ThemeMode)>,
     brackets: BracketMatch,
     gutter: Option<gutter::SourceGutter>,
-    _observation: Subscription,
-    _edits: Subscription,
+    /// A scroll position given to the editor since it was last drawn. The
+    /// component applies it only when it lays the editor out, and reports the
+    /// old one until then.
+    pending_scroll: Option<gpui::Point<Pixels>>,
+    /// The caret and scrolling of the document's view in the other group
+    /// while no editor shows it; kept by the editor with the history.
+    other_view: Option<(GroupId, mirror::ViewState)>,
+    _subscriptions: Vec<Subscription>,
 }
 /// Reports where the editor is pointing for commands that act on source.
 pub(super) fn report_session_selection(
@@ -125,17 +139,194 @@ fn semantic_for_text(session: &DocumentSession, displayed: &Rope) -> Option<Sema
 }
 
 impl Workbench {
-    /// Keeps editor cursor, selection and scrolling independent of streaming output.
+    /// A new editor for document `id` in `group`. The editor with the
+    /// history reports its edits and its caret to the document; a mirror only
+    /// shows the text.
+    fn new_source_editor(
+        &mut self,
+        id: DocumentId,
+        group: GroupId,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SourceEditor {
+        let input = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(true)
+                .soft_wrap(false)
+                // The component's search panel has no whole-word or
+                // regular-expression option; the workbench's bar drives
+                // its search engine instead and takes the shortcuts.
+                .searchable(false)
+        });
+        let subscriptions = if live {
+            vec![
+                self.report_edits(id, &input, window, cx),
+                self.report_caret(id, &input, window, cx),
+            ]
+        } else {
+            Vec::new()
+        };
+        SourceEditor {
+            bar: live.then(|| SearchBar::new(id, window, cx)),
+            input,
+            group,
+            read_only: false,
+            text: Arc::from(""),
+            language: None,
+            match_brackets: false,
+            reveal: None,
+            indentation: None,
+            replacements: 0,
+            diagnostics: None,
+            semantic: None,
+            semantic_colors: None,
+            brackets: BracketMatch::default(),
+            gutter: None,
+            pending_scroll: None,
+            other_view: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Sends each batch of edits in `input` to the session of document `id`
+    /// and copies it into the document's mirror.
+    fn report_edits(
+        &mut self,
+        id: DocumentId,
+        input: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            input,
+            window,
+            move |this, _, event: &InputEditsEvent, window, cx| {
+                if event.edits().is_empty() || this.shutdown.is_some() {
+                    return;
+                }
+                if let Some(editor) = this.source_editors.get_mut(&id) {
+                    editor.brackets.cursor = None;
+                    editor.clear_semantic(cx);
+                }
+                if let Some(mirror) = this.mirrors.get_mut(&id) {
+                    mirror.brackets.cursor = None;
+                    mirror.clear_semantic(cx);
+                    mirror::mirror_edits(mirror, event.edits(), window, cx);
+                }
+                this.refresh_search(id, false, cx);
+                let edits: Vec<_> = event
+                    .edits()
+                    .iter()
+                    .map(|(edit, text)| SourceEdit {
+                        old_range: edit.start_byte..edit.old_end_byte,
+                        new_end: edit.new_end_byte,
+                        text: text.clone(),
+                    })
+                    .collect();
+                let _ = this.platform.source_edits(id, &edits);
+                if this
+                    .platform
+                    .shell()
+                    .source_choices()
+                    .is_some_and(|list| list.document == id)
+                    && let Some(editor) = this.source_editors.get(&id)
+                {
+                    let state = editor.input.read(cx);
+                    report_selection(
+                        &mut this.platform,
+                        id,
+                        state,
+                        text_point_at(state.text(), state.cursor()),
+                    );
+                }
+                this.after_change(window, cx);
+            },
+        )
+    }
+
+    /// Reports where the caret of `input` is whenever it moves.
+    fn report_caret(
+        &mut self,
+        id: DocumentId,
+        input: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let mut previous = None;
+        cx.observe_in(input, window, move |this, input, window, cx| {
+            let state = input.read(cx);
+            let current = (
+                state.selected_range(),
+                state.is_selection_reversed(),
+                state.scroll_offset(),
+                state.focus_handle(cx).is_focused(window),
+            );
+            let has_semantic = this
+                .platform
+                .shell()
+                .document(id)
+                .and_then(|document| document.provider.analysis_session())
+                .is_some_and(|session| {
+                    matches!(
+                        semantic_for_text(&session, state.text()),
+                        Some(SemanticHighlighting::Colors(_))
+                    )
+                });
+            if previous.as_ref() != Some(&current) {
+                previous = Some(current);
+                report_selection(
+                    &mut this.platform,
+                    id,
+                    state,
+                    text_point_at(state.text(), state.cursor()),
+                );
+                // A native edit may notify its new caret before the edit
+                // batch reaches the session. Refresh from the edit handler
+                // once the caret and session describe the same text.
+                if this
+                    .platform
+                    .shell()
+                    .source_choices()
+                    .is_some_and(|list| list.document == id)
+                    && this
+                        .platform
+                        .shell()
+                        .document(id)
+                        .and_then(|document| document.provider.analysis_session())
+                        .is_some_and(|session| session.text() == *state.text())
+                {
+                    this.refresh_source_choices();
+                }
+                cx.notify();
+            }
+            if let Some(editor) = this.source_editors.get_mut(&id)
+                && has_semantic != editor.semantic_colors.is_some()
+            {
+                if !has_semantic {
+                    editor.clear_semantic(cx);
+                }
+                cx.notify();
+            }
+        })
+    }
+
+    /// Draws the source of `view`, keeping its cursor, selection and
+    /// scrolling independent of streaming output. The view draws the editor
+    /// with the history unless it is in the other group, which draws the
+    /// mirror.
     pub(super) fn render_source(
         &mut self,
-        target: ViewTarget,
+        view: DocumentView,
         model: SourceModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let ViewTarget::Document(id) = target else {
-            return self.hint("source", "Source content requires a document");
-        };
+        let DocumentView {
+            group,
+            document: id,
+            prefix,
+        } = view;
         let table_focus = self.focused_component_table(window, cx);
         let definition = self
             .platform
@@ -152,132 +343,32 @@ impl Workbench {
                 .command_disabled_reason(&definition.0, None)
                 .is_none()
         });
-        self.source_editors
-            .retain(|id, _| self.platform.shell().document(*id).is_some());
-        let editor = self.source_editors.entry(id).or_insert_with(|| {
-            let input = cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .line_number(true)
-                    .soft_wrap(false)
-                    // The component's search panel has no whole-word or
-                    // regular-expression option; the workbench's bar drives
-                    // its search engine instead and takes the shortcuts.
-                    .searchable(false)
+        let live = (self.source_editors.get(&id)).is_none_or(|editor| editor.group == group);
+        let mut copied = None;
+        if live && !self.source_editors.contains_key(&id) {
+            let editor = self.new_source_editor(id, group, true, window, cx);
+            self.source_editors.insert(id, editor);
+        } else if !live
+            && self
+                .mirrors
+                .get(&id)
+                .is_none_or(|mirror| mirror.group != group)
+        {
+            let editor = self.new_source_editor(id, group, false, window, cx);
+            self.mirrors.insert(id, editor);
+            // The view is where it was when it was last shown, and a new one
+            // starts where the other view is.
+            copied = (self.source_editors.get_mut(&id)).map(|live| match live.other_view.take() {
+                Some((_, view)) => view,
+                None => live.view_state(cx),
             });
-            let mut previous = None;
-            let edits = cx.subscribe_in(
-                &input,
-                window,
-                move |this, _, event: &InputEditsEvent, window, cx| {
-                    if !event.edits().is_empty() && this.shutdown.is_none() {
-                        if let Some(editor) = this.source_editors.get_mut(&id) {
-                            editor.brackets.cursor = None;
-                            editor.clear_semantic(cx);
-                        }
-                        this.refresh_search(id, false, cx);
-                        let edits: Vec<_> = event
-                            .edits()
-                            .iter()
-                            .map(|(edit, text)| SourceEdit {
-                                old_range: edit.start_byte..edit.old_end_byte,
-                                new_end: edit.new_end_byte,
-                                text: text.clone(),
-                            })
-                            .collect();
-                        let _ = this.platform.source_edits(id, &edits);
-                        if this
-                            .platform
-                            .shell()
-                            .source_choices()
-                            .is_some_and(|list| list.document == id)
-                            && let Some(editor) = this.source_editors.get(&id)
-                        {
-                            let state = editor.input.read(cx);
-                            report_selection(
-                                &mut this.platform,
-                                id,
-                                state,
-                                text_point_at(state.text(), state.cursor()),
-                            );
-                        }
-                        this.after_change(window, cx);
-                    }
-                },
-            );
-            let observation = cx.observe_in(&input, window, move |this, input, window, cx| {
-                let state = input.read(cx);
-                let current = (
-                    state.selected_range(),
-                    state.is_selection_reversed(),
-                    state.scroll_offset(),
-                    state.focus_handle(cx).is_focused(window),
-                );
-                let has_semantic = this
-                    .platform
-                    .shell()
-                    .document(id)
-                    .and_then(|document| document.provider.analysis_session())
-                    .is_some_and(|session| {
-                        matches!(
-                            semantic_for_text(&session, state.text()),
-                            Some(SemanticHighlighting::Colors(_))
-                        )
-                    });
-                if previous.as_ref() != Some(&current) {
-                    previous = Some(current);
-                    report_selection(
-                        &mut this.platform,
-                        id,
-                        state,
-                        text_point_at(state.text(), state.cursor()),
-                    );
-                    // A native edit may notify its new caret before the edit
-                    // batch reaches the session. Refresh from the edit handler
-                    // once the caret and session describe the same text.
-                    if this
-                        .platform
-                        .shell()
-                        .source_choices()
-                        .is_some_and(|list| list.document == id)
-                        && this
-                            .platform
-                            .shell()
-                            .document(id)
-                            .and_then(|document| document.provider.analysis_session())
-                            .is_some_and(|session| session.text() == *state.text())
-                    {
-                        this.refresh_source_choices();
-                    }
-                    cx.notify();
-                }
-                if let Some(editor) = this.source_editors.get_mut(&id)
-                    && has_semantic != editor.semantic_colors.is_some()
-                {
-                    if !has_semantic {
-                        editor.clear_semantic(cx);
-                    }
-                    cx.notify();
-                }
-            });
-            SourceEditor {
-                input,
-                bar: SearchBar::new(id, window, cx),
-                read_only: false,
-                text: Arc::from(""),
-                language: None,
-                match_brackets: false,
-                reveal: None,
-                indentation: None,
-                replacements: 0,
-                diagnostics: None,
-                semantic: None,
-                semantic_colors: None,
-                brackets: BracketMatch::default(),
-                gutter: None,
-                _observation: observation,
-                _edits: edits,
-            }
-        });
+        }
+        let editors = if live {
+            &mut self.source_editors
+        } else {
+            &mut self.mirrors
+        };
+        let editor = editors.get_mut(&id).expect("the editor was created above");
         if editor.indentation != Some(model.style.indentation) {
             let Indentation { width, tabs, .. } = model.style.indentation;
             editor.input.update(cx, |input, cx| {
@@ -318,13 +409,26 @@ impl Workbench {
             editor.reveal = None;
             editor.replacements = model.editing.as_ref().map_or(0, |s| s.replacements());
         }
+        if let Some(copied) = copied {
+            editor.show_view(copied, cx);
+        }
+        // This frame lays the editor out, which applies a scroll position it
+        // was given.
+        editor.pending_scroll = None;
+        // Only the group with the focus takes the keyboard.
+        let focused = self.platform.shell().editor_groups().focused().id() == group;
+        // The editor with the history shows where a command moved the caret.
+        if !live {
+            editor.reveal = model.reveal;
+        }
         if editor.reveal != model.reveal {
             if let Some(Reveal { point, .. }) = model.reveal {
                 editor.input.update(cx, |input, cx| {
-                    input.set_cursor_position(editor_position(point), window, cx)
+                    place_caret(input, editor_position(point), focused, window, cx)
                 });
-                // Revealing the source moves the caret and focuses the editor.
-                // A focused table must keep receiving navigation keys.
+                // Revealing the source moves the caret and focuses the editor
+                // of the group with the focus. A focused table must keep
+                // receiving navigation keys.
                 if let Some(focus) = table_focus {
                     focus.focus(window, cx);
                 }
@@ -333,7 +437,7 @@ impl Workbench {
         }
         // The click left the keyboard with the window. While the source was
         // loading, the user may have given it to another control.
-        if self.clicked_tab == Some(id) && model.editing.is_some() {
+        if live && self.clicked_tab == Some(id) && model.editing.is_some() {
             self.clicked_tab = None;
             if self.focus.is_focused(window) {
                 (editor.input).update(cx, |input, cx| input.focus(window, cx));
@@ -344,16 +448,23 @@ impl Workbench {
             .as_ref()
             .is_some_and(|session| session.edits_protected());
         let editable = model.editing.is_some() && !protected;
-        let read_only = !editable;
+        let read_only = !editable || !live;
         if editor.read_only != read_only {
             editor.read_only = read_only;
             editor
                 .input
                 .update(cx, |input, cx| input.set_readonly(read_only, cx));
         }
-        editor.bar.set_editable(editable);
+        if let Some(bar) = &mut editor.bar {
+            bar.set_editable(editable);
+        }
         if let Some(session) = &model.editing {
-            editor.show_replacement(session, window, cx);
+            if live {
+                editor.show_replacement(session, focused, window, cx);
+            } else {
+                // The mirror receives the replacement as an edit.
+                editor.replacements = session.replacements();
+            }
             editor.show_diagnostics(session, cx);
         }
         let semantic = self
@@ -384,7 +495,13 @@ impl Workbench {
                     })
                     .collect();
                 gutter.show(marks, session.revision(), menus, &editor.input, cx);
-                Some(gutter.controls(id, &editor.input, &self.frame, cx.weak_entity(), clickable))
+                Some(gutter.controls(
+                    view,
+                    &editor.input,
+                    &self.frame,
+                    cx.weak_entity(),
+                    clickable,
+                ))
             }
             _ => {
                 if let Some(gutter) = editor.gutter.take() {
@@ -398,17 +515,19 @@ impl Workbench {
         let cursor = state.cursor();
         if let Some(caret) = state.range_to_bounds(&(cursor..cursor)) {
             let caret = gpui::Bounds::new(caret.origin, gpui::size(px(2.), caret.size.height));
-            Probe::new("doc.caret", Role::Text, "Caret").record(
+            Probe::new(format!("{prefix}.caret"), Role::Text, "Caret").record(
                 &self.frame,
                 caret,
                 state.input_bounds(),
             );
         }
-        let bar = editor.bar.view(id, state);
+        let bar = (editor.bar.as_ref()).and_then(|bar| bar.view(id, state));
         let position = text_point_at(state.text(), cursor);
         // A reveal or text replacement can move the editor before the
         // observation reports its new position.
-        report_selection(&mut self.platform, id, state, position);
+        if live {
+            report_selection(&mut self.platform, id, state, position);
+        }
         let selected = state.selected_text().chars().take(4096).collect::<String>();
         let current = state
             .text()
@@ -504,13 +623,15 @@ impl Workbench {
             model.style.font_size,
             state.line_height().map_or(0., f32::from)
         );
-        let bar = bar.map(|view| Self::render_bar(&self.frame, view, window, cx));
-        let gesture = definition_hint.then(|| definition::affordance(&editor.input, &self.frame));
+        let bar = bar.map(|view| Self::render_bar(&self.frame, prefix, view, window, cx));
+        let gesture =
+            definition_hint.then(|| definition::affordance(&editor.input, &self.frame, prefix));
+        let input = editor.input.clone();
         div()
             .flex()
             .flex_col()
             .size_full()
-            .on_action(cx.listener(Self::on_escape(id)))
+            .when(live, |div| div.on_action(cx.listener(Self::on_escape(id))))
             .children(bar)
             .child(
                 div()
@@ -518,8 +639,9 @@ impl Workbench {
                     .flex_1()
                     .min_h_0()
                     .when_some(definition, |div, definition| {
+                        let input = input.clone();
                         div.capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
-                            this.follow_definition(id, &definition.0, event, window, cx);
+                            this.follow_definition(id, &input, &definition.0, event, window, cx);
                         }))
                         .on_modifiers_changed(|_, window, _| window.refresh())
                     })
@@ -534,15 +656,20 @@ impl Workbench {
                             // keeps the component's own menu hidden.
                             .context_menu({
                                 let owner = cx.weak_entity();
+                                // The editor keeps this; a strong handle would
+                                // keep the editor alive.
+                                let input = input.downgrade();
                                 move |empty, window, cx| {
-                                    let _ = owner.update(cx, |this, cx| {
-                                        this.editor_right_clicked(window, cx)
-                                    });
+                                    if let Some(input) = input.upgrade() {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            this.editor_right_clicked(id, &input, window, cx)
+                                        });
+                                    }
                                     empty
                                 }
                             })
                             .text_size(px(model.style.font_size as f32))
-                            .readonly(!editable)
+                            .readonly(read_only)
                             .appearance(false)
                             .bordered(false)
                             .h(gpui::relative(1.)),
@@ -550,7 +677,7 @@ impl Workbench {
                     .children(gutter)
                     .children(gesture)
                     .child(
-                        Probe::new("doc.source", Role::TextField, "Source")
+                        Probe::new(format!("{prefix}.source"), Role::TextField, "Source")
                             .value(current)
                             .focused(state.focus_handle(cx).is_focused(window))
                             .element(&self.frame),
@@ -558,20 +685,20 @@ impl Workbench {
             )
             .child(
                 div()
-                    .id("doc.footer")
+                    .id(eid(format!("{prefix}.footer")))
                     .relative()
                     .flex()
                     .items_center()
                     .text_color(text_muted())
                     .tooltip(render::probed_tooltip(
                         details,
-                        "doc.position.tooltip",
+                        format!("{prefix}.position.tooltip"),
                         &self.frame,
                     ))
                     .children(severity.and_then(|severity| {
                         render::severity_mark(
                             severity,
-                            "doc.save-state.severity".into(),
+                            format!("{prefix}.save-state.severity"),
                             &self.frame,
                         )
                         .map(|mark| mark.mr_1())
@@ -580,19 +707,22 @@ impl Workbench {
                     .child(div().flex_none().whitespace_nowrap().child(place))
                     .when_some(hint, |div, hint| {
                         div.child(
-                            Probe::new("doc.definition-gesture", Role::Text, hint)
+                            Probe::new(format!("{prefix}.definition-gesture"), Role::Text, hint)
                                 .element(&self.frame),
                         )
                     })
-                    .child(Probe::new("doc.position", Role::Text, status).element(&self.frame))
                     .child(
-                        Probe::new("doc.language", Role::Text, "Language")
+                        Probe::new(format!("{prefix}.position"), Role::Text, status)
+                            .element(&self.frame),
+                    )
+                    .child(
+                        Probe::new(format!("{prefix}.language"), Role::Text, "Language")
                             .value(language.to_string())
                             .element(&self.frame),
                     )
                     .child(
                         Probe::new(
-                            "doc.save-state",
+                            format!("{prefix}.save-state"),
                             Role::Text,
                             if model.message.is_empty() {
                                 save_error.unwrap_or(&save_label)
@@ -603,29 +733,33 @@ impl Workbench {
                         .element(&self.frame),
                     )
                     .child(
-                        Probe::new("doc.indentation", Role::Text, "Indentation")
+                        Probe::new(format!("{prefix}.indentation"), Role::Text, "Indentation")
                             .value(indentation)
                             .element(&self.frame),
                     )
                     .child(
-                        Probe::new("doc.font", Role::Text, "Font")
+                        Probe::new(format!("{prefix}.font"), Role::Text, "Font")
                             .value(font)
                             .element(&self.frame),
                     )
                     .child(
-                        Probe::new("doc.selection", Role::Text, "Selected text")
+                        Probe::new(format!("{prefix}.selection"), Role::Text, "Selected text")
                             .value(selected)
                             .element(&self.frame),
                     )
                     .child(
-                        Probe::new("doc.diagnostics", Role::Text, "Diagnostics")
+                        Probe::new(format!("{prefix}.diagnostics"), Role::Text, "Diagnostics")
                             .value(diagnostics)
                             .element(&self.frame),
                     )
                     .child(
-                        Probe::new("doc.brackets", Role::Text, "Matching brackets")
-                            .value(matched)
-                            .element(&self.frame),
+                        Probe::new(
+                            format!("{prefix}.brackets"),
+                            Role::Text,
+                            "Matching brackets",
+                        )
+                        .value(matched)
+                        .element(&self.frame),
                     ),
             )
             .into_any_element()
@@ -635,10 +769,12 @@ impl Workbench {
 impl SourceEditor {
     /// Shows text that a tool put in the session as one undoable edit, with
     /// the cursor where the tool asked for it, or else kept where it was. The editor reports the edit back; the
-    /// session recognises its own text and does not count it again.
+    /// session recognises its own text and does not count it again. The
+    /// editor takes the keyboard only when `take_keyboard`.
     fn show_replacement(
         &mut self,
         session: &DocumentSession,
+        take_keyboard: bool,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
@@ -654,7 +790,7 @@ impl SourceEditor {
             let kept = input.cursor_position();
             input.replace_all(text, window, cx);
             let cursor = cursor.map_or(kept, editor_position);
-            input.set_cursor_position(cursor, window, cx);
+            place_caret(input, cursor, take_keyboard, window, cx);
         });
     }
 
@@ -824,6 +960,24 @@ pub(super) fn text_point_at(text: &Rope, offset: usize) -> TextPoint {
     TextPoint::new(point.row + 1, column + 1)
 }
 
+/// Moves the caret of `input` to `position`, and gives the editor the
+/// keyboard when `take_keyboard`. The component's own way to move the caret
+/// always gives it the keyboard.
+fn place_caret(
+    input: &mut EditorState,
+    position: Position,
+    take_keyboard: bool,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    if take_keyboard {
+        input.set_cursor_position(position, window, cx);
+    } else {
+        let offset = input.text().position_to_offset(&position);
+        input.set_selected_range(offset..offset, cx);
+    }
+}
+
 /// The editor's zero-based position of a one-based point.
 pub(super) fn editor_position(point: TextPoint) -> Position {
     Position::new(
@@ -976,19 +1130,25 @@ mod tests {
             Ok(())
         }
     }
-    impl DocumentFactory for EditableSource {
+    /// Source documents whose editing sessions the test holds, by resource.
+    #[derive(Clone)]
+    struct EditableSources(Rc<Vec<(String, EditableSource)>>);
+    impl DocumentFactory for EditableSources {
         fn open(
             &self,
-            _: &str,
+            resource: &str,
             _: &mut CommandContext<'_>,
         ) -> Result<OpenedDocument, CommandError> {
+            let (_, source) = (self.0.iter())
+                .find(|(name, _)| name == resource)
+                .expect("the test made the document");
             Ok(OpenedDocument {
-                title: "edit.txt".into(),
-                provider: Rc::new(self.clone()),
+                title: resource.into(),
+                provider: Rc::new(source.clone()),
             })
         }
     }
-    impl Module for EditableSource {
+    impl Module for EditableSources {
         fn manifest(&self) -> ModuleManifest {
             ModuleManifest::bundled("test.editable", "Editable", semver::Version::new(0, 1, 0))
         }
@@ -1005,34 +1165,282 @@ mod tests {
         name: &str,
         source: &str,
     ) -> (AnyWindowHandle, Entity<Workbench>, DocumentSession) {
-        let path =
-            std::env::temp_dir().join(format!("retrowork-{name}-{}.txt", std::process::id()));
-        std::fs::write(&path, source).unwrap();
-        let session = DocumentSession::new(
-            retrowork_platform::document_file::DocumentFile::open(&path, source.len() as u64)
-                .unwrap(),
-        );
-        std::fs::remove_file(&path).unwrap();
+        let (window, workbench, mut sessions) =
+            open_editable_sources(cx, name, &[("edit.txt", source)]);
+        (window, workbench, sessions.remove(0))
+    }
+
+    /// Makes a document of each resource and text in `sources` and opens the
+    /// first one in a new window.
+    fn open_editable_sources(
+        cx: &mut TestAppContext,
+        name: &str,
+        sources: &[(&str, &str)],
+    ) -> (AnyWindowHandle, Entity<Workbench>, Vec<DocumentSession>) {
+        let documents: Vec<_> = (sources.iter())
+            .map(|&(resource, source)| {
+                let path = std::env::temp_dir().join(format!(
+                    "retrowork-{name}-{}-{resource}",
+                    std::process::id()
+                ));
+                std::fs::write(&path, source).unwrap();
+                let session = DocumentSession::new(
+                    retrowork_platform::document_file::DocumentFile::open(
+                        &path,
+                        source.len() as u64,
+                    )
+                    .unwrap(),
+                );
+                std::fs::remove_file(&path).unwrap();
+                let editable = EditableSource(session, Arc::from(source));
+                (resource.to_owned(), editable)
+            })
+            .collect();
+        let sessions = (documents.iter())
+            .map(|(_, editable)| editable.0.clone())
+            .collect();
         let platform = Platform::builder()
-            .module(EditableSource(session.clone(), Arc::from(source)))
+            .module(EditableSources(Rc::new(documents)))
             .build();
         let (window, workbench) = cx.update(|cx| {
             crate::init(cx);
             crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
         });
+        open_resource(cx, window, &workbench, sources[0].0);
+        (window, workbench, sessions)
+    }
+
+    /// Opens the test document `resource` in the group with the focus.
+    fn open_resource(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        workbench: &Entity<Workbench>,
+        resource: &str,
+    ) {
         cx.update_window(window, |_, window, cx| {
             workbench.update(cx, |workbench, cx| {
                 workbench
                     .platform
                     .shell_mut()
-                    .open_document(DocumentKind::literal("test.editable"), "edit.txt");
+                    .open_document(DocumentKind::literal("test.editable"), resource);
                 workbench.platform.flush_requests().unwrap();
                 workbench.after_change(window, cx);
             })
         })
         .unwrap();
         draw(cx, window);
-        (window, workbench, session)
+    }
+
+    /// Runs `command` as its menu item does.
+    fn run_command(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        workbench: &Entity<Workbench>,
+        command: &'static str,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                workbench.execute(&CommandId::literal(command), None, window, cx)
+            })
+        })
+        .unwrap();
+        draw(cx, window);
+    }
+
+    /// The text of the editor with the history, of the mirror, and of the
+    /// session, and where the two editors' carets are.
+    fn views(
+        cx: &mut TestAppContext,
+        workbench: &Entity<Workbench>,
+        session: &DocumentSession,
+    ) -> ([String; 3], [usize; 2]) {
+        workbench.read_with(cx, |workbench, cx| {
+            let live = workbench
+                .source_editors
+                .values()
+                .next()
+                .unwrap()
+                .input
+                .read(cx);
+            let mirror = workbench.mirrors.values().next().unwrap().input.read(cx);
+            (
+                [
+                    live.text().to_string(),
+                    mirror.text().to_string(),
+                    session.text().to_string(),
+                ],
+                [live.cursor(), mirror.cursor()],
+            )
+        })
+    }
+
+    /// Typing in the second view of a document and undoing from the first
+    /// works as in one view: the word goes back in one step, and the session
+    /// has each edit once.
+    #[gpui::test]
+    fn a_word_typed_in_one_view_is_undone_in_one_step_from_the_other(cx: &mut TestAppContext) {
+        use retrowork_platform::core::{COMMAND_FOCUS_OTHER_GROUP, COMMAND_SPLIT_RIGHT};
+
+        let (window, workbench, session) = open_editable_source(cx, "split-undo", "start");
+        run_command(cx, window, &workbench, COMMAND_SPLIT_RIGHT);
+        let revision = session.revision();
+        cx.simulate_input(window, "word");
+        draw(cx, window);
+        let typed = "wordstart".to_owned();
+        assert_eq!(
+            views(cx, &workbench, &session),
+            ([typed.clone(), typed.clone(), typed], [4, 0])
+        );
+        assert_eq!(
+            session.revision(),
+            revision + 4,
+            "each keystroke reaches the session once"
+        );
+
+        run_command(cx, window, &workbench, COMMAND_FOCUS_OTHER_GROUP);
+        assert_eq!(
+            views(cx, &workbench, &session).1,
+            [0, 4],
+            "the editors trade carets with their groups"
+        );
+        cx.simulate_keystrokes(window, "ctrl-z");
+        draw(cx, window);
+        let start = "start".to_owned();
+        assert_eq!(
+            views(cx, &workbench, &session).0,
+            [start.clone(), start.clone(), start]
+        );
+    }
+
+    /// Closing the view whose editor holds the history leaves that history
+    /// in the other view, where undo and redo go on from it.
+    #[gpui::test]
+    fn the_history_outlives_the_view_that_held_it(cx: &mut TestAppContext) {
+        use retrowork_platform::core::{
+            COMMAND_CLOSE_DOCUMENT, COMMAND_FOCUS_OTHER_GROUP, COMMAND_SPLIT_RIGHT,
+        };
+
+        let (window, workbench, session) = open_editable_source(cx, "split-close", "start");
+        run_command(cx, window, &workbench, COMMAND_SPLIT_RIGHT);
+        cx.simulate_input(window, "one ");
+        draw(cx, window);
+        run_command(cx, window, &workbench, COMMAND_FOCUS_OTHER_GROUP);
+        cx.simulate_input(window, "two ");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        draw(cx, window);
+        assert_eq!(views(cx, &workbench, &session).0[2], "one start");
+
+        run_command(cx, window, &workbench, COMMAND_CLOSE_DOCUMENT);
+        let (remaining, caret) = workbench.read_with(cx, |workbench, cx| {
+            let groups = workbench.platform.shell().editor_groups();
+            let live = workbench.source_editors.values().next().unwrap();
+            assert!(workbench.mirrors.is_empty() && groups.split().is_none());
+            assert_eq!(live.group, groups.focused().id());
+            (
+                live.input.read(cx).text().to_string(),
+                live.input.read(cx).cursor(),
+            )
+        });
+        assert_eq!(
+            (remaining.as_str(), caret),
+            ("one start", 4),
+            "the caret of the view that stays"
+        );
+
+        cx.simulate_keystrokes(window, "ctrl-z");
+        draw(cx, window);
+        assert_eq!(session.text().to_string(), "start");
+        cx.simulate_keystrokes(window, "ctrl-y");
+        cx.simulate_keystrokes(window, "ctrl-y");
+        draw(cx, window);
+        assert_eq!(session.text().to_string(), "two one start");
+    }
+
+    /// The editor that shows the test document `resource` in the group at
+    /// `index`, if one does.
+    fn editor_in(
+        workbench: &Workbench,
+        resource: &str,
+        index: usize,
+    ) -> Option<Entity<EditorState>> {
+        let shell = workbench.platform.shell();
+        let document = (shell.documents().iter()).find(|document| document.resource == resource)?;
+        let group = shell.editor_groups().groups().get(index)?.id();
+        [&workbench.source_editors, &workbench.mirrors]
+            .into_iter()
+            .filter_map(|editors| editors.get(&document.id))
+            .find(|editor| editor.group == group)
+            .map(|editor| editor.input.clone())
+    }
+
+    /// Text a tool puts in a document in the group without the focus, as
+    /// formatting on Save All does, is shown there and leaves the keyboard in
+    /// the group with the focus.
+    #[gpui::test]
+    fn a_tool_change_in_the_other_group_leaves_the_keyboard_in_place(cx: &mut TestAppContext) {
+        use retrowork_platform::core::{
+            COMMAND_CLOSE_DOCUMENT, COMMAND_FOCUS_OTHER_GROUP, COMMAND_SPLIT_RIGHT,
+        };
+
+        let sources = [("a.txt", "alpha"), ("b.txt", "beta")];
+        let (window, workbench, sessions) = open_editable_sources(cx, "background", &sources);
+        open_resource(cx, window, &workbench, "b.txt");
+        run_command(cx, window, &workbench, COMMAND_SPLIT_RIGHT);
+        // The first group keeps only a.txt; the second one has b.txt.
+        run_command(cx, window, &workbench, COMMAND_FOCUS_OTHER_GROUP);
+        run_command(cx, window, &workbench, COMMAND_CLOSE_DOCUMENT);
+        run_command(cx, window, &workbench, COMMAND_FOCUS_OTHER_GROUP);
+
+        let (alpha, beta) = (&sessions[0], &sessions[1]);
+        (alpha.replace(alpha.revision(), "ALPHA".into(), Some(TextPoint::new(1, 3)))).unwrap();
+        draw(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            let workbench = workbench.read(cx);
+            let shown = editor_in(workbench, "a.txt", 0).unwrap();
+            let shown = shown.read(cx);
+            assert_eq!(
+                (shown.text().to_string(), shown.cursor()),
+                ("ALPHA".into(), 2)
+            );
+            let focused = editor_in(workbench, "b.txt", 1).unwrap();
+            assert!(focused.read(cx).focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+        cx.simulate_input(window, "x");
+        draw(cx, window);
+        assert_eq!(
+            [alpha.text().to_string(), beta.text().to_string()],
+            ["ALPHA", "xbeta"]
+        );
+    }
+
+    /// While a tab covers one view of a document, the other view shows text a
+    /// tool puts in it, and so does the covered view once it is in front.
+    #[gpui::test]
+    fn a_view_shows_a_tool_change_while_the_other_view_is_covered(cx: &mut TestAppContext) {
+        use retrowork_platform::core::COMMAND_SPLIT_RIGHT;
+
+        let sources = [("a.txt", "alpha"), ("b.txt", "beta")];
+        let (window, workbench, sessions) = open_editable_sources(cx, "covered", &sources);
+        run_command(cx, window, &workbench, COMMAND_SPLIT_RIGHT);
+        open_resource(cx, window, &workbench, "b.txt");
+
+        let alpha = &sessions[0];
+        (alpha.replace(alpha.revision(), "ALPHA".into(), None)).unwrap();
+        let replaced = alpha.revision();
+        draw(cx, window);
+        let text = |cx: &mut TestAppContext, index| {
+            workbench.read_with(cx, |workbench, cx| {
+                editor_in(workbench, "a.txt", index)
+                    .map(|editor| editor.read(cx).text().to_string())
+            })
+        };
+        assert_eq!(text(cx, 0).as_deref(), Some("ALPHA"));
+        assert_eq!(alpha.revision(), replaced, "the echo is not an edit");
+
+        open_resource(cx, window, &workbench, "a.txt");
+        assert_eq!(text(cx, 1).as_deref(), Some("ALPHA"));
+        assert_eq!(text(cx, 0).as_deref(), Some("ALPHA"));
     }
 
     #[gpui::test]

@@ -1803,7 +1803,7 @@ fn run_source_files(
 }
 
 const PERSISTENCE: &str = "persistence-across-restart";
-const PERSISTENCE_PROVES: &str = "File > Exit ends the process cleanly and the next start restores tabs, filter, panel, dock sizes, hidden docks, the right pane and the view in front of each dock";
+const PERSISTENCE_PROVES: &str = "File > Exit ends the process cleanly and the next start restores tabs, filter, panel, dock sizes, hidden docks, the right pane, the view in front of each dock and the editor groups with their sizes, tabs and focus";
 
 fn run_persistence(
     server: &XServer,
@@ -1831,6 +1831,7 @@ fn run_persistence(
                 ui.click(BOTTOM_STATISTICS)?;
                 ui.expect_selected(BOTTOM_STATISTICS, true)?;
                 scenarios::arrange_docks(&mut ui)?;
+                scenarios::arrange_groups(&mut ui)?;
                 ui.checkpoint("before-exit")?;
                 // Leave through the menu, like a user.
                 ui.click("menu.file")?;
@@ -1868,6 +1869,7 @@ fn run_persistence(
             ui.expect_text("view.logstats.statistics.prop.shown", "2 of 12")?;
             ui.expect_text("status.message", "Restored 2 documents")?;
             scenarios::expect_arranged_docks(&mut ui)?;
+            scenarios::expect_arranged_groups(&mut ui)?;
             ui.checkpoint("restored")?;
             // And the keyboard shortcut ends this instance.
             ui.press("ctrl-q")
@@ -3119,6 +3121,18 @@ fn run_negative_controls(
             scenarios::TOOLBAR_TARGETS,
         ),
         (
+            scenarios::DROPPED_GROUP_TAB,
+            Fault::DropPointer,
+            scenarios::EDITOR_GROUPS,
+        ),
+        (
+            scenarios::MISAIMED_GROUP_TAB,
+            // 80 px right of the centre of the `main.rs` tab is the title of
+            // the `notes.rs` tab beside it, clear of its close button.
+            Fault::MisaimPointer { dx: 80., dy: 0. },
+            scenarios::EDITOR_GROUPS,
+        ),
+        (
             "misaimed-pointer-opening-settings",
             // 40 px lower is below the menu bar, so the File menu never opens.
             Fault::MisaimPointer { dx: 0., dy: 40. },
@@ -3247,6 +3261,9 @@ fn run_negative_controls(
                 if scenario == scenarios::TOOLBAR_TARGETS {
                     scenarios::prepare_toolbar_run(&mut Ui::new(&mut app))?;
                 }
+                if scenario == scenarios::EDITOR_GROUPS {
+                    scenarios::prepare_groups(&mut Ui::new(&mut app))?;
+                }
                 if scenario == scenarios::PROBLEM_DETAILS {
                     let mut ui = Ui::new(&mut app);
                     scenarios::prepare_problem_details(&mut ui)?;
@@ -3296,6 +3313,7 @@ fn run_negative_controls(
                         (scenarios::CARGO_CREATION, _) => scenarios::choose_cargo_binary(&mut ui),
                         (scenarios::PROBLEM_DETAILS, _) => scenarios::open_problem_by_enter(&mut ui),
                         (scenarios::TOOLBAR_TARGETS, _) => scenarios::run_from_toolbar(&mut ui),
+                        (scenarios::EDITOR_GROUPS, _) => scenarios::switch_group_tab(&mut ui),
                         (scenarios::GIT_REVIEW, _) if name == scenarios::DROPPED_GIT_CHANGES => {
                             scenarios::open_git_changes(&mut ui)
                         }
@@ -3426,6 +3444,9 @@ fn run_negative_controls(
                         }
                         scenarios::MISAIMED_TOOLBAR_RUN => {
                             "trace has no `ui.activate toolbar.projects.run`"
+                        }
+                        scenarios::DROPPED_GROUP_TAB | scenarios::MISAIMED_GROUP_TAB => {
+                            "timed out waiting for `doc.tab.projects.source:"
                         }
                         scenarios::DROPPED_SHORTCUT => "trace has no `ui.activate key.ctrl-alt-shift-k`",
                         scenarios::DROPPED_CARGO_CHECK => "trace has no `ui.activate menu.run.cargo.check`",

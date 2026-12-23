@@ -44,14 +44,32 @@ pub struct PersistedDocument {
     pub state: Option<Value>,
 }
 
+/// Two editor groups as saved. Documents are named by their position in
+/// [`PersistedState::documents`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PersistedSplit {
+    pub axis: crate::SplitAxis,
+    /// The share of the document area that the first group takes.
+    pub share: f32,
+    /// The tabs of the first and the second group, in tab order.
+    pub tabs: [Vec<usize>; 2],
+    /// The front tab of the first and the second group.
+    pub active: [Option<usize>; 2],
+    pub second_focused: bool,
+}
+
 /// Everything restored at the next start.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PersistedState {
     pub schema: u32,
     #[serde(default)]
     pub documents: Vec<PersistedDocument>,
+    /// The front tab of the focused editor group.
     #[serde(default)]
     pub active_document: Option<usize>,
+    /// The editor groups, when the documents were shown in two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<PersistedSplit>,
     /// Active view id per dock location, as [`crate::ViewLocation::as_str`] names it.
     #[serde(default)]
     pub active_views: BTreeMap<String, String>,
@@ -312,6 +330,13 @@ mod tests {
                 state: Some(serde_json::json!({ "filter": "level:error" })),
             }],
             active_document: Some(0),
+            split: Some(PersistedSplit {
+                axis: crate::SplitAxis::Down,
+                share: 0.4,
+                tabs: [vec![0], vec![0]],
+                active: [Some(0), Some(0)],
+                second_focused: true,
+            }),
             active_views: BTreeMap::from([("bottom".into(), "output".into())]),
             layout: Some(serde_json::json!({ "version": 1 })),
             modules: BTreeMap::from([(

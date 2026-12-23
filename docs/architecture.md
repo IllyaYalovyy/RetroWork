@@ -403,6 +403,14 @@ A front end:
 - asks providers for content with `view_content` and `document_content`;
 - reports input as `platform.execute(command, args)` or
   `platform.view_event(target, event)`;
+- draws the one or two editor groups of `shell.editor_groups()`, each with
+  its tabs and front document, and reports a click on a tab with
+  `platform.activate_tab(group, document)`, a click elsewhere in a group with
+  `platform.focus_group(group)`, its close button with
+  `platform.close_tab(group, document)` and a finished divider drag with
+  `platform.set_split_share(share)`; the active document, which commands act
+  on and new documents open beside, is the front tab of the group with the
+  focus;
 - reports each source editor's cursor with `shell.set_cursor`, and sends
   `ViewEvent::Jump` before it moves the cursor on a navigation of its own,
   such as Go to Line;
@@ -1731,7 +1739,8 @@ There are two fixed scopes, one keystroke per binding and one user file.
 ## Persistence
 
 State (open documents with the state each keeps, such as a filter or a
-cursor, active document, active views, dock layout and module sessions) is
+cursor, active document, editor groups, active views, dock layout and module
+sessions) is
 one JSON file in the state directory, local to the machine. Saves write a uniquely named temporary file, fsync it and
 rename it over the target, then fsync the directory on Unix. A file that
 cannot be read is moved aside, never deleted; a file from a newer schema is

@@ -21,6 +21,17 @@ Bottom Dock (Ctrl+J) hide and show their panes, and Reset Layout (Ctrl+0)
 restores the panes, sizes and front tabs of a fresh launch. Sizes, visibility, front views and the right pane come back
 after a restart. Tab rows that do not fit scroll with the mouse wheel.
 
+Split Right (Ctrl+Alt+Shift+V) and Split Down (Ctrl+Alt+Shift+D), in the View
+menu and in a document tab's context menu, show the document in a second
+editor group beside or below the first. Files open in the group with the
+focus. Click a group or press Ctrl+Alt+Shift+O to move the focus; typing,
+commands and the left views follow it. Drag the divider or use View > Grow
+Group and Shrink Group to resize the groups, and Close Group
+(Ctrl+Alt+Shift+W) to move a group's tabs into the other. A file shown in
+both groups has one text, save state and undo history, and each view keeps
+its own caret and scrolling. The groups come back after a restart; Reset
+Layout leaves one.
+
 Current behavior and acceptance evidence: [status](docs/status.md).
 Refactoring decisions: [foundation review](docs/refactoring-review.md).
 

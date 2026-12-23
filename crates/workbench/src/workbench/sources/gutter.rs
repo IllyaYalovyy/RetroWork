@@ -114,7 +114,7 @@ impl SourceGutter {
 
     pub(super) fn controls(
         &self,
-        document: DocumentId,
+        view: DocumentView,
         input: &Entity<EditorState>,
         frame: &SharedFrame,
         workbench: WeakEntity<Workbench>,
@@ -126,6 +126,9 @@ impl SourceGutter {
         let revision = self.revision;
         let menus = self.menus.clone();
         let width = self.width;
+        let DocumentView {
+            document, prefix, ..
+        } = view;
         // The editor publishes its geometry in prepaint, before this sibling.
         canvas(
             move |_, window, cx| {
@@ -183,7 +186,7 @@ impl SourceGutter {
                     if !descriptions.is_empty() && beside.size.width > px(0.) {
                         covers.push(beside);
                     }
-                    let id = format!("doc.gutter.{line}");
+                    let id = format!("{prefix}.gutter.{line}");
                     Probe::new(
                         &id,
                         if clickable { Role::Button } else { Role::Text },
@@ -228,7 +231,7 @@ impl SourceGutter {
                     if let Some(action) = action
                         && beside.size.width > px(0.)
                     {
-                        let id = format!("doc.gutter-action.{line}");
+                        let id = format!("{prefix}.gutter-action.{line}");
                         Probe::new(&id, Role::Button, action.mark.description.clone())
                             .record(&frame, beside, viewport);
                         let mut button =

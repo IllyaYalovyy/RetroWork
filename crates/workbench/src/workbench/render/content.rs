@@ -77,7 +77,8 @@ impl Workbench {
                     .into_any_element()
             }
             ViewContent::Table(model) => self.render_table(prefix, target, model, window, cx),
-            ViewContent::Source(model) => self.render_source(target, model, window, cx),
+            // A document's source is drawn by its editor group.
+            ViewContent::Source(_) => self.hint("source", "Source content requires a document"),
             ViewContent::Text(model) => self.render_text(prefix, model, window, cx),
             ViewContent::Properties(model) => self.render_properties(prefix, model),
         }
@@ -403,8 +404,11 @@ impl Workbench {
             filter,
             summary,
         } = model;
+        // The documents share one filter field, which shows the filter of the
+        // active document in the group that has the focus.
         let filter_input = match &target {
-            ViewTarget::Document(_) => Some(&self.filter_input),
+            ViewTarget::Document(_) if prefix == self.focused_prefix() => Some(&self.filter_input),
+            ViewTarget::Document(_) => None,
             ViewTarget::View(view) => self.view_inputs.get(view),
         };
         let filter_bar = filter.zip(filter_input).map(|(filter, entity)| {

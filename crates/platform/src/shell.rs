@@ -16,6 +16,7 @@ use crate::{
     CommandContext, CommandError, NativeValue,
     contribution::{ViewLocation, ViewSpec},
     document_file::FileIdentity,
+    groups::{EditorGroups, GroupId, SplitAxis},
     id::{CommandId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
     line_edit::LineCommand,
@@ -354,7 +355,7 @@ pub struct Shell {
     next_document_id: u64,
     resource_sequence: u64,
     documents: Vec<Document>,
-    active_document: Option<usize>,
+    groups: EditorGroups,
     document_activations: u64,
     comparison: Option<(DocumentId, crate::ComparisonModel)>,
     source_choices: Option<SourceChoices>,
@@ -399,7 +400,7 @@ impl Default for Shell {
             next_document_id: 0,
             resource_sequence: 0,
             documents: Vec::new(),
-            active_document: None,
+            groups: EditorGroups::default(),
             document_activations: 0,
             comparison: None,
             source_choices: None,
@@ -832,14 +833,21 @@ impl Shell {
             .ok()
     }
 
-    /// Index of the active document in [`Self::documents`].
+    /// Index in [`Self::documents`] of the active document: the front tab of
+    /// the focused editor group.
     pub fn active_document_index(&self) -> Option<usize> {
-        self.active_document
+        self.document_index(self.groups.focused().active()?)
     }
 
     /// The active document, if any is open.
     pub fn active_document(&self) -> Option<&Document> {
-        self.active_document.map(|index| &self.documents[index])
+        self.active_document_index()
+            .map(|index| &self.documents[index])
+    }
+
+    /// The editor groups and the tabs each one shows.
+    pub fn editor_groups(&self) -> &EditorGroups {
+        &self.groups
     }
 
     /// How often a document was brought to the front. It also grows when the
@@ -868,19 +876,152 @@ impl Shell {
         }
     }
 
-    /// Makes the document at `index` the active one. Out-of-range is ignored.
+    /// Brings the document at `index` to the front of the focused group,
+    /// adding its tab there if the group does not show it. Out-of-range is
+    /// ignored.
     pub(crate) fn activate_document(&mut self, index: usize) {
-        if index >= self.documents.len() {
+        let Some(document) = self.documents.get(index) else {
             return;
-        }
+        };
+        let before = self.active_document_index();
+        self.groups.activate(document.id);
         self.document_activations += 1;
-        if self.active_document != Some(index) {
-            self.active_document = Some(index);
-            let document = &self.documents[index];
+        self.record_activation(before);
+    }
+
+    /// Records `document.activated` when the active document is no longer the
+    /// one at `before`.
+    fn record_activation(&mut self, before: Option<usize>) {
+        let now = self.active_document_index();
+        if let Some(document) = now.filter(|_| now != before).map(|i| &self.documents[i]) {
             self.trace.record(
                 "document.activated",
                 format!("{}:{}", document.kind, document.resource),
             );
+        }
+    }
+
+    /// Gives `group` the focus and brings `id` to its front, as a click on the
+    /// tab does. Records `group.focused` when the focus moves.
+    pub(crate) fn activate_tab(&mut self, group: GroupId, id: DocumentId) {
+        if self.document_index(id).is_none() || self.groups.group(group).is_none() {
+            return;
+        }
+        let before = self.active_document_index();
+        self.move_focus(group);
+        self.groups.activate(id);
+        self.document_activations += 1;
+        self.record_activation(before);
+    }
+
+    /// Gives the keyboard and the commands to `group`. Its front tab becomes
+    /// the active document. Records `group.focused` when the focus moves.
+    pub(crate) fn focus_group(&mut self, group: GroupId) {
+        let before = self.active_document_index();
+        if self.move_focus(group) {
+            self.document_activations += 1;
+            self.record_activation(before);
+        }
+    }
+
+    fn move_focus(&mut self, group: GroupId) -> bool {
+        let moved = self.groups.focus(group);
+        if moved {
+            self.trace.record("group.focused", self.group_name(group));
+        }
+        moved
+    }
+
+    /// `first` or `second`, by the place of `group` in the document area.
+    fn group_name(&self, group: GroupId) -> &'static str {
+        match self.groups.groups().first() {
+            Some(first) if first.id() == group => "first",
+            _ => "second",
+        }
+    }
+
+    /// Shows `id` in the group other than the focused one, which is created
+    /// in the direction of `axis` if there is one group, and gives that group
+    /// the focus. Records `group.split`.
+    pub(crate) fn split_document(&mut self, axis: SplitAxis, id: DocumentId) {
+        if self.document_index(id).is_none() {
+            return;
+        }
+        let before = self.active_document_index();
+        self.groups.split_with(axis, id);
+        self.trace.record("group.split", axis.as_str());
+        self.document_activations += 1;
+        self.record_activation(before);
+    }
+
+    /// Closes `group`, moving its tabs to the other group. Records
+    /// `group.closed`. Returns whether a group closed.
+    pub(crate) fn close_group(&mut self, group: GroupId) -> bool {
+        let before = self.active_document_index();
+        let name = self.group_name(group);
+        if !self.groups.close_group(group) {
+            return false;
+        }
+        self.trace.record("group.closed", name);
+        self.record_activation(before);
+        true
+    }
+
+    /// Sets the first group's share of the document area, within the least
+    /// share of either group. Records `group.resized` when it changes.
+    pub(crate) fn set_split_share(&mut self, share: f32) {
+        if self.groups.set_share(share) {
+            self.record_split_share();
+        }
+    }
+
+    /// Makes the focused group larger or smaller by one step. Records
+    /// `group.resized` when the share changes. Returns whether it changed.
+    pub(crate) fn resize_focused_group(&mut self, grow: bool) -> bool {
+        let changed = self.groups.resize_focused(grow);
+        if changed {
+            self.record_split_share();
+        }
+        changed
+    }
+
+    fn record_split_share(&mut self) {
+        if let Some((_, share)) = self.groups.split() {
+            self.trace
+                .record("group.resized", format!("{:.0}%", share * 100.));
+        }
+    }
+
+    /// Divides the document area as a saved session left it. `tabs` and
+    /// `active` describe the first and the second group.
+    pub(crate) fn restore_split(
+        &mut self,
+        axis: SplitAxis,
+        share: f32,
+        tabs: [Vec<DocumentId>; 2],
+        active: [Option<DocumentId>; 2],
+        second_focused: bool,
+    ) {
+        self.groups
+            .restore_split(axis, share, tabs, active, second_focused);
+    }
+
+    /// Closes the tab of `id` in `group`. A document that the other group also
+    /// shows stays open there without a question; otherwise this closes the
+    /// document as [`Self::close_document`] does. Returns whether the tab
+    /// closed.
+    pub(crate) fn close_tab(&mut self, group: GroupId, id: DocumentId) -> bool {
+        if self.groups.shown_elsewhere(group, id) {
+            let before = self.active_document_index();
+            let name = self.group_name(group);
+            self.groups.remove_tab(group, id);
+            self.trace.record("document.view-closed", name);
+            self.record_activation(before);
+            return true;
+        }
+        match self.document_index(id) {
+            Some(index) => self.close_document(index),
+            None => false,
         }
     }
 
@@ -916,16 +1057,11 @@ impl Shell {
         }
         self.selections.remove(&document.id);
         self.cursors.remove(&document.id);
+        self.groups.remove_document(document.id);
         self.trace.record(
             "document.closed",
             format!("{}:{}", document.kind, document.resource),
         );
-        self.active_document = match self.active_document {
-            _ if self.documents.is_empty() => None,
-            Some(active) if active > index => Some(active - 1),
-            Some(active) => Some(active.min(self.documents.len() - 1)),
-            None => None,
-        };
     }
 
     /// Delivers a document event after consent to discard its current edits.
@@ -1123,8 +1259,8 @@ impl Shell {
         self.documents[index].opened_paths.insert(path);
     }
 
-    /// Adds `document` as the last tab without activating it, records
-    /// `document.opened`, and returns its index.
+    /// Adds `document` as the last tab of the focused group without
+    /// activating it, records `document.opened`, and returns its index.
     pub(crate) fn push_document(&mut self, mut document: Document) -> usize {
         self.next_document_id += 1;
         document.id = DocumentId(self.next_document_id);
@@ -1133,6 +1269,7 @@ impl Shell {
             "document.opened",
             format!("{}:{}", document.kind, document.resource),
         );
+        self.groups.add(document.id);
         self.documents.push(document);
         self.documents.len() - 1
     }
@@ -1337,8 +1474,12 @@ impl Shell {
     }
 
     /// Returns the docks to their state at the first launch: the default
-    /// layout, with the first tab of every dock in front.
+    /// layout, with the first tab of every dock in front, and one editor
+    /// group that holds the tabs of both.
     pub(crate) fn reset_layout(&mut self) {
+        if let Some(second) = self.groups.groups().get(1).map(|group| group.id()) {
+            self.close_group(second);
+        }
         self.set_layout(DockLayout::default());
         for location in ViewLocation::DOCKS {
             let first = self

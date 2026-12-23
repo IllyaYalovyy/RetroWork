@@ -40,7 +40,9 @@ fn text_offset(
 pub(super) fn affordance(
     editor: &Entity<EditorState>,
     frame: &SharedFrame,
+    prefix: &str,
 ) -> impl IntoElement + use<> {
+    let id = format!("{prefix}.definition-link");
     let editor = editor.clone();
     let frame = frame.clone();
     canvas(
@@ -70,7 +72,7 @@ pub(super) fn affordance(
                     bounds.size.width,
                     &style,
                 );
-                Probe::new("doc.definition-link", Role::Text, "Definition link").record(
+                Probe::new(&id, Role::Text, "Definition link").record(
                     &frame,
                     bounds,
                     window.content_mask().bounds,
@@ -90,10 +92,12 @@ pub(super) fn affordance(
 }
 
 impl Workbench {
-    /// Follows a pointer position without moving the caret that history will record.
+    /// Follows a pointer position in `input`, a view of document `id`,
+    /// without moving the caret that history will record.
     pub(super) fn follow_definition(
         &mut self,
         id: DocumentId,
+        input: &Entity<EditorState>,
         command: &CommandId,
         event: &MouseDownEvent,
         window: &mut Window,
@@ -110,10 +114,7 @@ impl Workbench {
         {
             return;
         }
-        let Some(editor) = self.source_editors.get(&id) else {
-            return;
-        };
-        let point = editor.input.update(cx, |editor, cx| {
+        let point = input.update(cx, |editor, cx| {
             let offset = text_offset(editor, event.position, window, cx)?;
             Some(text_point_at(editor.text(), offset))
         });

@@ -1536,3 +1536,35 @@ modules and a local dependency to exercise a cross-crate completion.
   is a choosing command like Right Pane, drawn by the existing submenu. The
   choice is kept through `SessionState`, not the settings file, because it
   is a view of the window rather than a setting people edit.
+
+## Editor groups
+
+- **The divider is the component library's.** Two groups are the panels of
+  gpui-component's horizontal or vertical resizable group, which draws the
+  divider, follows the drag and keeps each panel within its size range. The
+  workbench only reads the first panel's size after a drag and tells the
+  platform its share. The platform keeps the groups, their tabs, the focus
+  and the share, with no UI types, so commands, sessions and tests use them
+  without a window.
+- **One editor per view, one history.** gpui-base's `EditorState` keeps the
+  text, the undo history, the caret and the scrolling in one entity, and its
+  public API cannot share a history between two entities. Two entities
+  showing one file each keep their caret and scrolling, but would each undo
+  only their own typing. Vendoring the component to split its state would
+  mean keeping a fork. Instead the editor that holds the history and reports
+  to the editing session is in the group the user works in when that group
+  shows the document in front, and else in a group that does, because the
+  component shows a change only in an editor it draws. The other
+  group shows a read-only mirror, into which each batch of edits is copied as
+  one atomic replacement, so the mirror never adds undo steps. When the
+  editor with the history moves to the mirror's group, the two entities
+  trade groups, carets and scrolling; while the left button is held they stay, so a drag
+  selection is not broken. When a view closes, the editor with the history
+  takes the remaining view's caret and scrolling, so the history is never
+  handed over. Typing in either view therefore undoes as in a single view,
+  and each edit reaches the session once. The component applies a scroll
+  position only when it lays an editor out, so the workbench remembers one
+  it gave until the editor is drawn, and keeps the caret and scrolling of a
+  covered view that has no editor. The component's call that moves the caret
+  also takes the keyboard, so an editor outside the focused group only has
+  its selection set.

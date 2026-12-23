@@ -168,6 +168,7 @@ impl Workbench {
                 &title,
                 None,
                 active.as_ref() == Some(&id),
+                true,
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.activated(&element_id);

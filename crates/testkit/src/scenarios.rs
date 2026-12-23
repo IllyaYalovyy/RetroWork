@@ -22,6 +22,7 @@ mod debug;
 mod definition;
 mod dependencies;
 mod dependency_changes;
+mod editor_groups;
 mod everyday;
 mod follow;
 mod git;
@@ -53,6 +54,11 @@ pub use dependencies::{
 pub use dependency_changes::{
     CARGO_DEPENDENCY_CHANGES, DROPPED_DEPENDENCY_CONFIRM, confirm_dependency_change,
     prepare_dependency_change,
+};
+use editor_groups::editor_groups;
+pub use editor_groups::{
+    DROPPED_GROUP_TAB, EDITOR_GROUPS, MISAIMED_GROUP_TAB, arrange_groups, expect_arranged_groups,
+    prepare_groups, switch_group_tab,
 };
 use everyday::everyday_rust;
 pub use everyday::{
@@ -713,6 +719,12 @@ pub const SCENARIOS: &[Scenario] = &[
         proves: "Stop ends a running program from the toolbar, the menu and the keyboard",
         run: project_cancel,
         native_only: true,
+    },
+    Scenario {
+        name: EDITOR_GROUPS,
+        proves: "a tab's context menu, the View menu and their shortcuts split the editor area right and down; files open in the group with the focus from Files and Problems; a click or a shortcut moves the focus, and typing, Go to Line, Find, Files and diagnostics follow it; one unsaved file shown twice shares its text, save state and undo, while each view keeps its caret and scrolling, and the other view stays usable when one closes; the divider and Grow and Shrink Group resize the groups; Close Group, closing a group's last tab and Reset Layout leave one group with every document open",
+        run: editor_groups,
+        native_only: false,
     },
 ];
 

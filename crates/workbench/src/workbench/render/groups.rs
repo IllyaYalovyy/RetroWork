@@ -1,0 +1,353 @@
+//! The editor groups of the document area. Each group has its row of tabs and
+//! shows its front document; two groups are panels of the component library's
+//! resizable group, with a divider between them.
+
+use super::*;
+use gpui::component::{h_resizable, resizable_panel, v_resizable};
+use retrowork_platform::{DocumentId, EditorGroup, GroupId, SplitAxis, groups::MIN_SHARE};
+
+/// The prefix of the ids of the controls in the first and in the second group.
+pub(in crate::workbench) const GROUP_PREFIXES: [&str; 2] = ["doc", "doc2"];
+
+/// A document's tab in a group: the id of its element, its title and the
+/// folder that tells it apart from a tab of the same title.
+struct DocumentTab {
+    document: DocumentId,
+    element_id: String,
+    title: String,
+    folder: Option<String>,
+}
+
+/// One group's view of a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::workbench) struct DocumentView {
+    pub(in crate::workbench) group: GroupId,
+    pub(in crate::workbench) document: DocumentId,
+    /// The prefix of the ids of the view's controls.
+    pub(in crate::workbench) prefix: &'static str,
+}
+
+impl Workbench {
+    /// The prefix of the ids of the controls in the group that has the focus.
+    pub(in crate::workbench) fn focused_prefix(&self) -> &'static str {
+        let groups = self.platform.shell().editor_groups();
+        let focused = groups.focused().id();
+        let position = (groups.groups().iter()).position(|group| group.id() == focused);
+        GROUP_PREFIXES[position.unwrap_or(0)]
+    }
+
+    /// The document area: one editor group, or two side by side or one above
+    /// the other.
+    pub(super) fn render_center(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        self.settle_views(window, cx);
+        let groups = self.platform.shell().editor_groups().clone();
+        let split = groups.split();
+        let focused = groups.focused().id();
+        let panes: Vec<AnyElement> = (groups.groups().iter().zip(GROUP_PREFIXES))
+            .map(|(group, prefix)| {
+                self.render_group(group, prefix, group.id() == focused, window, cx)
+            })
+            .collect();
+        let content = match split {
+            Some((axis, share)) => vec![self.render_split(axis, share, panes, cx)],
+            None => panes,
+        };
+        let owner = cx.weak_entity();
+        let measured = self.center_size;
+        div()
+            .relative()
+            .size_full()
+            .children(content)
+            .child(self.watch_document_release(cx))
+            .on_prepaint(move |bounds, window, cx| {
+                if measured != Some(bounds.size) {
+                    window.defer(cx, move |_, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            if this.center_size != Some(bounds.size) {
+                                this.center_size = Some(bounds.size);
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            })
+    }
+
+    /// The tabs of `group` and its front document, with `prefix` on the ids
+    /// of its controls. The front tab of the `focused` group is emphasized.
+    fn render_group(
+        &mut self,
+        group: &EditorGroup,
+        prefix: &'static str,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shell = self.platform.shell();
+        let group_id = group.id();
+        let active = group.active();
+        let documents: Vec<_> = (group.tabs().iter())
+            .filter_map(|id| shell.document(*id))
+            .collect();
+        let folders = distinguishing_folders(
+            &(documents.iter())
+                .map(|document| (document.title.as_str(), document.backing_file()))
+                .collect::<Vec<_>>(),
+        );
+        let documents: Vec<DocumentTab> = (documents.into_iter().zip(folders))
+            .map(|(document, folder)| DocumentTab {
+                document: document.id,
+                element_id: format!("{prefix}.tab.{}:{}", document.kind, document.resource),
+                title: if document.provider.can_close().is_err() {
+                    format!("{} *", document.title)
+                } else {
+                    document.title.clone()
+                },
+                folder,
+            })
+            .collect();
+        let selected = (documents.iter())
+            .position(|tab| Some(tab.document) == active)
+            .map(|position| (position, documents[position].element_id.as_str()));
+        let strip = self.tab_strip(prefix, selected);
+        let tabs: Vec<_> = (documents.into_iter())
+            .map(|tab| {
+                let selected = Some(tab.document) == active;
+                self.document_tab(group_id, tab, selected, focused, cx)
+            })
+            .collect();
+        let tabs = strip.children(tabs);
+        let content = match active.and_then(|id| Some((id, self.platform.document_content(id)?))) {
+            Some((document, content)) => {
+                let view = DocumentView {
+                    group: group_id,
+                    document,
+                    prefix,
+                };
+                self.render_document(view, content, window, cx)
+            }
+            None => self.hint(prefix, &self.no_document_hint()),
+        };
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(surface())
+            .capture_any_mouse_down(
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.group_pressed(group_id, event.button, window, cx);
+                }),
+            )
+            .child(tabs)
+            .child(div().flex_1().min_h_0().child(content))
+            .child(
+                Probe::new(format!("{prefix}.group"), Role::Dock, "Editor group")
+                    .selected(focused)
+                    .element(&self.frame),
+            )
+            .into_any_element()
+    }
+
+    /// The tab of a document in `group`, with its close button. The front
+    /// tab of the group with the focus is `emphasized`.
+    fn document_tab(
+        &self,
+        group: GroupId,
+        tab: DocumentTab,
+        selected: bool,
+        emphasized: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let DocumentTab {
+            document,
+            element_id,
+            title,
+            folder,
+        } = tab;
+        let close_id = format!("{element_id}.close");
+        self.tab(element_id, &title, folder, selected, emphasized)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if this.shutdown.is_some() {
+                    return;
+                }
+                this.platform.activate_tab(group, document);
+                this.clicked_tab = Some(document);
+                this.after_change(window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.tab_right_clicked(group, document, event.position, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id(eid(close_id.clone()))
+                    .relative()
+                    .px_1()
+                    .rounded(px(2.))
+                    .text_color(text_muted())
+                    .hover(|style| style.bg(chrome_dark()).text_color(text()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        // Do not let the tab under the button activate.
+                        cx.stop_propagation();
+                        if this.shutdown.is_some() {
+                            return;
+                        }
+                        this.platform.close_tab(group, document);
+                        this.after_change(window, cx);
+                    }))
+                    .child("×")
+                    .child(
+                        Probe::new(close_id, Role::Button, format!("Close {title}"))
+                            .element(&self.frame),
+                    ),
+            )
+    }
+
+    /// The content of `view`, beside the comparison of its document when this
+    /// view is the one that shows it.
+    fn render_document(
+        &mut self,
+        view: DocumentView,
+        content: ViewContent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let comparison = (self.compared_group(view.document) == Some(view.group))
+            .then(|| self.platform.shell().comparison(view.document).cloned())
+            .flatten();
+        let content = match content {
+            ViewContent::Source(model) => self.render_source(view, model, window, cx),
+            content => self.render_content(
+                view.prefix.to_owned(),
+                ViewTarget::Document(view.document),
+                content,
+                window,
+                cx,
+            ),
+        };
+        match comparison {
+            Some(model) => self.render_comparison(model, content, window, cx),
+            None => content,
+        }
+    }
+
+    /// The group that shows the comparison of `document`: the focused group
+    /// when it shows the document in front, or else the group that does.
+    fn compared_group(&self, document: DocumentId) -> Option<GroupId> {
+        let groups = self.platform.shell().editor_groups();
+        let front = |group: &&EditorGroup| group.active() == Some(document);
+        (Some(groups.focused()).filter(front))
+            .or_else(|| groups.groups().iter().find(front))
+            .map(EditorGroup::id)
+    }
+
+    /// Gives `group` the focus when a button goes down in it. A held left
+    /// button keeps the editors where they are until it is released.
+    fn group_pressed(
+        &mut self,
+        group: GroupId,
+        button: MouseButton,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if button == MouseButton::Left {
+            self.document_pressed = true;
+        }
+        let focused = self.platform.shell().editor_groups().focused().id();
+        if focused != group && self.shutdown.is_none() && !self.dialog_open {
+            self.platform.focus_group(group);
+            self.after_change(window, cx);
+        }
+    }
+
+    /// Two groups along `axis`, the first taking `share` of the area, with
+    /// the divider between them.
+    fn render_split(
+        &mut self,
+        axis: SplitAxis,
+        share: f32,
+        panes: Vec<AnyElement>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let size = self.center_size.unwrap_or_default();
+        let extent = f32::from(match axis {
+            SplitAxis::Right => size.width,
+            SplitAxis::Down => size.height,
+        });
+        // A new share or size starts the panels afresh at that share.
+        let key = (u64::from(share.to_bits()) << 32)
+            | ((extent.round() as u64) << 1)
+            | u64::from(axis == SplitAxis::Down);
+        let owner = cx.weak_entity();
+        let mut panes = panes.into_iter();
+        let (Some(first), Some(second)) = (panes.next(), panes.next()) else {
+            return div().into_any_element();
+        };
+        let first = div()
+            .size_full()
+            .on_prepaint(move |bounds, window, cx| {
+                let resized = (owner.read_with(cx, |this, _| this.group_resized)).unwrap_or(false);
+                if resized {
+                    window.defer(cx, move |_, cx| {
+                        let _ = owner.update(cx, |this, _| this.group_laid_out(axis, bounds.size));
+                    });
+                }
+            })
+            .child(first);
+        let least = px(MIN_SHARE * extent);
+        let groups = match axis {
+            SplitAxis::Right => h_resizable(("doc-groups", key)),
+            SplitAxis::Down => v_resizable(("doc-groups", key)),
+        };
+        let owner = cx.weak_entity();
+        groups
+            .child(
+                resizable_panel()
+                    .size(px(share * extent))
+                    .size_range(least..px(extent) - least)
+                    .child(first),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(least..Pixels::MAX)
+                    .child(second),
+            )
+            .on_resize(move |_, _, cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    this.group_resized = true;
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    }
+
+    /// Tells the platform the first group's share of the area once the user
+    /// has let go of the divider and the first group of `size` is laid out.
+    fn group_laid_out(&mut self, axis: SplitAxis, size: gpui::Size<Pixels>) {
+        if !std::mem::take(&mut self.group_resized) {
+            return;
+        }
+        let (Some(area), Some((_, before))) = (
+            self.center_size,
+            self.platform.shell().editor_groups().split(),
+        ) else {
+            return;
+        };
+        let (first, whole) = match axis {
+            SplitAxis::Right => (size.width, area.width),
+            SplitAxis::Down => (size.height, area.height),
+        };
+        let share = first / whole;
+        if whole > px(0.) && (share - before).abs() * f32::from(whole) >= 0.5 {
+            self.activated("doc.divider");
+            self.platform.set_split_share(share);
+        }
+    }
+}

@@ -206,7 +206,19 @@ pub struct Workbench {
     shutdown: Option<Task<()>>,
     launch_wait: Option<Task<()>>,
     pub(crate) automation_enabled: bool,
+    /// The editor of each open source document that holds its undo history.
     source_editors: HashMap<retrowork_platform::DocumentId, sources::SourceEditor>,
+    /// The read-only second view of each source document that both editor
+    /// groups show.
+    mirrors: HashMap<retrowork_platform::DocumentId, sources::SourceEditor>,
+    /// Whether the left button went down in the document area and is still
+    /// held. The editors keep their groups until it is released.
+    document_pressed: bool,
+    /// Whether the user let go of the divider between the editor groups. The
+    /// first group's new size is read once it is laid out.
+    group_resized: bool,
+    /// Last laid-out size of the document area.
+    center_size: Option<gpui::Size<Pixels>>,
     /// The document whose tab was clicked. The editor of a source file takes
     /// the keyboard when it is next drawn.
     clicked_tab: Option<retrowork_platform::DocumentId>,
@@ -394,6 +406,10 @@ impl Workbench {
             launch_wait: None,
             automation_enabled: false,
             source_editors: HashMap::new(),
+            mirrors: HashMap::new(),
+            document_pressed: false,
+            group_resized: false,
+            center_size: None,
             clicked_tab: None,
             source_choices_scroll: None,
             comparison: None,
@@ -519,8 +535,9 @@ impl Workbench {
     }
 
     /// Ids of every control modules contributed to this window: menu items,
-    /// context menu items, toolbar buttons, dock tabs, dock dividers and
-    /// shortcuts (`key.<chord>`), including the keys that open context menus.
+    /// context menu items, toolbar buttons, dock tabs, dock dividers, the
+    /// divider between two editor groups and shortcuts (`key.<chord>`),
+    /// including the keys that open context menus.
     pub fn inventory(&self) -> Vec<String> {
         let contributions = self.platform.contributions();
         let mut controls = Vec::new();
@@ -546,6 +563,9 @@ impl Workbench {
                 .map(|item| format!("toolbar.{}", item.id)),
         );
         let shell = self.platform.shell();
+        if shell.editor_groups().split().is_some() {
+            controls.push("doc.divider".to_owned());
+        }
         for location in ViewLocation::DOCKS {
             let views = shell.docked_views(location);
             if !views.is_empty() {
@@ -745,8 +765,10 @@ impl Workbench {
                 self.focus.focus(window, cx);
             }
         }
+        let shell = self.platform.shell();
         self.source_editors
-            .retain(|id, _| self.platform.shell().document(*id).is_some());
+            .retain(|id, _| shell.document(*id).is_some());
+        self.mirrors.retain(|id, _| shell.document(*id).is_some());
         self.sync_filter_input(window, cx);
         let focus_request = self.platform.shell_mut().take_focus_request();
         if focus_request.is_some() {

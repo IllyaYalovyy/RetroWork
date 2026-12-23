@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use crate::{
     activation::ActivationContext,
     command::{Choice, CommandContext, CommandDefinition, CommandError},
-    contribution::ViewLocation,
+    contribution::{MenuContext, ViewLocation},
+    groups::{EditorGroup, SplitAxis},
     id::{CommandId, MenuId, ViewId},
     model::{TextModel, Tone, ViewContent, ViewProvider},
     module::{
@@ -56,6 +57,22 @@ pub const COMMAND_RIGHT_PANE: &str = "view.right-pane";
 pub const COMMAND_RESET_LAYOUT: &str = "view.reset-layout";
 /// Writes every module and its state to the Output (Help > List Modules).
 pub const COMMAND_LIST_MODULES: &str = "workbench.list-modules";
+/// Shows the active document also in a second editor group on the right
+/// (View > Split Right, Ctrl+Alt+Shift+V).
+pub const COMMAND_SPLIT_RIGHT: &str = "view.split-right";
+/// Shows the active document also in a second editor group below
+/// (View > Split Down, Ctrl+Alt+Shift+D).
+pub const COMMAND_SPLIT_DOWN: &str = "view.split-down";
+/// Gives the other editor group the focus (View > Focus Other Group,
+/// Ctrl+Alt+Shift+O).
+pub const COMMAND_FOCUS_OTHER_GROUP: &str = "view.focus-other-group";
+/// Makes the focused editor group larger (View > Grow Group).
+pub const COMMAND_GROW_GROUP: &str = "view.grow-group";
+/// Makes the focused editor group smaller (View > Shrink Group).
+pub const COMMAND_SHRINK_GROUP: &str = "view.shrink-group";
+/// Closes the focused editor group and moves its tabs to the other
+/// (View > Close Group, Ctrl+Alt+Shift+W).
+pub const COMMAND_CLOSE_GROUP: &str = "view.close-group";
 
 /// Whether the documents of the last session open again at start-up.
 pub const SETTING_RESTORE_DOCUMENTS: &str = "workbench.restore-documents";
@@ -183,12 +200,13 @@ impl Module for CoreModule {
                 CommandId::literal(COMMAND_CLOSE_DOCUMENT),
                 "Close Document",
                 |cx| {
-                    let index = cx
+                    let document = cx
                         .shell
-                        .active_document_index()
+                        .active_document()
                         .ok_or_else(|| CommandError::failed("No document to close"))?;
-                    let title = cx.shell.documents()[index].title.clone();
-                    if cx.shell.close_document(index) {
+                    let (id, title) = (document.id, document.title.clone());
+                    let group = cx.shell.editor_groups().focused().id();
+                    if cx.shell.close_tab(group, id) {
                         cx.shell.set_status(format!("Closed {title}"));
                     }
                     Ok(())
@@ -330,6 +348,8 @@ impl Module for CoreModule {
         )?;
         cx.key_binding("ctrl-0", CommandId::literal(COMMAND_RESET_LAYOUT), None)?;
 
+        register_group_commands(cx)?;
+
         cx.command(
             CommandId::literal(COMMAND_LIST_MODULES),
             "List Modules",
@@ -373,4 +393,187 @@ impl Module for CoreModule {
         )?;
         Ok(())
     }
+}
+
+/// Why the group commands that need two editor groups cannot run.
+const ONE_GROUP: &str = "There is one editor group";
+
+fn two_groups(shell: &Shell) -> Result<(), String> {
+    match shell.editor_groups().split() {
+        Some(_) => Ok(()),
+        None => Err(ONE_GROUP.into()),
+    }
+}
+
+/// Split Right, Split Down, Focus Other Group, Grow Group, Shrink Group and
+/// Close Group, in the View menu and the context menu of a document tab.
+fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    let view = || MenuId::literal(MENU_VIEW);
+    for (command, title, item, axis, chord, order) in [
+        (
+            COMMAND_SPLIT_RIGHT,
+            "Split Right",
+            "split-right",
+            SplitAxis::Right,
+            "ctrl-alt-shift-v",
+            130,
+        ),
+        (
+            COMMAND_SPLIT_DOWN,
+            "Split Down",
+            "split-down",
+            SplitAxis::Down,
+            "ctrl-alt-shift-d",
+            131,
+        ),
+    ] {
+        cx.register_command(
+            CommandDefinition::new(CommandId::literal(command), title, move |cx| {
+                let document = (cx.shell.active_document())
+                    .ok_or_else(|| CommandError::failed("No document to split"))?;
+                let (id, name) = (document.id, document.title.clone());
+                cx.shell.split_document(axis, id);
+                cx.shell.request_focus(FocusTarget::DocumentEditor);
+                let place = match axis {
+                    SplitAxis::Right => "on the right",
+                    SplitAxis::Down => "below",
+                };
+                cx.shell.set_status(format!("{name} is also shown {place}"));
+                Ok(())
+            })
+            .available_when(|shell, _, _| {
+                shell
+                    .active_document()
+                    .map(drop)
+                    .ok_or_else(|| "No document to split".to_owned())
+            }),
+        )?;
+        cx.menu_item(
+            view(),
+            item,
+            title,
+            CommandId::literal(command),
+            None,
+            order,
+        )?;
+        cx.context_menu_item(
+            MenuContext::Tab,
+            item,
+            title,
+            CommandId::literal(command),
+            None,
+            order,
+        )?;
+        cx.key_binding(chord, CommandId::literal(command), None)?;
+    }
+
+    cx.register_command(
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_FOCUS_OTHER_GROUP),
+            "Focus Other Group",
+            |cx| {
+                let groups = cx.shell.editor_groups();
+                let focused = groups.focused().id();
+                let other = (groups.groups().iter())
+                    .map(EditorGroup::id)
+                    .find(|group| *group != focused)
+                    .ok_or_else(|| CommandError::failed(ONE_GROUP))?;
+                cx.shell.focus_group(other);
+                cx.shell.request_focus(FocusTarget::DocumentEditor);
+                Ok(())
+            },
+        )
+        .available_when(|shell, _, _| two_groups(shell)),
+    )?;
+    cx.menu_item(
+        view(),
+        "focus-other-group",
+        "Focus Other Group",
+        CommandId::literal(COMMAND_FOCUS_OTHER_GROUP),
+        None,
+        132,
+    )?;
+    cx.key_binding(
+        "ctrl-alt-shift-o",
+        CommandId::literal(COMMAND_FOCUS_OTHER_GROUP),
+        None,
+    )?;
+
+    for (command, title, item, grow, order) in [
+        (COMMAND_GROW_GROUP, "Grow Group", "grow-group", true, 133),
+        (
+            COMMAND_SHRINK_GROUP,
+            "Shrink Group",
+            "shrink-group",
+            false,
+            134,
+        ),
+    ] {
+        cx.register_command(
+            CommandDefinition::new(CommandId::literal(command), title, move |cx| {
+                if !cx.shell.resize_focused_group(grow) {
+                    let limit = if grow { "largest" } else { "smallest" };
+                    cx.shell
+                        .set_status(format!("The editor group is at its {limit} size"));
+                }
+                Ok(())
+            })
+            .available_when(|shell, _, _| two_groups(shell)),
+        )?;
+        cx.menu_item(
+            view(),
+            item,
+            title,
+            CommandId::literal(command),
+            None,
+            order,
+        )?;
+    }
+
+    cx.register_command(
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_CLOSE_GROUP),
+            "Close Group",
+            |cx| {
+                let group = cx.shell.editor_groups().focused().id();
+                if !cx.shell.close_group(group) {
+                    return Err(CommandError::failed(ONE_GROUP));
+                }
+                cx.shell.request_focus(FocusTarget::DocumentEditor);
+                cx.shell
+                    .set_status("Closed the editor group; its documents stay open");
+                Ok(())
+            },
+        )
+        .available_when(|shell, _, _| two_groups(shell)),
+    )?;
+    cx.menu_item(
+        view(),
+        "close-group",
+        "Close Group",
+        CommandId::literal(COMMAND_CLOSE_GROUP),
+        None,
+        135,
+    )?;
+    cx.context_menu_item(
+        MenuContext::Tab,
+        "close-group",
+        "Close Group",
+        CommandId::literal(COMMAND_CLOSE_GROUP),
+        None,
+        135,
+    )?;
+    cx.key_binding(
+        "ctrl-alt-shift-w",
+        CommandId::literal(COMMAND_CLOSE_GROUP),
+        None,
+    )?;
+    cx.context_menu_item(
+        MenuContext::Tab,
+        "close-document",
+        "Close",
+        CommandId::literal(COMMAND_CLOSE_DOCUMENT),
+        None,
+        200,
+    )
 }

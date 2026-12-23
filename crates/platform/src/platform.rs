@@ -20,6 +20,7 @@ use crate::{
     contribution::{Contributions, ViewLocation},
     core::CoreModule,
     document_file::DocumentFile,
+    groups::GroupId,
     id::{CommandId, DocumentKind, ViewId},
     layout::DockLayout,
     model::{Tone, ViewContent, ViewEvent},
@@ -34,7 +35,10 @@ use crate::{
     services::Services,
     settings::{Setting, Settings},
     shell::{DETACHED_RESOURCE_PREFIX, Document, DocumentId, Shell, ShellRequest},
-    state::{LoadOutcome, PersistedDocument, PersistedState, STATE_SCHEMA_VERSION, StateStore},
+    state::{
+        LoadOutcome, PersistedDocument, PersistedSplit, PersistedState, STATE_SCHEMA_VERSION,
+        StateStore,
+    },
 };
 
 /// Most commands one user action may chain through `Shell::run_command`.
@@ -950,7 +954,49 @@ impl Platform {
         self.save_if_changed();
     }
 
-    /// Closes the open document at `index` and saves state.
+    /// Gives `group` the focus and brings `id` to its front, as a click on the
+    /// tab does, and saves state. Closed groups and documents have no effect.
+    pub fn activate_tab(&mut self, group: GroupId, id: DocumentId) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.activate_tab(group, id);
+        self.save_if_changed();
+    }
+
+    /// Gives `group` the focus, as a click in it does, and saves state.
+    pub fn focus_group(&mut self, group: GroupId) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.focus_group(group);
+        self.save_if_changed();
+    }
+
+    /// Closes the tab of `id` in `group`, as its close button does, and saves
+    /// state. The document stays open while the other group shows it;
+    /// otherwise unsaved edits are asked about first.
+    pub fn close_tab(&mut self, group: GroupId, id: DocumentId) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.close_tab(group, id);
+        self.save_if_changed();
+    }
+
+    /// Records the share of the document area that the first of two editor
+    /// groups takes, once the user has finished dragging the divider between
+    /// them, and saves state. The share keeps each group at least
+    /// [`crate::groups::MIN_SHARE`].
+    pub fn set_split_share(&mut self, share: f32) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.set_split_share(share);
+        self.save_if_changed();
+    }
+
+    /// Closes the open document `id`, wherever it is shown, and saves state.
     pub fn close_document(&mut self, id: DocumentId) {
         if self.shutting_down.get() {
             return;
@@ -1002,16 +1048,13 @@ impl Platform {
 
     /// The state that would be written by a save right now.
     pub fn persisted_state(&self) -> PersistedState {
-        let active = self.shell.active_document_index();
-        let mut active_document = None;
+        let mut positions = BTreeMap::new();
         let mut documents = Vec::new();
-        for (index, document) in self.shell.documents().iter().enumerate() {
+        for document in self.shell.documents() {
             if !document.provider.reopen_with_session() {
                 continue;
             }
-            if active == Some(index) {
-                active_document = Some(documents.len());
-            }
+            positions.insert(document.id, documents.len());
             documents.push(PersistedDocument {
                 kind: document.kind.to_string(),
                 resource: document.resource.clone(),
@@ -1019,10 +1062,29 @@ impl Platform {
                 state: document.provider.persisted_state(),
             });
         }
+        let saved = |id: Option<DocumentId>| id.and_then(|id| positions.get(&id).copied());
+        let groups = self.shell.editor_groups();
+        let split = groups.split().map(|(axis, share)| {
+            let [first, second] = [0, 1].map(|index| &groups.groups()[index]);
+            PersistedSplit {
+                axis,
+                share,
+                tabs: [first, second].map(|group| {
+                    group
+                        .tabs()
+                        .iter()
+                        .filter_map(|&id| saved(Some(id)))
+                        .collect()
+                }),
+                active: [first, second].map(|group| saved(group.active())),
+                second_focused: groups.focused().id() == second.id(),
+            }
+        });
         PersistedState {
             schema: STATE_SCHEMA_VERSION,
             documents,
-            active_document,
+            active_document: saved(groups.focused().active()),
+            split,
             active_views: (ViewLocation::DOCKS.into_iter())
                 .filter_map(|location| {
                     self.shell
@@ -1617,6 +1679,7 @@ impl Platform {
         };
 
         let mut active = None;
+        let mut reopened = Vec::new();
         let documents = if !reopen {
             self.shell
                 .trace_mut()
@@ -1650,12 +1713,14 @@ impl Platform {
                         opened.provider.restore_state(saved);
                     }
                     self.restoring.loading.push(opened.id);
+                    reopened.push(Some(opened.id));
                     if state.active_document == Some(position) {
                         active = Some(index);
                     }
                     self.restoring.restored += 1;
                 }
                 Err(error) => {
+                    reopened.push(None);
                     self.shell.requests.clear();
                     self.skip_document(&document.kind, &document.resource, &error.to_string());
                 }
@@ -1663,6 +1728,18 @@ impl Platform {
         }
         if let Some(index) = active {
             self.shell.activate_document(index);
+        }
+        if let Some(split) = &state.split {
+            let reopened = |position: &usize| reopened.get(*position).copied().flatten();
+            self.shell.restore_split(
+                split.axis,
+                split.share,
+                (split.tabs.each_ref()).map(|tabs| tabs.iter().filter_map(reopened).collect()),
+                split
+                    .active
+                    .map(|active| active.as_ref().and_then(reopened)),
+                split.second_focused,
+            );
         }
         self.shell.trace_mut().record(
             "state.restored",

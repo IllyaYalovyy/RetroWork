@@ -15,10 +15,12 @@ use retrowork_platform::{Choice, Severity, StatusAction, StatusLabel, StatusProg
 mod components;
 mod content;
 mod docks;
+mod groups;
 mod tables;
 mod toolbar;
 pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_table_keys};
 pub(super) use docks::ShownDocks;
+pub(super) use groups::DocumentView;
 
 /// Keeps the first occurrence of each choice id and gives duplicates numbered
 /// suffixes that cannot take a later choice's original id.
@@ -467,13 +469,15 @@ impl Workbench {
 
     /// A tab titled `title`. `detail`, such as the folder that tells two files
     /// of the same name apart, is shown after the title and is the value of its
-    /// semantic node.
+    /// semantic node. A `selected` tab that is not `emphasized` is in front of
+    /// a group that does not have the focus.
     fn tab(
         &self,
         element_id: String,
         title: &str,
         detail: Option<String>,
         selected: bool,
+        emphasized: bool,
     ) -> Stateful<Div> {
         div()
             .id(eid(element_id.clone()))
@@ -495,7 +499,7 @@ impl Workbench {
                             .left_0()
                             .right_0()
                             .h(px(2.))
-                            .bg(accent()),
+                            .bg(if emphasized { accent() } else { border() }),
                     )
                 } else {
                     this.bg(chrome_dark())
@@ -537,116 +541,6 @@ impl Workbench {
             .bg(chrome())
             .border_b_1()
             .border_color(border())
-    }
-
-    fn render_center(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let shell = self.platform.shell();
-        let active = shell.active_document().map(|document| document.id);
-        let folders = distinguishing_folders(
-            &(shell.documents().iter())
-                .map(|document| (document.title.as_str(), document.backing_file()))
-                .collect::<Vec<_>>(),
-        );
-        let documents: Vec<(
-            retrowork_platform::DocumentId,
-            String,
-            String,
-            Option<String>,
-        )> = (shell.documents().iter().zip(folders))
-            .map(|(document, folder)| {
-                (
-                    document.id,
-                    format!("doc.tab.{}:{}", document.kind, document.resource),
-                    if document.provider.can_close().is_err() {
-                        format!("{} *", document.title)
-                    } else {
-                        document.title.clone()
-                    },
-                    folder,
-                )
-            })
-            .collect();
-        let selected = (documents
-            .iter()
-            .position(|(index, ..)| Some(*index) == active))
-        .map(|position| (position, documents[position].1.as_str()));
-        let tabs = self
-            .tab_strip("doc", selected)
-            .children(
-                documents
-                    .into_iter()
-                    .map(|(index, element_id, title, folder)| {
-                        let close_id = format!("{element_id}.close");
-                        self.tab(element_id, &title, folder, active == Some(index))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                if this.shutdown.is_some() {
-                                    return;
-                                }
-                                this.platform.activate_document(index);
-                                this.clicked_tab = Some(index);
-                                this.after_change(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .id(eid(close_id.clone()))
-                                    .relative()
-                                    .px_1()
-                                    .rounded(px(2.))
-                                    .text_color(text_muted())
-                                    .hover(|style| style.bg(chrome_dark()).text_color(text()))
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            // Do not let the tab under the button activate.
-                                            cx.stop_propagation();
-                                            if this.shutdown.is_some() {
-                                                return;
-                                            }
-                                            this.platform.close_document(index);
-                                            this.after_change(window, cx);
-                                        },
-                                    ))
-                                    .child("×")
-                                    .child(
-                                        Probe::new(
-                                            close_id,
-                                            Role::Button,
-                                            format!("Close {title}"),
-                                        )
-                                        .element(&self.frame),
-                                    ),
-                            )
-                    }),
-            );
-        let content =
-            match active.and_then(|index| Some((index, self.platform.document_content(index)?))) {
-                Some((index, content)) => {
-                    let comparison = self.platform.shell().comparison(index).cloned();
-                    let content = self.render_content(
-                        "doc".to_owned(),
-                        ViewTarget::Document(index),
-                        content,
-                        window,
-                        cx,
-                    );
-                    if let Some(model) = comparison {
-                        self.render_comparison(model, content, window, cx)
-                    } else {
-                        content
-                    }
-                }
-                None => self.hint("doc", &self.no_document_hint()),
-            };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(surface())
-            .child(tabs)
-            .child(div().flex_1().min_h_0().child(content))
     }
 
     /// Names the left-dock views that can open the first document.

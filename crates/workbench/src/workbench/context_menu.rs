@@ -1,4 +1,5 @@
-//! Context menus of the editor, gutter, tree nodes and list rows.
+//! Context menus of the editor, gutter, document tabs, tree nodes and list
+//! rows.
 //!
 //! Modules contribute items to a [`MenuContext`]; the workbench shows them in
 //! the component library's popup menu. A right-click first selects the tree
@@ -16,10 +17,13 @@
 use super::*;
 use gpui::{
     DismissEvent, KeyBinding, Point, WeakEntity, anchored,
-    component::menu::{PopupMenu, PopupMenuItem},
+    component::{
+        input::EditorState,
+        menu::{PopupMenu, PopupMenuItem},
+    },
     deferred,
 };
-use retrowork_platform::{DocumentId, GutterClick, MenuContext, ModuleId, TextPoint};
+use retrowork_platform::{DocumentId, GroupId, GutterClick, MenuContext, ModuleId, TextPoint};
 
 /// Opens the context menu of what has the keyboard. `key` is the chord that
 /// was pressed, recorded as the operated shortcut.
@@ -119,6 +123,27 @@ impl Workbench {
         }
     }
 
+    /// Opens the menu of the tab of `document` in `group` at `position`, with
+    /// the tab in front of its group and the group focused.
+    pub(super) fn tab_right_clicked(
+        &mut self,
+        group: GroupId,
+        document: DocumentId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_open || self.path_prompt.is_some() || self.shutdown.is_some() {
+            return;
+        }
+        self.menu_target = None;
+        self.platform.activate_tab(group, document);
+        self.after_change(window, cx);
+        self.open_context_menu(MenuContext::Tab, position, None, window, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
     /// Remembers that the user pointed at an item of `context`, whose menu
     /// the menu key then opens, and takes the keyboard from the editor.
     /// Views without a context menu leave both as they were.
@@ -140,23 +165,30 @@ impl Workbench {
         }
     }
 
-    /// Opens the context menu of the editor at the pointer. The editor has
-    /// already moved its cursor to the clicked place, unless the click was
-    /// inside the selection, which it keeps with its cursor.
-    pub(super) fn editor_right_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the context menu of `input`, a view of `document`, at the
+    /// pointer. The editor has already moved its cursor to the clicked place,
+    /// unless the click was inside the selection, which it keeps with its
+    /// cursor.
+    pub(super) fn editor_right_clicked(
+        &mut self,
+        document: DocumentId,
+        input: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.dialog_open || self.path_prompt.is_some() {
             return;
         }
         self.menu_target = None;
-        let clicked = (self.platform.shell().active_document()).and_then(|document| {
-            let state = self.source_editors.get(&document.id)?.input.read(cx);
-            let offset = state.context_menu_offset()?;
-            let point = sources::text_point_at(state.text(), offset);
-            Some((document.id, point, !state.selected_range().is_empty()))
-        });
-        let Some((document, point, selected)) = clicked else {
+        let state = input.read(cx);
+        let Some(offset) = state.context_menu_offset() else {
             return;
         };
+        let point = sources::text_point_at(state.text(), offset);
+        let selected = !state.selected_range().is_empty();
+        // The group of the click took the focus first. Its view now shows the
+        // editor that commands read the selection from.
+        self.settle_views(window, cx);
         // Availability of Cut and Copy reads it before the next frame would.
         (self.platform.shell_mut()).set_text_selected(document, selected);
         let position = window.mouse_position();
@@ -177,8 +209,9 @@ impl Workbench {
             return;
         }
         let place = if self.editor_focused(window, cx) {
-            let position =
-                (self.drawn_position("doc.caret")).or_else(|| self.drawn_position("doc.source"));
+            let prefix = self.focused_prefix();
+            let position = (self.drawn_position(&format!("{prefix}.caret")))
+                .or_else(|| self.drawn_position(&format!("{prefix}.source")));
             position.map(|position| (MenuContext::Editor, position))
         } else {
             (self.menu_target.clone()).and_then(|context| {

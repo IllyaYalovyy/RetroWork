@@ -7,10 +7,12 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
     DocumentFactory, DocumentKind, Extension, MenuContext, MenuId, Module, ModuleId,
     ModuleManifest, ModuleState, OpenedDocument, Platform, RejectReason, SessionState, Shell,
-    StateStore, TextModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget,
+    SplitAxis, StateStore, TextModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    ViewTarget,
     core::{
-        COMMAND_CLEAR_OUTPUT, COMMAND_CLOSE_DOCUMENT, COMMAND_EXIT, COMMAND_LIST_MODULES,
-        MENU_TOOLS, VIEW_OUTPUT,
+        COMMAND_CLEAR_OUTPUT, COMMAND_CLOSE_DOCUMENT, COMMAND_CLOSE_GROUP, COMMAND_EXIT,
+        COMMAND_FOCUS_OTHER_GROUP, COMMAND_GROW_GROUP, COMMAND_LIST_MODULES, COMMAND_RESET_LAYOUT,
+        COMMAND_SHRINK_GROUP, COMMAND_SPLIT_DOWN, COMMAND_SPLIT_RIGHT, MENU_TOOLS, VIEW_OUTPUT,
     },
 };
 use semver::Version;
@@ -374,15 +376,20 @@ fn context_menu_items_are_grouped_by_context_and_checked_like_menu_items() {
     assert_eq!(ids(&MenuContext::Editor), ["open:owner"]);
     let list = MenuContext::ListRow(ViewId::literal("owner.tree"));
     assert_eq!(ids(&list), ["build:declared"]);
+    // The core module's tab items come last.
     assert_eq!(
         contributions.menu_contexts(),
-        [&MenuContext::Editor, &tree(), &list]
+        [&MenuContext::Editor, &tree(), &list, &MenuContext::Tab]
     );
     let names: Vec<String> = (contributions.menu_contexts().into_iter())
         .map(MenuContext::name)
         .collect();
-    assert_eq!(names, ["editor", "tree.owner.tree", "list.owner.tree"]);
+    assert_eq!(
+        names,
+        ["editor", "tree.owner.tree", "list.owner.tree", "tab"]
+    );
     assert_eq!(MenuContext::Editor.view(), None);
+    assert_eq!(MenuContext::Tab.view(), None);
     assert_eq!(list.view(), Some(&ViewId::literal("owner.tree")));
 }
 
@@ -825,6 +832,194 @@ fn session_is_restored_after_a_restart() {
         VIEW_OUTPUT,
         "an unknown saved view falls back to the default"
     );
+}
+
+/// The resources each editor group shows, in tab order, with a `*` after the
+/// tab in front and a `>` before the focused group.
+fn groups(platform: &Platform) -> Vec<String> {
+    let shell = platform.shell();
+    let groups = shell.editor_groups();
+    (groups.groups().iter())
+        .map(|group| {
+            let tabs: Vec<String> = (group.tabs().iter())
+                .map(|&id| {
+                    let resource = &shell.document(id).unwrap().resource;
+                    let front = if group.active() == Some(id) { "*" } else { "" };
+                    format!("{resource}{front}")
+                })
+                .collect();
+            let focus = if groups.focused().id() == group.id() {
+                ">"
+            } else {
+                ""
+            };
+            format!("{focus}{}", tabs.join(" "))
+        })
+        .collect()
+}
+
+/// The trace after `mark` without the commands that ran.
+fn group_events(platform: &Platform, mark: u64) -> Vec<String> {
+    (trace_kinds(platform, mark).into_iter())
+        .filter(|event| !event.starts_with("command.executed"))
+        .collect()
+}
+
+#[test]
+fn group_commands_split_the_documents_and_follow_the_focused_group() {
+    let mut platform = notes_platform(None);
+    let run = |platform: &mut Platform, name: &'static str| platform.execute(&command(name), None);
+    let reason = |platform: &Platform, name: &'static str| {
+        platform.command_disabled_reason(&command(name), None)
+    };
+    assert_eq!(
+        reason(&platform, COMMAND_SPLIT_RIGHT).as_deref(),
+        Some("No document to split")
+    );
+    for name in [
+        COMMAND_FOCUS_OTHER_GROUP,
+        COMMAND_GROW_GROUP,
+        COMMAND_SHRINK_GROUP,
+        COMMAND_CLOSE_GROUP,
+    ] {
+        assert_eq!(
+            reason(&platform, name).as_deref(),
+            Some("There is one editor group")
+        );
+    }
+    open(&mut platform, "a").unwrap();
+    open(&mut platform, "b").unwrap();
+    let mark = platform.shell().trace().last_seq();
+    run(&mut platform, COMMAND_SPLIT_RIGHT).unwrap();
+    assert_eq!(groups(&platform), ["a b*", ">b*"]);
+    assert_eq!(
+        platform.shell().editor_groups().split(),
+        Some((SplitAxis::Right, 0.5))
+    );
+    assert_eq!(platform.shell().status(), "B is also shown on the right");
+    assert_eq!(group_events(&platform, mark), ["group.split right"]);
+
+    // Closing one of two views keeps the document open in the other group.
+    let mark = platform.shell().trace().last_seq();
+    run(&mut platform, COMMAND_CLOSE_DOCUMENT).unwrap();
+    assert_eq!(groups(&platform), [">a b*"]);
+    assert_eq!(platform.shell().documents().len(), 2);
+    assert_eq!(
+        group_events(&platform, mark),
+        ["document.view-closed second"]
+    );
+
+    // Commands and newly opened documents follow the focused group.
+    run(&mut platform, COMMAND_SPLIT_DOWN).unwrap();
+    assert_eq!(
+        platform.shell().editor_groups().split(),
+        Some((SplitAxis::Down, 0.5))
+    );
+    let mark = platform.shell().trace().last_seq();
+    run(&mut platform, COMMAND_FOCUS_OTHER_GROUP).unwrap();
+    assert_eq!(platform.shell().active_document().unwrap().resource, "b");
+    assert_eq!(group_events(&platform, mark), ["group.focused first"]);
+    platform.activate_tab(
+        platform.shell().editor_groups().groups()[0].id(),
+        platform.shell().documents()[0].id,
+    );
+    open(&mut platform, "c").unwrap();
+    assert_eq!(groups(&platform), [">a b c*", "b*"]);
+    let second = platform.shell().editor_groups().groups()[1].id();
+    let mark = platform.shell().trace().last_seq();
+    platform.focus_group(second);
+    assert_eq!(platform.shell().active_document().unwrap().resource, "b");
+    assert_eq!(
+        group_events(&platform, mark),
+        ["group.focused second", "document.activated notes.note:b"]
+    );
+    open(&mut platform, "a").unwrap();
+    assert_eq!(
+        groups(&platform),
+        ["a b c*", ">b a*"],
+        "a second view of `a`"
+    );
+
+    // The focused group grows and shrinks within its least share.
+    run(&mut platform, COMMAND_GROW_GROUP).unwrap();
+    assert_eq!(
+        platform.shell().editor_groups().split(),
+        Some((SplitAxis::Down, 0.4))
+    );
+    for _ in 0..6 {
+        run(&mut platform, COMMAND_SHRINK_GROUP).unwrap();
+    }
+    assert_eq!(
+        platform.shell().status(),
+        "The editor group is at its smallest size"
+    );
+    platform.set_split_share(0.25);
+    assert_eq!(
+        platform.shell().editor_groups().split(),
+        Some((SplitAxis::Down, 0.25))
+    );
+
+    // Closing the focused group keeps its documents and what it had in front.
+    let mark = platform.shell().trace().last_seq();
+    run(&mut platform, COMMAND_CLOSE_GROUP).unwrap();
+    assert_eq!(groups(&platform), [">a* b c"]);
+    assert_eq!(group_events(&platform, mark), ["group.closed second"]);
+    assert_eq!(
+        platform.shell().status(),
+        "Closed the editor group; its documents stay open"
+    );
+
+    // Reset Layout returns to one group the same way, and closing the last
+    // view of a document closes the document.
+    run(&mut platform, COMMAND_SPLIT_RIGHT).unwrap();
+    run(&mut platform, COMMAND_RESET_LAYOUT).unwrap();
+    assert_eq!(groups(&platform), [">a* b c"]);
+    let first = platform.shell().editor_groups().groups()[0].id();
+    platform.close_tab(first, platform.shell().documents()[0].id);
+    assert_eq!(groups(&platform), [">b* c"]);
+    assert_eq!(platform.shell().documents().len(), 2);
+}
+
+#[test]
+fn a_split_is_restored_after_a_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.json");
+    {
+        let mut platform = notes_platform(Some(StateStore::new(&path)));
+        for resource in ["a", "b", "c"] {
+            open(&mut platform, resource).unwrap();
+        }
+        platform
+            .execute(&command(COMMAND_SPLIT_DOWN), None)
+            .unwrap();
+        let first = platform.shell().editor_groups().groups()[0].id();
+        platform.activate_tab(first, platform.shell().documents()[1].id);
+        platform.set_split_share(0.3);
+        assert_eq!(groups(&platform), [">a b* c", "c*"]);
+    }
+    let mut platform = notes_platform(Some(StateStore::new(&path)));
+    assert_eq!(groups(&platform), [">a b* c", "c*"]);
+    assert_eq!(
+        platform.shell().editor_groups().split(),
+        Some((SplitAxis::Down, 0.3))
+    );
+    assert_eq!(platform.shell().active_document().unwrap().resource, "b");
+
+    // A group whose documents cannot come back is not restored.
+    let second = platform.shell().editor_groups().groups()[1].id();
+    platform.focus_group(second);
+    platform
+        .persistence()
+        .unwrap()
+        .flush(Duration::from_secs(5))
+        .unwrap();
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["split"]["tabs"], json!([[0, 1, 2], [2]]));
+    saved["documents"][2]["resource"] = json!("missing");
+    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    drop(platform);
+    let platform = notes_platform(Some(StateStore::new(&path)));
+    assert_eq!(groups(&platform), [">a b*"]);
 }
 
 /// A module's session: a list of names. Restoring opens the first one as a

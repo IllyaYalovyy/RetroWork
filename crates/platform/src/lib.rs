@@ -12,7 +12,8 @@
 //! - **View models**: tree, table, text and property content with user events
 //!   ([`model`]).
 //! - **Shell state**: open documents, active views, status, output, event
-//!   trace ([`shell`]).
+//!   trace ([`shell`]), and the editor groups that show the documents
+//!   ([`groups`]).
 //! - **Persistence**: crash-safe state storage ([`state`]) and recovery of
 //!   unsaved document text after an interrupted session ([`recovery`]).
 //! - **Settings**: typed settings with defaults, read from a user and a
@@ -26,7 +27,7 @@
 //! |---|---|
 //! | An action | [`ActivationContext::command`] |
 //! | A menu, menu item, toolbar button, shortcut | [`ActivationContext::menu`], [`ActivationContext::menu_item`], [`ActivationContext::toolbar_item`], [`ActivationContext::key_binding`] |
-//! | An item in the context menu of the editor, a tree node or a list row | [`ActivationContext::context_menu_item`] with a [`MenuContext`] |
+//! | An item in the context menu of the editor, a document tab, a tree node or a list row | [`ActivationContext::context_menu_item`] with a [`MenuContext`] |
 //! | A docked panel | [`ActivationContext::view`] with a [`ViewProvider`] |
 //! | A document type for the centre area | [`ActivationContext::document_factory`] |
 //! | Following open documents as they change | [`ActivationContext::observe_documents`] |
@@ -50,6 +51,7 @@ pub mod document_file;
 pub mod document_session;
 pub mod external;
 pub mod framing;
+pub mod groups;
 mod gutter;
 pub mod id;
 pub mod layout;
@@ -86,6 +88,7 @@ pub use contribution::{
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,
     StatusProgress, ToolbarItem, ViewLocation, ViewSpec,
 };
+pub use groups::{EditorGroup, EditorGroups, GroupId, SplitAxis};
 pub use gutter::{
     GutterClick, GutterMark, MAX_GUTTER_MARKS, MAX_GUTTER_SNAPSHOT_MARKS, PlacedGutterMark,
 };

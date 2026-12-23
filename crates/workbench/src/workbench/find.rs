@@ -346,15 +346,20 @@ impl SearchBar {
 }
 
 impl Workbench {
+    /// The editor of document `id` that holds its history, and its bar.
+    fn search_bar(&mut self, id: DocumentId) -> Option<(Entity<EditorState>, &mut SearchBar)> {
+        let editor = self.source_editors.get_mut(&id)?;
+        Some((editor.input.clone(), editor.bar.as_mut()?))
+    }
+
     /// Shows the bar of the active source in `mode` and focuses its field.
     pub(super) fn open_bar(&mut self, mode: BarMode, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = (self.platform.shell().active_document()).map(|document| document.id) else {
             return;
         };
-        let Some(editor) = self.source_editors.get_mut(&id) else {
+        let Some((input, bar)) = self.search_bar(id) else {
             return;
         };
-        let (input, bar) = (editor.input.clone(), &mut editor.bar);
         if mode == BarMode::Replace && !bar.editable {
             return;
         }
@@ -379,11 +384,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self.source_editors.get_mut(&id) else {
+        let Some((input, bar)) = self.search_bar(id) else {
             return;
         };
-        editor.bar.mode = None;
-        editor.input.update(cx, |input, cx| {
+        bar.mode = None;
+        input.update(cx, |input, cx| {
             input.close_search(cx);
             input.focus(window, cx);
         });
@@ -397,25 +402,24 @@ impl Workbench {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut SearchBar),
     ) {
-        if let Some(editor) = self.source_editors.get_mut(&id) {
-            change(&mut editor.bar);
+        if let Some((_, bar)) = self.search_bar(id) {
+            change(bar);
             cx.notify();
         }
     }
 
     /// Finds the matches again after the query, an option or the text changed.
     pub(super) fn refresh_search(&mut self, id: DocumentId, reveal: bool, cx: &mut Context<Self>) {
-        let Some(editor) = self.source_editors.get_mut(&id) else {
+        let Some((input, bar)) = self.search_bar(id) else {
             return;
         };
-        if !matches!(editor.bar.mode, Some(BarMode::Find | BarMode::Replace)) {
+        if !matches!(bar.mode, Some(BarMode::Find | BarMode::Replace)) {
             return;
         }
-        let input = editor.input.clone();
-        editor.bar.refresh(&input, cx);
+        bar.refresh(&input, cx);
         if reveal {
-            editor.bar.message.clear();
-            editor.bar.show_current(&input, cx);
+            bar.message.clear();
+            bar.show_current(&input, cx);
         }
         cx.notify();
     }
@@ -437,49 +441,42 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self.source_editors.get_mut(&id) else {
+        let Some((input, bar)) = self.search_bar(id) else {
             return;
         };
-        let input = editor.input.clone();
-        editor.bar.message.clear();
-        editor.bar.step(forward, &input, cx);
+        bar.message.clear();
+        bar.step(forward, &input, cx);
         cx.notify();
     }
 
     fn replace_match(&mut self, id: DocumentId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.source_editors.get_mut(&id) else {
+        let Some((input, bar)) = self.search_bar(id) else {
             return;
         };
-        if editor.bar.editable {
-            let input = editor.input.clone();
-            editor
-                .bar
-                .replace_one(MAX_REPLACED_BYTES, &input, window, cx);
+        if bar.editable {
+            bar.replace_one(MAX_REPLACED_BYTES, &input, window, cx);
             cx.notify();
         }
     }
 
     fn replace_all_matches(&mut self, id: DocumentId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.source_editors.get_mut(&id) else {
+        let Some((input, bar)) = self.search_bar(id) else {
             return;
         };
-        if editor.bar.editable {
-            let input = editor.input.clone();
-            editor
-                .bar
-                .replace_every(MAX_REPLACED_BYTES, &input, window, cx);
+        if bar.editable {
+            bar.replace_every(MAX_REPLACED_BYTES, &input, window, cx);
             cx.notify();
         }
     }
 
     /// Moves the cursor to the place typed in the bar, or says why it cannot.
     fn go_to_line(&mut self, id: DocumentId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.source_editors.get_mut(&id) else {
+        let Some((input, bar)) = self.search_bar(id) else {
             return;
         };
-        let typed = editor.bar.line.read(cx).value().to_string();
+        let typed = bar.line.read(cx).value().to_string();
         let located = {
-            let text = editor.input.read(cx).text();
+            let text = input.read(cx).text();
             let lines = text.lines_len();
             locate(&typed, lines, |index| {
                 let line = text.slice_line(index).to_string();
@@ -495,9 +492,8 @@ impl Workbench {
         };
         match located {
             Ok(point) => {
-                editor.bar.mode = None;
-                editor.bar.message.clear();
-                let input = editor.input.clone();
+                bar.mode = None;
+                bar.message.clear();
                 // Sent before the cursor moves, so a history sees where it was.
                 self.view_event(
                     &ViewTarget::Document(id),
@@ -515,8 +511,8 @@ impl Workbench {
                 ));
             }
             Err(message) => {
-                editor.bar.message = message;
-                editor.bar.rejected = typed;
+                bar.message = message;
+                bar.rejected = typed;
             }
         }
         cx.notify();
@@ -560,6 +556,7 @@ impl Workbench {
     /// Draws the bar: fields, option toggles, buttons and what they found.
     pub(super) fn render_bar(
         frame: &SharedFrame,
+        prefix: &str,
         view: BarView,
         window: &Window,
         cx: &Context<Self>,
@@ -575,6 +572,7 @@ impl Workbench {
             replacement,
             line,
         } = view;
+        let name = |part: &str| format!("{prefix}.{part}");
         let field = |input: &Entity<InputState>, name: &str, label: &str| {
             let state = input.read(cx);
             div()
@@ -618,9 +616,9 @@ impl Workbench {
         let row = div().flex().flex_row().items_center().gap_2();
         let first = match mode {
             BarMode::GoToLine => row
-                .child(field(&line, "doc.goto.line", "Line"))
+                .child(field(&line, &name("goto.line"), "Line"))
                 .child(button(
-                    "doc.goto.go",
+                    &name("goto.go"),
                     "Go",
                     false,
                     false,
@@ -628,12 +626,12 @@ impl Workbench {
                         this.go_to_line(id, window, cx);
                     })),
                 ))
-                .child(text("doc.goto.message", "Go to Line message", &message))
-                .child(Self::close_button(frame, "doc.goto.close", id, cx)),
+                .child(text(&name("goto.message"), "Go to Line message", &message))
+                .child(Self::close_button(frame, &name("goto.close"), id, cx)),
             BarMode::Find | BarMode::Replace => row
-                .child(field(&query, "doc.find.query", "Find"))
+                .child(field(&query, &name("find.query"), "Find"))
                 .child(button(
-                    "doc.find.case",
+                    &name("find.case"),
                     "Aa",
                     options.case_sensitive,
                     false,
@@ -642,7 +640,7 @@ impl Workbench {
                     })),
                 ))
                 .child(button(
-                    "doc.find.word",
+                    &name("find.word"),
                     "W",
                     options.whole_word,
                     false,
@@ -651,7 +649,7 @@ impl Workbench {
                     })),
                 ))
                 .child(button(
-                    "doc.find.regex",
+                    &name("find.regex"),
                     ".*",
                     options.regex,
                     false,
@@ -660,7 +658,7 @@ impl Workbench {
                     })),
                 ))
                 .child(button(
-                    "doc.find.previous",
+                    &name("find.previous"),
                     "↑",
                     false,
                     !found,
@@ -669,7 +667,7 @@ impl Workbench {
                     })),
                 ))
                 .child(button(
-                    "doc.find.next",
+                    &name("find.next"),
                     "↓",
                     false,
                     !found,
@@ -677,9 +675,9 @@ impl Workbench {
                         this.step_search(id, true, window, cx)
                     })),
                 ))
-                .child(text("doc.find.count", "Matches", &count))
-                .child(text("doc.find.message", "Find message", &message))
-                .child(Self::close_button(frame, "doc.find.close", id, cx)),
+                .child(text(&name("find.count"), "Matches", &count))
+                .child(text(&name("find.message"), "Find message", &message))
+                .child(Self::close_button(frame, &name("find.close"), id, cx)),
         };
         let replace_row = (mode == BarMode::Replace && editable).then(|| {
             div()
@@ -687,9 +685,13 @@ impl Workbench {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(field(&replacement, "doc.find.replacement", "Replace with"))
+                .child(field(
+                    &replacement,
+                    &name("find.replacement"),
+                    "Replace with",
+                ))
                 .child(button(
-                    "doc.find.replace",
+                    &name("find.replace"),
                     "Replace",
                     false,
                     !found,
@@ -698,7 +700,7 @@ impl Workbench {
                     })),
                 ))
                 .child(button(
-                    "doc.find.replace-all",
+                    &name("find.replace-all"),
                     "Replace All",
                     false,
                     !found,
@@ -741,10 +743,9 @@ impl Workbench {
         id: DocumentId,
     ) -> impl Fn(&mut Workbench, &Escape, &mut Window, &mut Context<Workbench>) + 'static {
         move |this, _, window, cx| {
-            if this
-                .source_editors
-                .get(&id)
-                .is_some_and(|e| e.bar.mode.is_some())
+            if (this.source_editors.get(&id))
+                .and_then(|editor| editor.bar.as_ref())
+                .is_some_and(|bar| bar.mode.is_some())
             {
                 this.close_bar(id, window, cx);
             } else {

@@ -490,10 +490,65 @@ fn pass(name: &str, cx: &mut TestAppContext) {
         run(name, &mut driver).unwrap();
         return;
     }
+    if name == scenarios::EDITOR_GROUPS {
+        // rust-analyzer and Cargo run on their own threads.
+        cx.background_executor.allow_parking();
+        let folder = tempfile::tempdir().unwrap();
+        let mut driver = groups_window(cx, folder.path());
+        if let Err(error) = run(name, &mut driver) {
+            panic!("scenario `{name}` failed: {error}");
+        }
+        return;
+    }
     let packages = sample_packages();
     let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
     if let Err(error) = run(name, &mut driver) {
         panic!("scenario `{name}` failed: {error}");
+    }
+}
+
+/// A window of the application whose folder chooser offers the editor groups
+/// fixture, copied to `fixtures/groups` in `folder`, which also holds the
+/// state and settings.
+fn groups_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/groups");
+    copy_dir(&fixture, &folder.join("fixtures/groups"));
+    let platform = build_platform(&Options {
+        state_dir: Some(folder.join("state")),
+        settings: Some(folder.join("config/settings.toml")),
+        ..Options::default()
+    });
+    let mut driver = Headless::launch(cx, platform);
+    driver.files = Some(folder.to_owned());
+    driver
+}
+
+#[gpui::test]
+fn a_dropped_or_misaimed_click_on_a_tab_of_the_other_group_is_noticed(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut driver = groups_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+    scenarios::prepare_groups(&mut ui).unwrap();
+    let snapshot = ui
+        .wait_for("the tabs of the first group", |_| true)
+        .unwrap();
+    let tab = |path: &str| {
+        (snapshot.with_prefix("doc.tab.projects.source:").into_iter())
+            .find(|tab| tab.id.ends_with(path))
+            .unwrap()
+            .bounds
+    };
+    let (main, notes) = (tab("/groups/src/main.rs"), tab("/groups/src/notes.rs"));
+    // Into the title of the notes tab beside it, clear of its close button.
+    let dx = notes.x + 20. - main.center().0;
+    let expected = "groups/src/main.rs` selected = true";
+    for fault in [Fault::DropPointer, Fault::MisaimPointer { dx, dy: 0. }] {
+        let mut broken = Sabotage::new(&mut driver, fault, Duration::from_millis(300));
+        expect_failure(
+            scenarios::switch_group_tab(&mut Ui::new(&mut broken)),
+            expected,
+        );
     }
 }
 
@@ -691,6 +746,7 @@ scenario_tests! {
     contributed_controls_reach_their_commands => "contributed-controls-reach-their-commands",
     dock_layout_controls => "dock-layout-controls",
     side_panes => "side-panes",
+    editor_groups => "editor-groups",
 }
 
 #[gpui::test]
@@ -1283,6 +1339,7 @@ fn session_is_restored_into_the_window_after_a_restart(cx: &mut TestAppContext) 
         ui.expect_selected(scenarios::BOTTOM_STATISTICS, true)
             .unwrap();
         scenarios::arrange_docks(&mut ui).unwrap();
+        scenarios::arrange_groups(&mut ui).unwrap();
         let persistence = first.cx.read(|cx| {
             first
                 .workbench
@@ -1311,6 +1368,7 @@ fn session_is_restored_into_the_window_after_a_restart(cx: &mut TestAppContext) 
     ui.expect_text("status.message", "Restored 2 documents")
         .unwrap();
     scenarios::expect_arranged_docks(&mut ui).unwrap();
+    scenarios::expect_arranged_groups(&mut ui).unwrap();
     // The other document kept its own, empty filter.
     ui.click(TAB_API).unwrap();
     ui.expect_text("doc.filter", "").unwrap();

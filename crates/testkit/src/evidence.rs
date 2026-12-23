@@ -1056,6 +1056,22 @@ pub const SUBJECTS: &[Subject] = &[
         ],
         prefix: "toolbar",
     },
+    Subject {
+        scenario: crate::scenarios::EDITOR_GROUPS,
+        control: crate::scenarios::DROPPED_GROUP_TAB,
+        checkpoints: &[
+            "split-right",
+            "two-files",
+            "problem-in-focused-group",
+            "one-file-twice",
+            "one-view-closed",
+            "covered-tabs-keep-their-places",
+            "groups-resized",
+            "split-down",
+            "one-group-again",
+        ],
+        prefix: "editor-groups",
+    },
 ];
 
 /// Selects evidence from one scenario after the gate verifies it in full.
@@ -1073,7 +1089,7 @@ pub struct Review<'a> {
 /// export holds only what reviewers of that change inspect. Evidence of every
 /// other subject is still required but stays in the end-to-end directory.
 pub const UNDER_REVIEW: &[Review<'_>] = &[Review {
-    scenario: crate::scenarios::TOOLBAR_TARGETS,
+    scenario: crate::scenarios::EDITOR_GROUPS,
     checkpoints: &[],
     pickers: false,
 }];

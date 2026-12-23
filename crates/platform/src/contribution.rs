@@ -55,14 +55,19 @@ pub enum MenuContext {
     /// A row of the docked table view with this id. The front end selects
     /// the row before the menu opens.
     ListRow(ViewId),
+    /// The tab of an open document. The front end brings the tab to the front
+    /// of its editor group and gives that group the focus before the menu
+    /// opens, so the commands act on the tab's document.
+    Tab,
 }
 
 impl MenuContext {
-    /// The name used in automation ids: `editor`, `tree.<view>` or
-    /// `list.<view>`.
+    /// The name used in automation ids: `editor`, `gutter.<kind>`,
+    /// `tree.<view>`, `list.<view>` or `tab`.
     pub fn name(&self) -> String {
         match self {
             MenuContext::Editor => "editor".into(),
+            MenuContext::Tab => "tab".into(),
             MenuContext::Gutter(kind) => format!("gutter.{kind}"),
             MenuContext::TreeNode(view) => format!("tree.{view}"),
             MenuContext::ListRow(view) => format!("list.{view}"),
@@ -72,7 +77,7 @@ impl MenuContext {
     /// The docked view the context belongs to, if any.
     pub fn view(&self) -> Option<&ViewId> {
         match self {
-            MenuContext::Editor | MenuContext::Gutter(_) => None,
+            MenuContext::Editor | MenuContext::Gutter(_) | MenuContext::Tab => None,
             MenuContext::TreeNode(view) | MenuContext::ListRow(view) => Some(view),
         }
     }
