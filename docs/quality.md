@@ -15,7 +15,7 @@ its step with an installation hint.
 | API documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` | broken intra-doc links or other rustdoc warnings |
 | Tests | `cargo test --workspace` | any unit, contract, process-plugin, headless GPUI or source-rule test fails |
 | UI prerequisites | `scripts/check.sh`, `scripts/prereqs.sh ui` | Xvfb is missing or does not start, or no Vulkan driver |
-| Native E2E | `retrowork-e2e`, and `retrowork-e2e --only installed-application` when the install script, application crate or Cargo manifests changed | a scenario fails |
+| Native E2E | Four parallel `retrowork-e2e --shard INDEX/4` workers on separate Xvfb displays, then `retrowork-e2e --only installed-application` when the install script, application crate or Cargo manifests changed | a worker or scenario fails |
 | Line coverage | `scripts/test-coverage.sh` and `scripts/coverage.sh` | A gate control fails, cargo-llvm-cov is missing, or aggregate line coverage is below 90% in either measured scope |
 | Performance (manual, suspended) | `retrowork-perf` (release) | a metric is over budget, unmeasured or unbudgeted, or the slow-plugin control is not rejected |
 

@@ -36,13 +36,94 @@ else
     exec > >(tee target/check.log) 2>&1
 fi
 check_log_pid=$!
-xvfb_pid=
-trap 'check_status=$?; [[ -z $xvfb_pid ]] || kill "$xvfb_pid"; exec 1>&- 2>&-; wait "$check_log_pid"; exit "$check_status"' EXIT
+xvfb_pids=()
+xvfb_displays=()
+
+finish_check() {
+    local check_status=$1 pid
+    for pid in "${xvfb_pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" || true
+    done
+    exec 1>&- 2>&-
+    wait "$check_log_pid"
+    exit "$check_status"
+}
+trap 'finish_check "$?"' EXIT
 
 # Each heading says when its step started, so step durations can be read
 # from the log.
 step() {
     printf '\n==> %s (at %d s)\n' "$*" "$SECONDS"
+}
+
+start_xvfb() {
+    local xvfb_out xvfb_number
+    # Xvfb chooses a free display and prints its number once it accepts clients.
+    exec {xvfb_out}< <(exec Xvfb -displayfd 1 -screen 0 1280x860x24 -nolisten tcp 2>/dev/null {check_lock}>&-)
+    xvfb_pids+=("$!")
+    if ! read -r -t 30 xvfb_number <&"$xvfb_out"; then
+        echo "Xvfb did not start" >&2
+        return 1
+    fi
+    exec {xvfb_out}<&-
+    xvfb_displays+=(":$xvfb_number")
+    echo "UI tests use Xvfb display :$xvfb_number with software rendering."
+}
+
+build_native_runner() {
+    # Cargo reports the actual executable paths, including configured target directories.
+    cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-testkit \
+        --message-format=json-render-diagnostics | python3 -c '
+import json
+import sys
+from pathlib import Path
+
+required = {"retrowork", "retrowork-plugin-sample", "retrowork-e2e"}
+binaries = {}
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("reason") == "compiler-artifact" and message.get("executable"):
+        name = message["target"]["name"]
+        if name in required:
+            binaries[name] = Path(message["executable"])
+
+missing = required - binaries.keys()
+if missing:
+    sys.exit("Native build did not report: " + ", ".join(sorted(missing)))
+runner = binaries["retrowork-e2e"]
+for name, path in binaries.items():
+    if path != runner.with_name(name):
+        sys.exit(f"Native build did not place {name} beside {runner}")
+print(runner)
+'
+}
+
+native_workers() {
+    local runner=$1 directory="$PWD/target/e2e"
+    local count=${#xvfb_displays[@]} index pid status started shard
+    local -a pids=() statuses=()
+    rm -rf -- "$directory"
+    mkdir -p "$directory"
+    started=$(date +%s%3N)
+    for ((index = 0; index < count; index++)); do
+        shard="$((index + 1))/$count"
+        echo "Native worker $shard on display ${xvfb_displays[index]}:"
+        "$runner" --list --shard "$shard"
+        RETROWORK_E2E_DISPLAY="${xvfb_displays[index]}" "$runner" --input xtest --shard "$shard" \
+            --artifacts "$directory/worker-$((index + 1))" &
+        pids+=("$!")
+    done
+    # Wait for every worker, even if one fails, so its peers leave their reports.
+    for pid in "${pids[@]}"; do
+        status=0
+        wait "$pid" || status=$?
+        statuses+=("$status")
+    done
+    local merge_status=0
+    python3 scripts/merge-e2e.py "$runner" "$directory" "$started" "${statuses[@]}" || merge_status=$?
+    printf 'Native stage duration: %d s\n' "$((SECONDS - native_started))"
+    return "$merge_status"
 }
 
 focused_native() {
@@ -142,29 +223,24 @@ bash scripts/coverage.sh
 step "Headless GPUI UI tests"
 cargo test --locked -p retrowork-testkit --test headless
 
-if [[ -z ${RETROWORK_E2E_DISPLAY:-} ]]; then
-    step "Headless X server for UI tests"
-    if ! command -v Xvfb >/dev/null; then
-        echo "Xvfb is missing. Fedora: dnf install xorg-x11-server-Xvfb | Debian: apt install xvfb" >&2
-        exit 1
-    fi
-    # Xvfb picks a free display and prints its number once it accepts clients.
-    exec {xvfb_out}< <(exec Xvfb -displayfd 1 -screen 0 1280x860x24 -nolisten tcp 2>/dev/null {check_lock}>&-)
-    xvfb_pid=$!
-    if ! read -r -t 30 xvfb_number <&"$xvfb_out"; then
-        echo "Xvfb did not start" >&2
-        exit 1
-    fi
-    export RETROWORK_E2E_DISPLAY=":$xvfb_number"
-    echo "UI tests use Xvfb display $RETROWORK_E2E_DISPLAY with software rendering."
+step "Headless X servers for UI tests"
+if ! command -v Xvfb >/dev/null; then
+    echo "Xvfb is missing. Fedora: dnf install xorg-x11-server-Xvfb | Debian: apt install xvfb" >&2
+    exit 1
 fi
+for ((worker = 0; worker < 4; worker++)); do
+    start_xvfb
+done
+export RETROWORK_E2E_DISPLAY="${xvfb_displays[0]}"
 
 step "UI test prerequisites"
 bash scripts/prereqs.sh ui
 
 step "Native end-to-end tests: real executable, real window, XTEST input"
-cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-testkit
-cargo run --locked -p retrowork-testkit --bin retrowork-e2e -- --artifacts "$PWD/target/e2e"
+native_started=$SECONDS
+runner=$(build_native_runner)
+echo "Native runner: $runner"
+native_workers "$runner"
 
 step "Packaging: install the release build and run it, when the install script, application crate or Cargo manifests changed"
 if packaging_changed; then

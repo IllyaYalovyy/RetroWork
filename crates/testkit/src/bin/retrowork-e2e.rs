@@ -36,6 +36,8 @@ Options:
                              xtest:    X server events (operating-system input)
                              injected: events handed to the window in-process
   --only <SCENARIO>          Run one scenario, such as installed-application
+  --shard <INDEX/COUNT>      Run part of the native suite (1-based, e.g. 2/4)
+                             Use a separate display and artifacts directory per shard
   --artifacts <DIR>          Where evidence is written [default: target/e2e]
   --packages <DIR>           Packages the application loads [default: ./packages]
   --fixtures <DIR>           Projects each instance can open as fixtures/<name>
@@ -50,9 +52,30 @@ Environment:
 struct Args {
     input: InputBackend,
     only: Option<String>,
+    shard: Option<Shard>,
+    list: bool,
     artifacts: Option<PathBuf>,
     packages: PathBuf,
     fixtures: PathBuf,
+}
+
+struct Shard {
+    index: usize,
+    count: usize,
+}
+
+impl Shard {
+    fn parse(value: &str) -> Result<Self, String> {
+        let invalid =
+            || format!("invalid shard `{value}`; expected INDEX/COUNT with 1 <= INDEX <= COUNT");
+        let (index, count) = value.split_once('/').ok_or_else(invalid)?;
+        let index = index.parse::<usize>().map_err(|_| invalid())?;
+        let count = count.parse::<usize>().map_err(|_| invalid())?;
+        if index == 0 || index > count {
+            return Err(invalid());
+        }
+        Ok(Self { index, count })
+    }
 }
 
 #[derive(Serialize)]
@@ -93,6 +116,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.list {
+        for (name, proves) in selected_scenarios(&args) {
+            println!("{name:<44} {proves}");
+        }
+        return ExitCode::SUCCESS;
+    }
     match run(args) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
@@ -107,6 +136,8 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut args = Args {
         input: InputBackend::XTest,
         only: None,
+        shard: None,
+        list: false,
         artifacts: None,
         packages: PathBuf::from("packages"),
         fixtures: PathBuf::from("fixtures/projects"),
@@ -119,13 +150,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 print!("{USAGE}");
                 return Ok(None);
             }
-            "--list" => {
-                for scenario in SCENARIOS.iter().filter(|scenario| scenario.native) {
-                    println!("{:<44} {}", scenario.name, scenario.proves);
-                }
-                println!("{:<44} {}", SESSION, SESSION_PROVES);
-                return Ok(None);
-            }
+            "--list" => args.list = true,
             "--input" => {
                 args.input = match value("--input")?.as_str() {
                     "xtest" => InputBackend::XTest,
@@ -134,11 +159,15 @@ fn parse_args() -> Result<Option<Args>, String> {
                 }
             }
             "--only" => args.only = Some(value("--only")?),
+            "--shard" => args.shard = Some(Shard::parse(&value("--shard")?)?),
             "--artifacts" => args.artifacts = Some(value("--artifacts")?.into()),
             "--packages" => args.packages = value("--packages")?.into(),
             "--fixtures" => args.fixtures = value("--fixtures")?.into(),
             other => return Err(format!("unknown argument `{other}`")),
         }
+    }
+    if args.only.is_some() && args.shard.is_some() {
+        return Err("--only and --shard cannot be used together".into());
     }
     if let Some(only) = &args.only
         && !scenarios::find(only).is_some_and(|scenario| scenario.native)
@@ -146,7 +175,33 @@ fn parse_args() -> Result<Option<Args>, String> {
     {
         return Err(format!("no scenario `{only}`; see --list"));
     }
+    if selected_scenarios(&args).next().is_none() {
+        return Err("this shard has no scenarios; use fewer shards".into());
+    }
     Ok(Some(args))
+}
+
+/// Partitions the default suite in its existing order, including session restore.
+/// Packaging remains a separate run and appears in the unfiltered listing.
+fn selected_scenarios(args: &Args) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+    SCENARIOS
+        .iter()
+        .filter(|scenario| scenario.native)
+        .map(|scenario| (scenario.name, scenario.proves))
+        .chain([(SESSION, SESSION_PROVES)])
+        .filter(|(name, _)| {
+            args.only.as_deref().map_or(
+                *name != scenarios::INSTALLED_APP || (args.list && args.shard.is_none()),
+                |only| only == *name,
+            )
+        })
+        .enumerate()
+        .filter(|(position, _)| {
+            args.shard
+                .as_ref()
+                .is_none_or(|shard| position % shard.count == shard.index - 1)
+        })
+        .map(|(_, scenario)| scenario)
 }
 
 fn io<T>(result: std::io::Result<T>, what: &str) -> Outcome<T> {
@@ -223,26 +278,22 @@ fn run(args: Args) -> Outcome<bool> {
     println!("retrowork-e2e: renderer: {renderer}");
 
     let started = Instant::now();
-    // The installation is checked only when it is asked for by name.
-    let wanted = |name: &str| {
-        args.only
-            .as_deref()
-            .map_or(name != scenarios::INSTALLED_APP, |only| only == name)
-    };
+    let started_unix_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs());
     let mut reports = Vec::new();
-    for scenario in SCENARIOS
-        .iter()
-        .filter(|scenario| scenario.native && wanted(scenario.name))
-    {
-        let report = if scenario.name == scenarios::INSTALLED_APP {
+    for (name, _) in selected_scenarios(&args) {
+        if name == SESSION {
+            reports.push(run_session(&server, &setup, &artifacts));
+            continue;
+        }
+        let scenario = scenarios::find(name).expect("selected scenario is registered");
+        let report = if name == scenarios::INSTALLED_APP {
             packaging::run(&server, &setup, &artifacts, scenario)
         } else {
             run_shared(&server, &setup, &artifacts, scenario)
         };
         reports.push(report);
-    }
-    if wanted(SESSION) {
-        reports.push(run_session(&server, &setup, &artifacts));
     }
     if let Some(installation) = reports
         .iter_mut()
@@ -270,9 +321,7 @@ fn run(args: Args) -> Outcome<bool> {
         display: server.display.clone(),
         renderer,
         application: setup.demo.display().to_string(),
-        started_unix_seconds: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |now| now.as_secs()),
+        started_unix_seconds,
         duration_ms: started.elapsed().as_millis(),
         passed,
         scenarios: reports,

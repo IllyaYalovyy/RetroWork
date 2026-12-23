@@ -391,6 +391,10 @@ and column each time.
 
 - `report.json`: tier, input route, display, the GPU adapter the window
   reported, and every scenario with its outcome, duration and files;
+- after a full gate, `worker-1/` through `worker-4/` contain the separate
+  native runs. The merged report lists their displays, renderers, exit
+  statuses and durations, and per-scenario paths at the top level link to
+  the original evidence folders. Its duration measures elapsed wall time;
 - per scenario: numbered screenshots, each with its matching element snapshot
   and event trace (`*.snapshot.json`, `*.trace.json`), application logs and
   exit reports;
@@ -462,15 +466,22 @@ changed, `installed-application` alone.
 cargo test --workspace                               # all cargo tests, including headless GPUI
 cargo run -p retrowork-testkit --bin retrowork-e2e                                # native suite
 cargo run -p retrowork-testkit --bin retrowork-e2e -- --only debug-rust --artifacts target/e2e-debug
+cargo run -p retrowork-testkit --bin retrowork-e2e -- --list --shard 2/4
 cargo run -p retrowork-testkit --bin retrowork-e2e -- --list
 cargo test -p retrowork-testkit --test headless filter_by_keyboard
 ```
 
-The gate runs the native suite headless: `scripts/check.sh` starts Xvfb and
-passes its display in `RETROWORK_E2E_DISPLAY`, unless that variable is already
-set. The application then renders with Mesa's software Vulkan driver. Run
+The gate runs the native suite in four concurrent workers. `scripts/check.sh`
+starts a private Xvfb for each worker and passes its display in
+`RETROWORK_E2E_DISPLAY`. Each worker runs `--shard INDEX/COUNT`, with indices
+starting at one, and writes its own artifact directory. The gate waits for all
+workers, merges their reports and records the native stage duration in
+`target/check.log`. Packaging, when required, uses one of the displays after
+the workers finish. The application renders with Mesa's software Vulkan driver. Run
 directly, the native suite needs a Wayland session with Xwayland, or
 `RETROWORK_E2E_DISPLAY` naming an X display with XTEST, plus a Vulkan driver.
+To run shards directly, give each concurrent invocation its own `--artifacts`
+directory and separate display.
 Without them it exits with status 2 and says what is missing; the gate fails.
 Exit status 1 means a scenario failed.
 

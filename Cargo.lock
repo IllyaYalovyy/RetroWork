@@ -7980,7 +7980,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-cargo"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "cargo_metadata",
  "glob",
@@ -7997,7 +7997,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-demo"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "gpui-kit",
  "retrowork-cargo",
@@ -8018,7 +8018,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-editor"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "ec4rs",
  "notify",
@@ -8033,7 +8033,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-file-finder"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "grep-matcher",
  "grep-regex",
@@ -8051,7 +8051,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-language-server"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "ignore",
  "lsp-server",
@@ -8071,7 +8071,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-log-stats"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "retrowork-logs",
  "retrowork-platform",
@@ -8082,7 +8082,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-logs"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "retrowork-platform",
  "semver",
@@ -8092,7 +8092,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-ninja"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "retrowork-editor",
  "retrowork-platform",
@@ -8104,7 +8104,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-platform"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "crossbeam-channel",
  "dap",
@@ -8128,14 +8128,14 @@ dependencies = [
 
 [[package]]
 name = "retrowork-plugin-sample"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "retrowork-projects"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "chrono",
  "gix",
@@ -8156,7 +8156,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-rust"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "lsp-types",
  "ra_ap_hir",
@@ -8181,7 +8181,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-testkit"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "gpui-kit",
  "image",
@@ -8207,7 +8207,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-workbench"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "futures",
  "gpui-kit",

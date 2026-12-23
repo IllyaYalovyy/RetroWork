@@ -56,8 +56,8 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
   libxkbcommon-x11, wayland, freetype and fontconfig.
 - Git (tested with 2.56.1) for repository actions and tests.
 - A Vulkan driver. A GPU is not required: Mesa lavapipe renders in software.
-- For the gate's UI tests: Xvfb. `scripts/check.sh` starts it, so the tests
-  run headless. Run directly, UI and performance tests need a Wayland session
+- For the gate's UI tests: Xvfb. `scripts/check.sh` starts four private displays
+  for the parallel native workers. Run directly, UI and performance tests need a Wayland session
   with `Xwayland` installed (each run starts a private nested X server), or
   `RETROWORK_E2E_DISPLAY` pointing at an X display with XTEST.
 - For Test with Coverage and the development coverage gate, install
@@ -1010,7 +1010,7 @@ Before running E2E directly, build its application and sample executable with
 `cargo build -p retrowork-demo -p retrowork-plugin-sample`. For an exclusive-host
 performance run, build those same packages with `--release` first.
 
-Evidence is written to `target/check.log` (the whole gate run), `target/e2e/`
+Evidence is written to `target/check.log` (the whole gate run, including native stage duration), `target/e2e/`
 (screenshots, element snapshots, event traces, `report.json`),
 `target/perf/report.json` and `target/coverage/`. When `KTASK_ARTIFACT_DIR`
 is set, the gate also copies the native report, evidence for the scenarios
