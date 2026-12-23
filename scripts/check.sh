@@ -91,6 +91,12 @@ packaging_changed() {
         END { exit !changed }' <<<"$diff"
 }
 
+step "Free disk space and stale build output (at least 100 GiB free after pruning)"
+bash scripts/prune-target.sh
+if [ "$mode" = full ]; then
+    bash scripts/prune-target.sh --arm
+fi
+
 step "Build prerequisites"
 bash scripts/prereqs.sh build
 
@@ -173,4 +179,5 @@ cargo run --locked -q -p retrowork-testkit --bin retrowork-evidence -- \
     ${KTASK_ARTIFACT_DIR:+--into "$KTASK_ARTIFACT_DIR"}
 
 printf '\nPerformance tests disabled until exclusive host access is available.\n'
+bash scripts/prune-target.sh --sweep
 printf 'check: passed in %d s. Evidence: target/e2e/report.json, target/coverage/summary.txt\n' "$SECONDS"

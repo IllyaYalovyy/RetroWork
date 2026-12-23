@@ -8,6 +8,7 @@ its step with an installation hint.
 
 | Step | Command | Fails when |
 |---|---|---|
+| Disk space | `scripts/prune-target.sh` | fewer than 100 GiB are free after stale build output is removed |
 | Build prerequisites | `scripts/prereqs.sh build` | a compiler, Ninja, `pkg-config` module, rustfmt or Clippy is missing |
 | Formatting | `cargo fmt --all -- --check` | any file is not formatted |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | any warning |
@@ -26,6 +27,32 @@ Full and fast runs share `target/`, so each takes the lock `target/check.lock`
 before writing anything there. A second run in the same checkout waits up to 10
 seconds, then fails. The lock is released when the run and every process it
 started have exited.
+
+## Size of `target/`
+
+Cargo never removes build output of old configurations, and every version
+bump adds new ones, so `target/` once grew to 1.1 TB. `scripts/prune-target.sh`
+keeps it bounded in three ways:
+
+- The first step of the gate deletes Cargo unit folders, incremental caches
+  and artifact runs (end-to-end evidence, performance reports, fixture builds)
+  that were not used for two days, and fails with a message when fewer than
+  100 GiB are free on the disk.
+- A full gate then marks the start of its run. The disk is mounted with
+  `relatime`, which records a read only when the access time is not later than
+  the change time, so the script first resets each unit's fingerprint access
+  time to its own value to make the next read visible.
+- At the end of a passing full gate, when `target/` is above **100 GiB**, the
+  script deletes the units the run did not read, then the least recently
+  written incremental caches until `target/` is below the limit. Units the gate
+  used are never deleted, so the next gate does not recompile them; a deleted
+  incremental cache only slows the next compile of that crate. Fast runs and
+  failed gates never sweep, because they do not use every configuration.
+
+After a passing full gate `target/` holds at most 100 GiB (more only if the
+units of one gate alone are larger). The gate prints the retained size in its
+last lines (`target/ retains ...`). The last full gate before this limit
+retained 111 GiB.
 
 ## Code rules checked by tests
 
