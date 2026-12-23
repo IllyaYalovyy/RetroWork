@@ -25,7 +25,7 @@ exclude = ["fixtures", "vendor/ra_ap_hir_def"]
 ra_ap_hir_def = { path = "vendor/ra_ap_hir_def" }
 
 [workspace.package]
-version = "0.8.4"
+version = "0.8.5"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -81,7 +81,6 @@ similar = "2.7.0"
 # Digests that recognize the saved text recovered edits were based on.
 sha2 = "0.10.9"
 # Rust parser for the source-rule tests.
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
 tempfile = "3.27"
 thiserror = "2.0.12"
 toml = "0.8.23"
@@ -93,6 +92,7 @@ x11rb = { version = "0.13.2", features = ["xtest"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+missing_docs = "warn"
 unused_must_use = "deny"
 
 [workspace.lints.clippy]

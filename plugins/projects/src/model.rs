@@ -25,9 +25,11 @@ use retrowork_platform::{
 pub struct Project {
     /// Id of the provider that discovered it, e.g. `cargo`.
     pub provider: String,
+    /// Display name of the project.
     pub name: String,
     /// Directory paths in diagnostics are relative to.
     pub root: PathBuf,
+    /// Buildable parts of the project.
     pub units: Vec<Unit>,
     /// Extra workspace information when the provider reports package dependencies.
     pub workspace: Option<WorkspaceDetails>,
@@ -117,9 +119,13 @@ impl Project {
 pub struct Unit {
     /// Stable within the project; what the provider uses to select the unit.
     pub id: String,
+    /// Name of the unit, as its build tool spells it.
     pub name: String,
+    /// Version when the build tool declares one.
     pub version: Option<String>,
+    /// Path of the unit's build manifest.
     pub manifest: PathBuf,
+    /// Targets the unit produces.
     pub targets: Vec<Target>,
     /// The features the unit declares, sorted, including `default` when it
     /// declares one; actions may enable them.
@@ -131,7 +137,9 @@ pub struct Unit {
 pub struct Target {
     /// Provider-owned identity, independent of the displayed name or kind label.
     pub id: String,
+    /// Name of the target, as its build tool spells it.
     pub name: String,
+    /// What kind of artifact it is.
     pub kind: TargetKind,
     /// The main source file, opened when the target is activated.
     pub source: Option<PathBuf>,
@@ -147,11 +155,17 @@ impl Target {
 /// What kind of artifact a target is.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TargetKind {
+    /// A library other targets link against.
     Library,
+    /// A program that can be run.
     Binary,
+    /// Tests built into a harness.
     Test,
+    /// A runnable example.
     Example,
+    /// A benchmark.
     Benchmark,
+    /// A script that runs before the unit builds.
     BuildScript,
     /// A kind the provider knows but the workbench has no name for.
     Other(String),
@@ -207,7 +221,9 @@ impl ActionId {
 /// A provider-declared action shown through the shared project command infrastructure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionDefinition {
+    /// Id passed to the provider; also the command suffix.
     pub id: &'static str,
+    /// Name shown in menus and buttons.
     pub title: &'static str,
 }
 
@@ -235,13 +251,20 @@ pub enum Scope {
     /// One unit, by id.
     Unit(String),
     /// One target of a unit.
-    Target { unit: String, target: String },
+    Target {
+        /// Id of the unit that owns the target.
+        unit: String,
+        /// Id of the target within the unit.
+        target: String,
+    },
 }
 
 /// What a planned action runs with besides the project.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
+    /// The action being planned.
     pub action: &'a ActionId,
+    /// The part of the project it applies to.
     pub scope: &'a Scope,
     /// Program arguments for Run, test harness arguments for Test.
     pub arguments: &'a [String],
@@ -262,16 +285,22 @@ pub use retrowork_platform::{
 /// A place in a source file; line and column count from 1.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Location {
+    /// File the place is in.
     pub file: PathBuf,
+    /// 1-based line.
     pub line: usize,
+    /// 1-based column.
     pub column: usize,
 }
 
 /// A problem a tool reported.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Diagnostic {
+    /// How serious the problem is.
     pub severity: Severity,
+    /// Short text of the problem.
     pub message: String,
+    /// Where it is; `None` when the tool named no place.
     pub location: Option<Location>,
     /// The rest of the tool's report, shown in Problem Details.
     pub details: Arc<DiagnosticDetails>,
@@ -281,7 +310,12 @@ pub struct Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Interpretation {
     /// Text to show in the build output.
-    Line { text: String, tone: Tone },
+    Line {
+        /// The line as shown.
+        text: String,
+        /// How the line is colored.
+        tone: Tone,
+    },
     /// A problem to list in the Problems view.
     Diagnostic(Diagnostic),
     /// A step of a test run, listed in the Test Results view.
@@ -291,16 +325,22 @@ pub enum Interpretation {
 /// How one test ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TestOutcome {
+    /// The test succeeded.
     Passed,
+    /// The test failed.
     Failed,
+    /// The test was skipped.
     Ignored,
 }
 
 /// Result counts of one test suite.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TestCounts {
+    /// Tests that passed.
     pub passed: usize,
+    /// Tests that failed.
     pub failed: usize,
+    /// Tests that were ignored.
     pub ignored: usize,
 }
 
@@ -314,21 +354,31 @@ pub enum TestEvent {
     /// A suite, such as one test executable, starts. `scope` runs only this
     /// suite, when the provider can name one.
     Suite {
+        /// Name of the suite as the tool reports it.
         name: String,
+        /// What a run of only this suite would target.
         scope: Option<Scope>,
         /// Executable named by the suite header, when one exists.
         executable: Option<PathBuf>,
     },
     /// A build record identifying the target that produced a test harness.
-    Executable { path: PathBuf, scope: Scope },
+    Executable {
+        /// Path of the built harness.
+        path: PathBuf,
+        /// The target that produced it.
+        scope: Scope,
+    },
     /// The suite announced how many tests it runs.
     Planned(usize),
     /// A test started; its result follows later.
     Started(String),
     /// A test finished. Some tools name the test's place with its result.
     Finished {
+        /// Name of the test.
         name: String,
+        /// How it ended.
         outcome: TestOutcome,
+        /// The test's place, when the tool names it.
         location: Option<Location>,
     },
     /// Captured output of the named test follows.
@@ -336,7 +386,12 @@ pub enum TestEvent {
     /// The captured output section ended.
     OutputEnd,
     /// A panic header names the emitting thread and source location.
-    Panicked { test: String, location: Location },
+    Panicked {
+        /// Name of the test that panicked.
+        test: String,
+        /// Where the panic happened.
+        location: Location,
+    },
     /// The counts the suite reported itself, which the listed results must match.
     Summary(TestCounts),
 }
@@ -355,7 +410,9 @@ pub enum SourceRunnable {
 /// The declaration and Cargo feature requirements of one source test.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceTest {
+    /// Where the test is declared.
     pub declaration: Location,
+    /// Cargo features the test needs to build.
     pub features: Vec<String>,
 }
 

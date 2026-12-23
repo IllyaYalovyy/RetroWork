@@ -58,13 +58,21 @@ pub fn observe_delivery(
 /// Search options captured when the user submits the form.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchOptions {
+    /// The text or pattern to find.
     pub query: String,
+    /// Glob patterns that restrict the files searched; empty searches all.
     pub include: String,
+    /// Glob patterns of files to skip.
     pub exclude: String,
+    /// Whether `query` is a regular expression.
     pub regex: bool,
+    /// Whether letter case must match.
     pub case_sensitive: bool,
+    /// Whether a match must be a whole word.
     pub whole_word: bool,
+    /// Whether to search every open project rather than the selected one.
     pub all_projects: bool,
+    /// Whether generated files are searched too.
     pub include_generated: bool,
 }
 
@@ -75,7 +83,9 @@ pub struct SearchResults {
     pub focus: u64,
     /// Identifies the displayed result set.
     pub generation: u64,
+    /// Files with matches, in display order.
     pub files: Rc<Vec<Arc<FileHits>>>,
+    /// One line describing the outcome, such as the match count.
     pub summary: String,
     /// Whether to show the replacement form.
     pub replacing: bool,
@@ -94,21 +104,36 @@ impl NativeModel for SearchResults {
 /// Actions from the Search Results controls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchEvent {
+    /// Search with these options.
     Start(SearchOptions),
+    /// Search and show what replacing matches with the text would change.
     Preview(SearchOptions, String),
+    /// The query or replacement field changed.
     InputsChanged,
+    /// Stop the running search.
     Stop,
+    /// Include or exclude a file or one match in the replacement.
     Include {
+        /// The result set the choice refers to; stale choices are ignored.
         generation: u64,
+        /// The file the choice applies to.
         path: PathBuf,
+        /// Index of the match in the file; `None` means the whole file.
         hit: Option<usize>,
+        /// Whether the target is replaced.
         include: bool,
     },
+    /// Carry out the previewed replacement of the given result set.
     Apply(u64),
+    /// Discard the preview of the given result set.
     Cancel(u64),
+    /// Open a match in the editor.
     Open {
+        /// The result set the match belongs to.
         generation: u64,
+        /// The file to open.
         path: PathBuf,
+        /// Where the match starts.
         point: TextPoint,
     },
 }

@@ -40,7 +40,9 @@ pub struct GutterMark {
 /// A visible mark and the plugin that supplied it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacedGutterMark {
+    /// The plugin that placed the mark.
     pub owner: ModuleId,
+    /// The mark and its description.
     pub mark: GutterMark,
     /// The visual emphasis selected by the owning plugin.
     pub tone: Tone,

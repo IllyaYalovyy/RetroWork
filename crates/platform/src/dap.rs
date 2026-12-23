@@ -23,7 +23,9 @@ pub use ::dap::{base_message::Sendable, events, requests, responses, types};
 /// A message from the adapter or the reason its connection closed.
 #[derive(Debug)]
 pub enum Update {
+    /// A protocol message sent by the adapter.
     Message(Box<Sendable>),
+    /// The connection ended; the text says why.
     Closed(String),
 }
 

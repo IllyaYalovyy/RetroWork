@@ -35,12 +35,15 @@ pub const STATE_SCHEMA_VERSION: u32 = 1;
 /// An open document as saved: what opens it again, and its own state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedDocument {
+    /// The kind of resource, which selects the plugin that opens it.
     pub kind: String,
+    /// What the plugin opens, such as a path.
     pub resource: String,
     /// Candidate aliases remembered for the canonical resource.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The document's own saved state; `None` when it has none.
     pub state: Option<Value>,
 }
 
@@ -48,6 +51,7 @@ pub struct PersistedDocument {
 /// [`PersistedState::documents`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedSplit {
+    /// Which way the groups are arranged.
     pub axis: crate::SplitAxis,
     /// The share of the document area that the first group takes.
     pub share: f32,
@@ -55,14 +59,17 @@ pub struct PersistedSplit {
     pub tabs: [Vec<usize>; 2],
     /// The front tab of the first and the second group.
     pub active: [Option<usize>; 2],
+    /// Whether the second group has the keyboard focus.
     pub second_focused: bool,
 }
 
 /// Everything restored at the next start.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PersistedState {
+    /// The schema version the file was written with.
     pub schema: u32,
     #[serde(default)]
+    /// The open documents, in tab order.
     pub documents: Vec<PersistedDocument>,
     /// The front tab of the focused editor group.
     #[serde(default)]
@@ -99,15 +106,19 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<V
 pub enum LoadOutcome<T = PersistedState> {
     /// No state file exists yet.
     Fresh,
+    /// The saved state was read.
     Loaded(T),
     /// The file was unreadable as state; it now lives at `moved_to`.
     Quarantined {
+        /// Where the unreadable file was moved to.
         moved_to: PathBuf,
+        /// What was wrong with it.
         reason: String,
     },
     /// The file belongs to a newer version and was left untouched. Saving is
     /// disabled for this store.
     NewerSchema {
+        /// The version the file was written with.
         found: u32,
     },
 }

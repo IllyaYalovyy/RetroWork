@@ -32,7 +32,6 @@ retrowork-language-server = { workspace = true }
 retrowork-log-stats = { workspace = true }
 retrowork-rust = { workspace = true }
 semver = { workspace = true }
-syn = { workspace = true }
 
 [lints]
 workspace = true

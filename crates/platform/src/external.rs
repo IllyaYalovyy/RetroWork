@@ -103,27 +103,45 @@ pub const READ_BUFFER_MESSAGES: usize = 8;
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Effect {
     /// Append lines to the Output view.
-    Output { lines: Vec<String> },
+    Output {
+        /// The lines to append, without line endings.
+        lines: Vec<String>,
+    },
     /// Set the status bar text.
-    Status { text: String },
+    Status {
+        /// The new status text.
+        text: String,
+    },
 }
 
 /// Why a request to a process plugin produced no effects.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PluginError {
     #[error("could not start `{program}`: {message}")]
-    Spawn { program: String, message: String },
+    /// The program could not be started.
+    Spawn {
+        /// The program that was to be started.
+        program: String,
+        /// Why starting it failed.
+        message: String,
+    },
     #[error("too many requests are waiting for this plugin; try again when it has caught up")]
+    /// The plugin has too many unanswered requests.
     Busy,
     #[error("no reply within {0:?}; the plugin process was stopped")]
+    /// The plugin did not answer in time; holds the time waited.
     Timeout(Duration),
     #[error("the plugin process exited unexpectedly")]
+    /// The plugin process ended before it answered.
     Exited,
     #[error("protocol violation: {0}; the plugin process was stopped")]
+    /// The plugin sent a message the protocol does not allow; the text says which.
     Protocol(String),
     #[error("the plugin was shut down")]
+    /// The plugin was stopped by the host before it answered.
     ShutDown,
     #[error("{0}")]
+    /// The plugin reported its own failure; the text is shown to the user.
     Reported(String),
 }
 

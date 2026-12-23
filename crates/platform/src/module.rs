@@ -50,7 +50,9 @@ impl fmt::Display for ModuleKind {
 /// A module this one needs, and which of its versions are acceptable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dependency {
+    /// The module needed.
     pub id: ModuleId,
+    /// Versions of it that are acceptable.
     pub version: VersionReq,
 }
 
@@ -81,22 +83,28 @@ pub struct Extension {
     /// Directory relative paths in `data` are resolved against, when the
     /// contributor is a package on disk.
     pub base_dir: Option<PathBuf>,
+    /// The contribution, in the form the owning module expects.
     pub data: Value,
 }
 
 /// Everything the platform needs to know about a module before activating it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModuleManifest {
+    /// Unique id of the module.
     pub id: ModuleId,
+    /// Name shown to users.
     pub name: String,
     /// Version of what the module offers to the modules and packages that
     /// depend on it. It changes with that, and not with the application's own
     /// version: a new minor version before 1.0 turns installed packages away.
     pub version: Version,
+    /// Whether the module is built in or a separate process.
     pub kind: ModuleKind,
     /// Requirement on [`PLATFORM_API_VERSION`].
     pub requires_api: VersionReq,
+    /// Modules that must be active first.
     pub dependencies: Vec<Dependency>,
+    /// Contributions to extension points of other modules.
     pub extensions: Vec<Extension>,
 }
 
@@ -156,25 +164,37 @@ impl ActivationError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RejectReason {
     #[error("another module with id `{0}` was registered first")]
+    /// Another module registered the same id first; carries the id.
     DuplicateId(ModuleId),
     #[error("requires platform API {required}, this is {actual}")]
+    /// The module needs a different platform API version than this one.
     IncompatibleApi {
+        /// The version range the module asked for.
         required: VersionReq,
+        /// The version the platform has.
         actual: Version,
     },
     #[error("depends on `{0}`, which is not present")]
+    /// A required module is not registered; carries its id.
     MissingDependency(ModuleId),
     #[error("depends on `{id}` {required}, but version {found} is present")]
+    /// A required module is registered at an unacceptable version.
     DependencyVersionMismatch {
+        /// The required module.
         id: ModuleId,
+        /// The version range required.
         required: VersionReq,
+        /// The version found.
         found: Version,
     },
     #[error("depends on `{0}`, which was rejected or failed")]
+    /// A required module was rejected or failed; carries its id.
     DependencyUnavailable(ModuleId),
     #[error("dependency cycle: {}", format_cycle(.0))]
+    /// The modules form a dependency loop; carries the ids along the loop.
     DependencyCycle(Vec<ModuleId>),
     #[error("activation failed: {0}")]
+    /// The module's activation returned an error; carries its message.
     ActivationFailed(String),
 }
 
@@ -189,7 +209,9 @@ fn format_cycle(cycle: &[ModuleId]) -> String {
 /// Whether a module is running, and if not, why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModuleState {
+    /// The module activated and runs.
     Active,
+    /// The module does not run, for this reason.
     Rejected(RejectReason),
 }
 
@@ -197,7 +219,9 @@ pub enum ModuleState {
 /// user can see why a feature is missing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModuleReport {
+    /// What the module declared.
     pub manifest: ModuleManifest,
+    /// Whether it runs.
     pub state: ModuleState,
 }
 

@@ -35,8 +35,10 @@ pub struct CargoSettings {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
+    /// Enable every feature of the selected packages.
     pub all_features: bool,
     #[serde(skip_serializing_if = "is_false")]
+    /// Disable the default features of the selected packages.
     pub no_default_features: bool,
     /// The target triple to build for; the host when unset.
     #[serde(skip_serializing_if = "Option::is_none")]

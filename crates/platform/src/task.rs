@@ -87,7 +87,9 @@ pub const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// A tool invocation: what to run, where, and with which environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessSpec {
+    /// The program to run.
     pub program: String,
+    /// The arguments, without the program.
     pub args: Vec<String>,
     /// Working directory.
     pub cwd: PathBuf,
@@ -262,14 +264,18 @@ pub fn shell_word(word: &str) -> std::borrow::Cow<'_, str> {
 /// Which pipe a line came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stream {
+    /// Standard output.
     Stdout,
+    /// Standard error.
     Stderr,
 }
 
 /// One line of tool output, without its line ending.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputLine {
+    /// The pipe the line was read from.
     pub stream: Stream,
+    /// The line's text.
     pub text: String,
     /// Whether the line exceeded the limit selected for its stream and was cut.
     pub truncated: bool,
@@ -298,6 +304,7 @@ impl TaskOutcome {
 /// batches for later processing must drop each one when it is done.
 #[derive(Debug)]
 pub struct Batch {
+    /// The lines of this batch, in arrival order.
     pub lines: Vec<OutputLine>,
     _credit: Credit,
 }
@@ -306,8 +313,11 @@ pub struct Batch {
 /// then exactly one `Finished`.
 #[derive(Debug)]
 pub enum TaskEvent {
+    /// A batch of output lines.
     Output(Batch),
+    /// The task ended; always the last event.
     Finished {
+        /// How the task ended.
         outcome: TaskOutcome,
         /// From start to the tool's exit.
         duration: Duration,
@@ -1074,8 +1084,11 @@ fn read_line(
 /// What a finished [`capture`] produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Captured {
+    /// Everything the tool wrote to standard output.
     pub stdout: String,
+    /// Everything the tool wrote to standard error.
     pub stderr: String,
+    /// How the tool ended.
     pub outcome: TaskOutcome,
 }
 
@@ -1128,8 +1141,11 @@ pub fn capture_with_cancel(
 
 /// Process output retained byte for byte, including invalid UTF-8 and trailing newlines.
 pub struct CapturedBytes {
+    /// The raw bytes written to standard output.
     pub stdout: Vec<u8>,
+    /// The raw bytes written to standard error.
     pub stderr: Vec<u8>,
+    /// How the tool ended.
     pub outcome: TaskOutcome,
 }
 

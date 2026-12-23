@@ -35,9 +35,21 @@ pub const MANIFEST_FILE: &str = "package.toml";
 #[derive(Debug, thiserror::Error)]
 pub enum PackageError {
     #[error("cannot read {path}: {source}")]
-    Io { path: PathBuf, source: io::Error },
+    /// The manifest or directory could not be read.
+    Io {
+        /// The file or directory that failed.
+        path: PathBuf,
+        /// The operating-system error.
+        source: io::Error,
+    },
     #[error("invalid manifest {path}: {message}")]
-    Invalid { path: PathBuf, message: String },
+    /// The manifest was read but is not valid.
+    Invalid {
+        /// The manifest file.
+        path: PathBuf,
+        /// What is wrong with it.
+        message: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]

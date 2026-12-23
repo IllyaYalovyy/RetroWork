@@ -209,6 +209,7 @@ pub struct ServerSpec {
     pub extensions: Vec<String>,
     /// The program to run; found on `PATH` unless it is a path.
     pub program: String,
+    /// Command-line arguments passed to `program`.
     pub args: Vec<String>,
     /// Overrides the worker-selected launch when the project is open.
     pub process: Option<ServerProcess>,

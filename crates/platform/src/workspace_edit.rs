@@ -745,9 +745,13 @@ impl FileChange<Disk> {
 /// absent path. Empty text means an existing empty file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewFile {
+    /// The file's path.
     pub path: PathBuf,
+    /// The name to show instead of the path; `None` shows the path.
     pub label: Option<String>,
+    /// The text before the edit; `None` when the file does not exist.
     pub before: Option<Arc<str>>,
+    /// The text after the edit; `None` when the file will not exist.
     pub after: Option<Arc<str>>,
 }
 

@@ -41,7 +41,9 @@ const THREADS: usize = 4;
 /// One match location and a bounded excerpt around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
+    /// Where the match starts.
     pub point: TextPoint,
+    /// The matching line, trimmed to a bounded length.
     pub preview: String,
     pub(crate) replacement: Option<Replacement>,
 }
@@ -79,11 +81,15 @@ impl Eq for ReplaceFile {}
 /// Matches in one file, in source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHits {
+    /// The root folder of the project's tree the file belongs to.
     pub root: PathBuf,
+    /// Name of the project that owns the file.
     pub project: String,
+    /// The file's path.
     pub path: PathBuf,
     /// How the project classifies this file.
     pub kind: RowKind,
+    /// The matches, in source order.
     pub hits: Vec<Hit>,
     pub(crate) replacement: Option<ReplaceFile>,
 }

@@ -1,5 +1,7 @@
 //! Queries external module files in the collector's directory context.
 
+#![deny(missing_docs)]
+
 use base_db::{Crate, SourceDatabase};
 use hir_expand::{EditionedFileId, HirFileId, InFile, name::AsName};
 use intern::sym;

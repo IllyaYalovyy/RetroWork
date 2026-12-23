@@ -20,22 +20,32 @@ use crate::{
 /// A top-level menu. Items are added separately, by any module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuSpec {
+    /// Unique across menus; part of the automation id `menu.<id>`.
     pub id: MenuId,
+    /// Label shown in the menu bar.
     pub title: String,
+    /// Position among menus, lowest first.
     pub order: i32,
+    /// The module that registered it.
     pub owner: ModuleId,
 }
 
 /// An item of a top-level menu.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuItem {
+    /// The menu this item belongs to.
     pub menu: MenuId,
     /// Unique within its menu; part of the automation id `menu.<menu>.<id>`.
     pub id: String,
+    /// Label shown in the menu.
     pub title: String,
+    /// Command that runs when the item is chosen.
     pub command: CommandId,
+    /// Arguments passed to the command; `None` runs it without any.
     pub args: Option<Value>,
+    /// Position within the menu, lowest first.
     pub order: i32,
+    /// The module that registered it.
     pub owner: ModuleId,
 }
 
@@ -88,14 +98,20 @@ impl MenuContext {
 /// item is enabled.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContextMenuItem {
+    /// The place whose context menu contains this item.
     pub context: MenuContext,
     /// Unique within its context; part of the automation id
     /// `context.<context name>.<id>`.
     pub id: String,
+    /// Label shown in the context menu.
     pub title: String,
+    /// Command that runs when the item is chosen.
     pub command: CommandId,
+    /// Arguments passed to the command; `None` runs it without any.
     pub args: Option<Value>,
+    /// Position within the context menu, lowest first.
     pub order: i32,
+    /// The module that registered it.
     pub owner: ModuleId,
 }
 
@@ -104,22 +120,31 @@ pub struct ContextMenuItem {
 pub struct ToolbarItem {
     /// Unique within the toolbar; part of the automation id `toolbar.<id>`.
     pub id: String,
+    /// Tooltip text and the label of an item without an icon.
     pub title: String,
     /// The file name, without extension, of an icon in the front end's icon
     /// catalog, such as `play`. An item without one shows its title.
     pub icon: Option<String>,
+    /// Command that runs when the button is pressed.
     pub command: CommandId,
+    /// Arguments passed to the command; `None` runs it without any.
     pub args: Option<Value>,
+    /// Position on the toolbar, lowest first.
     pub order: i32,
+    /// The module that registered it.
     pub owner: ModuleId,
 }
 
 /// A keyboard shortcut that runs a command.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyBinding {
+    /// The keys that trigger the command.
     pub chord: KeyChord,
+    /// Command that runs when the chord is pressed.
     pub command: CommandId,
+    /// Arguments passed to the command; `None` runs it without any.
     pub args: Option<Value>,
+    /// The module that registered it.
     pub owner: ModuleId,
 }
 
@@ -130,6 +155,7 @@ pub enum ViewLocation {
     Left,
     /// The lower pane of the left dock, which can be hidden on its own.
     LeftLower,
+    /// The bottom dock, shared by output-like views as tabs.
     Bottom,
     /// The right dock, where the user can put one view of the bottom dock.
     /// Modules cannot register views here.
@@ -166,18 +192,25 @@ impl ViewLocation {
 /// A registered docked view, without its provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewSpec {
+    /// Unique id of the view.
     pub id: ViewId,
+    /// Label shown on the view's tab or header.
     pub title: String,
+    /// Where the view is docked.
     pub location: ViewLocation,
     /// Whether the empty editor can direct users here to open a document.
     pub opens_documents: bool,
+    /// Position among views at the same location, lowest first.
     pub order: i32,
+    /// The module that registered it.
     pub owner: ModuleId,
 }
 
 /// A document created by a [`DocumentFactory`].
 pub struct OpenedDocument {
+    /// Tab title of the document.
     pub title: String,
+    /// Supplies the document's content and handles its events.
     pub provider: Rc<dyn ViewProvider>,
 }
 
@@ -325,14 +358,19 @@ pub struct KeyChord(String);
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyChordError {
     #[error("key chord is empty")]
+    /// The text is empty.
     Empty,
     #[error("unknown modifier `{0}` (allowed: ctrl, alt, shift)")]
+    /// A part before the last `+` is not `ctrl`, `alt` or `shift`; carries that part.
     UnknownModifier(String),
     #[error("modifier `{0}` is repeated")]
+    /// The same modifier appears twice; carries it.
     RepeatedModifier(String),
     #[error("unknown key `{0}`")]
+    /// The final part is not a known key; carries it.
     UnknownKey(String),
     #[error("`{0}` would intercept ordinary typing; add ctrl or alt, or use a function key")]
+    /// A bare character or editing key without `ctrl` or `alt`; carries the key.
     WouldInterceptTyping(String),
 }
 
@@ -430,7 +468,9 @@ impl fmt::Display for KeyChord {
 /// Keep `text` short enough to stay whole in a narrow window. Paths, scopes,
 /// progress messages and what a click does belong in `detail`.
 pub struct StatusLabel {
+    /// Short label text.
     pub text: String,
+    /// Longer text shown on hover, if any.
     pub detail: Option<String>,
     /// Work the label names that is still going on, if any.
     pub progress: Option<StatusProgress>,
@@ -470,7 +510,9 @@ impl StatusLabel {
 /// The control opened by clicking a status label.
 #[derive(Clone)]
 pub enum StatusAction {
+    /// Opens the menu with this id.
     Menu(MenuId),
+    /// Runs the command with this id.
     Command(CommandId),
 }
 

@@ -76,11 +76,17 @@ impl CargoOutput {
 /// The result of one check or build, independent of the Problems table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerificationOutcome {
+    /// Cargo finished without errors.
     Passed,
+    /// Compiler diagnostics were found; they are in Problems.
     SourceErrors,
+    /// Cargo failed; holds the error it reported or its exit status.
     Failed(String),
+    /// Cargo could not be started; holds the reason.
     LaunchFailed(String),
+    /// The user stopped the run.
     Cancelled,
+    /// Cargo exited successfully but did not report that it finished all work.
     Incomplete,
 }
 

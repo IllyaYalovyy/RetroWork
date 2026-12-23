@@ -35,6 +35,7 @@ const MAX_LOCAL_BYTES: u64 = 256 * 1024;
 /// A named way to build a project, such as Debug or Release.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuildConfiguration {
+    /// Name that identifies the configuration, unique among the project's build configurations.
     pub name: String,
     /// Variables set for every tool and program run with this configuration.
     pub environment: BTreeMap<String, String>,
@@ -47,6 +48,7 @@ pub struct BuildConfiguration {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RunConfiguration {
+    /// Name that identifies the configuration, unique among the project's run configurations.
     pub name: String,
     /// The unit, by id, whose target is launched.
     pub unit: String,
@@ -59,6 +61,7 @@ pub struct RunConfiguration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Variables set for the launched program, overriding the build configuration's.
     pub environment: BTreeMap<String, String>,
     /// The build configuration it always uses; the active one when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,7 +88,9 @@ pub enum SettingKind {
 pub struct SettingField {
     /// The key in the shared file, such as `profile`.
     pub key: String,
+    /// Human-readable name shown next to the control.
     pub label: String,
+    /// How the value is edited and which values it accepts.
     pub kind: SettingKind,
 }
 

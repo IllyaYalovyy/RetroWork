@@ -69,7 +69,9 @@ pub const KEY_CONTEXT: &str = "Workbench";
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = retrowork, no_json)]
 pub struct RunCommand {
+    /// The command to run.
     pub command: CommandId,
+    /// Arguments passed to the command; `None` when it takes none.
     pub args: Option<Value>,
     pub(crate) chord: KeyChord,
     pub(crate) scope: Scope,

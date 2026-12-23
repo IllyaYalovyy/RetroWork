@@ -43,8 +43,11 @@ impl ModuleResource for SettingRegistration {
 
 /// An extension contributed to a point, with its contributor.
 pub struct ContributedExtension<'a> {
+    /// The module that contributed the extension.
     pub owner: &'a ModuleId,
+    /// The folder of the contributing package, for resolving relative paths; `None` for built-in contributions.
     pub base_dir: Option<&'a Path>,
+    /// The contribution's data, as written by the contributor.
     pub data: &'a Value,
 }
 

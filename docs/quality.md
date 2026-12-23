@@ -54,28 +54,20 @@ units of one gate alone are larger). The gate prints the retained size in its
 last lines (`target/ retains ...`). The last full gate before this limit
 retained 111 GiB.
 
-## Code rules checked by tests
+## Code rules
 
-`crates/testkit/tests/source_rules.rs` checks the whole workspace:
+`crates/testkit/tests/source_rules.rs` checks the whole workspace text:
 
-- **Documentation of public declarations.** Every source file is parsed with
-  `syn`, so qualifiers (`unsafe`, `extern "C"`, `const`, `async`),
-  multi-line declarations and attributes are handled as the compiler sees
-  them. Required: docs on public functions, structs, enums, unions, traits
-  and their items, type aliases, constants, statics, inline and file modules,
-  exported macros, public members of inherent `impl` blocks, and every crate
-  root. Public items inside private modules are checked too, because they
-  may be re-exported. Fixture tests show that undocumented declarations in
-  each of these forms are reported and that documented, crate-private and
-  test-only ones are not.
+- **Documentation of public declarations.** The compiler's `missing_docs`
+  lint (workspace level `warn`, an error under the gate's Clippy and rustdoc
+  steps) requires docs on every reachable public item, field and variant, and
+  every crate root. The module-resolution extension in
+  `vendor/ra_ap_hir_def/src/nameres/source_resolution.rs` is outside the
+  workspace, so it carries its own `#![deny(missing_docs)]`.
 - **Self-contained comments.** No comment refers to documents, design
   records, milestones, tickets or task identifiers, and none contains TODO,
   FIXME or XXX. This is a text search over Rust, TOML and shell files.
 - **License.** The Apache-2.0 license file and manifest license are present.
-
-Not required: docs on struct fields, enum variants and trait `impl` items,
-which are documented only where they say more than their name and type.
-Not seen: items generated inside `macro_rules!` bodies.
 
 These checks catch omissions. They do not show that any comment is accurate,
 clear or worth keeping; that, and the clarity of crate-private code, is

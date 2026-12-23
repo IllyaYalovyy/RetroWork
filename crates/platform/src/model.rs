@@ -22,10 +22,15 @@ use crate::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
     #[default]
+    /// Ordinary text.
     Normal,
+    /// De-emphasised text.
     Muted,
+    /// Informational text.
     Info,
+    /// Text that needs attention.
     Warning,
+    /// Text that reports a failure.
     Error,
 }
 
@@ -45,8 +50,11 @@ impl Tone {
 /// How serious a diagnostic is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
+    /// A failure that usually blocks the build or run.
     Error,
+    /// A problem that does not block.
     Warning,
+    /// Extra information attached to another diagnostic.
     Note,
 }
 
@@ -76,7 +84,9 @@ impl Severity {
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub struct TextPoint {
+    /// Line number, starting at 1.
     pub line: usize,
+    /// Column in characters, starting at 1.
     pub column: usize,
 }
 
@@ -105,7 +115,9 @@ impl std::fmt::Display for TextPoint {
 /// back there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reveal {
+    /// The place to move the cursor to.
     pub point: TextPoint,
+    /// Request counter; a larger value than the previous request makes it new.
     pub serial: u64,
 }
 
@@ -116,7 +128,10 @@ pub enum RowKind {
     /// A kind with no specific presentation.
     Unknown,
     /// An open or failed project. The active project supplies build and run context.
-    Project { active: bool },
+    Project {
+        /// Whether it supplies the build and run context.
+        active: bool,
+    },
     /// A build package or dependency.
     Package,
     /// A build target.
@@ -148,11 +163,13 @@ pub enum RowKind {
 pub struct TreeNode {
     /// Stable id, unique within the tree. Used for events and automation.
     pub id: String,
+    /// Text shown for the node.
     pub label: String,
     /// A short status mark beside the label that stays visible when the label is shortened.
     pub status: Option<String>,
     /// Kind to show beside the label, if this tree uses icons.
     pub kind: Option<RowKind>,
+    /// Child nodes in display order; empty for a leaf.
     pub children: Vec<TreeNode>,
     /// Whether the row toggles its children instead of activating the item.
     pub is_folder: bool,
@@ -182,7 +199,9 @@ pub enum Followed {
 /// Content of a tree view: folders and leaves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TreeModel {
+    /// Top-level nodes in display order.
     pub roots: Vec<TreeNode>,
+    /// Id of the selected node, if any.
     pub selected: Option<String>,
     /// What the selected node follows, in a tree that follows the editor. The
     /// node is scrolled into view whenever this or the selection changes, and
@@ -202,6 +221,7 @@ pub struct InputModel {
     pub initial_text: String,
     /// Changing the revision replaces the draft with the initial text.
     pub revision: u64,
+    /// Text shown while the field is empty.
     pub placeholder: String,
     /// Empties the field after a submission the view accepted, so typed
     /// values such as secrets do not stay visible. A refused submission
@@ -216,8 +236,11 @@ pub struct InputModel {
 /// A named submission button beside a view input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputAction {
+    /// Identifies the button in the submitted event.
     pub id: &'static str,
+    /// Text on the button.
     pub label: &'static str,
+    /// Whether the button can be pressed.
     pub enabled: bool,
 }
 
@@ -241,6 +264,7 @@ impl TreeModel {
 /// A column of a [`TableModel`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableColumn {
+    /// Header text of the column.
     pub title: String,
     /// Width in logical pixels, or `None` to take the remaining space.
     pub width: Option<f32>,
@@ -249,7 +273,9 @@ pub struct TableColumn {
 /// A row of a [`TableModel`]: one cell per column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableRow {
+    /// Cell texts, one per column.
     pub cells: Vec<String>,
+    /// Emphasis of the row.
     pub tone: Tone,
     /// Kind to show beside the first cell's label, if this row uses an icon.
     pub kind: Option<RowKind>,
@@ -258,16 +284,22 @@ pub struct TableRow {
 /// A text filter shown above a table and owned by the provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilterModel {
+    /// Current filter text.
     pub text: String,
+    /// Text shown while the filter is empty.
     pub placeholder: String,
 }
 
 /// Content of a table view, with an optional filter field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableModel {
+    /// Columns, left to right.
     pub columns: Vec<TableColumn>,
+    /// Rows in display order, shared so views can be compared cheaply.
     pub rows: Rc<Vec<TableRow>>,
+    /// Index into `rows` of the selected row, if any.
     pub selected: Option<usize>,
+    /// The filter field above the table; `None` shows no field.
     pub filter: Option<FilterModel>,
     /// One-line description of what is shown, e.g. `12 of 340 records`.
     pub summary: String,
@@ -276,14 +308,18 @@ pub struct TableModel {
 /// A line of a [`TextModel`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextLine {
+    /// The line's text without a line break.
     pub text: String,
+    /// Emphasis of the line.
     pub tone: Tone,
 }
 
 /// Content of a read-only text view, such as the Output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextModel<Lines = Rc<Vec<TextLine>>> {
+    /// The lines in display order.
     pub lines: Lines,
+    /// Shown instead of an empty text.
     pub empty_hint: String,
     /// A line shown above the text that does not scroll, such as the state
     /// of a running task.
@@ -296,7 +332,9 @@ pub struct TextModel<Lines = Rc<Vec<TextLine>>> {
 /// Read-only comparison shown beside the existing document content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComparisonModel {
+    /// Heading of the comparison.
     pub title: String,
+    /// Explanation shown with it, e.g. why it is read-only.
     pub message: String,
     /// A unified patch carrying the immutable base on its original side.
     pub base_patch: Option<Arc<str>>,
@@ -311,11 +349,13 @@ pub struct ComparisonModel {
 /// Initial text, optional editing session and navigation for a source document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceModel {
+    /// The document text when it was opened.
     pub text: Arc<str>,
     /// Present only when the provider accepts edits and saves for this document.
     pub editing: Option<crate::document_session::DocumentSession>,
     /// Where the cursor was last asked to go.
     pub reveal: Option<Reveal>,
+    /// Status message shown with the document; empty for none.
     pub message: String,
     /// Language used for highlighting and editing rules. `None` shows plain text.
     pub language: Option<&'static str>,
@@ -353,6 +393,7 @@ pub struct Indentation {
     pub width: usize,
     /// Insert a tab character instead of `width` spaces.
     pub tabs: bool,
+    /// Where the indentation setting came from.
     pub origin: IndentationOrigin,
 }
 
@@ -386,6 +427,7 @@ pub struct SourceStyle {
     pub font_family: String,
     /// Font size in pixels.
     pub font_size: u32,
+    /// Indentation the editor inserts.
     pub indentation: Indentation,
 }
 
@@ -402,7 +444,9 @@ impl Default for SourceStyle {
 /// Content of a name/value list, such as a record's fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PropertyModel {
+    /// Name and value pairs in display order.
     pub rows: Vec<(String, String)>,
+    /// Shown instead of an empty list.
     pub empty_hint: String,
 }
 
@@ -413,7 +457,9 @@ pub enum ViewContent {
     Native(crate::NativeValue),
     /// A checked set of file changes awaiting Apply or Cancel.
     EditPreview(Vec<crate::workspace_edit::PreviewFile>),
+    /// A tree of folders and leaves.
     Tree(TreeModel),
+    /// A table with an optional filter.
     Table(TableModel),
     /// An expandable tree with component-provided pointer and keyboard navigation.
     ComponentTree(TreeModel),
@@ -423,8 +469,11 @@ pub enum ViewContent {
     InputText(TextModel, Option<InputModel>),
     /// Instructions and status lines above a single-line submission field.
     InputForm(Vec<TextLine>, InputModel),
+    /// Read-only lines of text.
     Text(TextModel),
+    /// An editable or read-only source document.
     Source(SourceModel),
+    /// A list of name and value pairs.
     Properties(PropertyModel),
 }
 
@@ -471,7 +520,12 @@ pub enum SourceChoiceEvent {
     /// Move the selection down (`true`) or up (`false`).
     Move(bool),
     /// Accept a row from the given presentation.
-    Accept { presentation: u64, row: usize },
+    Accept {
+        /// The presentation the row was shown in; a stale one is ignored.
+        presentation: u64,
+        /// Index of the row within that presentation.
+        row: usize,
+    },
     /// Close the choices and invalidate any pending answer.
     Dismiss,
 }
@@ -511,7 +565,12 @@ pub enum ViewEvent {
     /// The draft changed in an input that offers submission buttons.
     InputEdited(String),
     /// A button beside the view input was pressed with the current draft.
-    InputAction { action: String, text: String },
+    InputAction {
+        /// Id of the button that was pressed.
+        action: String,
+        /// The draft at that moment.
+        text: String,
+    },
 }
 
 /// Why a document cannot close. Only unsaved edits permit explicit discard.
@@ -520,7 +579,10 @@ pub enum CloseError {
     /// A monotonically increasing edit revision, including undo and redo.
     /// Change it whenever the work that would be discarded changes.
     #[error("Unsaved changes: save or confirm discard before closing")]
-    Unsaved { revision: u64 },
+    Unsaved {
+        /// Edit revision at which closing was refused.
+        revision: u64,
+    },
     /// Work that must finish or be resolved before closing; never bypassed by discard.
     #[error("{0}")]
     Blocked(String),

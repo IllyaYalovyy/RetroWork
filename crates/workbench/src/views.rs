@@ -68,7 +68,9 @@ impl<E: Clone + std::fmt::Debug + PartialEq + 'static> EventSink<E> {
 
 /// Native rendering access without exposing the concrete workbench context.
 pub struct ViewContext<'a, E> {
+    /// The window the view is drawn in.
     pub window: &'a mut Window,
+    /// The application context.
     pub app: &'a mut App,
     raw: ScopedView,
     focus: &'a mut HashMap<String, FocusHandle>,

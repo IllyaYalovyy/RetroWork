@@ -5,10 +5,15 @@ use std::fmt;
 /// Severity of a log record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
+    /// Most detailed diagnostic output.
     Trace,
+    /// Debugging detail.
     Debug,
+    /// Normal progress messages.
     Info,
+    /// Something unexpected that did not stop the work.
     Warn,
+    /// A failure.
     Error,
     /// The line did not follow the expected format.
     Unknown,
@@ -62,9 +67,13 @@ impl fmt::Display for Level {
 pub struct LogRecord {
     /// 1-based line number in the source file.
     pub line: usize,
+    /// Time as written in the log, not parsed; empty when the line has none.
     pub timestamp: String,
+    /// Severity; `Unknown` when the line did not parse.
     pub level: Level,
+    /// Name of the part of the program that wrote the line; empty when the line has none.
     pub component: String,
+    /// Text after the header; the whole line when it did not parse.
     pub message: String,
 }
 

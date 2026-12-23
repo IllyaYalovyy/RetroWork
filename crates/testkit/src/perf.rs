@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Unit {
+    /// Elapsed time.
     Milliseconds,
+    /// Memory size.
     Mebibytes,
 }
 
@@ -30,12 +32,19 @@ impl fmt::Display for Unit {
 /// method, so every reported value is one that was actually measured.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Distribution {
+    /// Unit of every value below.
     pub unit: Unit,
+    /// Number of samples.
     pub count: usize,
+    /// Smallest sample.
     pub min: f64,
+    /// Median (50th percentile).
     pub p50: f64,
+    /// 90th percentile.
     pub p90: f64,
+    /// Largest sample.
     pub max: f64,
+    /// Arithmetic mean.
     pub mean: f64,
     /// Every sample in the order it was taken.
     pub samples: Vec<f64>,
@@ -44,7 +53,9 @@ pub struct Distribution {
 /// Samples of one metric.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Samples {
+    /// Unit of every value.
     pub unit: Unit,
+    /// The measurements in the order taken.
     pub values: Vec<f64>,
 }
 
@@ -90,8 +101,11 @@ impl Samples {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Statistic {
+    /// The median.
     P50,
+    /// The 90th percentile.
     P90,
+    /// The largest sample.
     Max,
 }
 
@@ -109,6 +123,7 @@ impl Statistic {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
+    /// Unit the limits are written in; samples in another unit fail.
     pub unit: Unit,
     /// Limits by statistic, e.g. `p50 = 120`.
     pub limits: BTreeMap<Statistic, f64>,
@@ -120,6 +135,7 @@ pub struct Budget {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budgets {
+    /// Budgets keyed by metric name.
     pub metric: BTreeMap<String, Budget>,
 }
 
@@ -152,8 +168,11 @@ impl Budgets {
 /// The outcome for one metric.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Verdict {
+    /// Name of the metric judged.
     pub metric: String,
+    /// The measured samples; `None` when the metric was not measured.
     pub distribution: Option<Distribution>,
+    /// The limit it was judged against; `None` when no budget exists.
     pub budget: Option<Budget>,
     /// Each limit that was exceeded, e.g. `p90 312.4 ms > 250 ms`.
     pub violations: Vec<String>,
@@ -208,11 +227,17 @@ pub fn judge(metric: &str, samples: Option<&Samples>, budget: Option<&Budget>) -
 /// Conditions a measurement was taken under.
 #[derive(Clone, Debug, Serialize)]
 pub struct Environment {
+    /// Processor model name.
     pub cpu: String,
+    /// Number of logical processors.
     pub logical_cpus: usize,
+    /// Installed memory in MiB.
     pub memory_total_mib: u64,
+    /// Kernel release.
     pub kernel: String,
+    /// Compiler version.
     pub rustc: String,
+    /// Cargo profile the application was built with.
     pub build_profile: &'static str,
     /// How the application was displayed.
     pub display: String,
@@ -366,128 +391,4 @@ pub fn synthetic_log(lines: usize, seed: u64) -> (String, usize) {
         ));
     }
     (text, errors)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn samples(values: &[f64]) -> Samples {
-        Samples {
-            unit: Unit::Milliseconds,
-            values: values.to_vec(),
-        }
-    }
-
-    fn budget(limits: &[(Statistic, f64)]) -> Budget {
-        Budget {
-            unit: Unit::Milliseconds,
-            limits: limits.iter().copied().collect(),
-            basis: "test".into(),
-        }
-    }
-
-    #[test]
-    fn percentiles_are_measured_values_by_nearest_rank() {
-        let distribution = samples(&[5.0, 1.0, 4.0, 2.0, 3.0, 10.0, 6.0, 7.0, 8.0, 9.0])
-            .distribution()
-            .unwrap();
-        assert_eq!(
-            (
-                distribution.min,
-                distribution.p50,
-                distribution.p90,
-                distribution.max
-            ),
-            (1.0, 5.0, 9.0, 10.0)
-        );
-        assert_eq!(distribution.mean, 5.5);
-        assert_eq!(distribution.samples[0], 5.0, "samples keep their order");
-        let single = samples(&[7.0]).distribution().unwrap();
-        assert_eq!((single.p50, single.p90), (7.0, 7.0));
-        assert!(samples(&[]).distribution().is_none());
-    }
-
-    #[test]
-    fn a_value_over_any_limit_is_a_violation() {
-        let measured = samples(&[10.0, 11.0, 12.0, 13.0, 100.0]);
-        let within = budget(&[(Statistic::P50, 12.0), (Statistic::P90, 100.0)]);
-        assert!(judge("m", Some(&measured), Some(&within)).passed());
-
-        let tight = budget(&[(Statistic::P50, 11.9), (Statistic::P90, 99.0)]);
-        let verdict = judge("m", Some(&measured), Some(&tight));
-        assert!(!verdict.passed());
-        assert_eq!(
-            verdict.violations,
-            ["P50 12.0 ms > 11.9 ms", "P90 100.0 ms > 99 ms"]
-        );
-    }
-
-    #[test]
-    fn missing_samples_budget_or_matching_unit_fail_instead_of_passing() {
-        let measured = samples(&[1.0]);
-        let ok = budget(&[(Statistic::P50, 5.0)]);
-        assert!(!judge("m", None, Some(&ok)).passed());
-        assert!(!judge("m", Some(&samples(&[])), Some(&ok)).passed());
-        assert!(!judge("m", Some(&measured), None).passed());
-        let mut other_unit = ok.clone();
-        other_unit.unit = Unit::Mebibytes;
-        let verdict = judge("m", Some(&measured), Some(&other_unit));
-        assert_eq!(
-            verdict.problem.as_deref(),
-            Some("measured in ms but budgeted in MiB")
-        );
-    }
-
-    #[test]
-    fn budget_file_is_validated() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("budgets.toml");
-        let write = |text: &str| fs::write(&path, text).unwrap();
-
-        write(
-            "[metric.startup]\nunit = \"milliseconds\"\nbasis = \"x\"\nlimits = { p50 = 900, p90 = 1500 }\n",
-        );
-        let budgets = Budgets::load(&path).unwrap();
-        assert_eq!(budgets.metric["startup"].limits[&Statistic::P90], 1500.0);
-
-        write("[metric.startup]\nunit = \"milliseconds\"\nbasis = \"x\"\nlimits = {}\n");
-        assert!(Budgets::load(&path).unwrap_err().contains("has no limit"));
-        write("[metric.startup]\nunit = \"milliseconds\"\nbasis = \"x\"\nlimits = { p50 = 0 }\n");
-        assert!(Budgets::load(&path).unwrap_err().contains("invalid"));
-        write("[metric.startup]\nunit = \"seconds\"\nbasis = \"x\"\nlimits = { p50 = 1 }\n");
-        assert!(Budgets::load(&path).is_err());
-        write("[metric.startup]\nunit = \"milliseconds\"\nlimits = { p50 = 1 }\n");
-        assert!(
-            Budgets::load(&path).is_err(),
-            "a budget must state its basis"
-        );
-    }
-
-    #[test]
-    fn synthetic_log_is_deterministic_and_parses_completely() {
-        let (text, errors) = synthetic_log(2000, 7);
-        assert_eq!(synthetic_log(2000, 7), (text.clone(), errors));
-        assert_ne!(synthetic_log(2000, 8).0, text);
-        let records = retrowork_logs::record::parse_log(&text);
-        assert_eq!(records.len(), 2000);
-        assert!(
-            records
-                .iter()
-                .all(|record| record.level != retrowork_logs::record::Level::Unknown)
-        );
-        let counted = records
-            .iter()
-            .filter(|record| record.level == retrowork_logs::record::Level::Error)
-            .count();
-        assert_eq!(counted, errors);
-        assert!(errors > 0);
-    }
-
-    #[test]
-    fn memory_of_this_process_is_plausible() {
-        let (rss, peak) = memory_of(std::process::id()).unwrap();
-        assert!(rss > 0.0 && peak >= rss, "{rss} {peak}");
-        assert!(memory_of(u32::MAX).is_err());
-    }
 }

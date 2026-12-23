@@ -18,28 +18,40 @@ use sha2::{Digest as _, Sha256};
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
     #[error(transparent)]
+    /// Reading or writing failed in the operating system.
     Io(#[from] std::io::Error),
     #[error("could not finish writing the new file, which may contain partial data: {0}")]
+    /// Writing the replacement file failed part-way, so it may be incomplete.
     WriteNew(#[source] std::io::Error),
     #[error("could not preserve file metadata: {0}")]
+    /// The file's permissions or ownership could not be copied to the replacement.
     Metadata(#[source] std::io::Error),
     #[error("not a regular file")]
+    /// The path is not a regular file, such as a device or pipe.
     NotRegular,
     #[error("text exceeds the {0} byte limit")]
+    /// The text is larger than the limit; holds the limit in bytes.
     TooLarge(u64),
     #[error("file is not UTF-8 text")]
+    /// The bytes are not valid UTF-8.
     InvalidUtf8,
     #[error("file changed on disk; reload or resolve the conflict before saving")]
+    /// The file on disk differs from the text this document was loaded from.
     Conflict,
     #[error("file is read-only")]
+    /// The file is read-only.
     ReadOnly,
     #[error("atomic replacement would break hard links")]
+    /// Replacing the file would break its other hard links.
     HardLinks,
     #[error("it is a symbolic link")]
+    /// The path is a symbolic link where a file is required.
     SymbolicLink,
     #[error("it is a directory")]
+    /// The path is a directory where a file is required.
     Directory,
     #[error("nothing was overwritten: it changed since you were asked; use Save As again")]
+    /// The destination of Save As changed after the user was asked.
     DestinationChanged,
 }
 
@@ -170,8 +182,11 @@ pub enum Disk {
     Missing,
     /// A regular file whose contents could not be read due to permissions.
     ReadDenied {
+        /// Why the file could not be read.
         reason: String,
+        /// What could be learned about the file without reading it.
         metadata: Metadata,
+        /// Which file it is, when the system can tell.
         identity: Option<FileIdentity>,
     },
     /// Something exists that cannot be a document: the reason is for display.

@@ -59,16 +59,20 @@ const SEARCH_HEIGHT: f32 = 56.;
 pub struct SettingsGroup {
     /// The module's name.
     pub title: String,
+    /// The module's settings, in display order.
     pub entries: Vec<SettingEntry>,
 }
 
 /// What the Settings document shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsModel {
+    /// One group per module that declares settings.
     pub groups: Vec<SettingsGroup>,
     /// Why settings files are not applied, one line each.
     pub problems: Vec<String>,
+    /// The user settings file; `None` when there is none.
     pub user_file: Option<PathBuf>,
+    /// The open project's settings file; `None` when no project supplies one.
     pub project_file: Option<PathBuf>,
 }
 

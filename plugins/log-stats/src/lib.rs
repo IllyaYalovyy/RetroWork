@@ -26,7 +26,9 @@ pub const COMMAND_SUMMARIZE: &str = "logstats.summarize";
 /// Counts over a set of records.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
+    /// Records that pass the log filter.
     pub shown: usize,
+    /// All records in the log, filtered or not.
     pub total: usize,
     /// Count per level, most severe first, levels with no records omitted.
     pub levels: Vec<(Level, usize)>,

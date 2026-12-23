@@ -27,7 +27,9 @@ pub struct PaletteCommand {
     /// number. Command ids contain neither character. A choice whose id an
     /// earlier entry has, with other arguments, gets a number instead.
     pub id: String,
+    /// The command to run.
     pub command: CommandId,
+    /// The arguments it runs with; `None` when it takes none.
     pub args: Option<Value>,
     /// Where the command is found, such as `View › Left Dock`; the command's
     /// name alone when no menu, context menu or toolbar offers it.

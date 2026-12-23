@@ -67,9 +67,11 @@ pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 pub struct LogSource {
     /// Stable id; also the document resource and what gets persisted.
     pub id: String,
+    /// Name shown in the log list.
     pub title: String,
     /// Folder the source is listed under.
     pub group: String,
+    /// File to read; at most `MAX_LOG_BYTES` long.
     pub path: PathBuf,
     /// Module that contributed the source.
     pub owner: ModuleId,

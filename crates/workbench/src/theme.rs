@@ -35,7 +35,9 @@ pub const THEME_SETTING: &str = "workbench.theme";
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
     #[default]
+    /// The light colour scheme (the default).
     Light,
+    /// The dark colour scheme.
     Dark,
     /// Light or dark as the desktop is, following it while the program runs.
     System,

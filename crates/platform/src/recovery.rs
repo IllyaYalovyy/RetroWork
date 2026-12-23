@@ -62,6 +62,7 @@ pub(crate) fn aliases_cost(paths: &[String]) -> usize {
 /// Unsaved text from an interrupted session and the saved text it was based on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecoveredText {
+    /// The unsaved text.
     pub text: Rope,
     /// SHA-256 of the saved text the edits started from, in lowercase hex.
     pub baseline: String,

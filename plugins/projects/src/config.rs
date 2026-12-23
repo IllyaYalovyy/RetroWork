@@ -28,14 +28,21 @@ pub(crate) fn unusable(root: &Path, reason: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Group {
+    /// Production source code.
     Sources,
+    /// Test code.
     Tests,
+    /// Non-code files used at build or run time.
     Resources,
+    /// Dependency sources and prebuilt libraries.
     Libraries,
+    /// Documentation files.
     Documentation,
+    /// Build and project files such as manifests.
     ProjectFiles,
     /// Files a tool writes; editing them may be undone by the next generation.
     Generated,
+    /// Files that fit no other category.
     Other,
 }
 impl Group {
@@ -58,7 +65,9 @@ impl Group {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogicalRoot {
+    /// Category the path belongs to.
     pub group: Group,
+    /// Path relative to the project root.
     pub path: PathBuf,
 }
 
@@ -66,10 +75,14 @@ pub struct LogicalRoot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
+    /// Format version of the shared project file.
     pub version: u32,
+    /// Display name of the project.
     pub name: String,
+    /// Id of the provider that discovers and builds the project.
     pub provider: String,
     #[serde(default)]
+    /// Logical roots that override or extend what the provider finds.
     pub roots: Vec<LogicalRoot>,
     /// Named build configurations, as `[[build]]` tables; read by the
     /// configurations module.

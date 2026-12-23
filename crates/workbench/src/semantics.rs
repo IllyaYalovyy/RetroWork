@@ -57,9 +57,13 @@ use serde::{Deserialize, Serialize};
 /// A rectangle in window-relative logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
+    /// Distance from the window's left edge.
     pub x: f32,
+    /// Distance from the window's top edge.
     pub y: f32,
+    /// Extent along x.
     pub width: f32,
+    /// Extent along y.
     pub height: f32,
 }
 
@@ -83,22 +87,34 @@ impl Rect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Role {
+    /// A top-level menu in the menu bar.
     Menu,
+    /// An entry of an open menu.
     MenuItem,
+    /// A clickable button.
     Button,
+    /// A tab of a tab strip.
     Tab,
+    /// A dock or pane container.
     Dock,
+    /// A node of a tree.
     TreeItem,
+    /// A row of a list or table.
     Row,
+    /// An editable text field.
     TextField,
+    /// Static text.
     Text,
+    /// A named value that is not itself a control.
     Property,
 }
 
 /// One drawn element under its stable id.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiNode {
+    /// Stable identifier; unique within a snapshot.
     pub id: String,
+    /// What kind of control this is.
     pub role: Role,
     /// The text the element shows as its name.
     pub label: String,
@@ -106,11 +122,13 @@ pub struct UiNode {
     #[serde(default)]
     pub value: Option<String>,
     #[serde(default)]
+    /// Whether the element is the selected tab, row or item.
     pub selected: bool,
     /// Why this control cannot currently execute its command.
     #[serde(default)]
     pub disabled_reason: Option<String>,
     #[serde(default)]
+    /// Whether the element holds keyboard focus.
     pub focused: bool,
     /// Where layout placed the element.
     pub bounds: Rect,
@@ -129,7 +147,9 @@ pub struct UiNode {
 pub struct UiSnapshot {
     /// Increases with every prepared frame.
     pub frame: u64,
+    /// Window width in logical pixels.
     pub width: f32,
+    /// Window height in logical pixels.
     pub height: f32,
     /// Device pixels per logical pixel.
     pub scale: f32,
@@ -137,6 +157,7 @@ pub struct UiSnapshot {
     pub window_active: bool,
     /// Newest trace sequence when this frame began rendering.
     pub trace_seq: u64,
+    /// Every registered element, in registration order.
     pub nodes: Vec<UiNode>,
     /// Bounds of the automation-only marker painted with this frame.
     pub marker: Option<Rect>,

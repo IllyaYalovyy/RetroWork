@@ -22,19 +22,28 @@ use std::{
 /// A source token's meaning, independent of the editor's theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SemanticKind {
+    /// A type, struct, enum, trait or alias name.
     Type,
+    /// A trait.
     Trait,
+    /// A function or method.
     Function,
+    /// A macro invocation.
     Macro,
+    /// A mutable binding or reference.
     Mutable,
+    /// A lifetime parameter.
     Lifetime,
+    /// Code in an `unsafe` context.
     Unsafe,
 }
 
 /// One semantic foreground style and its UTF-8 byte range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemanticColor {
+    /// The coloured bytes of the document text.
     pub range: Range<usize>,
+    /// What the colour means.
     pub kind: SemanticKind,
 }
 
@@ -56,12 +65,16 @@ pub enum SourceEvent {
     Save,
     /// Save a known tab. Every supplied alias must still name its backing file.
     SaveDocument {
+        /// The tab to save.
         document: crate::DocumentId,
+        /// Every path that must still name the backing file for the save to go ahead.
         through: Vec<PathBuf>,
     },
     /// Save exactly the revision approved for a project launch.
     SaveForLaunch {
+        /// The tab to save.
         document: crate::DocumentId,
+        /// Every path that must still name the backing file for the save to go ahead.
         through: Vec<PathBuf>,
     },
     /// Install text from an interrupted session as unsaved edits once the file is loaded.
@@ -88,8 +101,11 @@ pub struct SourceEdit {
 /// A document's current save state. Errors never clear unsaved changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveStatus {
+    /// Whether the text differs from the saved file.
     pub dirty: bool,
+    /// Whether a save is in progress.
     pub saving: bool,
+    /// The message of the last failed save; `None` when it did not fail.
     pub error: Option<String>,
     /// The workspace alias that stopped the last save because it changed destination.
     pub changed_alias: Option<PathBuf>,
@@ -138,9 +154,13 @@ pub enum Observed {
 /// The range ends before `end`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
+    /// Where the problem starts.
     pub start: TextPoint,
+    /// Where the problem ends; not part of the range.
     pub end: TextPoint,
+    /// How serious the tool judged it.
     pub severity: Severity,
+    /// What the tool said.
     pub message: String,
     /// The tool that reported it, such as `rust-analyzer`.
     pub source: String,
@@ -169,6 +189,7 @@ pub struct DiagnosticDetails {
 pub struct RelatedInformation {
     /// The kind of remark, such as `note` or `help`; empty for a label of a place.
     pub kind: String,
+    /// What the remark says.
     pub message: String,
     /// The file and the point that the remark is about.
     pub place: Option<(PathBuf, TextPoint)>,
@@ -259,7 +280,9 @@ pub struct Unsaved {
     pub revision: u64,
     /// Changes whenever the saved text changes.
     pub baseline: u64,
+    /// The edited text.
     pub text: Rope,
+    /// The saved text the edits are measured against.
     pub saved: Rope,
     /// The digest of the saved text recovered edits started from, when the
     /// file no longer has that text. Storing it keeps the conflict across

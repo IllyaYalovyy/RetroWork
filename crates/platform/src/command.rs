@@ -14,14 +14,19 @@ use crate::{
 /// A registered command, without its handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
+    /// Unique id other code uses to run the command.
     pub id: CommandId,
+    /// The name shown in menus and the command palette.
     pub title: String,
+    /// The module that registered the command.
     pub owner: ModuleId,
 }
 
 /// What a command handler or view event handler can reach.
 pub struct CommandContext<'a> {
+    /// The application state the handler may read and change.
     pub shell: &'a mut Shell,
+    /// Services published by other modules.
     pub services: ServiceAccess<'a>,
     /// Arguments supplied by the menu item, key binding or caller.
     pub args: Option<&'a Value>,
@@ -138,12 +143,16 @@ pub struct SourceDefinition(pub CommandId);
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CommandError {
     #[error("unknown command `{0}`")]
+    /// No command is registered under the id.
     UnknownCommand(CommandId),
     #[error("invalid arguments: {0}")]
+    /// The arguments do not fit what the command expects; the text says why.
     InvalidArguments(String),
     #[error("{0}")]
+    /// The handler ran and failed; the text is shown to the user.
     Failed(String),
     #[error("commands kept scheduling further commands; stopped after {0}")]
+    /// Commands scheduled one another without end; holds the number run before stopping.
     RunawayChain(usize),
 }
 
@@ -164,6 +173,7 @@ pub type CommandAvailability =
 pub struct Choice {
     /// The stable, preferred id of the choice. Controls disambiguate duplicates.
     pub id: String,
+    /// The label shown for this choice.
     pub label: String,
     /// The arguments the command runs with when this is chosen.
     pub args: Value,

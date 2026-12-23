@@ -183,7 +183,9 @@ pub enum PostError {
 
 /// Rejected work remains owned by the caller and can be retried or explicitly dropped.
 pub struct RejectedCompletion {
+    /// Why the work was refused.
     pub reason: PostError,
+    /// The work that was not run.
     pub completion: Completion,
 }
 impl std::fmt::Debug for RejectedCompletion {

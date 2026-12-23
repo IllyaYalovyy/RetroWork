@@ -34,7 +34,9 @@ pub struct DocumentId(pub(crate) u64);
 pub struct Question {
     /// Names the question in control ids and the trace, such as `discard`.
     pub kind: &'static str,
+    /// Heading of the dialog.
     pub title: String,
+    /// Explanation of what will happen.
     pub detail: String,
     /// The label of the button that agrees.
     pub agree: &'static str,
@@ -76,13 +78,18 @@ enum Consent {
 
 /// A document open in the centre area.
 pub struct Document {
+    /// Identifies the document while it stays open.
     pub id: DocumentId,
+    /// The kind of document, which decides how it is opened and restored.
     pub kind: DocumentKind,
     /// The lookup and persistence key. A detached draft uses a key of its own.
     pub resource: String,
     pub(crate) resource_sequence: u64,
+    /// Tab title.
     pub title: String,
+    /// Supplies the document's content and handles its events.
     pub provider: Rc<dyn ViewProvider>,
+    /// The module that registered it.
     pub owner: ModuleId,
     pub(crate) backing_file: Option<PathBuf>,
     pub(crate) opened_paths: BTreeSet<PathBuf>,
@@ -147,7 +154,9 @@ pub(crate) enum ShellRequest {
 /// A directory selection requested by a plugin command.
 #[derive(Clone, Debug)]
 pub struct FolderRequest {
+    /// Label of the button that confirms the chosen folder.
     pub confirm: String,
+    /// Command that receives the chosen folder.
     pub command: CommandId,
     /// Arguments carried to the command only after the picker confirms a folder.
     /// The selected path supplies the `directory` argument.
@@ -157,34 +166,48 @@ pub struct FolderRequest {
 /// A system save dialog whose response belongs to a specific document.
 #[derive(Clone, Debug)]
 pub struct SavePathRequest {
+    /// The document being saved.
     pub document: DocumentId,
+    /// Folder the dialog starts in.
     pub directory: std::path::PathBuf,
+    /// File name the dialog starts with.
     pub name: String,
+    /// Command that receives the chosen path.
     pub command: CommandId,
 }
 
 /// A new file picker with an initial directory and name.
 #[derive(Clone, Debug)]
 pub struct NewPathRequest {
+    /// Folder the dialog starts in.
     pub directory: PathBuf,
+    /// File name the dialog starts with.
     pub name: String,
+    /// Command that receives the new path.
     pub command: CommandId,
 }
 
 /// A file rename prompt tied to the source selected when it opened.
 #[derive(Clone, Debug)]
 pub struct RenamePathRequest {
+    /// The file or folder being renamed.
     pub source: PathBuf,
+    /// Command that receives the new name.
     pub command: CommandId,
 }
 
 /// A path chooser requested by a plugin.
 #[derive(Clone, Debug)]
 pub enum PathRequest {
+    /// Choose an existing folder.
     Folder(FolderRequest),
+    /// Choose an existing file; the command receives it.
     File(CommandId),
+    /// Choose the path of a file to create.
     New(NewPathRequest),
+    /// Enter a new name for an existing path.
     Rename(RenamePathRequest),
+    /// Choose where to save a document.
     Save(SavePathRequest),
 }
 
@@ -228,9 +251,11 @@ pub enum FocusTarget {
 /// One entry of the semantic event trace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceEvent {
+    /// Position in the trace; grows by one per event.
     pub seq: u64,
     /// Dotted category, e.g. `command.executed` or `ui.mouse_down`.
     pub kind: String,
+    /// What happened, in words that tests can match.
     pub detail: String,
 }
 

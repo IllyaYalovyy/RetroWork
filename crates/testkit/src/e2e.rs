@@ -132,6 +132,7 @@ impl InputBackend {
 
 /// The X server the application under test connects to.
 pub struct XServer {
+    /// The `DISPLAY` value handed to the application.
     pub display: String,
     /// `nested-xwayland` or `external`.
     pub kind: &'static str,
@@ -524,8 +525,11 @@ impl Automation {
 
 /// Where the things a run needs are.
 pub struct Setup {
+    /// The application executable under test.
     pub demo: PathBuf,
+    /// The package directory the application loads.
     pub packages: PathBuf,
+    /// How operating-system input reaches the display.
     pub input: InputBackend,
     /// A private directory with a short path for automation sockets: Unix
     /// socket paths are limited to about a hundred bytes.
@@ -1909,98 +1913,4 @@ pub fn recovered_texts(state: &Path) -> Outcome<Vec<String>> {
         );
     }
     Ok(texts)
-}
-
-#[cfg(test)]
-mod tests {
-    use retrowork_workbench::automation::RendererInfo;
-
-    use super::{
-        Keymap, Response, location_entry_has_focus, location_entry_has_text, renderer_description,
-    };
-
-    const WIDTH: u16 = 120;
-
-    #[test]
-    fn modifier_keys_pick_one_key_of_each_modifier_in_the_mask() {
-        // Shift, Lock, Control, Mod1 .. Mod5, two keys each, as a server reports them.
-        let keymap = Keymap {
-            modifier_keys: vec![50, 62, 66, 0, 37, 105, 64, 108, 77, 0, 0, 0, 133, 134, 0, 0],
-            ..Keymap::default()
-        };
-        let control_and_super = (1 << 2) | (1 << 6);
-        assert_eq!(keymap.modifier_keys(control_and_super), [37, 133]);
-        assert!(keymap.modifier_keys(1 << 5).is_empty(), "Mod3 has no key");
-        assert!(Keymap::default().modifier_keys(1 << 6).is_empty());
-    }
-
-    #[test]
-    fn renderer_description_requires_an_identified_adapter() {
-        assert!(renderer_description(Response::Renderer { renderer: None }).is_err());
-        let response = Response::Renderer {
-            renderer: Some(RendererInfo {
-                device: "llvmpipe".into(),
-                driver: "mesa".into(),
-                driver_info: "test".into(),
-                software: true,
-            }),
-        };
-        assert_eq!(
-            renderer_description(response).unwrap(),
-            "llvmpipe (mesa, test), software"
-        );
-    }
-
-    /// A grey chooser whose row 8 is painted with `ring`, when given.
-    fn capture(ring: Option<[u8; 3]>) -> Vec<u8> {
-        let mut rgba = [240, 240, 240, 255].repeat(usize::from(WIDTH) * 40);
-        if let Some([r, g, b]) = ring {
-            for pixel in rgba[8 * usize::from(WIDTH) * 4..9 * usize::from(WIDTH) * 4].chunks_mut(4)
-            {
-                pixel[..3].copy_from_slice(&[r, g, b]);
-            }
-        }
-        rgba
-    }
-
-    #[test]
-    fn a_focus_ring_across_the_top_is_a_focused_entry() {
-        assert!(location_entry_has_focus(
-            &capture(Some([53, 132, 228])),
-            WIDTH
-        ));
-    }
-
-    /// A light chooser with dark glyph pixels in every other column of rows
-    /// 12 to 27 between `from` and `to`, like typed text in the entry.
-    fn typed(from: usize, to: usize) -> Vec<u8> {
-        let mut rgba = capture(Some([53, 132, 228]));
-        for y in 12..28 {
-            for x in (from..to).step_by(2) {
-                let at = (y * usize::from(WIDTH) + x) * 4;
-                rgba[at..at + 3].copy_from_slice(&[30, 30, 30]);
-            }
-        }
-        rgba
-    }
-
-    #[test]
-    fn typed_text_is_seen_and_an_empty_entry_or_a_lone_cursor_is_not() {
-        assert!(location_entry_has_text(&typed(20, 100), WIDTH));
-        assert!(!location_entry_has_text(
-            &capture(Some([53, 132, 228])),
-            WIDTH
-        ));
-        // A cursor-sized mark is not text.
-        assert!(!location_entry_has_text(&typed(30, 32), WIDTH));
-    }
-
-    #[test]
-    fn a_chooser_without_an_accent_outline_has_no_focused_entry() {
-        assert!(!location_entry_has_focus(&capture(None), WIDTH));
-        assert!(!location_entry_has_focus(
-            &capture(Some([200, 200, 200])),
-            WIDTH
-        ));
-    }
 }

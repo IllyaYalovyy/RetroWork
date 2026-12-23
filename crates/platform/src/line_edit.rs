@@ -50,6 +50,7 @@ pub enum LineEdit {
 pub struct TextChange {
     /// The bytes of the old text that are replaced.
     pub range: Range<usize>,
+    /// The replacement text.
     pub replacement: String,
     /// The selection in the new text.
     pub selection: Range<usize>,

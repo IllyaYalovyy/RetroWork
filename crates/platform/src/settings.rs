@@ -69,8 +69,11 @@ pub const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 /// Where the value in effect came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingSource {
+    /// The built-in default.
     Default,
+    /// The user's settings file.
     User,
+    /// The project's settings file.
     Project,
 }
 
@@ -162,16 +165,21 @@ impl<T: Clone + DeserializeOwned> Setting<T> {
 /// One registered setting as people see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingEntry {
+    /// The setting's name, as written in the settings files.
     pub key: String,
     /// The module that registered it.
     pub owner: ModuleId,
+    /// What the setting does, for the settings view.
     pub description: String,
     /// The default, as it would be written in TOML.
     pub default: String,
     /// The value in effect, as it would be written in TOML.
     pub value: String,
+    /// Which file the value in effect came from.
     pub source: SettingSource,
+    /// Whether a change takes effect only after a restart.
     pub restart_required: bool,
+    /// Whether only the user's settings file may set it, not a project's.
     pub user_only: bool,
     /// A value read after start-up that takes effect after a restart.
     pub pending: Option<String>,
@@ -180,9 +188,11 @@ pub struct SettingEntry {
 /// Why a settings file was not applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingProblem {
+    /// The settings file.
     pub file: PathBuf,
     /// The key the problem is about; `None` for the file as a whole.
     pub key: Option<String>,
+    /// What was wrong with the file or the key.
     pub reason: String,
 }
 

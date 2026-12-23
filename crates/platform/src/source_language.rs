@@ -39,7 +39,9 @@ const EDITOR_LANGUAGE_ALIASES: &[&str] = &[
 /// An opener and the text the editor inserts after it.
 #[derive(Clone, Copy, Debug)]
 pub struct ClosingPair {
+    /// The opening text.
     pub open: &'static str,
+    /// The text inserted after it.
     pub close: &'static str,
     /// Suppress insertion inside strings and comments when syntax is available.
     pub code_only: bool,

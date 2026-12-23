@@ -107,6 +107,7 @@ pub struct ServerStatus {
     pub name: String,
     /// The folder the server analyses.
     pub root: PathBuf,
+    /// What the server is doing now.
     pub state: ServerState,
     /// Reduced analysis capability and the reason reported by the running server.
     pub warning: Option<String>,
@@ -155,13 +156,23 @@ pub enum RequestError {
     Loading(String),
     /// The server has failed.
     #[error("{name} is not ready: {state}")]
-    NotReady { name: String, state: String },
+    NotReady {
+        /// The server's name.
+        name: String,
+        /// The server's state, in words.
+        state: String,
+    },
     /// Too many requests are waiting, or the server is not reading.
     #[error("{0} is busy; try again")]
     Busy(String),
     /// The server did not advertise the requested method.
     #[error("{name} does not advertise support for {method}")]
-    Unsupported { name: String, method: String },
+    Unsupported {
+        /// The server's name.
+        name: String,
+        /// The protocol method that was requested.
+        method: String,
+    },
     /// The document changed, moved or closed before the answer arrived, so the
     /// answer describes text that no longer exists. Also returned at once when
     /// the document has edits its server does not accept.
@@ -175,7 +186,12 @@ pub enum RequestError {
     TimedOut(String),
     /// The server answered with an error.
     #[error("the language server reported an error ({code}): {message}")]
-    Server { code: i32, message: String },
+    Server {
+        /// The protocol error code.
+        code: i32,
+        /// The server's error message.
+        message: String,
+    },
 }
 
 /// A protocol result with the loading context needed to present it.

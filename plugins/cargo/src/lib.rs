@@ -374,7 +374,9 @@ pub fn collect_dependency_files(project: &Project, line: &OutputLine, files: &mu
 /// The Cargo command used by an automatic check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckTool {
+    /// `cargo check`.
     Check,
+    /// `cargo clippy`, which also reports lints.
     Clippy,
 }
 

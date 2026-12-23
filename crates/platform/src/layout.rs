@@ -31,6 +31,7 @@ pub struct DockState {
     /// Width of the left dock, or height of the bottom dock or the lower left
     /// pane.
     pub size: f32,
+    /// Whether the dock is shown.
     pub visible: bool,
 }
 
@@ -43,8 +44,10 @@ pub struct DockLayout {
     /// The lower pane of the left dock, which is shown only while the dock is.
     #[serde(default = "default_left_lower")]
     pub left_lower: DockState,
+    /// The bottom dock's size and visibility.
     pub bottom: DockState,
     #[serde(default = "default_right_width")]
+    /// Width of the right dock.
     pub right_width: f32,
     /// The view of the bottom dock that is shown in the right dock instead. The
     /// right dock is hidden without one. The view of a module that is not loaded

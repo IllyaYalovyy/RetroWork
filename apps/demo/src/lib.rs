@@ -61,21 +61,28 @@ Options:
 /// How the demo was asked to start, from the command line and environment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
+    /// Whether the optional sample packages are enabled.
     pub samples: bool,
+    /// Directory of packages to load; `None` loads none.
     pub packages: Option<PathBuf>,
+    /// Where state and crash recovery are kept; `None` keeps nothing (`--no-state`).
     pub state_dir: Option<PathBuf>,
     /// Whether the last session's projects and documents are reopened.
     pub restore: bool,
     /// The user settings file; `None` uses only defaults and project settings.
     pub settings: Option<PathBuf>,
+    /// Initial window width and height in logical pixels.
     pub window_size: (f32, f32),
+    /// Unix socket that serves UI automation; `None` leaves automation off.
     pub automation_socket: Option<PathBuf>,
+    /// File written as the application quits; `None` writes nothing.
     pub exit_report: Option<PathBuf>,
     /// The program that reads crate modules for the project tree: the
     /// application's own executable, started with `--module-analysis`.
     pub module_worker: PathBuf,
     /// Whether to serve module analysis without opening a window.
     pub module_analysis: bool,
+    /// Whether to print the usage text and exit.
     pub help: bool,
     /// Whether to print build information without opening a window.
     pub version: bool,
@@ -103,9 +110,13 @@ impl Default for Options {
 /// Where things are when the command line does not say.
 #[derive(Clone, Debug, Default)]
 pub struct Environment {
+    /// `RETROWORK_PACKAGES`: the package directory.
     pub packages: Option<OsString>,
+    /// `XDG_STATE_HOME`: the base folder for persisted state.
     pub xdg_state_home: Option<OsString>,
+    /// `XDG_CONFIG_HOME`: the base folder for the user settings file.
     pub xdg_config_home: Option<OsString>,
+    /// `HOME`: the fallback base when an XDG folder is unset.
     pub home: Option<OsString>,
 }
 

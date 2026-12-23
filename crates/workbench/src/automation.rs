@@ -55,11 +55,17 @@ pub enum Request {
     /// The elements registered by the most recently prepared frame.
     Snapshot,
     /// Trace events with a sequence number above `after`.
-    Trace { after: u64 },
+    Trace {
+        /// Only events with a larger sequence number are returned.
+        after: u64,
+    },
     /// The GPU adapter the window renders with, as the renderer reports it.
     Renderer,
     /// Hands `event` to the window's event dispatch.
-    Inject { event: InjectedInput },
+    Inject {
+        /// The input to dispatch.
+        event: InjectedInput,
+    },
 }
 
 /// Input handed to the window's event dispatch.
@@ -67,30 +73,80 @@ pub enum Request {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum InjectedInput {
     /// Moves the pointer while preserving the current modifiers.
-    Move { x: f32, y: f32 },
+    Move {
+        /// Window x in logical pixels.
+        x: f32,
+        /// Window y in logical pixels.
+        y: f32,
+    },
     /// Move, press and release the left button at a window position.
-    Click { x: f32, y: f32, count: usize },
+    Click {
+        /// Window x in logical pixels.
+        x: f32,
+        /// Window y in logical pixels.
+        y: f32,
+        /// Click count: 2 for a double click.
+        count: usize,
+    },
     /// Move, press and release the right button at a window position.
-    RightClick { x: f32, y: f32 },
+    RightClick {
+        /// Window x in logical pixels.
+        x: f32,
+        /// Window y in logical pixels.
+        y: f32,
+    },
     /// Press the left button at `from`, move to `to` and release it.
-    Drag { from: (f32, f32), to: (f32, f32) },
+    Drag {
+        /// Window position where the button goes down.
+        from: (f32, f32),
+        /// Window position where the button is released.
+        to: (f32, f32),
+    },
     /// Turn the mouse wheel `notches` steps with the pointer at `at`.
-    Scroll { at: (f32, f32), notches: i32 },
+    Scroll {
+        /// Window position of the pointer.
+        at: (f32, f32),
+        /// Wheel steps; positive scrolls down, negative up.
+        notches: i32,
+    },
     /// Press and release a key chord such as `ctrl-shift-s`.
-    Key { keystroke: String },
+    Key {
+        /// The chord, in GPUI keystroke syntax.
+        keystroke: String,
+    },
     /// Type text into the focused element, one character at a time.
-    Text { text: String },
+    Text {
+        /// The characters to type.
+        text: String,
+    },
 }
 
 /// The answer to one [`Request`], one JSON object per line.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
 pub enum Response {
-    Snapshot { snapshot: UiSnapshot },
-    Trace { events: Vec<TraceEvent> },
-    Renderer { renderer: Option<RendererInfo> },
+    /// The answer to [`Request::Snapshot`].
+    Snapshot {
+        /// The registered elements.
+        snapshot: UiSnapshot,
+    },
+    /// The answer to [`Request::Trace`].
+    Trace {
+        /// The matching events, oldest first.
+        events: Vec<TraceEvent>,
+    },
+    /// The answer to [`Request::Renderer`].
+    Renderer {
+        /// The adapter; `None` when the renderer did not report one.
+        renderer: Option<RendererInfo>,
+    },
+    /// The request was carried out and has nothing to return.
     Done,
-    Error { message: String },
+    /// The request failed.
+    Error {
+        /// What went wrong.
+        message: String,
+    },
 }
 
 /// What the application records about itself as it quits.
@@ -135,7 +191,9 @@ pub fn write_exit_report_on_quit(path: PathBuf, workbench: Entity<Workbench>, cx
 pub struct RendererInfo {
     /// Device name, e.g. `AMD Radeon Vega 8 Graphics (RADV RAVEN)` or `llvmpipe`.
     pub device: String,
+    /// Graphics driver name.
     pub driver: String,
+    /// Driver version details as the driver reports them.
     pub driver_info: String,
     /// Whether the device is a CPU implementation such as lavapipe.
     pub software: bool,

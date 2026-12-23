@@ -14,6 +14,7 @@ pub struct ProjectIssue {
     pub action: String,
     /// The command and arguments to run through the platform.
     pub command: CommandId,
+    /// Arguments for `command`, as a JSON value.
     pub args: serde_json::Value,
 }
 

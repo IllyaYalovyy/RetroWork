@@ -21,6 +21,7 @@ pub struct Resolution {
     /// are ready at the same time the order is by id, so it never depends on
     /// registration order.
     pub order: Vec<usize>,
+    /// Modules that cannot load, by index, with the reason.
     pub rejected: BTreeMap<usize, RejectReason>,
 }
 

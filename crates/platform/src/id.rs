@@ -17,16 +17,26 @@ pub const MAX_ID_LEN: usize = 128;
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IdError {
     #[error("identifier is empty")]
+    /// The identifier has no characters.
     Empty,
     #[error("identifier `{0}` is longer than {MAX_ID_LEN} bytes")]
+    /// The identifier is longer than [`MAX_ID_LEN`].
     TooLong(String),
     #[error("identifier `{0}` has an empty segment")]
+    /// Two dots in a row, or a dot at either end.
     EmptySegment(String),
     #[error(
         "identifier `{id}` contains `{found}`; allowed: a-z, 0-9, `-`, `_`, with `.` between segments"
     )]
-    InvalidCharacter { id: String, found: char },
+    /// A character outside the allowed set.
+    InvalidCharacter {
+        /// The rejected identifier.
+        id: String,
+        /// The first character that is not allowed.
+        found: char,
+    },
     #[error("identifier `{0}` has a segment that does not start with a letter or digit")]
+    /// A segment starts with `-` or `_`.
     InvalidSegmentStart(String),
 }
 

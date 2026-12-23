@@ -431,6 +431,7 @@ impl Default for Session {
 /// An open project as other modules see it: where it is and what it generates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenProject {
+    /// Display name of the project.
     pub name: String,
     /// Canonical project directory.
     pub root: PathBuf,
