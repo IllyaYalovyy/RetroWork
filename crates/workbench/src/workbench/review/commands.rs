@@ -1,0 +1,329 @@
+//! What the user can do in a review: go from change to change, undo and stage
+//! changes, and choose how the texts are shown.
+
+use gpui::component::input::{EditorState, RopeExt as _};
+use retrowork_platform::{
+    changes::{Staged, undo_changes},
+    review::ReviewCommand,
+};
+
+use super::*;
+
+/// The lines that are selected in `state`, or that of the caret. A line that
+/// the selection only ends before is not selected.
+fn selected_lines(state: &EditorState) -> Range<usize> {
+    let text = state.text();
+    let selection = state.selected_range();
+    let line = |offset| text.offset_to_point(offset).row;
+    let first = line(selection.start);
+    let last = line(selection.end.max(selection.start + 1) - 1);
+    first..last.max(first) + 1
+}
+
+impl ReviewView {
+    /// Which change of all of them the user is at, if at one, counted from
+    /// one, and how many there are.
+    pub(super) fn place(&self) -> Option<(Option<usize>, usize)> {
+        let changes = |id: &String| self.files[id].layout.changes.len();
+        let count = self.order.iter().map(changes).sum();
+        let at = self.spot().and_then(|(index, line)| {
+            let before: usize = self.order[..index].iter().map(changes).sum();
+            let file = &self.files[&self.order[index]];
+            Some(before + file.layout.change_at_new(line)? + 1)
+        });
+        (count > 0).then_some((at, count))
+    }
+
+    /// The place of the change after the user, or before, and whether it is
+    /// on from the other end of the review. Collapsed files are left out.
+    fn neighbor(&self, forward: bool) -> Option<(Goal, bool)> {
+        let changes = |index: usize| {
+            let file = &self.files[&self.order[index]];
+            if file.collapsed {
+                &[]
+            } else {
+                file.layout.changes.as_slice()
+            }
+        };
+        let goal = |index: usize, change: usize| Goal {
+            file: self.order[index].clone(),
+            line: Some(changes(index)[change].new.start),
+            shown: false,
+        };
+        let (current, line) = self.current()?;
+        let line = line.unwrap_or(0);
+        let layout = &self.files[&self.order[current]].layout;
+        let at = layout.change_at_new(line);
+        let next = if forward {
+            at.map(|at| at + 1)
+                .or_else(|| (layout.changes.iter()).position(|change| change.new.start >= line))
+        } else {
+            match at {
+                Some(at) => at.checked_sub(1),
+                None => (layout.changes.iter()).rposition(|change| change.new.end <= line),
+            }
+        };
+        if let Some(next) = next.filter(|next| *next < changes(current).len()) {
+            return Some((goal(current, next), false));
+        }
+        // The rest of the files in the direction, and then those from the
+        // other end up to this one.
+        let count = self.order.len();
+        (1..=count)
+            .map(|step| {
+                let step = if forward { step } else { count - step };
+                let index = (current + step) % count;
+                let wrapped = if forward {
+                    index <= current
+                } else {
+                    index >= current
+                };
+                (index, wrapped)
+            })
+            .find(|(index, _)| !changes(*index).is_empty())
+            .map(|(index, wrapped)| {
+                let change = if forward { 0 } else { changes(index).len() - 1 };
+                (goal(index, change), wrapped)
+            })
+    }
+
+    /// The file at the top of the window.
+    fn first_in_view(&self) -> Option<usize> {
+        let top = self.scroll.top();
+        (self.sections.iter()).position(|section| section.rows_end() > top)
+    }
+
+    /// The file the user is in and the line, unless it left the review.
+    pub(super) fn spot(&self) -> Option<(usize, usize)> {
+        let spot = self.spot.as_ref()?;
+        let index = self.order.iter().position(|id| *id == spot.file)?;
+        Some((index, spot.line))
+    }
+
+    /// The file the user is in and the line. After it left the review it is
+    /// the file at the top of the window, which the user is not in yet.
+    fn current(&self) -> Option<(usize, Option<usize>)> {
+        (self.spot())
+            .map(|(index, line)| (index, Some(line)))
+            .or_else(|| Some((self.first_in_view()?, None)))
+    }
+
+    /// The file after the one the user is in, or before.
+    fn neighbor_file(&self, forward: bool) -> Option<Goal> {
+        let (current, line) = self.current()?;
+        let count = self.order.len();
+        let next = match line {
+            None if forward => current,
+            _ if forward => current + 1,
+            _ => current + count - 1,
+        };
+        Some(Goal {
+            file: self.order[next % count].clone(),
+            line: None,
+            shown: false,
+        })
+    }
+}
+
+impl Workbench {
+    /// Carries out `command` in the review in front, if there is one.
+    pub(in crate::workbench) fn run_review_command(
+        &mut self,
+        command: ReviewCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shell = self.platform.shell();
+        let group = shell.editor_groups().focused().id();
+        if let Some(document) = shell.front_document().map(|document| document.id) {
+            self.review_command_in((group, document), command, window, cx);
+        }
+    }
+
+    pub(super) fn review_command_in(
+        &mut self,
+        key: ReviewKey,
+        command: ReviewCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(review) = self.reviews.get_mut(&key) else {
+            return;
+        };
+        match command {
+            ReviewCommand::NextChange | ReviewCommand::PreviousChange => {
+                let forward = command == ReviewCommand::NextChange;
+                match review.neighbor(forward) {
+                    Some((goal, wrapped)) => {
+                        review.goal = Some(goal);
+                        if wrapped {
+                            let message = if forward {
+                                "Went on from the first change"
+                            } else {
+                                "Went on from the last change"
+                            };
+                            self.platform.shell_mut().set_status(message);
+                        }
+                    }
+                    None => (self.platform.shell_mut()).set_status("There are no changes to go to"),
+                }
+            }
+            ReviewCommand::NextFile | ReviewCommand::PreviousFile => {
+                let goal = review.neighbor_file(command == ReviewCommand::NextFile);
+                review.goal = goal;
+            }
+            ReviewCommand::ToggleSides => {
+                review.sides = Some(match review.sides() {
+                    Sides::Split => Sides::Unified,
+                    Sides::Unified => Sides::Split,
+                });
+            }
+            ReviewCommand::ToggleUnchanged => {
+                review.unchanged = !review.unchanged;
+                for file in review.files.values_mut() {
+                    file.set_unchanged(review.unchanged);
+                }
+            }
+            ReviewCommand::RevertChange | ReviewCommand::StageChange => {
+                let Some((id, lines)) = self.chosen_lines(key, cx) else {
+                    (self.platform.shell_mut())
+                        .set_status("Place the caret in a change of the review first");
+                    return;
+                };
+                if command == ReviewCommand::RevertChange {
+                    self.revert_lines(key, &id, lines, window, cx);
+                } else {
+                    self.stage_lines(key, &id, lines, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// The file with the caret, and the lines of its working text to act on:
+    /// the selected ones, or the whole change at the caret.
+    fn chosen_lines(&self, key: ReviewKey, cx: &App) -> Option<(String, Range<usize>)> {
+        let active = self.platform.shell().active_document()?.id;
+        let review = self.reviews.get(&key)?;
+        let (id, file) = (review.files.iter()).find(|(_, file)| file.document == Some(active))?;
+        let state = self.source_editors.get(&active)?.input.read(cx);
+        let lines = selected_lines(state);
+        if !state.selected_range().is_empty() {
+            return (!file.changes_in(&lines).is_empty()).then(|| (id.clone(), lines));
+        }
+        let change = file.layout.change_at_new(lines.start)?;
+        Some((id.clone(), file.layout.changes[change].new.clone()))
+    }
+
+    /// Undoes a change of the file `id`.
+    pub(super) fn revert_change(
+        &mut self,
+        key: ReviewKey,
+        id: &str,
+        change: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
+        let change = file.and_then(|file| file.layout.changes.get(change));
+        if let Some(lines) = change.map(|change| change.new.clone()) {
+            self.revert_lines(key, id, lines, window, cx);
+        }
+    }
+
+    /// Undoes what changed in `lines` of the working text, as one edit in the
+    /// file's editor that can be undone there. The caret goes to the place.
+    fn revert_lines(
+        &mut self,
+        key: ReviewKey,
+        id: &str,
+        lines: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
+        let Some((file, base)) =
+            file.and_then(|file| Some((file, file.file()?.base.as_ref()?.clone())))
+        else {
+            return;
+        };
+        let session = file
+            .document
+            .and_then(|document| self.platform.shell().document(document))
+            .and_then(|document| document.provider.session())
+            .filter(|session| !session.edits_protected());
+        let editor = (file.document).and_then(|document| self.source_editors.get(&document));
+        let (Some(_), Some(editor)) = (session, editor) else {
+            let message = "The file cannot be edited now";
+            self.platform.shell_mut().set_status(message);
+            return;
+        };
+        let input = editor.input.clone();
+        // The next frame shows a text that came in between.
+        if *input.read(cx).text() != *file.text {
+            return;
+        }
+        if let Some((range, text)) = undo_changes(&base, &file.text, &file.changes_in(&lines)) {
+            input.update(cx, |state, cx| {
+                let start = range.start;
+                state.set_selected_range(range, cx);
+                state.replace(text, window, cx);
+                state.set_selected_range(start..start, cx);
+                state.focus(window, cx);
+            });
+        }
+    }
+
+    /// Stages a change of the file `id`, or takes it out when it is staged.
+    pub(super) fn stage_change(
+        &mut self,
+        key: ReviewKey,
+        id: &str,
+        change: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
+        let change = file.and_then(|file| file.layout.changes.get(change));
+        if let Some(lines) = change.map(|change| change.new.clone()) {
+            self.stage_lines(key, id, lines, window, cx);
+        }
+    }
+
+    /// Stages what changed in `lines` of the working text, or takes these
+    /// changes out when all of them are staged.
+    fn stage_lines(
+        &mut self,
+        key: ReviewKey,
+        id: &str,
+        lines: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
+        let Some(file) = file.filter(|file| !file.staged.is_empty()) else {
+            let message = "Changes cannot be staged here";
+            self.platform.shell_mut().set_status(message);
+            return;
+        };
+        let touched: Vec<_> = (file.layout.changes.iter().zip(&file.staged))
+            .filter(|(change, _)| change.touches(&lines))
+            .collect();
+        let (Some((first, _)), Some((last, _))) = (touched.first(), touched.last()) else {
+            return;
+        };
+        let id = id.to_owned();
+        let event = if touched.iter().all(|(_, staged)| **staged == Staged::Yes) {
+            ReviewEvent::Unstage {
+                file: id,
+                lines: Some(first.old.start..last.old.end),
+            }
+        } else {
+            ReviewEvent::Stage {
+                file: id,
+                lines: Some(lines),
+            }
+        };
+        self.view_event(&ViewTarget::Document(key.1), event.into(), window, cx);
+    }
+}

@@ -6,6 +6,8 @@ use super::*;
 use gpui::component::{h_resizable, resizable_panel, v_resizable};
 use retrowork_platform::{DocumentId, EditorGroup, GroupId, SplitAxis, groups::MIN_SHARE};
 
+use crate::workbench::sources::Place;
+
 /// The prefix of the ids of the controls in the first and in the second group.
 pub(in crate::workbench) const GROUP_PREFIXES: [&str; 2] = ["doc", "doc2"];
 
@@ -18,13 +20,13 @@ struct DocumentTab {
     folder: Option<String>,
 }
 
-/// One group's view of a document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One view of a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::workbench) struct DocumentView {
-    pub(in crate::workbench) group: GroupId,
+    pub(in crate::workbench) place: Place,
     pub(in crate::workbench) document: DocumentId,
     /// The prefix of the ids of the view's controls.
-    pub(in crate::workbench) prefix: &'static str,
+    pub(in crate::workbench) prefix: SharedString,
 }
 
 impl Workbench {
@@ -34,6 +36,14 @@ impl Workbench {
         let focused = groups.focused().id();
         let position = (groups.groups().iter()).position(|group| group.id() == focused);
         GROUP_PREFIXES[position.unwrap_or(0)]
+    }
+
+    /// The prefix of the ids of the controls of the active document. A file of
+    /// a review has its own.
+    pub(in crate::workbench) fn active_prefix(&self) -> String {
+        let group = self.focused_prefix();
+        (self.active_review_path())
+            .map_or_else(|| group.to_owned(), |path| format!("{group}.review.{path}"))
     }
 
     /// The document area: one editor group, or two side by side or one above
@@ -124,9 +134,12 @@ impl Workbench {
         let content = match active.and_then(|id| Some((id, self.platform.document_content(id)?))) {
             Some((document, content)) => {
                 let view = DocumentView {
-                    group: group_id,
+                    place: Place {
+                        group: group_id,
+                        review: None,
+                    },
                     document,
-                    prefix,
+                    prefix: prefix.into(),
                 };
                 self.render_document(view, content, window, cx)
             }
@@ -210,8 +223,7 @@ impl Workbench {
             )
     }
 
-    /// The content of `view`, beside the comparison of its document when this
-    /// view is the one that shows it.
+    /// The content of `view`.
     fn render_document(
         &mut self,
         view: DocumentView,
@@ -219,33 +231,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let comparison = (self.compared_group(view.document) == Some(view.group))
-            .then(|| self.platform.shell().comparison(view.document).cloned())
-            .flatten();
-        let content = match content {
+        match content {
             ViewContent::Source(model) => self.render_source(view, model, window, cx),
+            ViewContent::Review(model) => self.render_review(view, model, window, cx),
             content => self.render_content(
-                view.prefix.to_owned(),
+                view.prefix.to_string(),
                 ViewTarget::Document(view.document),
                 content,
                 window,
                 cx,
             ),
-        };
-        match comparison {
-            Some(model) => self.render_comparison(model, content, window, cx),
-            None => content,
         }
-    }
-
-    /// The group that shows the comparison of `document`: the focused group
-    /// when it shows the document in front, or else the group that does.
-    fn compared_group(&self, document: DocumentId) -> Option<GroupId> {
-        let groups = self.platform.shell().editor_groups();
-        let front = |group: &&EditorGroup| group.active() == Some(document);
-        (Some(groups.focused()).filter(front))
-            .or_else(|| groups.groups().iter().find(front))
-            .map(EditorGroup::id)
     }
 
     /// Gives `group` the focus when a button goes down in it. A held left

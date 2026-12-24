@@ -120,7 +120,8 @@ pub(super) fn discover(directory: &Path) -> gix::Result<Option<gix::Repository>>
     Ok(Some(repo))
 }
 
-fn remove_drivers(repo: &mut gix::Repository, section: &str) -> gix::Result<()> {
+/// Takes every configured driver of `section` out of this handle.
+pub(super) fn remove_drivers(repo: &mut gix::Repository, section: &str) -> gix::Result<()> {
     let mut config = repo.config_snapshot_mut();
     let filters = config
         .sections_and_ids_by_name(section)
@@ -357,7 +358,8 @@ impl HeadBudget {
     }
 }
 
-fn external_clean_drivers(repo: &gix::Repository) -> gix::Result<BTreeSet<BString>> {
+/// The filters that run a program when a file is added.
+pub(super) fn external_clean_drivers(repo: &gix::Repository) -> gix::Result<BTreeSet<BString>> {
     Ok(gix::filter::Pipeline::options(repo)?
         .drivers
         .into_iter()
@@ -366,7 +368,8 @@ fn external_clean_drivers(repo: &gix::Repository) -> gix::Result<BTreeSet<BStrin
         .collect())
 }
 
-fn external_filter<'a>(
+/// The one of `drivers` that the attributes choose, if any.
+pub(super) fn external_filter<'a>(
     attrs: &gix::attrs::search::Outcome,
     drivers: &'a BTreeSet<BString>,
 ) -> Option<&'a BStr> {

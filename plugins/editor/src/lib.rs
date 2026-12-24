@@ -159,25 +159,22 @@ pub const COMMAND_FORWARD: &str = "editor.forward";
 /// Largest file opened or saved, in bytes.
 pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Navigates to `point` of `path`: opens it as a source document, or
-/// switches to the tab already showing it, and moves the cursor. The place
+/// Navigates to `point` of `path`: goes to it in the document in front when
+/// that one shows the file, such as a review, and else opens the file in a tab
+/// or switches to its tab. Moves the cursor. The place
 /// left is added to the navigation history when `path` is another file or
 /// `point` is far away. The status bar names the location. The file is read
 /// in the background; the request takes effect after the current command
 /// returns.
 pub fn open_source(shell: &mut Shell, path: &Path, point: TextPoint) {
     shell.set_status(format!("Source: {}:{point}", path.display()));
-    send(shell, path, ViewEvent::Jump(Some(point)));
+    go(shell, path, ViewEvent::Jump(Some(point)));
 }
 
 /// Jumps to a resolved location and records the previous source location, even on the same line.
 pub fn open_search_match(shell: &mut Shell, path: &Path, point: TextPoint) {
     shell.set_status(format!("Source: {}:{point}", path.display()));
-    send(
-        shell,
-        path,
-        ViewEvent::Native(retrowork_platform::NativeValue::new(SearchJump(point))),
-    );
+    go(shell, path, native(SearchJump(point)));
 }
 
 /// Carries the location of a project search match to the editor.
@@ -186,24 +183,56 @@ struct SearchJump(TextPoint);
 
 /// Navigates to `path` like [`open_source`] when the place in it is not known
 /// yet: the cursor stays, and [`reveal_source`] moves it later.
-pub fn open_source_file(shell: &mut Shell, path: &Path) {
-    send(shell, path, ViewEvent::Jump(None));
+pub fn go_to_source_file(shell: &mut Shell, path: &Path) {
+    go(shell, path, ViewEvent::Jump(None));
 }
 
-/// Finishes a navigation begun with [`open_source_file`]: moves the cursor of
+/// Asks a document to take the keyboard, with its cursor where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenFile;
+
+/// What a source document gets when the user opens its file: the place left is
+/// remembered, and the editor takes the keyboard.
+pub fn open_event() -> ViewEvent {
+    native(OpenFile)
+}
+
+/// Opens `path` in a tab, or switches to its tab, for the user to work in it.
+/// The cursor stays where it was when the file was open before.
+pub fn open_source_file(shell: &mut Shell, path: &Path) {
+    shell.set_status(format!("Source: {}", path.display()));
+    let resource = path.display().to_string();
+    shell.open_document_with_event(source_kind(), resource, open_event());
+}
+
+/// Finishes a navigation begun with [`go_to_source_file`]: moves the cursor of
 /// `path` to `point` without adding to the navigation history again.
 pub fn reveal_source(shell: &mut Shell, path: &Path, point: TextPoint) {
     shell.set_status(format!("Source: {}:{point}", path.display()));
-    send(shell, path, ViewEvent::Reveal(point));
+    go(shell, path, ViewEvent::Reveal(point));
 }
 
-/// Opens or activates the source at `path` and delivers `event` to it.
-fn send(shell: &mut Shell, path: &Path, event: ViewEvent) {
-    shell.open_document_with_event(
-        DocumentKind::literal(DOCUMENT_SOURCE),
-        path.display().to_string(),
-        event,
-    );
+fn source_kind() -> DocumentKind {
+    DocumentKind::literal(DOCUMENT_SOURCE)
+}
+
+fn native<T: Clone + PartialEq + std::fmt::Debug + 'static>(event: T) -> ViewEvent {
+    ViewEvent::Native(retrowork_platform::NativeValue::new(event))
+}
+
+/// Delivers `event`, a jump, to the source at `path`.
+fn go(shell: &mut Shell, path: &Path, event: ViewEvent) {
+    shell.go_to_document(source_kind(), path.display().to_string(), event);
+}
+
+/// Tells how a source text looks for which no configuration file decides.
+pub struct DefaultStyle(settings::StyleOf);
+
+impl DefaultStyle {
+    /// The font and the indentation from the settings in effect now.
+    pub fn get(&self) -> retrowork_platform::SourceStyle {
+        (self.0)(&indentation::FileIndentation::default())
+    }
 }
 
 /// The Editor module. It needs no other module.
@@ -220,6 +249,7 @@ impl Module for EditorModule {
         let languages = Rc::new(SourceLanguages::new(cx.module().clone()));
         cx.provide(Rc::clone(&languages))?;
         let style_of = settings::EditorSettings::register(cx)?.style_of();
+        cx.provide(Rc::new(DefaultStyle(style_of.clone())))?;
         let history = Rc::new(history::History::default());
         cx.observe_documents(history.clone());
         let factory = Rc::new(

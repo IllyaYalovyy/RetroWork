@@ -8235,6 +8235,7 @@ version = "0.8.7"
 dependencies = [
  "crossbeam-channel",
  "dap",
+ "gix-imara-diff",
  "notify 8.2.2",
  "nucleo",
  "regex",

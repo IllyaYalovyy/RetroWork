@@ -260,7 +260,7 @@ impl Navigation {
                     source,
                     focus_editor: definition,
                 });
-                retrowork_editor::open_source_file(shell, &found.file);
+                retrowork_editor::go_to_source_file(shell, &found.file);
             }
         }
     }

@@ -73,18 +73,23 @@ closed may require a new measurement.
 - Projects labels modified, added, deleted, untracked, conflicted and ignored
   paths. Deleted paths appear under the project root. The active project's
   branch or detached commit appears in the status bar. View > Git Changes
-  (Ctrl+Alt+G) groups each open worktree's staged and unstaged paths. Open a row
-  to compare the working document with a read-only snapshot of HEAD (staged)
-  or the index (unstaged). The working pane keeps the document's editor,
-  highlighting, language features, undo history and save behavior. View >
-  Next Change and Previous Change (Ctrl+Alt+J/K) move within and across files.
-  Revert Hunk (Ctrl+Alt+R) is an undoable edit at the caret. Close Comparison
-  returns to the full-width editor.
-- Review identifies absent sides, staged renames, binary and non-UTF-8
-  content, LF/CRLF and final-newline-only edits, and comparisons beyond its
-  limits. Review retains one base snapshot until another row is opened. The
-  panes scroll independently and hunk navigation reveals both positions.
-  Submodule commit changes appear in the parent project.
+  (Ctrl+Alt+G) groups each open worktree's staged and unstaged paths.
+- View > Review Changes (Ctrl+Alt+E), the toolbar and a double-click in Changes
+  open one review per worktree. It stacks all changed files in one scroll. The
+  right side is the working file in the document's own editor, so typing,
+  undo, save, highlighting, completion and navigation are those of the file.
+  The changes follow each edit at once. The sides stay level, with room left
+  beside added and removed lines, and one column shows both on request. The
+  changed words of a line are marked, unchanged lines are folded away and open
+  on request, and the marks beside the scrollbar show where changes are.
+- Each change has a check box that stages or unstages it and a button that
+  undoes it. Keys do the same for the change at the caret or the selected
+  lines. A file's header stages, opens, discards or collapses it. The review
+  compares with the last commit or with the index, and comes back after a
+  restart.
+- The review tells why it cannot show a file: binary or non-UTF-8 content, an
+  external filter, a link or submodule, or a size beyond its limits. It names
+  the old path of a staged rename.
 - The editable source gutter marks added, modified and deleted lines relative to
   the Git index, including unsaved edits. The marks stay in place while typing
   and move with their lines until the next refresh. Background refresh also
@@ -94,15 +99,14 @@ closed may require a new measurement.
   directories omit gutter marks and show the reason.
   See the limits in [Architecture](architecture.md#git-status).
 
-- The Changes context menu stages and unstages whole files. The comparison
-  can stage or discard a saved text hunk at the caret and unstage a selected
-  hunk in the read-only index patch. Status refreshes after each operation.
-  Discard confirms the named file or hunk and refuses dirty or saving buffers.
+- The Changes context menu stages, unstages and discards whole files. It
+  discards only what is saved and refuses files with unsaved edits. Status
+  refreshes after each operation.
 - The Changes message field creates or amends a commit from the selected
   worktree's index with native Git identity, hooks and signing. Commit and
   staging leave editor drafts intact and warn when staged content may differ.
   Failures are visible in Output. Commit messages use a single-line field.
-  The [Git architecture notes](architecture.md#git-writes) describe patch limits.
+  The [Git architecture notes](architecture.md#git-writes) describe the limits.
 - The Git menu and branch indicator target the active project's worktree.
   The branch picker filters local and remote-tracking branches. New Branch
   creates and switches at HEAD. Fetch, fast-forward Pull and Push use
@@ -675,8 +679,8 @@ closed may require a new measurement.
   scenario runs headlessly. The headless restart test
   `session_is_restored_into_the_window_after_a_restart` checks a log shown
   below another with the lower group grown.
-- **Limits.** Tabs cannot be dragged between groups. A comparison and a
-  table's filter field are shown in one group only.
+- **Limits.** Tabs cannot be dragged between groups. A table's filter field is
+  shown in one group only.
 
 ### Settings
 

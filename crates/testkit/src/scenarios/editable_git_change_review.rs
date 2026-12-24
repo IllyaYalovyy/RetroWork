@@ -1,4 +1,4 @@
-//! Native interactions with the Git Changes view and the editor.
+//! Native interactions with the Git Changes view, the review and the editor.
 
 use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
@@ -7,22 +7,18 @@ use crate::driver::{FileChange, Outcome, Ui};
 
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "editable-git-change-review",
-    proves: "opens HEAD and index comparisons, navigates and reverts hunks, undoes the revert, and edits and saves through the ordinary source",
+    proves: "edits, stages and undoes changes in the review of a worktree, follows them in the Changes view and the ordinary editor, and commits",
     run: NativeRun::GitProject(git_changes),
     checkpoints: &[
         "grouped-changes",
-        "changes-deleted",
-        "head-addition",
-        "reverted-hunk",
-        "append-revealed",
-        "base-selection",
-        "index-gutter",
+        "review-deleted",
+        "review-one-column",
+        "review-side-by-side",
+        "review-staged-change",
+        "review-against-staged",
         "project-deleted",
-        "saved-edit",
         "ordinary-gutter",
         "dock-tab-navigation",
-        "staged-hunk",
-        "confirm-discard-hunk",
         "commit-hook-failed",
         "commit-created",
         "commit-amended",
@@ -32,9 +28,8 @@ pub(super) const SCENARIO: NativeScenario = NativeScenario {
 const CHANGES: &str = "view.git.changes.node.";
 const PROJECT: &str = "view.projects.tree.node.p1/";
 const TAB: &str = "dock.left.tab.git.changes";
-const BASE: &str = "doc.comparison.base";
-const DIFF: &str = "doc.comparison";
-const BASE_SOURCE: &str = "doc.comparison.base.source";
+const NOTE_REVIEW: &str = "doc.review.src/note.txt";
+const PLACE: &str = "doc.review.place";
 const MESSAGE: &str = "view.git.changes.input";
 const COMMIT: &str = "view.git.changes.input.commit";
 const HISTORY: &str = "git-project/.git/logs/HEAD";
@@ -42,19 +37,26 @@ const NOTE: &str = "git-project/src/note.txt";
 const SCROLL: &str = "git-project/src/view-scroll.txt";
 const REJECT: &str = "git-project/.git/reject-commit";
 const WORKING: &str = "changed\nkeep\nalpha\nbeta\ngamma\nomega\nnew end\n";
+/// The working file after the scenario typed in the review.
+const EDITED: &str = "changed\nkeep\nalpha\nbeta\ngamma\nomega\nnew end here\n";
 
-/// Advances to the second hunk and checks that the shortcut reached it.
-pub fn next_git_change(ui: &mut Ui<'_>) -> Outcome {
+/// Goes to the next change of the review and checks that the shortcut did it.
+fn next_change(ui: &mut Ui<'_>, place: &str) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.press("ctrl-alt-j")?;
     ui.expect_trace(
         mark,
         &[
             ("ui.activate", "key.ctrl-alt-j"),
-            ("command.executed", "git.next-change"),
+            ("command.executed", "review.next-change"),
         ],
     )?;
-    ui.expect_text_contains("doc.position", "Ln 7,")
+    ui.expect_text(PLACE, place)
+}
+
+/// The control `part` of `src/note.txt` in the review.
+fn note(part: &str) -> String {
+    format!("{NOTE_REVIEW}{part}")
 }
 
 /// Opens Changes through the shortcut and checks the routed input.
@@ -93,14 +95,16 @@ fn gutter(ui: &mut Ui<'_>, line: usize, label: &str) -> Outcome {
 }
 
 pub(super) fn git_changes(ui: &mut Ui<'_>) -> Outcome {
-    review_git_changes(ui)?;
+    open_git_changes(ui)?;
+    ui.expect_text("status.git", "Git: git-fixture")?;
+    inspect_changes(ui)?;
+    review_changes(ui)?;
+    edit_ordinary_source(ui)?;
     exercise_git_writes(ui)
 }
 
-/// Exercises the editable comparison and project status controls.
-pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
-    open_git_changes(ui)?;
-    ui.expect_text("status.git", "Git: git-fixture")?;
+/// Folds the groups of the Changes view and checks their rows.
+fn inspect_changes(ui: &mut Ui<'_>) -> Outcome {
     let unstaged = git_row(ui, ":file:src/note.txt")?;
     let staged_file = git_row(ui, ":file:src/staged.txt")?;
     let deleted = git_row(ui, ":file:src/removed.txt")?;
@@ -138,61 +142,79 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     }
     expect_label(ui, &staged_file, "src/staged.txt [Added]")?;
     expect_label(ui, &unstaged, "src/note.txt [Modified]")?;
-    ui.checkpoint("grouped-changes")?;
     expect_label(ui, &deleted, "src/removed.txt [Deleted]")?;
-    ui.click(&deleted)?;
-    ui.expect_selected(&deleted, true)?;
-    ui.double_click(&deleted)?;
-    ui.expect_text_contains(BASE, "index · src/removed.txt")?;
-    ui.expect_text_contains(DIFF, "1 hunk")?;
-    ui.expect_text_contains("doc.empty", "No working file on disk")?;
-    ui.expect_absent("doc.source")?;
-    ui.checkpoint("changes-deleted")?;
+    ui.checkpoint("grouped-changes")
+}
 
+/// Works through the review: goes to files from the Changes view, edits the
+/// working file, and stages and undoes single changes.
+fn review_changes(ui: &mut Ui<'_>) -> Outcome {
+    let unstaged = git_row(ui, ":file:src/note.txt")?;
+    let deleted = git_row(ui, ":file:src/removed.txt")?;
+    let staged_file = git_row(ui, ":file:src/staged.txt")?;
+    ui.double_click(&deleted)?;
+    ui.expect_selected("doc.review.src/removed.txt", true)?;
+    ui.expect_text("doc.review.src/removed.txt", "Deleted +0 −1")?;
+    ui.checkpoint("review-deleted")?;
     ui.double_click(&staged_file)?;
-    ui.expect_text_contains("doc.source", "staged")?;
-    ui.expect_text_contains(BASE, "HEAD · src/staged.txt")?;
-    ui.expect_text_contains(DIFF, "No file in base")?;
-    ui.checkpoint("head-addition")?;
+    ui.expect_selected("doc.review.src/staged.txt", true)?;
+    ui.expect_text("doc.review.src/staged.txt.stage", "staged")?;
     ui.double_click(&unstaged)?;
-    ui.expect_text_contains("doc.source", "changed")?;
-    ui.expect_text_contains(BASE, "index · src/note.txt")?;
-    ui.expect_text_contains(DIFF, "2 hunks")?;
-    gutter(ui, 1, "Git: Modified")?;
+    ui.expect_focused(&note(".source"))?;
+    ui.expect_text(NOTE_REVIEW, "Modified +2 −3")?;
+    ui.expect_text(PLACE, "1 of 5 changes")?;
+    // There is no room for two columns until the user asks for them.
+    ui.expect_absent(&note(".old"))?;
+    ui.checkpoint("review-one-column")?;
+    ui.click("doc.review.sides")?;
+    ui.visible(&note(".old"))?;
+    ui.expect_focused(&note(".source"))?;
+
+    // The review follows what is typed in it.
+    next_change(ui, "2 of 5 changes")?;
+    ui.press("end")?;
+    ui.type_text(" here")?;
+    ui.expect_text(NOTE_REVIEW, "Modified +2 −3 unsaved")?;
+    ui.expect_file(NOTE, WORKING)?;
+    ui.checkpoint("review-side-by-side")?;
+
+    // Staging one change saves the file and leaves the other change out.
+    let mark = ui.trace_mark()?;
+    let stage = note(".change.2.stage");
+    ui.click(&stage)?;
+    ui.expect_trace(mark, &[("ui.activate", &stage)])?;
+    ui.expect_text(&stage, "staged")?;
+    ui.expect_text(&note(".change.1.stage"), "not staged")?;
+    ui.expect_file(NOTE, EDITED)?;
+    group_row(ui, "Staged", ":file:src/note.txt")?;
+    ui.expect_text(NOTE_REVIEW, "Modified +2 −3")?;
+    ui.checkpoint("review-staged-change")?;
+
+    ui.click(&note(".change.1.revert"))?;
+    ui.expect_text(NOTE_REVIEW, "Modified +1 −1 unsaved")?;
+    ui.press("ctrl-z")?;
+    ui.expect_text(NOTE_REVIEW, "Modified +2 −3")?;
+
+    // The change that is staged is no change against the index.
+    ui.click("doc.review.base")?;
+    ui.click("doc.review.base.index")?;
+    ui.expect_text(NOTE_REVIEW, "Modified +1 −2")?;
+    ui.checkpoint("review-against-staged")?;
+    ui.click("doc.review.base")?;
+    ui.click("doc.review.base.commit")?;
+    ui.expect_text(NOTE_REVIEW, "Modified +2 −3")?;
+
+    // The header opens the file on its own.
+    ui.click(&note(".open"))?;
+    ui.expect_focused("doc.source")?;
+    // The caret is where the undone edit left it.
+    ui.expect_text("doc.source", "keep")
+}
+
+/// Edits the file in its own tab and checks its marks and its project rows.
+fn edit_ordinary_source(ui: &mut Ui<'_>) -> Outcome {
+    gutter(ui, 1, "Git: Modified relative to index")?;
     gutter(ui, 2, "Git: Deleted")?;
-    next_git_change(ui)?;
-    git_menu(ui, "revert-hunk")?;
-    ui.expect_text_contains("doc.source", "old end")?;
-    ui.expect_text_contains(DIFF, "1 hunk")?;
-    ui.checkpoint("reverted-hunk")?;
-    ui.press("ctrl-z")?;
-    ui.expect_text_contains("doc.source", "new end")?;
-    ui.expect_text_contains(DIFF, "2 hunks")?;
-    ui.press("ctrl-alt-r")?;
-    ui.expect_text_contains("doc.source", "old end")?;
-    ui.press("ctrl-z")?;
-    ui.expect_text_contains(DIFF, "2 hunks")?;
-    git_menu(ui, "previous-change")?;
-    ui.expect_text_contains("doc.position", "Ln 1,")?;
-    git_menu(ui, "next-change")?;
-    ui.expect_text_contains("doc.position", "Ln 7,")?;
-    ui.press("ctrl-alt-j")?;
-    ui.expect_text_contains(BASE, "index · src/removed.txt")?;
-    ui.expect_text_contains(DIFF, "1 hunk")?;
-    ui.press("ctrl-alt-j")?;
-    ui.expect_text_contains(BASE, "index · src/view-scroll.txt")?;
-    ui.expect_text_contains("doc.position", "Ln 81,")?;
-    exercise_base_pane(ui)?;
-    ui.press("ctrl-alt-k")?;
-    ui.expect_text_contains(BASE, "index · src/removed.txt")?;
-    ui.expect_text_contains(DIFF, "1 hunk")?;
-    ui.press("ctrl-alt-k")?;
-    ui.expect_text_contains(BASE, "index · src/note.txt")?;
-    // The cursor was already on line 7; the hunk count shows the refresh.
-    ui.expect_text_contains(DIFF, "2 hunks")?;
-    ui.expect_text_contains("doc.position", "Ln 7,")?;
-    ui.press("ctrl-alt-k")?;
-    ui.expect_text_contains("doc.position", "Ln 1,")?;
     super::reach_dock_tab(ui, "left", super::PROJECTS_TAB)?;
     let note_row = format!("{PROJECT}file:src/note.txt");
     expect_label(ui, &note_row, "note.txt [Modified]")?;
@@ -202,7 +224,6 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
         &format!("{PROJECT}file:src/ignored.txt"),
         "ignored.txt [Ignored]",
     )?;
-    ui.checkpoint("index-gutter")?;
     let deleted = format!("{PROJECT}git-deleted:file:src/removed.txt");
     let project = format!("{PROJECT}project");
     expect_label(ui, &deleted, "src/removed.txt [Deleted]")?;
@@ -211,7 +232,7 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(&project, true)?;
     activate_deleted(ui, &deleted)?;
     ui.expect_selected(&project, true)?;
-    ui.expect_text_contains("doc.source", "changed")?;
+    ui.expect_text("doc.source", "keep")?;
     ui.checkpoint("project-deleted")?;
 
     ui.click("doc.source")?;
@@ -222,28 +243,9 @@ pub fn review_git_changes(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains("doc.selection", "extra")?;
     ui.press("end")?;
     ui.press("enter")?;
-    gutter(ui, 8, "Git: Added")?;
     ui.press("ctrl-s")?;
-    ui.expect_file("git-project/src/note.txt", &format!("{WORKING}extra\n"))?;
-    gutter(ui, 8, "Git: Added")?;
-    ui.checkpoint("saved-edit")?;
-    git_menu(ui, "close-comparison")?;
-    ui.expect_absent(DIFF)?;
-    ui.expect_focused("doc.source")?;
-    ui.press("up")?;
-    ui.expect_text_contains("doc.source", "extra")?;
-    gutter(ui, 1, "Git: Modified relative to index")?;
+    ui.expect_file(NOTE, &format!("{EDITED}extra\n"))?;
     gutter(ui, 8, "Git: Added relative to index")?;
-    ui.press("ctrl-end")?;
-    ui.type_text("ordinary")?;
-    ui.press("enter")?;
-    gutter(ui, 9, "Git: Added relative to index")?;
-    ui.press("ctrl-s")?;
-    ui.expect_file(
-        "git-project/src/note.txt",
-        &format!("{WORKING}extra\nordinary\n"),
-    )?;
-    gutter(ui, 9, "Git: Added relative to index")?;
     ui.checkpoint("ordinary-gutter")?;
 
     ui.expect_selected(TAB, false)?;
@@ -305,58 +307,33 @@ fn exercise_git_writes(ui: &mut Ui<'_>) -> Outcome {
     group_row(ui, "Staged", ":file:src/staged.txt")?;
     ui.expect_absent(&unstaged)?;
 
-    let note = group_row(ui, "Unstaged", ":file:src/note.txt")?;
-    ui.double_click(&note)?;
-    ui.expect_text_contains(DIFF, "2 hunks")?;
-    ui.click("doc.source")?;
-    ui.press("ctrl-home")?;
-    git_menu(ui, "stage-hunk")?;
-    ui.expect_text_contains("status.message", "Staged hunk")?;
-    let staged_note = group_row(ui, "Staged", ":file:src/note.txt")?;
-    ui.visible(&note)?;
-    ui.double_click(&staged_note)?;
-    ui.expect_text_contains(BASE, "HEAD · src/note.txt")?;
-    git_menu(ui, "staged-patch")?;
-    ui.expect_text_contains(DIFF, "Staged hunk 1 of 1")?;
-    ui.checkpoint("staged-hunk")?;
-    git_menu(ui, "unstage-hunk")?;
-    ui.expect_text_contains("status.message", "Unstaged hunk")?;
-    ui.expect_absent(&staged_note)?;
-    ui.double_click(&note)?;
-    ui.expect_text_contains(BASE, "index · src/note.txt")?;
-    ui.expect_text_contains(DIFF, "2 hunks")?;
-    ui.click("doc.source")?;
-    ui.press("ctrl-home")?;
-    git_menu(ui, "discard-hunk")?;
-    ui.expect_text_contains("dialog.git-discard.message", "working hunk")?;
-    ui.expect_text_contains("dialog.git-discard.message", "src/note.txt")?;
-    ui.checkpoint("confirm-discard-hunk")?;
-    ui.click("dialog.git-discard.cancel")?;
-    ui.expect_absent("dialog.git-discard.message")?;
-    ui.expect_file(NOTE, &format!("{WORKING}extra\nordinary\n"))?;
-    git_menu(ui, "discard-hunk")?;
-    ui.click("dialog.git-discard.confirm")?;
-    ui.expect_text_contains("status.message", "Discarded hunk")?;
-    ui.expect_absent("dialog.git-discard.message")?;
+    // The change at the caret by keyboard: staged, taken out again, undone.
+    let note_row = group_row(ui, "Unstaged", ":file:src/note.txt")?;
+    ui.double_click(&note_row)?;
+    ui.expect_text(PLACE, "1 of 5 changes")?;
+    ui.press("ctrl-alt-a")?;
+    ui.expect_text(&note(".change.1.stage"), "staged")?;
+    ui.press("ctrl-alt-a")?;
+    ui.expect_text(&note(".change.1.stage"), "not staged")?;
+    ui.press("ctrl-alt-r")?;
+    ui.expect_text(NOTE_REVIEW, "Modified +2 −1 unsaved")?;
+    ui.press("ctrl-s")?;
     let after = format!(
-        "old\nremove\n{}extra\nordinary\n",
-        WORKING.strip_prefix("changed\n").unwrap()
+        "old\nremove\n{}extra\n",
+        EDITED.strip_prefix("changed\n").unwrap()
     );
     ui.expect_file(NOTE, &after)?;
-
-    // Discard writes to disk before the editor's file watcher adopts the new text.
-    ui.expect_text_contains("doc.source", "old")?;
-    ui.expect_text_contains(DIFF, "1 hunk")?;
-    ui.click("doc.source")?;
+    ui.click(&note(".open"))?;
     ui.expect_focused("doc.source")?;
     ui.press("ctrl-end")?;
     ui.type_text("unsaved draft")?;
     ui.expect_text_contains("doc.source", "unsaved draft")?;
     ui.expect_text("doc.save-state", "Modified")?;
-    file_action(ui, &note, "discard-file")?;
+    let note_row = group_row(ui, "Unstaged", ":file:src/note.txt")?;
+    file_action(ui, &note_row, "discard-file")?;
     ui.expect_text_contains("status.message", "has unsaved edits")?;
     ui.expect_absent("dialog.git-discard.message")?;
-    file_action(ui, &note, "stage-file")?;
+    file_action(ui, &note_row, "stage-file")?;
     ui.expect_text_contains(
         "status.message",
         "Staged content may differ from unsaved editor text",
@@ -372,7 +349,7 @@ fn exercise_git_writes(ui: &mut Ui<'_>) -> Outcome {
     let external = format!("{before}new external change\n");
     ui.change_file(SCROLL, FileChange::Write(&external))?;
     ui.click("dialog.git-discard.confirm")?;
-    ui.expect_text_contains("status.message", "no longer matches")?;
+    ui.expect_text_contains("status.message", "changed in the meantime")?;
     ui.expect_absent("dialog.git-discard.message")?;
     ui.expect_file(SCROLL, &external)?;
     file_action(ui, &scroll, "discard-file")?;
@@ -422,57 +399,6 @@ fn exercise_git_writes(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains("doc.source", "unsaved draft")?;
     ui.expect_file(NOTE, &after)?;
     ui.checkpoint("commit-amended")
-}
-
-fn exercise_base_pane(ui: &mut Ui<'_>) -> Outcome {
-    let bounds = ui.visible(BASE_SOURCE)?.visible.expect("visible base pane");
-    let gutter_x = bounds.x + 22.;
-    let mark = ui.trace_mark()?;
-    ui.click_at(gutter_x, bounds.y + bounds.height - 10.)?;
-    ui.expect_focused(BASE_SOURCE)?;
-    ui.expect_text(BASE_SOURCE, "80..=80")?;
-    ui.expect_trace(mark, &[("ui.mouse_down", "")])?;
-    ui.checkpoint("append-revealed")?;
-
-    ui.click_at(gutter_x, bounds.y + 26.)?;
-    let before_scroll = ui.wait_for("a selected line at the top of the base pane", |frame| {
-        base_selection_start(frame.text(BASE_SOURCE)).is_some_and(|line| line < 80)
-    })?;
-    let before_scroll =
-        base_selection_start(before_scroll.text(BASE_SOURCE)).expect("selected base line");
-    let mark = ui.trace_mark()?;
-    ui.press("pageup")?;
-    ui.click_at(gutter_x, bounds.y + 26.)?;
-    ui.wait_for("base selection moved above the append", |frame| {
-        base_selection_start(frame.text(BASE_SOURCE)).is_some_and(|line| line < before_scroll)
-    })?;
-    ui.expect_trace(mark, &[("ui.key_down", "pageup"), ("ui.mouse_down", "")])?;
-    let mark = ui.trace_mark()?;
-    ui.press("home")?;
-    ui.click_at(gutter_x, bounds.y + 16.)?;
-    ui.expect_text(BASE_SOURCE, "1..=1")?;
-    ui.expect_trace(mark, &[("ui.key_down", "home"), ("ui.mouse_down", "")])?;
-    let mark = ui.trace_mark()?;
-    ui.press("shift-down")?;
-    ui.expect_text(BASE_SOURCE, "1..=2")?;
-    ui.expect_trace(mark, &[("ui.key_down", "shift-down")])?;
-    ui.checkpoint("base-selection")
-}
-
-fn base_selection_start(value: Option<&str>) -> Option<usize> {
-    value?.split_once("..=")?.0.parse().ok()
-}
-
-pub(super) fn git_menu(ui: &mut Ui<'_>, item: &str) -> Outcome {
-    ui.click("menu.view")?;
-    let mark = ui.trace_mark()?;
-    let control = format!("menu.view.{item}");
-    let command = format!("git.{item}");
-    ui.click(&control)?;
-    ui.expect_trace(
-        mark,
-        &[("ui.activate", &control), ("command.executed", &command)],
-    )
 }
 
 fn activate_deleted(ui: &mut Ui<'_>, row: &str) -> Outcome {

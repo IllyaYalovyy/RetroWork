@@ -1,0 +1,821 @@
+//! What a review draws around the texts: its toolbar, the headers of the
+//! files, the controls of each change, the rows that stand for hidden lines,
+//! and the marks beside the scrollbar.
+
+use gpui::{
+    assets::IconName,
+    component::{
+        Disableable as _, Icon,
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        menu::{DropdownMenu as _, PopupMenuItem},
+    },
+    fill, linear_color_stop, linear_gradient, size,
+};
+use retrowork_platform::{
+    changes::{Block, Staged},
+    review::{FileChange, ReviewCommand},
+};
+
+use super::{
+    super::render::probed_tooltip,
+    file::{OPEN_AT_ONCE, OPEN_STEP},
+    *,
+};
+
+/// Height of the toolbar.
+const TOOLBAR: f32 = 30.;
+/// The width below which the toolbar leaves out what the files show as well.
+const NARROW: f32 = 620.;
+/// Width of the marks beside the scrollbar.
+const MARK: f32 = 4.;
+
+/// The letter and the colour that stand for what happened to a file.
+fn badge(change: FileChange) -> (&'static str, Tone) {
+    match change {
+        FileChange::Added => ("A", Tone::Info),
+        FileChange::Modified => ("M", Tone::Warning),
+        FileChange::Deleted => ("D", Tone::Error),
+        FileChange::Renamed => ("R", Tone::Info),
+        FileChange::Conflicted => ("!", Tone::Error),
+    }
+}
+
+/// `count` with its noun, such as `1 file` or `2 files`.
+fn counted(count: usize, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
+}
+
+/// Lines added and removed, in their colours.
+fn counts((added, removed): (usize, usize)) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .gap_1p5()
+        .child(
+            div()
+                .text_color(gpui::rgb(0x2da44e))
+                .child(format!("+{added}")),
+        )
+        .child(
+            div()
+                .text_color(tone(Tone::Error))
+                .child(format!("−{removed}")),
+        )
+}
+
+impl Workbench {
+    /// A small button that shows `icon` and says in its tooltip what it does.
+    /// The keyboard stays where it is.
+    fn review_button(
+        &self,
+        id: String,
+        icon: IconName,
+        tip: impl Into<String>,
+        cx: &Context<Self>,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let tip = tip.into();
+        div()
+            .id(eid(id.clone()))
+            .relative()
+            .flex_none()
+            .size(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.))
+            .text_color(text_muted())
+            .hover(|style| style.bg(hover()).text_color(text()))
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.activated(&id);
+                    act(this, window, cx);
+                    cx.notify();
+                }
+            }))
+            .tooltip(probed_tooltip(
+                tip.clone(),
+                format!("{id}.tooltip"),
+                &self.frame,
+            ))
+            .child(Icon::new(icon).size(px(14.)))
+            .child(Probe::new(id, Role::Button, tip).element(&self.frame))
+    }
+
+    /// A button of the toolbar that runs a command of the review.
+    fn review_command(
+        &self,
+        drawn: &Drawn,
+        name: &str,
+        icon: IconName,
+        command: ReviewCommand,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let title = command.title();
+        let id = CommandId::literal(command.id());
+        let tip = match self.keymap.chord(Scope::Workbench, &id, None) {
+            Some(chord) => format!("{title} ({})", chord.display()),
+            None => title.to_owned(),
+        };
+        let key = drawn.key;
+        let control = format!("{}.{name}", drawn.prefix);
+        self.review_button(control, icon, tip, cx, move |this, window, cx| {
+            this.review_command_in(key, command, window, cx);
+        })
+    }
+
+    /// The row above the files: what they are compared with, how much changed,
+    /// and the ways to move and to look.
+    pub(super) fn review_toolbar(
+        &self,
+        drawn: &Drawn,
+        review: &ReviewView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let model = drawn.model;
+        let total = (model.files.iter()).fold((0, 0), |total, file| {
+            let (added, removed) = review.files[&file.id].counts();
+            (total.0 + added, total.1 + removed)
+        });
+        let split = review.sides() == Sides::Split;
+        let any_open = review.files.values().any(|file| !file.collapsed);
+        let key = drawn.key;
+        let summary = format!(
+            "{}, +{} −{}",
+            counted(model.files.len(), "file"),
+            total.0,
+            total.1
+        );
+        let narrow = drawn.width < NARROW;
+        let place = review.place();
+        let position = place.map(|(change, count)| match change {
+            Some(change) if narrow => format!("{change}/{count}"),
+            None if narrow => count.to_string(),
+            Some(change) => format!("{change} of {}", counted(count, "change")),
+            None => counted(count, "change"),
+        });
+        div()
+            .relative()
+            .flex_none()
+            .h(px(TOOLBAR))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(chrome())
+            .border_b_1()
+            .border_color(border())
+            .children(self.review_bases(drawn, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .gap_2()
+                    .child(counted(model.files.len(), "file"))
+                    .child(counts(total))
+                    .child(
+                        Probe::new(format!("{}.summary", drawn.prefix), Role::Text, summary)
+                            .element(&self.frame),
+                    ),
+            )
+            .children(model.note.clone().map(|note| {
+                div()
+                    .relative()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(tone(Tone::Warning))
+                    .child(note.clone())
+                    .child(
+                        Probe::new(format!("{}.note", drawn.prefix), Role::Text, note)
+                            .element(&self.frame),
+                    )
+            }))
+            .child(div().flex_1())
+            .children(position.map(|position| {
+                div()
+                    .relative()
+                    .flex_none()
+                    .text_color(text_muted())
+                    .child(position.clone())
+                    .child(
+                        Probe::new(format!("{}.place", drawn.prefix), Role::Text, position)
+                            .element(&self.frame),
+                    )
+            }))
+            .child(self.review_command(
+                drawn,
+                "previous",
+                IconName::ArrowUp,
+                ReviewCommand::PreviousChange,
+                cx,
+            ))
+            .child(self.review_command(
+                drawn,
+                "next",
+                IconName::ArrowDown,
+                ReviewCommand::NextChange,
+                cx,
+            ))
+            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(border()))
+            .child(self.review_command(
+                drawn,
+                "sides",
+                if split {
+                    IconName::Rows2
+                } else {
+                    IconName::Columns2
+                },
+                ReviewCommand::ToggleSides,
+                cx,
+            ))
+            .child(self.review_command(
+                drawn,
+                "unchanged",
+                if review.unchanged {
+                    IconName::FoldVertical
+                } else {
+                    IconName::UnfoldVertical
+                },
+                ReviewCommand::ToggleUnchanged,
+                cx,
+            ))
+            .child(self.review_button(
+                format!("{}.collapse", drawn.prefix),
+                if any_open {
+                    IconName::ListChevronsDownUp
+                } else {
+                    IconName::ListChevronsUpDown
+                },
+                if any_open {
+                    "Collapse all files"
+                } else {
+                    "Expand all files"
+                },
+                cx,
+                move |this, _, _| {
+                    if let Some(review) = this.reviews.get_mut(&key) {
+                        for file in review.files.values_mut() {
+                            file.collapsed = any_open;
+                        }
+                    }
+                },
+            ))
+            .into_any_element()
+    }
+
+    /// The choice of what the files are compared with.
+    fn review_bases(&self, drawn: &Drawn, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let bases = &drawn.model.bases;
+        let chosen = bases.get(drawn.model.base)?.label.clone();
+        let id = format!("{}.base", drawn.prefix);
+        let target = ViewTarget::Document(drawn.key.1);
+        let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
+        let (bases, base, control) = (bases.clone(), drawn.model.base, id.clone());
+        let label = if drawn.width < NARROW {
+            chosen.clone()
+        } else {
+            format!("Compared with: {chosen}")
+        };
+        let button = Button::new(eid(id.clone()))
+            .xsmall()
+            .ghost()
+            .child(div().child(label))
+            .dropdown_caret(true)
+            .disabled(bases.len() < 2)
+            .dropdown_menu(move |menu, _, _| {
+                (bases.iter().enumerate()).fold(menu, |menu, (index, choice)| {
+                    let item = format!("{control}.{}", choice.id);
+                    let (label, frame) = (choice.label.clone(), Rc::clone(&frame));
+                    let (owner, target) = (owner.clone(), target.clone());
+                    let (id, control) = (choice.id.clone(), control.clone());
+                    menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            div().relative().child(label.clone()).child(
+                                Probe::new(item.clone(), Role::MenuItem, label.clone())
+                                    .selected(index == base)
+                                    .element(&frame),
+                            )
+                        })
+                        .checked(index == base)
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.activated(&control);
+                                let event = ReviewEvent::Compare(id.clone()).into();
+                                this.view_event(&target, event, window, cx);
+                            });
+                        }),
+                    )
+                })
+            });
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .child(button)
+                .child(
+                    Probe::new(id, Role::Button, "Compared with")
+                        .value(chosen)
+                        .element(&self.frame),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The row that names the file at `index` and has the actions for all of it.
+    pub(super) fn review_header(
+        &self,
+        drawn: &Drawn,
+        index: usize,
+        state: &FileView,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let file = &drawn.model.files[index];
+        let key = drawn.key;
+        let prefix = format!("{}.{}", drawn.prefix, file.path);
+        let (letter, color) = badge(file.change);
+        let (added, removed) = state.counts();
+        let dirty = (drawn.documents[index].session()).is_some_and(|session| {
+            let status = session.status();
+            status.dirty && !status.saving
+        });
+        let (folder, name) = match file.path.rsplit_once('/') {
+            Some((folder, name)) => (format!("{folder}/"), name.to_owned()),
+            None => (String::new(), file.path.clone()),
+        };
+        let value = format!(
+            "{} +{added} −{removed}{}",
+            file.change.label(),
+            if dirty { " unsaved" } else { "" }
+        );
+        let toggle = {
+            let id = file.id.clone();
+            move |this: &mut Self| {
+                let review = this.reviews.get_mut(&key);
+                if let Some(file) = review.and_then(|review| review.files.get_mut(&id)) {
+                    file.collapsed = !file.collapsed;
+                }
+            }
+        };
+        let (icon, tip) = if state.collapsed {
+            (IconName::ChevronRight, "Expand")
+        } else {
+            (IconName::ChevronDown, "Collapse")
+        };
+        let event = |event: ReviewEvent| {
+            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                this.view_event(
+                    &ViewTarget::Document(key.1),
+                    event.clone().into(),
+                    window,
+                    cx,
+                );
+            }
+        };
+        let open = event(ReviewEvent::OpenTab(file.id.clone()));
+        let exists = file.working.is_some() || drawn.documents[index].open().is_some();
+        let discard = if file.change == FileChange::Deleted {
+            "Restore the file"
+        } else if file.change == FileChange::Added {
+            "Delete the file"
+        } else {
+            "Discard all changes in the file"
+        };
+        div()
+            .id(eid(prefix.clone()))
+            .px_1p5()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .bg(chrome_dark())
+            .border_t_1()
+            .border_b_1()
+            .border_color(border())
+            .relative()
+            .when(active, |header| {
+                let bar = div().absolute().left_0().top_0().bottom_0().w(px(3.));
+                header.child(bar.bg(accent()))
+            })
+            .on_click(cx.listener({
+                let toggle = toggle.clone();
+                move |this, _: &ClickEvent, _, cx| {
+                    toggle(this);
+                    cx.notify();
+                }
+            }))
+            .child(
+                self.review_button(format!("{prefix}.toggle"), icon, tip, cx, {
+                    move |this, _, _| toggle(this)
+                }),
+            )
+            .children((drawn.model.stages).then(|| {
+                self.stage_box(
+                    format!("{prefix}.stage"),
+                    state.file_staged(file),
+                    "the file",
+                    cx,
+                    {
+                        let id = file.id.clone();
+                        move |this, stage, window, cx| {
+                            let (file, lines) = (id.clone(), None);
+                            let event = if stage {
+                                ReviewEvent::Stage { file, lines }
+                            } else {
+                                ReviewEvent::Unstage { file, lines }
+                            };
+                            this.view_event(&ViewTarget::Document(key.1), event.into(), window, cx);
+                        }
+                    },
+                )
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(14.))
+                    .text_center()
+                    .text_color(tone(color))
+                    .child(letter),
+            )
+            .child(
+                div()
+                    .id(eid(format!("{prefix}.open")))
+                    .relative()
+                    .min_w_0()
+                    .flex()
+                    .when(exists, |path| {
+                        path.cursor_pointer()
+                            .hover(|style| style.text_color(accent()))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                open(this, window, cx);
+                            }))
+                            .tooltip(probed_tooltip(
+                                "Open in a tab".to_owned(),
+                                format!("{prefix}.open.tooltip"),
+                                &self.frame,
+                            ))
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(text_muted())
+                            .child(folder),
+                    )
+                    .child(div().flex_none().child(name))
+                    .child(
+                        Probe::new(format!("{prefix}.open"), Role::Button, file.path.clone())
+                            .element(&self.frame),
+                    ),
+            )
+            .children(file.old_path.clone().map(|old| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(text_muted())
+                    .child(format!("← {old}"))
+            }))
+            .children(dirty.then(|| {
+                div()
+                    .flex_none()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(tone(Tone::Warning))
+            }))
+            .child(div().flex_1())
+            .when(file.problem.is_none(), |row| {
+                row.child(counts((added, removed)))
+            })
+            .child(self.review_button(
+                format!("{prefix}.discard"),
+                IconName::Undo2,
+                discard,
+                cx,
+                event(ReviewEvent::Discard(file.id.clone())),
+            ))
+            .child(
+                Probe::new(prefix, Role::Row, file.path.clone())
+                    .value(value)
+                    .selected(active)
+                    .element(&self.frame),
+            )
+    }
+
+    /// A box that shows and chooses whether `what` is in the next commit.
+    fn stage_box(
+        &self,
+        id: String,
+        staged: Staged,
+        what: &str,
+        cx: &Context<Self>,
+        act: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Div {
+        let (value, tip) = match staged {
+            Staged::No => ("not staged", format!("Stage {what}")),
+            Staged::Partly => ("partly staged", format!("Stage the rest of {what}")),
+            Staged::Yes => ("staged", format!("Unstage {what}")),
+        };
+        div()
+            .relative()
+            .flex_none()
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Checkbox::new(eid(id.clone()))
+                    .xsmall()
+                    .checked(staged == Staged::Yes)
+                    .indeterminate(staged == Staged::Partly)
+                    .tooltip(tip.clone())
+                    .on_change(cx.listener({
+                        let id = id.clone();
+                        move |this, _: &bool, window, cx| {
+                            cx.stop_propagation();
+                            this.activated(&id);
+                            act(this, staged != Staged::Yes, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Probe::new(id, Role::Button, tip)
+                    .value(value)
+                    .element(&self.frame),
+            )
+    }
+
+    /// The strip beside the working text: the colour of each change and, in
+    /// its first row in view, the controls to stage and to undo it.
+    pub(super) fn review_strip(
+        &self,
+        drawn: &Drawn,
+        index: usize,
+        state: &FileView,
+        left: f32,
+        slice: Slice,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let file = &drawn.model.files[index];
+        let row = f64::from(f32::from(drawn.row_height));
+        let (removed, added) = side_colors(cx);
+        let key = drawn.key;
+        let mut children = Vec::new();
+        for placed in &state.layout.blocks {
+            let Block::Change(number) = placed.block else {
+                continue;
+            };
+            let top = placed.row as f64 * row - slice.above;
+            let bottom = top + placed.rows as f64 * row;
+            if bottom <= 0. || top >= slice.height {
+                continue;
+            }
+            let (old, new) = state.side_lines(number);
+            let band = |top: f64, bottom: f64| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .w_full()
+                    .top(px(top as f32))
+                    .h(px((bottom - top) as f32))
+            };
+            if state.panes == Panes::Both {
+                let color = |lines: usize, side: SideColors| {
+                    if lines == 0 { side.blank } else { side.line }
+                };
+                children.push(
+                    band(top, bottom)
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(color(old, removed), 0.),
+                            linear_color_stop(color(new, added), 1.),
+                        ))
+                        .into_any_element(),
+                );
+            } else {
+                let split = top + old as f64 * row;
+                children.push(band(top, split).bg(removed.line).into_any_element());
+                children.push(band(split, bottom).bg(added.line).into_any_element());
+            }
+            // Only a change to an existing text can be handled by itself.
+            if file.base.is_none() || file.working.is_none() {
+                continue;
+            }
+            let at = top.max(0.).min(bottom - row);
+            let id = format!("{}.{}.change.{}", drawn.prefix, file.path, number + 1);
+            let stage = state.staged.get(number).map(|staged| {
+                let file = file.id.clone();
+                self.stage_box(
+                    format!("{id}.stage"),
+                    *staged,
+                    "this change",
+                    cx,
+                    move |this, _, window, cx| {
+                        this.stage_change(key, &file, number, window, cx);
+                    },
+                )
+            });
+            let revert = self.review_button(
+                format!("{id}.revert"),
+                IconName::Undo2,
+                "Undo this change",
+                cx,
+                {
+                    let file = file.id.clone();
+                    move |this, window, cx| this.revert_change(key, &file, number, window, cx)
+                },
+            );
+            children.push(
+                div()
+                    .absolute()
+                    .left_0()
+                    .w_full()
+                    .top(px(at as f32))
+                    .h(drawn.row_height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .children(stage)
+                    .child(revert)
+                    .into_any_element(),
+            );
+        }
+        div()
+            .absolute()
+            .left(px(left))
+            .w(px(STRIP))
+            .h_full()
+            .overflow_hidden()
+            .border_r_1()
+            .border_color(border_light())
+            .when(state.panes == Panes::Both, |strip| strip.border_l_1())
+            .bg(surface())
+            .children(children)
+            .into_any_element()
+    }
+
+    /// The rows that stand for hidden lines. A click shows the lines.
+    pub(super) fn hidden_rows(
+        &self,
+        drawn: &Drawn,
+        index: usize,
+        state: &FileView,
+        slice: Slice,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let file = &drawn.model.files[index];
+        let row = f64::from(f32::from(drawn.row_height));
+        let key = drawn.key;
+        let last = state.layout.rows();
+        let mut rows = Vec::new();
+        for placed in &state.layout.blocks {
+            let Block::Hidden { old, lines, .. } = placed.block else {
+                continue;
+            };
+            let top = placed.row as f64 * row - slice.above;
+            if top + row <= 0. || top >= slice.height {
+                continue;
+            }
+            let show = |lines: Range<usize>| {
+                let id = file.id.clone();
+                move |this: &mut Self| {
+                    let review = this.reviews.get_mut(&key);
+                    if let Some(file) = review.and_then(|review| review.files.get_mut(&id)) {
+                        file.show_old_lines(lines.clone());
+                    }
+                }
+            };
+            let id = format!("{}.{}.hidden.{}", drawn.prefix, file.path, old + 1);
+            let long = lines > OPEN_AT_ONCE;
+            let more = |name: &str, icon, tip: &str, lines| {
+                let show = show(lines);
+                self.review_button(format!("{id}.{name}"), icon, tip, cx, move |this, _, _| {
+                    show(this)
+                })
+                .into_any_element()
+            };
+            // The lines at the start and at the end of a file have a change on
+            // one side only.
+            let above = (long && placed.row > 0).then(|| {
+                more(
+                    "above",
+                    IconName::ChevronDown,
+                    "Show more lines after the ones above",
+                    old..old + OPEN_STEP,
+                )
+            });
+            let below = (long && placed.row + 1 < last).then(|| {
+                more(
+                    "below",
+                    IconName::ChevronUp,
+                    "Show more lines before the ones below",
+                    old + lines - OPEN_STEP..old + lines,
+                )
+            });
+            let label = counted(lines, "unchanged line");
+            let all = show(old..old + lines);
+            rows.push(
+                div()
+                    .id(eid(id.clone()))
+                    .absolute()
+                    .top(px(top as f32))
+                    .left_0()
+                    .w_full()
+                    .h(drawn.row_height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .bg(chrome())
+                    .text_color(text_muted())
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hover()).text_color(text()))
+                    .block_mouse_except_scroll()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.activated(&id);
+                            all(this);
+                            cx.notify();
+                        }
+                    }))
+                    .children(above)
+                    .child(Icon::new(IconName::UnfoldVertical).size(px(12.)))
+                    .child(label.clone())
+                    .children(below)
+                    .child(Probe::new(id.clone(), Role::Button, label).element(&self.frame))
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    /// The scrollbar of the review, with a mark for each change beside it.
+    pub(super) fn review_marks(
+        &self,
+        drawn: &Drawn,
+        review: &ReviewView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (removed, added) = side_colors(cx);
+        let content = review.scroll.content().max(1.);
+        let height = review.scroll.height();
+        let mut marks: Vec<(f32, f32, gpui::Hsla)> = Vec::new();
+        for (file, section) in drawn.model.files.iter().zip(&review.sections) {
+            let state = &review.files[&file.id];
+            if state.collapsed {
+                continue;
+            }
+            for placed in &state.layout.blocks {
+                let Block::Change(number) = placed.block else {
+                    continue;
+                };
+                let top = section.rows_top() + placed.row as f64 * review.row_height;
+                let tall = placed.rows as f64 * review.row_height;
+                let top = (top / content * height) as f32;
+                let tall = ((tall / content * height) as f32).max(2.);
+                // Marks that fall on each other are drawn once.
+                if marks.last().is_some_and(|(last, _, _)| top - last < 1.) {
+                    continue;
+                }
+                let (_, new) = state.side_lines(number);
+                let color = if new == 0 { removed.word } else { added.word };
+                marks.push((top, tall, color.opacity(0.9)));
+            }
+        }
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(SCROLLBAR))
+            .h_full()
+            .border_l_1()
+            .border_color(border_light())
+            .bg(surface())
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        for (top, tall, color) in marks {
+                            let at = bounds.origin + point(px(0.), px(top));
+                            let mark = gpui::Bounds::new(at, size(px(MARK), px(tall)));
+                            window.paint_quad(fill(mark, color));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                Scrollbar::vertical(&review.scroll).id(eid(format!("{}.scrollbar", drawn.prefix))),
+            )
+            .into_any_element()
+    }
+}

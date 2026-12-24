@@ -1,17 +1,42 @@
-//! Native Git writes and the patches used to guard them.
+//! Native Git writes, and the patches that guard those that lose work.
 
 mod index_edit;
 
-use std::{io::Write, path::Path, sync::mpsc, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
 
 use retrowork_platform::{
     Inbox, TextLine, Tone,
     task::{self, Cancellation, CapturedBytes, ProcessSpec, TaskEvent, TaskOutcome},
 };
 
-use super::{repository::Kind, review::Target};
+use super::repository::Kind;
 
+/// Shown when a file is no longer as the user saw it.
+pub(super) const STALE: &str = "The file changed in the meantime. Look at it again and retry.";
 const MAX_PATCH: usize = 4 * 1024 * 1024;
+
+/// A changed file and the side of the index that a write acts on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Target {
+    pub(super) root: PathBuf,
+    /// Relative to the root.
+    pub(super) path: PathBuf,
+    /// Whether the change is between the last commit and the index.
+    pub(super) staged: bool,
+    pub(super) kind: Kind,
+    pub(super) renamed_from: Option<PathBuf>,
+}
+
+impl Target {
+    fn utf8_path(&self) -> Result<&str, String> {
+        (self.path.to_str()).ok_or_else(|| "The path of this file is not UTF-8".into())
+    }
+}
 
 /// Targets the selected worktree while retaining the user's Git configuration.
 pub(super) fn git(root: &Path) -> ProcessSpec {
@@ -177,6 +202,74 @@ pub(super) fn file(task: &WriteTask, target: &Target) -> Result<(), String> {
     })
 }
 
+/// The mode and the id of the file's index entry, unless it has none or is in
+/// conflict.
+fn entry(base: &ProcessSpec, target: &Target) -> Result<Option<(String, String)>, String> {
+    let list = base.clone().args(["ls-files", "--stage", "-z", "--"]);
+    let output = checked(query(list.args([target.utf8_path()?]))?)?;
+    let entry = index_edit::records(&output)
+        .find(|(_, path)| *path == target.path)
+        .and_then(|(record, _)| {
+            let mut fields = std::str::from_utf8(record).ok()?.split(['\t', ' ']);
+            let (mode, id, stage) = (fields.next()?, fields.next()?, fields.next()?);
+            (stage == "0").then(|| (mode.to_owned(), id.to_owned()))
+        });
+    Ok(entry)
+}
+
+/// The id of the file's index entry, if it has one.
+pub(super) fn entry_id(target: &Target) -> Result<Option<String>, String> {
+    Ok(entry(&git(&target.root), target)?.map(|(_, id)| id))
+}
+
+/// Makes `text` the content of the file in the index and returns the id of
+/// the new entry. The text passes the filters that `git add` applies. The
+/// file keeps its mode. Fails when the entry is not the one with the id
+/// `expected`, which the text was made from.
+pub(super) fn stage_text(
+    task: &WriteTask,
+    target: &Target,
+    expected: Option<&str>,
+    text: &str,
+) -> Result<String, String> {
+    reject_directory(target)?;
+    let path = target.utf8_path()?;
+    let input = input_file(text.as_bytes())?;
+    let mut id = String::new();
+    index_edit::edit(task, target, |base| {
+        let current = entry(base, target)?;
+        if current.as_ref().map(|(_, id)| id.as_str()) != expected {
+            return Err(STALE.into());
+        }
+        let mode = current.map_or_else(|| new_mode(target).to_owned(), |(mode, _)| mode);
+        let hash = base
+            .clone()
+            .args(["hash-object", "-w", "--path", path, "--"]);
+        let output = checked(query(hash.args([&*input.path().to_string_lossy()]))?)?;
+        id = String::from_utf8_lossy(&output).trim().to_owned();
+        let entry = format!("{mode},{id},{path}");
+        task.write(
+            base.clone()
+                .args(["update-index", "--add", "--cacheinfo", &entry]),
+        )
+    })?;
+    Ok(id)
+}
+
+/// The mode that Git gives a file that is new in the index.
+fn new_mode(target: &Target) -> &'static str {
+    use std::os::unix::fs::PermissionsExt as _;
+    let executable = (target.root.join(&target.path).metadata())
+        .is_ok_and(|metadata| metadata.permissions().mode() & 0o100 != 0);
+    if executable { "100755" } else { "100644" }
+}
+
+/// Writes the staged version of a file that is gone from disk.
+pub(super) fn restore(target: &Target) -> Result<(), String> {
+    let spec = git(&target.root).args(["checkout-index", "--", target.utf8_path()?]);
+    checked(query(spec)?).map(drop)
+}
+
 /// A directory pathspec could act on unrelated children if a file was replaced.
 pub(super) fn reject_directory(target: &Target) -> Result<(), String> {
     if target
@@ -197,13 +290,11 @@ pub(super) fn input_file(bytes: &[u8]) -> Result<tempfile::NamedTempFile, String
     Ok(input)
 }
 
-/// Reads one literal-path patch. It carries Git's own blob IDs and file header.
-pub(super) fn diff(target: &Target, single_hunk: bool) -> Result<Vec<u8>, String> {
-    diff_with(git(&target.root), target, single_hunk)
-}
-
-fn diff_with(mut base: ProcessSpec, target: &Target, single_hunk: bool) -> Result<Vec<u8>, String> {
-    let path = target.path.to_str().ok_or("This patch path is not UTF-8")?;
+/// Reads the patch of one file. It carries Git's own blob IDs and file header.
+/// A file of the kind `Untracked` must not be in the index, unless `added`.
+pub(super) fn diff(target: &Target, added: bool) -> Result<Vec<u8>, String> {
+    let mut base = git(&target.root);
+    let path = target.utf8_path()?;
     // Literal pathspecs still match descendants. A second pathspec excludes
     // the directory so this patch can only describe the selected file.
     base.args.retain(|arg| arg != "--literal-pathspecs");
@@ -227,17 +318,12 @@ fn diff_with(mut base: ProcessSpec, target: &Target, single_hunk: bool) -> Resul
         "--output-indicator-new=+",
         "--output-indicator-old=-",
         "--output-indicator-context= ",
-        if single_hunk {
-            "--unified=0"
-        } else {
-            "--unified=3"
-        },
     ]);
     let untracked = !target.staged && target.kind == Kind::Untracked;
     if untracked {
         reject_directory(target)?;
         let tracked = query(tracked_spec)?;
-        if !checked(tracked)?.is_empty() {
+        if !added && !checked(tracked)?.is_empty() {
             return Err(STALE.into());
         }
         // --no-index accepts filesystem paths rather than Git pathspecs.
@@ -272,8 +358,7 @@ fn diff_with(mut base: ProcessSpec, target: &Target, single_hunk: bool) -> Resul
         .filter(|line| line.starts_with(b"diff --git "));
     let first = headers.next();
     if let Some(second) = headers.next()
-        && (single_hunk
-            || Some(second) != first
+        && (Some(second) != first
             || headers.next().is_some()
             || !lines
                 .clone()
@@ -287,160 +372,23 @@ fn diff_with(mut base: ProcessSpec, target: &Target, single_hunk: bool) -> Resul
     Ok(patch)
 }
 
-/// Returns the byte offsets of the unified hunk headers.
-pub(super) fn hunks(patch: &[u8]) -> Vec<usize> {
-    patch
-        .split_inclusive(|&b| b == b'\n')
-        .scan(0, |offset, line| {
-            let start = *offset;
-            *offset += line.len();
-            Some((start, line))
-        })
-        .filter_map(|(offset, line)| line.starts_with(b"@@ ").then_some(offset))
-        .collect()
-}
-
-fn split_line(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let end = bytes.iter().position(|&byte| byte == b'\n')?;
-    Some((&bytes[..end], &bytes[end + 1..]))
-}
-
-/// The range and payload of a hunk, ignoring Git's optional function label.
-fn same_hunk(native: &[u8], displayed: &[u8]) -> bool {
-    let Some((head, body)) = split_line(native) else {
-        return false;
-    };
-    let Some(end) = head.windows(3).position(|bytes| bytes == b" @@") else {
-        return false;
-    };
-    split_line(displayed).is_some_and(|(header, text)| header == &head[..end + 3] && text == body)
-}
-
-pub(super) const STALE: &str =
-    "The Git change no longer matches. Reopen the comparison and try again.";
-
-/// Extracts only the selected text hunk and its file header. Mode changes are
-/// left in place for the whole-file action.
-fn select(patch: &[u8], selection: HunkSelection<'_>, reverse: bool) -> Result<Vec<u8>, String> {
-    let offsets = hunks(patch);
-    let first = *offsets.first().ok_or(STALE)?;
-    let mut candidates = offsets.iter().enumerate().map(|(index, &start)| {
-        (
-            index,
-            &patch[start..offsets.get(index + 1).copied().unwrap_or(patch.len())],
-        )
-    });
-    let (_, body) = candidates
-        .find(|(index, body)| match selection {
-            HunkSelection::Working(expected) => same_hunk(body, expected),
-            HunkSelection::Staged { snapshot, hunk } => *index == hunk && patch == snapshot,
-        })
-        .ok_or(STALE)?;
-    let header = &patch[..first];
-    let mut result = Vec::with_capacity(first + body.len());
-    for line in header.split_inclusive(|&b| b == b'\n') {
-        if !line.starts_with(b"old mode ") && !line.starts_with(b"new mode ") {
-            result.extend_from_slice(line);
-        }
-    }
-    let (header, body) = split_line(body).ok_or(STALE)?;
-    result.extend_from_slice(rebase_header(header, reverse)?.as_bytes());
-    result.extend_from_slice(body);
-    Ok(result)
-}
-
-/// A standalone hunk keeps its input-side position and drops offsets from
-/// preceding changes on the output side. Zero-count ranges are gap positions.
-fn rebase_header(header: &[u8], reverse: bool) -> Result<String, String> {
-    fn range(field: &str, sign: char) -> Option<(usize, usize)> {
-        let field = field.strip_prefix(sign)?;
-        match field.split_once(',') {
-            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
-            None => Some((field.parse().ok()?, 1)),
-        }
-    }
-    let header = std::str::from_utf8(header).map_err(|_| STALE)?;
-    let mut fields = header.split_ascii_whitespace();
-    if fields.next() != Some("@@") {
-        return Err(STALE.into());
-    }
-    let (mut old_start, old_count) = range(fields.next().ok_or(STALE)?, '-').ok_or(STALE)?;
-    let (mut new_start, new_count) = range(fields.next().ok_or(STALE)?, '+').ok_or(STALE)?;
-    if reverse {
-        old_start = new_start
-            .checked_sub(usize::from(new_count != 0))
-            .ok_or(STALE)?
-            + usize::from(old_count != 0);
-    } else {
-        new_start = old_start
-            .checked_sub(usize::from(old_count != 0))
-            .ok_or(STALE)?
-            + usize::from(new_count != 0);
-    }
-    Ok(format!(
-        "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
-    ))
-}
-
-/// Revalidates the selected hunk while holding the real index lock.
-pub(super) fn index_hunk(
-    task: &WriteTask,
-    target: &Target,
-    selection: HunkSelection<'_>,
-) -> Result<(), String> {
-    index_edit::edit(task, target, |base| {
-        let snapshot = diff_with(base.clone(), target, true)?;
-        let patch = select(&snapshot, selection, target.staged)?;
-        apply_with(base.clone(), &patch, true, target.staged, true)
-    })
-}
-
-/// Selects a working hunk for discard. Its displayed range is retained for the question.
-pub(super) fn discard_hunk(snapshot: &[u8], shown: &[u8]) -> Result<Vec<u8>, String> {
-    select(snapshot, HunkSelection::Working(shown), true)
-}
-
-pub(super) enum HunkSelection<'a> {
-    Working(&'a [u8]),
-    Staged { snapshot: &'a [u8], hunk: usize },
-}
-
-/// Asks Git to verify and atomically apply the patch to the index, or to check
-/// the preimage on disk before reversing it. Whitespace bytes are kept as shown.
-pub(super) fn apply(target: &Target, patch: &[u8], single_hunk: bool) -> Result<(), String> {
-    apply_with(git(&target.root), patch, false, true, single_hunk)
-}
-
-fn apply_with(
-    base: ProcessSpec,
-    patch: &[u8],
-    index: bool,
-    reverse: bool,
-    single_hunk: bool,
-) -> Result<(), String> {
-    if patch.is_empty() || !patch.starts_with(b"diff --git ") {
+/// Undoes `patch` on disk. Git first checks that the file is as the patch left
+/// it, and changes nothing otherwise.
+pub(super) fn undo(target: &Target, patch: &[u8]) -> Result<(), String> {
+    if !patch.starts_with(b"diff --git ") {
         return Err(STALE.into());
     }
     let input = input_file(patch)?;
-    let mut spec = base.args([
+    let spec = git(&target.root).args([
         "-c",
         "apply.ignoreWhitespace=no",
         "apply",
         "--whitespace=nowarn",
+        "--reverse",
+        "--",
+        &input.path().to_string_lossy(),
     ]);
-    for (enabled, flag) in [
-        (index, "--cached"),
-        (reverse, "--reverse"),
-        (single_hunk, "--unidiff-zero"),
-    ] {
-        if enabled {
-            spec.args.push(flag.into());
-        }
-    }
-    spec.args
-        .extend(["--".into(), input.path().to_string_lossy().into_owned()]);
-    checked(query(spec)?)?;
-    Ok(())
+    checked(query(spec)?).map(drop)
 }
 
 #[cfg(test)]
@@ -448,17 +396,10 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::git::{
-        repository::tests::{git as fixture_git, init},
-        review::Base,
-    };
+    use crate::git::repository::tests::{git as fixture_git, init};
 
     fn file(target: &Target) -> Result<(), String> {
         super::file(&WriteTask::default(), target)
-    }
-
-    fn index_hunk(target: &Target, selection: HunkSelection<'_>) -> Result<(), String> {
-        super::index_hunk(&WriteTask::default(), target, selection)
     }
 
     fn run(root: &Path, args: &[&str]) -> Vec<u8> {
@@ -480,107 +421,47 @@ mod tests {
     }
 
     #[test]
-    fn selects_exact_working_bytes_and_retries_after_an_index_lock() {
+    fn a_staged_text_replaces_only_the_entry_it_was_made_from() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let path = root.join("source.txt");
-        let original = "old\nkeep\nother\n";
-        let working = "first\nkeep\nsecond\n";
         init(root);
-        fs::write(&path, original).unwrap();
+        fs::write(root.join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+        fs::write(&path, "new\r\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let task = WriteTask::default();
         let change = target(root, false, Kind::Untracked);
-        file(&change).unwrap();
-        fs::write(&path, working).unwrap();
-        let change = target(root, false, Kind::Modified);
-        let review =
-            Base::load(&change).compare(&change, crate::git::review::Working::ReadOnly(working));
-        let shown = review.hunks[0].patch();
+        assert_eq!(entry_id(&change).unwrap(), None);
+        let first = stage_text(&task, &change, None, "first\r\n").unwrap();
+        assert_eq!(entry_id(&change).unwrap().as_ref(), Some(&first));
+        assert_eq!(run(root, &["show", ":source.txt"]), b"first\n");
+        let listed = run(root, &["ls-files", "--stage"]);
+        assert!(listed.starts_with(b"100755 "), "the file is executable");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"new\r\n",
+            "the disk is as it was"
+        );
 
+        let stale = stage_text(&task, &change, None, "second\r\n");
+        assert_eq!(stale.unwrap_err(), STALE);
         let lock = root.join(".git/index.lock");
         fs::write(&lock, b"held by another writer").unwrap();
-        assert!(
-            index_hunk(&change, HunkSelection::Working(shown.as_bytes()))
-                .unwrap_err()
-                .contains("index.lock")
-        );
-        assert_eq!(run(root, &["show", ":source.txt"]), original.as_bytes());
+        let locked = stage_text(&task, &change, Some(&first), "second\r\n");
+        assert!(locked.unwrap_err().contains("index.lock"));
+        assert_eq!(run(root, &["show", ":source.txt"]), b"first\n");
         fs::remove_file(&lock).unwrap();
+        stage_text(&task, &change, Some(&first), "second\r\n").unwrap();
+        assert_eq!(run(root, &["show", ":source.txt"]), b"second\n");
+        assert!(!lock.exists());
 
-        fs::write(&path, "changed elsewhere\nkeep\nsecond\n").unwrap();
-        assert_eq!(
-            index_hunk(&change, HunkSelection::Working(shown.as_bytes())).unwrap_err(),
-            STALE,
-        );
-        fs::write(&path, working).unwrap();
-        index_hunk(&change, HunkSelection::Working(shown.as_bytes())).unwrap();
-        assert_eq!(run(root, &["show", ":source.txt"]), b"first\nkeep\nother\n");
-        assert_eq!(fs::read(&path).unwrap(), working.as_bytes());
-
-        let staged = target(root, true, Kind::Added);
-        file(&staged).unwrap();
-        assert!(run(root, &["ls-files", "--", "source.txt"]).is_empty());
-        assert_eq!(fs::read(&path).unwrap(), working.as_bytes());
-    }
-
-    #[test]
-    fn later_insertions_and_reverse_deletions_use_the_application_side() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let path = root.join("source.txt");
-        let original = "a\nb\nc\nd\ne\nf\ng\nh\n";
-        init(root);
-        fs::write(&path, original).unwrap();
-        fixture_git(root, &["add", "."]);
-        fixture_git(root, &["commit", "-m", "Base"]);
-
-        let change = target(root, false, Kind::Modified);
-        let inserted = "a\nfirst\nb\nc\nd\ne\nsecond\nf\ng\nh\n";
-        fs::write(&path, inserted).unwrap();
-        let patch = diff(&change, true).unwrap();
-        let offsets = hunks(&patch);
-        assert_eq!(offsets.len(), 2);
-        let shown =
-            Base::load(&change).compare(&change, crate::git::review::Working::ReadOnly(inserted));
-        let second = shown.hunks[1].patch();
-        index_hunk(&change, HunkSelection::Working(second.as_bytes())).unwrap();
-        assert_eq!(
-            run(root, &["show", ":source.txt"]),
-            b"a\nb\nc\nd\ne\nsecond\nf\ng\nh\n"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), inserted);
-
-        let deleted = "a\nc\nd\ne\ng\nh\n";
-        fs::write(&path, deleted).unwrap();
-        file(&change).unwrap();
-        let staged = target(root, true, Kind::Modified);
-        let patch = diff(&staged, true).unwrap();
-        assert_eq!(hunks(&patch).len(), 2);
-        index_hunk(
-            &staged,
-            HunkSelection::Staged {
-                snapshot: &patch,
-                hunk: 1,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            run(root, &["show", ":source.txt"]),
-            b"a\nc\nd\ne\nf\ng\nh\n"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), deleted);
-
-        fs::write(&path, original).unwrap();
-        file(&change).unwrap();
-        fs::write(&path, deleted).unwrap();
-        let patch = diff(&change, true).unwrap();
-        assert_eq!(hunks(&patch).len(), 2);
-        let shown =
-            Base::load(&change).compare(&change, crate::git::review::Working::ReadOnly(deleted));
-        let second = shown.hunks[1].patch();
-        let reversal = discard_hunk(&patch, second.as_bytes()).unwrap();
-        apply(&change, &reversal, true).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "a\nc\nd\ne\nf\ng\nh\n");
-        assert_eq!(run(root, &["show", ":source.txt"]), original.as_bytes());
+        fs::remove_file(&path).unwrap();
+        restore(&change).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second\r\n");
+        fs::write(&path, "typed\r\n").unwrap();
+        assert!(restore(&change).is_err(), "a file is never overwritten");
+        assert_eq!(fs::read(&path).unwrap(), b"typed\r\n");
     }
 
     #[test]
@@ -609,19 +490,9 @@ mod tests {
         row.kind = Kind::Deleted;
         row.path = "p".into();
         assert!(file(&row).is_err());
-        let patch = diff(&row, true).unwrap();
-        assert_eq!(hunks(&patch).len(), 1);
+        let patch = diff(&row, false).unwrap();
         assert!(!patch.windows(3).any(|part| matches!(part, b"p/a" | b"p/b")));
-        assert!(
-            index_hunk(
-                &row,
-                HunkSelection::Staged {
-                    snapshot: &patch,
-                    hunk: 0
-                }
-            )
-            .is_err()
-        );
+        assert!(stage_text(&WriteTask::default(), &row, None, "text\n").is_err());
         assert_eq!(run(root, &["ls-files", "--stage", "-z"]), children);
 
         fixture_git(root, &["commit", "-m", "Directory"]);
@@ -632,45 +503,6 @@ mod tests {
         row.path = "p/a".into();
         assert!(file(&row).is_err());
         assert_eq!(run(root, &["ls-files", "--stage", "-z"]), parent_index);
-    }
-
-    #[test]
-    fn index_transaction_blocks_an_intervening_git_write_and_releases_on_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let path = root.join("source.txt");
-        init(root);
-        fs::write(&path, "a\nb\n").unwrap();
-        fixture_git(root, &["add", "."]);
-        fs::write(&path, "a\ninsert\nb\n").unwrap();
-        let change = target(root, false, Kind::Modified);
-        let shown = Base::load(&change).compare(
-            &change,
-            crate::git::review::Working::ReadOnly("a\ninsert\nb\n"),
-        );
-        let shown = shown.hunks[0].patch();
-        let shown = shown.as_bytes();
-        assert_eq!(
-            index_edit::edit(&WriteTask::default(), &change, |base| {
-                let fresh = diff_with(base.clone(), &change, true)?;
-                let patch = select(&fresh, HunkSelection::Working(shown), false)?;
-                let competing = query(git(root).args(["add", "source.txt"]))?;
-                assert!(checked(competing).unwrap_err().contains("index.lock"));
-                apply_with(base.clone(), &patch, true, false, true)?;
-                Err("interrupted before publication".into())
-            })
-            .unwrap_err(),
-            "interrupted before publication"
-        );
-        assert_eq!(run(root, &["show", ":source.txt"]), b"a\nb\n");
-        assert!(!root.join(".git/index.lock").exists());
-
-        fixture_git(root, &["add", "source.txt"]);
-        assert_eq!(
-            index_hunk(&change, HunkSelection::Working(shown)).unwrap_err(),
-            STALE
-        );
-        assert_eq!(run(root, &["show", ":source.txt"]), b"a\ninsert\nb\n");
     }
 
     #[test]
@@ -814,9 +646,8 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("does-not-exist", &path).unwrap();
         let change = target(root, false, Kind::Modified);
-        assert_eq!(diff(&change, true).unwrap_err(), STALE);
         let patch = diff(&change, false).unwrap();
-        apply(&change, &patch, false).unwrap();
+        undo(&change, &patch).unwrap();
         assert!(path.symlink_metadata().unwrap().is_file());
         assert_eq!(fs::read(path).unwrap(), b"base\n");
         assert_eq!(run(root, &["show", ":source.txt"]), b"base\n");
@@ -831,16 +662,17 @@ mod tests {
         fs::write(&path, b"base\0\xff").unwrap();
         let new = target(root, false, Kind::Untracked);
         let creation = diff(&new, false).unwrap();
-        apply(&new, &creation, false).unwrap();
+        undo(&new, &creation).unwrap();
         assert!(!path.exists());
 
         fs::write(&path, b"base\0\xff").unwrap();
         file(&new).unwrap();
         assert_eq!(diff(&new, false).unwrap_err(), STALE);
+        assert_eq!(diff(&new, true).unwrap(), creation);
         fs::write(&path, b"changed\0\x80").unwrap();
         let change = target(root, false, Kind::Modified);
         let patch = diff(&change, false).unwrap();
-        apply(&change, &patch, false).unwrap();
+        undo(&change, &patch).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"base\0\xff");
     }
 }

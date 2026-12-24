@@ -333,7 +333,7 @@ impl ViewProvider for CoverageView {
             && let Some(file) = report.files.get(row)
         {
             report.selected = Some(row);
-            retrowork_editor::open_source_file(cx.shell, &file.path);
+            retrowork_editor::go_to_source_file(cx.shell, &file.path);
         }
         Ok(())
     }

@@ -10,7 +10,7 @@
 //!   bindings, docked views, document factories and extension points
 //!   ([`contribution`]).
 //! - **View models**: tree, table, text and property content with user events
-//!   ([`model`]).
+//!   ([`model`]), and reviews of changed files ([`review`], [`changes`]).
 //! - **Shell state**: open documents, active views, status, output, event
 //!   trace ([`shell`]), and the editor groups that show the documents
 //!   ([`groups`]).
@@ -43,6 +43,7 @@
 
 pub mod activation;
 pub mod brackets;
+pub mod changes;
 pub mod command;
 pub mod contribution;
 pub mod core;
@@ -68,6 +69,7 @@ mod platform;
 mod registry;
 pub mod resolve;
 pub use registry::Registry;
+pub mod review;
 pub mod services;
 pub mod settings;
 pub mod shell;
@@ -96,10 +98,10 @@ pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};
 pub use line_edit::{LineCommand, LineEdit, TextChange};
 pub use model::{
-    CloseError, ComparisonModel, FilterModel, Followed, Indentation, IndentationOrigin,
-    InputAction, InputModel, PropertyModel, Reveal, RowKind, Severity, SourceChoiceEvent,
-    SourceChoices, SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextLine,
-    TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
+    CloseError, FilterModel, Followed, Indentation, IndentationOrigin, InputAction, InputModel,
+    PropertyModel, Reveal, RowKind, Severity, SourceChoiceEvent, SourceChoices, SourceModel,
+    SourceStyle, TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint, Tone,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
 };
 pub use module::{
     ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind, ModuleManifest,

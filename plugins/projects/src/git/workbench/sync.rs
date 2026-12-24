@@ -488,7 +488,6 @@ impl Git {
                 let root = self.sync_root()?;
                 let target = root.clone();
                 self.work(
-                    cx,
                     move || read_branches(&target),
                     move |git, result, cx| {
                         git.actions.busy.set(false);
@@ -575,7 +574,6 @@ impl Git {
             let root = root.to_owned();
             let action = action.clone();
             self.work(
-                cx,
                 move || pull_fetch(&root),
                 move |git, result, cx| {
                     if git.sync.cancelled.get() {
@@ -691,7 +689,6 @@ impl Git {
         let report = message.clone();
         if self
             .work(
-                cx,
                 move || remove.remove(&directory),
                 move |git, result, cx| {
                     let message = result

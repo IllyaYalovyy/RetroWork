@@ -63,7 +63,7 @@ pub use palette::*;
 pub use projects::*;
 pub use rust::*;
 
-pub use editable_git_change_review::seed_git;
+pub use editable_git_change_review::{git_fixture, seed_git};
 pub use editor_groups::{arrange_groups, expect_arranged_groups};
 pub use external_terminal::seed_terminal;
 pub use project_text_search::{SEARCH_PAUSE, confirm_project_replacement};

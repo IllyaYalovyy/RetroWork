@@ -7,7 +7,7 @@
 //! copied once per frame by [`use_theme`] into this thread's [`Palette`].
 //! GPUI draws on one thread, so the copy is the one the frame uses.
 
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 
 use gpui::{
     App, Rgba,
@@ -52,6 +52,12 @@ impl ThemeChoice {
             ThemeChoice::Dark => Theme::change(ThemeMode::Dark, window, cx),
             ThemeChoice::System => Theme::sync_system_appearance(window, cx),
         }
+        // The line of the caret shows the colour of a changed line below it.
+        Theme::update(cx, |theme| {
+            let shade = theme.foreground.opacity(0.05);
+            let highlight = Arc::make_mut(&mut theme.highlight_theme);
+            highlight.style.editor_active_line = Some(shade);
+        });
     }
 }
 

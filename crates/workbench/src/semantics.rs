@@ -34,6 +34,15 @@
 //! | `doc.filter` | filter field of the active document; value is its text |
 //! | `doc.summary` | summary line of the active document |
 //! | `doc.caret` | the caret of the active source, as the editor last laid it out |
+//! | `doc.review.summary`, `.place`, `.note` | the size of a review; the change the user is at and the number of changes; why the review is not complete |
+//! | `doc.review.previous`, `.next`, `.sides`, `.unchanged`, `.collapse` | toolbar buttons of a review |
+//! | `doc.review.base` (`.<base>`) | chooses what a review compares with; its value is the choice |
+//! | `doc.review.<path>` | header of a file in view; value is its kind, size and whether it is saved, selected while the user is in it |
+//! | `doc.review.<path>.toggle`, `.stage`, `.open`, `.discard` | buttons in the header of a file; the value of `.stage` says what is staged |
+//! | `doc.review.<path>.old`, `.source`, `.caret` | the old text, the working text, and its caret |
+//! | `doc.review.<path>.change.<n>.stage`, `.revert` | check box and undo button of the n-th change of a file, from 1 |
+//! | `doc.review.<path>.hidden.<line>` (`.above`, `.below`) | bar in place of the unchanged lines from a one-based working line, and its buttons that show some of them |
+//! | `doc.review.<path>.empty`, `doc.review.empty` | why a file has no texts; hint when nothing changed |
 //! | `doc.gutter.<line>` | visible mark strip for a one-based source line |
 //! | `context.<context>` | the open context menu: `editor`, `tree.<view>` or `list.<view>` |
 //! | `context.<context>.<item>` | item of the open context menu |

@@ -1,533 +1,472 @@
-//! Immutable Git bases and bounded line hunks for source review.
+//! The changed files of a worktree, with the texts that a review compares.
 
 use std::{
-    fmt::Write as _,
-    ops::Range,
-    os::unix::ffi::OsStrExt as _,
-    path::PathBuf,
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::Read as _,
+    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 
 use gix::{
-    bstr::BStr,
-    diff::blob::{Algorithm, Diff, InternedInput, sources::lines},
+    ObjectId,
+    bstr::{BStr, BString},
+    index::entry::{Flags, Mode, Stage},
+    worktree::stack::state::{attributes, ignore},
 };
-use retrowork_platform::{ComparisonModel, TextPoint, document_session::DocumentSession};
+use retrowork_platform::{
+    changes::{Staged, line_changes},
+    review::{FileChange, ReviewFile},
+};
 
 use super::{
     index::read as read_index,
-    repository::{Kind, MAX_TEXT_BYTES, binary_attribute, sparse_parent},
+    repository::{
+        FileStatus, Kind, MAX_TEXT_BYTES, Status, binary_attribute, external_clean_drivers,
+        external_filter, remove_drivers, sparse_parent,
+    },
 };
+use crate::navigation;
 
 const MAX_LINES: usize = 20_000;
-const MAX_HUNKS: usize = 2_000;
+/// The files that one review lists.
+pub(super) const MAX_FILES: usize = 500;
+/// The texts that one review holds.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// The changed path and the base selected by its Changes group.
+/// The changed files of a worktree at one moment, compared with each base.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Snapshot {
+    /// The files that differ from the last commit, or whose staged text does.
+    pub(super) commit: Vec<Arc<ReviewFile>>,
+    /// The files that differ from the index.
+    pub(super) index: Vec<Arc<ReviewFile>>,
+    /// The id of each file's index entry, by the id of the file.
+    pub(super) entries: BTreeMap<String, Option<String>>,
+    /// Which files are missing from the lists.
+    pub(super) note: Option<String>,
+}
+
+/// What a file's texts are read from. Texts from equal sources are equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Target {
-    pub root: PathBuf,
-    pub path: PathBuf,
-    pub staged: bool,
-    pub kind: Kind,
-    pub renamed_from: Option<PathBuf>,
+struct Source {
+    staged: Option<Kind>,
+    unstaged: Option<Kind>,
+    renamed_from: Option<PathBuf>,
+    commit: Option<(ObjectId, bool)>,
+    /// The entry, whether it is a regular file, and whether it has a text.
+    index: Option<(ObjectId, bool, bool)>,
+    working: Option<Stamp>,
 }
 
-impl Target {
-    /// Labels the immutable side with its revision and original path.
-    pub fn title(&self) -> String {
-        let label = if self.staged { "HEAD" } else { "index" };
-        let path = self.renamed_from.as_ref().unwrap_or(&self.path);
-        format!("{label} · {} (read-only)", path.display())
-    }
-
-    /// Describes the change, including both paths when a file was renamed.
-    pub fn summary(&self) -> String {
-        match &self.renamed_from {
-            Some(old) => format!("Renamed from {} to {}", old.display(), self.path.display()),
-            None => format!("{} · {}", self.kind.label(), self.path.display()),
-        }
-    }
+/// Tells one state of a file on disk from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    modified: (i64, i64),
+    changed: (i64, i64),
+    inode: u64,
+    size: u64,
+    mode: u32,
 }
 
-/// The base is read once per explicit row activation and kept across edits.
-pub(super) struct Base {
-    text: Result<Option<String>, String>,
-    patch: Option<Arc<str>>,
-}
-
-impl Base {
-    /// Reads the selected Git blob and retains any read error for display.
-    /// Performs repository I/O and belongs on the Git worker.
-    pub fn load(target: &Target) -> Self {
-        let text = read_base(target);
-        let patch = text
-            .as_ref()
-            .ok()
-            .and_then(|text| text.as_deref())
-            .filter(|text| !text.is_empty())
-            .map(base_patch);
-        Self { text, patch }
-    }
-
-    /// Computes hunks against one working snapshot. Missing sides compare
-    /// as empty text. Unavailable content produces an explanation without hunks.
-    pub fn compare(&self, target: &Target, working: Working<'_>) -> Review {
-        let mut model = ComparisonModel {
-            title: target.title(),
-            message: target.summary(),
-            base_patch: self.patch.clone(),
-            base_changes: Arc::from([]),
-            snapshot: None,
-            reveal: None,
-        };
-        let result = match (self.text.as_ref(), working) {
-            (Err(error), _) => Err(error.as_str()),
-            (_, Working::Unavailable(reason)) => Err(reason),
-            (Ok(base), Working::Missing) => calculate(base.as_deref().unwrap_or(""), ""),
-            (Ok(base), Working::Text(working)) => {
-                compare_working(base.as_deref().unwrap_or(""), working)
-            }
-            (Ok(base), Working::ReadOnly(working)) => {
-                compare_text(base.as_deref().unwrap_or(""), working)
-            }
-        };
-        let hunks = match result {
-            Ok((hunks, endings)) => {
-                let detail = if endings {
-                    "Line endings only (LF, CRLF or final newline)".to_owned()
-                } else if hunks.is_empty() {
-                    "No text changes".to_owned()
-                } else {
-                    format!(
-                        "{} {}",
-                        hunks.len(),
-                        if hunks.len() == 1 { "hunk" } else { "hunks" }
-                    )
-                };
-                model.message.push_str(&format!(" · {detail}"));
-                model.base_changes = hunks
-                    .iter()
-                    .filter_map(|hunk| {
-                        (!hunk.before.is_empty())
-                            .then_some((hunk.before.start as usize + 1, hunk.before.end as usize))
-                    })
-                    .collect();
-                hunks
-            }
-            Err(reason) => {
-                model.message.push_str(&format!(" · {reason}"));
-                Vec::new()
-            }
-        };
-        if matches!(self.text, Ok(None)) {
-            model.message.push_str(" · No file in base");
-        }
-        Review { model, hunks }
-    }
-}
-
-/// The editor supplies its current Rope snapshot only for an available source.
-pub(super) enum Working<'a> {
-    Unavailable(&'a str),
-    Missing,
-    Text(&'a ropey::Rope),
-    ReadOnly(&'a str),
-}
-
-/// Result against one exact working revision.
-pub(super) struct Review {
-    pub model: ComparisonModel,
-    pub hunks: Vec<Hunk>,
-}
-
-/// One checked replacement and the locations used to reveal its two sides.
-pub(super) struct Hunk {
-    before: Range<u32>,
-    base_line: usize,
-    after: Range<usize>,
-    expected: String,
-    working: Range<usize>,
-    replacement: String,
-    pub line: usize,
-    deletion_line: usize,
-}
-
-impl Hunk {
-    /// Returns the one-based base line nearest the start of the hunk.
-    pub fn base_line(&self) -> usize {
-        self.base_line
-    }
-
-    /// Checks a one-based working line, including the anchor of a deletion.
-    pub fn contains(&self, line: usize) -> bool {
-        (self.line..self.line + self.working.len().max(1)).contains(&line)
-    }
-
-    /// Pairs working lines with replaced base lines and marks excess deletions
-    /// at the nearest surviving line.
-    pub fn marks(&self) -> impl Iterator<Item = (usize, Kind)> {
-        let old = self.before.len();
-        let new = self.working.len();
-        (0..new)
-            .map(move |offset| {
-                (
-                    self.line + offset,
-                    if offset < old {
-                        Kind::Modified
-                    } else {
-                        Kind::Added
-                    },
-                )
-            })
-            .chain((old > new).then_some((self.deletion_line, Kind::Deleted)))
-    }
-
-    /// Encodes the exact zero-context range and bytes displayed by the editor.
-    pub fn patch(&self) -> String {
-        fn range(start: usize, count: usize) -> String {
-            match count {
-                0 => format!("{start},0"),
-                1 => (start + 1).to_string(),
-                _ => format!("{},{count}", start + 1),
-            }
-        }
-        let old = range(self.before.start as usize, self.before.len());
-        let new = range(self.working.start, self.working.len());
-        let mut patch = format!("@@ -{old} +{new} @@");
-        patch.push('\n');
-        for (marker, text) in [('-', &self.replacement), ('+', &self.expected)] {
-            for line in lines(text) {
-                patch.push(marker);
-                patch.push_str(line);
-                if !line.ends_with('\n') {
-                    patch.push_str("\n\\ No newline at end of file\n");
-                }
-            }
-        }
-        patch
-    }
-
-    /// A newer revision or a mismatching byte range requires a fresh result.
-    pub fn revert(&self, session: &DocumentSession, revision: u64) -> Result<(), String> {
-        let mut text = session.text();
-        if session.revision() != revision
-            || self.after.end > text.len()
-            || text
-                .try_slice(self.after.clone())
-                .map_or(true, |part| part != self.expected.as_str())
-        {
-            return Err("The working hunk changed. Wait for the diff to refresh.".into());
-        }
-        text.remove(self.after.clone());
-        text.insert(self.after.start, &self.replacement);
-        session.replace(revision, text, Some(TextPoint::new(self.line, 1)))
-    }
-}
-
-fn read_base(target: &Target) -> Result<Option<String>, String> {
-    base_bytes(target)
-        .map_err(|error| error.to_string())
-        .and_then(|bytes| {
-            bytes
-                .map(|bytes| {
-                    let text = String::from_utf8(bytes)
-                        .map_err(|_| "Binary or non-UTF-8 base".to_owned())?;
-                    if text.contains('\0') {
-                        return Err("Binary base".into());
-                    }
-                    if lines(&text).count() > MAX_LINES {
-                        return Err("Base exceeds the 20,000-line diff limit".into());
-                    }
-                    Ok(text)
-                })
-                .transpose()
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = path.symlink_metadata().ok()?;
+        Some(Self {
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            mode: metadata.mode(),
         })
+    }
 }
 
-fn base_bytes(target: &Target) -> gix::Result<Option<Vec<u8>>> {
-    let repo = gix::open(&target.root)?;
-    let index = read_index(&repo, &AtomicBool::new(false))?;
-    let mut attrs = repo.attributes(
-        &index,
-        gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-        gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-        None,
-    )?;
-    let mut matches = attrs.selected_attribute_matches(["diff"]);
-    attrs
-        .at_path(&target.path, None)?
-        .matching_attributes(&mut matches);
-    if binary_attribute(&repo, &matches) {
-        return Err(unavailable("Binary file (Git diff attribute)"));
+/// A file as it was read last.
+struct Known {
+    source: Source,
+    commit: Arc<ReviewFile>,
+    index: Arc<ReviewFile>,
+    bytes: usize,
+}
+
+/// Reads the changed files of one worktree again and again. Only the texts of
+/// files that changed since the last time are read again.
+#[derive(Default)]
+pub(super) struct Reader {
+    known: BTreeMap<PathBuf, Known>,
+}
+
+impl Reader {
+    /// Reads the files that `status` lists, and those of `keep` that Git
+    /// tracks. A file whose text cannot be shown says why. Performs repository
+    /// I/O and belongs on the Git worker.
+    pub(super) fn read(
+        &mut self,
+        root: &Path,
+        status: &Status,
+        keep: &BTreeSet<PathBuf>,
+    ) -> Result<Snapshot, String> {
+        self.read_files(root, status, keep)
+            .map_err(|error| error.to_string())
     }
-    let relative = target.renamed_from.as_ref().unwrap_or(&target.path);
-    let id = if target.staged {
+
+    fn read_files(
+        &mut self,
+        root: &Path,
+        status: &Status,
+        keep: &BTreeSet<PathBuf>,
+    ) -> gix::Result<Snapshot> {
+        let repo = gix::open(root)?;
+        let index = read_index(&repo, &AtomicBool::new(false))?;
         let tree = repo.find_tree(repo.head_tree_id_or_empty()?.detach())?;
-        let Some(entry) = tree.lookup_entry_by_path(relative)? else {
-            return Ok(None);
-        };
-        if !entry.mode().is_blob() {
-            return Err(unavailable("Base is not a regular Git blob"));
-        }
-        entry.object_id()
-    } else {
-        let key = BStr::new(relative.as_os_str().as_bytes());
-        let Some(entry) =
-            index.entry_by_path_and_stage(key, gix::index::entry::Stage::Unconflicted)
-        else {
-            if index.entry_by_path(key).is_some() || sparse_parent(&index, relative) {
-                return Err(unavailable(
-                    "Index base unavailable for this conflict or sparse path",
-                ));
-            }
-            return Ok(None);
-        };
-        if entry
-            .flags
-            .contains(gix::index::entry::Flags::INTENT_TO_ADD)
-        {
-            return Ok(None);
-        }
-        if !matches!(
-            entry.mode,
-            gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE
-        ) {
-            return Err(unavailable("Base is not a regular Git blob"));
-        }
-        entry.id
-    };
-    if repo.find_header(id)?.size() > MAX_TEXT_BYTES as u64 {
-        return Err(unavailable("Base exceeds the 1 MiB diff limit"));
-    }
-    Ok(Some(repo.find_blob(id)?.take_data()))
-}
+        let mut plain = repo.clone();
+        remove_drivers(&mut plain, "filter")?;
+        let mut texts = None;
 
-fn unavailable(message: &'static str) -> gix::Error {
-    gix::Error::from_error(std::io::Error::other(message))
-}
-
-/// Encodes a single original side for the read-only patch component.
-fn base_patch(text: &str) -> Arc<str> {
-    let count = lines(text).count();
-    let mut patch = format!("--- a/base\n+++ /dev/null\n@@ -1,{count} +0,0 @@\n");
-    for line in lines(text) {
-        write!(patch, "-{line}").expect("writes to String cannot fail");
-    }
-    if !text.ends_with('\n') {
-        patch.push_str("\n\\ No newline at end of file\n");
-    }
-    patch.into()
-}
-
-fn compare_working(base: &str, working: &ropey::Rope) -> Result<(Vec<Hunk>, bool), &'static str> {
-    if working.len() > MAX_TEXT_BYTES {
-        return Err("Working text exceeds the 1 MiB diff limit");
-    }
-    compare_text(base, &working.to_string())
-}
-
-fn compare_text(base: &str, working: &str) -> Result<(Vec<Hunk>, bool), &'static str> {
-    if working.len() > MAX_TEXT_BYTES {
-        return Err("Working text exceeds the 1 MiB diff limit");
-    }
-    if working.contains('\0') {
-        return Err("Binary working file");
-    }
-    calculate(base, working)
-}
-
-fn offsets(text: &str) -> Vec<usize> {
-    let mut offset = 0;
-    std::iter::once(0)
-        .chain(lines(text).map(|line| {
-            offset += line.len();
-            offset
-        }))
-        .collect()
-}
-
-fn calculate(base: &str, working: &str) -> Result<(Vec<Hunk>, bool), &'static str> {
-    if lines(working).count() > MAX_LINES {
-        return Err("Working text exceeds the 20,000-line diff limit");
-    }
-    let input = InternedInput::new(base, working);
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    diff.postprocess_lines(&input);
-    let before = offsets(base);
-    let after = offsets(working);
-    let mut hunks = Vec::new();
-    for hunk in diff.hunks() {
-        if hunks.len() == MAX_HUNKS {
-            return Err("Diff exceeds the 2,000-hunk limit");
-        }
-        let range = after[hunk.after.start as usize]..after[hunk.after.end as usize];
-        let replacement =
-            &base[before[hunk.before.start as usize]..before[hunk.before.end as usize]];
-        // At EOF without a final newline the editor's last line is the anchor.
-        let last_line = after.len() - usize::from(!working.is_empty() && !working.ends_with('\n'));
-        let line = (hunk.after.start as usize + 1).min(last_line);
-        hunks.push(Hunk {
-            base_line: (hunk.before.start as usize + 1).min((before.len() - 1).max(1)),
-            before: hunk.before,
-            expected: working[range.clone()].to_owned(),
-            working: hunk.after.start as usize..hunk.after.end as usize,
-            after: range,
-            replacement: replacement.to_owned(),
-            line,
-            deletion_line: (hunk.after.end as usize + 1).min(last_line),
+        let clean = FileStatus::default();
+        let listed = (status.files.iter()).filter(|(_, file)| {
+            file.staged.is_some() || file.unstaged.is_some_and(|kind| kind != Kind::Ignored)
         });
+        let mut files: BTreeMap<&Path, &FileStatus> = listed
+            .map(|(path, file)| (path.as_path(), file))
+            .take(MAX_FILES + 1)
+            .collect();
+        let mut note = status
+            .limited
+            .then(|| "The status of this worktree is too large to read".to_owned());
+        if files.len() > MAX_FILES {
+            files.pop_last();
+            note = Some(format!("Only the first {MAX_FILES} files are shown"));
+        }
+
+        let mut known = BTreeMap::new();
+        let mut snapshot = Snapshot::default();
+        let mut bytes = 0;
+        let kept = (keep.iter())
+            .filter(|path| !files.contains_key(path.as_path()))
+            .map(|path| (path.as_path(), &clean))
+            .collect::<Vec<_>>();
+        files.extend(kept);
+        for (path, file) in files {
+            let key = BStr::new(path.as_os_str().as_bytes());
+            let old = file.renamed_from.as_deref().unwrap_or(path);
+            let entry = index.entry_by_path_and_stage(key, Stage::Unconflicted);
+            let source = Source {
+                staged: file.staged,
+                unstaged: file.unstaged,
+                renamed_from: file.renamed_from.clone(),
+                commit: (tree.lookup_entry_by_path(old)?)
+                    .map(|entry| (entry.object_id(), entry.mode().is_blob())),
+                index: entry.map(|entry| {
+                    (
+                        entry.id,
+                        matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE),
+                        !entry.flags.contains(Flags::INTENT_TO_ADD),
+                    )
+                }),
+                working: Stamp::of(&root.join(path)),
+            };
+            // An ignored file or one that was never saved is not a change.
+            if std::ptr::eq(file, &clean) && source.commit.is_none() && source.index.is_none() {
+                continue;
+            }
+            let read = match self.known.remove(path) {
+                Some(read) if read.source == source => read,
+                _ if bytes >= MAX_BYTES => {
+                    note = Some("The changes are too large to show every file".into());
+                    Known::new(root, path, source, Err("The review is too large".into()))
+                }
+                _ => {
+                    let texts = match &mut texts {
+                        Some(texts) => texts,
+                        None => texts.insert(Texts::new(&repo, &plain, &index)?),
+                    };
+                    let read = if sparse_parent(&index, path) {
+                        Err("The file is below a sparse directory".into())
+                    } else {
+                        texts.read(root, path, &source)
+                    };
+                    Known::new(root, path, source, read)
+                }
+            };
+            bytes += read.bytes;
+            let entry = read.source.index.map(|(id, ..)| id.to_string());
+            snapshot.entries.insert(read.commit.id.clone(), entry);
+            snapshot.commit.push(read.commit.clone());
+            if file.staged.is_none() || file.unstaged.is_some() {
+                snapshot.index.push(read.index.clone());
+            }
+            known.insert(path.to_owned(), read);
+        }
+        self.known = known;
+        snapshot.note = note;
+        Ok(snapshot)
     }
-    let endings = !hunks.is_empty() && same_except_endings(base, working);
-    Ok((hunks, endings))
 }
 
-fn same_except_endings(base: &str, working: &str) -> bool {
-    let base = base.replace("\r\n", "\n");
-    let working = working.replace("\r\n", "\n");
-    base == working
-        || (!base.ends_with('\n') && working.strip_suffix('\n') == Some(&base))
-        || (!working.ends_with('\n') && base.strip_suffix('\n') == Some(&working))
+/// The three texts of a file. Each is `None` when there is no such file.
+struct FileTexts {
+    commit: Option<Arc<str>>,
+    index: Option<Arc<str>>,
+    working: Option<Arc<str>>,
+}
+
+impl Known {
+    /// Describes a file for each base from the `texts` that were read, or the
+    /// reason why there are none.
+    fn new(root: &Path, path: &Path, source: Source, texts: Result<FileTexts, String>) -> Self {
+        let (texts, problem) = match texts {
+            Ok(texts) => (texts, None),
+            Err(problem) => {
+                let none = FileTexts {
+                    commit: None,
+                    index: None,
+                    working: None,
+                };
+                (none, Some(problem))
+            }
+        };
+        let change = |had_file: bool| match source.unstaged {
+            Some(Kind::Conflicted) => FileChange::Conflicted,
+            _ if source.working.is_none() => FileChange::Deleted,
+            _ if !had_file => FileChange::Added,
+            _ => FileChange::Modified,
+        };
+        let file = |change, old_path, base: &Option<Arc<str>>, in_index| ReviewFile {
+            id: navigation::file_id(path),
+            path: path.display().to_string(),
+            old_path,
+            file: root.join(path),
+            change,
+            base: base.clone(),
+            staged: texts.index.clone(),
+            working: texts.working.clone(),
+            changes: if problem.is_some() {
+                Arc::from([])
+            } else {
+                let [old, new] = [base, &texts.working].map(|text| text.as_deref().unwrap_or(""));
+                line_changes(old, new).into()
+            },
+            in_index,
+            problem: problem.clone(),
+        };
+        let in_index = match (source.staged, source.unstaged) {
+            (None, _) => Staged::No,
+            (Some(_), None) => Staged::Yes,
+            (Some(_), Some(_)) => Staged::Partly,
+        };
+        let renamed = source.renamed_from.as_ref();
+        let since_commit = match change(source.commit.is_some()) {
+            FileChange::Modified if renamed.is_some() => FileChange::Renamed,
+            change => change,
+        };
+        let commit = file(
+            since_commit,
+            renamed.map(|path| path.display().to_string()),
+            &texts.commit,
+            in_index,
+        );
+        let in_index = source.index.is_some_and(|(_, _, text)| text);
+        let index = file(change(in_index), None, &texts.index, Staged::No);
+        let length = |text: &Option<Arc<str>>| text.as_ref().map_or(0, |text| text.len());
+        Self {
+            bytes: length(&texts.commit) + length(&texts.index) + length(&texts.working),
+            commit: Arc::new(commit),
+            index: Arc::new(index),
+            source,
+        }
+    }
+}
+
+/// Reads texts as Git would check them out, so that they compare with files
+/// on disk. No external filter runs.
+struct Texts<'a> {
+    repo: &'a gix::Repository,
+    attributes: gix::AttributeStack<'a>,
+    matches: gix::attrs::search::Outcome,
+    drivers: BTreeSet<BString>,
+    pipeline: gix::filter::Pipeline<'a>,
+}
+
+impl<'a> Texts<'a> {
+    /// `plain` is `repo` without its external filters.
+    fn new(
+        repo: &'a gix::Repository,
+        plain: &'a gix::Repository,
+        index: &gix::index::State,
+    ) -> gix::Result<Self> {
+        let stack = |repo: &'a gix::Repository| {
+            repo.attributes(
+                index,
+                attributes::Source::WorktreeThenIdMapping,
+                ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+                None,
+            )
+        };
+        let attributes = stack(repo)?;
+        Ok(Self {
+            matches: attributes.selected_attribute_matches(["diff", "filter"]),
+            drivers: external_clean_drivers(repo)?,
+            pipeline: gix::filter::Pipeline::new(plain, stack(plain)?.detach())?,
+            attributes,
+            repo,
+        })
+    }
+
+    /// Reads the three texts of `path`, or tells why they cannot be shown.
+    fn read(&mut self, root: &Path, path: &Path, source: &Source) -> Result<FileTexts, String> {
+        let regular = source.commit.is_none_or(|(_, regular)| regular)
+            && source.index.is_none_or(|(_, regular, _)| regular);
+        let on_disk = root.join(path).symlink_metadata().ok();
+        if !regular || on_disk.is_some_and(|metadata| !metadata.is_file()) {
+            return Err("Not a regular file, such as a link or a submodule".into());
+        }
+        self.attributes
+            .at_path(path, None)
+            .map_err(|error| error.to_string())?
+            .matching_attributes(&mut self.matches);
+        if binary_attribute(self.repo, &self.matches) {
+            return Err("Git attributes mark this file as binary".into());
+        }
+        if let Some(filter) = external_filter(&self.matches, &self.drivers) {
+            return Err(format!("The file needs the external Git filter '{filter}'"));
+        }
+        let old = source.renamed_from.as_deref().unwrap_or(path);
+        let commit = (source.commit).map(|(id, _)| self.blob(id, old));
+        let index = source
+            .index
+            .filter(|(_, _, text)| *text)
+            .map(|(id, ..)| self.blob(id, path));
+        Ok(FileTexts {
+            commit: commit.transpose()?,
+            index: index.transpose()?,
+            working: working_text(&root.join(path))?,
+        })
+    }
+
+    fn blob(&mut self, id: ObjectId, path: &Path) -> Result<Arc<str>, String> {
+        let bytes = self.blob_bytes(id, path);
+        text(bytes.map_err(|error| error.to_string())?)
+    }
+
+    /// One byte more than the limit when the blob is larger.
+    fn blob_bytes(&mut self, id: ObjectId, path: &Path) -> gix::Result<Vec<u8>> {
+        if self.repo.find_header(id)?.size() > MAX_TEXT_BYTES as u64 {
+            return Ok(vec![0; MAX_TEXT_BYTES + 1]);
+        }
+        let blob = self.repo.find_blob(id)?.take_data();
+        let mut bytes = Vec::new();
+        self.pipeline
+            .convert_to_worktree(
+                &blob,
+                BStr::new(path.as_os_str().as_bytes()),
+                Default::default(),
+            )?
+            .take(MAX_TEXT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(gix::Error::from_error)?;
+        Ok(bytes)
+    }
+}
+
+/// The text of the file at `path`, or `None` when it is gone.
+fn working_text(path: &Path) -> Result<Option<Arc<str>>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("The file cannot be read: {error}")),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("The file cannot be read: {error}"))?;
+    text(bytes).map(Some)
+}
+
+/// Checks that `bytes` are a text within the limits of a review.
+fn text(bytes: Vec<u8>) -> Result<Arc<str>, String> {
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err("The file is larger than 1 MiB".into());
+    }
+    if bytes.contains(&0) {
+        return Err("Binary file".into());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "The file is not UTF-8 text")?;
+    if text.bytes().filter(|byte| *byte == b'\n').count() > MAX_LINES {
+        return Err("The file has more than 20,000 lines".into());
+    }
+    Ok(text.into())
+}
+
+/// Whether a review of `root` can be opened, which must be a worktree.
+pub(super) fn is_worktree(root: &Path) -> bool {
+    root.is_absolute() && fs::exists(root.join(".git")).unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
-
-    use retrowork_platform::document_file::DocumentFile;
-    use ropey::Rope;
-
     use super::*;
     use crate::git::repository::tests::{git, init, snapshot};
 
-    fn target(root: &Path, path: &str, staged: bool, kind: Kind) -> Target {
-        Target {
-            root: root.into(),
-            path: path.into(),
-            staged,
-            kind,
-            renamed_from: None,
-        }
-    }
-
     #[test]
-    fn reads_head_index_and_the_original_path_of_a_staged_rename() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        init(root);
-        fs::write(root.join("a"), "HEAD\n").unwrap();
-        git(root, &["add", "a"]);
-        let added = Base::load(&target(root, "a", true, Kind::Added));
-        let text = Rope::from("HEAD\n");
-        let added = added.compare(&target(root, "a", true, Kind::Added), Working::Text(&text));
-        assert!(added.model.message.contains("No file in base"));
-        assert!(added.model.base_patch.is_none());
-        assert_eq!(added.hunks.len(), 1);
-        git(root, &["commit", "-m", "Original"]);
-        git(root, &["mv", "a", "b"]);
+    fn texts_are_read_as_git_checks_them_out_and_only_when_they_changed() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        init(&root);
+        let write = |name: &str, bytes: &[u8]| fs::write(root.join(name), bytes).unwrap();
+        write(
+            ".gitattributes",
+            b"*.crlf eol=crlf\n*.secret filter=lock\n*.raw -diff\n",
+        );
+        write("lines.crlf", b"one\r\ntwo\r\n");
+        write("key.secret", b"old\n");
+        write("data.raw", b"old\n");
+        write("long.txt", b"old\n");
+        write("wide.txt", b"old\n");
+        write("same.txt", b"old\n");
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "Base"]);
+        write("key.secret", b"new\n");
+        git(&root, &["add", "key.secret"]);
+        git(&root, &["config", "filter.lock.clean", "false"]);
+        write("lines.crlf", b"one\r\nthree\r\n");
+        write("data.raw", b"new\n");
+        write("long.txt", "\n".repeat(MAX_LINES + 1).as_bytes());
+        write("wide.txt", &vec![b' '; MAX_TEXT_BYTES + 1]);
 
-        let status = snapshot(root);
-        let file = &status.files[Path::new("b")];
-        assert_eq!(file.staged, Some(Kind::Renamed));
-        assert_eq!(file.renamed_from.as_deref(), Some(Path::new("a")));
-        let mut renamed = target(root, "b", true, Kind::Renamed);
-        renamed.renamed_from.clone_from(&file.renamed_from);
-        let base = Base::load(&renamed);
-        assert_eq!(base.text.as_ref().unwrap().as_deref(), Some("HEAD\n"));
-        let unchanged = base.compare(&renamed, Working::Text(&text));
-        assert!(unchanged.model.message.contains("Renamed from a to b"));
-        assert!(unchanged.hunks.is_empty());
+        let mut reader = Reader::default();
+        let keep = BTreeSet::from([PathBuf::from("same.txt"), PathBuf::from("gone.txt")]);
+        let first = reader.read(&root, &snapshot(&root), &keep).unwrap();
+        let file = |snapshot: &Snapshot, path: &str| {
+            let file = snapshot.commit.iter().find(|file| file.path == path);
+            Arc::clone(file.unwrap_or_else(|| panic!("{path} is not listed")))
+        };
+        let lines = file(&first, "lines.crlf");
+        assert_eq!(lines.base.as_deref(), Some("one\r\ntwo\r\n"));
+        assert_eq!(lines.changes.len(), 1, "only the changed line differs");
+        let problem = |path| file(&first, path).problem.clone().unwrap_or_default();
+        assert_eq!(
+            problem("key.secret"),
+            "The file needs the external Git filter 'lock'"
+        );
+        assert_eq!(
+            problem("data.raw"),
+            "Git attributes mark this file as binary"
+        );
+        assert_eq!(problem("long.txt"), "The file has more than 20,000 lines");
+        assert_eq!(problem("wide.txt"), "The file is larger than 1 MiB");
+        // A file that the user is in stays without a change, and one that Git
+        // never saw is left out.
+        assert!(file(&first, "same.txt").changes.is_empty());
+        assert_eq!(first.commit.len(), 6);
 
-        fs::write(root.join("b"), "index\n").unwrap();
-        git(root, &["add", "b"]);
-        let index = target(root, "b", false, Kind::Modified);
-        assert_eq!(read_base(&index).unwrap().as_deref(), Some("index\n"));
-        assert_eq!(base.text.as_ref().unwrap().as_deref(), Some("HEAD\n"));
-
-        let deleted = target(root, "a", true, Kind::Deleted);
-        let deleted = Base::load(&deleted).compare(&deleted, Working::Missing);
-        assert_eq!(deleted.hunks[0].replacement, "HEAD\n");
-        assert_eq!(&*deleted.model.base_changes, &[(1, 1)]);
-    }
-
-    #[test]
-    fn finds_a_staged_rename_with_edits_and_compares_the_original_head_blob() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        init(root);
-        let original = (1..=12)
-            .map(|line| format!("unchanged line {line}\n"))
-            .collect::<String>();
-        fs::write(root.join("before"), &original).unwrap();
-        git(root, &["add", "."]);
-        git(root, &["commit", "-m", "Original"]);
-        git(root, &["mv", "before", "after"]);
-        let edited = original.replace("unchanged line 5\n", "edited line 5\n");
-        fs::write(root.join("after"), &edited).unwrap();
-        git(root, &["add", "after"]);
-
-        let status = snapshot(root);
-        let file = &status.files[Path::new("after")];
-        assert_eq!(file.staged, Some(Kind::Renamed));
-        assert_eq!(file.renamed_from.as_deref(), Some(Path::new("before")));
-        let mut target = target(root, "after", true, Kind::Renamed);
-        target.renamed_from.clone_from(&file.renamed_from);
-        let result = Base::load(&target).compare(&target, Working::Text(&Rope::from(edited)));
-        assert_eq!(result.hunks.len(), 1);
-        assert_eq!(result.hunks[0].replacement, "unchanged line 5\n");
-    }
-
-    #[test]
-    fn reports_binary_and_bounded_inputs_instead_of_an_empty_diff() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        init(root);
-        for (name, contents) in [
-            ("binary", vec![0, 0xff]),
-            ("large", vec![b'x'; MAX_TEXT_BYTES + 1]),
-            ("many", "\n".repeat(MAX_LINES + 1).into_bytes()),
-            ("attribute", b"valid UTF-8".to_vec()),
-        ] {
-            fs::write(root.join(name), contents).unwrap();
-        }
-        fs::write(root.join(".gitattributes"), "attribute -diff\n").unwrap();
-        git(root, &["add", "."]);
-        for (name, label) in [
-            ("binary", "Binary or non-UTF-8 base"),
-            ("large", "1 MiB diff limit"),
-            ("many", "20,000-line diff limit"),
-            ("attribute", "Binary file"),
-        ] {
-            let target = target(root, name, false, Kind::Modified);
-            let result = Base::load(&target).compare(&target, Working::Missing);
-            assert!(
-                result.model.message.contains(label),
-                "{}",
-                result.model.message
-            );
-            assert!(result.hunks.is_empty());
-        }
-        assert!(compare_text("", "a\0b").is_err());
-        assert!(compare_working("", &Rope::from("x".repeat(MAX_TEXT_BYTES + 1))).is_err());
-    }
-
-    #[test]
-    fn reverts_exact_line_endings_and_rejects_stale_or_mismatched_text() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("source.txt");
-        fs::write(&path, "é\nend").unwrap();
-        let session = DocumentSession::new(DocumentFile::open(path, 100).unwrap());
-        let (hunks, endings) = calculate("é\r\nend\r\n", "é\nend").unwrap();
-        assert!(endings);
-        assert_eq!(hunks.len(), 1);
-        session.edit(Rope::from("ê\nend"));
-        assert!(hunks[0].revert(&session, 0).is_err());
-        assert!(hunks[0].revert(&session, session.revision()).is_err());
-        assert_eq!(session.text(), "ê\nend");
-
-        let (fresh, _) = calculate("é\r\nend\r\n", "ê\nend").unwrap();
-        fresh[0].revert(&session, session.revision()).unwrap();
-        assert_eq!(session.text(), "é\r\nend\r\n");
-        assert_eq!(session.replacements(), 1);
-        assert!(!calculate("x\n", "x\n\n").unwrap().1);
+        write("lines.crlf", b"one\r\nfour\r\n");
+        let second = reader.read(&root, &snapshot(&root), &keep).unwrap();
+        let kept = |path| Arc::ptr_eq(&file(&first, path), &file(&second, path));
+        assert!(kept("same.txt") && kept("data.raw") && !kept("lines.crlf"));
+        let working = file(&second, "lines.crlf").working.clone();
+        assert_eq!(working.as_deref(), Some("one\r\nfour\r\n"));
     }
 }

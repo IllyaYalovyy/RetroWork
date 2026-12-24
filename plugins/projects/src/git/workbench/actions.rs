@@ -1,4 +1,4 @@
-//! Routes Git writes from the Changes tree, comparison and commit field.
+//! Routes Git writes from the Changes tree, the review and the commit field.
 
 use std::cell::Cell;
 
@@ -9,7 +9,7 @@ use retrowork_platform::{
 };
 
 use super::*;
-use crate::git::mutation::{self, HunkSelection, STALE, WriteTask};
+use crate::git::mutation::{self, STALE, WriteTask};
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -18,7 +18,7 @@ pub(super) struct Actions {
     pub(super) busy: Cell<bool>,
     pub(super) process: RefCell<Option<TaskHandle>>,
     worker: RefCell<Option<thread::JoinHandle<()>>>,
-    write_task: WriteTask,
+    pub(super) write_task: WriteTask,
     input_root: RefCell<Option<PathBuf>>,
     input_revision: Cell<u64>,
     drafts: RefCell<BTreeMap<PathBuf, String>>,
@@ -35,32 +35,19 @@ impl Actions {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    StageFile,
-    UnstageFile,
-    DiscardFile,
-    StageHunk,
-    UnstageHunk,
-    DiscardHunk,
-    StagedPatch,
+    Open,
+    Stage,
+    Unstage,
+    Discard,
 }
 
 impl Action {
-    const ALL: [(Self, &'static str, &'static str); 7] = [
-        (Self::StageFile, "stage-file", "Stage File"),
-        (Self::UnstageFile, "unstage-file", "Unstage File"),
-        (Self::DiscardFile, "discard-file", "Discard Changes"),
-        (Self::StageHunk, "stage-hunk", "Stage Hunk"),
-        (Self::UnstageHunk, "unstage-hunk", "Unstage Hunk"),
-        (Self::DiscardHunk, "discard-hunk", "Discard Hunk"),
-        (Self::StagedPatch, "staged-patch", "Review Staged Hunks"),
+    const ALL: [(Self, &'static str, &'static str); 4] = [
+        (Self::Open, "open-file", "Open File"),
+        (Self::Stage, "stage-file", "Stage File"),
+        (Self::Unstage, "unstage-file", "Unstage File"),
+        (Self::Discard, "discard-file", "Discard Changes"),
     ];
-
-    fn file(self) -> bool {
-        matches!(
-            self,
-            Self::StageFile | Self::UnstageFile | Self::DiscardFile
-        )
-    }
 }
 
 impl Git {
@@ -73,36 +60,21 @@ impl Git {
             let git = self.clone();
             let available = self.clone();
             let command = CommandDefinition::new(id.clone(), label, move |cx| git.act(action, cx))
-                .available_when(move |shell, _, _| {
+                .available_when(move |_, _, _| {
                     available
-                        .action_target(action, shell)
+                        .action_target(action)
                         .map(|_| ())
                         .map_err(|error| error.to_string())
                 });
-            cx.register_command(if action.file() {
-                command.hide_when_unavailable()
-            } else {
-                command
-            })?;
-            if action.file() {
-                cx.context_menu_item(
-                    MenuContext::TreeNode(ViewId::literal(VIEW)),
-                    name,
-                    label,
-                    id,
-                    None,
-                    170 + order as i32,
-                )?;
-            } else {
-                cx.menu_item(
-                    MenuId::literal(retrowork_platform::core::MENU_VIEW),
-                    name,
-                    label,
-                    id,
-                    None,
-                    170 + order as i32,
-                )?;
-            }
+            cx.register_command(command.hide_when_unavailable())?;
+            cx.context_menu_item(
+                MenuContext::TreeNode(ViewId::literal(VIEW)),
+                name,
+                label,
+                id,
+                None,
+                170 + order as i32,
+            )?;
         }
         Ok(())
     }
@@ -184,7 +156,7 @@ impl Git {
         }
     }
 
-    fn commit_root(&self) -> Option<PathBuf> {
+    pub(super) fn commit_root(&self) -> Option<PathBuf> {
         let repos = self.repositories.borrow();
         let selected = self.selection.borrow();
         if let Some(row) = selected.selected.as_deref() {
@@ -310,137 +282,79 @@ impl Git {
         }
     }
 
-    fn action_target(&self, action: Action, shell: &Shell) -> Result<Target, CommandError> {
-        self.idle()?;
-        let target = if action.file() {
-            let selection = self.selection.borrow();
-            (selection.follow)
-                .highlighted(selection.selected.as_deref())
-                .and_then(|row| self.repositories.borrow().change_target(row))
-        } else {
-            self.comparison_target(shell)
+    fn action_target(&self, action: Action) -> Result<Target, CommandError> {
+        let selection = self.selection.borrow();
+        let target = (selection.follow)
+            .highlighted(selection.selected.as_deref())
+            .and_then(|row| self.repositories.borrow().change_target(row))
+            .ok_or_else(|| CommandError::failed("Select a change first"))?;
+        if action == Action::Open {
+            return Ok(target);
         }
-        .ok_or_else(|| CommandError::failed("Select a change first"))?;
-        if target.staged
-            != matches!(
-                action,
-                Action::UnstageFile | Action::UnstageHunk | Action::StagedPatch
-            )
-        {
+        self.idle()?;
+        if target.staged != (action == Action::Unstage) {
             return Err(CommandError::failed(if target.staged {
                 "Select an unstaged change"
             } else {
                 "Select a staged change"
             }));
         }
-        match action {
-            Action::StageHunk | Action::DiscardHunk => {
-                self.with_working_hunk(shell, |_| ())?;
-            }
-            Action::UnstageHunk => {
-                self.staged_hunk(shell)?;
-            }
-            _ => {}
-        }
         Ok(target)
     }
 
     fn act(&self, action: Action, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let target = self.action_target(action, cx.shell)?;
-        if action == Action::StagedPatch {
-            return self.open_staged_patch(cx);
+        let target = self.action_target(action)?;
+        match action {
+            Action::Open => {
+                return if open_working_file(cx.shell, &target.root.join(&target.path))? {
+                    Ok(())
+                } else {
+                    Err(CommandError::failed("The file is gone from disk"))
+                };
+            }
+            Action::Discard => return self.prepare_discard(target, false, cx),
+            Action::Stage | Action::Unstage => {}
         }
-        if matches!(action, Action::DiscardFile | Action::DiscardHunk) {
-            let expected = if action == Action::DiscardHunk {
-                Some(self.working_hunk(cx.shell)?)
-            } else {
-                None
-            };
-            return self.prepare_discard(target, expected, cx);
-        }
-        let hunk = match action {
-            Action::StageHunk => Some(self.working_hunk(cx.shell)?),
-            _ => None,
-        };
-        let staged = if action == Action::UnstageHunk {
-            Some(self.staged_hunk(cx.shell)?)
-        } else {
-            None
-        };
         let root = target.root.clone();
         let identities = self.repositories.borrow().linked_files(&root);
         let task = self.actions.write_task.clone();
         self.work(
-            cx,
             move || {
-                let label = match action {
-                    Action::StageFile | Action::UnstageFile => {
-                        mutation::file(&task, &target)?;
-                        if target.staged {
-                            "Unstaged file"
-                        } else {
-                            "Staged file"
-                        }
-                    }
-                    Action::StageHunk => {
-                        let expected = hunk.as_ref().expect("working hunk captured");
-                        mutation::index_hunk(
-                            &task,
-                            &target,
-                            HunkSelection::Working(expected.as_bytes()),
-                        )?;
-                        "Staged hunk"
-                    }
-                    Action::UnstageHunk => {
-                        let (snapshot, index) = staged.expect("staged hunk captured");
-                        mutation::index_hunk(
-                            &task,
-                            &target,
-                            HunkSelection::Staged {
-                                snapshot: &snapshot,
-                                hunk: index,
-                            },
-                        )?;
-                        "Unstaged hunk"
-                    }
-                    _ => unreachable!("dispatched above"),
-                };
-                Ok(label)
+                mutation::file(&task, &target)?;
+                Ok(if target.staged {
+                    "Unstaged file"
+                } else {
+                    "Staged file"
+                })
             },
             move |git, result, cx| git.finish(&root, identities.as_deref(), result, cx),
         )
     }
 
-    fn prepare_discard(
+    /// Asks whether to lose the change of `target`, and undoes it on disk when
+    /// the user agrees and the file is still the same. `staged` tells that a
+    /// new file is in the index too, which it then leaves first.
+    pub(super) fn prepare_discard(
         &self,
         target: Target,
-        expected: Option<String>,
+        staged: bool,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         discard_guard(cx.shell, &target)?;
         let request = target.clone();
-        let single = expected.is_some();
         self.work(
-            cx,
             move || {
-                let snapshot = mutation::diff(&request, single)?;
-                if snapshot.is_empty() {
+                let patch = mutation::diff(&request, staged)?;
+                if patch.is_empty() {
                     return Err(STALE.into());
                 }
-                let hunk = expected
-                    .map(|expected| {
-                        let patch = mutation::discard_hunk(&snapshot, expected.as_bytes())?;
-                        let range = expected.lines().next().ok_or(STALE)?.to_owned();
-                        Ok::<_, String>((patch, range))
-                    })
-                    .transpose()?;
-                Ok((snapshot, hunk))
+                Ok(patch)
             },
             move |git, result, cx| {
                 git.actions.busy.set(false);
                 let result = result
                     .map_err(CommandError::failed)
-                    .and_then(|(snapshot, patch)| git.confirm_discard(target, snapshot, patch, cx));
+                    .and_then(|patch| git.confirm_discard(target, staged, patch, cx));
                 if let Err(error) = result {
                     cx.shell.set_status(error.to_string());
                     git.refresh_after_write(cx);
@@ -452,32 +366,22 @@ impl Git {
     fn confirm_discard(
         &self,
         target: Target,
-        snapshot: Vec<u8>,
-        hunk: Option<(Vec<u8>, String)>,
+        staged: bool,
+        patch: Vec<u8>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         discard_guard(cx.shell, &target)?;
-        let detail = match hunk.as_ref() {
-            Some((_, range)) => {
-                format!(
-                    "Discard the working hunk {range} in {}? These saved changes will be lost.",
-                    target.root.join(&target.path).display()
-                )
-            }
-            None => {
-                let path = target.root.join(&target.path);
-                if target.kind == Kind::Untracked {
-                    format!(
-                        "Delete the untracked file {}? Its entire contents will be lost.",
-                        path.display()
-                    )
-                } else {
-                    format!(
-                        "Discard all unstaged changes in {}? The working file will match the index.",
-                        path.display()
-                    )
-                }
-            }
+        let path = target.root.join(&target.path);
+        let detail = if target.kind == Kind::Untracked {
+            format!(
+                "Delete the new file {}? Its entire contents will be lost.",
+                path.display()
+            )
+        } else {
+            format!(
+                "Discard all unstaged changes in {}? The working file will match the index.",
+                path.display()
+            )
         };
         cx.confirm_action(
             Question {
@@ -504,22 +408,21 @@ impl Git {
                 }
                 let root = target.root.clone();
                 let identities = git.repositories.borrow().linked_files(&root);
+                let task = git.actions.write_task.clone();
                 git.work(
-                    cx,
                     move || {
-                        let single = hunk.is_some();
-                        if mutation::diff(&target, single)? != snapshot {
+                        if mutation::diff(&target, staged)? != patch {
                             return Err(STALE.into());
                         }
-                        let patch = hunk
-                            .as_ref()
-                            .map_or(snapshot.as_slice(), |(patch, _)| patch);
-                        mutation::apply(&target, patch, single)?;
-                        Ok(if single {
-                            "Discarded hunk"
-                        } else {
-                            "Discarded file changes"
-                        })
+                        if staged {
+                            let staged = Target {
+                                staged: true,
+                                ..target.clone()
+                            };
+                            mutation::file(&task, &staged)?;
+                        }
+                        mutation::undo(&target, &patch)?;
+                        Ok("Discarded file changes")
                     },
                     move |git, result, cx| {
                         drop(lease);
@@ -534,7 +437,6 @@ impl Git {
     /// Serializes writes and confirmation preparation, leaving the UI responsive.
     pub(super) fn work<T: Send + 'static>(
         &self,
-        cx: &mut CommandContext<'_>,
         run: impl FnOnce() -> Result<T, String> + Send + 'static,
         complete: impl FnOnce(&Git, Result<T, String>, &mut CommandContext<'_>) + Send + 'static,
     ) -> Result<(), CommandError> {
@@ -553,11 +455,10 @@ impl Git {
             .map_err(|error| CommandError::failed(format!("Cannot start Git action: {error}")))?;
         *self.actions.worker.borrow_mut() = Some(worker);
         self.actions.busy.set(true);
-        cx.shell.set_status("Checking Git change…");
         Ok(())
     }
 
-    fn finish(
+    pub(super) fn finish(
         &self,
         root: &Path,
         identities: Option<&[FileIdentity]>,
@@ -582,9 +483,9 @@ impl Git {
     }
 
     pub(super) fn refresh_after_write(&self, cx: &mut CommandContext<'_>) {
-        self.invalidate_review();
         self.update_documents(cx);
         self.document_saved(Path::new(""), cx);
+        self.write_next(cx);
     }
 }
 

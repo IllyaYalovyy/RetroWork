@@ -109,7 +109,7 @@ The platform inbox hands results back to the UI, which checks the project set
 or the document identity and revision before applying them. Shown marks stay
 while a comparison is pending and after a tab change. The platform moves them
 with each edit, and the next result replaces them. They are cleared first only
-when the document's file or the base of the comparison changes. Gutter comparison
+when the document's file changes. Gutter comparison
 uses the in-memory text and applies built-in Git normalization before comparing
 it with stage zero. Deletions are anchored on the next surviving line or the
 last line of the buffer. Repository errors retain their reason in Changes or
@@ -144,32 +144,43 @@ gutter report that its content comparison is unavailable.
 
 ### Change review
 
-A staged row selects the HEAD blob, using the original name for a detected
-rename. An unstaged row selects stage zero from that row's worktree index.
-The worker holds one immutable base snapshot. Reopen a row to pick up external
-staging or a new HEAD. The right pane is the ordinary source document in the
-existing workbench editor, with its undo history, language services, and
-normal save behavior. The left pane uses GPUI's virtualized read-only patch
-display. The panes scroll independently. Next and Previous Change reveal the
-matching places in both panes and continue through the Changes row order at
-file boundaries, skipping rows that cannot be opened safely. Closing the
-comparison keeps the working document open.
+The review is a document of the kind `git.review`, whose resource is the root
+of a worktree. Its model lists the changed files, each with the text of the
+chosen base, the working text and the changes between them. The base is the
+last commit or the index, and the check marks always say what of a change is
+in the index.
 
-Typing sends a Rope snapshot to the Git worker. The UI drops results whose
-comparison, document identity or revision has changed. Updating marks and base
-decorations leaves the working editor's cursor, selection and scroll alone.
-Revert Hunk checks the revision and the hunk's exact working bytes before
-requesting an undoable document edit. Saving is a separate operation.
+The right side of a file is not a copy. The review *holds* the ordinary
+source document of the file: `Shell::hold_document` opens it without a tab,
+and the front end draws its one editor inside the review. The held document
+with the keyboard is the active document, so commands, language services,
+status texts and recovery treat it like a file in a tab of its own. A
+document without a tab closes with the last review that holds it, unless it
+has unsaved edits, which give it a tab. A jump to a place in a file stays in
+the document in front when that shows the file. Opening a file always gives it
+a tab.
 
-Review compares raw UTF-8 bytes and preserves LF, CRLF and final-newline
-differences. It does not run Git clean filters or text conversion. Each side
-is limited to 1 MiB and 20,000 lines, and the result to 2,000 hunks. Binary,
-non-UTF-8 and over-limit comparisons show a reason. Added files can have an
-absent base. A missing working file can display its base beside an absent
-working side or an existing open draft.
-Working gutter marks share the editor's 256-mark budget.
-Revert edits text in an existing working buffer, so it cannot recreate a
-deleted file or rename a path.
+`retrowork_platform::changes` compares two texts, and
+`retrowork_platform::review` turns the changes into rows: equal lines beside
+each other, and empty room on the side that lacks lines. The workbench stacks
+the rows of all files in one scroll. It lays out editors only for the files in
+view and places each editor at the height of its first visible row. Room for
+missing lines, removed lines and hidden lines is a spacer in the editor, so
+the text, caret and selection stay those of the file. Each edit is compared
+again before the next frame, which the size limit of a text keeps short. The
+rows above the caret keep their place.
+
+The Git worker reads the review with the status of the worktree and reads a
+file again only when it changed on disk or in the index. Texts are read as Git
+would check them out, with line endings and built-in attributes applied and
+without external filters. A file remains in the review while the user is in it
+or it has unsaved edits, even after its last change is gone.
+
+A text is limited to 1 MiB and 20,000 lines, and a review to 500 files and
+64 MiB. Files beyond the limits, binary and non-UTF-8 files, links, submodules
+and files that need an external filter are listed with the reason. The review
+cannot resolve conflicts yet; it lists the file, and staging it marks the
+conflict as solved.
 
 ### Git writes
 
@@ -185,30 +196,35 @@ Post-commit hook behavior follows Git, which runs it after updating HEAD.
 The message field is single-line. Interactive signers need their own prompt
 or agent because Git runs without terminal input.
 
-Working hunk actions compare the displayed ranges and bytes with a fresh
-zero-context Git patch. The separate staged-hunk mode shows the actual
-HEAD-to-index patch even if the working editor has diverged. Unstage checks
-that patch again. Git checks and applies the selected hunk through
-`git apply --cached`, using reverse application for unstage. A selected hunk's
-output coordinates are relative to its input side, so earlier unselected
-hunks cannot move it. File and hunk index writes hold Git's index lock from
-validation through publication. The runner uses a private index copy and
-publishes it only if the operation succeeds and other entries stay unchanged.
-Status, comparisons and actions use the native worktree index. A gitoxide-only
-index override does not redirect the workbench. File and hunk index writes
-refuse symlinked indexes and file or directory collisions that would affect
-other paths. A post-index-change hook runs against the published worktree
-index. Clean filters and these hook notifications can run to completion
-while the IDE streams their diagnostics to Output. Ordinary IDE shutdown
-waits for active Git work to release its lock.
-File mode changes are handled by whole-file actions. When Git's normalized patch
-differs from the working review, stage or discard the whole file if
-appropriate. Patches are limited to 4 MiB and patch commands require UTF-8
-paths. Files without text hunks use whole-file actions.
+The review stages text, not patches. For a change it takes the staged text of
+the file, puts the chosen lines of the working file into it, or the lines of
+the last commit back, and makes the result the file's new index entry with
+`git hash-object` and `git update-index`. The write is refused when the index
+entry is no longer the one the text was made from. Unsaved edits are saved
+first, exactly as they are. The review shows the new state at once and runs
+its writes one after another. If one fails, it shows the state that Git
+reports, with the reason in the status bar and in Output.
 
-Discard snapshots the unstaged patch before offering consent and compares
-it again before reversing it on disk. The dialog names the affected file
-or hunk. Untracked file discard removes the file after confirmation.
+Index writes hold Git's index lock from validation through publication. The
+runner uses a private index copy and publishes it only if the operation
+succeeds and other entries stay unchanged. Status and actions use the native
+worktree index. A gitoxide-only index override does not redirect the
+workbench. Writes refuse symlinked indexes and file or directory collisions
+that would affect other paths. A post-index-change hook runs against the
+published worktree index. Clean filters and these hook notifications can run
+to completion while the IDE streams their diagnostics to Output. Ordinary IDE
+shutdown waits for active Git work to release its lock. File mode changes are
+handled by whole-file actions.
+
+Undoing a change in the review is an edit of the open document. Discarding a
+changed file there replaces its text with the base as one edit, saves it and
+unstages it, so the editor can undo it. A deleted file is written again from
+the index or the last commit, and a new file is deleted after a question.
+
+Discard Changes in the Changes view works on saved files. It snapshots the
+unstaged patch before offering consent and compares it again before reversing
+it on disk. The dialog names the file. Untracked file discard removes the file
+after confirmation. Patches are limited to 4 MiB and need UTF-8 paths.
 A whole-file discard can restore a regular file that was replaced by a
 symlink. Conflicted paths and directory or submodule discards are outside
 this flow.
@@ -220,7 +236,7 @@ The Changes field and action result flag unsaved text in the target worktree,
 including open hard links to tracked files elsewhere on disk, even when
 those files have no Changes row. If a status scan is incomplete, the warning
 also includes external drafts whose relationship to the worktree is unknown.
-After a write attempt the worker refreshes both status and the open comparison.
+After a write attempt the worker refreshes status and the open reviews.
 
 ### Branches and remotes
 

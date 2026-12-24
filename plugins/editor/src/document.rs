@@ -1180,12 +1180,9 @@ impl ViewProvider for SourceDocument {
         let hint = self.hint.borrow();
         (*hint != LOADING).then(|| Err(hint.clone()))
     }
-    /// Saves the cursor: the editor's, or the restored one until the file
-    /// has loaded as an editable document.
+    /// Saves the cursor.
     fn persisted_state(&self) -> Option<Value> {
-        let cursor = (self.editing.borrow().as_ref())
-            .map(DocumentSession::cursor)
-            .or(self.restored_cursor.get())?;
+        let cursor = self.cursor()?;
         Some(json!({ "cursor": { "line": cursor.line, "column": cursor.column } }))
     }
     /// Moves the cursor to the saved place once the text is shown. A value
@@ -1227,6 +1224,11 @@ impl ViewProvider for SourceDocument {
             if let Some(crate::SearchJump(point)) = event.get::<crate::SearchJump>() {
                 self.history.jumped(cx.shell, Some(*point), true);
                 self.reveal_at(*point);
+                return Ok(());
+            }
+            if event.get::<crate::OpenFile>().is_some() {
+                self.history.jumped(cx.shell, None, false);
+                self.reveal_at(self.cursor().unwrap_or_default());
                 return Ok(());
             }
             if let Some(Reload(document)) = event.get::<Reload>() {
@@ -1386,6 +1388,14 @@ impl SourceDocument {
             cx,
         );
         Ok(())
+    }
+
+    /// Where the cursor is: the editor's, or the restored one until the file
+    /// has loaded as an editable document.
+    fn cursor(&self) -> Option<TextPoint> {
+        (self.editing.borrow().as_ref())
+            .map(DocumentSession::cursor)
+            .or(self.restored_cursor.get())
     }
 
     /// Asks the editor to move the cursor to `point`.

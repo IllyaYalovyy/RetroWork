@@ -15,6 +15,7 @@ use crate::{
     module::{
         ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleState, PLATFORM_API_VERSION,
     },
+    review::ReviewCommand,
     settings::{Setting, SettingDefinition},
     shell::{FocusTarget, OutputLog, Shell},
 };
@@ -202,7 +203,7 @@ impl Module for CoreModule {
                 |cx| {
                     let document = cx
                         .shell
-                        .active_document()
+                        .front_document()
                         .ok_or_else(|| CommandError::failed("No document to close"))?;
                     let (id, title) = (document.id, document.title.clone());
                     let group = cx.shell.editor_groups().focused().id();
@@ -214,7 +215,8 @@ impl Module for CoreModule {
             )
             .available_when(|shell, _, _| {
                 let index = shell
-                    .active_document_index()
+                    .front_document()
+                    .and_then(|document| shell.document_index(document.id))
                     .ok_or("No document to close")?;
                 match shell.document_can_close(index) {
                     Err(crate::CloseError::Blocked(reason)) => Err(reason),
@@ -349,6 +351,7 @@ impl Module for CoreModule {
         cx.key_binding("ctrl-0", CommandId::literal(COMMAND_RESET_LAYOUT), None)?;
 
         register_group_commands(cx)?;
+        register_review_commands(cx)?;
 
         cx.command(
             CommandId::literal(COMMAND_LIST_MODULES),
@@ -395,6 +398,44 @@ impl Module for CoreModule {
     }
 }
 
+/// The commands of a review of changed files. The front end carries them out.
+fn register_review_commands(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    for (order, command) in (166..).zip(ReviewCommand::ALL) {
+        let id = CommandId::literal(command.id());
+        cx.register_command(
+            CommandDefinition::new(id.clone(), command.title(), move |cx| {
+                cx.shell.request_review_command(command);
+                Ok(())
+            })
+            .available_when(|shell, _, _| {
+                (shell.front_document())
+                    .filter(|document| document.provider.is_review())
+                    .map(drop)
+                    .ok_or_else(|| "Open a review of changed files first".to_owned())
+            }),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_VIEW),
+            command.id().trim_start_matches("review."),
+            command.title(),
+            id.clone(),
+            None,
+            order,
+        )?;
+        let chord = match command {
+            ReviewCommand::NextChange => "ctrl-alt-j",
+            ReviewCommand::PreviousChange => "ctrl-alt-k",
+            ReviewCommand::NextFile => "ctrl-alt-pagedown",
+            ReviewCommand::PreviousFile => "ctrl-alt-pageup",
+            ReviewCommand::RevertChange => "ctrl-alt-r",
+            ReviewCommand::StageChange => "ctrl-alt-a",
+            ReviewCommand::ToggleSides | ReviewCommand::ToggleUnchanged => continue,
+        };
+        cx.key_binding(chord, id, None)?;
+    }
+    Ok(())
+}
+
 /// Why the group commands that need two editor groups cannot run.
 const ONE_GROUP: &str = "There is one editor group";
 
@@ -429,7 +470,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
     ] {
         cx.register_command(
             CommandDefinition::new(CommandId::literal(command), title, move |cx| {
-                let document = (cx.shell.active_document())
+                let document = (cx.shell.front_document())
                     .ok_or_else(|| CommandError::failed("No document to split"))?;
                 let (id, name) = (document.id, document.title.clone());
                 cx.shell.split_document(axis, id);
@@ -443,7 +484,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
             })
             .available_when(|shell, _, _| {
                 shell
-                    .active_document()
+                    .front_document()
                     .map(drop)
                     .ok_or_else(|| "No document to split".to_owned())
             }),

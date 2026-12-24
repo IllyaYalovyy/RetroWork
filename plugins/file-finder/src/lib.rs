@@ -38,7 +38,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, DocumentFactory, DocumentKind, FilterModel, FocusTarget, MenuId, Module,
     ModuleManifest, ModuleResource, OpenedDocument, RowKind, Setting, SettingDefinition, Shell,
-    TableColumn, TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewProvider,
+    TableColumn, TableModel, TableRow, Tone, ViewContent, ViewEvent, ViewProvider,
     core::MENU_TOOLS,
 };
 use retrowork_projects::ProjectWorkspace;
@@ -408,7 +408,7 @@ impl Search {
         };
         match path {
             Ok(path) if self.is_open(candidate, included, cx.shell) => {
-                retrowork_editor::open_source(cx.shell, &path, TextPoint::default());
+                retrowork_editor::open_source_file(cx.shell, &path);
             }
             Ok(_) => cx.shell.set_status(format!(
                 "{} was closed; the file was not opened",

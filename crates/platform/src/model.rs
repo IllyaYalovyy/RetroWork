@@ -329,23 +329,6 @@ pub struct TextModel<Lines = Rc<Vec<TextLine>>> {
     pub selected: Option<usize>,
 }
 
-/// Read-only comparison shown beside the existing document content.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ComparisonModel {
-    /// Heading of the comparison.
-    pub title: String,
-    /// Explanation shown with it, e.g. why it is read-only.
-    pub message: String,
-    /// A unified patch carrying the immutable base on its original side.
-    pub base_patch: Option<Arc<str>>,
-    /// Inclusive one-based line ranges changed on the base side.
-    pub base_changes: Arc<[(usize, usize)]>,
-    /// When navigation requests a reveal, its sequence and one-based base line.
-    pub reveal: Option<(u64, usize)>,
-    /// A read-only snapshot displayed in place of the working editor during review.
-    pub snapshot: Option<TextModel<Arc<Vec<TextLine>>>>,
-}
-
 /// Initial text, optional editing session and navigation for a source document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceModel {
@@ -475,6 +458,8 @@ pub enum ViewContent {
     Source(SourceModel),
     /// A list of name and value pairs.
     Properties(PropertyModel),
+    /// Changed files, each open for editing beside its old text.
+    Review(Rc<crate::review::ReviewModel>),
 }
 
 /// Transient choices anchored to the caret of a source editor.
@@ -598,6 +583,19 @@ pub trait ViewProvider {
     /// Rejects closure while owned work would be lost or a write is still running.
     fn can_close(&self) -> Result<(), crate::CloseError> {
         Ok(())
+    }
+
+    /// Whether the content is a [`ViewContent::Review`], which the review
+    /// commands act on.
+    fn is_review(&self) -> bool {
+        false
+    }
+
+    /// Whether the document shows the working file at `path` as a part of
+    /// itself, open for editing. A jump to a place in that file then stays in
+    /// this document.
+    fn shows_file(&self, _path: &std::path::Path) -> bool {
+        false
     }
 
     /// What to show now. Called for every frame the view is visible in, so it

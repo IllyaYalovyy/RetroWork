@@ -1,0 +1,201 @@
+//! A review: changed files shown together, each open for editing beside the
+//! text it is compared with.
+//!
+//! A module describes the files with a [`ReviewModel`], the content of a
+//! document of its own. The workbench draws every file in one scroll, finds
+//! the changes again as the user types, and reports what the user asks for as
+//! [`ReviewEvent`]s. The files are ordinary open documents that the review
+//! holds, see [`Shell::hold_document`](crate::Shell::hold_document).
+
+use std::{ops::Range, path::PathBuf, sync::Arc};
+
+use crate::{
+    SourceStyle, ViewEvent,
+    changes::{LineChange, Staged},
+};
+
+/// What happened to a file since the text it is compared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileChange {
+    /// It is new.
+    Added,
+    /// Its text changed.
+    Modified,
+    /// It is gone.
+    Deleted,
+    /// It has another path, and perhaps another text.
+    Renamed,
+    /// A merge left conflicts in it.
+    Conflicted,
+}
+
+impl FileChange {
+    /// The change in one word.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Added => "Added",
+            Self::Modified => "Modified",
+            Self::Deleted => "Deleted",
+            Self::Renamed => "Renamed",
+            Self::Conflicted => "Conflicted",
+        }
+    }
+}
+
+/// One changed file and its texts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewFile {
+    /// Names the file in events and stays the same while it is listed.
+    pub id: String,
+    /// Its path below the root of the review.
+    pub path: String,
+    /// Its path before it was renamed.
+    pub old_path: Option<String>,
+    /// Where it is on disk.
+    pub file: PathBuf,
+    /// What happened to it.
+    pub change: FileChange,
+    /// The text it is compared with. `None` when there was no such file.
+    pub base: Option<Arc<str>>,
+    /// The text that the next commit would have. `None` when it would not
+    /// have the file.
+    pub staged: Option<Arc<str>>,
+    /// The text on disk. `None` when the file is gone.
+    pub working: Option<Arc<str>>,
+    /// The changes between the base and the text on disk.
+    pub changes: Arc<[LineChange]>,
+    /// How much of what changed on disk the next commit would have.
+    pub in_index: Staged,
+    /// Why the file cannot be shown as text; it then has no texts.
+    pub problem: Option<String>,
+}
+
+/// A text that a review can compare the working files with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewBase {
+    /// Names the base in [`ReviewEvent::Compare`].
+    pub id: String,
+    /// What the user chooses, such as `Last commit`.
+    pub label: String,
+}
+
+/// The changed files of one review.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewModel {
+    /// The files, in the order they are shown.
+    pub files: Vec<Arc<ReviewFile>>,
+    /// The texts that the files can be compared with.
+    pub bases: Vec<ReviewBase>,
+    /// The position in `bases` of the chosen one.
+    pub base: usize,
+    /// Whether changes can be staged. The files then have staged texts.
+    pub stages: bool,
+    /// Shown while there are no files, such as `No changes`.
+    pub empty_hint: String,
+    /// What the user should know about the list, such as a limit it reached.
+    pub note: Option<String>,
+    /// The file to go to, with a number that grows with each request.
+    pub reveal: Option<(u64, String)>,
+    /// The font and the indentation while no file is open.
+    pub style: SourceStyle,
+}
+
+/// Something the user asks for in a review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewEvent {
+    /// These files come into view and need their documents.
+    Open(Vec<String>),
+    /// Compare with the base of this id.
+    Compare(String),
+    /// Put changes into the next commit: those that touch `lines` of the
+    /// working text, or the whole file without them.
+    Stage {
+        /// The file.
+        file: String,
+        /// Zero-based lines of the working text.
+        lines: Option<Range<usize>>,
+    },
+    /// Take changes out of the next commit: those that touch `lines` of the
+    /// base, or the whole file without them.
+    Unstage {
+        /// The file.
+        file: String,
+        /// Zero-based lines of the base.
+        lines: Option<Range<usize>>,
+    },
+    /// Undo every change of the file. Asks first when that loses work.
+    Discard(String),
+    /// Show the file in a tab of its own.
+    OpenTab(String),
+}
+
+impl From<ReviewEvent> for ViewEvent {
+    fn from(event: ReviewEvent) -> Self {
+        Self::Native(crate::NativeValue::new(event))
+    }
+}
+
+/// Something a command asks of the review in front, which the front end
+/// carries out because it knows where the user is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewCommand {
+    /// Go to the change after the caret, in this file or a later one.
+    NextChange,
+    /// Go to the change before the caret, in this file or an earlier one.
+    PreviousChange,
+    /// Go to the next file.
+    NextFile,
+    /// Go to the previous file.
+    PreviousFile,
+    /// Undo the change at the caret, or the selected lines of it.
+    RevertChange,
+    /// Stage the change at the caret, or the selected lines of it. A change
+    /// that is staged already is taken out.
+    StageChange,
+    /// Show the texts side by side, or the old lines above the new ones.
+    ToggleSides,
+    /// Show all unchanged lines, or hide them again.
+    ToggleUnchanged,
+}
+
+impl ReviewCommand {
+    /// Every command of a review, in the order menus list them.
+    pub const ALL: [Self; 8] = [
+        Self::NextChange,
+        Self::PreviousChange,
+        Self::NextFile,
+        Self::PreviousFile,
+        Self::RevertChange,
+        Self::StageChange,
+        Self::ToggleSides,
+        Self::ToggleUnchanged,
+    ];
+
+    /// Id of the platform command that asks for it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NextChange => "review.next-change",
+            Self::PreviousChange => "review.previous-change",
+            Self::NextFile => "review.next-file",
+            Self::PreviousFile => "review.previous-file",
+            Self::RevertChange => "review.revert-change",
+            Self::StageChange => "review.stage-change",
+            Self::ToggleSides => "review.toggle-sides",
+            Self::ToggleUnchanged => "review.toggle-unchanged",
+        }
+    }
+
+    /// Its name in menus.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::NextChange => "Next Change",
+            Self::PreviousChange => "Previous Change",
+            Self::NextFile => "Next Changed File",
+            Self::PreviousFile => "Previous Changed File",
+            Self::RevertChange => "Undo Change",
+            Self::StageChange => "Stage or Unstage Change",
+            Self::ToggleSides => "Toggle Side by Side",
+            Self::ToggleUnchanged => "Toggle Unchanged Lines",
+        }
+    }
+}

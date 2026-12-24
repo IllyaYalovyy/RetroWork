@@ -1,7 +1,7 @@
 //! Publishes Git snapshots through existing project, view and document contributions.
 
 mod actions;
-mod comparison;
+mod review;
 mod sync;
 
 use std::{
@@ -19,11 +19,11 @@ use retrowork_platform::{
 };
 
 use super::{
+    mutation::Target,
     repository::{self, Kind, Status},
-    review::{Base, Target, Working},
+    review::{Reader, Snapshot},
 };
 use crate::*;
-use comparison::{Direction, ReviewKey, ReviewState};
 
 const VIEW: &str = "git.changes";
 const COMMAND: &str = "git.show-changes";
@@ -31,7 +31,6 @@ const POLL: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const MAX_VIEW_ROWS: usize = 500;
 const DELETED: &str = "git-deleted:";
-const INDEX: &str = "index";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Source {
@@ -47,7 +46,10 @@ struct Request {
     source: Option<(Source, ropey::Rope)>,
     saved: u64,
     activation: u64,
-    review: Option<(ReviewKey, Target)>,
+    /// The worktrees under review, each with files that stay listed.
+    reviews: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// The number of the last write to an index.
+    written: u64,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -136,34 +138,6 @@ impl Repositories {
         let status = self.worktrees.get(root)?.as_ref().ok()?;
         Some((root, status))
     }
-
-    /// Lists rows in traversal order even when a refresh removes the current row.
-    fn neighbors(&self, target: &Target, direction: Direction) -> Vec<String> {
-        let current = (&target.root, !target.staged, target.path.as_path());
-        let mut rows = Vec::new();
-        for (root, status) in &self.worktrees {
-            let Ok(status) = status else { continue };
-            let root_key = navigation::file_id(root);
-            for (group, staged) in [("Staged", true), ("Unstaged", false)] {
-                for (path, _) in changed_files(status, staged).take(MAX_VIEW_ROWS) {
-                    let key = (root, !staged, path);
-                    match direction {
-                        Direction::Next if key > current => {
-                            rows.push(change_row_id(group, &root_key, path))
-                        }
-                        Direction::Previous if key < current => {
-                            rows.push(change_row_id(group, &root_key, path))
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if matches!(direction, Direction::Previous) {
-            rows.reverse();
-        }
-        rows
-    }
 }
 
 #[derive(Default)]
@@ -175,6 +149,7 @@ struct ChangesSelection {
 }
 
 type GutterResult = Result<Vec<(usize, Kind)>, String>;
+type ReviewResult = Result<Snapshot, String>;
 
 /// Owns a single worker and a latest-request mailbox. The UI publishes only
 /// results for the current project set and the current document revision.
@@ -187,9 +162,9 @@ pub(crate) struct Git {
     selection: RefCell<ChangesSelection>,
     source: RefCell<Option<Source>>,
     source_error: RefCell<Option<String>>,
-    /// The file and base that each open document's marks were compared with.
-    marked: RefCell<BTreeMap<DocumentId, (PathBuf, Option<&'static str>)>>,
-    review: RefCell<ReviewState>,
+    /// The file that each open document's marks are about.
+    marked: RefCell<BTreeMap<DocumentId, PathBuf>>,
+    reviews: review::Reviews,
     actions: actions::Actions,
     sync: sync::Sync,
 }
@@ -209,7 +184,7 @@ impl Git {
             source: RefCell::default(),
             source_error: RefCell::default(),
             marked: RefCell::default(),
-            review: RefCell::default(),
+            reviews: review::Reviews::default(),
             actions: actions::Actions::new(cx.inbox().clone()),
             sync: sync::Sync::default(),
         });
@@ -358,9 +333,6 @@ impl Git {
     }
 
     fn publish_gutter(&self, source: &Source, result: GutterResult, cx: &mut CommandContext<'_>) {
-        if cx.shell.comparison(source.document).is_some() {
-            return;
-        }
         if self.source.borrow().as_ref() != Some(source) {
             return;
         }
@@ -379,28 +351,22 @@ impl Git {
             source.document,
             source.revision,
             result.unwrap_or_default(),
-            INDEX,
             cx,
         );
     }
 
-    /// Clears the active document's marks when they describe another file or
-    /// base. Marks of the same comparison stay: the platform moves them with
-    /// each edit until the refreshed comparison replaces them.
+    /// Clears the active document's marks when they describe another file.
+    /// Those of the same file stay: the platform moves them with each edit
+    /// until new ones replace them.
     fn drop_unrelated_marks(&self, request: &Request, cx: &mut CommandContext<'_>) {
         let mut marked = self.marked.borrow_mut();
         marked.retain(|document, _| cx.shell.document(*document).is_some());
         let Some((source, _)) = &request.source else {
             return;
         };
-        let base = request
-            .review
-            .as_ref()
-            .map_or(Some(INDEX), |(key, target)| key.mark_base(target));
-        let subject = (source.path.clone(), base);
         if marked
-            .insert(source.document, subject.clone())
-            .is_some_and(|previous| previous != subject)
+            .insert(source.document, source.path.clone())
+            .is_some_and(|previous| previous != source.path)
         {
             let _ = cx.clear_gutter_marks(source.document);
         }
@@ -410,7 +376,6 @@ impl Git {
         document: DocumentId,
         revision: u64,
         marks: impl IntoIterator<Item = (usize, Kind)>,
-        base: &str,
         cx: &mut CommandContext<'_>,
     ) {
         let _ = cx.clear_gutter_marks(document);
@@ -424,7 +389,7 @@ impl Git {
             let mark = GutterMark {
                 line,
                 kind: kind.label().to_ascii_lowercase(),
-                description: format!("Git: {} relative to {base}", kind.label()),
+                description: format!("Git: {} relative to index", kind.label()),
             };
             if cx
                 .set_gutter_mark_with_tone(document, revision, mark, tone)
@@ -468,8 +433,9 @@ impl DocumentObserver for Git {
             .into_iter()
             .map(|project| project.root)
             .collect();
+        let reviews = self.wanted_reviews(cx);
         let mut request = self.request.lock().expect("Git request");
-        let review_changed = self.update_review(&mut request, cx.shell);
+        let reviews_changed = request.reviews != reviews;
         self.follow_document(cx.shell);
         let active = cx.shell.active_document().and_then(|document| {
             Some((
@@ -486,7 +452,7 @@ impl DocumentObserver for Git {
             (None, None) => false,
             _ => true,
         };
-        if request.projects == projects && !source_changed && !review_changed {
+        if request.projects == projects && !source_changed && !reviews_changed {
             return;
         }
         if source_changed {
@@ -507,6 +473,7 @@ impl DocumentObserver for Git {
         }
         self.drop_unrelated_marks(&request, cx);
         request.projects = projects;
+        request.reviews = reviews;
         drop(request);
         self.wake(cx);
     }
@@ -525,7 +492,7 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
     let mut published = false;
     let mut last_gutter: Option<(Source, GutterResult)> = None;
     let mut next_poll = Instant::now();
-    let mut base = None;
+    let mut readers: BTreeMap<PathBuf, (Reader, Option<ReviewResult>)> = BTreeMap::new();
     loop {
         let wait = if last.projects.is_empty() && last.source.is_none() {
             wake.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -544,52 +511,9 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
         }
         let current = request.lock().expect("Git request").clone();
         let poll = Instant::now() >= next_poll || current.saved != last.saved;
-        if current.review != last.review
-            && let Some((key, target)) = &current.review
-        {
-            let (serial, cached) = base.get_or_insert_with(|| (key.serial, Base::load(target)));
-            if *serial != key.serial {
-                *cached = Base::load(target);
-                *serial = key.serial;
-            }
-            let working = if key.missing {
-                Working::Missing
-            } else if let Some((source, text)) = &current.source
-                && source.document == key.document
-                && Some(source.revision) == key.revision
-            {
-                Working::Text(text)
-            } else if let Some(text) = &key.read_only {
-                Working::ReadOnly(text)
-            } else {
-                Working::Unavailable(
-                    key.unavailable
-                        .as_deref()
-                        .unwrap_or("Waiting for working text"),
-                )
-            };
-            let result = cached.compare(target, working);
-            let patch = key
-                .staged_patch
-                .then(|| crate::git::mutation::diff(target, true));
-            let key = key.clone();
-            if inbox
-                .post_blocking(Box::new(move |cx| {
-                    if let Some(git) = cx.services.get::<Git>() {
-                        git.publish_review(key, result, patch, cx);
-                    }
-                }))
-                .is_err()
-            {
-                return;
-            }
-        }
-        let left_review = last.review.is_some() && current.review.is_none();
-        if current.review.is_none()
-            && (poll
-                || left_review
-                || current.source.as_ref().map(|(source, _)| source)
-                    != last.source.as_ref().map(|(source, _)| source))
+        if poll
+            || current.source.as_ref().map(|(source, _)| source)
+                != last.source.as_ref().map(|(source, _)| source)
         {
             let gutter = current.source.as_ref().map(|(source, text)| {
                 let result = if text.len() > repository::MAX_TEXT_BYTES {
@@ -600,7 +524,7 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
                 };
                 (source.clone(), result)
             });
-            if last_gutter != gutter || left_review {
+            if last_gutter != gutter {
                 last_gutter.clone_from(&gutter);
                 if let Some((source, result)) = gutter
                     && inbox
@@ -635,6 +559,42 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
                 {
                     return;
                 }
+            }
+        }
+        if poll || current.projects != last.projects || current.reviews != last.reviews {
+            readers.retain(|root, _| current.reviews.contains_key(root));
+            // A review also works in a worktree without an open project.
+            let others: Vec<_> = (current.reviews.keys())
+                .filter(|root| !repositories.worktrees.contains_key(*root))
+                .cloned()
+                .collect();
+            let others = Repositories::read(&others);
+            let status =
+                |root| (repositories.worktrees.get(root)).or_else(|| others.worktrees.get(root));
+            let mut fresh = Vec::new();
+            for (root, keep) in &current.reviews {
+                let (reader, known) = readers.entry(root.clone()).or_default();
+                let result = match status(root) {
+                    Some(Ok(status)) => reader.read(root, status, keep),
+                    Some(Err(error)) => Err(error.clone()),
+                    None => Err("There is no Git worktree here any more".into()),
+                };
+                if known.as_ref() != Some(&result) || current.written != last.written {
+                    *known = Some(result.clone());
+                    fresh.push((root.clone(), result));
+                }
+            }
+            let written = current.written;
+            if !fresh.is_empty()
+                && inbox
+                    .post_blocking(Box::new(move |cx| {
+                        if let Some(git) = cx.services.get::<Git>() {
+                            git.publish_reviews(written, fresh);
+                        }
+                    }))
+                    .is_err()
+            {
+                return;
             }
         }
         last = current;
@@ -746,8 +706,8 @@ impl ViewProvider for Git {
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let ViewEvent::TreeActivate(id) = event {
-            if self.repositories.borrow().change_target(&id).is_some() {
-                self.open_review(id, None, cx)?;
+            if let Some(change) = self.repositories.borrow().change_target(&id) {
+                review::open_review(cx.shell, &change.root, Some(&change.path));
             }
             return Ok(());
         }
@@ -770,7 +730,12 @@ impl ViewProvider for Git {
                 }
                 selection.selected = Some(id);
             }
-            ViewEvent::TreeSelect(id) => selection.selected = Some(id),
+            ViewEvent::TreeSelect(id) => {
+                if let Some(change) = self.repositories.borrow().change_target(&id) {
+                    self.show_in_front_review(cx.shell, &change.root, &change.path);
+                }
+                selection.selected = Some(id);
+            }
             _ => return Ok(()),
         }
         selection.follow.pick();
@@ -785,7 +750,7 @@ impl Git {
         if selection.follow.update(shell, &[VIEW]).is_none() {
             return;
         }
-        let change = self.active_change(shell, &selection);
+        let change = self.active_change(&selection);
         let row = change.map(|(group, key, path)| {
             selection.collapsed.remove(&format!("repo:{key}"));
             selection.collapsed.remove(&format!("{group}:{key}"));
@@ -795,21 +760,16 @@ impl Git {
     }
 
     /// The group, worktree key and path of the active document's change. The
-    /// compared side comes first, then the side the user chose.
+    /// side the user chose comes first.
     fn active_change(
         &self,
-        shell: &Shell,
         selection: &ChangesSelection,
     ) -> Option<(&'static str, String, PathBuf)> {
         let repos = self.repositories.borrow();
         let file = |target: &Target| target.root.join(&target.path);
-        let compared = self.comparison_target(shell);
-        let path = match &compared {
-            Some(target) => file(target),
-            None => selection.follow.path()?.to_owned(),
-        };
-        let staged = compared
-            .or_else(|| repos.change_target(selection.selected.as_deref()?))
+        let path = selection.follow.path()?.to_owned();
+        let staged = (selection.selected.as_deref())
+            .and_then(|row| repos.change_target(row))
             .is_some_and(|target| target.staged && file(&target) == path);
         let (root, status) = repos
             .worktrees
@@ -852,11 +812,12 @@ fn filter_warning(status: &Status) -> Option<String> {
     })
 }
 
-/// Queues a checked open without following links. Returns false when the file is missing.
-fn open_working_file(shell: &mut Shell, path: &Path) -> Result<bool, CommandError> {
+/// Checks that `path` names a regular file without following links. Returns
+/// `None` when the file is missing.
+fn working_file(path: &Path) -> Result<Option<PathBuf>, CommandError> {
     let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(CommandError::failed(format!(
                 "Cannot open {}: {error}",
@@ -879,10 +840,18 @@ fn open_working_file(shell: &mut Shell, path: &Path) -> Result<bool, CommandErro
     if resolved != path {
         return Err(link_error());
     }
+    Ok(Some(resolved))
+}
+
+/// Queues a checked open without following links. Returns false when the file is missing.
+fn open_working_file(shell: &mut Shell, path: &Path) -> Result<bool, CommandError> {
+    let Some(resolved) = working_file(path)? else {
+        return Ok(false);
+    };
     shell.open_document_at_checked_path(
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
         resolved,
-        ViewEvent::Jump(None),
+        retrowork_editor::open_event(),
     )?;
     Ok(true)
 }
@@ -897,11 +866,10 @@ pub(crate) fn deleted_project(id: &str) -> Option<&str> {
 mod tests {
     use retrowork_platform::{Platform, ViewTarget};
 
-    use super::comparison::{CLOSE, REVERT};
     use super::*;
     use crate::git::repository::tests::{git, init};
 
-    fn platform() -> Platform {
+    pub(super) fn platform() -> Platform {
         Platform::builder()
             .module(retrowork_editor::EditorModule)
             .module(ProjectsModule::default())
@@ -938,27 +906,7 @@ mod tests {
         )
     }
 
-    fn await_review(platform: &mut Platform, message: &str) -> DocumentId {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            platform.pump();
-            if let Some(document) = platform.shell().active_document()
-                && platform
-                    .shell()
-                    .comparison(document.id)
-                    .is_some_and(|model| model.message.contains(message))
-            {
-                return document.id;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "comparison never reached {message:?}"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn await_git(platform: &mut Platform, mut ready: impl FnMut(&Platform) -> bool) {
+    pub(super) fn await_git(platform: &mut Platform, mut ready: impl FnMut(&Platform) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready(platform) {
             platform.pump();
@@ -1124,20 +1072,19 @@ mod tests {
             );
         }
 
-        // The compared side stays highlighted, also after another tab.
-        activate(&mut platform, row("Staged", first, "both.txt")).unwrap();
-        let compared = await_review(&mut platform, "hunk");
-        let staged = Some(row("Staged", first, "both.txt"));
-        assert_eq!(highlighted(&platform), staged);
-        open_session(&mut platform, &second.join("same.txt"));
+        // The side the user chose stays highlighted, also after another tab.
+        let staged = row("Staged", first, "both.txt");
         platform
             .view_event(
                 &ViewTarget::View(ViewId::literal(VIEW)),
-                ViewEvent::TreeSelect(row("Unstaged", first, "both.txt")),
+                ViewEvent::TreeSelect(staged.clone()),
             )
             .unwrap();
-        platform.activate_document(compared);
-        assert_eq!(highlighted(&platform), staged);
+        let (both, _) = open_session(&mut platform, &first.join("both.txt"));
+        assert_eq!(highlighted(&platform), Some(staged.clone()));
+        open_session(&mut platform, &second.join("same.txt"));
+        platform.activate_document(both);
+        assert_eq!(highlighted(&platform), Some(staged));
 
         // File actions apply to the change that is highlighted.
         open_session(&mut platform, &second.join("same.txt"));
@@ -1263,7 +1210,7 @@ mod tests {
                 .output()
                 .lines()
                 .iter()
-                .any(|line| line.text.contains("no longer matches"))
+                .any(|line| line.text.contains("changed in the meantime"))
         });
         assert!(!session.edits_protected());
         assert_eq!(fs::read_to_string(&path).unwrap(), "external\n");
@@ -1765,135 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn reviews_a_staged_modification_after_the_working_file_disappears() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let path = root.join("source.txt");
-        init(&root);
-        std::fs::write(&path, "head\n").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-m", "Base"]);
-        std::fs::write(&path, "index\n").unwrap();
-        git(&root, &["add", "source.txt"]);
-        std::fs::remove_file(&path).unwrap();
-
-        let mut platform = platform();
-        let git = platform.services().get::<Git>().unwrap();
-        *git.repositories.borrow_mut() = Arc::new(Repositories::read(std::slice::from_ref(&root)));
-        let row = staged_row(&platform, &root, Path::new("source.txt"));
-        activate(&mut platform, row.clone()).unwrap();
-        let missing = await_review(&mut platform, "1 hunk");
-        let model = platform.shell().comparison(missing).unwrap();
-        assert!(model.title.starts_with("HEAD"));
-        assert!(model.message.starts_with("Modified"));
-        assert!(
-            platform
-                .shell()
-                .active_document()
-                .unwrap()
-                .provider
-                .session()
-                .is_none()
-        );
-
-        std::fs::write(&path, "working\n").unwrap();
-        activate(&mut platform, row.clone()).unwrap();
-        let working = await_review(&mut platform, "1 hunk");
-        let session = platform
-            .shell()
-            .active_document()
-            .unwrap()
-            .provider
-            .session()
-            .unwrap();
-        let draft = ropey::Rope::from("draft\n");
-        platform
-            .source_edits(
-                working,
-                &[retrowork_platform::document_session::SourceEdit {
-                    old_range: 0.."working\n".len(),
-                    new_end: draft.len(),
-                    text: draft,
-                }],
-            )
-            .unwrap();
-        std::fs::remove_file(path).unwrap();
-        activate(&mut platform, row).unwrap();
-        assert_eq!(await_review(&mut platform, "1 hunk"), working);
-        assert_eq!(session.text(), "draft\n");
-    }
-
-    #[test]
-    fn review_reuses_the_open_source_and_recomputes_after_a_revert_and_retry() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let path = root.join("source.txt");
-        init(&root);
-        std::fs::write(&path, "head\n").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-m", "Base"]);
-        std::fs::write(&path, "index\n").unwrap();
-        git(&root, &["add", "source.txt"]);
-        std::fs::write(&path, "working\n").unwrap();
-        let mut platform = platform();
-        let git_service = platform.services().get::<Git>().unwrap();
-        *git_service.repositories.borrow_mut() =
-            Arc::new(Repositories::read(std::slice::from_ref(&root)));
-        retrowork_editor::open_source_file(platform.shell_mut(), &path);
-        platform.flush_requests().unwrap();
-        let original = platform.shell().active_document().unwrap().id;
-
-        let staged = staged_row(&platform, &root, Path::new("source.txt"));
-        activate(&mut platform, staged).unwrap();
-        assert_eq!(await_review(&mut platform, "1 hunk"), original);
-        let session = platform
-            .shell()
-            .active_document()
-            .unwrap()
-            .provider
-            .session()
-            .unwrap();
-        let before_edit = session.revision();
-        let old_key = git_service
-            .request
-            .lock()
-            .unwrap()
-            .review
-            .as_ref()
-            .unwrap()
-            .0
-            .clone();
-        let draft = ropey::Rope::from("unsaved\n");
-        platform
-            .source_edits(
-                original,
-                &[retrowork_platform::document_session::SourceEdit {
-                    old_range: 0.."working\n".len(),
-                    new_end: draft.len(),
-                    text: draft,
-                }],
-            )
-            .unwrap();
-        assert_ne!(session.revision(), before_edit);
-        assert!(platform.execute(&CommandId::literal(REVERT), None).is_err());
-        assert_eq!(session.text(), "unsaved\n");
-
-        let request = git_service.request.lock().unwrap().review.clone().unwrap();
-        assert_ne!(old_key.revision, request.0.revision);
-        assert!(!git_service.is_current(&old_key));
-        await_review(&mut platform, "1 hunk");
-        platform.execute(&CommandId::literal(REVERT), None).unwrap();
-        assert_eq!(session.text(), "head\n");
-        assert_eq!(session.replacements(), 1);
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "working\n");
-        await_review(&mut platform, "No text changes");
-        platform.execute(&CommandId::literal(CLOSE), None).unwrap();
-        assert_eq!(platform.shell().active_document().unwrap().id, original);
-        assert!(platform.shell().comparison(original).is_none());
-    }
-
-    #[test]
-    fn changes_activation_refuses_a_staged_link_to_an_external_file() {
+    fn opening_a_change_refuses_a_link_to_an_external_file() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("project");
         let target = root.with_file_name("outside.txt");
@@ -1908,7 +1727,14 @@ mod tests {
         let git = platform.services().get::<Git>().unwrap();
         *git.repositories.borrow_mut() = Arc::new(Repositories::read(std::slice::from_ref(&root)));
         let row = staged_row(&platform, &root, Path::new("link.txt"));
-        let error = activate(&mut platform, row.clone()).unwrap_err();
+        let open = |platform: &mut Platform| {
+            platform.view_event(
+                &ViewTarget::View(ViewId::literal(VIEW)),
+                ViewEvent::TreeSelect(row.clone()),
+            )?;
+            platform.execute(&CommandId::literal("git.open-file"), None)
+        };
+        let error = open(&mut platform).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1917,10 +1743,10 @@ mod tests {
         assert!(platform.shell().documents().is_empty());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside\n");
 
-        // A replacement is checked again when the user retries the same row.
+        // A replacement is checked again when the user tries the same row again.
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, "local\n").unwrap();
-        activate(&mut platform, row).unwrap();
+        open(&mut platform).unwrap();
         let document = platform.shell().active_document().unwrap();
         assert_eq!(document.resource, link.to_str().unwrap());
     }
@@ -1982,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_activation_uses_the_staging_worktree_for_overlapping_files() {
+    fn a_change_opens_the_review_of_its_worktree_when_worktrees_overlap() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let nested = root.join("nested");
@@ -2034,11 +1860,13 @@ mod tests {
         );
 
         let outer_row = staged_row(&platform, &root, Path::new("nested/file.txt"));
+        let reviewed = |platform: &Platform| {
+            let front = platform.shell().front_document().unwrap();
+            assert_eq!(front.kind.as_str(), review::KIND);
+            PathBuf::from(&front.resource)
+        };
         activate(&mut platform, outer_row.clone()).unwrap();
-        assert_eq!(
-            platform.shell().active_document().unwrap().resource,
-            file.to_str().unwrap()
-        );
+        assert_eq!(reviewed(&platform), root);
 
         std::fs::write(&file, "inner staged\n").unwrap();
         git(&nested, &["add", "file.txt"]);
@@ -2046,10 +1874,8 @@ mod tests {
         let inner_row = staged_row(&platform, &nested, Path::new("file.txt"));
         assert_ne!(outer_row, inner_row);
         activate(&mut platform, inner_row).unwrap();
+        assert_eq!(reviewed(&platform), nested);
         activate(&mut platform, outer_row).unwrap();
-        assert_eq!(
-            platform.shell().active_document().unwrap().resource,
-            file.to_str().unwrap()
-        );
+        assert_eq!(reviewed(&platform), root);
     }
 }

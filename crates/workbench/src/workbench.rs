@@ -5,7 +5,6 @@
 //! GPUI's hit testing and key dispatch, is turned into a platform command or a
 //! [`ViewEvent`], and the next frame draws whatever the platform then reports.
 
-mod comparison;
 mod completion;
 mod confirm;
 mod context_menu;
@@ -17,6 +16,7 @@ mod palette;
 mod paths;
 mod recovery;
 mod render;
+mod review;
 mod sources;
 
 use std::{
@@ -34,7 +34,7 @@ use gpui::{
     ScrollHandle, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, UniformListScrollHandle, Window, WindowOptions, canvas,
     component::{
-        Sizable as _, Theme, ThemeMode, WindowExt as _,
+        Sizable as _, ThemeMode, WindowExt as _,
         input::{Input, InputEvent, InputState},
         tooltip::Tooltip,
     },
@@ -80,7 +80,7 @@ pub struct RunCommand {
 /// Initialises GPUI Kit and the workbench theme. Call once per application.
 pub fn init(cx: &mut App) {
     gpui::init(cx);
-    Theme::change(ThemeMode::Light, None, cx);
+    ThemeChoice::Light.apply(None, cx);
     context_menu::bind_keys(cx);
     render::bind_table_keys(cx);
 }
@@ -240,7 +240,8 @@ pub struct Workbench {
     /// the keyboard when it is next drawn.
     clicked_tab: Option<retrowork_platform::DocumentId>,
     source_choices_scroll: Option<(u64, ScrollHandle)>,
-    comparison: Option<comparison::BasePane>,
+    /// The open reviews, one for each editor group that has it as a tab.
+    reviews: HashMap<review::ReviewKey, review::ReviewView>,
     native_focus: HashMap<String, FocusHandle>,
     edit_preview: Option<edit_preview::EditPreview>,
     /// The theme setting, once the workbench module has registered it.
@@ -429,7 +430,7 @@ impl Workbench {
             center_size: None,
             clicked_tab: None,
             source_choices_scroll: None,
-            comparison: None,
+            reviews: HashMap::new(),
             native_focus: HashMap::new(),
             edit_preview: None,
             theme_setting: workbench_theme_setting,
@@ -764,6 +765,9 @@ impl Workbench {
         if let Some(command) = self.platform.shell_mut().take_line_command() {
             self.run_line_command(command, window, cx);
         }
+        if let Some(command) = self.platform.shell_mut().take_review_command() {
+            self.run_review_command(command, window, cx);
+        }
         let active = self
             .platform
             .shell()
@@ -777,7 +781,11 @@ impl Workbench {
                 editor.clear_semantic(cx);
             }
             self.active_document = active;
-            if self.path_prompt.is_none() && self.focused_component_table(window, cx).is_none() {
+            // In a review the keyboard went to the new document already.
+            if self.path_prompt.is_none()
+                && !self.review_focused(window, cx)
+                && self.focused_component_table(window, cx).is_none()
+            {
                 // The previous document's focused control may disappear in the next layout.
                 self.focus.focus(window, cx);
             }
@@ -786,6 +794,9 @@ impl Workbench {
         self.source_editors
             .retain(|id, _| shell.document(*id).is_some());
         self.mirrors.retain(|id, _| shell.document(*id).is_some());
+        self.reviews.retain(|(group, id), _| {
+            (shell.editor_groups().group(*group)).is_some_and(|group| group.tabs().contains(id))
+        });
         self.sync_filter_input(window, cx);
         let focus_request = self.platform.shell_mut().take_focus_request();
         if focus_request.is_some() {

@@ -6,9 +6,12 @@
 //! puts in the session reaches the screen. The other group shows a mirror: a
 //! read-only editor with its own caret and scrolling, into which each batch of
 //! edits is copied as one change. When the editor with the history moves to
-//! the mirror's group, the two editors trade groups, carets and scrolling, so
-//! that typing and undo always reach the one history. A view whose tab is
-//! behind another keeps its caret and scrolling for when it is shown again.
+//! the mirror's place, the two editors trade places, carets and scrolling, so
+//! that typing and undo always reach the one history. A view that is behind
+//! another keeps its caret and scrolling for when it is shown again.
+//!
+//! A review shows its files with the same editors. A file that also has a tab
+//! has one view in the review and one in the tab.
 
 use super::*;
 use gpui::{MouseUpEvent, Point, component::input::InputEdit};
@@ -32,6 +35,31 @@ impl SourceEditor {
             reversed: state.is_selection_reversed(),
             scroll: (self.pending_scroll).unwrap_or_else(|| state.scroll_offset()),
         }
+    }
+
+    /// Takes what the view at `place` showed when it was last in front.
+    pub(super) fn take_view(&mut self, place: Place) -> Option<ViewState> {
+        let index = (self.other_views.iter()).position(|(other, _)| *other == place)?;
+        Some(self.other_views.swap_remove(index).1)
+    }
+
+    /// Removes what a review added, once another view shows this editor.
+    fn undress(&mut self, window: &mut Window, cx: &mut App) {
+        if self.place.review.is_none()
+            && let Some(dressing) = self.dressing.take()
+        {
+            dressing.remove(window, cx);
+        }
+    }
+
+    /// Scrolls to the caret, with a few lines above it, when the editor is
+    /// next laid out.
+    fn reveal_caret(&mut self, cx: &mut App) {
+        self.input.update(cx, |state, cx| {
+            let above = state.cursor_position().line.saturating_sub(8);
+            let height = state.line_height().map_or(0., f32::from);
+            state.set_scroll_y_f64(-f64::from(above) * f64::from(height), cx);
+        });
     }
 
     /// Shows `view` in this editor without giving it the keyboard. The scroll
@@ -122,14 +150,14 @@ pub(super) fn mirror_edits(
 }
 
 impl Workbench {
-    /// Puts each source editor in a group that shows its document, before the
+    /// Puts each source editor in a view that shows its document, before the
     /// groups are drawn.
     ///
     /// The editor with the history goes to the group with the focus when that
     /// group shows its document in front, and else to a group that does; it
     /// stays while the left button is held, which would break a drag
-    /// selection. When its view closes it goes to the view that stays. Moving,
-    /// it takes the caret and scrolling of the view it goes to, from the mirror
+    /// selection. When its view closes it goes to one that stays. Moving, it
+    /// takes the caret and scrolling of the view it goes to, from the mirror
     /// or from what that view kept, and leaves its own to the view it leaves.
     pub(in crate::workbench) fn settle_views(
         &mut self,
@@ -141,57 +169,78 @@ impl Workbench {
             .retain(|id, _| shell.document(*id).is_some());
         let groups = shell.editor_groups();
         let focused = groups.focused();
-        let shows = |group: GroupId, id: DocumentId| {
-            (groups.group(group)).is_some_and(|group| group.tabs().contains(&id))
+        // How the tab `tab` shows the document: as itself or as one of its files.
+        let review = |tab: DocumentId, id: DocumentId| {
+            if tab == id {
+                Some(None)
+            } else {
+                (shell.held_documents(tab).any(|held| held.id == id)).then_some(Some(tab))
+            }
         };
-        let in_front = |id: DocumentId| {
-            (Some(focused).filter(|group| group.active() == Some(id)))
-                .or_else(|| {
-                    groups
-                        .groups()
-                        .iter()
-                        .find(|group| group.active() == Some(id))
-                })
-                .map(EditorGroup::id)
+        let shows = |place: Place, id: DocumentId| {
+            (groups.group(place.group)).is_some_and(|group| {
+                (group.tabs().iter()).any(|tab| review(*tab, id) == Some(place.review))
+            })
+        };
+        let in_front = |group: &EditorGroup, id: DocumentId| {
+            Some(Place {
+                group: group.id(),
+                review: review(group.active()?, id)?,
+            })
+        };
+        let behind = |group: &EditorGroup, id: DocumentId| {
+            Some(Place {
+                group: group.id(),
+                review: group.tabs().iter().find_map(|tab| review(*tab, id))?,
+            })
         };
         for (&id, live) in &mut self.source_editors {
             let mut mirror = (self.mirrors.remove(&id))
-                .filter(|mirror| mirror.group != live.group && shows(mirror.group, id));
-            live.other_view = (live.other_view.take())
-                .filter(|(group, _)| mirror.is_none() && *group != live.group && shows(*group, id));
-            let target = if !shows(live.group, id) {
-                (groups.groups().iter())
-                    .map(EditorGroup::id)
-                    .find(|group| shows(*group, id))
-            } else if self.document_pressed {
+                .filter(|mirror| mirror.place != live.place && shows(mirror.place, id));
+            (live.other_views).retain(|(place, _)| *place != live.place && shows(*place, id));
+            let shown = shows(live.place, id);
+            let target = if shown && self.document_pressed {
                 None
             } else {
-                in_front(id)
+                in_front(focused, id)
+                    .or_else(|| groups.groups().iter().find_map(|group| in_front(group, id)))
+                    .or_else(|| {
+                        (!shown)
+                            .then(|| groups.groups().iter().find_map(|group| behind(group, id)))?
+                    })
             };
-            if let Some(target) = target.filter(|target| *target != live.group) {
-                let (left, kept) = (live.view_state(cx), shows(live.group, id));
+            if let Some(target) = target.filter(|target| *target != live.place) {
+                let left = live.view_state(cx);
                 match mirror.take() {
-                    Some(mut other) => {
+                    Some(mut other) if other.place == target => {
                         live.show_view(other.view_state(cx), cx);
-                        if kept {
-                            other.group = live.group;
+                        if shown {
+                            other.place = live.place;
                             other.show_view(left, cx);
                             mirror = Some(other);
                         }
                     }
-                    None => {
-                        if let Some((_, view)) = live.other_view.take() {
+                    other => {
+                        mirror = other;
+                        if let Some(view) = live.take_view(target) {
                             live.show_view(view, cx);
+                        } else if live.place.review.is_some() {
+                            // The review scrolled the editor; its caret is what counts.
+                            live.reveal_caret(cx);
                         }
-                        live.other_view = kept.then_some((live.group, left));
+                        if shown {
+                            live.other_views.push((live.place, left));
+                        }
                     }
                 }
-                live.group = target;
+                live.place = target;
             }
-            if let Some(mirror) = mirror {
+            live.undress(window, cx);
+            if let Some(mut mirror) = mirror {
+                mirror.undress(window, cx);
                 // Keyboard input to a read-only mirror would be lost.
                 if !self.document_pressed
-                    && live.group == focused.id()
+                    && live.place.group == focused.id()
                     && mirror.input.read(cx).focus_handle(cx).is_focused(window)
                 {
                     live.input.update(cx, |input, cx| input.focus(window, cx));

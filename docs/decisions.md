@@ -133,9 +133,8 @@ Use the native Git executable (2.56 on the development host) through the
 platform task runner. Git owns repository writes, index locking, attributes,
 identity, hooks and signing. Gix remains the read-side library. Reusing the
 CLI keeps the user's command-line configuration and avoids maintaining a
-second Git implementation or invoking write-side hooks ourselves. Use
-`git apply --cached` for selected index hunks and Git's reverse patch
-application for confirmed working-tree discards. To keep patch validation
+second Git implementation or invoking write-side hooks ourselves. Use Git's
+reverse patch application for confirmed working-tree discards. To keep validation
 and single-path changes atomic, hold Git's real index lock and let native
 Git write a bounded private copy before publishing it. Use the platform's
 shutdown cleanup to wait for the worker. Use Git 2.56's configured hooks to
@@ -165,25 +164,32 @@ command output. No additional Git library or external tool is required.
 
 ## Editable change review
 
-Reuse gix 0.90 to resolve HEAD and index blobs and detect staged renames.
-Gix matches identical objects first and compares small edited blobs within
-a fixed candidate budget. The comparison uses an in-memory configuration
-with a blob size cap and no custom diff drivers. Review shares the
-Histogram implementation in gix-imara-diff 0.3 already pinned by gix.
-The fork supplies the same line-hunk interface and newline-aware tokens this
-feature needs from imara-diff 0.2. Adding upstream 0.2 would duplicate the
-algorithm and the existing gutter's dependency.
+A review is used to change code, not only to read it. The working side is the
+document's own editor, so there is one buffer, one undo history and one set of
+language services per file.
 
-The pinned gpui-component `Diff` virtualizes unified and split patches,
-but both columns in split mode belong to its read-only row list. It cannot
-host the ordinary `EditorState` in one column, and its display offsets
-include rows for patch metadata and omissions. The editor component draws
-one editable state per pane. A unified editable view would require mapping
-edits, selections, highlighting and language positions through synthetic
-rows. Use the existing `Diff` component for the immutable base and the
-existing document editor beside it. Hunk navigation can reveal both panes
-through their public APIs without coupling their independent scroll offsets.
-This keeps a single editable buffer and requires no new UI dependency.
+The `Diff` component of GPUI Kit draws read-only rows and cannot hold an
+editor. A second editor with a merged text would need every edit, selection,
+highlight and language position mapped between two texts. GPUI Kit 0.13.0 lets
+the owner of an editor put empty rows between its lines and decorate lines
+(`SpacerProvider`, `LineDecorationProvider`). That is enough to keep two
+editors level and to leave room for removed lines, hidden lines and controls.
+Use it, with one read-only editor for the old text and the document's editor
+beside it. In one column the removed lines are painted into the room that the
+document's editor leaves for them.
+
+Compare lines and words with
+[gix-imara-diff 0.3](https://docs.rs/gix-imara-diff/0.3.4/gix_imara_diff/),
+which gix already brings in. Its histogram algorithm with Git's indentation
+heuristic gives the changes that `git diff` users expect. The platform depends
+on it directly, because a review is a view of the platform that any plugin may
+fill. `similar`, also in the lockfile, has no such heuristic.
+
+Write staged text with `git hash-object` and `git update-index` instead of a
+patch for `git apply --cached`. The review knows both texts, and a patch would
+have to be made against an index that may have changed, and fails on files
+without a final newline and on lines beside each other. The index entry that
+the text was made from guards the write.
 
 ## Rust debugging
 

@@ -218,7 +218,8 @@ fn entries(spec: &ProcessSpec) -> Result<Vec<u8>, String> {
     )?)
 }
 
-fn records(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &Path)> {
+/// The records of a listing, each with the path it is about.
+pub(super) fn records(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &Path)> {
     bytes.split(|byte| *byte == 0).filter_map(|record| {
         let end = record.iter().position(|byte| *byte == b'\t')?;
         Some((record, Path::new(OsStr::from_bytes(&record[end + 1..]))))

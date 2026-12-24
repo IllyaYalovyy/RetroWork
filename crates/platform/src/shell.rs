@@ -21,6 +21,7 @@ use crate::{
     layout::DockLayout,
     line_edit::LineCommand,
     model::{SourceChoices, TextLine, TextPoint, Tone, ViewEvent, ViewProvider},
+    review::ReviewCommand,
 };
 
 pub(crate) const DETACHED_RESOURCE_PREFIX: &str = "retrowork:detached:";
@@ -143,6 +144,13 @@ pub(crate) enum ShellRequest {
         resource: String,
         event: Option<ViewEvent>,
         expected_path: Option<PathBuf>,
+        /// Whether the document in front stays there if it shows the file.
+        stay: bool,
+    },
+    HoldDocument {
+        host: DocumentId,
+        kind: DocumentKind,
+        path: PathBuf,
     },
     ShowView(ViewId, Option<NativeValue>),
     RunCommand {
@@ -351,6 +359,14 @@ impl OutputLog {
     }
 }
 
+/// The documents that one document shows as parts of itself.
+#[derive(Default)]
+struct HeldDocuments {
+    documents: BTreeSet<DocumentId>,
+    /// The one the user works in.
+    focused: Option<DocumentId>,
+}
+
 /// Workbench state that does not depend on how it is drawn. Handlers change
 /// it directly or queue requests that the platform carries out after the
 /// handler returns.
@@ -382,7 +398,8 @@ pub struct Shell {
     documents: Vec<Document>,
     groups: EditorGroups,
     document_activations: u64,
-    comparison: Option<(DocumentId, crate::ComparisonModel)>,
+    /// Documents shown as parts of another one, by the document that shows them.
+    held: BTreeMap<DocumentId, HeldDocuments>,
     source_choices: Option<SourceChoices>,
     /// The views modules registered for a dock, in display order.
     dockable_views: Vec<ViewSpec>,
@@ -395,6 +412,7 @@ pub struct Shell {
     quit_requested: bool,
     focus_request: Option<FocusTarget>,
     line_command: Option<LineCommand>,
+    review_command: Option<ReviewCommand>,
     /// Documents whose editor has text selected, as the front end reports.
     selections: BTreeSet<DocumentId>,
     /// Where the editor of each document has its cursor, as the front end reports.
@@ -427,7 +445,7 @@ impl Default for Shell {
             documents: Vec::new(),
             groups: EditorGroups::default(),
             document_activations: 0,
-            comparison: None,
+            held: BTreeMap::new(),
             source_choices: None,
             dockable_views: Vec::new(),
             active_views: BTreeMap::new(),
@@ -439,6 +457,7 @@ impl Default for Shell {
             quit_requested: false,
             focus_request: None,
             line_command: None,
+            review_command: None,
             selections: BTreeSet::new(),
             cursors: BTreeMap::new(),
             requests: VecDeque::new(),
@@ -858,16 +877,98 @@ impl Shell {
             .ok()
     }
 
-    /// Index in [`Self::documents`] of the active document: the front tab of
-    /// the focused editor group.
+    /// Index in [`Self::documents`] of the active document, the one the user
+    /// works in: the front tab of the focused editor group, or the document it
+    /// holds that has the focus.
     pub fn active_document_index(&self) -> Option<usize> {
-        self.document_index(self.groups.focused().active()?)
+        let front = self.groups.focused().active()?;
+        let focused = self.held.get(&front).and_then(|held| held.focused);
+        self.document_index(focused.unwrap_or(front))
     }
 
-    /// The active document, if any is open.
+    /// The active document, if any is open. Commands act on it.
     pub fn active_document(&self) -> Option<&Document> {
         self.active_document_index()
             .map(|index| &self.documents[index])
+    }
+
+    /// The front tab of the focused editor group. It differs from
+    /// [`Self::active_document`] while the user works in a document it holds.
+    pub fn front_document(&self) -> Option<&Document> {
+        self.document(self.groups.focused().active()?)
+    }
+
+    /// The documents that `host` shows as parts of itself, in the order they
+    /// were opened.
+    pub fn held_documents(&self, host: DocumentId) -> impl Iterator<Item = &Document> {
+        (self.held.get(&host).into_iter())
+            .flat_map(|held| &held.documents)
+            .filter_map(|id| self.document(*id))
+    }
+
+    /// Opens the file at `path` as a part of `host`, once the current handler
+    /// returns. It gets no tab of its own and does not come to the front. It
+    /// stays open while `host` is; then it closes, or moves to a tab when it
+    /// has unsaved edits.
+    pub fn hold_document(&mut self, host: DocumentId, kind: DocumentKind, path: PathBuf) {
+        self.requests
+            .push_back(ShellRequest::HoldDocument { host, kind, path });
+    }
+
+    /// Makes `document` a part of `host` while both are open.
+    pub(crate) fn hold(&mut self, host: DocumentId, document: DocumentId) {
+        if host != document
+            && [host, document]
+                .iter()
+                .all(|id| self.document(*id).is_some())
+        {
+            self.held
+                .entry(host)
+                .or_default()
+                .documents
+                .insert(document);
+        }
+    }
+
+    /// Whether another document shows `document` as a part of itself.
+    fn is_held(&self, document: DocumentId) -> bool {
+        (self.held.values()).any(|held| held.documents.contains(&document))
+    }
+
+    /// Whether `document` is only shown as a part of another one.
+    pub(crate) fn has_no_tab(&self, document: DocumentId) -> bool {
+        !(self.groups.groups().iter()).any(|group| group.tabs().contains(&document))
+    }
+
+    /// Notes which part of `host` the user works in. The front end calls this
+    /// while it draws, and [`Platform::focus_held_document`](crate::Platform)
+    /// after it.
+    pub fn focus_held_document(&mut self, host: DocumentId, document: Option<DocumentId>) {
+        let before = self.active_document_index();
+        let Some(held) = self.held.get_mut(&host) else {
+            return;
+        };
+        held.focused = document.filter(|id| held.documents.contains(id));
+        if self.active_document_index() != before {
+            self.document_activations += 1;
+            self.record_activation(before);
+        }
+    }
+
+    /// Activates `document` as a part of the document in front when that one
+    /// shows its file. Returns whether it does.
+    pub(crate) fn activate_in_front(&mut self, document: DocumentId) -> bool {
+        let file = self.document(document).and_then(Document::backing_file);
+        let host = (self.front_document().zip(file))
+            .filter(|(host, file)| host.id != document && host.provider.shows_file(file))
+            .map(|(host, _)| host.id);
+        let Some(host) = host else {
+            return false;
+        };
+        self.hold(host, document);
+        self.focus_held_document(host, Some(document));
+        self.document_activations += 1;
+        true
     }
 
     /// The editor groups and the tabs each one shows.
@@ -879,19 +980,6 @@ impl Shell {
     /// document already was there, as after a jump within it.
     pub fn document_activations(&self) -> u64 {
         self.document_activations
-    }
-
-    /// Shows an immutable comparison beside the named document.
-    pub fn set_comparison(&mut self, comparison: Option<(DocumentId, crate::ComparisonModel)>) {
-        self.comparison = comparison;
-    }
-
-    /// The comparison for this document, when one is open.
-    pub fn comparison(&self, id: DocumentId) -> Option<&crate::ComparisonModel> {
-        self.comparison
-            .as_ref()
-            .filter(|(document, _)| *document == id)
-            .map(|(_, model)| model)
     }
 
     /// Activates an open document without resolving its backing path again.
@@ -1031,12 +1119,12 @@ impl Shell {
             .restore_split(axis, share, tabs, active, second_focused);
     }
 
-    /// Closes the tab of `id` in `group`. A document that the other group also
-    /// shows stays open there without a question; otherwise this closes the
-    /// document as [`Self::close_document`] does. Returns whether the tab
-    /// closed.
+    /// Closes the tab of `id` in `group`. A document that is also shown in the
+    /// other group or as a part of another document stays open there without a
+    /// question; otherwise this closes the document as
+    /// [`Self::close_document`] does. Returns whether the tab closed.
     pub(crate) fn close_tab(&mut self, group: GroupId, id: DocumentId) -> bool {
-        if self.groups.shown_elsewhere(group, id) {
+        if self.groups.shown_elsewhere(group, id) || self.is_held(id) {
             let before = self.active_document_index();
             let name = self.group_name(group);
             self.groups.remove_tab(group, id);
@@ -1067,15 +1155,15 @@ impl Shell {
         true
     }
 
-    /// Removes an approved document and selects its neighbour.
+    /// Removes an approved document and selects its neighbour. The documents
+    /// that only it showed close too, except those with unsaved edits, which
+    /// get a tab.
     pub(crate) fn remove_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
-        if self
-            .comparison
-            .as_ref()
-            .is_some_and(|(id, _)| *id == document.id)
-        {
-            self.comparison = None;
+        let parts = self.held.remove(&document.id).unwrap_or_default().documents;
+        for held in self.held.values_mut() {
+            held.documents.remove(&document.id);
+            held.focused = held.focused.filter(|id| *id != document.id);
         }
         if let Some(session) = document.provider.session() {
             session.clear_gutter();
@@ -1087,6 +1175,21 @@ impl Shell {
             "document.closed",
             format!("{}:{}", document.kind, document.resource),
         );
+        for part in parts {
+            let Some(index) = self.document_index(part) else {
+                continue;
+            };
+            if self.is_held(part) || !self.has_no_tab(part) {
+                continue;
+            }
+            if self.document_can_close(index).is_ok() {
+                self.remove_document(index);
+            } else if self.groups.focused().active().is_none() {
+                self.activate_document(index);
+            } else {
+                self.groups.add(part);
+            }
+        }
     }
 
     /// Delivers a document event after consent to discard its current edits.
@@ -1284,8 +1387,8 @@ impl Shell {
         self.documents[index].opened_paths.insert(path);
     }
 
-    /// Adds `document` as the last tab of the focused group without
-    /// activating it, records `document.opened`, and returns its index.
+    /// Adds `document` without showing it anywhere, records `document.opened`,
+    /// and returns its index.
     pub(crate) fn push_document(&mut self, mut document: Document) -> usize {
         self.next_document_id += 1;
         document.id = DocumentId(self.next_document_id);
@@ -1294,7 +1397,6 @@ impl Shell {
             "document.opened",
             format!("{}:{}", document.kind, document.resource),
         );
-        self.groups.add(document.id);
         self.documents.push(document);
         self.documents.len() - 1
     }
@@ -1307,6 +1409,7 @@ impl Shell {
             resource: resource.into(),
             event: None,
             expected_path: None,
+            stay: false,
         });
     }
 
@@ -1322,6 +1425,25 @@ impl Shell {
             resource: resource.into(),
             event: Some(event),
             expected_path: None,
+            stay: false,
+        });
+    }
+
+    /// Delivers `event`, a jump to a place, to the document of the file
+    /// `path`. When the document in front shows the file as a part of itself,
+    /// the user stays there. Otherwise the file comes to the front in a tab.
+    pub fn go_to_document(
+        &mut self,
+        kind: DocumentKind,
+        path: impl Into<String>,
+        event: ViewEvent,
+    ) {
+        self.requests.push_back(ShellRequest::OpenDocument {
+            kind,
+            resource: path.into(),
+            event: Some(event),
+            expected_path: None,
+            stay: true,
         });
     }
 
@@ -1342,6 +1464,7 @@ impl Shell {
             resource,
             event: Some(event),
             expected_path: Some(expected_path),
+            stay: false,
         });
         Ok(())
     }
@@ -1595,6 +1718,17 @@ impl Shell {
         self.line_command.take()
     }
 
+    /// Asks the front end to carry out `command` in the review in front. A
+    /// later request replaces one the front end has not yet taken.
+    pub fn request_review_command(&mut self, command: ReviewCommand) {
+        self.review_command = Some(command);
+    }
+
+    /// Returns and clears the pending review command. Called by the front end.
+    pub fn take_review_command(&mut self) -> Option<ReviewCommand> {
+        self.review_command.take()
+    }
+
     /// The list currently attached to a source editor, including pending replies.
     pub fn source_choices(&self) -> Option<&SourceChoices> {
         self.source_choices.as_ref()
@@ -1695,7 +1829,7 @@ mod tests {
     fn shell_with(resources: &[&str]) -> Shell {
         let mut shell = Shell::default();
         for resource in resources {
-            shell.push_document(Document {
+            let index = shell.push_document(Document {
                 id: DocumentId(0),
                 resource_sequence: 0,
                 kind: DocumentKind::literal("test.doc"),
@@ -1706,6 +1840,8 @@ mod tests {
                 backing_file: None,
                 opened_paths: BTreeSet::new(),
             });
+            let id = shell.documents[index].id;
+            shell.groups.add(id);
         }
         shell
     }

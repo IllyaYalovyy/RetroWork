@@ -77,8 +77,10 @@ impl Workbench {
                     .into_any_element()
             }
             ViewContent::Table(model) => self.render_table(prefix, target, model, window, cx),
-            // A document's source is drawn by its editor group.
-            ViewContent::Source(_) => self.hint("source", "Source content requires a document"),
+            // A document's source and a review are drawn by their editor group.
+            ViewContent::Source(_) | ViewContent::Review(_) => {
+                self.hint("source", "This content requires a document")
+            }
             ViewContent::Text(model) => self.render_text(prefix, model, window, cx),
             ViewContent::Properties(model) => self.render_properties(prefix, model),
         }

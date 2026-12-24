@@ -168,26 +168,35 @@ shows failures and any missing-tool instructions.
 
 Projects labels changed and ignored files and shows the active project's
 branch or detached commit in the status bar. Open View > Git Changes
-(Ctrl+Alt+G) to see staged and unstaged changes by worktree. Double-click a
-file to compare the ordinary working editor with a read-only snapshot of HEAD
-for a staged row or the index for an unstaged row. The comparison includes
-unsaved edits. Use View > Next Change or Previous Change (Ctrl+Alt+J/K) to
-move through hunks and files. Put the caret in a hunk and choose Revert Hunk
-(Ctrl+Alt+R) to restore its base text as an undoable edit, then save normally.
-Close Comparison returns to the ordinary editor.
+(Ctrl+Alt+G) to see staged and unstaged changes by worktree.
 
-Right-click a file in Changes to Stage File, Unstage File or Discard Changes.
-For an unstaged hunk, place the caret in the hunk and choose View > Stage
-Hunk or Discard Hunk. From a staged row, choose View > Review Staged Hunks,
-navigate with Next or Previous Change, and choose Unstage Hunk. Disk discard
-requires confirmation and refuses files with unsaved edits. Hunk actions
-require a matching text patch. Binary changes use whole-file actions.
+View > Review Changes (Ctrl+Alt+E), the toolbar button or a double-click on a
+file in Changes opens the review. It shows all changed files of a worktree in
+one tab, with the old text beside the working file. The working side is the
+file itself in its ordinary editor. Type in it, and the changes follow at
+once. Undo, completion, diagnostics and navigation work as in the file's own
+tab, and Go to Definition stays in the review when the review shows the file.
+
+| To | Use |
+|---|---|
+| Go to the next or previous change | Ctrl+Alt+J, Ctrl+Alt+K |
+| Go to the next or previous file | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up |
+| Stage or unstage a change | Its check box, or Ctrl+Alt+A at the caret |
+| Undo a change | Its arrow button, or Ctrl+Alt+R at the caret |
+| Stage, open or discard a whole file | The buttons in its header |
+| Compare with the last commit or with what is staged | The list in the toolbar |
+| Show the texts in one column, or all unchanged lines | The other toolbar buttons |
+
+With lines selected, Ctrl+Alt+A and Ctrl+Alt+R act on those lines only.
+An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file
+first, exactly as it is. Discarding a new file deletes it and asks before.
+Right-click a file in Changes to stage, unstage or discard it as a whole.
 
 Enter a message in Changes and choose Commit or Amend for the named
 worktree. Git uses the staged snapshot with your configured identity, hooks
 and signing. Failures appear in Output and keep the draft available for
 retry. The message field accepts one line. Editor drafts remain in the editor.
-[Git status and comparison limits](docs/architecture.md#git-status)
+[Limits of Git status and the review](docs/architecture.md#git-status)
 
 ## Switch branches and sync with remotes
 

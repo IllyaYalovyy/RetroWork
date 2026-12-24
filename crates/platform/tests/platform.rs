@@ -858,6 +858,135 @@ fn groups(platform: &Platform) -> Vec<String> {
         .collect()
 }
 
+/// A document made of the files of a folder, which can be shown as parts of it.
+struct Folder(std::path::PathBuf);
+impl ViewProvider for Folder {
+    fn content(&self, _: &Shell) -> ViewContent {
+        ViewContent::Text(TextModel::default())
+    }
+    fn is_review(&self) -> bool {
+        true
+    }
+    fn shows_file(&self, path: &std::path::Path) -> bool {
+        path.starts_with(&self.0)
+    }
+}
+
+/// A file, and whether it has unsaved edits.
+struct Page(bool);
+impl ViewProvider for Page {
+    fn content(&self, _: &Shell) -> ViewContent {
+        ViewContent::Text(TextModel::default())
+    }
+    fn can_close(&self) -> Result<(), retrowork_platform::CloseError> {
+        if self.0 {
+            return Err(retrowork_platform::CloseError::Unsaved { revision: 1 });
+        }
+        Ok(())
+    }
+}
+
+/// Opens folders and files. A file named `unsaved` has unsaved edits.
+struct Pages;
+impl DocumentFactory for Pages {
+    fn backing_file(&self, resource: &str) -> Option<std::path::PathBuf> {
+        Some(resource.into())
+    }
+    fn open(
+        &self,
+        resource: &str,
+        _: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
+        let path = std::path::Path::new(resource);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        Ok(OpenedDocument {
+            provider: if path.is_dir() {
+                Rc::new(Folder(path.to_owned()))
+            } else {
+                Rc::new(Page(name == "unsaved"))
+            },
+            title: name,
+        })
+    }
+}
+
+#[test]
+fn a_document_shows_files_as_parts_of_itself() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir(root.join("folder")).unwrap();
+    for name in ["folder/one", "folder/two", "folder/unsaved", "other"] {
+        fs::write(root.join(name), "").unwrap();
+    }
+    let path = |name: &str| root.join(name).display().to_string();
+    let kind = || DocumentKind::literal("pages.page");
+    let mut platform = Platform::builder()
+        .module(module("pages", &[], move |cx| {
+            cx.document_factory(kind(), Rc::new(Pages))
+        }))
+        .build();
+    // The titles of the document in front and of the one that commands act on.
+    let active = |platform: &Platform| {
+        let shell = platform.shell();
+        [shell.front_document(), shell.active_document()]
+            .map(|document| document.unwrap().title.clone())
+    };
+    let tabs = |platform: &Platform| -> Vec<String> {
+        let shell = platform.shell();
+        (shell.editor_groups().focused().tabs().iter())
+            .map(|&id| shell.document(id).unwrap().title.clone())
+            .collect()
+    };
+    platform.shell_mut().open_document(kind(), path("folder"));
+    platform.flush_requests().unwrap();
+    let folder = platform.shell().active_document().unwrap().id;
+    let next = command(retrowork_platform::review::ReviewCommand::NextChange.id());
+    assert_eq!(platform.command_disabled_reason(&next, None), None);
+
+    // Its files open without tabs, and commands act on the one in use.
+    for name in ["folder/one", "folder/unsaved"] {
+        (platform.shell_mut()).hold_document(folder, kind(), root.join(name));
+    }
+    platform.flush_requests().unwrap();
+    assert_eq!(tabs(&platform), ["folder"]);
+    assert_eq!(active(&platform), ["folder", "folder"]);
+    let one = platform.shell().held_documents(folder).next().unwrap().id;
+    platform.focus_held_document(folder, Some(one));
+    assert_eq!(active(&platform), ["folder", "one"]);
+
+    // A jump stays there for its own files, also for one that was not open.
+    let jump = |platform: &mut Platform, name: &str| {
+        let event = ViewEvent::Reveal(Default::default());
+        (platform.shell_mut()).go_to_document(kind(), path(name), event);
+        platform.flush_requests().unwrap();
+    };
+    jump(&mut platform, "folder/two");
+    assert_eq!(active(&platform), ["folder", "two"]);
+    jump(&mut platform, "other");
+    assert_eq!(active(&platform), ["other", "other"]);
+    assert_eq!(tabs(&platform), ["folder", "other"]);
+
+    // Closing the tab of a file leaves it open as a part. The commands of a
+    // review need one in front.
+    (platform.shell_mut()).open_document(kind(), path("folder/one"));
+    platform.flush_requests().unwrap();
+    assert_eq!(platform.shell().active_document().unwrap().id, one);
+    assert!(platform.command_disabled_reason(&next, None).is_some());
+    (platform.execute(&command(COMMAND_CLOSE_DOCUMENT), None)).unwrap();
+    assert!(platform.shell().document(one).is_some());
+
+    // The files close with it, except the one that would lose its edits.
+    platform.activate_document(folder);
+    platform.focus_held_document(folder, None);
+    (platform.execute(&command(COMMAND_CLOSE_DOCUMENT), None)).unwrap();
+    let mut open = (platform.shell().documents().iter())
+        .map(|document| document.title.as_str())
+        .collect::<Vec<_>>();
+    open.sort_unstable();
+    assert_eq!(open, ["other", "unsaved"]);
+    assert_eq!(tabs(&platform), ["other", "unsaved"]);
+}
+
 /// The trace after `mark` without the commands that ran.
 fn group_events(platform: &Platform, mark: u64) -> Vec<String> {
     (trace_kinds(platform, mark).into_iter())

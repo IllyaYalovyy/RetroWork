@@ -992,7 +992,7 @@ impl ProjectWorkspace {
         }
         let (file, root) = self.selected_source().map_err(CommandError::Failed)?;
         cx.shell.use_dependency_workspace(&file, &root);
-        retrowork_editor::open_source(cx.shell, &file, TextPoint::default());
+        retrowork_editor::open_source_file(cx.shell, &file);
         Ok(())
     }
 }

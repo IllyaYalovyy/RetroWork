@@ -46,6 +46,8 @@ struct Location {
     /// The source document's resource, which is the file's path.
     resource: String,
     point: TextPoint,
+    /// The document that showed the file as a part of itself, such as a review.
+    host: Option<DocumentId>,
 }
 
 /// The places to return to and the document the user was in last.
@@ -54,6 +56,8 @@ pub(crate) struct History {
     /// The last source document that was active; it stays while another kind
     /// of document, such as a file search, is in front.
     last_source: Cell<Option<DocumentId>>,
+    /// The document that held it then, if it had no tab of its own in front.
+    last_host: Cell<Option<DocumentId>>,
     back: RefCell<VecDeque<Location>>,
     forward: RefCell<VecDeque<Location>>,
 }
@@ -103,9 +107,15 @@ impl History {
         if document.provider.loaded() != Some(Ok(())) {
             return None;
         }
+        let host = if shell.active_document().map(|active| active.id) == Some(document.id) {
+            host_of(shell, document.id)
+        } else {
+            self.last_host.get()
+        };
         Some(Location {
             resource: document.resource.clone(),
             point: shell.cursor(document.id)?,
+            host,
         })
     }
 
@@ -137,6 +147,7 @@ impl History {
                 Location {
                     resource: left.resource.clone(),
                     point,
+                    host: self.last_host.get(),
                 },
             );
         }
@@ -182,7 +193,11 @@ impl History {
             }
             cx.shell
                 .set_status(format!("Source: {}:{}", place.resource, place.point));
-            cx.shell.open_document_with_event(
+            // A place in a review is shown there while the review is open.
+            if let Some(host) = place.host {
+                cx.shell.activate_open_document(host);
+            }
+            cx.shell.go_to_document(
                 DocumentKind::literal(DOCUMENT_SOURCE),
                 place.resource,
                 ViewEvent::Reveal(place.point),
@@ -196,12 +211,20 @@ impl History {
     }
 }
 
+/// The document in front when it shows `document`, the active one, as a part
+/// of itself.
+fn host_of(shell: &Shell, document: DocumentId) -> Option<DocumentId> {
+    let front = shell.front_document()?.id;
+    (front != document).then_some(front)
+}
+
 impl DocumentObserver for History {
     fn documents_changed(&self, shell: &Shell) {
         if let Some(document) = shell.active_document()
             && document.kind.as_str() == DOCUMENT_SOURCE
         {
             self.last_source.set(Some(document.id));
+            self.last_host.set(host_of(shell, document.id));
         }
     }
 }

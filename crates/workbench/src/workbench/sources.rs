@@ -15,9 +15,9 @@ mod definition;
 mod gutter;
 mod mirror;
 
-use super::{find::SearchBar, render::DocumentView, *};
+use super::{find::SearchBar, render::DocumentView, review::Dressing, *};
 use gpui::component::{
-    ActiveTheme as _, Rope,
+    ActiveTheme as _, Rope, Sizable as _,
     highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity},
     input::{
         AutoClosingPair, Editor, EditorState, InputEditsEvent, Position, RangeDecoration,
@@ -36,6 +36,15 @@ use retrowork_platform::{
 };
 use std::sync::Arc;
 
+/// Where a view of a document is: in an editor group, as the front tab or as
+/// one of the files of the review in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Place {
+    pub(super) group: GroupId,
+    /// The review that shows the document.
+    pub(super) review: Option<DocumentId>,
+}
+
 /// Editor state retained only while its document remains open.
 ///
 /// Each open source document has one editor that holds its undo history and
@@ -44,8 +53,8 @@ use std::sync::Arc;
 /// no bar and takes no input of its own.
 pub(super) struct SourceEditor {
     pub(super) input: Entity<EditorState>,
-    /// The editor group that shows this editor.
-    group: GroupId,
+    /// The view that shows this editor.
+    pub(super) place: Place,
     /// Find, Replace and Go to Line; `None` for a mirror.
     pub(super) bar: Option<SearchBar>,
     read_only: bool,
@@ -68,10 +77,29 @@ pub(super) struct SourceEditor {
     /// component applies it only when it lays the editor out, and reports the
     /// old one until then.
     pending_scroll: Option<gpui::Point<Pixels>>,
-    /// The caret and scrolling of the document's view in the other group
-    /// while no editor shows it; kept by the editor with the history.
-    other_view: Option<(GroupId, mirror::ViewState)>,
+    /// The carets and scrolling of the document's other views while no editor
+    /// shows them; kept by the editor with the history.
+    other_views: Vec<(Place, mirror::ViewState)>,
+    /// What the review adds while it shows this editor.
+    pub(super) dressing: Option<Dressing>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What a view draws around its editor, once the editor is up to date.
+pub(super) struct SyncedSource {
+    pub(super) input: Entity<EditorState>,
+    /// Whether the view has the editor with the history.
+    live: bool,
+    /// Whether the document takes edits, though this view may not.
+    editable: bool,
+    /// Whether an operation keeps the text from being edited for now.
+    protected: bool,
+    /// Whether the file is too large for semantic colours.
+    reduced: bool,
+    /// The marks and buttons beside the text.
+    gutter: Option<AnyElement>,
+    /// Where the marked brackets are.
+    brackets: String,
 }
 /// Reports where the editor is pointing for commands that act on source.
 pub(super) fn report_session_selection(
@@ -139,13 +167,13 @@ fn semantic_for_text(session: &DocumentSession, displayed: &Rope) -> Option<Sema
 }
 
 impl Workbench {
-    /// A new editor for document `id` in `group`. The editor with the
+    /// A new editor for document `id` at `place`. The editor with the
     /// history reports its edits and its caret to the document; a mirror only
     /// shows the text.
     fn new_source_editor(
         &mut self,
         id: DocumentId,
-        group: GroupId,
+        place: Place,
         live: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -163,6 +191,7 @@ impl Workbench {
             vec![
                 self.report_edits(id, &input, window, cx),
                 self.report_caret(id, &input, window, cx),
+                self.report_focus(id, &input, window, cx),
             ]
         } else {
             Vec::new()
@@ -170,7 +199,7 @@ impl Workbench {
         SourceEditor {
             bar: live.then(|| SearchBar::new(id, window, cx)),
             input,
-            group,
+            place,
             read_only: false,
             text: Arc::from(""),
             language: None,
@@ -184,7 +213,8 @@ impl Workbench {
             brackets: BracketMatch::default(),
             gutter: None,
             pending_scroll: None,
-            other_view: None,
+            other_views: Vec::new(),
+            dressing: None,
             _subscriptions: subscriptions,
         }
     }
@@ -243,6 +273,27 @@ impl Workbench {
                 this.after_change(window, cx);
             },
         )
+    }
+
+    /// Tells the shell which file of a review the user works in, when `input`
+    /// takes the keyboard there.
+    fn report_focus(
+        &mut self,
+        id: DocumentId,
+        input: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let focus = input.read(cx).focus_handle(cx);
+        cx.on_focus(&focus, window, move |this, window, cx| {
+            let place = this.source_editors.get(&id).map(|editor| editor.place);
+            if let Some(host) = place.and_then(|place| place.review)
+                && this.shutdown.is_none()
+            {
+                this.platform.focus_held_document(host, Some(id));
+                this.after_change(window, cx);
+            }
+        })
     }
 
     /// Reports where the caret of `input` is whenever it moves.
@@ -311,56 +362,38 @@ impl Workbench {
         })
     }
 
-    /// Draws the source of `view`, keeping its cursor, selection and
-    /// scrolling independent of streaming output. The view draws the editor
-    /// with the history unless it is in the other group, which draws the
-    /// mirror.
-    pub(super) fn render_source(
+    /// Brings the editor of `view` up to date with its document, whose content
+    /// is `model`. The view has the editor with the history, unless that one is
+    /// in another view; then it has the mirror.
+    pub(super) fn sync_source(
         &mut self,
-        view: DocumentView,
-        model: SourceModel,
+        view: &DocumentView,
+        model: &SourceModel,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let DocumentView {
-            group,
-            document: id,
-            prefix,
-        } = view;
+    ) -> SyncedSource {
+        let (place, id) = (view.place, view.document);
         let table_focus = self.focused_component_table(window, cx);
-        let definition = self
-            .platform
-            .shell()
-            .document(id)
-            .filter(|document| document.provider.analysis_session().is_some())
-            .and_then(|_| {
-                self.platform
-                    .services()
-                    .get::<retrowork_platform::SourceDefinition>()
-            });
-        let definition_hint = definition.as_ref().is_some_and(|definition| {
-            self.platform
-                .command_disabled_reason(&definition.0, None)
-                .is_none()
-        });
-        let live = (self.source_editors.get(&id)).is_none_or(|editor| editor.group == group);
+        let live = (self.source_editors.get(&id)).is_none_or(|editor| editor.place == place);
         let mut copied = None;
         if live && !self.source_editors.contains_key(&id) {
-            let editor = self.new_source_editor(id, group, true, window, cx);
+            let editor = self.new_source_editor(id, place, true, window, cx);
             self.source_editors.insert(id, editor);
         } else if !live
             && self
                 .mirrors
                 .get(&id)
-                .is_none_or(|mirror| mirror.group != group)
+                .is_none_or(|mirror| mirror.place != place)
         {
-            let editor = self.new_source_editor(id, group, false, window, cx);
-            self.mirrors.insert(id, editor);
+            let editor = self.new_source_editor(id, place, false, window, cx);
+            let replaced = self.mirrors.insert(id, editor);
             // The view is where it was when it was last shown, and a new one
             // starts where the other view is.
-            copied = (self.source_editors.get_mut(&id)).map(|live| match live.other_view.take() {
-                Some((_, view)) => view,
-                None => live.view_state(cx),
+            copied = (self.source_editors.get_mut(&id)).map(|live| {
+                let view = (live.take_view(place)).unwrap_or_else(|| live.view_state(cx));
+                (live.other_views)
+                    .extend(replaced.map(|other| (other.place, other.view_state(cx))));
+                view
             });
         }
         let editors = if live {
@@ -415,8 +448,11 @@ impl Workbench {
         // This frame lays the editor out, which applies a scroll position it
         // was given.
         editor.pending_scroll = None;
-        // Only the group with the focus takes the keyboard.
-        let focused = self.platform.shell().editor_groups().focused().id() == group;
+        // Only the active document takes the keyboard, in the group with the
+        // focus.
+        let shell = self.platform.shell();
+        let focused = shell.editor_groups().focused().id() == place.group
+            && (shell.active_document()).is_some_and(|document| document.id == id);
         // The editor with the history shows where a command moved the caret.
         if !live {
             editor.reveal = model.reveal;
@@ -424,7 +460,10 @@ impl Workbench {
         if editor.reveal != model.reveal {
             if let Some(Reveal { point, .. }) = model.reveal {
                 editor.input.update(cx, |input, cx| {
-                    place_caret(input, editor_position(point), focused, window, cx)
+                    let position = editor_position(point);
+                    // The caret cannot go to a line that is folded away.
+                    input.unfold_at(position, cx);
+                    place_caret(input, position, focused, window, cx)
                 });
                 // Revealing the source moves the caret and focuses the editor
                 // of the group with the focus. A focused table must keep
@@ -474,12 +513,13 @@ impl Workbench {
             .and_then(|document| document.provider.analysis_session())
             .and_then(|session| semantic_for_text(&session, editor.input.read(cx).text()));
         editor.show_semantic(semantic.as_ref(), cx);
-        let clickable = self.platform.has_gutter_handlers();
-        let gutter = match model
+        // A review shows the changes itself, and its texts have to stay level.
+        let marked = model
             .editing
             .as_ref()
-            .map(|session| (session, session.gutter_marks()))
-        {
+            .filter(|_| view.place.review.is_none());
+        let clickable = self.platform.has_gutter_handlers();
+        let gutter = match marked.map(|session| (session, session.gutter_marks())) {
             Some((session, marks)) if clickable || !marks.is_empty() => {
                 let gutter = editor
                     .gutter
@@ -496,7 +536,7 @@ impl Workbench {
                     .collect();
                 gutter.show(marks, session.revision(), menus, &editor.input, cx);
                 Some(gutter.controls(
-                    view,
+                    view.clone(),
                     &editor.input,
                     &self.frame,
                     cx.weak_entity(),
@@ -510,8 +550,41 @@ impl Workbench {
                 None
             }
         };
-        let matched = editor.show_brackets(cx);
-        let state = editor.input.read(cx);
+        let brackets = editor.show_brackets(cx);
+        let input = editor.input.clone();
+        // A reveal or text replacement can move the editor before the
+        // observation reports its new position.
+        if live {
+            let state = input.read(cx);
+            let position = text_point_at(state.text(), state.cursor());
+            report_selection(&mut self.platform, id, state, position);
+        }
+        SyncedSource {
+            input,
+            live,
+            editable,
+            protected,
+            reduced: matches!(semantic, Some(SemanticHighlighting::Reduced)),
+            gutter,
+            brackets,
+        }
+    }
+
+    /// The editor of `view` with the controls that lie over it. Its rows are
+    /// `row_height` tall when given, and then start at its very top.
+    pub(super) fn source_area(
+        &mut self,
+        view: &DocumentView,
+        model: &SourceModel,
+        source: &mut SyncedSource,
+        row_height: Option<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, prefix) = (view.document, &view.prefix);
+        let definition = self.definition_command(id);
+        let input = source.input.clone();
+        let state = input.read(cx);
         let cursor = state.cursor();
         if let Some(caret) = state.range_to_bounds(&(cursor..cursor)) {
             let caret = gpui::Bounds::new(caret.origin, gpui::size(px(2.), caret.size.height));
@@ -521,20 +594,129 @@ impl Workbench {
                 state.input_bounds(),
             );
         }
-        let bar = (editor.bar.as_ref()).and_then(|bar| bar.view(id, state));
-        let position = text_point_at(state.text(), cursor);
-        // A reveal or text replacement can move the editor before the
-        // observation reports its new position.
-        if live {
-            report_selection(&mut self.platform, id, state, position);
-        }
+        let line = state.text().offset_to_point(cursor).row;
+        let current: String = (state.text().slice_line(line).chars().take(4096)).collect();
+        let focused = state.focus_handle(cx).is_focused(window);
+        let gesture = (definition.as_ref())
+            .is_some_and(|(_, available)| *available)
+            .then(|| definition::affordance(&input, &self.frame, prefix));
+        div()
+            .relative()
+            .size_full()
+            .when_some(definition, |div, (command, _)| {
+                let input = input.clone();
+                div.capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
+                    this.follow_definition(id, &input, &command, event, window, cx);
+                }))
+                .on_modifiers_changed(|_, window, _| window.refresh())
+            })
+            .child(
+                Editor::new(&input)
+                    .when_some(row_height, |editor, height| {
+                        editor.xsmall().line_height(height)
+                    })
+                    .when(!model.style.font_family.is_empty(), |editor| {
+                        editor.font_family(model.style.font_family.clone())
+                    })
+                    // The editor moves its cursor on a right-click and
+                    // then asks for a menu. The workbench shows the
+                    // contributed one; the empty one returned here
+                    // keeps the component's own menu hidden.
+                    .context_menu({
+                        let owner = cx.weak_entity();
+                        // The editor keeps this; a strong handle would
+                        // keep the editor alive.
+                        let input = input.downgrade();
+                        move |empty, window, cx| {
+                            if let Some(input) = input.upgrade() {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.editor_right_clicked(id, &input, window, cx)
+                                });
+                            }
+                            empty
+                        }
+                    })
+                    .text_size(px(model.style.font_size as f32))
+                    .readonly(!source.editable || !source.live)
+                    .appearance(false)
+                    .bordered(false)
+                    .h(gpui::relative(1.)),
+            )
+            .children(source.gutter.take())
+            .children(gesture)
+            .child(
+                Probe::new(format!("{prefix}.source"), Role::TextField, "Source")
+                    .value(current)
+                    .focused(focused)
+                    .element(&self.frame),
+            )
+            .into_any_element()
+    }
+
+    /// The command that goes to the definition of a symbol in document `id`,
+    /// and whether it can run now. `None` when the document has no symbols.
+    fn definition_command(&self, id: DocumentId) -> Option<(CommandId, bool)> {
+        let document = self.platform.shell().document(id)?;
+        document.provider.analysis_session()?;
+        let definition =
+            (self.platform.services()).get::<retrowork_platform::SourceDefinition>()?;
+        let available = (self.platform.command_disabled_reason(&definition.0, None)).is_none();
+        Some((definition.0.clone(), available))
+    }
+
+    /// Draws the source of `view`, keeping its cursor, selection and
+    /// scrolling independent of streaming output.
+    pub(super) fn render_source(
+        &mut self,
+        view: DocumentView,
+        model: SourceModel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut source = self.sync_source(&view, &model, window, cx);
+        let area = self.source_area(&view, &model, &mut source, None, window, cx);
+        let bar = self.source_bar(&view, window, cx);
+        let footer = self.source_footer(&view, &model, &source, cx);
+        let id = view.document;
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .when(source.live, |div| {
+                div.on_action(cx.listener(Self::on_escape(id)))
+            })
+            .children(bar)
+            .child(div().flex_1().min_h_0().child(area))
+            .child(footer)
+            .into_any_element()
+    }
+
+    /// The bar for Find, Replace or Go to Line of `view`, when it is open.
+    pub(super) fn source_bar(
+        &mut self,
+        view: &DocumentView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let editor = (self.source_editors.get(&view.document))
+            .filter(|editor| editor.place == view.place)?;
+        let bar = (editor.bar.as_ref()?).view(view.document, editor.input.read(cx))?;
+        Some(Self::render_bar(&self.frame, &view.prefix, bar, window, cx).into_any_element())
+    }
+
+    /// The line below the source of `view`: its save state, the place of the
+    /// caret, the language and the indentation.
+    fn source_footer(
+        &self,
+        view: &DocumentView,
+        model: &SourceModel,
+        source: &SyncedSource,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let prefix = &view.prefix;
+        let state = source.input.read(cx);
+        let position = text_point_at(state.text(), state.cursor());
         let selected = state.selected_text().chars().take(4096).collect::<String>();
-        let current = state
-            .text()
-            .slice_line(position.line - 1)
-            .chars()
-            .take(4096)
-            .collect::<String>();
         // One line per underlined diagnostic: severity, start and message.
         let diagnostics = (state
             .diagnostics()
@@ -554,7 +736,7 @@ impl Workbench {
         .join("\n");
         let save = model.editing.as_ref().map(|session| session.status());
         let save_label = save.as_ref().map_or("Read-only".to_owned(), |status| {
-            if protected {
+            if source.protected {
                 "File update in progress".to_owned()
             } else if status.saving {
                 "Saving…".to_owned()
@@ -594,13 +776,14 @@ impl Workbench {
         }
         let kind = if indentation.tabs { "Tabs" } else { "Spaces" };
         place.push_str(&format!(" · {kind}: {}", indentation.width));
-        let reduced = matches!(semantic, Some(SemanticHighlighting::Reduced));
-        if reduced {
+        if source.reduced {
             place.push_str(" · Syntax only");
         }
         let status = format!("{shown_state}{place}");
         let indentation = indentation.to_string();
-        let hint = definition_hint.then(|| definition::hint(cx));
+        let hint = (self.definition_command(view.document))
+            .filter(|(_, available)| *available)
+            .map(|_| definition::hint(cx));
         let details = [
             (!model.message.is_empty()).then(|| model.message.clone()),
             save_error.map(str::to_owned),
@@ -608,7 +791,8 @@ impl Workbench {
                 .and_then(|status| status.external.as_ref())
                 .map(ToString::to_string),
             Some(format!("Indentation: {indentation}")),
-            reduced.then(|| "Syntax only: the file exceeds the semantic highlighting limit".into()),
+            (source.reduced)
+                .then(|| "Syntax only: the file exceeds the semantic highlighting limit".into()),
             hint.map(str::to_owned),
         ];
         let details = details.into_iter().flatten().collect::<Vec<_>>().join("\n");
@@ -623,144 +807,81 @@ impl Workbench {
             model.style.font_size,
             state.line_height().map_or(0., f32::from)
         );
-        let bar = bar.map(|view| Self::render_bar(&self.frame, prefix, view, window, cx));
-        let gesture =
-            definition_hint.then(|| definition::affordance(&editor.input, &self.frame, prefix));
-        let input = editor.input.clone();
         div()
+            .id(eid(format!("{prefix}.footer")))
+            .relative()
             .flex()
-            .flex_col()
-            .size_full()
-            .when(live, |div| div.on_action(cx.listener(Self::on_escape(id))))
-            .children(bar)
+            .items_center()
+            .text_color(text_muted())
+            .tooltip(render::probed_tooltip(
+                details,
+                format!("{prefix}.position.tooltip"),
+                &self.frame,
+            ))
+            .children(severity.and_then(|severity| {
+                render::severity_mark(
+                    severity,
+                    format!("{prefix}.save-state.severity"),
+                    &self.frame,
+                )
+                .map(|mark| mark.mr_1())
+            }))
+            .child(div().min_w_0().truncate().child(shown_state))
+            .child(div().flex_none().whitespace_nowrap().child(place))
+            .when_some(hint, |div, hint| {
+                div.child(
+                    Probe::new(format!("{prefix}.definition-gesture"), Role::Text, hint)
+                        .element(&self.frame),
+                )
+            })
             .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .when_some(definition, |div, definition| {
-                        let input = input.clone();
-                        div.capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
-                            this.follow_definition(id, &input, &definition.0, event, window, cx);
-                        }))
-                        .on_modifiers_changed(|_, window, _| window.refresh())
-                    })
-                    .child(
-                        Editor::new(&editor.input)
-                            .when(!model.style.font_family.is_empty(), |editor| {
-                                editor.font_family(model.style.font_family.clone())
-                            })
-                            // The editor moves its cursor on a right-click and
-                            // then asks for a menu. The workbench shows the
-                            // contributed one; the empty one returned here
-                            // keeps the component's own menu hidden.
-                            .context_menu({
-                                let owner = cx.weak_entity();
-                                // The editor keeps this; a strong handle would
-                                // keep the editor alive.
-                                let input = input.downgrade();
-                                move |empty, window, cx| {
-                                    if let Some(input) = input.upgrade() {
-                                        let _ = owner.update(cx, |this, cx| {
-                                            this.editor_right_clicked(id, &input, window, cx)
-                                        });
-                                    }
-                                    empty
-                                }
-                            })
-                            .text_size(px(model.style.font_size as f32))
-                            .readonly(read_only)
-                            .appearance(false)
-                            .bordered(false)
-                            .h(gpui::relative(1.)),
-                    )
-                    .children(gutter)
-                    .children(gesture)
-                    .child(
-                        Probe::new(format!("{prefix}.source"), Role::TextField, "Source")
-                            .value(current)
-                            .focused(state.focus_handle(cx).is_focused(window))
-                            .element(&self.frame),
-                    ),
+                Probe::new(format!("{prefix}.position"), Role::Text, status).element(&self.frame),
             )
             .child(
-                div()
-                    .id(eid(format!("{prefix}.footer")))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .text_color(text_muted())
-                    .tooltip(render::probed_tooltip(
-                        details,
-                        format!("{prefix}.position.tooltip"),
-                        &self.frame,
-                    ))
-                    .children(severity.and_then(|severity| {
-                        render::severity_mark(
-                            severity,
-                            format!("{prefix}.save-state.severity"),
-                            &self.frame,
-                        )
-                        .map(|mark| mark.mr_1())
-                    }))
-                    .child(div().min_w_0().truncate().child(shown_state))
-                    .child(div().flex_none().whitespace_nowrap().child(place))
-                    .when_some(hint, |div, hint| {
-                        div.child(
-                            Probe::new(format!("{prefix}.definition-gesture"), Role::Text, hint)
-                                .element(&self.frame),
-                        )
-                    })
-                    .child(
-                        Probe::new(format!("{prefix}.position"), Role::Text, status)
-                            .element(&self.frame),
-                    )
-                    .child(
-                        Probe::new(format!("{prefix}.language"), Role::Text, "Language")
-                            .value(language.to_string())
-                            .element(&self.frame),
-                    )
-                    .child(
-                        Probe::new(
-                            format!("{prefix}.save-state"),
-                            Role::Text,
-                            if model.message.is_empty() {
-                                save_error.unwrap_or(&save_label)
-                            } else {
-                                &model.message
-                            },
-                        )
-                        .element(&self.frame),
-                    )
-                    .child(
-                        Probe::new(format!("{prefix}.indentation"), Role::Text, "Indentation")
-                            .value(indentation)
-                            .element(&self.frame),
-                    )
-                    .child(
-                        Probe::new(format!("{prefix}.font"), Role::Text, "Font")
-                            .value(font)
-                            .element(&self.frame),
-                    )
-                    .child(
-                        Probe::new(format!("{prefix}.selection"), Role::Text, "Selected text")
-                            .value(selected)
-                            .element(&self.frame),
-                    )
-                    .child(
-                        Probe::new(format!("{prefix}.diagnostics"), Role::Text, "Diagnostics")
-                            .value(diagnostics)
-                            .element(&self.frame),
-                    )
-                    .child(
-                        Probe::new(
-                            format!("{prefix}.brackets"),
-                            Role::Text,
-                            "Matching brackets",
-                        )
-                        .value(matched)
-                        .element(&self.frame),
-                    ),
+                Probe::new(format!("{prefix}.language"), Role::Text, "Language")
+                    .value(language.to_string())
+                    .element(&self.frame),
+            )
+            .child(
+                Probe::new(
+                    format!("{prefix}.save-state"),
+                    Role::Text,
+                    if model.message.is_empty() {
+                        save_error.unwrap_or(&save_label)
+                    } else {
+                        &model.message
+                    },
+                )
+                .element(&self.frame),
+            )
+            .child(
+                Probe::new(format!("{prefix}.indentation"), Role::Text, "Indentation")
+                    .value(indentation)
+                    .element(&self.frame),
+            )
+            .child(
+                Probe::new(format!("{prefix}.font"), Role::Text, "Font")
+                    .value(font)
+                    .element(&self.frame),
+            )
+            .child(
+                Probe::new(format!("{prefix}.selection"), Role::Text, "Selected text")
+                    .value(selected)
+                    .element(&self.frame),
+            )
+            .child(
+                Probe::new(format!("{prefix}.diagnostics"), Role::Text, "Diagnostics")
+                    .value(diagnostics)
+                    .element(&self.frame),
+            )
+            .child(
+                Probe::new(
+                    format!("{prefix}.brackets"),
+                    Role::Text,
+                    "Matching brackets",
+                )
+                .value(source.brackets.clone())
+                .element(&self.frame),
             )
             .into_any_element()
     }
@@ -963,7 +1084,7 @@ pub(super) fn text_point_at(text: &Rope, offset: usize) -> TextPoint {
 /// Moves the caret of `input` to `position`, and gives the editor the
 /// keyboard when `take_keyboard`. The component's own way to move the caret
 /// always gives it the keyboard.
-fn place_caret(
+pub(super) fn place_caret(
     input: &mut EditorState,
     position: Position,
     take_keyboard: bool,
@@ -1332,7 +1453,7 @@ mod tests {
             let groups = workbench.platform.shell().editor_groups();
             let live = workbench.source_editors.values().next().unwrap();
             assert!(workbench.mirrors.is_empty() && groups.split().is_none());
-            assert_eq!(live.group, groups.focused().id());
+            assert_eq!(live.place.group, groups.focused().id());
             (
                 live.input.read(cx).text().to_string(),
                 live.input.read(cx).cursor(),
@@ -1366,7 +1487,7 @@ mod tests {
         [&workbench.source_editors, &workbench.mirrors]
             .into_iter()
             .filter_map(|editors| editors.get(&document.id))
-            .find(|editor| editor.group == group)
+            .find(|editor| editor.place.group == group)
             .map(|editor| editor.input.clone())
     }
 

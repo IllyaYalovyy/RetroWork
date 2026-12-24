@@ -209,7 +209,7 @@ impl Workbench {
             return;
         }
         let place = if self.editor_focused(window, cx) {
-            let prefix = self.focused_prefix();
+            let prefix = self.active_prefix();
             let position = (self.drawn_position(&format!("{prefix}.caret")))
                 .or_else(|| self.drawn_position(&format!("{prefix}.source")));
             position.map(|position| (MenuContext::Editor, position))

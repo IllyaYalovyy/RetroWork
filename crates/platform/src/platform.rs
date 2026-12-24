@@ -668,9 +668,14 @@ impl Platform {
                     resource,
                     event,
                     expected_path,
+                    stay,
                 } => {
                     let index =
-                        self.open_document(&kind, &resource, false, expected_path.as_deref())?;
+                        self.load_document(&kind, &resource, false, expected_path.as_deref())?;
+                    let id = self.shell.documents()[index].id;
+                    if !(stay && self.shell.activate_in_front(id)) {
+                        self.shell.activate_document(index);
+                    }
                     if let Some(event) = event {
                         let provider = Rc::clone(&self.shell.documents()[index].provider);
                         let owner = self.shell.documents()[index].owner.clone();
@@ -682,6 +687,15 @@ impl Platform {
                                 args: None,
                             },
                         )?;
+                    }
+                }
+                ShellRequest::HoldDocument { host, kind, path } => {
+                    let resource = path
+                        .to_str()
+                        .ok_or_else(|| CommandError::failed("This file path is not UTF-8"))?;
+                    if self.shell.document(host).is_some() {
+                        let index = self.load_document(&kind, resource, false, Some(&path))?;
+                        self.shell.hold(host, self.shell.documents()[index].id);
                     }
                 }
                 ShellRequest::ShowView(view, context) => {
@@ -700,9 +714,21 @@ impl Platform {
         Ok(())
     }
 
-    /// Opens `resource` as a document of `kind`, or activates it when it is
-    /// open. `restoring` documents reopen the last session.
+    /// Opens `resource` as a document of `kind` when it is not open, and brings
+    /// it to the front. `restoring` documents reopen the last session.
     fn open_document(
+        &mut self,
+        kind: &DocumentKind,
+        resource: &str,
+        restoring: bool,
+    ) -> Result<usize, CommandError> {
+        let index = self.load_document(kind, resource, restoring, None)?;
+        self.shell.activate_document(index);
+        Ok(index)
+    }
+
+    /// Finds the open document for `resource`, or opens it without showing it.
+    fn load_document(
         &mut self,
         kind: &DocumentKind,
         resource: &str,
@@ -736,7 +762,6 @@ impl Platform {
         let resource = resource.as_str();
         if let Some(index) = self.shell.find_document(kind, resource) {
             self.shell.remember_open_path(index, opened_path, resource);
-            self.shell.activate_document(index);
             return Ok(index);
         }
         let backing_file = factory.backing_file(resource);
@@ -775,7 +800,6 @@ impl Platform {
             opened_paths: Default::default(),
         });
         self.shell.remember_open_path(index, opened_path, resource);
-        self.shell.activate_document(index);
         Ok(index)
     }
 
@@ -954,6 +978,16 @@ impl Platform {
         self.save_if_changed();
     }
 
+    /// Tells which part of the document `host` the user works in, such as a file
+    /// of a review: commands act on it. `None` stands for `host` itself.
+    pub fn focus_held_document(&mut self, host: DocumentId, document: Option<DocumentId>) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.focus_held_document(host, document);
+        self.save_if_changed();
+    }
+
     /// Gives `group` the focus and brings `id` to its front, as a click on the
     /// tab does, and saves state. Closed groups and documents have no effect.
     pub fn activate_tab(&mut self, group: GroupId, id: DocumentId) {
@@ -1051,7 +1085,8 @@ impl Platform {
         let mut positions = BTreeMap::new();
         let mut documents = Vec::new();
         for document in self.shell.documents() {
-            if !document.provider.reopen_with_session() {
+            // One without a tab is opened again by the document that shows it.
+            if !document.provider.reopen_with_session() || self.shell.has_no_tab(document.id) {
                 continue;
             }
             positions.insert(document.id, documents.len());
@@ -1503,9 +1538,9 @@ impl Platform {
             .and_then(|kind| {
                 let opened = if stored.keyed {
                     check_saved_resource(&stored.resource)
-                        .and_then(|()| self.open_document(&kind, &stored.resource, false, None))
+                        .and_then(|()| self.open_document(&kind, &stored.resource, false))
                 } else {
-                    self.open_document(&kind, &stored.resource, false, None)
+                    self.open_document(&kind, &stored.resource, false)
                 };
                 opened.inspect_err(|error| {
                     refused = stored.keyed.then(|| error.to_string());
@@ -1699,7 +1734,7 @@ impl Platform {
                 .map_err(|error| CommandError::Failed(error.to_string()))
                 .and_then(|kind| {
                     self.check_restore(&kind, &document.resource)?;
-                    self.open_document(&kind, &document.resource, true, None)
+                    self.open_document(&kind, &document.resource, true)
                 });
             match opened {
                 Ok(index) => {

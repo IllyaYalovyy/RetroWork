@@ -40,6 +40,7 @@ mod editing;
 mod language;
 mod palette;
 mod recovery;
+mod review;
 mod search;
 mod views;
 mod window;
