@@ -295,13 +295,8 @@ fn details(problem: &Problem) -> Vec<TreeNode> {
         project,
     } = problem;
     let row = |id: &str, label: String, kind: Option<RowKind>| TreeNode {
-        status: None,
         kind,
-        id: id.to_owned(),
-        label,
-        children: Vec::new(),
-        is_folder: false,
-        expanded: false,
+        ..TreeNode::leaf(id, label)
     };
     let message = format!("{}: {}", diagnostic.severity.label(), diagnostic.message);
     let mut rows = vec![row("message", message, Some(RowKind::Message))];

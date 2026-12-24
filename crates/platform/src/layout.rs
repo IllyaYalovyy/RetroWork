@@ -72,7 +72,7 @@ impl Default for DockLayout {
         Self {
             version: LAYOUT_VERSION,
             left: DockState {
-                size: 230.,
+                size: 300.,
                 visible: true,
             },
             left_lower: default_left_lower(),
@@ -87,7 +87,7 @@ impl Default for DockLayout {
 }
 
 impl std::fmt::Display for DockLayout {
-    /// The layout in one line, e.g. `left 230 shown, left-lower 240 hidden,
+    /// The layout in one line, e.g. `left 300 shown, left-lower 240 hidden,
     /// bottom 190 shown, right 280 output`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let word = |dock: &DockState| if dock.visible { "shown" } else { "hidden" };
@@ -260,7 +260,7 @@ mod tests {
         layout.set_visible(ViewLocation::Bottom, false);
         assert_eq!(
             layout.to_string(),
-            "left 230 shown, left-lower 240 shown, bottom 190 hidden, right 280 empty"
+            "left 300 shown, left-lower 240 shown, bottom 190 hidden, right 280 empty"
         );
         layout.right_view = Some(ViewId::literal("a"));
         assert!(layout.to_string().ends_with("right 280 a"));

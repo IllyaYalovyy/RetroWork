@@ -33,8 +33,8 @@ const MARK: f32 = 4.;
 /// The letter and the colour that stand for what happened to a file.
 fn badge(change: FileChange) -> (&'static str, Tone) {
     match change {
-        FileChange::Added => ("A", Tone::Info),
-        FileChange::Modified => ("M", Tone::Warning),
+        FileChange::Added => ("A", Tone::Success),
+        FileChange::Modified => ("M", Tone::Info),
         FileChange::Deleted => ("D", Tone::Error),
         FileChange::Renamed => ("R", Tone::Info),
         FileChange::Conflicted => ("!", Tone::Error),
@@ -55,7 +55,7 @@ fn counts((added, removed): (usize, usize)) -> Div {
         .gap_1p5()
         .child(
             div()
-                .text_color(gpui::rgb(0x2da44e))
+                .text_color(tone(Tone::Success))
                 .child(format!("+{added}")),
         )
         .child(
@@ -66,48 +66,6 @@ fn counts((added, removed): (usize, usize)) -> Div {
 }
 
 impl Workbench {
-    /// A small button that shows `icon` and says in its tooltip what it does.
-    /// The keyboard stays where it is.
-    fn review_button(
-        &self,
-        id: String,
-        icon: IconName,
-        tip: impl Into<String>,
-        cx: &Context<Self>,
-        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        let tip = tip.into();
-        div()
-            .id(eid(id.clone()))
-            .relative()
-            .flex_none()
-            .size(px(20.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(3.))
-            .text_color(text_muted())
-            .hover(|style| style.bg(hover()).text_color(text()))
-            .block_mouse_except_scroll()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener({
-                let id = id.clone();
-                move |this, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.activated(&id);
-                    act(this, window, cx);
-                    cx.notify();
-                }
-            }))
-            .tooltip(probed_tooltip(
-                tip.clone(),
-                format!("{id}.tooltip"),
-                &self.frame,
-            ))
-            .child(Icon::new(icon).size(px(14.)))
-            .child(Probe::new(id, Role::Button, tip).element(&self.frame))
-    }
-
     /// A button of the toolbar that runs a command of the review.
     fn review_command(
         &self,
@@ -125,7 +83,7 @@ impl Workbench {
         };
         let key = drawn.key;
         let control = format!("{}.{name}", drawn.prefix);
-        self.review_button(control, icon, tip, cx, move |this, window, cx| {
+        self.icon_button(control, icon, tip, cx, move |this, window, cx| {
             this.review_command_in(key, command, window, cx);
         })
     }
@@ -246,7 +204,7 @@ impl Workbench {
                 ReviewCommand::ToggleUnchanged,
                 cx,
             ))
-            .child(self.review_button(
+            .child(self.icon_button(
                 format!("{}.collapse", drawn.prefix),
                 if any_open {
                     IconName::ListChevronsDownUp
@@ -411,7 +369,7 @@ impl Workbench {
                 }
             }))
             .child(
-                self.review_button(format!("{prefix}.toggle"), icon, tip, cx, {
+                self.icon_button(format!("{prefix}.toggle"), icon, tip, cx, {
                     move |this, _, _| toggle(this)
                 }),
             )
@@ -493,7 +451,7 @@ impl Workbench {
             .when(file.problem.is_none(), |row| {
                 row.child(counts((added, removed)))
             })
-            .child(self.review_button(
+            .child(self.icon_button(
                 format!("{prefix}.discard"),
                 IconName::Undo2,
                 discard,
@@ -619,7 +577,7 @@ impl Workbench {
                     },
                 )
             });
-            let revert = self.review_button(
+            let revert = self.icon_button(
                 format!("{id}.revert"),
                 IconName::Undo2,
                 "Undo this change",
@@ -694,7 +652,7 @@ impl Workbench {
             let long = lines > OPEN_AT_ONCE;
             let more = |name: &str, icon, tip: &str, lines| {
                 let show = show(lines);
-                self.review_button(format!("{id}.{name}"), icon, tip, cx, move |this, _, _| {
+                self.icon_button(format!("{id}.{name}"), icon, tip, cx, move |this, _, _| {
                     show(this)
                 })
                 .into_any_element()

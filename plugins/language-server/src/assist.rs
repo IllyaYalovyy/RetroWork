@@ -1430,15 +1430,7 @@ impl ViewProvider for AssistView {
         if let Some(preview) = &shown.preview {
             return ViewContent::EditPreview(preview.edit.preview());
         }
-        let leaf = |id: String, label: String| TreeNode {
-            status: None,
-            kind: None,
-            id,
-            label,
-            children: Vec::new(),
-            is_folder: false,
-            expanded: false,
-        };
+        let leaf = |id: String, label: String| TreeNode::leaf(id, label);
         let lines = (shown.lines.iter().enumerate())
             .map(|(index, line)| leaf(format!("line:{index}"), line.clone()));
         let choices = (shown.choices.iter().enumerate())
@@ -1455,27 +1447,20 @@ impl ViewProvider for AssistView {
         let roots = if shown.summary.is_empty() {
             Vec::new()
         } else {
-            vec![TreeNode {
-                status: None,
-                kind: None,
-                id: "summary".into(),
-                label: shown.summary.clone(),
-                children: lines.chain(choices).collect(),
-                is_folder: true,
-                expanded: true,
-            }]
+            vec![TreeNode::folder(
+                "summary",
+                shown.summary.clone(),
+                true,
+                lines.chain(choices).collect(),
+            )]
         };
         ViewContent::Tree(TreeModel {
             roots,
             selected: shown.selected.clone(),
             empty_hint: "Use the Code menu on a source file.".into(),
             input: shown.rename.is_some().then(|| InputModel {
-                revision: 0,
-                initial_text: String::new(),
                 placeholder: "New name for Rename Symbol, then press Enter".into(),
-                clear_on_submit: false,
-                actions: Vec::new(),
-                caption: None,
+                ..InputModel::default()
             }),
             ..TreeModel::default()
         })

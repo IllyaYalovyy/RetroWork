@@ -128,48 +128,42 @@ impl Navigation {
             {
                 continue;
             }
+            let generated = under_generated_root(&navigation.generated, &root.path);
             groups.entry(root.group).or_default().push(TreeNode {
-                status: None,
-                kind: Some(path_kind(
-                    is_folder,
-                    under_generated_root(&navigation.generated, &root.path),
-                )),
-                id,
-                label: root.path.display().to_string(),
+                kind: Some(path_kind(is_folder, generated)),
                 is_folder,
-                expanded: false,
-                children: vec![],
+                ..TreeNode::leaf(id, root.path.display().to_string())
             });
         }
         navigation.roots = groups
             .into_iter()
-            .map(|(group, children)| TreeNode {
-                status: None,
-                kind: Some(path_kind(true, group == Group::Generated)),
-                id: format!("group:{}", group.title()),
-                label: group.title().into(),
-                children,
-                is_folder: true,
-                expanded: true,
+            .map(|(group, children)| {
+                TreeNode::folder(
+                    format!("group:{}", group.title()),
+                    group.title(),
+                    true,
+                    children,
+                )
+                .of_kind(path_kind(true, group == Group::Generated))
             })
             .collect();
         navigation.logical_roots = roots;
-        navigation.files.push(TreeNode {
-            status: None,
-            kind: Some(RowKind::Folder),
-            id: DISK_ROOT.into(),
-            label: directory
-                .file_name()
-                .unwrap_or(directory.as_os_str())
-                .to_string_lossy()
-                .into(),
-            is_folder: true,
-            expanded: false,
-            children: Vec::new(),
-        });
+        navigation.files.push(
+            TreeNode::folder(
+                DISK_ROOT,
+                directory
+                    .file_name()
+                    .unwrap_or(directory.as_os_str())
+                    .to_string_lossy(),
+                true,
+                Vec::new(),
+            )
+            .of_kind(RowKind::Folder),
+        );
         navigation
             .paths
             .insert(DISK_ROOT.into(), directory.to_owned());
+        navigation.reread(directory, &BTreeSet::from([DISK_ROOT.to_owned()]));
         navigation
     }
     pub(super) fn contains(&self, id: &str) -> bool {
@@ -341,6 +335,13 @@ impl Navigation {
         self.loaded.union(&self.pending).cloned().collect()
     }
 
+    /// The directories read so far that are closed unless listed as open.
+    pub(super) fn open_directories(&self) -> BTreeSet<String> {
+        let mut open = self.read_directories();
+        open.remove(DISK_ROOT);
+        open
+    }
+
     pub(super) fn replace(&mut self, mut next: Self) {
         next.epoch = self.epoch + 1;
         next.revision = self.revision;
@@ -467,23 +468,21 @@ fn read_children(root: &Path, path: &Path, disk: bool) -> Result<Vec<(TreeNode, 
         }
         let entry = entry.map_err(|e| e.to_string())?;
         let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_symlink() {
+        // What Git keeps for itself is of no use here.
+        if kind.is_symlink() || entry.file_name() == ".git" {
             continue;
         }
         let path = entry.path();
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+        let id = if disk {
+            disk_id(relative)
+        } else {
+            file_id(relative)
+        };
         let node = TreeNode {
-            status: None,
             kind: Some(path_kind(kind.is_dir(), false)),
-            id: if disk {
-                disk_id(relative)
-            } else {
-                file_id(relative)
-            },
-            label: entry.file_name().to_string_lossy().into(),
-            children: vec![],
             is_folder: kind.is_dir(),
-            expanded: false,
+            ..TreeNode::leaf(id, entry.file_name().to_string_lossy())
         };
         children.push((node, path));
     }

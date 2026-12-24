@@ -109,8 +109,12 @@ pub struct ContextMenuItem {
     pub command: CommandId,
     /// Arguments passed to the command; `None` runs it without any.
     pub args: Option<Value>,
-    /// Position within the context menu, lowest first.
+    /// Position within the context menu, lowest first. A line separates the
+    /// items of one hundred from those of the next.
     pub order: i32,
+    /// The key that runs the item while the tree with this menu has the
+    /// keyboard.
+    pub key: Option<KeyChord>,
     /// The module that registered it.
     pub owner: ModuleId,
 }
@@ -133,6 +137,32 @@ pub struct ToolbarItem {
     pub order: i32,
     /// The module that registered it.
     pub owner: ModuleId,
+}
+
+/// A button beside the tabs of a dock, shown while its view is in front. Its
+/// tooltip is the title of its command.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewAction {
+    /// The view it belongs to.
+    pub view: ViewId,
+    /// The file name, without extension, of an icon in the front end's icon
+    /// catalog, such as `refresh-cw`.
+    pub icon: String,
+    /// Command that runs when the button is pressed.
+    pub command: CommandId,
+    /// Arguments passed to the command; `None` runs it without any.
+    pub args: Option<Value>,
+    /// Position among the buttons of the view, lowest first.
+    pub order: i32,
+    /// The module that registered it.
+    pub owner: ModuleId,
+}
+
+impl ViewAction {
+    /// The automation id of the button.
+    pub fn control(&self) -> String {
+        format!("view.{}.action.{}", self.view, self.command)
+    }
 }
 
 /// A keyboard shortcut that runs a command.
@@ -395,6 +425,18 @@ impl KeyChord {
     /// Validates `text` and returns it in canonical modifier order
     /// (`ctrl`, `alt`, `shift`).
     pub fn parse(text: &str) -> Result<Self, KeyChordError> {
+        let chord = Self::outside_text(text)?;
+        let key = chord.0.rsplit('-').next().unwrap_or_default();
+        let is_function_key = key.len() > 1 && !NAMED_KEYS.contains(&key);
+        if !is_function_key && !chord.0.contains("ctrl-") && !chord.0.contains("alt-") {
+            return Err(KeyChordError::WouldInterceptTyping(text.to_owned()));
+        }
+        Ok(chord)
+    }
+
+    /// Like [`Self::parse`] for a place without text, such as a tree, where a
+    /// plain key such as `delete` may have a meaning.
+    pub fn outside_text(text: &str) -> Result<Self, KeyChordError> {
         if text.is_empty() {
             return Err(KeyChordError::Empty);
         }
@@ -422,9 +464,6 @@ impl KeyChord {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
         if !(is_function_key || is_character || NAMED_KEYS.contains(&key)) {
             return Err(KeyChordError::UnknownKey(key.to_owned()));
-        }
-        if !is_function_key && !ctrl && !alt {
-            return Err(KeyChordError::WouldInterceptTyping(text.to_owned()));
         }
         let mut canonical = String::new();
         for (enabled, name) in [(ctrl, "ctrl-"), (alt, "alt-"), (shift, "shift-")] {
@@ -532,6 +571,7 @@ pub struct Contributions {
     pub(crate) menu_items: Vec<MenuItem>,
     pub(crate) context_menu_items: Vec<ContextMenuItem>,
     pub(crate) toolbar: Vec<ToolbarItem>,
+    pub(crate) view_actions: Vec<ViewAction>,
     pub(crate) key_bindings: Vec<KeyBinding>,
     pub(crate) views: Vec<(ViewSpec, Rc<dyn ViewProvider>)>,
     pub(crate) document_factories: BTreeMap<DocumentKind, (ModuleId, Rc<dyn DocumentFactory>)>,
@@ -602,6 +642,20 @@ impl Contributions {
         let mut items: Vec<&ToolbarItem> = self.toolbar.iter().collect();
         items.sort_by(|a, b| (a.order, &a.id).cmp(&(b.order, &b.id)));
         items
+    }
+
+    /// The buttons of every view, in registration order.
+    pub fn all_view_actions(&self) -> impl Iterator<Item = &ViewAction> {
+        self.view_actions.iter()
+    }
+
+    /// The buttons of `view` in display order.
+    pub fn view_actions(&self, view: &ViewId) -> Vec<&ViewAction> {
+        let mut actions: Vec<&ViewAction> = (self.view_actions.iter())
+            .filter(|action| &action.view == view)
+            .collect();
+        actions.sort_by_key(|action| (action.order, &action.command));
+        actions
     }
 
     /// All key bindings, in registration order.
@@ -676,6 +730,7 @@ impl Contributions {
         self.menu_items.extend(staged.menu_items);
         self.context_menu_items.extend(staged.context_menu_items);
         self.toolbar.extend(staged.toolbar);
+        self.view_actions.extend(staged.view_actions);
         self.key_bindings.extend(staged.key_bindings);
         self.views.extend(staged.views);
         self.document_factories.extend(staged.document_factories);

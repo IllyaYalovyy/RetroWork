@@ -180,6 +180,7 @@ impl Workbench {
             }))
         });
         let strip = strip.children(tabs.collect::<Vec<_>>());
+        let buttons = (active.as_ref()).map_or_else(Vec::new, |view| self.view_actions(view, cx));
         let content = active.and_then(|view| {
             let content = self.platform.view_content(&view)?;
             Some(self.render_content(
@@ -196,13 +197,62 @@ impl Workbench {
             .flex()
             .flex_col()
             .bg(surface())
-            .child(strip)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .child(strip.flex_initial().min_w_0())
+                    // The buttons get what the tabs leave. Those without room
+                    // go to a second line, which is not shown.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(TAB_STRIP_HEIGHT))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .overflow_hidden()
+                            .bg(chrome())
+                            .border_b_1()
+                            .border_color(border())
+                            .children(buttons),
+                    ),
+            )
             .child(div().flex_1().min_h_0().children(content))
             .child(
                 Probe::new(format!("dock.{name}"), Role::Dock, format!("{name} dock"))
                     .element(&self.frame),
             )
             .into_any_element()
+    }
+
+    /// The buttons of `view`, for the end of the row of tabs.
+    fn view_actions(&self, view: &ViewId, cx: &Context<Self>) -> Vec<Stateful<Div>> {
+        let contributions = self.platform.contributions();
+        (contributions.view_actions(view).into_iter())
+            .filter_map(|action| {
+                let (command, args) = (action.command.clone(), action.args.clone());
+                let mut tip = contributions.command(&command)?.title.clone();
+                if let Some(chord) = self.keymap.chord(Scope::Workbench, &command, args.as_ref()) {
+                    tip.push_str(&format!(" ({})", chord.display()));
+                }
+                let disabled = (self.platform).command_disabled_reason(&command, args.as_ref());
+                if let Some(reason) = &disabled {
+                    tip.push_str(&format!(": {reason}"));
+                }
+                let control = action.control();
+                let icon = toolbar::icon_named(&action.icon)?;
+                let enabled = disabled.is_none();
+                let button = self.icon_button(control, icon, tip, cx, move |this, window, cx| {
+                    if enabled {
+                        this.execute(&command, args.as_ref(), window, cx);
+                    }
+                });
+                Some(button.when(!enabled, |button| button.opacity(0.4)))
+            })
+            .collect()
     }
 
     /// The panel of a dock that keeps its own size, with `content`.

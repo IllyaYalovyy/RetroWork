@@ -34,7 +34,7 @@ use crate::{
     resolve::resolve,
     services::Services,
     settings::{Setting, Settings},
-    shell::{DETACHED_RESOURCE_PREFIX, Document, DocumentId, Shell, ShellRequest},
+    shell::{DETACHED_RESOURCE_PREFIX, Document, DocumentId, Shell, ShellRequest, Showing},
     state::{
         LoadOutcome, PersistedDocument, PersistedSplit, PersistedState, STATE_SCHEMA_VERSION,
         StateStore,
@@ -668,13 +668,18 @@ impl Platform {
                     resource,
                     event,
                     expected_path,
-                    stay,
+                    showing,
                 } => {
                     let index =
                         self.load_document(&kind, &resource, false, expected_path.as_deref())?;
                     let id = self.shell.documents()[index].id;
-                    if !(stay && self.shell.activate_in_front(id)) {
-                        self.shell.activate_document(index);
+                    if showing == Showing::Preview {
+                        self.shell.show_preview(index);
+                    } else {
+                        self.shell.keep_document(id);
+                        if showing == Showing::Tab || !self.shell.activate_in_front(id) {
+                            self.shell.activate_document(index);
+                        }
                     }
                     if let Some(event) = event {
                         let provider = Rc::clone(&self.shell.documents()[index].provider);
@@ -1206,6 +1211,7 @@ impl Platform {
     /// document observers, then saves state and recovery text that changed.
     fn save_if_changed(&mut self) {
         self.close_failed_restores();
+        self.shell.keep_edited_preview();
         if !self.shutting_down.get() {
             for (owner, observer) in &self.contributions.document_observers {
                 observer.update_documents(&mut CommandContext {

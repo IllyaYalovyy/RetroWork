@@ -20,11 +20,15 @@
 //! | `toolbar.<item>.<choice>` | item of a toolbar selector's open dropdown; its value is why the choice cannot run |
 //! | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why a selector's choice cannot run |
 //! | `dialog.<view>.close` | Close button of a view's dialog |
-//! | `dialog.<question>.cancel`, `.confirm`, `.message` | buttons and wording of a yes-or-no question: `discard` or `overwrite` |
+//! | `dialog.<question>.cancel`, `.confirm`, `.message` | buttons and wording of a yes-or-no question, such as `discard` |
+//! | `dialog.<question>.name` | text field of a question for a name, such as `rename-file` |
 //! | `dock.<left\|left-lower\|bottom\|right>` | a shown dock or pane of the left dock; its bounds are its size, and it is absent while hidden or empty |
 //! | `dock.area` | the area shared by the docks and documents |
 //! | `dock.<location>.tab.<view>` | tab of a docked view |
+//! | `view.<view>.action.<command>` | button of the view, beside the tabs of its dock |
+//! | `view.<view>.input` (`.caption`, `.<action>`) | text field above a view's content, what it is for, and its buttons |
 //! | `view.<view>.node.<node>` | tree node |
+//! | `view.<view>.node.<node>.check`, `.disclosure`, `.severity`, `.<command>` | check box of a tree node, valued `on`, `partly` or `off`; the button that opens a build target; the mark of its worst problem; a button that runs a command for it |
 //! | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
 //! | `view.<view>.stacked.<n>` | the top cell of a table row that stacks its cells; present only while the table is too narrow for its columns |
 //! | `view.<view>.line.<n>` | text line |

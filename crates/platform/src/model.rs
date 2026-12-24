@@ -13,8 +13,10 @@ use std::{ops::Range, rc::Rc, sync::Arc};
 use serde_json::Value;
 
 use crate::{
+    changes::Staged,
     command::{CommandContext, CommandError},
     document_session::DocumentSession,
+    id::CommandId,
     shell::Shell,
 };
 
@@ -28,6 +30,8 @@ pub enum Tone {
     Muted,
     /// Informational text.
     Info,
+    /// Something that is new or went well.
+    Success,
     /// Text that needs attention.
     Warning,
     /// Text that reports a failure.
@@ -41,6 +45,7 @@ impl Tone {
             Tone::Normal => "normal",
             Tone::Muted => "muted",
             Tone::Info => "info",
+            Tone::Success => "success",
             Tone::Warning => "warning",
             Tone::Error => "error",
         }
@@ -158,15 +163,59 @@ pub enum RowKind {
     Retry,
 }
 
-/// A node of a [`TreeModel`].
+/// The state of the item of a tree row: a short sign at the right end and the
+/// colour of the label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowMark {
+    /// What it says in words, such as `Modified`. Empty for a mark that only
+    /// leads the eye.
+    pub meaning: &'static str,
+    /// The sign shown, such as `M`. Without one only the label has the colour.
+    pub sign: &'static str,
+    /// The colour.
+    pub tone: Tone,
+}
+
+/// A button at the right end of a tree row. Pressing it selects the row and
+/// runs the command, which acts on the selected row.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowAction {
+    /// The command it runs.
+    pub command: CommandId,
+    /// Arguments passed to the command; `None` runs it without any.
+    pub args: Option<Value>,
+    /// The file name, without extension, of an icon in the front end's icon
+    /// catalog.
+    pub icon: &'static str,
+    /// What it does, for its tooltip.
+    pub title: &'static str,
+}
+
+/// A node of a [`TreeModel`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TreeNode {
     /// Stable id, unique within the tree. Used for events and automation.
     pub id: String,
     /// Text shown for the node.
     pub label: String,
-    /// A short status mark beside the label that stays visible when the label is shortened.
-    pub status: Option<String>,
+    /// More about the item, shown after the label in a quieter colour, such
+    /// as the folder of a file.
+    pub detail: Option<String>,
+    /// The name of the item in full, for tooltips and accessibility, when
+    /// the label is only a part of it.
+    pub title: Option<String>,
+    /// The state of the item, which stays visible when the label is shortened.
+    pub mark: Option<RowMark>,
+    /// The most severe diagnostic of the item and of the rows below it.
+    pub severity: Option<Severity>,
+    /// The state of the row's checkbox, if it has one. Pressing it reports
+    /// [`ViewEvent::TreeCheck`].
+    pub check: Option<Staged>,
+    /// Buttons shown while the row is selected or pointed at.
+    pub actions: Vec<RowAction>,
+    /// Whether one press on the row shows its item already, which is reported
+    /// as [`ViewEvent::TreePreview`].
+    pub previews: bool,
     /// Kind to show beside the label, if this tree uses icons.
     pub kind: Option<RowKind>,
     /// Child nodes in display order; empty for a leaf.
@@ -178,11 +227,70 @@ pub struct TreeNode {
 }
 
 impl TreeNode {
+    /// A row without children.
+    pub fn leaf(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            ..Self::default()
+        }
+    }
+
+    /// A row that shows and hides `children`.
+    pub fn folder(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        expanded: bool,
+        children: Vec<Self>,
+    ) -> Self {
+        Self {
+            children,
+            is_folder: true,
+            expanded,
+            ..Self::leaf(id, label)
+        }
+    }
+
+    /// The row with the icon of `kind`.
+    #[must_use]
+    pub fn of_kind(self, kind: RowKind) -> Self {
+        Self {
+            kind: Some(kind),
+            ..self
+        }
+    }
+
+    /// The row with `detail` after its label.
+    #[must_use]
+    pub fn with_detail(self, detail: impl Into<String>) -> Self {
+        Self {
+            detail: Some(detail.into()),
+            ..self
+        }
+    }
+
+    /// The mark and the severity in words, such as `[Modified] [error]`;
+    /// empty without any.
+    pub fn state(&self) -> String {
+        let words = [
+            self.mark.map(|mark| mark.meaning),
+            self.severity.map(Severity::label),
+        ];
+        let words: Vec<_> = (words.into_iter().flatten())
+            .filter(|word| !word.is_empty())
+            .map(|word| format!("[{word}]"))
+            .collect();
+        words.join(" ")
+    }
+
     /// The full row text for tooltips and accessibility.
     pub fn display_label(&self) -> String {
-        match &self.status {
-            Some(status) => format!("{} {status}", self.label),
-            None => self.label.clone(),
+        let name = self.title.as_ref().unwrap_or(&self.label);
+        let state = self.state();
+        if state.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} {state}")
         }
     }
 }
@@ -215,7 +323,7 @@ pub struct TreeModel {
 }
 
 /// A text field whose content is submitted with Enter.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputModel {
     /// Text the field starts with when first shown or its revision changes.
     pub initial_text: String,
@@ -223,6 +331,9 @@ pub struct InputModel {
     pub revision: u64,
     /// Text shown while the field is empty.
     pub placeholder: String,
+    /// Whether the text may have several lines. Enter then starts a line, and
+    /// Ctrl+Enter submits.
+    pub multi_line: bool,
     /// Empties the field after a submission the view accepted, so typed
     /// values such as secrets do not stay visible. A refused submission
     /// keeps the text for correcting it.
@@ -239,7 +350,7 @@ pub struct InputAction {
     /// Identifies the button in the submitted event.
     pub id: &'static str,
     /// Text on the button.
-    pub label: &'static str,
+    pub label: String,
     /// Whether the button can be pressed.
     pub enabled: bool,
 }
@@ -537,8 +648,13 @@ pub enum ViewEvent {
     TreeSelect(String),
     /// A tree leaf was opened (double click or Enter).
     TreeActivate(String),
+    /// The item of the row with this id is to be shown for a look, while the
+    /// keyboard stays in the tree.
+    TreePreview(String),
     /// A tree folder was expanded or collapsed.
     TreeToggle(String),
+    /// The checkbox of a tree row was pressed.
+    TreeCheck(String),
     /// A table row was selected.
     RowSelect(usize),
     /// A table row was opened (double click or Enter).
@@ -681,27 +797,11 @@ mod tests {
     use super::*;
 
     fn leaf(id: &str) -> TreeNode {
-        TreeNode {
-            status: None,
-            kind: None,
-            id: id.into(),
-            label: id.into(),
-            children: vec![],
-            is_folder: false,
-            expanded: false,
-        }
+        TreeNode::leaf(id, id)
     }
 
     fn folder(id: &str, expanded: bool, children: Vec<TreeNode>) -> TreeNode {
-        TreeNode {
-            status: None,
-            kind: None,
-            id: id.into(),
-            label: id.into(),
-            children,
-            is_folder: true,
-            expanded,
-        }
+        TreeNode::folder(id, id, expanded, children)
     }
 
     #[test]

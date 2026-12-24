@@ -90,7 +90,7 @@ impl ProjectRegistry {
                         definition.title,
                         command.clone(),
                         None,
-                        35,
+                        435,
                     )?;
                 }
                 if let Some(key) = shortcut {

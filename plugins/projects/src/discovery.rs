@@ -214,7 +214,7 @@ impl ProjectWorkspace {
     /// Creates metadata for a newly generated project and opens it through
     /// regular discovery. Its files remain available to Open Folder on failure.
     pub fn import_created(&self, directory: PathBuf, cx: &mut CommandContext<'_>) {
-        cx.shell.show_view(ViewId::literal(VIEW_TREE));
+        files::show_tree(cx.shell);
         if let Err(error) = self.open_directory(directory.clone(), OpenMode::Created, None, cx) {
             self.report_creation_open_failure(&directory, &error.to_string(), cx);
         }
@@ -575,7 +575,7 @@ impl ProjectWorkspace {
         state.next_id += 1;
         let id = state.next_id;
         let next = Session {
-            collapsed: navigation.read_directories(),
+            collapsed: navigation.open_directories(),
             navigation,
             id,
             paths,

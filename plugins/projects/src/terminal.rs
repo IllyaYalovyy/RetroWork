@@ -57,7 +57,7 @@ pub(super) fn contribute(
             TITLE,
             command.clone(),
             Some(serde_json::json!({ "tree": true })),
-            6,
+            303,
         )?;
     }
     cx.key_binding("alt-shift-t", command, None)

@@ -81,18 +81,6 @@ struct PolicyView {
     confirmation: RefCell<Option<Proposal>>,
 }
 
-fn leaf(id: &str, label: impl Into<String>) -> TreeNode {
-    TreeNode {
-        status: None,
-        kind: None,
-        id: id.into(),
-        label: label.into(),
-        children: Vec::new(),
-        is_folder: false,
-        expanded: false,
-    }
-}
-
 fn toggle(on: bool) -> &'static str {
     if on { "On" } else { "Off" }
 }
@@ -212,18 +200,18 @@ impl ViewProvider for PolicyView {
             let policy = Policy::at(&self.workspace, &project.root);
             let check_choice = |id, label, check| {
                 let mark = if policy.check == check { "(x)" } else { "( )" };
-                leaf(id, format!("{mark} Check on save · {label}"))
+                TreeNode::leaf(id, format!("{mark} Check on save · {label}"))
             };
             tree.roots.extend([
-                leaf(
+                TreeNode::leaf(
                     "project",
                     format!("{} · Settings on this machine", project.name),
                 ),
-                leaf(
+                TreeNode::leaf(
                     "build-scripts",
                     format!("Build scripts · {}", toggle(policy.build_scripts)),
                 ),
-                leaf(
+                TreeNode::leaf(
                     "proc-macros",
                     format!("Procedural macros · {}", toggle(policy.proc_macros)),
                 ),
@@ -232,7 +220,7 @@ impl ViewProvider for PolicyView {
                 check_choice("check-clippy", "cargo clippy", Check::Clippy),
             ]);
             if !policy.build_scripts || !policy.proc_macros {
-                tree.roots.push(leaf(
+                tree.roots.push(TreeNode::leaf(
                     "generated",
                     "Analysis of disabled generated code is incomplete.",
                 ));
@@ -249,9 +237,9 @@ impl ViewProvider for PolicyView {
                     "Build scripts will run project code during Rust analysis."
                 };
                 tree.roots.extend([
-                    leaf("warning", warning),
-                    leaf("enable", "Enable"),
-                    leaf("cancel", "Cancel"),
+                    TreeNode::leaf("warning", warning),
+                    TreeNode::leaf("enable", "Enable"),
+                    TreeNode::leaf("cancel", "Cancel"),
                 ]);
             }
         }

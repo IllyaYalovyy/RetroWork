@@ -19,7 +19,7 @@ use crate::{
     contribution::{
         ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
         MenuContext, MenuItem, MenuSpec, SessionState, StatusAction, StatusItem, StatusLabel,
-        ToolbarItem, ViewLocation, ViewSpec,
+        ToolbarItem, ViewAction, ViewLocation, ViewSpec,
     },
     core::CORE_MODULE_ID,
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
@@ -362,8 +362,31 @@ impl<'a> ActivationContext<'a> {
             command,
             args,
             order,
+            key: None,
             owner: self.manifest.id.clone(),
         });
+        Ok(())
+    }
+
+    /// Lets `key` run the item `id`, which this module added to the menu of
+    /// the rows of a tree, while that tree has the keyboard. Plain keys such
+    /// as `delete` are allowed, since nothing is typed in a tree.
+    pub fn context_menu_key(
+        &mut self,
+        context: &MenuContext,
+        id: &str,
+        key: &str,
+    ) -> Result<(), ActivationError> {
+        let key = KeyChord::outside_text(key).map_err(|e| ActivationError::new(e.to_string()))?;
+        let item = (self.staged.context_menu_items.iter_mut())
+            .find(|item| &item.context == context && item.id == id)
+            .ok_or_else(|| {
+                ActivationError::new(format!(
+                    "context menu `{}` has no item `{id}`",
+                    context.name()
+                ))
+            })?;
+        item.key = Some(key);
         Ok(())
     }
 
@@ -395,6 +418,36 @@ impl<'a> ActivationContext<'a> {
             id: id.to_owned(),
             title: title.to_owned(),
             icon: icon.map(str::to_owned),
+            command,
+            args,
+            order,
+            owner: self.manifest.id.clone(),
+        });
+        Ok(())
+    }
+
+    /// Adds a button beside the tabs of the dock that shows `view`. Buttons
+    /// are shown by ascending `order`, then command. `icon` names an icon of
+    /// the front end's catalog; see [`ViewAction::icon`].
+    pub fn view_action(
+        &mut self,
+        view: ViewId,
+        icon: &str,
+        command: CommandId,
+        args: Option<Value>,
+        order: i32,
+    ) -> Result<(), ActivationError> {
+        if (self.existing.view_actions.iter())
+            .chain(&self.staged.view_actions)
+            .any(|action| action.view == view && action.command == command)
+        {
+            return Err(ActivationError::new(format!(
+                "view `{view}` already has a button for `{command}`"
+            )));
+        }
+        self.staged.view_actions.push(ViewAction {
+            view,
+            icon: icon.to_owned(),
             command,
             args,
             order,
@@ -667,6 +720,9 @@ impl<'a> ActivationContext<'a> {
         }
         for item in &self.staged.toolbar {
             check_command(&format!("toolbar item `{}`", item.id), &item.command)?;
+        }
+        for action in &self.staged.view_actions {
+            check_command(&format!("a button of `{}`", action.view), &action.command)?;
         }
         for binding in &self.staged.key_bindings {
             check_command(&format!("key `{}`", binding.chord), &binding.command)?;

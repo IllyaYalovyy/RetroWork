@@ -453,6 +453,15 @@ fn workspace() -> tempfile::TempDir {
     directory
 }
 
+/// The name in a row with the detail after it in brackets.
+fn detailed_label(row: &retrowork_platform::TreeNode) -> String {
+    match &row.detail {
+        Some(detail) => format!("{} ({detail})", row.label),
+        None => row.label.clone(),
+    }
+}
+
+/// Opens a project and shows it in the Projects view.
 fn open_project(platform: &mut Platform, root: &Path) {
     platform
         .execute(
@@ -460,6 +469,9 @@ fn open_project(platform: &mut Platform, root: &Path) {
             Some(&json!({ "directory": root })),
         )
         .unwrap();
+    let projects = ViewId::literal(retrowork_projects::VIEW_TREE);
+    platform.shell_mut().show_view(projects);
+    platform.flush_requests().unwrap();
     settle(platform, "the project opens", |platform| {
         platform
             .services()
@@ -1902,8 +1914,8 @@ fn build_diagnostics_on_a_closed_crate_do_not_start_rust_analysis() {
         tree.visible()
             .into_iter()
             .find(|(_, row)| row.id == "p1/target:sample:lib:sample")
-            .and_then(|(_, row)| row.status.as_deref()),
-        Some("[error]")
+            .map(|(_, row)| row.state()),
+        Some("[error]".into())
     );
     fs::write(&source, "pub fn recovered() {}\n").unwrap();
     platform.execute(&build, None).unwrap();
@@ -1961,8 +1973,8 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
     );
     assert!(
         tree(&platform, &ViewId::literal(VIEW_TREE)).roots[0]
-            .label
-            .starts_with("⚠ ")
+            .severity
+            .is_some()
     );
     let action = failed
         .roots
@@ -5553,7 +5565,6 @@ fn target_badges_follow_module_ownership_through_collapse() {
     platform.flush_requests().unwrap();
     let implementation = "p1/files/file:src/alternate/implementation.rs";
     for (directory, child) in [
-        (".", "p1/files/file:src"),
         ("src", "p1/files/file:src/alternate"),
         ("src/alternate", implementation),
     ] {
@@ -5590,18 +5601,15 @@ fn target_badges_follow_module_ownership_through_collapse() {
     settle(
         &mut platform,
         "a Files edit marks its undisclosed crate",
-        |p| {
-            row(p, LIBRARY)
-                .is_some_and(|row| !row.expanded && row.status.as_deref() == Some("[error]"))
-        },
+        |p| row(p, LIBRARY).is_some_and(|row| !row.expanded && row.state() == "[error]"),
     );
     let Some(ViewContent::Tree(tree)) = platform.view_content(&files) else {
         panic!("expected Files tree");
     };
     assert!(
-        tree.visible().iter().any(|(_, row)| {
-            row.id == implementation && row.status.as_deref() == Some("[error]")
-        })
+        tree.visible()
+            .iter()
+            .any(|(_, row)| { row.id == implementation && row.state() == "[error]" })
     );
     assert!(
         platform
@@ -5618,12 +5626,12 @@ fn target_badges_follow_module_ownership_through_collapse() {
                         .any(|diagnostic| diagnostic.severity == Severity::Error)
             })
     );
-    assert_eq!(row(&platform, BINARY).unwrap().status, None);
+    assert_eq!(row(&platform, BINARY).unwrap().state(), "");
     edit_policy_source(&mut platform, id, "pub mod inside {}\n");
     settle(
         &mut platform,
         "the crate badge clears after fixing the edit",
-        |p| row(p, LIBRARY).unwrap().status.is_none(),
+        |p| row(p, LIBRARY).unwrap().state().is_empty(),
     );
 
     toggle(&mut platform, LIBRARY);
@@ -5650,10 +5658,7 @@ fn target_badges_follow_module_ownership_through_collapse() {
                 problem(&implementation, Severity::Error),
             ],
         );
-        assert_eq!(
-            row(&platform, &module).unwrap().status.as_deref(),
-            Some("[error]")
-        );
+        assert_eq!(row(&platform, &module).unwrap().state(), "[error]");
         platform
             .view_event(
                 &ViewTarget::View(view.clone()),
@@ -5663,18 +5668,15 @@ fn target_badges_follow_module_ownership_through_collapse() {
         settle(
             &mut platform,
             "the owning crate aggregates errors before warnings",
-            |p| row(p, LIBRARY).unwrap().status.as_deref() == Some("[error]"),
+            |p| row(p, LIBRARY).unwrap().state() == "[error]",
         );
-        assert_eq!(row(&platform, BINARY).unwrap().status, None);
+        assert_eq!(row(&platform, BINARY).unwrap().state(), "");
         toggle(&mut platform, LIBRARY);
         assert!(row(&platform, &module).is_none());
-        assert_eq!(
-            row(&platform, LIBRARY).unwrap().status.as_deref(),
-            Some("[error]")
-        );
+        assert_eq!(row(&platform, LIBRARY).unwrap().state(), "[error]");
         toggle(&mut platform, LIBRARY);
         settle(&mut platform, "reopening resolves the module again", |p| {
-            row(p, &module).is_some_and(|row| row.status.as_deref() == Some("[error]"))
+            row(p, &module).is_some_and(|row| row.state() == "[error]")
         });
     }
 }
@@ -6001,7 +6003,7 @@ fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
         };
         fn add(rows: &[retrowork_platform::TreeNode], labels: &mut Vec<(String, String)>) {
             for node in rows {
-                labels.push((node.id.clone(), node.label.clone()));
+                labels.push((node.id.clone(), detailed_label(node)));
                 add(&node.children, labels);
             }
         }
@@ -7311,7 +7313,7 @@ fn projects_shared_modules(topology: SharedSource) {
         };
         tree.visible()
             .iter()
-            .any(|(_, node)| node.id == name && node.label == label)
+            .any(|(_, node)| node.id == name && detailed_label(node) == label)
     };
     let opens_at = |p: &Platform, file: &str, point| {
         p.shell().active_document().is_some_and(|doc| {
@@ -7454,9 +7456,6 @@ fn projects_shared_modules(topology: SharedSource) {
     }
     assert_eq!(fs::read_to_string(&shared).unwrap(), saved);
     let files = ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_FILES));
-    platform
-        .view_event(&files, ViewEvent::TreeToggle("p1/files/file:.".into()))
-        .unwrap();
     settle(&mut platform, "Files lists the workspace manifest", |p| {
         matches!(p.view_content(&ViewId::literal(retrowork_projects::VIEW_FILES)),
             Some(ViewContent::Tree(tree)) if tree.visible().iter().any(|(_, row)| row.id == "p1/files/file:Cargo.toml"))

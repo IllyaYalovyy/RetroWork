@@ -124,6 +124,18 @@ impl Document {
     }
 }
 
+/// How a document that was asked for comes to the front.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Showing {
+    /// In a tab that stays.
+    Tab,
+    /// As a part of the document in front if that shows the file, or else in
+    /// a tab that stays.
+    InPlace,
+    /// In a tab that the next document opened like this takes over.
+    Preview,
+}
+
 /// Something a handler asks the platform to do once the handler has returned.
 /// Deferring keeps handlers from re-entering the platform.
 pub(crate) enum ShellRequest {
@@ -144,8 +156,7 @@ pub(crate) enum ShellRequest {
         resource: String,
         event: Option<ViewEvent>,
         expected_path: Option<PathBuf>,
-        /// Whether the document in front stays there if it shows the file.
-        stay: bool,
+        showing: Showing,
     },
     HoldDocument {
         host: DocumentId,
@@ -195,13 +206,23 @@ pub struct NewPathRequest {
     pub command: CommandId,
 }
 
-/// A file rename prompt tied to the source selected when it opened.
+/// A question for the name of a file or folder, asked in a small dialog.
 #[derive(Clone, Debug)]
-pub struct RenamePathRequest {
-    /// The file or folder being renamed.
-    pub source: PathBuf,
-    /// Command that receives the new name.
+pub struct NameRequest {
+    /// Names the dialog in its automation ids, such as `rename-file`.
+    pub kind: &'static str,
+    /// The title, such as `Rename main.rs`.
+    pub title: String,
+    /// More about what will happen, shown above the field.
+    pub detail: String,
+    /// Label of the button that confirms the name.
+    pub confirm: &'static str,
+    /// The name the field starts with.
+    pub name: String,
+    /// Command that receives the answer.
     pub command: CommandId,
+    /// Arguments carried to the command, with the answer as its `name`.
+    pub args: serde_json::Map<String, Value>,
 }
 
 /// A path chooser requested by a plugin.
@@ -213,10 +234,19 @@ pub enum PathRequest {
     File(CommandId),
     /// Choose the path of a file to create.
     New(NewPathRequest),
-    /// Enter a new name for an existing path.
-    Rename(RenamePathRequest),
+    /// Enter the name of a file or folder.
+    Name(NameRequest),
     /// Choose where to save a document.
     Save(SavePathRequest),
+}
+
+/// Something the front end asks of the desktop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopRequest {
+    /// Open a local file or folder in the program the user chose for it.
+    Open(PathBuf),
+    /// Put text on the clipboard.
+    Copy(String),
 }
 
 /// Exclusive ownership of a destination until a background save succeeds or fails.
@@ -246,6 +276,8 @@ pub enum FocusTarget {
     DocumentFilter,
     /// The input field of a docked view.
     ViewInput(ViewId),
+    /// The tree of a docked view.
+    ViewTree(ViewId),
     /// The editor of the active source document, with its cursor unchanged.
     DocumentEditor,
     /// The search field of the active source document's find bar.
@@ -377,7 +409,7 @@ pub struct Shell {
     consent: Option<(Confirmation, Consent)>,
     next_request_sequence: u64,
     path_request: Option<PathRequest>,
-    html_request: Option<PathBuf>,
+    desktop_request: Option<DesktopRequest>,
     resource_changes: BTreeMap<DocumentId, ResourceChange>,
     edit_files: Vec<(PathBuf, Option<FileIdentity>)>,
     edit_lease: Weak<()>,
@@ -400,6 +432,8 @@ pub struct Shell {
     document_activations: u64,
     /// Documents shown as parts of another one, by the document that shows them.
     held: BTreeMap<DocumentId, HeldDocuments>,
+    /// The document in the tab that the next preview takes over.
+    preview: Option<DocumentId>,
     source_choices: Option<SourceChoices>,
     /// The views modules registered for a dock, in display order.
     dockable_views: Vec<ViewSpec>,
@@ -427,7 +461,7 @@ impl Default for Shell {
             consent: None,
             next_request_sequence: 0,
             path_request: None,
-            html_request: None,
+            desktop_request: None,
             resource_changes: BTreeMap::new(),
             edit_files: Vec::new(),
             edit_lease: Weak::new(),
@@ -446,6 +480,7 @@ impl Default for Shell {
             groups: EditorGroups::default(),
             document_activations: 0,
             held: BTreeMap::new(),
+            preview: None,
             source_choices: None,
             dockable_views: Vec::new(),
             active_views: BTreeMap::new(),
@@ -535,9 +570,9 @@ impl Shell {
         self.path_request = Some(PathRequest::New(request));
     }
 
-    /// Requests a sibling name, returning `source` and `name` to its command.
-    pub fn choose_rename_path(&mut self, request: RenamePathRequest) {
-        self.path_request = Some(PathRequest::Rename(request));
+    /// Asks for the name of a file or folder.
+    pub fn ask_name(&mut self, request: NameRequest) {
+        self.path_request = Some(PathRequest::Name(request));
     }
 
     /// Takes the pending system picker request for the front end.
@@ -545,14 +580,14 @@ impl Shell {
         self.path_request.take()
     }
 
-    /// Asks the front end to open a local HTML file with the desktop's URL handler.
-    pub fn open_html(&mut self, path: PathBuf) {
-        self.html_request = Some(path);
+    /// Asks the front end for something only the desktop can do.
+    pub fn ask_desktop(&mut self, request: DesktopRequest) {
+        self.desktop_request = Some(request);
     }
 
-    /// Takes the local HTML file to open after a command completes.
-    pub fn take_html_request(&mut self) -> Option<PathBuf> {
-        self.html_request.take()
+    /// Takes what a command asked of the desktop.
+    pub fn take_desktop_request(&mut self) -> Option<DesktopRequest> {
+        self.desktop_request.take()
     }
 
     /// Whether another document uses the path or captured identity, or is saving to it.
@@ -1155,11 +1190,73 @@ impl Shell {
         true
     }
 
+    /// Brings the document at `index` to the front. A tab that is new takes
+    /// the place of the last one that was opened like this.
+    pub(crate) fn show_preview(&mut self, index: usize) {
+        let id = self.documents[index].id;
+        let shows = |shell: &Self, id| -> Vec<_> {
+            (shell.groups.groups().iter())
+                .filter(|group| group.tabs().contains(&id))
+                .map(|group| group.id())
+                .collect()
+        };
+        let is_new = shows(self, id).is_empty();
+        self.activate_document(index);
+        if !is_new {
+            return;
+        }
+        if let Some(old) = self.preview.replace(id)
+            // The user arranged a tab that is in both groups.
+            && let [group] = shows(self, old)[..]
+            && let Some(index) = self.document_index(old)
+            && self.document_can_close(index).is_ok()
+        {
+            self.close_tab(group, old);
+        }
+    }
+
+    /// Lets the tab of `document` stay when others are looked at.
+    pub fn keep_document(&mut self, document: DocumentId) {
+        self.preview.take_if(|preview| *preview == document);
+    }
+
+    /// Whether the tab of `document` gives way to the next preview.
+    pub fn is_preview(&self, document: DocumentId) -> bool {
+        self.preview == Some(document)
+    }
+
+    /// Keeps the tab of a preview that was edited.
+    pub(crate) fn keep_edited_preview(&mut self) {
+        if let Some(document) = self.preview.and_then(|id| self.document(id))
+            && document.provider.can_close().is_err()
+        {
+            self.preview = None;
+        }
+    }
+
+    /// Closes the documents of the file at `path`, or of all files in it if
+    /// it was a folder, except those with unsaved edits. For files that were
+    /// deleted.
+    pub fn close_files(&mut self, path: &Path) {
+        let gone: Vec<_> = (self.documents.iter())
+            .filter(|document| (document.backing_file()).is_some_and(|file| file.starts_with(path)))
+            .map(|document| document.id)
+            .collect();
+        for id in gone {
+            if let Some(index) = self.document_index(id)
+                && self.document_can_close(index).is_ok()
+            {
+                self.remove_document(index);
+            }
+        }
+    }
+
     /// Removes an approved document and selects its neighbour. The documents
     /// that only it showed close too, except those with unsaved edits, which
     /// get a tab.
     pub(crate) fn remove_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
+        self.keep_document(document.id);
         let parts = self.held.remove(&document.id).unwrap_or_default().documents;
         for held in self.held.values_mut() {
             held.documents.remove(&document.id);
@@ -1409,7 +1506,19 @@ impl Shell {
             resource: resource.into(),
             event: None,
             expected_path: None,
-            stay: false,
+            showing: Showing::Tab,
+        });
+    }
+
+    /// Opens a document to look at it. Its tab gives way to the next document
+    /// opened like this, unless an edit or [`Self::keep_document`] keeps it.
+    pub fn preview_document(&mut self, kind: DocumentKind, resource: impl Into<String>) {
+        self.requests.push_back(ShellRequest::OpenDocument {
+            kind,
+            resource: resource.into(),
+            event: None,
+            expected_path: None,
+            showing: Showing::Preview,
         });
     }
 
@@ -1425,7 +1534,7 @@ impl Shell {
             resource: resource.into(),
             event: Some(event),
             expected_path: None,
-            stay: false,
+            showing: Showing::Tab,
         });
     }
 
@@ -1443,7 +1552,7 @@ impl Shell {
             resource: path.into(),
             event: Some(event),
             expected_path: None,
-            stay: true,
+            showing: Showing::InPlace,
         });
     }
 
@@ -1464,7 +1573,7 @@ impl Shell {
             resource,
             event: Some(event),
             expected_path: Some(expected_path),
-            stay: false,
+            showing: Showing::Tab,
         });
         Ok(())
     }

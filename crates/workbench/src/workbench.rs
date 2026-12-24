@@ -18,6 +18,7 @@ mod recovery;
 mod render;
 mod review;
 mod sources;
+mod view_input;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -43,9 +44,9 @@ use gpui::{
     px, uniform_list,
 };
 use retrowork_platform::{
-    CommandId, FocusTarget, Followed, InputModel, KeyChord, MenuId, Platform, PropertyModel,
-    Setting, TableModel, TextLine, TextModel, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewTarget, core::COMMAND_EXIT,
+    CommandId, DesktopRequest, FocusTarget, Followed, InputModel, KeyChord, MenuId, Platform,
+    PropertyModel, Setting, TableModel, TextLine, TextModel, Tone, TreeModel, ViewAction,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget, core::COMMAND_EXIT,
 };
 use serde_json::Value;
 
@@ -150,12 +151,6 @@ struct TabStrip {
 }
 
 /// An input field keeps its draft until the provider changes the revision.
-struct ViewInput {
-    state: Entity<InputState>,
-    model: InputModel,
-    _subscription: Subscription,
-}
-
 fn eid(id: impl Into<String>) -> ElementId {
     ElementId::Name(SharedString::from(id.into()))
 }
@@ -215,7 +210,7 @@ pub struct Workbench {
     tab_strips: HashMap<String, TabStrip>,
     /// Inputs of docked views, including filters created on first focus.
     view_inputs: BTreeMap<ViewId, Entity<InputState>>,
-    submitted_inputs: BTreeMap<ViewId, ViewInput>,
+    submitted_inputs: BTreeMap<ViewId, view_input::ViewInput>,
     component_tables: HashMap<String, render::ComponentTable>,
     component_trees: HashMap<String, render::ComponentTree>,
     _subscriptions: Vec<Subscription>,
@@ -243,6 +238,10 @@ pub struct Workbench {
     /// The open reviews, one for each editor group that has it as a tab.
     reviews: HashMap<review::ReviewKey, review::ReviewView>,
     native_focus: HashMap<String, FocusHandle>,
+    /// Where each tree keeps the keyboard, by element id prefix.
+    tree_focus: HashMap<String, FocusHandle>,
+    /// Whether what the last input in a tree shows leaves the keyboard there.
+    tree_keeps_keyboard: bool,
     edit_preview: Option<edit_preview::EditPreview>,
     /// The theme setting, once the workbench module has registered it.
     theme_setting: Option<Rc<Setting<ThemeChoice>>>,
@@ -432,6 +431,8 @@ impl Workbench {
             source_choices_scroll: None,
             reviews: HashMap::new(),
             native_focus: HashMap::new(),
+            tree_focus: HashMap::new(),
+            tree_keeps_keyboard: false,
             edit_preview: None,
             theme_setting: workbench_theme_setting,
             applied_theme: None,
@@ -486,6 +487,7 @@ impl Workbench {
             return;
         }
         self.return_focus = (self.open_menu.take()).and_then(|_| self.focus_before_menu.take());
+        self.tree_keeps_keyboard = false;
         // A failure is already reported in Output, status and trace.
         let _ = self.platform.execute(command, args);
         self.after_change(window, cx);
@@ -535,16 +537,32 @@ impl Workbench {
         if self.path_prompt.is_some() || self.dialog_open {
             return;
         }
+        if let Some(menu) = self.focused_tree_menu(window)
+            && self.tree_menu_key(&menu, action.chord.as_str(), window, cx)
+        {
+            return;
+        }
         if self.keymap.yields_to_available(action, &self.platform) {
             cx.propagate();
             return;
         }
         self.activated(&format!("key.{}", action.chord));
-        self.execute(&action.command, action.args.as_ref(), window, cx);
+        let args = action.args.as_ref();
+        // A key is easily pressed at the wrong moment. That deserves a word
+        // about the reason, but not an error in Output. Nothing can run while
+        // the application shuts down, but Exit can end the wait for that.
+        if self.shutdown.is_none()
+            && let Some(reason) = self.platform.command_disabled_reason(&action.command, args)
+        {
+            self.platform.shell_mut().set_status(reason);
+            cx.notify();
+            return;
+        }
+        self.execute(&action.command, args, window, cx);
     }
 
-    /// Records that the user operated a contributed control. The UI coverage
-    /// gate compares these records with [`Self::inventory`].
+    /// Records that the user operated a contributed control, one of those
+    /// that [`Self::inventory`] lists.
     pub(crate) fn activated(&mut self, control: &str) {
         self.platform
             .shell_mut()
@@ -580,6 +598,7 @@ impl Workbench {
                 .into_iter()
                 .map(|item| format!("toolbar.{}", item.id)),
         );
+        controls.extend(contributions.all_view_actions().map(ViewAction::control));
         let shell = self.platform.shell();
         if shell.editor_groups().split().is_some() {
             controls.push("doc.divider".to_owned());
@@ -753,14 +772,18 @@ impl Workbench {
         if let Some(request) = self.platform.shell_mut().take_path_request() {
             self.choose_path(request, window, cx);
         }
-        if let Some(path) = self.platform.shell_mut().take_html_request()
-            && let Ok(url) = url::Url::from_file_path(&path)
-        {
-            cx.open_url(url.as_str());
-            self.platform
-                .shell_mut()
-                .trace_mut()
-                .record("desktop.open-url", url.as_str());
+        match self.platform.shell_mut().take_desktop_request() {
+            Some(DesktopRequest::Open(path)) => {
+                if let Ok(url) = url::Url::from_file_path(&path) {
+                    cx.open_url(url.as_str());
+                    (self.platform.shell_mut().trace_mut())
+                        .record("desktop.open-url", url.as_str());
+                }
+            }
+            Some(DesktopRequest::Copy(text)) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            }
+            None => {}
         }
         if let Some(command) = self.platform.shell_mut().take_line_command() {
             self.run_line_command(command, window, cx);
@@ -785,6 +808,8 @@ impl Workbench {
             if self.path_prompt.is_none()
                 && !self.review_focused(window, cx)
                 && self.focused_component_table(window, cx).is_none()
+                && !(self.tree_keeps_keyboard
+                    && (self.tree_focus.values()).any(|tree| tree.is_focused(window)))
             {
                 // The previous document's focused control may disappear in the next layout.
                 self.focus.focus(window, cx);
@@ -837,15 +862,25 @@ impl Workbench {
                     Some(ViewContent::InputForm(_, model)) => Some(model),
                     _ => None,
                 };
-                let submitted =
-                    model.map(|model| self.prepare_submitted_input(&view, model, window, cx));
-                if let Some(input) = submitted.as_ref().or_else(|| self.view_inputs.get(&view)) {
-                    input.update(cx, |input, cx| input.focus(window, cx));
+                let field = match model {
+                    Some(model) => {
+                        let field = self.prepare_view_input(&view, model, window, cx);
+                        Some(field.focus_handle(cx))
+                    }
+                    None => (self.view_inputs.get(&view)).map(|input| input.focus_handle(cx)),
+                };
+                if let Some(field) = field {
+                    field.focus(window, cx);
                 }
             }
-            // A context menu that is not drawn yet looks like lost focus.
+            Some(FocusTarget::ViewTree(view)) => {
+                (self.tree_focus(&format!("view.{view}"), cx)).focus(window, cx);
+            }
+            // A context menu or a dialog that is not drawn yet looks like lost
+            // focus.
             None if self.path_prompt.is_none()
                 && self.context_menu.is_none()
+                && !self.dialog_open
                 && self.focus_requested_frame != Some(self.frame.borrow().frame) =>
             {
                 self.focus_requested_frame = None;
@@ -864,86 +899,6 @@ impl Workbench {
             self.show_dialog_view(view.clone(), window, cx);
         }
         cx.notify();
-    }
-
-    fn prepare_submitted_input(
-        &mut self,
-        view: &ViewId,
-        model: &InputModel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        let field = self
-            .submitted_inputs
-            .entry(view.clone())
-            .or_insert_with(|| {
-                let state = cx.new(|cx| {
-                    let mut input =
-                        InputState::new(window, cx).placeholder(model.placeholder.clone());
-                    input.set_value(model.initial_text.clone(), window, cx);
-                    input
-                });
-                let id = view.clone();
-                let subscription = cx.subscribe_in(
-                    &state,
-                    window,
-                    move |this, input, event: &InputEvent, window, cx| {
-                        let target = ViewTarget::View(id.clone());
-                        if matches!(event, InputEvent::Change)
-                            && this
-                                .submitted_inputs
-                                .get(&id)
-                                .is_some_and(|field| !field.model.actions.is_empty())
-                        {
-                            this.view_event(
-                                &target,
-                                ViewEvent::InputEdited(input.read(cx).value().to_string()),
-                                window,
-                                cx,
-                            );
-                        }
-                        if matches!(
-                            event,
-                            InputEvent::PressEnter {
-                                secondary: false,
-                                ..
-                            }
-                        ) {
-                            let clear = this
-                                .submitted_inputs
-                                .get(&id)
-                                .is_some_and(|field| field.model.clear_on_submit);
-                            let text = input.read(cx).value().to_string();
-                            let accepted = this.view_event(
-                                &ViewTarget::View(id.clone()),
-                                ViewEvent::InputSubmitted(text),
-                                window,
-                                cx,
-                            );
-                            if accepted && clear {
-                                input.update(cx, |input, cx| input.set_value("", window, cx));
-                            }
-                        }
-                    },
-                );
-                ViewInput {
-                    state,
-                    model: model.clone(),
-                    _subscription: subscription,
-                }
-            });
-        if field.model != *model {
-            field.state.update(cx, |input, cx| {
-                if field.model.revision != model.revision {
-                    input.set_value(model.initial_text.clone(), window, cx);
-                }
-                if field.model.placeholder != model.placeholder {
-                    input.set_placeholder(model.placeholder.clone(), window, cx);
-                }
-            });
-            field.model = model.clone();
-        }
-        field.state.clone()
     }
 
     /// Creates the view's table filter on first focus and synchronizes it

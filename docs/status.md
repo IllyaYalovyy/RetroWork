@@ -62,19 +62,27 @@ closed may require a new measurement.
 
 ## Current behavior
 
-- Projects, Git Changes, project text search results and Find File show
-  built-in icons next to row labels. A line at the left edge marks the active
-  project even when a child row is selected. Health warnings stay in the
-  label, and Git status remains visible when a path is shortened. Changed
-  and deleted files keep their generated-source icon under configured roots.
-  Inclusion in search and Find File still follows those views' settings.
-  Unrecognized kinds use a generic icon. There is one icon for ordinary
-  files across extensions.
-- Projects labels modified, added, deleted, untracked, conflicted and ignored
-  paths. Deleted paths appear under the project root. The active project's
-  branch or detached commit appears in the status bar. View > Git Changes
-  (Ctrl+Alt+G) groups each open worktree's staged and unstaged paths.
-- View > Review Changes (Ctrl+Alt+E), the toolbar and a double-click in Changes
+- Files, in front after a project is opened, shows the folders on disk, and
+  Projects the packages, targets and modules. Names have the colour of their
+  Git state and rows end with its letter, with a mark for errors and warnings,
+  which folders show for what is in them. Deleted paths appear under the
+  project root. With several projects a line at the left edge marks the active
+  one. The icon of a file follows its extension, and generated sources have
+  their own.
+- A click on a file shows it in a tab that the next one takes over, and a
+  double-click, an edit or Enter keeps the tab. A tree with the keyboard
+  answers to the arrow keys, Enter, Space, Escape, and the keys in its context
+  menu.
+- Files can be created, renamed and moved to the trash of the desktop, their
+  path copied and their folder opened, from the context menu or by key. The
+  buttons beside the tabs of the left dock do what is needed most, such as
+  finding the file of the editor (Alt+F1) or closing all folders. Folders are
+  created and deleted but not renamed yet.
+- View > Git Changes (Ctrl+Alt+G) lists the changed files of each open worktree
+  with a check box that says what the next commit holds. It is one list; a
+  partly staged file has a dash. The active project's branch or detached commit
+  appears in the status bar.
+- View > Review Changes (Ctrl+Alt+E), the toolbar and a click in Changes
   open one review per worktree. It stacks all changed files in one scroll. The
   right side is the working file in the document's own editor, so typing,
   undo, save, highlighting, completion and navigation are those of the file.
@@ -99,13 +107,13 @@ closed may require a new measurement.
   directories omit gutter marks and show the reason.
   See the limits in [Architecture](architecture.md#git-status).
 
-- The Changes context menu stages, unstages and discards whole files. It
-  discards only what is saved and refuses files with unsaved edits. Status
-  refreshes after each operation.
-- The Changes message field creates or amends a commit from the selected
-  worktree's index with native Git identity, hooks and signing. Commit and
-  staging leave editor drafts intact and warn when staged content may differ.
-  Failures are visible in Output. Commit messages use a single-line field.
+- The check boxes, buttons and context menu of Changes stage, unstage and
+  discard whole files. Checking a file saves it first. Discard refuses files
+  with unsaved edits. The check boxes answer at once and Git follows.
+- The message field above the list takes several lines and creates or amends a
+  commit from the checked files with native Git identity, hooks and signing.
+  A commit asked for while Git still stages files waits for them, and is not
+  made when one of them fails. Failures are visible in Output.
   The [Git architecture notes](architecture.md#git-writes) describe the limits.
 - The Git menu and branch indicator target the active project's worktree.
   The branch picker filters local and remote-tracking branches. New Branch

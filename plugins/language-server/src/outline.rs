@@ -223,13 +223,9 @@ impl Active {
             let id = self.row_id(*index);
             *index += 1;
             nodes.push(TreeNode {
-                status: None,
-                kind: None,
-                id,
-                label: symbol.name.clone(),
                 children: self.nodes(symbols, depth + 1, index),
-                is_folder: false,
                 expanded: true,
+                ..TreeNode::leaf(id, &*symbol.name)
             });
         }
         nodes

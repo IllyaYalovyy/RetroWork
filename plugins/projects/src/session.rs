@@ -283,7 +283,7 @@ impl ProjectWorkspace {
             cx.shell.set_status(message);
             return Ok(());
         }
-        cx.shell.show_view(ViewId::literal(VIEW_TREE));
+        files::show_tree(cx.shell);
         self.open_directory(root, discovery::OpenMode::Reopen, None, cx)
     }
 

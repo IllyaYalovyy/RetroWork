@@ -93,9 +93,9 @@ pub(super) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), Activatio
         dialog.clone(),
     )?;
     for (order, operation) in [
-        (50, Operation::Add),
-        (51, Operation::Remove),
-        (52, Operation::Update),
+        (450, Operation::Add),
+        (451, Operation::Remove),
+        (452, Operation::Update),
     ] {
         let definition = operation.definition();
         let command = CommandId::literal(definition.id);
@@ -199,18 +199,16 @@ impl ViewProvider for Dialog {
             lines,
             InputModel {
                 revision: form.revision,
-                initial_text: String::new(),
                 placeholder: placeholder.into(),
-                clear_on_submit: false,
                 actions: actions
                     .iter()
                     .map(|&(id, label)| InputAction {
                         id,
-                        label,
+                        label: label.into(),
                         enabled: true,
                     })
                     .collect(),
-                caption: None,
+                ..InputModel::default()
             },
         )
     }

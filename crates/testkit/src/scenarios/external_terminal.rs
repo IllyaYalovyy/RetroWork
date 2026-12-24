@@ -166,7 +166,7 @@ fn launch(ui: &mut Ui<'_>, ending: &str, input: impl FnOnce(&mut Ui<'_>) -> Outc
 /// Operates the Project menu, palette, key binding and both tree contexts.
 pub fn external_terminal(ui: &mut Ui<'_>) -> Outcome {
     let root = project_node("project");
-    ui.visible(&root)?;
+    ui.visible(&file_node("."))?;
     ui.click("menu.project")?;
     ui.visible("menu.project.open-in-terminal")?;
     ui.checkpoint("terminal-project-menu")?;

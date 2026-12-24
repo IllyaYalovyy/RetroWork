@@ -83,7 +83,7 @@ impl SourceGutter {
                     Tone::Muted => 1,
                     Tone::Warning => 2,
                     Tone::Error => 3,
-                    Tone::Info => 4,
+                    Tone::Info | Tone::Success => 4,
                 })
                 .max()
             else {

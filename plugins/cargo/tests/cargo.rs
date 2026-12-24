@@ -296,7 +296,10 @@ fn cargo_platform() -> retrowork_platform::PlatformBuilder {
         .module(IsolatedCargo::default())
 }
 
+/// Opens a folder from the field of the Projects view.
 fn open_project(platform: &mut Platform, directory: &Path) {
+    platform.shell_mut().show_view(ViewId::literal(VIEW_TREE));
+    platform.flush_requests().unwrap();
     platform
         .view_event(
             &ViewTarget::View(ViewId::literal(VIEW_TREE)),
@@ -438,7 +441,7 @@ fn reopening_a_checkout_applies_its_new_shared_name_and_keeps_its_selection() {
             panic!("Projects tree is missing");
         };
         assert_eq!(tree.selected.as_deref(), Some("p1/unit:support"));
-        assert_eq!(tree.roots[0].label, "Team Dependencies (Cargo)");
+        assert_eq!(tree.roots[0].display_label(), "Team Dependencies (Cargo)");
     }
 
     // Returning to an open project needs neither a valid manifest nor valid metadata.
@@ -736,16 +739,11 @@ fn projects_and_files_share_documents_and_report_diagnostics() {
         Some(&projects)
     );
     let tree = labels(&platform, VIEW_TREE);
-    assert!(tree.iter().any(|name| name == "lib module_tree"));
-    assert!(tree.iter().any(|name| name == "example demo"));
+    assert!(tree.iter().any(|name| name == "module_tree"));
+    assert!(tree.iter().any(|name| name == "demo"));
     assert!(
         tree.iter()
             .all(|name| name != "src" && name != "Cargo.toml")
-    );
-    assert!(
-        labels(&platform, VIEW_FILES)
-            .iter()
-            .all(|name| name != "src")
     );
 
     let path = root.join("src/lib.rs");
@@ -773,7 +771,13 @@ fn projects_and_files_share_documents_and_report_diagnostics() {
     );
 
     let tree = ViewTarget::View(files.clone());
-    for (node, child) in [(".", "src"), ("src", "lib.rs"), ("target", "ignored.txt")] {
+    settle(
+        &mut platform,
+        "the project folder is open",
+        Duration::from_secs(10),
+        |platform| labels(platform, VIEW_FILES).contains(&"src".to_owned()),
+    );
+    for (node, child) in [("src", "lib.rs"), ("target", "ignored.txt")] {
         platform
             .view_event(
                 &tree,
@@ -812,7 +816,7 @@ fn projects_and_files_share_documents_and_report_diagnostics() {
         assert!(
             tree.visible()
                 .iter()
-                .any(|(_, row)| row.id == expected && row.status.as_deref() == Some("[error]")),
+                .any(|(_, row)| row.id == expected && row.state() == "[error]"),
             "{expected}"
         );
     }

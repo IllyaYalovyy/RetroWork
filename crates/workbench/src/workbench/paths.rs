@@ -2,8 +2,12 @@
 
 use super::*;
 use futures::{FutureExt as _, future::LocalBoxFuture};
-use gpui::component::{WindowExt as _, button::Button, dialog::DialogFooter};
-use retrowork_platform::{PathRequest, RenamePathRequest};
+use gpui::component::{
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogFooter,
+};
+use retrowork_platform::{NameRequest, PathRequest};
 
 /// Opens a system picker and returns its answer.
 pub(super) type Prompt<T> =
@@ -43,8 +47,8 @@ impl Workbench {
                 request.command,
                 save_path(request.directory, request.name, Some(request.document)),
             ),
-            PathRequest::Rename(request) => {
-                self.rename_path(request, window, cx);
+            PathRequest::Name(request) => {
+                self.ask_name(request, window, cx);
                 return;
             }
         };
@@ -53,37 +57,26 @@ impl Workbench {
         });
     }
 
-    /// Asks for a sibling name in a modal that owns the captured source path.
-    fn rename_path(
-        &mut self,
-        request: RenamePathRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Asks for the name of a file or folder in a small dialog. The part of
+    /// the name before its extension is selected, ready to be typed over.
+    fn ask_name(&mut self, request: NameRequest, window: &mut Window, cx: &mut Context<Self>) {
         if self.path_prompt.is_some() {
             return;
         }
-        let name = request
-            .source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let title = format!("Rename {name}");
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("New file name")
-                .default_value(name.as_ref())
+                .placeholder("Name")
+                .default_value(request.name.clone())
         });
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
         let automation = self.automation_enabled;
+        let stem = (request.name.rfind('.').filter(|&dot| dot > 0)).unwrap_or(request.name.len());
+        let kind = request.kind;
         let request = Rc::new(request);
         self.dialog_open = true;
         self.open_menu = None;
-        self.platform
-            .shell_mut()
-            .trace_mut()
-            .record("dialog.opened", "rename-file");
+        (self.platform.shell_mut().trace_mut()).record("dialog.opened", kind);
         window.open_dialog(cx, {
             let input = input.clone();
             move |dialog, window, cx| {
@@ -95,43 +88,48 @@ impl Workbench {
                         let name = input.read(cx).value().to_string();
                         let _ = owner.update(cx, |this, cx| {
                             let outcome = if agree { "confirm" } else { "cancel" };
-                            this.platform
-                                .shell_mut()
-                                .trace_mut()
-                                .record("dialog.closed", format!("rename-file.{outcome}"));
+                            (this.platform.shell_mut().trace_mut())
+                                .record("dialog.closed", format!("{kind}.{outcome}"));
                             this.close_dialog_view(window, cx);
                             if agree {
-                                let args =
-                                    serde_json::json!({"source": request.source, "name": name});
-                                this.execute(&request.command, Some(&args), window, cx);
+                                let mut args = request.args.clone();
+                                args.insert("name".into(), name.into());
+                                this.execute(&request.command, Some(&args.into()), window, cx);
                             }
                         });
                     }
                 };
                 let footer = DialogFooter::new().children(
                     [
-                        (false, "dialog.rename-file.cancel", "Cancel"),
-                        (true, "dialog.rename-file.confirm", "Rename"),
+                        (false, "cancel", "Cancel"),
+                        (true, "confirm", request.confirm),
                     ]
-                    .map(|(agree, id, label)| {
+                    .map(|(agree, name, label)| {
+                        let id = format!("dialog.{kind}.{name}");
                         let answer = answer(agree);
                         div()
                             .relative()
-                            .child(Button::new(id).label(label).on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                answer(window, cx);
-                            }))
+                            .child(
+                                Button::new(eid(id.clone()))
+                                    .label(label)
+                                    .when(agree, |button| button.primary())
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        answer(window, cx);
+                                    }),
+                            )
                             .child(Probe::new(id, Role::Button, label).element(&frame))
                     }),
                 );
                 let cancel = answer(false);
                 let confirm = answer(true);
+                let field = format!("dialog.{kind}.name");
                 dialog
-                    .title(title.clone())
-                    .child("Update module declarations and references separately.")
+                    .title(request.title.clone())
+                    .child(div().text_color(text_muted()).child(request.detail.clone()))
                     .child(
                         div().relative().child(Input::new(&input)).child(
-                            Probe::new("dialog.rename-file.name", Role::TextField, "New file name")
+                            Probe::new(field, Role::TextField, "Name")
                                 .value(value)
                                 .focused(focused)
                                 .element(&frame),
@@ -153,7 +151,10 @@ impl Workbench {
                     })
             }
         });
-        input.update(cx, |input, cx| input.focus(window, cx));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_selections(vec![(0..stem, false)], cx);
+        });
     }
 
     /// Shows a system picker unless one is already open. `start` opens it and

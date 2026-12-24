@@ -18,6 +18,7 @@ mod docks;
 mod groups;
 mod tables;
 mod toolbar;
+mod tree;
 pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_table_keys};
 pub(super) use docks::ShownDocks;
 pub(super) use groups::DocumentView;
@@ -519,6 +520,48 @@ impl Workbench {
             })
     }
 
+    /// A small button that shows `icon` and says in its tooltip what it does.
+    /// The keyboard stays where it is.
+    pub(super) fn icon_button(
+        &self,
+        id: String,
+        icon: IconName,
+        tip: impl Into<String>,
+        cx: &Context<Self>,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let tip = tip.into();
+        div()
+            .id(eid(id.clone()))
+            .relative()
+            .flex_none()
+            .size(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.))
+            .text_color(text_muted())
+            .hover(|style| style.bg(hover()).text_color(text()))
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.activated(&id);
+                    act(this, window, cx);
+                    cx.notify();
+                }
+            }))
+            .tooltip(probed_tooltip(
+                tip.clone(),
+                format!("{id}.tooltip"),
+                &self.frame,
+            ))
+            .child(Icon::new(icon).size(px(14.)))
+            .child(Probe::new(id, Role::Button, tip).element(&self.frame))
+    }
+
     /// The row of tabs named `key`. Tabs keep their width; what does not fit
     /// scrolls sideways with the mouse wheel. `selected` is the position and
     /// element id of the selected tab, which is scrolled into view when it
@@ -892,6 +935,7 @@ impl Render for Workbench {
                         window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture {
                                 let _ = this.update(cx, |this, _| {
+                                    this.tree_keeps_keyboard = false;
                                     this.platform.shell_mut().trace_mut().record(
                                         "ui.mouse_down",
                                         format!(

@@ -609,7 +609,7 @@ pub(super) fn contribute(
         "Debug",
         start,
         Some(serde_json::json!({ "selection": true })),
-        25,
+        425,
     )?;
 
     let test = CommandId::literal("rust.debug-test");

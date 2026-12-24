@@ -12,7 +12,7 @@ pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
 fn tree_selection_opens_log(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text(
         "doc.empty",
-        "No document is open. Open one from Sources, Projects or Files.",
+        "No document is open. Open one from Sources, Files or Projects.",
     )?;
     ui.expect_absent(TAB_AUTH)?;
     ui.checkpoint("start")?;

@@ -176,7 +176,7 @@ impl ProjectWorkspace {
                     session.reveal(&local, &path);
                     row = Some(format!("p{project}/{local}"));
                 }
-                Place::Closed(target) => session.open_row(target),
+                Place::Closed(target) => session.set_open(target, true),
                 Place::Unread(folder) => unread = Some((project, folder)),
                 Place::Reading => {}
             }
@@ -289,15 +289,16 @@ impl ProjectWorkspace {
 
 /// Whether a folder row is closed until the user or the active document opens it.
 pub(super) fn starts_closed(local: &str) -> bool {
-    navigation::is_file_id(local)
+    navigation::is_file_id(local) && local != navigation::DISK_ROOT
         || packages::starts_collapsed(local)
         || source_trees::is_source_tree(local)
         || local.starts_with(TARGET_PREFIX)
 }
 
 impl Session {
-    fn open_row(&mut self, local: String) {
-        if starts_closed(&local) {
+    /// Shows or hides what is below a folder row.
+    pub(super) fn set_open(&mut self, local: String, open: bool) {
+        if starts_closed(&local) == open {
             self.collapsed.insert(local);
         } else {
             self.collapsed.remove(&local);
@@ -337,7 +338,7 @@ impl Session {
         }
         for row in above {
             if row != local {
-                self.open_row(row);
+                self.set_open(row, true);
             }
         }
     }

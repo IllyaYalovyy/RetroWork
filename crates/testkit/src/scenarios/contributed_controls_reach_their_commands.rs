@@ -9,10 +9,8 @@ pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     steps: contributed_controls_reach_their_commands,
 };
 
-/// Covers the contributed controls the workflow scenarios above do not
-/// touch. The end-to-end runner fails when a control is operated by no
-/// scenario, so a new menu item, button, shortcut or panel needs a line here
-/// or in a workflow scenario, with an assertion on what it visibly does.
+/// Operates contributed controls that no workflow scenario touches, each with
+/// an assertion on what it visibly does.
 fn contributed_controls_reach_their_commands(ui: &mut Ui<'_>) -> Outcome {
     ui.click("dock.left.tab.logs.sources")?;
     ui.expect_selected("dock.left.tab.logs.sources", true)?;

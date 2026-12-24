@@ -449,6 +449,12 @@ has dedicated package, target, module and generated-source glyphs beyond
 the default component bundle. Registering the full kit catalog also
 supplies the controls' existing icons through the same asset source.
 
+The trees use the kit's `Checkbox`, with its state for a part, and the kit's
+scrollbar. The message field of Changes is its `Textarea`, which grows with
+the text. The kit's own `Tree` stays unused: its rows cannot hold a check box,
+buttons or several lines, and it keeps the open folders and the selection to
+itself, which the providers and the session decide here.
+
 **Accepted risks.**
 
 - The GPUI snapshots are published by one person's crates.io account and
@@ -1587,3 +1593,14 @@ modules and a local dependency to exercise a cross-crate completion.
   covered view that has no editor. The component's call that moves the caret
   also takes the keyboard, so an editor outside the focused group only has
   its selection set.
+
+## Moving files to the trash
+
+**Decision.** Delete in the project trees runs `gio trash -- <path>`, the
+program of GLib that desktops on Linux already ship.
+
+**Why.** It follows the trash of the desktop, so the file manager can bring a
+file back, and it handles other drives and mounted folders. The `trash` crate
+does the same in process, but crates.io marks it as no longer maintained, and
+the bindings of GIO would add GLib to the build for one call. A desktop
+without `gio` gets an error that says so, and the file stays.

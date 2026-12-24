@@ -120,6 +120,7 @@ fn close_configurations(ui: &mut Ui<'_>) -> Outcome {
 }
 
 fn cargo_configuration_and_test_results(ui: &mut Ui<'_>) -> Outcome {
+    ui.click(PROJECTS_TAB)?;
     ui.press("ctrl-o")?;
     type_project(ui, "workspace", "app")?;
     configure_cargo_and_inspect_tests(ui)

@@ -1,4 +1,4 @@
-//! Routes Git writes from the Changes tree, the review and the commit field.
+//! The commands of a changed file, the commit field and the work of Git.
 
 use std::cell::Cell;
 
@@ -8,7 +8,7 @@ use retrowork_platform::{
     task::{self, TaskEvent, TaskHandle},
 };
 
-use super::*;
+use super::{changes::Change, *};
 use crate::git::mutation::{self, STALE, WriteTask};
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -22,6 +22,15 @@ pub(super) struct Actions {
     input_root: RefCell<Option<PathBuf>>,
     input_revision: Cell<u64>,
     drafts: RefCell<BTreeMap<PathBuf, String>>,
+    /// A commit that waits until the index has what the checkboxes show.
+    next_commit: RefCell<Option<Commit>>,
+}
+
+/// A commit the user asked for.
+struct Commit {
+    root: PathBuf,
+    amend: bool,
+    message: String,
 }
 
 impl Actions {
@@ -42,11 +51,12 @@ enum Action {
 }
 
 impl Action {
-    const ALL: [(Self, &'static str, &'static str); 4] = [
-        (Self::Open, "open-file", "Open File"),
-        (Self::Stage, "stage-file", "Stage File"),
-        (Self::Unstage, "unstage-file", "Unstage File"),
-        (Self::Discard, "discard-file", "Discard Changes"),
+    /// Each with its command, title and place in the context menu.
+    const ALL: [(Self, &'static str, &'static str, i32); 4] = [
+        (Self::Open, "open-file", "Open File", 0),
+        (Self::Stage, "stage-file", "Stage File", 100),
+        (Self::Unstage, "unstage-file", "Unstage File", 101),
+        (Self::Discard, "discard-file", "Discard Changes", 200),
     ];
 }
 
@@ -55,16 +65,13 @@ impl Git {
         self: &Rc<Self>,
         cx: &mut ActivationContext<'_>,
     ) -> Result<(), ActivationError> {
-        for (order, (action, name, label)) in Action::ALL.into_iter().enumerate() {
+        for (action, name, label, order) in Action::ALL {
             let id = CommandId::new(&format!("git.{name}")).expect("valid Git command ID");
             let git = self.clone();
             let available = self.clone();
             let command = CommandDefinition::new(id.clone(), label, move |cx| git.act(action, cx))
                 .available_when(move |_, _, _| {
-                    available
-                        .action_target(action)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
+                    (available.selected_change(action).map(drop)).map_err(|error| error.to_string())
                 });
             cx.register_command(command.hide_when_unavailable())?;
             cx.context_menu_item(
@@ -73,19 +80,19 @@ impl Git {
                 label,
                 id,
                 None,
-                170 + order as i32,
+                order,
             )?;
         }
         Ok(())
     }
 
-    pub(super) fn commit_input(&self, shell: &Shell) -> Option<InputModel> {
+    /// The field for the message of the next commit, which holds the files
+    /// with a pressed checkbox.
+    pub(super) fn commit_input(&self) -> Option<InputModel> {
         let root = self.commit_root()?;
-        let dirty = dirty_paths(
-            shell,
-            &root,
-            self.repositories.borrow().linked_files(&root).as_deref(),
-        );
+        let staged = self.count_staged(&root);
+        // A commit can follow the checkboxes at once: it waits for them.
+        let idle = !self.actions.busy.get() || self.wishes.borrow().unwritten();
         let mut input_root = self.actions.input_root.borrow_mut();
         if input_root.as_ref() != Some(&root) {
             *input_root = Some(root.clone());
@@ -102,27 +109,28 @@ impl Git {
                 .cloned()
                 .unwrap_or_default(),
             revision: self.actions.input_revision.get(),
-            caption: Some(format!(
-                "Commit to {}{}",
-                root.file_name()
-                    .unwrap_or(root.as_os_str())
-                    .to_string_lossy(),
-                if dirty.is_empty() {
-                    ""
-                } else {
-                    " · Unsaved text excluded"
-                }
-            )),
-            placeholder: "Commit message".into(),
-            clear_on_submit: false,
-            actions: [("commit", "Commit"), ("amend", "Amend")]
-                .into_iter()
-                .map(|(id, label)| InputAction {
-                    id,
-                    label,
-                    enabled: !self.actions.busy.get(),
-                })
-                .collect(),
+            // With one worktree there is no doubt about where a commit goes.
+            caption: (self.repositories.borrow().worktrees.len() > 1)
+                .then(|| format!("Commit to {}", changes::folder_name(&root))),
+            placeholder: "Message (Ctrl+Enter commits)".into(),
+            multi_line: true,
+            actions: vec![
+                InputAction {
+                    id: "commit",
+                    label: match staged {
+                        0 => "Commit".into(),
+                        1 => "Commit 1 File".into(),
+                        count => format!("Commit {count} Files"),
+                    },
+                    enabled: idle && staged > 0,
+                },
+                InputAction {
+                    id: "amend",
+                    label: "Amend".into(),
+                    enabled: idle,
+                },
+            ],
+            ..InputModel::default()
         })
     }
 
@@ -159,28 +167,12 @@ impl Git {
     pub(super) fn commit_root(&self) -> Option<PathBuf> {
         let repos = self.repositories.borrow();
         let selected = self.selection.borrow();
-        if let Some(row) = selected.selected.as_deref() {
-            if let Some(target) = repos.change_target(row) {
-                return Some(target.root);
-            }
-            let key = row
-                .strip_prefix("repo:")
-                .or_else(|| row.strip_prefix("Staged:"))
-                .or_else(|| row.strip_prefix("Unstaged:"));
-            if let Some(root) = key.and_then(navigation::file_id_path)
-                && repos
-                    .worktrees
-                    .get(root.as_ref())
-                    .is_some_and(Result::is_ok)
-            {
-                return Some(root.into_owned());
-            }
-            // A completed operation can remove the selected file row.
-            if let Some(root) = change_root(row)
-                && repos.worktrees.get(&root).is_some_and(Result::is_ok)
-            {
-                return Some(root);
-            }
+        // The selected file may have been in the commit that was just made.
+        let row = selected.selected.as_deref().and_then(changes::row_place);
+        if let Some((root, _)) = row
+            && repos.worktrees.get(&root).is_some_and(Result::is_ok)
+        {
+            return Some(root);
         }
         let project = self.workspace.project()?;
         repos
@@ -194,7 +186,10 @@ impl Git {
         message: &str,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        self.idle()?;
+        let waits = self.wishes.borrow().unwritten();
+        if !waits {
+            self.idle()?;
+        }
         let root = self
             .commit_root()
             .ok_or_else(|| CommandError::failed("Select a Git worktree"))?;
@@ -209,9 +204,51 @@ impl Git {
                 "Wait for the commit field to show the selected worktree",
             ));
         }
+        if !amend && self.count_staged(&root) == 0 {
+            return Err(CommandError::failed(
+                "Check the files to commit in Changes first",
+            ));
+        }
+        self.edit_commit_message(message.to_owned());
+        let commit = Commit {
+            root,
+            amend,
+            message: message.to_owned(),
+        };
+        if waits {
+            *self.actions.next_commit.borrow_mut() = Some(commit);
+            return Ok(());
+        }
+        self.start_commit(commit, cx)
+    }
+
+    /// Makes the commit that waited for the checkboxes once Git is idle.
+    pub(super) fn commit_next(&self, cx: &mut CommandContext<'_>) {
+        if self.actions.busy.get() || self.wishes.borrow().unwritten() {
+            return;
+        }
+        let commit = self.actions.next_commit.borrow_mut().take();
+        if let Some(Err(error)) = commit.map(|commit| self.start_commit(commit, cx)) {
+            cx.shell.set_status(error.to_string());
+        }
+    }
+
+    /// A commit without the files the user checked is not what was asked for.
+    pub(super) fn forget_next_commit(&self) {
+        self.actions.next_commit.borrow_mut().take();
+    }
+
+    fn start_commit(
+        &self,
+        commit: Commit,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let Commit {
+            root,
+            amend,
+            message,
+        } = commit;
         let input = mutation::input_file(message.as_bytes()).map_err(CommandError::failed)?;
-        let message = message.to_owned();
-        self.edit_commit_message(message.clone());
         let mut spec =
             mutation::git(&root).args(["commit", "--file", &input.path().to_string_lossy()]);
         if amend {
@@ -282,50 +319,77 @@ impl Git {
         }
     }
 
-    fn action_target(&self, action: Action) -> Result<Target, CommandError> {
+    /// The change of the highlighted row, if `action` can be done with it.
+    fn selected_change(&self, action: Action) -> Result<Change, CommandError> {
         let selection = self.selection.borrow();
-        let target = (selection.follow)
+        let change = (selection.follow)
             .highlighted(selection.selected.as_deref())
-            .and_then(|row| self.repositories.borrow().change_target(row))
+            .and_then(|row| self.repositories.borrow().change(row))
             .ok_or_else(|| CommandError::failed("Select a change first"))?;
-        if action == Action::Open {
-            return Ok(target);
+        match (action, self.shown_state(&change)) {
+            (Action::Stage, Staged::Yes) => Err(CommandError::failed("The file is staged already")),
+            (Action::Unstage, Staged::No) => Err(CommandError::failed("The file is not staged")),
+            _ => Ok(change),
         }
-        self.idle()?;
-        if target.staged != (action == Action::Unstage) {
-            return Err(CommandError::failed(if target.staged {
-                "Select an unstaged change"
-            } else {
-                "Select a staged change"
-            }));
-        }
-        Ok(target)
     }
 
     fn act(&self, action: Action, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let target = self.action_target(action)?;
+        let change = self.selected_change(action)?;
         match action {
             Action::Open => {
-                return if open_working_file(cx.shell, &target.root.join(&target.path))? {
+                if open_working_file(cx.shell, &change.file())? {
                     Ok(())
                 } else {
                     Err(CommandError::failed("The file is gone from disk"))
-                };
+                }
             }
-            Action::Discard => return self.prepare_discard(target, false, cx),
-            Action::Stage | Action::Unstage => {}
+            Action::Stage | Action::Unstage => {
+                self.ask_staged(vec![change], action == Action::Stage, cx)
+            }
+            Action::Discard => {
+                let kind = change.status.change().expect("changed file");
+                let staged = change.status.staged.is_some();
+                let target = Target {
+                    root: change.root,
+                    path: change.path,
+                    staged: false,
+                    kind,
+                    renamed_from: None,
+                };
+                self.discard(target, staged, cx)
+            }
         }
+    }
+
+    /// Undoes every change of `target` on disk: back to what is in the index,
+    /// or with `staged` back to the last commit in the index as well.
+    /// Anything that loses work for good asks first.
+    pub(super) fn discard(
+        &self,
+        mut target: Target,
+        staged: bool,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        match target.kind {
+            Kind::Added => target.kind = Kind::Untracked,
+            Kind::Deleted => return self.bring_back(target, staged),
+            _ => {}
+        }
+        self.prepare_discard(target, staged, cx)
+    }
+
+    /// Writes a deleted file as it was.
+    fn bring_back(&self, target: Target, staged: bool) -> Result<(), CommandError> {
+        let task = self.actions.write_task.clone();
         let root = target.root.clone();
         let identities = self.repositories.borrow().linked_files(&root);
-        let task = self.actions.write_task.clone();
         self.work(
             move || {
-                mutation::file(&task, &target)?;
-                Ok(if target.staged {
-                    "Unstaged file"
-                } else {
-                    "Staged file"
-                })
+                if staged {
+                    mutation::files(&task, &target.root, &target.paths(), false)?;
+                }
+                mutation::restore(&target)?;
+                Ok("Restored the file")
             },
             move |git, result, cx| git.finish(&root, identities.as_deref(), result, cx),
         )
@@ -379,7 +443,7 @@ impl Git {
             )
         } else {
             format!(
-                "Discard all unstaged changes in {}? The working file will match the index.",
+                "Discard the changes in {}? This cannot be undone.",
                 path.display()
             )
         };
@@ -415,11 +479,7 @@ impl Git {
                             return Err(STALE.into());
                         }
                         if staged {
-                            let staged = Target {
-                                staged: true,
-                                ..target.clone()
-                            };
-                            mutation::file(&task, &staged)?;
+                            mutation::files(&task, &target.root, &target.paths(), false)?;
                         }
                         mutation::undo(&target, &patch)?;
                         Ok("Discarded file changes")
@@ -466,6 +526,9 @@ impl Git {
         cx: &mut CommandContext<'_>,
     ) {
         self.actions.busy.set(false);
+        if result.is_ok() {
+            self.end_review_of_file(root, cx.shell);
+        }
         let dirty = dirty_paths(cx.shell, root, identities);
         let message = match result {
             Ok(label) if dirty.is_empty() => label.to_owned(),
@@ -521,13 +584,6 @@ impl ModuleResource for Git {
             .into(),
         )
     }
-}
-
-fn change_root(row: &str) -> Option<PathBuf> {
-    let (_, encoded) = row.split_once(':')?;
-    let (length, paths) = encoded.split_once(':')?;
-    let (root, _) = paths.split_at_checked(length.parse().ok()?)?;
-    Some(navigation::file_id_path(root)?.into_owned())
 }
 
 pub(super) fn dirty_paths(
@@ -586,8 +642,8 @@ fn discard_guard(
     shell: &Shell,
     target: &Target,
 ) -> Result<(PathBuf, Option<FileIdentity>), CommandError> {
-    mutation::reject_directory(target).map_err(CommandError::failed)?;
-    let path = target.root.join(&target.path);
+    let path = target.file();
+    mutation::reject_directory(&path).map_err(CommandError::failed)?;
     let identity = FileIdentity::at(&path);
     if sessions_for_file(shell, &path, identity).any(|session| {
         let status = session.status();

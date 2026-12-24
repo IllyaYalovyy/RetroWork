@@ -33,6 +33,17 @@ pub(super) struct Target {
 }
 
 impl Target {
+    pub(super) fn file(&self) -> PathBuf {
+        self.root.join(&self.path)
+    }
+
+    /// The index entries it is about, two for a rename.
+    pub(super) fn paths(&self) -> Vec<PathBuf> {
+        (std::iter::once(&self.path).chain(&self.renamed_from))
+            .cloned()
+            .collect()
+    }
+
     fn utf8_path(&self) -> Result<&str, String> {
         (self.path.to_str()).ok_or_else(|| "The path of this file is not UTF-8".into())
     }
@@ -178,22 +189,34 @@ impl WriteTask {
     }
 }
 
-/// Runs Git with an exact, NUL-delimited path list, including non-UTF-8 paths.
+/// Stages the file of `target`, or takes it out of the index if it is staged.
 pub(super) fn file(task: &WriteTask, target: &Target) -> Result<(), String> {
-    if !target.staged {
-        reject_directory(target)?;
+    files(task, &target.root, &target.paths(), !target.staged)
+}
+
+/// Makes the index entries of `paths`, which are relative to `root`, as the
+/// files on disk if `stage` says so, and else as in the last commit. Git gets
+/// an exact, NUL-delimited path list, including paths that are not UTF-8.
+pub(super) fn files(
+    task: &WriteTask,
+    root: &Path,
+    paths: &[PathBuf],
+    stage: bool,
+) -> Result<(), String> {
+    let mut list = Vec::new();
+    for path in paths {
+        if stage {
+            reject_directory(&root.join(path))?;
+        }
+        list.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        list.push(0);
     }
-    let mut paths = Vec::new();
-    for path in std::iter::once(&target.path).chain(&target.renamed_from) {
-        paths.extend_from_slice(path.as_os_str().as_encoded_bytes());
-        paths.push(0);
-    }
-    let input = input_file(&paths)?;
-    index_edit::edit(task, target, |base| {
-        let args = if target.staged {
-            ["reset", "--quiet"]
-        } else {
+    let input = input_file(&list)?;
+    index_edit::edit(task, root, paths, |base| {
+        let args = if stage {
             ["add", "--all"]
+        } else {
+            ["reset", "--quiet"]
         };
         task.write(base.clone().args(args).args([
             "--pathspec-file-nul",
@@ -232,11 +255,11 @@ pub(super) fn stage_text(
     expected: Option<&str>,
     text: &str,
 ) -> Result<String, String> {
-    reject_directory(target)?;
+    reject_directory(&target.file())?;
     let path = target.utf8_path()?;
     let input = input_file(text.as_bytes())?;
     let mut id = String::new();
-    index_edit::edit(task, target, |base| {
+    index_edit::edit(task, &target.root, &target.paths(), |base| {
         let current = entry(base, target)?;
         if current.as_ref().map(|(_, id)| id.as_str()) != expected {
             return Err(STALE.into());
@@ -271,13 +294,8 @@ pub(super) fn restore(target: &Target) -> Result<(), String> {
 }
 
 /// A directory pathspec could act on unrelated children if a file was replaced.
-pub(super) fn reject_directory(target: &Target) -> Result<(), String> {
-    if target
-        .root
-        .join(&target.path)
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.is_dir())
-    {
+pub(super) fn reject_directory(file: &Path) -> Result<(), String> {
+    if (file.symlink_metadata()).is_ok_and(|meta| meta.is_dir()) {
         return Err("The selected path is a directory or submodule".into());
     }
     Ok(())
@@ -291,16 +309,23 @@ pub(super) fn input_file(bytes: &[u8]) -> Result<tempfile::NamedTempFile, String
 }
 
 /// Reads the patch of one file. It carries Git's own blob IDs and file header.
-/// A file of the kind `Untracked` must not be in the index, unless `added`.
-pub(super) fn diff(target: &Target, added: bool) -> Result<Vec<u8>, String> {
+/// With `staged` it holds what is in the index already as well. A file of the
+/// kind `Untracked` must be new still: not in the index, or with `staged` not
+/// in the last commit.
+pub(super) fn diff(target: &Target, staged: bool) -> Result<Vec<u8>, String> {
     let mut base = git(&target.root);
     let path = target.utf8_path()?;
     // Literal pathspecs still match descendants. A second pathspec excludes
     // the directory so this patch can only describe the selected file.
     base.args.retain(|arg| arg != "--literal-pathspecs");
-    let tracked_spec = base
-        .clone()
-        .args(["ls-files", "--", &format!(":(top,literal){path}")]);
+    let mut known = base.clone();
+    if staged {
+        known = known.args(["diff", "--cached", "--name-only"]);
+        known = known.args(["--no-renames", "--diff-filter=A"]);
+    } else {
+        known = known.args(["ls-files"]);
+    }
+    let known = known.args(["--", &format!(":(top,literal){path}")]);
     let mut spec = base.args([
         "diff",
         "--no-color",
@@ -321,9 +346,8 @@ pub(super) fn diff(target: &Target, added: bool) -> Result<Vec<u8>, String> {
     ]);
     let untracked = !target.staged && target.kind == Kind::Untracked;
     if untracked {
-        reject_directory(target)?;
-        let tracked = query(tracked_spec)?;
-        if !added && !checked(tracked)?.is_empty() {
+        reject_directory(&target.file())?;
+        if checked(query(known)?)?.is_empty() == staged {
             return Err(STALE.into());
         }
         // --no-index accepts filesystem paths rather than Git pathspecs.
@@ -336,6 +360,8 @@ pub(super) fn diff(target: &Target, added: bool) -> Result<Vec<u8>, String> {
     } else {
         if target.staged {
             spec.args.push("--cached".into());
+        } else if staged {
+            spec.args.push("HEAD".into());
         }
         spec.args.extend([
             "--".into(),
@@ -516,7 +542,7 @@ mod tests {
         fs::write(&path, "updated\n").unwrap();
         let change = target(root, false, Kind::Modified);
         let task = WriteTask::default();
-        let error = index_edit::edit(&task, &change, |base| {
+        let error = index_edit::edit(&task, root, &["source.txt".into()], |base| {
             let mut broken = base.clone().args(["add", "source.txt"]);
             broken.env.insert(
                 "RETROWORK_INDEX_HOOK_ARGUMENTS".into(),
@@ -654,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn reverses_binary_and_untracked_changes_and_rejects_a_newly_staged_file() {
+    fn reverses_binary_and_new_files_unless_git_has_them_by_now() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let path = root.join("source.txt");
@@ -669,6 +695,8 @@ mod tests {
         file(&new).unwrap();
         assert_eq!(diff(&new, false).unwrap_err(), STALE);
         assert_eq!(diff(&new, true).unwrap(), creation);
+        fixture_git(root, &["commit", "-m", "Base"]);
+        assert_eq!(diff(&new, true).unwrap_err(), STALE);
         fs::write(&path, b"changed\0\x80").unwrap();
         let change = target(root, false, Kind::Modified);
         let patch = diff(&change, false).unwrap();

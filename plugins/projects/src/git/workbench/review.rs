@@ -1,7 +1,7 @@
 //! The review of a worktree: a document that shows its changed files, which
 //! the user edits, stages and undoes there.
 
-use std::{cell::Cell, ops::Range, rc::Weak};
+use std::{ops::Range, rc::Weak};
 
 use retrowork_editor::{DOCUMENT_SOURCE, DefaultStyle};
 use retrowork_platform::{
@@ -71,8 +71,9 @@ enum Write {
     Text(Arc<str>),
 }
 
+/// How far a write to the index is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Progress {
+pub(super) enum Progress {
     Waiting,
     Writing,
     /// Done with the write of this number.
@@ -113,6 +114,9 @@ struct State {
     /// The ids of the index entries that the staged texts are from.
     entries: BTreeMap<String, Option<String>>,
     asked: BTreeMap<String, Asked>,
+    /// The file the user was in when its changes were committed or discarded
+    /// elsewhere. It does not stay listed without changes.
+    done: Option<String>,
     reveal: Option<(u64, String)>,
     style: SourceStyle,
     model: Rc<ReviewModel>,
@@ -178,6 +182,13 @@ impl Review {
     fn file(&self, id: &str) -> Option<Arc<ReviewFile>> {
         let state = self.state.borrow();
         state.model.files.iter().find(|file| file.id == id).cloned()
+    }
+
+    /// Whether the file `id` stays listed while the user is in it, also once
+    /// it has no changes left. That keeps undo at hand.
+    fn keeps(&self, id: &str) -> bool {
+        let state = self.state.borrow();
+        state.done.as_deref() != Some(id) && state.model.files.iter().any(|file| file.id == id)
     }
 
     /// The text of the file `id` in the last commit.
@@ -252,6 +263,9 @@ impl Review {
             );
             if let Ok(snapshot) = &snapshot {
                 state.entries.clone_from(&snapshot.entries);
+                let unchanged =
+                    |id: &str| (snapshot.commit.iter()).any(|f| f.id == id && f.changes.is_empty());
+                state.done.take_if(|id| !unchanged(id));
             }
             state.snapshot = Some(snapshot);
         });
@@ -289,11 +303,10 @@ impl ViewProvider for Review {
     }
 }
 
-/// The open reviews and the number of the last write to an index.
+/// The open reviews.
 #[derive(Default)]
 pub(super) struct Reviews {
     open: RefCell<Vec<Weak<Review>>>,
-    written: Cell<u64>,
 }
 
 impl Reviews {
@@ -305,7 +318,7 @@ impl Reviews {
 }
 
 /// The ordinary document of the file at `path`, if it is open.
-fn open_document<'a>(shell: &'a Shell, path: &Path) -> Option<&'a Document> {
+pub(super) fn open_document<'a>(shell: &'a Shell, path: &Path) -> Option<&'a Document> {
     shell.documents().iter().find(|document| {
         document.kind.as_str() == DOCUMENT_SOURCE && document.backing_file() == Some(path)
     })
@@ -391,6 +404,20 @@ impl Git {
         }
     }
 
+    /// Takes note that changes of a worktree were committed, staged or
+    /// discarded from outside of its reviews, which ends the work on the file
+    /// that the user is in.
+    pub(super) fn end_review_of_file(&self, root: &Path, shell: &Shell) {
+        let file = shell.active_document().and_then(Document::backing_file);
+        let Some(file) = file.and_then(|file| file.strip_prefix(root).ok()) else {
+            return;
+        };
+        let reviews = self.reviews.list();
+        for review in reviews.iter().filter(|review| review.root == root) {
+            review.state.borrow_mut().done = Some(navigation::file_id(file));
+        }
+    }
+
     /// What the worker has to read: the worktree of each open review, and the
     /// files that stay listed although Git may call them unchanged. These are
     /// the ones with unsaved edits and the one that the user works in.
@@ -414,14 +441,13 @@ impl Git {
                 }
                 let keep = (cx.shell.documents().iter())
                     .filter(|document| document.kind.as_str() == DOCUMENT_SOURCE)
-                    .filter(|document| {
-                        front == Some(document.id)
-                            || (document.provider.session())
-                                .is_some_and(|session| session.status().dirty)
-                    })
                     .filter_map(|document| {
                         let path = document.backing_file()?.strip_prefix(&review.root).ok()?;
-                        Some(path.to_owned())
+                        let unsaved = (document.provider.session())
+                            .is_some_and(|session| session.status().dirty);
+                        let used = front == Some(document.id);
+                        (unsaved || used && review.keeps(&navigation::file_id(path)))
+                            .then(|| path.to_owned())
                     })
                     .collect();
                 (review.root.clone(), keep)
@@ -436,7 +462,7 @@ impl Git {
         written: u64,
         snapshots: Vec<(PathBuf, Result<Snapshot, String>)>,
     ) {
-        if written < self.reviews.written.get() {
+        if written < self.written.get() {
             return;
         }
         let reviews = self.reviews.list();
@@ -490,7 +516,7 @@ impl Git {
                 self.unstage(review, &*listed(file)?, lines.as_ref(), cx);
                 Ok(())
             }
-            ReviewEvent::Discard(file) => self.discard(review, &*listed(file)?, cx),
+            ReviewEvent::Discard(file) => self.discard_file(review, &*listed(file)?, cx),
             ReviewEvent::OpenTab(file) => {
                 let file = listed(file)?;
                 if open_working_file(cx.shell, &file.file)? {
@@ -575,8 +601,9 @@ impl Git {
         self.write_next(cx);
     }
 
-    /// Starts the next write that a review waits for, unless Git is busy. The
-    /// end of every Git action comes back here.
+    /// Starts the next write to an index that a review or a checkbox in
+    /// Changes asked for, unless Git is busy. The end of every Git action
+    /// comes back here. A commit that waits for the writes is made after them.
     pub(super) fn write_next(&self, cx: &mut CommandContext<'_>) {
         if self.actions.busy.get() {
             return;
@@ -584,6 +611,8 @@ impl Git {
         let next = (self.reviews.list().into_iter())
             .find_map(|review| Some((review.next_write()?, review)));
         let Some(((id, write, expected), review)) = next else {
+            self.write_wishes(cx);
+            self.commit_next(cx);
             return;
         };
         let target = review
@@ -621,9 +650,7 @@ impl Git {
         result: Result<Option<String>, String>,
         cx: &mut CommandContext<'_>,
     ) {
-        let number = self.reviews.written.get() + 1;
-        self.reviews.written.set(number);
-        self.request.lock().expect("Git request").written = number;
+        let number = self.count_write();
         if let Err(error) = &result {
             cx.shell.output().append(error, Tone::Error);
             cx.shell.set_status(error);
@@ -638,7 +665,7 @@ impl Git {
 
     /// Undoes every change of a file. In a text this is one edit that the
     /// editor can undo again. Anything that loses work asks first.
-    fn discard(
+    fn discard_file(
         &self,
         review: &Review,
         file: &ReviewFile,
@@ -647,65 +674,41 @@ impl Git {
         let from_commit = review.state.borrow().base == Base::Commit;
         let staged = from_commit && file.in_index != Staged::No;
         let mut target = target(review, file, false)?;
-        match file.change {
-            FileChange::Conflicted | FileChange::Renamed => Err(CommandError::failed(
-                "Undo the changes one by one, or this conflict or rename with Git outside the IDE",
-            )),
-            FileChange::Added => {
-                target.kind = Kind::Untracked;
-                self.prepare_discard(target, staged, cx)
-            }
-            FileChange::Deleted => {
-                self.idle()?;
-                let task = self.actions.write_task.clone();
-                let root = review.root.clone();
-                let identities = self.repositories.borrow().linked_files(&root);
-                self.work(
-                    move || {
-                        if staged {
-                            let staged = Target {
-                                staged: true,
-                                ..target.clone()
-                            };
-                            mutation::file(&task, &staged)?;
-                        }
-                        mutation::restore(&target)?;
-                        Ok("Restored the file")
-                    },
-                    move |git, result, cx| git.finish(&root, identities.as_deref(), result, cx),
-                )
-            }
-            FileChange::Modified => {
-                let document = open_document(cx.shell, &file.file);
-                let session = document.and_then(|document| document.provider.session());
-                let (Some(session), Some(base)) = (session, &file.base) else {
-                    return self.prepare_discard(target, false, cx);
-                };
-                if let Some(reason) =
-                    (cx.shell).file_reservation_reason(&session.path(), session.file_identity())
-                {
-                    return Err(CommandError::failed(reason));
-                }
-                session
-                    .replace(session.revision(), ropey::Rope::from_str(base), None)
-                    .map_err(CommandError::failed)?;
-                save_exactly(&file.file, cx)?;
-                if staged {
-                    self.unstage(review, file, None, cx);
-                }
-                cx.shell.set_status(format!(
-                    "Discarded the changes in {}. Undo in its editor brings them back.",
-                    file.path
-                ));
-                Ok(())
-            }
+        target.kind = match file.change {
+            FileChange::Added => Kind::Added,
+            FileChange::Deleted => Kind::Deleted,
+            FileChange::Modified => Kind::Modified,
+            FileChange::Conflicted => Kind::Conflicted,
+            FileChange::Renamed => Kind::Renamed,
+        };
+        let document = open_document(cx.shell, &file.file);
+        let session = document.and_then(|document| document.provider.session());
+        let (Kind::Modified, Some(session), Some(base)) = (target.kind, session, &file.base) else {
+            return self.discard(target, staged, cx);
+        };
+        if let Some(reason) =
+            (cx.shell).file_reservation_reason(&session.path(), session.file_identity())
+        {
+            return Err(CommandError::failed(reason));
         }
+        session
+            .replace(session.revision(), ropey::Rope::from_str(base), None)
+            .map_err(CommandError::failed)?;
+        save_exactly(&file.file, cx)?;
+        if staged {
+            self.unstage(review, file, None, cx);
+        }
+        cx.shell.set_status(format!(
+            "Discarded the changes in {}. Undo in its editor brings them back.",
+            file.path
+        ));
+        Ok(())
     }
 }
 
 /// Starts to save unsaved edits of the file at `path` without formatting them.
 /// Returns whether there are any.
-fn save_exactly(path: &Path, cx: &mut CommandContext<'_>) -> Result<bool, CommandError> {
+pub(super) fn save_exactly(path: &Path, cx: &mut CommandContext<'_>) -> Result<bool, CommandError> {
     let Some(document) = open_document(cx.shell, path) else {
         return Ok(false);
     };

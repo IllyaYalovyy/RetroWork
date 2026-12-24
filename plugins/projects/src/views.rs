@@ -85,15 +85,7 @@ impl TreeDiagnostics {
 }
 
 pub(super) fn badge(row: &mut TreeNode, severity: Option<Severity>) {
-    if let Some(severity) = severity {
-        let badge = format!("[{}]", severity.label());
-        if let Some(status) = &mut row.status {
-            status.push(' ');
-            status.push_str(&badge);
-        } else {
-            row.status = Some(badge);
-        }
-    }
+    row.severity = row.severity.into_iter().chain(severity).min();
 }
 
 fn qualify(node: &mut TreeNode, session: &Session) {
@@ -104,6 +96,8 @@ fn qualify(node: &mut TreeNode, session: &Session) {
         } else {
             !session.collapsed.contains(&node.id) && node.expanded
         };
+    node.previews =
+        !node.is_folder && (navigation::is_file_id(&node.id) || node.id.starts_with(git::DELETED));
     for child in &mut node.children {
         qualify(child, session);
     }
@@ -146,14 +140,14 @@ impl ViewProvider for TreeView {
                                     .is_some_and(|open| open.project.root == failure.directory)
                             })
                     })
-                    .map(|failure| TreeNode {
-                        status: None,
-                        kind: Some(RowKind::Project { active: false }),
-                        id: format!("discovery-{}", failure.generation),
-                        label: format!("⚠ {} (discovery failed)", failure.name()),
-                        is_folder: false,
-                        expanded: false,
-                        children: vec![],
+                    .map(|failure| {
+                        let id = format!("discovery-{}", failure.generation);
+                        TreeNode {
+                            detail: Some("discovery failed".into()),
+                            severity: Some(Severity::Error),
+                            ..TreeNode::leaf(id, failure.name())
+                        }
+                        .of_kind(RowKind::Project { active: false })
                     }),
             );
         }
@@ -233,35 +227,27 @@ impl TreeView {
                             },
                         )
                     });
-                children.push(TreeNode {
-                    status: None,
-                    kind: Some(RowKind::Folder),
-                    id: "targets".into(),
-                    label: if session.dependency_page.is_some() {
-                        "Dependencies"
-                    } else if project.workspace.is_some() {
-                        "Workspace Packages"
-                    } else {
-                        "Build Targets"
-                    }
-                    .into(),
-                    is_folder: true,
-                    expanded: true,
-                    children: units,
-                });
+                children.push(
+                    TreeNode::folder(
+                        "targets",
+                        if session.dependency_page.is_some() {
+                            "Dependencies"
+                        } else if project.workspace.is_some() {
+                            "Workspace Packages"
+                        } else {
+                            "Build Targets"
+                        },
+                        true,
+                        units,
+                    )
+                    .of_kind(RowKind::Folder),
+                );
             }
+            let kind = provider.as_ref().map_or("Files", |p| p.name());
             let mut root = TreeNode {
-                status: None,
-                kind: None,
-                id: PROJECT_NODE.into(),
-                label: format!(
-                    "{} ({})",
-                    project.name,
-                    provider.as_ref().map_or("Files", |p| p.name())
-                ),
-                is_folder: true,
-                expanded: true,
-                children,
+                detail: Some(kind.into()),
+                title: Some(format!("{} ({kind})", project.name)),
+                ..TreeNode::folder(PROJECT_NODE, &*project.name, true, children)
             };
             badge(&mut root, diagnostics.at(&project.root, true));
             if session.refresh.error.is_some()
@@ -272,7 +258,8 @@ impl TreeView {
                     .iter()
                     .any(|failure| failure.directory == project.root)
             {
-                root.label.insert_str(0, "⚠ ");
+                badge(&mut root, Some(Severity::Warning));
+                root.detail = Some(format!("{kind} · see Project Health"));
             }
             root
         };
@@ -331,12 +318,19 @@ impl TreeView {
                     self.workspace.pick(&node)
                 }
             }
-            ViewEvent::TreeActivate(node) => {
-                if let Some(project) = git::deleted_project(&node) {
+            ViewEvent::TreePreview(node) if git::deleted_project(&node).is_none() => {
+                self.workspace.pick(&node)?;
+                if let Ok((file, root)) = self.workspace.selected_source() {
+                    cx.shell.use_dependency_workspace(&file, &root);
+                    retrowork_editor::preview_source_file(cx.shell, &file);
+                }
+                Ok(())
+            }
+            ViewEvent::TreeActivate(node) | ViewEvent::TreePreview(node) => {
+                if let Some((project, path)) = git::deleted_file(&node) {
                     self.workspace.pick(&format!("{project}/{PROJECT_NODE}"))?;
-                    return Err(CommandError::failed(
-                        "This deleted file has no working copy to open",
-                    ));
+                    let project = self.workspace.project().expect("selected project");
+                    return self.git.review_file(&project.root.join(path), cx.shell);
                 }
                 self.workspace.pick(&node)?;
                 let (_, local) = node.split_once('/').expect("selected tree item");
@@ -368,7 +362,8 @@ impl TreeView {
             | ViewEvent::RowActivate(_)
             | ViewEvent::FilterChanged(_)
             | ViewEvent::InputEdited(_)
-            | ViewEvent::InputAction { .. } => Ok(()),
+            | ViewEvent::InputAction { .. }
+            | ViewEvent::TreeCheck(_) => Ok(()),
         }
     }
 }

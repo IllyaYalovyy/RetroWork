@@ -123,7 +123,7 @@ of 10,000 committed entries, including directories. A scan stops at 10,000
 changed or ignored paths, a 32 MiB dirty-file comparison, or a cooperative
 three-second deadline. When a limit is reached, the status bar
 reports it and the repository keeps its branch label. Changes shows up to 500
-rows per group. The Projects root shows up to 500 deleted paths. Gutter
+files of a worktree. The Projects root shows up to 500 deleted paths. Gutter
 comparison accepts UTF-8 text and index blobs up to 1 MiB and shares the
 editor's 256-mark budget. Materialized files under collapsed sparse index
 directories report unavailable gutter comparisons.
@@ -132,7 +132,7 @@ Each Projects tree uses its project's worktree snapshot, including when a
 parent and nested repository both track a path. Changes identifies rows by
 worktree. At dispatch the editor must still resolve a regular working file
 to the path checked when the request was queued. Symbolic links show a reason
-when activated. Ignored files are omitted from Changes. Submodule commit
+when opened. Ignored files are omitted from Changes. Submodule commit
 changes appear in the parent repository without scanning the submodule's dirty
 files. Gix pairs staged renames by object identity or by at least 50% content
 similarity. Similarity checks are limited to 256 candidate pairs and blobs of
@@ -173,8 +173,10 @@ rows above the caret keep their place.
 The Git worker reads the review with the status of the worktree and reads a
 file again only when it changed on disk or in the index. Texts are read as Git
 would check them out, with line endings and built-in attributes applied and
-without external filters. A file remains in the review while the user is in it
-or it has unsaved edits, even after its last change is gone.
+without external filters. A file with unsaved edits remains in the review, and
+so does the one that the user is in after its last change was undone there,
+which keeps undo at hand. A commit or a discard from the Changes list ends
+that, and the review goes on to the next file.
 
 A text is limited to 1 MiB and 20,000 lines, and a review to 500 files and
 64 MiB. Files beyond the limits, binary and non-UTF-8 files, links, submodules
@@ -187,14 +189,19 @@ conflict as solved.
 The Projects plugin sends explicit Git actions through the platform task
 runner. Whole-file stage and unstage use native add and reset with literal
 paths. The selected worktree controls which index these actions and the
-commit field address. File staging reads disk. Commit and Amend run native
+commit field address. File staging reads disk, after the file was saved
+exactly as its editor has it. A check box in Changes shows what the user asked
+for at once. The files that wait are written together, one worktree at a time,
+and the box turns back when Git refuses. A commit asked for meanwhile starts
+when they are written; it is dropped when one of them could not be saved or
+staged, because it would not hold what was checked. Commit and Amend run native
 Git with a message file and no paths, so Git selects the index snapshot and
 uses the user's identity, hooks and signing configuration. Hook and signing
 diagnostics stream to Output. A failed attempt keeps the message for retry.
 Git may refresh index metadata on failure while preserving staged entries.
 Post-commit hook behavior follows Git, which runs it after updating HEAD.
-The message field is single-line. Interactive signers need their own prompt
-or agent because Git runs without terminal input.
+Interactive signers need their own prompt or agent because Git runs without
+terminal input.
 
 The review stages text, not patches. For a change it takes the staged text of
 the file, puts the chosen lines of the working file into it, or the lines of
@@ -221,10 +228,12 @@ changed file there replaces its text with the base as one edit, saves it and
 unstages it, so the editor can undo it. A deleted file is written again from
 the index or the last commit, and a new file is deleted after a question.
 
-Discard Changes in the Changes view works on saved files. It snapshots the
-unstaged patch before offering consent and compares it again before reversing
-it on disk. The dialog names the file. Untracked file discard removes the file
-after confirmation. Patches are limited to 4 MiB and need UTF-8 paths.
+Discard Changes in the Changes view works on saved files and brings them back
+to the last commit, in the index as well. It snapshots the patch before
+offering consent and compares it again before reversing it on disk. The dialog
+names the file. A deleted file is written again without a question. A new file
+is deleted after one, unless Git tracks it by then. Patches are limited to
+4 MiB and need UTF-8 paths.
 A whole-file discard can restore a regular file that was replaced by a
 symlink. Conflicted paths and directory or submodule discards are outside
 this flow.
@@ -317,8 +326,11 @@ whose command or view belongs to a module that is not the item's owner, the
 core or a declared dependency, and an id used twice in one context.
 
 The workbench (`workbench/context_menu.rs`) shows the items in the component
-library's `PopupMenu`, the popup of its `menu` module, with a separator where
-the contributing module changes. A right-click on a node or row first sends
+library's `PopupMenu`, the popup of its `menu` module, with a line between the
+hundreds of their order. An item of a tree can have a key
+(`ActivationContext::context_menu_key`), which runs it for the selected row
+while the tree has the keyboard, before a shortcut of the window with the same
+key. A right-click on a node or row first sends
 the view `TreeSelect` or `RowSelect` for the item under the pointer, so the
 command and its availability see that item, not an older selection; a view
 whose context has no items ignores the right-click. In the editor the
@@ -444,7 +456,10 @@ A front end:
   in the bottom dock. The right dock shows at most one view of the bottom dock,
   which the user chooses and the layout records, and is not drawn without one.
   The view keeps its scroll position and its context there, and returns to its
-  place among the bottom tabs. A tree whose model says what it follows, the
+  place among the bottom tabs. A module adds buttons to the front view of a
+  dock with `ActivationContext::view_action`; they stand beside its tabs, show
+  an icon and are disabled with the reason of their command. A tree whose model
+  says what it follows, the
   caret or the active document, keeps its selected node in view as that
   changes and whenever the tree is shown again, and a table stacks
   the cells of its rows when the dock is too narrow for its columns.
@@ -454,15 +469,29 @@ A front end:
   the workbench's tab elements and their semantic ids); the selected tab is
   scrolled into view when the selection changes.
 
-Projects and Git Changes supply a semantic `RowKind` on tree nodes. The
-Projects provider marks the active root and supplies a generic kind for rows
-without a recognized classification. Rust supplies the module kind for the
-source trees it contributes. Find File supplies a kind for the first cell
-of its result rows, and project text search supplies a kind for each file
-header. The workbench and the native search renderer use the same mapping
-to GPUI Component icons. An unknown kind draws a generic file outline. A line
-at the left edge of the active project row remains visible when another row
-is selected.
+A `TreeNode` says what a row means and leaves the look to the front end: its
+`RowKind`, a muted detail beside the label, a mark with a sign and a tone such
+as a Git state, the worst problem in it, a check box and buttons. A tree test
+reads the same meaning from the node's `display_label`. The workbench draws
+every tree in one place (`workbench/render/tree.rs`) with one row height,
+colours that say the same everywhere, and buttons that show under the pointer.
+A row also shows how it can be used: `previews` tells that one click may show
+its document.
+
+The tree reports `TreePreview` for a click on such a row, `TreeSelect` for a
+move with the keys, `TreeActivate` for a double-click and Enter, `TreeToggle`
+for a folder and `TreeCheck` for a check box. A press gives the tree the
+keyboard, which stays there while files are looked at; opening one gives it to
+the editor. `Shell::preview_document` opens a document in the preview tab. The
+next preview takes that tab over, unless the document was edited, opened again
+to work in it or kept by a double-click on the tab.
+
+Projects supplies a generic kind for rows without a recognized classification,
+and Rust supplies the module kind for the source trees it contributes. Find
+File supplies a kind for the first cell of its result rows, and project text
+search supplies a kind for each file header. The icon of a file in a tree
+follows its extension. With several projects a line at the left edge of the
+active project row remains visible when another row is selected.
 
 Projects, Files and Changes highlight the active document's row. `Follow`
 (`plugins/projects/src/follow.rs`) keeps that highlight apart from the user's
@@ -488,10 +517,18 @@ The Rust provider gives the file behind each module row
 (`TargetSourceTree::sources`) and keeps its rows while it reads the modules
 again after an edit. Modules past the tree's page limits and files reached
 through symbolic links have no row to highlight.
-The label retains health warnings. Git status has its own space beside the
-path, so a shortened path keeps its status visible. Git rows use the
-configured generated roots, including when a file is deleted from disk.
-Icons do not inspect file extensions or change row events.
+A project that needs attention says so beside its name and points to Project
+Health. Git status has its own space at the end of the row, so a shortened
+path keeps its status visible. Git rows use the configured generated roots,
+including when a file is deleted from disk.
+
+`plugins/projects/src/files.rs` holds the commands for files and folders. New
+File and New Folder ask for a name (`Shell::ask_name`) and create the folders
+that it leads through. A new file is created by the Editor module, which never
+overwrites one. Delete asks first, refuses files with unsaved edits, runs
+`gio trash` on a worker and closes the documents of what is gone. Copy Path
+and Open Containing Folder go through `Shell::ask_desktop`, because the
+clipboard and the desktop belong to the front end.
 
 ## Workbench and test observation
 

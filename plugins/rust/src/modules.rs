@@ -647,15 +647,7 @@ fn page_row(
 }
 
 fn status_row(label: String) -> TreeNode {
-    TreeNode {
-        status: None,
-        kind: None,
-        id: "status".into(),
-        label,
-        is_folder: false,
-        expanded: false,
-        children: Vec::new(),
-    }
+    TreeNode::leaf("status", label)
 }
 
 /// Heads failures of the project itself, not of a tool that reads it.
@@ -1259,17 +1251,11 @@ impl Job {
                     ));
                 }
                 TreeNode {
-                    status: None,
                     kind: Some(RowKind::Module),
                     is_folder: !children.is_empty(),
                     children,
-                    id,
-                    label: if node.inactive {
-                        format!("{} (inactive)", node.name)
-                    } else {
-                        node.name.clone()
-                    },
-                    expanded: false,
+                    detail: node.inactive.then(|| "inactive".into()),
+                    ..TreeNode::leaf(id, &*node.name)
                 }
             })
             .collect();

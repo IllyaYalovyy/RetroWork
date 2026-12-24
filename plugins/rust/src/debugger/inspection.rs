@@ -227,7 +227,7 @@ impl Values {
 
     fn node(&self, key: usize) -> TreeNode {
         let value = &self.entries[key];
-        let mut node = leaf(key.to_string(), value.label.clone());
+        let mut node = TreeNode::leaf(key.to_string(), value.label.clone());
         node.is_folder = value.reference > 0;
         node.expanded = value.expanded;
         if value.expanded {
@@ -235,10 +235,10 @@ impl Values {
                 .extend(value.children.iter().flatten().map(|&key| self.node(key)));
             if let Some(note) = &value.note {
                 node.children
-                    .push(leaf(format!("note-{key}"), note.clone()));
+                    .push(TreeNode::leaf(format!("note-{key}"), note.clone()));
             } else if value.children.is_none() {
                 node.children
-                    .push(leaf(format!("loading-{key}"), "Loading…"));
+                    .push(TreeNode::leaf(format!("loading-{key}"), "Loading…"));
             }
         }
         node
@@ -251,18 +251,6 @@ impl Values {
             empty_hint: self.message.clone(),
             ..TreeModel::default()
         }
-    }
-}
-
-pub(super) fn leaf(id: impl Into<String>, label: impl Into<String>) -> TreeNode {
-    TreeNode {
-        status: None,
-        kind: None,
-        id: id.into(),
-        label: label.into(),
-        children: Vec::new(),
-        is_folder: false,
-        expanded: false,
     }
 }
 

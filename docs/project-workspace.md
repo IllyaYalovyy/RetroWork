@@ -98,9 +98,9 @@ the declaration that owns it. While the Rust worker loads its analysis, the
 target shows a status row.
 
 Files has a disk root for each open project. Disclose a directory to read its
-children, including hidden entries and ignored build outputs. Open, create and
-rename files from their context menus. Both views open the same editor buffer
-and show diagnostics on the relevant rows and their parents.
+children, including hidden entries and ignored build outputs. Open, create,
+rename and delete files from their context menus. Both views open the same
+editor buffer and show diagnostics on the relevant rows and their parents.
 
 Other providers can group files under conventional or explicitly configured
 roots in Projects and keep their existing actions. Directory reads in both views

@@ -58,7 +58,7 @@ pub fn open_project_text_search(ui: &mut Ui<'_>) -> Outcome {
 /// Opens the pair of projects for text search.
 pub fn prepare_project_text_search(ui: &mut Ui<'_>) -> Outcome {
     open_finder_projects(ui)?;
-    ui.expect_selected(PROJECTS_TAB, true)?;
+    ui.click(PROJECTS_TAB)?;
     expect_label(ui, &project_node("project"), "alpha (Files)")?;
     expect_label(ui, "view.projects.tree.node.p2/project", "beta (Files)")
 }

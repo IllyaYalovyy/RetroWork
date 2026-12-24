@@ -1,0 +1,188 @@
+//! The project trees and the list of changes: looking through files, working
+//! with them, and choosing what a commit contains.
+
+use super::*;
+use retrowork_testkit::scenarios::git_fixture;
+
+const FILE: &str = "view.projects.files.node.p1/files/file:";
+const FILES: &str = "view.projects.files.action.projects";
+const CHANGES: &str = "view.git.changes";
+
+fn row(file: &str) -> String {
+    format!("{FILE}{file}")
+}
+
+/// Commits a few files in `root`, changes some, and opens the folder.
+fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
+    cx.background_executor.allow_parking();
+    fs::create_dir(root.join("sub")).unwrap();
+    for name in ["a.txt", "b.txt", "sub/c.txt"] {
+        fs::write(root.join(name), format!("text of {name}\n")).unwrap();
+    }
+    for args in [
+        &["init"][..],
+        &["config", "user.name", "Fixture"],
+        &["config", "user.email", "fixture@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "."],
+        &["commit", "-m", "Base"],
+    ] {
+        git_fixture(root, args).unwrap();
+    }
+    for name in ["a.txt", "b.txt"] {
+        fs::write(root.join(name), format!("new text of {name}\n")).unwrap();
+    }
+    let mut platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        // It has another use for F2, which must not get in the way.
+        .module(retrowork_language_server::LanguageServerModule)
+        .build();
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    let args = serde_json::json!({ "directory": root });
+    platform.execute(&open, Some(&args)).unwrap();
+    let mut driver = Headless::launch_sized(cx, platform, (1400, 900));
+    driver.files = Some(root.to_owned());
+    driver
+}
+
+/// Waits until exactly the files called `names` have a tab, in this order.
+fn expect_tabs(ui: &mut Ui<'_>, names: &[&str]) {
+    let shown = |frame: &UiSnapshot| {
+        let tabs = frame.with_prefix("doc.tab.");
+        let files = tabs.iter().filter_map(|tab| tab.id.rsplit_once('/'));
+        files
+            .map(|(_, name)| name)
+            .filter(|name| !name.ends_with(".close"))
+            .eq(names.iter().copied())
+    };
+    ui.wait_for(&format!("the tabs {names:?}"), shown).unwrap();
+}
+
+#[gpui::test]
+fn files_are_looked_through_in_one_tab(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = project_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+
+    // Each file that is looked at takes the place of the one before, and the
+    // keyboard stays in the tree.
+    ui.click(&row("a.txt")).unwrap();
+    expect_tabs(&mut ui, &["a.txt"]);
+    ui.press("down").unwrap();
+    ui.expect_focused(&row("b.txt")).unwrap();
+    ui.press("space").unwrap();
+    expect_tabs(&mut ui, &["b.txt"]);
+    ui.expect_focused(&row("b.txt")).unwrap();
+    ui.expect_text("doc.source", "new text of b.txt").unwrap();
+
+    // Enter opens the file to work in it, and typing goes there.
+    ui.press("enter").unwrap();
+    ui.type_text("My ").unwrap();
+    ui.expect_text("doc.source", "My new text of b.txt")
+        .unwrap();
+    ui.click(&row("a.txt")).unwrap();
+    expect_tabs(&mut ui, &["b.txt", "a.txt"]);
+    // So does a double click, and one on the tab keeps it as well.
+    ui.click(&row("sub")).unwrap();
+    ui.double_click(&row("sub/c.txt")).unwrap();
+    expect_tabs(&mut ui, &["b.txt", "c.txt"]);
+    ui.click(&row("a.txt")).unwrap();
+    expect_tabs(&mut ui, &["b.txt", "c.txt", "a.txt"]);
+
+    // Closed folders open again for the file of the editor.
+    ui.click(&format!("{FILES}.collapse-all")).unwrap();
+    ui.expect_absent(&row("sub/c.txt")).unwrap();
+    ui.press("ctrl-w").unwrap();
+    expect_tabs(&mut ui, &["b.txt", "c.txt"]);
+    ui.press("alt-f1").unwrap();
+    ui.expect_selected(&row("sub/c.txt"), true).unwrap();
+    ui.expect_focused(&row("sub/c.txt")).unwrap();
+}
+
+#[gpui::test]
+fn files_are_made_renamed_and_deleted_in_the_tree(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = project_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+
+    // The name can lead through a new folder. The file opens at once.
+    ui.click(&row("a.txt")).unwrap();
+    ui.click(&format!("{FILES}.new-file")).unwrap();
+    ui.expect_focused("dialog.new-file.name").unwrap();
+    ui.type_text("deep/new.txt").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_selected(&row("deep/new.txt"), true).unwrap();
+    ui.expect_file("deep/new.txt", "").unwrap();
+    ui.type_text("x").unwrap();
+    ui.expect_text("doc.source", "x").unwrap();
+
+    // Keys of the menu work on the selected row while the tree has the
+    // keyboard.
+    ui.click(&row("b.txt")).unwrap();
+    ui.press("f2").unwrap();
+    ui.expect_text("dialog.rename-file.name", "b.txt").unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("renamed.txt").unwrap();
+    ui.press("enter").unwrap();
+    ui.visible(&row("renamed.txt")).unwrap();
+    ui.expect_absent(&row("b.txt")).unwrap();
+    ui.expect_file("renamed.txt", "new text of b.txt\n")
+        .unwrap();
+    ui.click(&row("a.txt")).unwrap();
+    ui.press("ctrl-c").unwrap();
+    ui.expect_text_contains("status.message", "Copied").unwrap();
+    ui.press("delete").unwrap();
+    ui.expect_text_contains("dialog.delete-file.message", "to the trash")
+        .unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_absent("dialog.delete-file.message").unwrap();
+    ui.visible(&row("a.txt")).unwrap();
+    ui.right_click(&row("a.txt")).unwrap();
+    ui.click("context.tree.projects.files.open-containing-folder")
+        .unwrap();
+    let copied = driver.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), root.join("a.txt").to_str());
+    let opened = driver.cx.opened_url().unwrap();
+    assert_eq!(opened, format!("file://{}", root.display()));
+}
+
+#[gpui::test]
+fn a_commit_has_the_checked_files_and_a_message_of_many_lines(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = project_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("dock.left.tab.git.changes").unwrap();
+    let id = |file: &str| {
+        let root = root.to_str().unwrap();
+        let length = root.len() + "file:".len();
+        format!("{CHANGES}.node.change:{length}:file:{root}:file:{file}")
+    };
+
+    // The review follows the arrow keys, and Space presses the checkbox.
+    ui.click(&id("a.txt")).unwrap();
+    ui.expect_selected("doc.review.a.txt", true).unwrap();
+    ui.press("down").unwrap();
+    ui.expect_selected("doc.review.b.txt", true).unwrap();
+    ui.press("space").unwrap();
+    ui.expect_text(&format!("{}.check", id("b.txt")), "on")
+        .unwrap();
+    ui.click(&format!("{CHANGES}.input")).unwrap();
+    ui.type_text("Say more").unwrap();
+    ui.press("enter").unwrap();
+    ui.type_text("in two lines").unwrap();
+    ui.press("ctrl-enter").unwrap();
+    ui.expect_absent(&id("b.txt")).unwrap();
+    ui.visible(&id("a.txt")).unwrap();
+    // The review goes on with the file that is left.
+    ui.expect_absent("doc.review.b.txt").unwrap();
+    ui.expect_selected("doc.review.a.txt", true).unwrap();
+    ui.expect_text(&format!("{CHANGES}.input"), "").unwrap();
+    let commit = git_fixture(&root, &["show", "--format=%B", "--name-only"]).unwrap();
+    let lines: Vec<_> = commit.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines, ["Say more", "in two lines", "b.txt"]);
+}

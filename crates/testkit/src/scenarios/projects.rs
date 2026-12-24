@@ -192,6 +192,7 @@ pub const RECENT_PROJECTS: &str = "menu.file.recent-projects";
 /// Opens `fixtures/<directory>` with Ctrl+O and the system picker and waits
 /// until the status says the project named `name` opened.
 pub fn open_project(ui: &mut Ui<'_>, directory: &str, name: &str) -> Outcome {
+    ui.click(PROJECTS_TAB)?;
     ui.press("ctrl-o")?;
     ui.choose_folder(Some(&format!("fixtures/{directory}")))?;
     ui.allowing(CARGO_PATIENCE, |ui| {

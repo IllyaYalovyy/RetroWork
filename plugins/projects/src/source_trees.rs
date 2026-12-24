@@ -142,15 +142,10 @@ impl ProjectWorkspace {
                 .is_some_and(|ws| !ws.package_ids.is_empty())
             {
                 row.is_folder = true;
-                row.children.push(TreeNode {
-                    id: format!("{}/status", branch_id(unit, target)),
-                    label: "Analysis unavailable".into(),
-                    status: None,
-                    kind: None,
-                    is_folder: false,
-                    expanded: false,
-                    children: Vec::new(),
-                });
+                row.children.push(TreeNode::leaf(
+                    format!("{}/status", branch_id(unit, target)),
+                    "Analysis unavailable",
+                ));
             }
             return;
         };

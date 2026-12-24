@@ -108,6 +108,38 @@ impl ReviewView {
             .or_else(|| Some((self.first_in_view()?, None)))
     }
 
+    /// Goes on to the next file when the one that the user is in has just left
+    /// the review. `before` is the order of the files until now. The review
+    /// scrolls there only if the file that left was in view.
+    pub(super) fn leave_gone_file(&mut self, before: &[String]) {
+        let gone = (self.spot.as_ref())
+            .and_then(|spot| before.iter().position(|id| *id == spot.file))
+            .filter(|at| !self.order.contains(&before[*at]));
+        let Some(at) = gone else {
+            return;
+        };
+        let (top, end) = (self.scroll.top(), self.scroll.top() + self.scroll.height());
+        let seen = (self.sections.get(at))
+            .is_some_and(|section| section.top < end && section.rows_end() > top);
+        let next = (before[at..].iter())
+            .find(|id| self.order.contains(id))
+            .or(self.order.last())
+            .cloned();
+        self.spot = next.clone().map(|file| Spot {
+            line: (self.files.get(&file))
+                .and_then(|view| view.layout.changes.first())
+                .map_or(0, |change| change.new.start),
+            file,
+        });
+        if self.goal.is_none() {
+            self.goal = next.map(|file| Goal {
+                file,
+                line: None,
+                shown: !seen,
+            });
+        }
+    }
+
     /// The file after the one the user is in, or before.
     fn neighbor_file(&self, forward: bool) -> Option<Goal> {
         let (current, line) = self.current()?;

@@ -23,18 +23,6 @@ fn key(name: &str) -> String {
     name.replace('%', "%25").replace('/', "%2F")
 }
 
-fn leaf(id: String, label: String) -> TreeNode {
-    TreeNode {
-        status: None,
-        kind: None,
-        id,
-        label,
-        children: Vec::new(),
-        is_folder: false,
-        expanded: false,
-    }
-}
-
 fn mark(on: bool, radio: bool) -> &'static str {
     match (on, radio) {
         (true, true) => "(x)",
@@ -145,22 +133,14 @@ impl ConfigurationsView {
     /// A folder, collapsed unless `open` or the user changed it.
     fn folder(&self, id: String, label: String, open: bool, children: Vec<TreeNode>) -> TreeNode {
         let expanded = open != self.toggled.borrow().contains(&id);
-        TreeNode {
-            status: None,
-            kind: None,
-            id,
-            label,
-            children,
-            is_folder: true,
-            expanded,
-        }
+        TreeNode::folder(id, label, expanded, children)
     }
 
     fn build_items(&self, snapshot: &Snapshot) -> Vec<TreeNode> {
         let mut items = Vec::new();
         for build in &snapshot.set.builds {
             let id = format!("b/{}", key(&build.name));
-            let mut children = vec![leaf(
+            let mut children = vec![TreeNode::leaf(
                 format!("{id}/name"),
                 format!("Name: {}  {SHARED}", build.name),
             )];
@@ -169,7 +149,7 @@ impl ConfigurationsView {
                 let value = build.settings.get(&field.key);
                 let label = format!("{}: {}  {SHARED}", field.label, value_text(field, value));
                 children.push(match &field.kind {
-                    SettingKind::Flag => leaf(
+                    SettingKind::Flag => TreeNode::leaf(
                         field_id,
                         format!(
                             "{} {}  {SHARED}",
@@ -181,7 +161,7 @@ impl ConfigurationsView {
                         let radio = matches!(field.kind, SettingKind::OneOf(_));
                         let choices = (options(field, value).into_iter().enumerate())
                             .map(|(index, (option, on))| {
-                                leaf(
+                                TreeNode::leaf(
                                     format!("{field_id}/{index}"),
                                     format!("{} {option}", mark(on, radio)),
                                 )
@@ -189,41 +169,41 @@ impl ConfigurationsView {
                             .collect();
                         self.folder(field_id, label, false, choices)
                     }
-                    SettingKind::Text | SettingKind::Words => leaf(field_id, label),
+                    SettingKind::Text | SettingKind::Words => TreeNode::leaf(field_id, label),
                 });
             }
             let local = snapshot.local.build_environment.get(&build.name);
             children.extend([
-                leaf(
+                TreeNode::leaf(
                     format!("{id}/env"),
                     format!(
                         "Environment: {}  {SHARED}",
                         environment_text(&build.environment)
                     ),
                 ),
-                leaf(
+                TreeNode::leaf(
                     format!("{id}/local-env"),
                     format!("Environment on this machine: {}  {LOCAL}", hidden(local)),
                 ),
-                leaf(format!("{id}/use"), "Use this configuration".into()),
-                leaf(format!("{id}/duplicate"), "Duplicate".into()),
-                leaf(format!("{id}/delete"), "Delete".into()),
+                TreeNode::leaf(format!("{id}/use"), "Use this configuration"),
+                TreeNode::leaf(format!("{id}/duplicate"), "Duplicate"),
+                TreeNode::leaf(format!("{id}/delete"), "Delete"),
             ]);
             let active = snapshot.active_build.as_deref() == Some(build.name.as_str());
             let label = format!("{}{}", build.name, if active { " (active)" } else { "" });
             items.push(self.folder(id, label, false, children));
         }
-        items.push(leaf(
-            "b-new".into(),
-            "New build configuration (activate, or type a name)".into(),
+        items.push(TreeNode::leaf(
+            "b-new",
+            "New build configuration (activate, or type a name)",
         ));
         items
     }
 
     fn run_items(&self, snapshot: &Snapshot) -> Vec<TreeNode> {
         let targets = launchable_targets(&snapshot.project);
-        let mut items = vec![leaf(
-            "r-default".into(),
+        let mut items = vec![TreeNode::leaf(
+            "r-default",
             format!(
                 "{} Selected target in Projects (default)",
                 mark(snapshot.active_run.is_none(), true)
@@ -240,13 +220,13 @@ impl ConfigurationsView {
             let target_choices = (targets.iter().enumerate())
                 .map(|(index, (unit, target))| {
                     let on = unit.id == run.unit && target.id == run.target;
-                    leaf(
+                    TreeNode::leaf(
                         format!("{id}/target/{index}"),
                         format!("{} {}", mark(on, true), target_label(unit, target)),
                     )
                 })
                 .collect();
-            let mut build_choices = vec![leaf(
+            let mut build_choices = vec![TreeNode::leaf(
                 format!("{id}/build/active"),
                 format!(
                     "{} The active build configuration",
@@ -261,7 +241,7 @@ impl ConfigurationsView {
                     .enumerate()
                     .map(|(index, build)| {
                         let on = run.build.as_deref() == Some(build.name.as_str());
-                        leaf(
+                        TreeNode::leaf(
                             format!("{id}/build/{index}"),
                             format!("{} {}", mark(on, true), build.name),
                         )
@@ -274,7 +254,7 @@ impl ConfigurationsView {
             let local_directory = (snapshot.local.run_directory.get(&run.name))
                 .map_or_else(|| "(none)".into(), |path| path.display().to_string());
             let children = vec![
-                leaf(
+                TreeNode::leaf(
                     format!("{id}/name"),
                     format!("Name: {}  {SHARED}", run.name),
                 ),
@@ -284,26 +264,26 @@ impl ConfigurationsView {
                     false,
                     target_choices,
                 ),
-                leaf(
+                TreeNode::leaf(
                     format!("{id}/arguments"),
                     format!("Arguments: {}  {SHARED}", words_text(&run.arguments)),
                 ),
-                leaf(
+                TreeNode::leaf(
                     format!("{id}/directory"),
                     format!("Working directory: {directory}  {SHARED}"),
                 ),
-                leaf(
+                TreeNode::leaf(
                     format!("{id}/local-directory"),
                     format!("Working directory on this machine: {local_directory}  {LOCAL}"),
                 ),
-                leaf(
+                TreeNode::leaf(
                     format!("{id}/env"),
                     format!(
                         "Environment: {}  {SHARED}",
                         environment_text(&run.environment)
                     ),
                 ),
-                leaf(
+                TreeNode::leaf(
                     format!("{id}/local-env"),
                     format!(
                         "Environment on this machine: {}  {LOCAL}",
@@ -319,17 +299,17 @@ impl ConfigurationsView {
                     false,
                     build_choices,
                 ),
-                leaf(format!("{id}/use"), "Use this configuration".into()),
-                leaf(format!("{id}/duplicate"), "Duplicate".into()),
-                leaf(format!("{id}/delete"), "Delete".into()),
+                TreeNode::leaf(format!("{id}/use"), "Use this configuration"),
+                TreeNode::leaf(format!("{id}/duplicate"), "Duplicate"),
+                TreeNode::leaf(format!("{id}/delete"), "Delete"),
             ];
             let active = snapshot.active_run.as_deref() == Some(run.name.as_str());
             let label = format!("{}{}", run.name, if active { " (active)" } else { "" });
             items.push(self.folder(id, label, false, children));
         }
-        items.push(leaf(
-            "r-new".into(),
-            "New run configuration for the selected target (activate, or type a name)".into(),
+        items.push(TreeNode::leaf(
+            "r-new",
+            "New run configuration for the selected target (activate, or type a name)",
         ));
         items
     }
@@ -337,13 +317,13 @@ impl ConfigurationsView {
     fn items(&self, snapshot: &Snapshot) -> Vec<TreeNode> {
         let mut items = Vec::new();
         if let Some(error) = &snapshot.error {
-            items.push(leaf("error".into(), error.clone()));
+            items.push(TreeNode::leaf("error", error.clone()));
         }
         if let Some(status) = &snapshot.save_status {
-            items.push(leaf("save-status".into(), status.clone()));
+            items.push(TreeNode::leaf("save-status", status.clone()));
         }
-        items.push(leaf(
-            "storage".into(),
+        items.push(TreeNode::leaf(
+            "storage",
             format!(
                 "{SHARED} values are stored in {}; {LOCAL} values and the active choices only on this computer.",
                 config::CONFIG_PATH
@@ -920,13 +900,10 @@ impl ViewProvider for ConfigurationsView {
             selected: self.selected.borrow().clone(),
             empty_hint: "Open a project with build configurations.".into(),
             input: Some(retrowork_platform::InputModel {
-                revision: 0,
-                initial_text: String::new(),
                 placeholder: "Select a name, value or New item, type, press Enter".into(),
                 // Values of this machine may be secrets.
                 clear_on_submit: true,
-                actions: Vec::new(),
-                caption: None,
+                ..Default::default()
             }),
             ..TreeModel::default()
         })

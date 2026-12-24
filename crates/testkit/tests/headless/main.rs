@@ -42,6 +42,7 @@ mod palette;
 mod recovery;
 mod review;
 mod search;
+mod sidebar;
 mod views;
 mod window;
 

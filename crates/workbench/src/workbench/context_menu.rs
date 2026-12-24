@@ -23,7 +23,7 @@ use gpui::{
     },
     deferred,
 };
-use retrowork_platform::{DocumentId, GroupId, GutterClick, MenuContext, ModuleId, TextPoint};
+use retrowork_platform::{DocumentId, GroupId, GutterClick, MenuContext, TextPoint};
 
 /// Opens the context menu of what has the keyboard. `key` is the chord that
 /// was pressed, recorded as the operated shortcut.
@@ -70,7 +70,8 @@ struct ContextRow {
     args: Option<Value>,
     /// Why the command cannot run now, if it cannot.
     disabled: Option<String>,
-    owner: ModuleId,
+    /// A line separates rows of different groups.
+    group: i32,
     /// The document and text place a right-click in the editor landed on.
     clicked: Option<(DocumentId, TextPoint)>,
 }
@@ -302,13 +303,12 @@ impl Workbench {
             .collect();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let menu = menu.action_context(context_focus).min_w(px(230.));
-            let mut last_owner: Option<ModuleId> = None;
+            let mut last_group = None;
             rows.into_iter().fold(menu, |menu, row| {
-                let menu = match &last_owner {
-                    Some(last) if last != &row.owner => menu.separator(),
+                let menu = match last_group.replace(row.group) {
+                    Some(last) if last != row.group => menu.separator(),
                     _ => menu,
                 };
-                last_owner = Some(row.owner.clone());
                 menu.item(row.item(owner.clone(), Rc::clone(&frame)))
             })
         });
@@ -379,6 +379,7 @@ impl Workbench {
                     chord: self
                         .keymap
                         .chord(scope, &item.command, item.args.as_ref())
+                        .or_else(|| item.key.clone())
                         .map(|chord| chord.display())
                         .unwrap_or_default(),
                     command: item.command.clone(),
@@ -386,7 +387,7 @@ impl Workbench {
                         .platform
                         .command_disabled_reason(&item.command, args.as_ref()),
                     args,
-                    owner: item.owner.clone(),
+                    group: item.order.div_euclid(100),
                     clicked,
                 }
             })
@@ -422,7 +423,7 @@ impl ContextRow {
             command,
             args,
             disabled,
-            owner: _,
+            group: _,
             clicked,
         } = self;
         let enabled = disabled.is_none();

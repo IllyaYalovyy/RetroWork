@@ -1,10 +1,12 @@
 //! Publishes Git snapshots through existing project, view and document contributions.
 
 mod actions;
+mod changes;
 mod review;
 mod sync;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     sync::{
         Mutex,
@@ -15,12 +17,13 @@ use std::{
 };
 
 use retrowork_platform::{
-    DocumentId, DocumentObserver, GutterMark, Inbox, MAX_GUTTER_MARKS, Severity, StatusLabel,
+    DocumentId, DocumentObserver, GutterMark, Inbox, MAX_GUTTER_MARKS, RowMark, Severity,
+    StatusLabel, changes::Staged,
 };
 
 use super::{
     mutation::Target,
-    repository::{self, Kind, Status},
+    repository::{self, FileStatus, Kind, Status},
     review::{Reader, Snapshot},
 };
 use crate::*;
@@ -29,8 +32,10 @@ const VIEW: &str = "git.changes";
 const COMMAND: &str = "git.show-changes";
 const POLL: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(120);
-const MAX_VIEW_ROWS: usize = 500;
-const DELETED: &str = "git-deleted:";
+/// The most deleted files that a project tree lists.
+const MAX_DELETED: usize = 500;
+/// Starts the id of the row of a deleted file in a project tree.
+pub(crate) const DELETED: &str = "git-deleted:";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Source {
@@ -108,31 +113,6 @@ impl Repositories {
         }
     }
 
-    /// Resolves file rows against the worktree that supplied their status.
-    fn change_target(&self, id: &str) -> Option<Target> {
-        let (group, rest) = id.split_once(':')?;
-        let (length, paths) = rest.split_once(':')?;
-        let (root, relative) = paths.split_at_checked(length.parse().ok()?)?;
-        let root = navigation::file_id_path(root)?;
-        let relative = navigation::file_id_path(relative.strip_prefix(':')?)?;
-        let status = self.worktrees.get(root.as_ref())?.as_ref().ok()?;
-        let file = status.files.get(relative.as_ref())?;
-        let kind = match group {
-            "Staged" => file.staged,
-            "Unstaged" => file.unstaged,
-            _ => None,
-        }?;
-        (kind != Kind::Ignored).then(|| Target {
-            root: root.into_owned(),
-            path: relative.into_owned(),
-            staged: group == "Staged",
-            kind,
-            renamed_from: (kind == Kind::Renamed)
-                .then(|| file.renamed_from.clone())
-                .flatten(),
-        })
-    }
-
     fn worktree_for_project(&self, project: &Path) -> Option<(&Path, &Status)> {
         let root = self.projects.get(project)?.as_ref().ok()?.as_ref()?;
         let status = self.worktrees.get(root)?.as_ref().ok()?;
@@ -160,6 +140,9 @@ pub(crate) struct Git {
     request: Arc<Mutex<Request>>,
     repositories: RefCell<Arc<Repositories>>,
     selection: RefCell<ChangesSelection>,
+    wishes: RefCell<changes::Wishes>,
+    /// How many writes to an index have ended.
+    written: Cell<u64>,
     source: RefCell<Option<Source>>,
     source_error: RefCell<Option<String>>,
     /// The file that each open document's marks are about.
@@ -181,6 +164,8 @@ impl Git {
             request: Arc::default(),
             repositories: RefCell::default(),
             selection: RefCell::default(),
+            wishes: RefCell::default(),
+            written: Cell::default(),
             source: RefCell::default(),
             source_error: RefCell::default(),
             marked: RefCell::default(),
@@ -191,26 +176,7 @@ impl Git {
         cx.provide(git.clone())?;
         cx.manage(git.clone());
         cx.observe_documents(git.clone());
-        cx.view(
-            ViewId::literal(VIEW),
-            "Changes",
-            ViewLocation::Left,
-            12,
-            git.clone(),
-        )?;
-        cx.command(CommandId::literal(COMMAND), "Git Changes", |cx| {
-            cx.shell.show_view(ViewId::literal(VIEW));
-            Ok(())
-        })?;
-        cx.menu_item(
-            MenuId::literal(retrowork_platform::core::MENU_VIEW),
-            "git-changes",
-            "Git Changes",
-            CommandId::literal(COMMAND),
-            None,
-            165,
-        )?;
-        cx.key_binding("ctrl-alt-g", CommandId::literal(COMMAND), None)?;
+        git.contribute_changes(cx)?;
         git.contribute_review(cx)?;
         git.contribute_actions(cx)?;
         git.contribute_sync(cx)?;
@@ -290,23 +256,24 @@ impl Git {
         fn decorate_node(status: &Status, prefix: &Path, node: &mut TreeNode) {
             if let Some(path) = navigation::file_id_path(&node.id) {
                 let path = prefix.join(path);
-                let kind = status
-                    .files
-                    .get(&path)
-                    .and_then(|file| match (file.staged, file.unstaged) {
-                        (_, Some(Kind::Conflicted)) => Some(Kind::Conflicted),
-                        (Some(Kind::Added), Some(Kind::Modified)) => Some(Kind::Added),
-                        (staged, unstaged) => unstaged.or(staged),
-                    })
-                    .or_else(|| {
-                        path.ancestors().skip(1).find_map(|parent| {
-                            let ignored = status.files.get(parent)?.unstaged == Some(Kind::Ignored);
-                            ignored.then_some(Kind::Ignored)
-                        })
-                    });
-                if let Some(kind) = kind {
-                    node.status = Some(format!("[{}]", kind.label()));
-                }
+                let ignored = || {
+                    (path.ancestors().skip(1))
+                        .any(|parent| status.files.get(parent).is_some_and(is_ignored))
+                        .then_some(Kind::Ignored)
+                };
+                let kind = (status.files.get(&path))
+                    .and_then(FileStatus::kind)
+                    .or_else(ignored);
+                let changed_below = || {
+                    (status.files.range(path.clone()..))
+                        .take_while(|(file, _)| file.starts_with(&path))
+                        .any(|(_, file)| file.change().is_some())
+                };
+                node.mark = match kind {
+                    Some(kind) => Some(kind.mark()),
+                    None if node.is_folder && changed_below() => Some(CHANGED_BELOW),
+                    None => None,
+                };
             }
             for child in &mut node.children {
                 decorate_node(status, prefix, child);
@@ -319,17 +286,14 @@ impl Git {
             let deleted = file.unstaged == Some(Kind::Deleted)
                 || (file.staged == Some(Kind::Deleted) && file.unstaged.is_none());
             let path = relative.strip_prefix(prefix).ok()?;
+            let id = format!("{DELETED}{}", navigation::file_id(path));
             deleted.then(|| TreeNode {
-                status: Some("[Deleted]".into()),
+                mark: Some(Kind::Deleted.mark()),
                 kind: Some(navigation::file_kind(generated, path)),
-                id: format!("{DELETED}{}", navigation::file_id(path)),
-                label: path.display().to_string(),
-                is_folder: false,
-                expanded: false,
-                children: Vec::new(),
+                ..TreeNode::leaf(id, path.display().to_string())
             })
         });
-        nodes.extend(deleted.take(MAX_VIEW_ROWS));
+        nodes.extend(deleted.take(MAX_DELETED));
     }
 
     fn publish_gutter(&self, source: &Source, result: GutterResult, cx: &mut CommandContext<'_>) {
@@ -381,8 +345,8 @@ impl Git {
         let _ = cx.clear_gutter_marks(document);
         for (line, kind) in marks {
             let tone = match kind {
-                Kind::Added => Tone::Info,
-                Kind::Modified => Tone::Warning,
+                Kind::Added => Tone::Success,
+                Kind::Modified => Tone::Info,
                 Kind::Deleted => Tone::Error,
                 _ => continue,
             };
@@ -398,6 +362,15 @@ impl Git {
                 break;
             }
         }
+    }
+
+    /// Counts a write to an index, so that what was read before it is not
+    /// taken for its result.
+    fn count_write(&self) -> u64 {
+        let number = self.written.get() + 1;
+        self.written.set(number);
+        self.request.lock().expect("Git request").written = number;
+        number
     }
 
     fn wake(&self, cx: &mut CommandContext<'_>) {
@@ -427,6 +400,8 @@ impl Git {
 
 impl DocumentObserver for Git {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
+        // A file that a write waits for may have been saved.
+        self.write_next(cx);
         let projects: Vec<_> = self
             .workspace
             .open_projects()
@@ -542,10 +517,14 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
         if poll || current.projects != last.projects {
             let fresh = Arc::new(Repositories::read(&current.projects));
             next_poll = Instant::now() + POLL;
-            if repositories != fresh || (published && current.projects != last.projects) {
+            if repositories != fresh
+                || (published && current.projects != last.projects)
+                || current.written != last.written
+            {
                 published = true;
                 repositories = fresh.clone();
                 let projects = current.projects.clone();
+                let written = current.written;
                 if inbox
                     .post_blocking(Box::new(move |cx| {
                         if let Some(git) = cx.services.get::<Git>()
@@ -553,6 +532,7 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
                         {
                             git.retain_commit_drafts(&fresh);
                             *git.repositories.borrow_mut() = fresh;
+                            git.wishes.borrow_mut().settled(written);
                         }
                     }))
                     .is_err()
@@ -601,206 +581,15 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
     }
 }
 
-impl ViewProvider for Git {
-    fn content(&self, shell: &Shell) -> ViewContent {
-        let repos = self.repositories.borrow();
-        let selection = self.selection.borrow();
-        let projects = self.workspace.open_projects();
-        let folder = |kind, id: String, label: String, children| TreeNode {
-            status: None,
-            kind: Some(kind),
-            expanded: !selection.collapsed.contains(&id),
-            id,
-            label,
-            is_folder: true,
-            children,
-        };
-        let mut roots = Vec::new();
-        for (root, status) in &repos.worktrees {
-            let key = navigation::file_id(root);
-            let (label, children) = match status {
-                Ok(status) => {
-                    let generated: Vec<_> = projects
-                        .iter()
-                        .filter_map(|project| {
-                            let (worktree, _) = repos.worktree_for_project(&project.root)?;
-                            let prefix = project.root.strip_prefix(root).ok()?;
-                            (worktree == root).then_some((project, prefix))
-                        })
-                        .flat_map(|(project, prefix)| {
-                            project.generated.iter().map(|path| prefix.join(path))
-                        })
-                        .collect();
-                    let group = |title: &str, staged: bool| {
-                        let mut children = changed_files(status, staged)
-                            .map(|(relative, kind)| TreeNode {
-                                status: Some(format!("[{}]", kind.label())),
-                                kind: Some(navigation::file_kind(&generated, relative)),
-                                id: change_row_id(title, &key, relative),
-                                label: status.files[relative]
-                                    .renamed_from
-                                    .as_ref()
-                                    .filter(|_| kind == Kind::Renamed)
-                                    .map_or_else(
-                                        || relative.display().to_string(),
-                                        |old| format!("{} → {}", old.display(), relative.display()),
-                                    ),
-                                is_folder: false,
-                                expanded: false,
-                                children: Vec::new(),
-                            })
-                            .take(MAX_VIEW_ROWS + 1)
-                            .collect::<Vec<_>>();
-                        let label = if children.len() > MAX_VIEW_ROWS {
-                            children.pop();
-                            format!("{title} (first {MAX_VIEW_ROWS} files)")
-                        } else {
-                            title.into()
-                        };
-                        folder(RowKind::Folder, format!("{title}:{key}"), label, children)
-                    };
-                    let suffix = if status.limited {
-                        " (status limit reached)"
-                    } else {
-                        ""
-                    };
-                    (
-                        format!(
-                            "{}{suffix}{}",
-                            root.display(),
-                            filter_warning(status)
-                                .map(|warning| format!(" · {warning}"))
-                                .unwrap_or_default()
-                        ),
-                        vec![group("Staged", true), group("Unstaged", false)],
-                    )
-                }
-                Err(error) => (format!("{} · Git: {error}", root.display()), Vec::new()),
-            };
-            roots.push(folder(
-                RowKind::Repository,
-                format!("repo:{key}"),
-                label,
-                children,
-            ));
-        }
-        for (project, result) in &repos.projects {
-            if let Err(error) = result {
-                roots.push(folder(
-                    RowKind::Repository,
-                    format!("error:{}", navigation::file_id(project)),
-                    format!("{} · Git: {error}", project.display()),
-                    Vec::new(),
-                ));
-            }
-        }
-        let (selected, follows) = (selection.follow).shown(VIEW, selection.selected.as_deref());
-        ViewContent::Tree(TreeModel {
-            roots,
-            selected,
-            follows,
-            input: self.commit_input(shell),
-            empty_hint: "Open a project inside a Git worktree.".into(),
-        })
-    }
+/// The mark of a folder with changed files, which leads the eye to them.
+const CHANGED_BELOW: RowMark = RowMark {
+    meaning: "",
+    sign: "•",
+    tone: Tone::Info,
+};
 
-    fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        if let ViewEvent::TreeActivate(id) = event {
-            if let Some(change) = self.repositories.borrow().change_target(&id) {
-                review::open_review(cx.shell, &change.root, Some(&change.path));
-            }
-            return Ok(());
-        }
-        match event {
-            ViewEvent::InputEdited(text) => {
-                self.edit_commit_message(text);
-                return Ok(());
-            }
-            ViewEvent::InputSubmitted(text) => return self.commit(false, &text, cx),
-            ViewEvent::InputAction { action, text } if action == "commit" || action == "amend" => {
-                return self.commit(action == "amend", &text, cx);
-            }
-            _ => {}
-        }
-        let mut selection = self.selection.borrow_mut();
-        match event {
-            ViewEvent::TreeToggle(id) => {
-                if !selection.collapsed.remove(&id) {
-                    selection.collapsed.insert(id.clone());
-                }
-                selection.selected = Some(id);
-            }
-            ViewEvent::TreeSelect(id) => {
-                if let Some(change) = self.repositories.borrow().change_target(&id) {
-                    self.show_in_front_review(cx.shell, &change.root, &change.path);
-                }
-                selection.selected = Some(id);
-            }
-            _ => return Ok(()),
-        }
-        selection.follow.pick();
-        Ok(())
-    }
-}
-
-impl Git {
-    /// Highlights the change of the active document and opens the rows above it.
-    fn follow_document(&self, shell: &Shell) {
-        let mut selection = self.selection.borrow_mut();
-        if selection.follow.update(shell, &[VIEW]).is_none() {
-            return;
-        }
-        let change = self.active_change(&selection);
-        let row = change.map(|(group, key, path)| {
-            selection.collapsed.remove(&format!("repo:{key}"));
-            selection.collapsed.remove(&format!("{group}:{key}"));
-            change_row_id(group, &key, &path)
-        });
-        selection.follow.row = row;
-    }
-
-    /// The group, worktree key and path of the active document's change. The
-    /// side the user chose comes first.
-    fn active_change(
-        &self,
-        selection: &ChangesSelection,
-    ) -> Option<(&'static str, String, PathBuf)> {
-        let repos = self.repositories.borrow();
-        let file = |target: &Target| target.root.join(&target.path);
-        let path = selection.follow.path()?.to_owned();
-        let staged = (selection.selected.as_deref())
-            .and_then(|row| repos.change_target(row))
-            .is_some_and(|target| target.staged && file(&target) == path);
-        let (root, status) = repos
-            .worktrees
-            .iter()
-            .filter(|(root, _)| path.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count())?;
-        let status = status.as_ref().ok()?;
-        let relative = path.strip_prefix(root).ok()?;
-        let side = [staged, !staged].into_iter().find(|&side| {
-            changed_files(status, side)
-                .take(MAX_VIEW_ROWS)
-                .any(|(changed, _)| changed == relative)
-        })?;
-        let group = if side { "Staged" } else { "Unstaged" };
-        Some((group, navigation::file_id(root), relative.to_owned()))
-    }
-}
-
-fn changed_files(status: &Status, staged: bool) -> impl Iterator<Item = (&Path, Kind)> {
-    status.files.iter().filter_map(move |(path, file)| {
-        let kind = if staged { file.staged } else { file.unstaged }?;
-        (kind != Kind::Ignored).then_some((path.as_path(), kind))
-    })
-}
-
-fn change_row_id(group: &str, worktree_key: &str, relative: &Path) -> String {
-    format!(
-        "{group}:{}:{worktree_key}:{}",
-        worktree_key.len(),
-        navigation::file_id(relative)
-    )
+fn is_ignored(file: &FileStatus) -> bool {
+    file.unstaged == Some(Kind::Ignored)
 }
 
 fn filter_warning(status: &Status) -> Option<String> {
@@ -862,6 +651,13 @@ pub(crate) fn deleted_project(id: &str) -> Option<&str> {
     row.starts_with(DELETED).then_some(project)
 }
 
+/// The project of a deleted row and the path of the file in it.
+pub(crate) fn deleted_file(id: &str) -> Option<(&str, PathBuf)> {
+    let (project, row) = id.split_once('/')?;
+    let path = navigation::file_id_path(row.strip_prefix(DELETED)?)?;
+    Some((project, path.into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use retrowork_platform::{Platform, ViewTarget};
@@ -876,34 +672,12 @@ mod tests {
             .build()
     }
 
-    fn staged_row(platform: &Platform, root: &Path, file: &Path) -> String {
-        let ViewContent::Tree(tree) = platform.view_content(&ViewId::literal(VIEW)).unwrap() else {
-            panic!("Changes must be a tree");
-        };
-        let root = tree
-            .roots
-            .iter()
-            .find(|row| row.label == root.to_str().unwrap())
-            .unwrap();
-        let staged = root
-            .children
-            .iter()
-            .find(|row| row.label == "Staged")
-            .unwrap();
-        staged
-            .children
-            .iter()
-            .find(|row| row.label == file.to_string_lossy())
-            .unwrap()
-            .id
-            .clone()
-    }
-
-    fn activate(platform: &mut Platform, row: String) -> Result<(), CommandError> {
-        platform.view_event(
-            &ViewTarget::View(ViewId::literal(VIEW)),
-            ViewEvent::TreeActivate(row),
-        )
+    /// The rows of the Changes view.
+    pub(super) fn changes_rows(platform: &Platform) -> TreeModel {
+        match platform.view_content(&ViewId::literal(VIEW)) {
+            Some(ViewContent::Tree(tree)) => tree,
+            _ => panic!("Changes must be a tree"),
+        }
     }
 
     pub(super) fn await_git(platform: &mut Platform, mut ready: impl FnMut(&Platform) -> bool) {
@@ -939,15 +713,15 @@ mod tests {
         (document.id, document.provider.session().unwrap())
     }
 
-    fn select_file(platform: &mut Platform, root: &Path, group: &str, path: &Path) {
+    pub(super) fn send(platform: &mut Platform, event: ViewEvent) -> Result<(), CommandError> {
+        platform.view_event(&ViewTarget::View(ViewId::literal(VIEW)), event)
+    }
+
+    fn select_file(platform: &mut Platform, root: &Path, path: &Path) {
         let service = platform.services().get::<Git>().unwrap();
         *service.repositories.borrow_mut() = Arc::new(Repositories::read(&[root.to_owned()]));
-        platform
-            .view_event(
-                &ViewTarget::View(ViewId::literal(VIEW)),
-                ViewEvent::TreeSelect(change_row_id(group, &navigation::file_id(root), path)),
-            )
-            .unwrap();
+        let row = changes::change_row_id(root, path);
+        send(platform, ViewEvent::TreeSelect(row)).unwrap();
     }
 
     #[test]
@@ -992,8 +766,7 @@ mod tests {
                 panic!("expected a tree")
             };
             assert!(tree.visible().iter().any(|(_, row)| {
-                row.label == label
-                    && row.status.as_deref() == Some(status)
+                row.display_label() == format!("{label} {status}")
                     && row.kind == Some(RowKind::GeneratedSource)
             }));
         };
@@ -1029,9 +802,7 @@ mod tests {
             root
         });
         let [first, second] = &roots;
-        let row = |group, root: &Path, name: &str| {
-            change_row_id(group, &navigation::file_id(root), Path::new(name))
-        };
+        let row = |root: &Path, name: &str| changes::change_row_id(root, Path::new(name));
         let mut platform = platform();
         let service = platform.services().get::<Git>().unwrap();
         *service.repositories.borrow_mut() = Arc::new(Repositories::read(&roots));
@@ -1040,51 +811,31 @@ mod tests {
         // The row shown as selected. It is visible, and the worktree to commit
         // stays the one the user chose below.
         let highlighted = |platform: &Platform| {
-            let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(VIEW))
-            else {
-                panic!("Changes must be a tree");
-            };
+            let tree = changes_rows(platform);
             let caption = tree.input.as_ref().unwrap().caption.as_deref();
-            assert!(caption.unwrap().starts_with("Commit to first"));
+            assert_eq!(caption, Some("Commit to first"));
             let selected = tree.selected.clone()?;
             assert!(tree.visible().iter().any(|(_, row)| row.id == selected));
             Some(selected)
         };
 
-        let group = format!("Unstaged:{}", navigation::file_id(first));
-        platform
-            .view_event(
-                &ViewTarget::View(ViewId::literal(VIEW)),
-                ViewEvent::TreeToggle(group.clone()),
-            )
-            .unwrap();
-        assert_eq!(highlighted(&platform), Some(group));
-        for (root, name, change) in [
-            (first, "same.txt", Some("Unstaged")),
-            (second, "same.txt", Some("Unstaged")),
-            (second, "clean.txt", None),
-            (first, "both.txt", Some("Unstaged")),
+        let worktree = changes::worktree_row_id(first);
+        send(&mut platform, ViewEvent::TreeToggle(worktree.clone())).unwrap();
+        assert_eq!(highlighted(&platform), Some(worktree));
+        // A folded worktree opens for the change of the active file.
+        for (root, name, changed) in [
+            (first, "same.txt", true),
+            (second, "same.txt", true),
+            (second, "clean.txt", false),
+            (first, "both.txt", true),
         ] {
             open_session(&mut platform, &root.join(name));
             assert_eq!(
                 highlighted(&platform),
-                change.map(|group| row(group, root, name))
+                changed.then(|| row(root, name)),
+                "{name}"
             );
         }
-
-        // The side the user chose stays highlighted, also after another tab.
-        let staged = row("Staged", first, "both.txt");
-        platform
-            .view_event(
-                &ViewTarget::View(ViewId::literal(VIEW)),
-                ViewEvent::TreeSelect(staged.clone()),
-            )
-            .unwrap();
-        let (both, _) = open_session(&mut platform, &first.join("both.txt"));
-        assert_eq!(highlighted(&platform), Some(staged.clone()));
-        open_session(&mut platform, &second.join("same.txt"));
-        platform.activate_document(both);
-        assert_eq!(highlighted(&platform), Some(staged));
 
         // File actions apply to the change that is highlighted.
         open_session(&mut platform, &second.join("same.txt"));
@@ -1154,12 +905,13 @@ mod tests {
         init(&root);
         fs::write(&path, "saved\n").unwrap();
         git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "Base"]);
         fs::write(&path, "changed\n").unwrap();
         let mut platform = platform();
         let (document, session) = open_session(&mut platform, &path);
 
         let ask = |platform: &mut Platform| {
-            select_file(platform, &root, "Unstaged", relative);
+            select_file(platform, &root, relative);
             platform
                 .execute(&CommandId::literal("git.discard-file"), None)
                 .unwrap();
@@ -1259,7 +1011,7 @@ mod tests {
         fs::write(module.join("file"), "next\n").unwrap();
         git(&module, &["commit", "-am", "Next"]);
         let mut platform = platform();
-        select_file(&mut platform, &root, "Unstaged", Path::new("module"));
+        select_file(&mut platform, &root, Path::new("module"));
         let error = platform
             .execute(&CommandId::literal("git.discard-file"), None)
             .unwrap_err();
@@ -1291,19 +1043,7 @@ mod tests {
         let mut platform = platform();
         let (_, session) = open_session(&mut platform, &alias);
         session.edit("unsaved draft\n".into());
-        select_file(&mut platform, &root, "Unstaged", relative);
-        let view = ViewId::literal(VIEW);
-        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
-            panic!("expected Changes tree")
-        };
-        assert!(
-            tree.input
-                .unwrap()
-                .caption
-                .unwrap()
-                .contains("Unsaved text excluded")
-        );
-
+        select_file(&mut platform, &root, relative);
         platform
             .execute(&CommandId::literal("git.stage-file"), None)
             .unwrap();
@@ -1311,14 +1051,10 @@ mod tests {
             platform.shell().status().starts_with("Staged file.")
         });
         assert!(platform.shell().status().contains("alias.txt"));
-        select_file(&mut platform, &root, "Staged", relative);
-        platform.view_content(&view).unwrap();
-        platform
-            .view_event(
-                &ViewTarget::View(view),
-                ViewEvent::InputSubmitted("Saved snapshot".into()),
-            )
-            .unwrap();
+        select_file(&mut platform, &root, relative);
+        assert_eq!(changes_rows(&platform).input.unwrap().caption, None);
+        let message = ViewEvent::InputSubmitted("Saved snapshot".into());
+        send(&mut platform, message).unwrap();
         await_git(&mut platform, |platform| {
             platform.shell().status().starts_with("Created commit.")
         });
@@ -1337,27 +1073,13 @@ mod tests {
         // alias still contains unsaved text that a message-only amend excludes.
         let status = repository::tests::snapshot(&root);
         assert!(!status.files.contains_key(relative));
-        select_file(&mut platform, &root, "Staged", relative);
-        let view = ViewId::literal(VIEW);
-        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
-            panic!("expected Changes tree");
+        select_file(&mut platform, &root, relative);
+        changes_rows(&platform);
+        let amend = ViewEvent::InputAction {
+            action: "amend".into(),
+            text: "Amended message".into(),
         };
-        assert!(
-            tree.input
-                .unwrap()
-                .caption
-                .unwrap()
-                .contains("Unsaved text excluded")
-        );
-        platform
-            .view_event(
-                &ViewTarget::View(view),
-                ViewEvent::InputAction {
-                    action: "amend".into(),
-                    text: "Amended message".into(),
-                },
-            )
-            .unwrap();
+        send(&mut platform, amend).unwrap();
         await_git(&mut platform, |platform| {
             platform.shell().status().starts_with("Amended commit.")
         });
@@ -1390,7 +1112,7 @@ mod tests {
         );
 
         let mut platform = platform();
-        select_file(&mut platform, &root, "Unstaged", relative);
+        select_file(&mut platform, &root, relative);
         platform
             .execute(&CommandId::literal("git.stage-file"), None)
             .unwrap();
@@ -1439,27 +1161,13 @@ mod tests {
         let mut platform = platform();
         let (_, session) = open_session(&mut platform, &alias);
         session.edit("unsaved alias draft\n".into());
-        select_file(&mut platform, &root, "Staged", relative);
-        let view = ViewId::literal(VIEW);
-        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
-            panic!("expected Changes tree");
+        select_file(&mut platform, &root, relative);
+        changes_rows(&platform);
+        let amend = ViewEvent::InputAction {
+            action: "amend".into(),
+            text: "Amended message".into(),
         };
-        assert!(
-            tree.input
-                .unwrap()
-                .caption
-                .unwrap()
-                .contains("Unsaved text excluded")
-        );
-        platform
-            .view_event(
-                &ViewTarget::View(view),
-                ViewEvent::InputAction {
-                    action: "amend".into(),
-                    text: "Amended message".into(),
-                },
-            )
-            .unwrap();
+        send(&mut platform, amend).unwrap();
         await_git(&mut platform, |platform| {
             platform.shell().status().starts_with("Amended commit.")
         });
@@ -1517,7 +1225,7 @@ mod tests {
 
         let mut platform = platform();
         let relative = Path::new("note.txt");
-        select_file(&mut platform, &root, "Unstaged", relative);
+        select_file(&mut platform, &root, relative);
         platform
             .execute(&CommandId::literal("git.stage-file"), None)
             .unwrap();
@@ -1527,8 +1235,9 @@ mod tests {
         assert_eq!(command(&["show", ":note.txt"], None), b"selected\n");
         assert_eq!(command(&["show", ":note.txt"], Some(&alternate)), b"base\n");
 
+        // Discarding undoes the staged part of the change too.
         fs::write(&path, "unstaged\n").unwrap();
-        select_file(&mut platform, &root, "Unstaged", relative);
+        select_file(&mut platform, &root, relative);
         platform
             .execute(&CommandId::literal("git.discard-file"), None)
             .unwrap();
@@ -1543,17 +1252,15 @@ mod tests {
         await_git(&mut platform, |platform| {
             platform.shell().status().starts_with("Discarded file")
         });
-        assert_eq!(fs::read(&path).unwrap(), b"selected\n");
+        assert_eq!(fs::read(&path).unwrap(), b"base\n");
+        assert_eq!(command(&["show", ":note.txt"], None), b"base\n");
 
-        select_file(&mut platform, &root, "Staged", relative);
-        let view = ViewId::literal(VIEW);
-        platform.view_content(&view).unwrap();
-        platform
-            .view_event(
-                &ViewTarget::View(view),
-                ViewEvent::InputSubmitted("Selected only".into()),
-            )
-            .unwrap();
+        fs::write(&path, "selected\n").unwrap();
+        git(&root, &["add", "note.txt"]);
+        select_file(&mut platform, &root, relative);
+        changes_rows(&platform);
+        let message = ViewEvent::InputSubmitted("Selected only".into());
+        send(&mut platform, message).unwrap();
         await_git(&mut platform, |platform| {
             platform.shell().status().starts_with("Created commit")
         });
@@ -1573,7 +1280,7 @@ mod tests {
         init(&root);
         fs::write(root.join("note.txt"), "staged on exit\n").unwrap();
         let mut platform = platform();
-        select_file(&mut platform, &root, "Unstaged", Path::new("note.txt"));
+        select_file(&mut platform, &root, Path::new("note.txt"));
         fs::write(root.join(".gitattributes"), "note.txt filter=pause\n").unwrap();
         fs::write(root.join(".git/filter.sh"),
             "touch .git/filter-running\nn=0\nwhile test \"$n\" -lt 200; do\n  if test -e .git/release-filter; then cat; exit; fi\n  n=$((n + 1))\n  sleep .02\ndone\nexit 1\n").unwrap();
@@ -1653,22 +1360,15 @@ mod tests {
         let service = platform.services().get::<Git>().unwrap();
         *service.repositories.borrow_mut() =
             Arc::new(Repositories::read(std::slice::from_ref(&root)));
-        let view = ViewId::literal(VIEW);
-        let row = staged_row(&platform, &root, Path::new("source.txt"));
-        platform
-            .view_event(&ViewTarget::View(view.clone()), ViewEvent::TreeSelect(row))
-            .unwrap();
-        platform.view_content(&view).unwrap();
+        let row = changes::change_row_id(&root, Path::new("source.txt"));
+        send(&mut platform, ViewEvent::TreeSelect(row)).unwrap();
+        changes_rows(&platform);
         let submit = |platform: &mut Platform| {
-            platform
-                .view_event(
-                    &ViewTarget::View(view.clone()),
-                    ViewEvent::InputAction {
-                        action: "commit".into(),
-                        text: "Keep staged snapshot".into(),
-                    },
-                )
-                .unwrap();
+            let commit = ViewEvent::InputAction {
+                action: "commit".into(),
+                text: "Keep staged snapshot".into(),
+            };
+            send(platform, commit).unwrap();
         };
         let wait = |platform: &mut Platform, expected: &str| {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1694,10 +1394,8 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&history).unwrap(), before);
         assert_eq!(git_read(&["ls-files", "--stage"]), staged);
-        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
-            panic!("expected Changes tree")
-        };
-        assert_eq!(tree.input.unwrap().initial_text, "Keep staged snapshot");
+        let input = changes_rows(&platform).input.unwrap();
+        assert_eq!(input.initial_text, "Keep staged snapshot");
 
         git(&root, &["config", "commit.gpgsign", "false"]);
         submit(&mut platform);
@@ -1726,12 +1424,9 @@ mod tests {
         let mut platform = platform();
         let git = platform.services().get::<Git>().unwrap();
         *git.repositories.borrow_mut() = Arc::new(Repositories::read(std::slice::from_ref(&root)));
-        let row = staged_row(&platform, &root, Path::new("link.txt"));
+        let row = changes::change_row_id(&root, Path::new("link.txt"));
         let open = |platform: &mut Platform| {
-            platform.view_event(
-                &ViewTarget::View(ViewId::literal(VIEW)),
-                ViewEvent::TreeSelect(row.clone()),
-            )?;
+            send(platform, ViewEvent::TreeSelect(row.clone()))?;
             platform.execute(&CommandId::literal("git.open-file"), None)
         };
         let error = open(&mut platform).unwrap_err();
@@ -1830,15 +1525,7 @@ mod tests {
         let projects = [root.clone(), nested.clone()];
         std::fs::remove_file(&removed).unwrap();
         *git_service.repositories.borrow_mut() = Arc::new(Repositories::read(&projects));
-        let leaf = |path: &str| TreeNode {
-            status: None,
-            kind: None,
-            id: navigation::file_id(Path::new(path)),
-            label: "file.txt".into(),
-            is_folder: false,
-            expanded: false,
-            children: Vec::new(),
-        };
+        let leaf = |path: &str| TreeNode::leaf(navigation::file_id(Path::new(path)), "file.txt");
         let mut outer = vec![leaf("nested/file.txt")];
         let mut inner = vec![leaf("file.txt")];
         git_service.decorate(&root, &[PathBuf::from("nested")], &mut outer);
@@ -1859,23 +1546,22 @@ mod tests {
             ["file.txt"]
         );
 
-        let outer_row = staged_row(&platform, &root, Path::new("nested/file.txt"));
+        let outer_row = changes::change_row_id(&root, Path::new("nested/file.txt"));
         let reviewed = |platform: &Platform| {
             let front = platform.shell().front_document().unwrap();
             assert_eq!(front.kind.as_str(), review::KIND);
             PathBuf::from(&front.resource)
         };
-        activate(&mut platform, outer_row.clone()).unwrap();
+        send(&mut platform, ViewEvent::TreeActivate(outer_row.clone())).unwrap();
         assert_eq!(reviewed(&platform), root);
 
         std::fs::write(&file, "inner staged\n").unwrap();
         git(&nested, &["add", "file.txt"]);
         *git_service.repositories.borrow_mut() = Arc::new(Repositories::read(&projects));
-        let inner_row = staged_row(&platform, &nested, Path::new("file.txt"));
-        assert_ne!(outer_row, inner_row);
-        activate(&mut platform, inner_row).unwrap();
+        let inner_row = changes::change_row_id(&nested, Path::new("file.txt"));
+        send(&mut platform, ViewEvent::TreePreview(inner_row)).unwrap();
         assert_eq!(reviewed(&platform), nested);
-        activate(&mut platform, outer_row).unwrap();
+        send(&mut platform, ViewEvent::TreeActivate(outer_row)).unwrap();
         assert_eq!(reviewed(&platform), root);
     }
 }

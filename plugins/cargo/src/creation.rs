@@ -163,23 +163,21 @@ impl ViewProvider for Creation {
         ViewContent::InputForm(
             lines,
             InputModel {
-                initial_text: String::new(),
                 revision: form.revision,
                 placeholder: "Package name".into(),
-                clear_on_submit: false,
                 actions: vec![
                     InputAction {
                         id: "binary",
-                        label: "Binary",
+                        label: "Binary".into(),
                         enabled: true,
                     },
                     InputAction {
                         id: "library",
-                        label: "Library",
+                        label: "Library".into(),
                         enabled: true,
                     },
                 ],
-                caption: None,
+                ..InputModel::default()
             },
         )
     }

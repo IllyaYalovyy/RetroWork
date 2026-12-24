@@ -205,6 +205,12 @@ pub fn open_source_file(shell: &mut Shell, path: &Path) {
     shell.open_document_with_event(source_kind(), resource, open_event());
 }
 
+/// Shows `path` for a look: in a tab that the next such file takes over, and
+/// without moving the keyboard.
+pub fn preview_source_file(shell: &mut Shell, path: &Path) {
+    shell.preview_document(source_kind(), path.display().to_string());
+}
+
 /// Finishes a navigation begun with [`go_to_source_file`]: moves the cursor of
 /// `path` to `point` without adding to the navigation history again.
 pub fn reveal_source(shell: &mut Shell, path: &Path, point: TextPoint) {

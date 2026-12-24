@@ -379,27 +379,23 @@ impl ViewProvider for SourcesView {
         groups.dedup();
         let roots = groups
             .into_iter()
-            .map(|group| TreeNode {
-                status: None,
-                kind: None,
-                id: format!("{GROUP_PREFIX}{group}"),
-                label: group.to_owned(),
-                is_folder: true,
-                expanded: !state.collapsed_groups.contains(group),
-                children: state
-                    .sources
-                    .iter()
-                    .filter(|source| source.group == group)
-                    .map(|source| TreeNode {
-                        status: None,
-                        kind: None,
-                        id: format!("{SOURCE_PREFIX}{}", source.id),
-                        label: source.title.clone(),
-                        is_folder: false,
-                        expanded: false,
-                        children: Vec::new(),
-                    })
-                    .collect(),
+            .map(|group| {
+                TreeNode::folder(
+                    format!("{GROUP_PREFIX}{group}"),
+                    group.to_owned(),
+                    !state.collapsed_groups.contains(group),
+                    state
+                        .sources
+                        .iter()
+                        .filter(|source| source.group == group)
+                        .map(|source| {
+                            TreeNode::leaf(
+                                format!("{SOURCE_PREFIX}{}", source.id),
+                                source.title.clone(),
+                            )
+                        })
+                        .collect(),
+                )
             })
             .collect();
         ViewContent::Tree(TreeModel {
@@ -438,7 +434,9 @@ impl ViewProvider for SourcesView {
             | ViewEvent::Native(_)
             | ViewEvent::InputSubmitted(_)
             | ViewEvent::InputEdited(_)
-            | ViewEvent::InputAction { .. } => {}
+            | ViewEvent::InputAction { .. }
+            | ViewEvent::TreeCheck(_)
+            | ViewEvent::TreePreview(_) => {}
         }
         Ok(())
     }
@@ -509,7 +507,9 @@ impl ViewProvider for LogDocumentView {
             | ViewEvent::Native(_)
             | ViewEvent::InputSubmitted(_)
             | ViewEvent::InputEdited(_)
-            | ViewEvent::InputAction { .. } => {}
+            | ViewEvent::InputAction { .. }
+            | ViewEvent::TreeCheck(_)
+            | ViewEvent::TreePreview(_) => {}
         }
         Ok(())
     }

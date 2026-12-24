@@ -1118,7 +1118,19 @@ impl ProjectWorkspace {
                 }
                 _ => session.rename_selection = None,
             }
-            // A read started before this callback may still contain the old name.
+        }
+        self.files_changed(id, cx);
+    }
+
+    /// Reads the folders of the project `id` again after they were changed
+    /// from here.
+    pub(super) fn files_changed(&self, id: u64, cx: &mut CommandContext<'_>) {
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(session) = state.session_mut(id) else {
+                return;
+            };
+            // A read that is under way may still have the old files.
             session.navigation.revision += 1;
             if let Some(watch) = &session.refresh.watch {
                 watch.request(TREE);

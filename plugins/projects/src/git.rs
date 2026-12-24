@@ -6,4 +6,4 @@ mod repository;
 mod review;
 mod workbench;
 
-pub(super) use workbench::{Git, deleted_project};
+pub(super) use workbench::{DELETED, Git, deleted_file, deleted_project};

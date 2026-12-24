@@ -348,7 +348,10 @@ fn workspace(platform: &Platform) -> Rc<ProjectWorkspace> {
     platform.services().get::<ProjectWorkspace>().unwrap()
 }
 
+/// Opens a folder from the field of the Projects view.
 fn open(platform: &mut Platform, directory: &Path) {
+    platform.shell_mut().show_view(ViewId::literal(VIEW_TREE));
+    platform.flush_requests().unwrap();
     platform
         .view_event(
             &view(VIEW_TREE),
@@ -434,7 +437,7 @@ fn opening_a_directory_shows_its_units_and_targets() {
     let shown: Vec<(usize, String, String)> = tree
         .visible()
         .into_iter()
-        .map(|(depth, node)| (depth, node.id.clone(), node.label.clone()))
+        .map(|(depth, node)| (depth, node.id.clone(), node.display_label()))
         .collect();
     assert!(
         shown
@@ -623,7 +626,7 @@ fn closing_workspace_during_reload_reports_each_created_package() {
 }
 
 #[test]
-fn open_folder_command_brings_the_tree_forward_and_asks_for_a_folder() {
+fn open_folder_command_brings_files_forward_and_asks_for_a_folder() {
     let mut platform = platform();
     execute(&mut platform, COMMAND_OPEN).unwrap();
     assert_eq!(
@@ -631,7 +634,7 @@ fn open_folder_command_brings_the_tree_forward_and_asks_for_a_folder() {
             .shell()
             .active_view(ViewLocation::Left)
             .map(|view| view.as_str()),
-        Some(VIEW_TREE)
+        Some(retrowork_projects::VIEW_FILES)
     );
     assert_eq!(
         match platform.shell_mut().take_path_request().unwrap() {
@@ -1794,12 +1797,6 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
     };
     platform.shell_mut().show_view(ViewId::literal(VIEW_FILES));
     platform.flush_requests().unwrap();
-    platform
-        .view_event(
-            &view(VIEW_FILES),
-            ViewEvent::TreeToggle("p1/files/file:.".into()),
-        )
-        .unwrap();
     settle(&mut platform, "Files lists the project directories", |p| {
         files(p)
             .visible()
@@ -1846,17 +1843,18 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
         .unwrap();
 
     execute(&mut platform, COMMAND_RENAME_FILE).unwrap();
-    let Some(retrowork_platform::PathRequest::Rename(request)) =
+    let Some(retrowork_platform::PathRequest::Name(request)) =
         platform.shell_mut().take_path_request()
     else {
         panic!("expected a file rename prompt");
     };
-    assert_eq!(request.source, source);
+    assert_eq!(request.name, source.file_name().unwrap().to_string_lossy());
+    assert_eq!(request.args["source"], source.to_str().unwrap());
 
     let rename = |platform: &mut Platform, name| {
         platform.execute(
             &request.command,
-            Some(&serde_json::json!({"source": request.source, "name": name})),
+            Some(&serde_json::json!({"source": request.args["source"], "name": name})),
         )
     };
     assert!(rename(&mut platform, "../escaped.rs").is_err());
@@ -2026,7 +2024,7 @@ fn restart_restores_the_renamed_selection_under_a_directory_alias() {
         )
         .unwrap();
     execute(&mut platform, COMMAND_RENAME_FILE).unwrap();
-    let Some(retrowork_platform::PathRequest::Rename(request)) =
+    let Some(retrowork_platform::PathRequest::Name(request)) =
         platform.shell_mut().take_path_request()
     else {
         panic!("expected a file rename prompt");
@@ -2034,7 +2032,7 @@ fn restart_restores_the_renamed_selection_under_a_directory_alias() {
     platform
         .execute(
             &request.command,
-            Some(&serde_json::json!({"source": request.source, "name": "renamed.rs"})),
+            Some(&serde_json::json!({"source": request.args["source"], "name": "renamed.rs"})),
         )
         .unwrap();
     let renamed = "p1/file:real/nested/renamed.rs";
@@ -2162,7 +2160,7 @@ fn rename_to_a_matching_display_name_selects_only_the_destination_after_restart(
         p.shell().document(id).unwrap().provider.session().is_some()
     });
     execute(&mut platform, COMMAND_RENAME_FILE).unwrap();
-    let Some(retrowork_platform::PathRequest::Rename(request)) =
+    let Some(retrowork_platform::PathRequest::Name(request)) =
         platform.shell_mut().take_path_request()
     else {
         panic!("expected a file rename prompt");
@@ -2170,7 +2168,7 @@ fn rename_to_a_matching_display_name_selects_only_the_destination_after_restart(
     platform
         .execute(
             &request.command,
-            Some(&serde_json::json!({"source": request.source, "name": "�.rs"})),
+            Some(&serde_json::json!({"source": request.args["source"], "name": "�.rs"})),
         )
         .unwrap();
     let renamed = "p1/file:src/�.rs";
@@ -3424,9 +3422,13 @@ fn argument_saves_exclude_git_discard_and_projects_rename_until_published() {
     open(&mut platform, &root);
     type_into(&mut platform, "r-new", "Named").unwrap();
     let indexed = shared_file(&root);
-    for args in [&["init", "-q"][..], &["add", "--", CONFIG_PATH]] {
+    for args in [
+        "init -q",
+        &format!("add -- {CONFIG_PATH}"),
+        "-c user.name=Fixture -c user.email=fixture@example.invalid commit -q --no-gpg-sign -m Base",
+    ] {
         let result = std::process::Command::new("git")
-            .args(args)
+            .args(args.split(' '))
             .current_dir(&root)
             .output()
             .unwrap();
@@ -3445,9 +3447,8 @@ fn argument_saves_exclude_git_discard_and_projects_rename_until_published() {
         tree.roots
             .into_iter()
             .flat_map(|repo| repo.children)
-            .filter(|group| group.label == "Unstaged")
-            .flat_map(|group| group.children)
-            .find(|file| file.label.starts_with(CONFIG_PATH))
+            .find(|file| file.display_label() == format!("{CONFIG_PATH} [Modified]"))
+            .filter(|file| file.check == Some(retrowork_platform::changes::Staged::No))
             .map(|file| file.id)
     };
     settle(&mut platform, "the config appears in Git Changes", |p| {
@@ -4330,7 +4331,13 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
         [
             pair("open", COMMAND_OPEN_ITEM),
             pair("open-declaration", "projects.open-declaration"),
+            pair("new-file", "projects.new-file"),
+            pair("new-folder", "projects.new-folder"),
             pair("rename-file", COMMAND_RENAME_FILE),
+            pair("delete-file", "projects.delete-file"),
+            pair("copy-path", "projects.copy-path"),
+            pair("copy-relative-path", "projects.copy-relative-path"),
+            pair("open-containing-folder", "projects.open-containing-folder"),
             pair("open-in-terminal", "projects.open-in-terminal"),
             pair("build", COMMAND_BUILD),
             pair("run", COMMAND_RUN),
@@ -4343,7 +4350,12 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
         [
             pair("open", COMMAND_OPEN_ITEM),
             pair("new-file", "projects.new-file"),
+            pair("new-folder", "projects.new-folder"),
             pair("rename-file", COMMAND_RENAME_FILE),
+            pair("delete-file", "projects.delete-file"),
+            pair("copy-path", "projects.copy-path"),
+            pair("copy-relative-path", "projects.copy-relative-path"),
+            pair("open-containing-folder", "projects.open-containing-folder"),
             pair("open-in-terminal", "projects.open-in-terminal"),
         ]
     );
@@ -4436,7 +4448,7 @@ fn retry_discovery_uses_an_already_published_configuration() {
     });
     let published = fs::read(&config).unwrap();
     assert!(workspace(&platform).project().is_none());
-    assert!(tree(&platform).roots[0].label.starts_with("⚠ "));
+    assert!(tree(&platform).roots[0].severity.is_some());
     fs::remove_file(broken_facts).unwrap();
 
     platform
@@ -4450,7 +4462,7 @@ fn retry_discovery_uses_an_already_published_configuration() {
     });
     assert_eq!(fs::read(config).unwrap(), published);
     assert_eq!(tree(&platform).roots.len(), 1);
-    assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
+    assert!(!tree(&platform).roots[0].severity.is_some());
 }
 
 #[test]
@@ -4463,7 +4475,7 @@ fn a_cancelled_retry_and_successful_test_leave_the_last_build_failure_visible() 
 
     execute(&mut platform, COMMAND_BUILD).unwrap();
     finish(&mut platform);
-    let marked = |platform: &Platform| tree(platform).roots[0].label.starts_with("⚠ ");
+    let marked = |platform: &Platform| tree(platform).roots[0].severity.is_some();
     assert!(marked(&platform));
 
     execute(&mut platform, COMMAND_TEST).unwrap();
@@ -4520,12 +4532,12 @@ fn absolute_open_clears_a_relative_discovery_failure() {
     settle(&mut platform, "relative discovery fails", |p| {
         !workspace(p).is_discovering()
     });
-    assert!(tree(&platform).roots[0].label.starts_with("⚠ "));
+    assert!(tree(&platform).roots[0].severity.is_some());
 
     fs::remove_file(failing).unwrap();
     open(&mut platform, &directory);
     assert_eq!(tree(&platform).roots.len(), 1);
-    assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
+    assert!(!tree(&platform).roots[0].severity.is_some());
 }
 
 #[test]
@@ -4569,7 +4581,8 @@ fn retry_restored_symlink(retry_before_configured: bool) {
         });
     };
     assert!(roots(&platform).is_empty());
-    assert!(tree(&platform).roots[0].label.contains("⚠ project-link"));
+    assert_eq!(tree(&platform).roots[0].state(), "[error]");
+    assert_eq!(tree(&platform).roots[0].label, "project-link");
     let failed = health(&platform);
     assert_eq!(failed.len(), 2);
     assert!(failed[0].label.contains("is not a directory"));
@@ -4588,7 +4601,8 @@ fn retry_restored_symlink(retry_before_configured: bool) {
         );
         assert_eq!(failed_again[1].label, "↻ Retry Discovery");
         assert_eq!(tree(&platform).roots.len(), 1);
-        assert!(tree(&platform).roots[0].label.contains("⚠ project-target"));
+        assert_eq!(tree(&platform).roots[0].state(), "[error]");
+        assert_eq!(tree(&platform).roots[0].label, "project-target");
         fs::remove_dir(&target).unwrap();
         failed_again[1].id.clone()
     } else {
@@ -4599,7 +4613,7 @@ fn retry_restored_symlink(retry_before_configured: bool) {
     assert_eq!(roots(&platform), [target.canonicalize().unwrap()]);
     assert!(health(&platform).is_empty());
     assert_eq!(tree(&platform).roots.len(), 1);
-    assert!(!tree(&platform).roots[0].label.starts_with("⚠ "));
+    assert!(!tree(&platform).roots[0].severity.is_some());
 }
 
 fn editor_session(platform: &mut Platform, path: &Path) -> document_session::DocumentSession {
@@ -5031,12 +5045,14 @@ target = "bin:obsolete"
         work.is_running() && work.problems().len() == 1
     });
     let original = work.project().unwrap();
+    let failed = |platform: &Platform| {
+        let project = tree(platform).roots.remove(0);
+        (project.detail.expect("a kind of project")).ends_with("see Project Health")
+    };
 
     fs::write(&manifest, "invalid\n").unwrap();
     execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
-    settle(&mut platform, "the reload failure", |platform| {
-        tree(platform).roots[0].label.starts_with("⚠ ")
-    });
+    settle(&mut platform, "the reload failure", failed);
     assert!(Arc::ptr_eq(&work.project().unwrap(), &original));
     assert_eq!(work.scope(), target);
     assert!(work.is_running());
@@ -5050,7 +5066,7 @@ target = "bin:obsolete"
         &mut platform,
         "reconciliation keeps the session and replaces metadata",
         |platform| {
-            !tree(platform).roots[0].label.starts_with("⚠ ")
+            !failed(platform)
                 && work.project().unwrap().units[0]
                     .targets
                     .iter()

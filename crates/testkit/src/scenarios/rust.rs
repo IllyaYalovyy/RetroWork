@@ -439,7 +439,7 @@ pub(super) fn until_answered(
 /// Opens the workspace fixture and the `main.rs` of its `app` binary, and
 /// returns the resource of that document.
 pub fn open_workspace_main(ui: &mut Ui<'_>) -> Outcome<String> {
-    ui.expect_present(PROJECTS_TAB)?;
+    ui.click(PROJECTS_TAB)?;
     ui.press("ctrl-o")?;
     type_project(ui, "workspace", "app")?;
     select_workspace_main(ui)

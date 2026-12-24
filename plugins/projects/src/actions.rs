@@ -1424,7 +1424,8 @@ impl ProjectWorkspace {
                 "the generated index is missing; build documentation again",
             ));
         }
-        cx.shell.open_html(index);
+        cx.shell
+            .ask_desktop(retrowork_platform::DesktopRequest::Open(index));
         Ok(())
     }
 }

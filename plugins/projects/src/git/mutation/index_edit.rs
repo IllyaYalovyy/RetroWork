@@ -1,6 +1,7 @@
 //! Keeps Git's index lock from validation through publication.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs::{self, File, FileTimes, OpenOptions},
     io,
@@ -10,20 +11,22 @@ use std::{
 
 use retrowork_platform::task::ProcessSpec;
 
-use super::{Target, WriteTask, checked, git, query, query_index};
+use super::{WriteTask, checked, git, query, query_index};
 use crate::git::index::{MAX_INDEX_BYTES, native_path};
 
 const COLLISION: &str = "This Git operation would also change another index path";
 
-/// Runs Git on a private copy while holding the real index lock. Only selected
-/// entries may change. Failure drops the lock and leaves the original index.
+/// Runs Git on a private copy while holding the real index lock. Only the
+/// entries of `paths` may change. Failure drops the lock and leaves the
+/// original index.
 pub(super) fn edit(
     task: &WriteTask,
-    target: &Target,
+    root: &Path,
+    paths: &[PathBuf],
     change: impl FnOnce(&ProcessSpec) -> Result<(), String>,
 ) -> Result<(), String> {
     task.check_cancelled()?;
-    let repo = gix::open(&target.root).map_err(|error| error.to_string())?;
+    let repo = gix::open(root).map_err(|error| error.to_string())?;
     let index = native_path(&repo);
     reject_symlink(&index)?;
     let mut lock = IndexLock::acquire(&index)?;
@@ -35,7 +38,7 @@ pub(super) fn edit(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error(error)),
     }
-    let mut spec = git(&target.root);
+    let mut spec = git(root);
     spec.env.insert(
         "GIT_INDEX_FILE".into(),
         alternate
@@ -44,15 +47,15 @@ pub(super) fn edit(
             .into(),
     );
 
-    let paths: Vec<_> = std::iter::once(target.path.as_path())
-        .chain(target.renamed_from.as_deref())
+    let paths: BTreeSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let above: BTreeSet<&Path> = (paths.iter())
+        .flat_map(|path| path.ancestors().skip(1))
         .collect();
     let before = entries(&spec)?;
     if records(&before).any(|(_, path)| {
-        !paths.contains(&path)
-            && paths
-                .iter()
-                .any(|selected| path.starts_with(selected) || selected.starts_with(path))
+        !paths.contains(path)
+            && (above.contains(path)
+                || (path.ancestors().skip(1)).any(|folder| paths.contains(folder)))
     }) {
         return Err(COLLISION.into());
     }
@@ -66,12 +69,12 @@ pub(super) fn edit(
     change(&hook.recording_spec)?;
     task.check_cancelled()?;
     let after = entries(&spec)?;
-    let other = |path| !paths.contains(&path);
+    let other = |path: &Path| !paths.contains(path);
     if !records(&before)
-        .filter(|(_, path)| other(*path))
+        .filter(|(_, path)| other(path))
         .map(|(record, _)| record)
         .eq(records(&after)
-            .filter(|(_, path)| other(*path))
+            .filter(|(_, path)| other(path))
             .map(|(record, _)| record))
     {
         return Err(COLLISION.into());
@@ -87,7 +90,7 @@ pub(super) fn edit(
             lock.publish(result, &index)?;
             // Native Git ignores the notification hook's exit status.
             task.run(
-                git(&target.root).args([
+                git(root).args([
                     "hook",
                     "run",
                     "--ignore-missing",

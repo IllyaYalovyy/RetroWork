@@ -28,25 +28,18 @@ pub(super) fn units(
         .map(|unit| {
             let mut children = unit.targets.iter().map(|target| {
                 let mut row = TreeNode {
-                    status: None,
-                    kind: Some(RowKind::Target),
-                    id: target_node(&unit.id, target),
-                    label: target.label(),
-                    is_folder: false,
-                    expanded: false,
-                    children: vec![],
-                };
+                    detail: Some(target.kind.label().into()),
+                    title: Some(target.label()),
+                    ..TreeNode::leaf(target_node(&unit.id, target), &*target.name)
+                }
+                .of_kind(RowKind::Target);
                 target_row(unit, target, &mut row);
                 row
             });
             let mut rows = Vec::new();
-            let mut label = unit.name.clone();
+            let mut default = false;
             if let Some(workspace) = &project.workspace {
-                if workspace.default_members.contains(&unit.id) {
-                    label.push_str(" (default member)");
-                } else {
-                    label.push_str(" (workspace member)");
-                }
+                default = project.units.len() > 1 && workspace.default_members.contains(&unit.id);
                 let mut targets = unit.targets.iter().map(|target| &target.kind).peekable();
                 while let Some(kind) = targets.next() {
                     let mut group = vec![children.next().expect("one row per target")];
@@ -56,6 +49,10 @@ pub(super) fn units(
                     if group.len() == 1 {
                         rows.append(&mut group);
                     } else {
+                        // Their folder names the kind already.
+                        for row in &mut group {
+                            row.detail = None;
+                        }
                         rows.push(folder(
                             group_id(&unit.id, kind),
                             group_name(kind).into(),
@@ -81,20 +78,18 @@ pub(super) fn units(
                 } else {
                     Vec::new()
                 };
-                let title = if workspace.warning.is_some() {
-                    "Dependencies (declared)"
-                } else {
-                    "Dependencies"
-                };
-                rows.push(folder(id, title.into(), false, nodes));
+                rows.push(TreeNode {
+                    detail: (workspace.warning.as_ref()).map(|_| "declared".into()),
+                    ..folder(id, "Dependencies".into(), false, nodes)
+                });
             } else {
                 rows.extend(children);
             }
             let mut row = TreeNode {
-                status: None,
-                kind: Some(RowKind::Package),
-                ..folder(unit_node(&unit.id), label, true, rows)
-            };
+                detail: default.then(|| "default member".into()),
+                ..TreeNode::folder(unit_node(&unit.id), &*unit.name, true, rows)
+            }
+            .of_kind(RowKind::Package);
             package_row(unit, &mut row);
             row
         })
@@ -119,15 +114,7 @@ fn group_name(kind: &TargetKind) -> &str {
 }
 
 fn folder(id: String, label: String, expanded: bool, children: Vec<TreeNode>) -> TreeNode {
-    TreeNode {
-        status: None,
-        kind: Some(RowKind::Folder),
-        id,
-        label,
-        is_folder: true,
-        expanded,
-        children,
-    }
+    TreeNode::folder(id, label, expanded, children).of_kind(RowKind::Folder)
 }
 
 /// Gets the owning unit of a target group or dependency row.
@@ -207,13 +194,10 @@ impl<'a> Rows<'a, '_> {
                 ancestors.pop();
             }
             rows.push(TreeNode {
-                status: None,
                 kind: Some(RowKind::Package),
-                id,
-                label,
                 is_folder: next.is_some(),
-                expanded: false,
                 children,
+                ..TreeNode::leaf(id, label)
             });
         }
         rows
@@ -221,15 +205,7 @@ impl<'a> Rows<'a, '_> {
 }
 
 fn link(id: String, label: &str) -> TreeNode {
-    TreeNode {
-        status: None,
-        kind: None,
-        id,
-        label: label.into(),
-        is_folder: false,
-        expanded: false,
-        children: vec![],
-    }
+    TreeNode::leaf(id, label)
 }
 
 /// Finds a branch's edges and its package ancestors for cycle detection.

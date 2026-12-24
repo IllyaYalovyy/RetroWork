@@ -3,8 +3,12 @@
 //!
 //! It contributes
 //!
-//! - the **Projects** tree (left dock), showing packages, targets and modules;
 //! - the **Files** tree (left dock), browsing each project's disk layout;
+//! - the **Projects** tree (left dock), showing packages, targets and modules;
+//! - commands that create, rename, delete and find files, with buttons, keys
+//!   and context menu items in both trees;
+//! - **Git Changes** (left dock), where check boxes choose what the next commit
+//!   contains, and the review of all changed files of a worktree;
 //! - **Build**, **Run**, **Test** and **Stop** (Run menu, toolbar, F11, F6,
 //!   Alt+F6, Ctrl+F2) on the selected scope, or for Run, on the target of the
 //!   active run configuration;
@@ -23,9 +27,9 @@
 //!   Tests** and **Rerun Failed Tests** (Run menu), which repeat that run's
 //!   project scope and options for the chosen tests;
 //! - context menus: **Open** (the selected file or target source), **Build**,
-//!   **Run**, **Test** and **Close Project** on Projects nodes, and **Rerun
-//!   Tests** and **Rerun Failed Tests** on Test Results nodes. The workbench
-//!   selects the node under the pointer first, so they act on it;
+//!   **Run**, **Test** and **Close Project** on nodes of the project trees, and
+//!   **Rerun Tests** and **Rerun Failed Tests** on Test Results nodes. The
+//!   workbench selects the node under the pointer first, so they act on it;
 //! - the [`ProjectRegistry`] service that build-tool plugins register a
 //!   [`ProjectProvider`] with.
 //!
@@ -43,6 +47,7 @@ mod coverage;
 mod dep_info;
 mod dependencies;
 mod discovery;
+mod files;
 mod follow;
 mod git;
 mod health;
@@ -64,6 +69,7 @@ pub use configurations::RunConfiguration;
 pub use coverage::{CoverageCounts, CoverageFile, CoverageRead, CoverageReport};
 pub use dep_info::{CompilerInputs, DependencyFiles};
 pub use dependencies::DependencyPackage;
+pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use health::ProjectIssue;
 use problems::{ProblemDetailsView, ProblemsView};
 pub use registry::ProjectRegistry;
@@ -912,21 +918,6 @@ impl ProjectWorkspace {
         session.navigation.rename_leaf(local)
     }
 
-    fn selected_files_directory(&self) -> Result<PathBuf, String> {
-        let state = self.state.borrow();
-        state
-            .highlighted_item()
-            .filter(|(_, id)| navigation::is_disk_id(id))
-            .and_then(|(session, id)| {
-                session
-                    .navigation
-                    .directory(id)
-                    .map(Path::to_owned)
-                    .or_else(|| session.navigation.leaf(id)?.parent().map(Path::to_owned))
-            })
-            .ok_or_else(|| "Select a location in Files".into())
-    }
-
     /// Prompts for a new name or renames the exact file captured by the prompt.
     fn rename_file(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let source = self.selected_file().map_err(CommandError::failed)?;
@@ -971,11 +962,17 @@ impl ProjectWorkspace {
             }
             return Ok(());
         }
-        cx.shell
-            .choose_rename_path(retrowork_platform::RenamePathRequest {
-                source,
-                command: CommandId::literal(COMMAND_RENAME_FILE),
-            });
+        let name = (source.file_name().unwrap_or(source.as_os_str())).to_string_lossy();
+        let args = [("source".to_owned(), serde_json::json!(source))];
+        cx.shell.ask_name(retrowork_platform::NameRequest {
+            kind: "rename-file",
+            title: format!("Rename {name}"),
+            detail: "References in code stay as they are.".into(),
+            confirm: "Rename",
+            name: name.into_owned(),
+            command: CommandId::literal(COMMAND_RENAME_FILE),
+            args: args.into_iter().collect(),
+        });
         Ok(())
     }
 
@@ -1050,28 +1047,19 @@ impl Module for ProjectsModule {
         cx.observe_documents(workspace.clone());
         let git = git::Git::contribute(cx, workspace.clone())?;
 
-        cx.view(
-            ViewId::literal(VIEW_TREE),
-            "Projects",
-            ViewLocation::Left,
-            10,
-            Rc::new(TreeView {
+        let trees = [VIEW_FILES, VIEW_TREE].map(|view| {
+            let tree = TreeView {
                 workspace: workspace.clone(),
                 git: git.clone(),
-                files: false,
-            }),
-        )?;
-        cx.view(
-            ViewId::literal(VIEW_FILES),
-            "Files",
-            ViewLocation::Left,
-            11,
-            Rc::new(TreeView {
-                workspace: workspace.clone(),
-                git,
-                files: true,
-            }),
-        )?;
+                files: view == VIEW_FILES,
+            };
+            (view, Rc::new(tree))
+        });
+        let names = ["Files", "Projects"].into_iter().zip(10..);
+        for ((view, tree), (name, order)) in trees.iter().zip(names) {
+            let view = ViewId::literal(view);
+            cx.view(view, name, ViewLocation::Left, order, tree.clone())?;
+        }
         cx.view(
             ViewId::literal(VIEW_HEALTH),
             "Project Health",
@@ -1110,7 +1098,7 @@ impl Module for ProjectsModule {
         let open = CommandId::literal(COMMAND_OPEN);
         let opened = workspace.clone();
         cx.command(open.clone(), "Open Folder", move |cx| {
-            cx.shell.show_view(ViewId::literal(VIEW_TREE));
+            files::show_tree(cx.shell);
             if let Some(directory) = cx
                 .args
                 .and_then(|args| args.get("directory"))
@@ -1223,7 +1211,7 @@ impl Module for ProjectsModule {
             "Close Project",
             CommandId::literal(COMMAND_CLOSE),
             None,
-            40,
+            500,
         )?;
         let opened = Rc::clone(&workspace);
         cx.register_command(
@@ -1284,48 +1272,17 @@ impl Module for ProjectsModule {
                 Ok(())
             }),
         )?;
-        let file_items = MenuContext::TreeNode(ViewId::literal(VIEW_FILES));
-        for items in [project_items.clone(), file_items.clone()] {
+        for view in [VIEW_TREE, VIEW_FILES] {
             cx.context_menu_item(
-                items.clone(),
+                MenuContext::TreeNode(ViewId::literal(view)),
                 "open",
                 "Open",
                 CommandId::literal(COMMAND_OPEN_ITEM),
                 None,
                 0,
             )?;
-            cx.context_menu_item(
-                items,
-                "rename-file",
-                "Rename File…",
-                rename.clone(),
-                None,
-                5,
-            )?;
         }
-        let new_file = CommandId::literal("projects.new-file");
-        let selected = workspace.clone();
-        cx.register_command(
-            CommandDefinition::new(new_file.clone(), "New File", move |cx| {
-                cx.shell
-                    .choose_new_path(retrowork_platform::NewPathRequest {
-                        directory: selected
-                            .selected_files_directory()
-                            .map_err(CommandError::failed)?,
-                        name: "untitled.rs".into(),
-                        command: CommandId::literal(retrowork_editor::COMMAND_NEW_FILE),
-                    });
-                Ok(())
-            })
-            .available_when(|_, services, _| {
-                services
-                    .get::<ProjectWorkspace>()
-                    .ok_or("Project service unavailable")?
-                    .selected_files_directory()
-                    .map(drop)
-            }),
-        )?;
-        cx.context_menu_item(file_items, "new-file", "New File…", new_file, None, 2)?;
+        ProjectWorkspace::contribute_files(cx, &workspace, trees)?;
 
         cx.menu(MenuId::literal(MENU_RUN), "Run", 160)?;
         coverage::contribute(cx, &workspace)?;
@@ -1437,7 +1394,7 @@ impl Module for ProjectsModule {
                 title,
                 CommandId::literal(command),
                 (command == COMMAND_RUN).then(|| serde_json::json!({ "selection": true })),
-                10 + order,
+                400 + order,
             )?;
             cx.key_binding(key, CommandId::literal(command), None)?;
         }

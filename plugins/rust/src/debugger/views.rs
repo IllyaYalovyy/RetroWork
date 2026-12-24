@@ -4,13 +4,12 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentId, InputModel, MenuId, Shell, TextModel, TreeModel, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider,
+    DocumentId, InputModel, MenuId, Shell, TextModel, TreeModel, TreeNode, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewProvider,
 };
 
 use super::{
     Debugger, MENU,
-    inspection::leaf,
     session::{Phase, Rule},
 };
 
@@ -109,17 +108,17 @@ impl ViewProvider for View {
                     });
                 };
                 let selected = session.selected_watch;
-                let mut roots = vec![leaf("new", "New watch")];
+                let mut roots = vec![TreeNode::leaf("new", "New watch")];
                 roots.extend(session.watches.iter().map(|(id, watch)| {
                     let value = if watch.result.is_empty() {
                         "Waiting for a stopped frame"
                     } else {
                         &watch.result
                     };
-                    leaf(id.to_string(), format!("{} = {value}", watch.expression))
+                    TreeNode::leaf(id.to_string(), format!("{} = {value}", watch.expression))
                 }));
                 if selected.is_some() {
-                    roots.push(leaf("remove", "Remove selected watch"));
+                    roots.push(TreeNode::leaf("remove", "Remove selected watch"));
                 }
                 ViewContent::Tree(TreeModel {
                     roots,
@@ -166,7 +165,9 @@ impl ViewProvider for View {
                         if supported {
                             let current =
                                 session.rule(&edit.file, edit.line, rule).unwrap_or("None");
-                            model.roots.push(leaf(id, format!("{title}: {current}")));
+                            model
+                                .roots
+                                .push(TreeNode::leaf(id, format!("{title}: {current}")));
                             if edit.rule == Some(rule) {
                                 model.selected = Some(id.into());
                                 model.input =
@@ -305,11 +306,9 @@ fn expression(text: &str) -> Result<&str, CommandError> {
 fn input(revision: u64, placeholder: &str) -> InputModel {
     InputModel {
         revision,
-        initial_text: String::new(),
         placeholder: placeholder.into(),
         clear_on_submit: true,
-        actions: Vec::new(),
-        caption: None,
+        ..InputModel::default()
     }
 }
 

@@ -50,14 +50,8 @@ impl ViewProvider for FollowingTree {
         let caret = (shell.active_document())
             .and_then(|document| document.provider.analysis_session())
             .map(|session| session.cursor());
-        let node = |row: usize| retrowork_platform::TreeNode {
-            status: None,
-            kind: None,
-            id: row.to_string(),
-            label: format!("Symbol {row}"),
-            children: Vec::new(),
-            is_folder: false,
-            expanded: false,
+        let node = |row: usize| {
+            retrowork_platform::TreeNode::leaf(row.to_string(), format!("Symbol {row}"))
         };
         ViewContent::Tree(retrowork_platform::TreeModel {
             roots: (0..SYMBOLS).map(node).collect(),
@@ -601,15 +595,7 @@ struct ContextTree(Rc<ContextSelection>);
 
 impl ViewProvider for ContextTree {
     fn content(&self, _: &Shell) -> ViewContent {
-        let leaf = |id: &str| retrowork_platform::TreeNode {
-            status: None,
-            kind: None,
-            id: id.into(),
-            label: format!("Node {id}"),
-            children: Vec::new(),
-            is_folder: false,
-            expanded: false,
-        };
+        let leaf = |id: &str| retrowork_platform::TreeNode::leaf(id, format!("Node {id}"));
         ViewContent::Tree(retrowork_platform::TreeModel {
             roots: vec![leaf("a"), leaf("b")],
             selected: self.0.node.borrow().clone(),

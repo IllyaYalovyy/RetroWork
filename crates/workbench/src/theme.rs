@@ -11,7 +11,7 @@ use std::{cell::Cell, sync::Arc};
 
 use gpui::{
     App, Rgba,
-    component::{ActiveTheme as _, Colorize as _, Theme, ThemeMode},
+    component::{ActiveTheme as _, Theme, ThemeMode},
 };
 use retrowork_platform::{ActivationContext, ActivationError, SettingDefinition, Tone};
 use serde::{Deserialize, Serialize};
@@ -86,8 +86,10 @@ struct Palette {
     hover: Rgba,
     selection: Rgba,
     selection_text: Rgba,
+    quiet_selection: Rgba,
     accent: Rgba,
     info: Rgba,
+    success: Rgba,
     warning: Rgba,
     error: Rgba,
 }
@@ -96,7 +98,11 @@ impl Palette {
     fn of(theme: &Theme) -> Self {
         // A tone is the theme's signal colour pulled toward the text colour, so
         // it stays readable on the surface in both light and dark themes.
-        let tone = |signal: gpui::Hsla| signal.mix(theme.foreground, 0.6).into();
+        // Mixed as light, since a mix of hues would be another colour.
+        let text = Rgba::from(theme.foreground);
+        let tone = |signal: gpui::Hsla| text.blend(signal.opacity(0.6).into());
+        // Colours of labels and icons have to stay readable on it.
+        let tint = if theme.mode.is_dark() { 0.5 } else { 0.28 };
         Self {
             chrome: theme.tab_bar.into(),
             chrome_dark: theme.secondary.into(),
@@ -107,10 +113,12 @@ impl Palette {
             text: theme.foreground.into(),
             text_muted: theme.muted_foreground.into(),
             hover: theme.list_hover.into(),
-            selection: theme.primary.into(),
-            selection_text: theme.primary_foreground.into(),
+            selection: theme.list_active_border.opacity(tint).into(),
+            selection_text: theme.foreground.into(),
+            quiet_selection: theme.foreground.opacity(0.09).into(),
             accent: theme.link.into(),
             info: tone(theme.info),
+            success: tone(theme.success),
             warning: tone(theme.warning),
             error: tone(theme.danger),
         }
@@ -167,6 +175,10 @@ pub(crate) fn selection() -> Rgba {
 pub(crate) fn selection_text() -> Rgba {
     palette().selection_text
 }
+/// The selection of a view without the keyboard.
+pub(crate) fn quiet_selection() -> Rgba {
+    palette().quiet_selection
+}
 pub(crate) fn accent() -> Rgba {
     palette().accent
 }
@@ -177,6 +189,7 @@ pub(crate) fn tone(tone: Tone) -> Rgba {
         Tone::Normal => palette.text,
         Tone::Muted => palette.text_muted,
         Tone::Info => palette.info,
+        Tone::Success => palette.success,
         Tone::Warning => palette.warning,
         Tone::Error => palette.error,
     }

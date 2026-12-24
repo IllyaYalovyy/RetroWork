@@ -99,9 +99,9 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    choose **Run > Debug**. Check for the verified breakpoint and execution
    line when the program stops. Use **Shift+F2** to end the debug session.
 5. Use **Ctrl+Shift+F** to search project text. Open the file from a matching
-   line. In a Git worktree, use **Ctrl+Alt+G** and double-click a changed
-   file to review its diff. Save the intended revisions, stage them in
-   Git Changes, enter a message and click **Commit**.
+   line. In a Git worktree, use **Ctrl+Alt+G** and click a changed file to
+   review it. Check the files for the commit in Changes, enter a message and
+   click **Commit**.
 6. Exit normally and reopen RetroWork to recover the saved project and
    source tabs. After an interruption, choose **Restore** when offered
    and save the recovered draft. Open **Project > Project Health** to
@@ -109,13 +109,25 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    manifest or restore the tool in the project's toolchain, then use the
    reported Reload or Restart action.
 
-Projects, Git Changes, Search Results and Find File show icons beside their
-row labels. Projects uses distinct icons for projects, packages, targets,
-modules, folders, generated sources and files. A line at the left edge marks
-the active project. Git status stays visible beside shortened paths.
-Generated-source icons follow the project's configured roots, even for
-deleted files shown by Git.
-The same file icon is used across file extensions.
+**Files** shows the folders of each open project as they are on disk, and
+**Projects** shows its packages, targets and modules. The colour of a name and
+the letter at the end of its row tell its state in Git. A mark before the
+letter shows errors and warnings, also on the folders above.
+
+| In a tree | Use |
+|---|---|
+| Look at a file, in a tab that the next one takes over | A click, or Space |
+| Open a file to work in it | A double-click, or Enter |
+| Keep the tab of a file you look at | Edit it, or double-click its tab |
+| Move, open and close folders | The arrow keys, Page Up, Page Down, Home, End |
+| Rename, delete, or copy the path of a file | F2, Delete, Ctrl+C |
+| Go back to the editor | Escape |
+| Find the file of the editor in the tree | Alt+F1 |
+
+The buttons beside the tabs create a file or folder in the selected folder,
+find the file of the editor and close all folders. A new name can lead through
+new folders, such as `parser/tokens.rs`. Delete moves the file or folder to the
+trash of the desktop after a question. A right-click shows everything else.
 
 Projects, Files and Changes follow the active file. When you open a file,
 switch tabs, jump to a definition or problem, or go Back or Forward, the view
@@ -166,12 +178,15 @@ shows failures and any missing-tool instructions.
 
 ## Git status and change review
 
-Projects labels changed and ignored files and shows the active project's
-branch or detached commit in the status bar. Open View > Git Changes
-(Ctrl+Alt+G) to see staged and unstaged changes by worktree.
+View > Git Changes (Ctrl+Alt+G) lists the changed files of each worktree. A
+checked file goes into the next commit, and a dash means that only a part of
+it does. A click or Space changes that, for one file or for the whole
+worktree. A click on a file shows it in the review, and the arrow keys take
+the review along from file to file. The branch or detached commit of the
+active project is in the status bar.
 
-View > Review Changes (Ctrl+Alt+E), the toolbar button or a double-click on a
-file in Changes opens the review. It shows all changed files of a worktree in
+View > Review Changes (Ctrl+Alt+E), its toolbar button or a click on a file in
+Changes opens the review. It shows all changed files of a worktree in
 one tab, with the old text beside the working file. The working side is the
 file itself in its ordinary editor. Type in it, and the changes follow at
 once. Undo, completion, diagnostics and navigation work as in the file's own
@@ -190,12 +205,13 @@ tab, and Go to Definition stays in the review when the review shows the file.
 With lines selected, Ctrl+Alt+A and Ctrl+Alt+R act on those lines only.
 An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file
 first, exactly as it is. Discarding a new file deletes it and asks before.
-Right-click a file in Changes to stage, unstage or discard it as a whole.
+The arrow at the end of a row in Changes discards the file as a whole.
 
-Enter a message in Changes and choose Commit or Amend for the named
-worktree. Git uses the staged snapshot with your configured identity, hooks
-and signing. Failures appear in Output and keep the draft available for
-retry. The message field accepts one line. Editor drafts remain in the editor.
+Enter a message above the list and choose Commit, or press Ctrl+Enter. Enter
+starts another line. A file is saved when you check it. Git makes the commit
+from the checked files with your configured identity, hooks and signing.
+Failures appear in Output and keep the message for another try. Amend adds the
+checked files to the last commit and replaces its message.
 [Limits of Git status and the review](docs/architecture.md#git-status)
 
 ## Switch branches and sync with remotes

@@ -88,7 +88,7 @@ pub use command::{
 pub use contribution::{
     ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,
-    StatusProgress, ToolbarItem, ViewLocation, ViewSpec,
+    StatusProgress, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
 };
 pub use groups::{EditorGroup, EditorGroups, GroupId, SplitAxis};
 pub use gutter::{
@@ -99,9 +99,9 @@ pub use layout::{DockLayout, DockState};
 pub use line_edit::{LineCommand, LineEdit, TextChange};
 pub use model::{
     CloseError, FilterModel, Followed, Indentation, IndentationOrigin, InputAction, InputModel,
-    PropertyModel, Reveal, RowKind, Severity, SourceChoiceEvent, SourceChoices, SourceModel,
-    SourceStyle, TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint, Tone,
-    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
+    PropertyModel, Reveal, RowAction, RowKind, RowMark, Severity, SourceChoiceEvent, SourceChoices,
+    SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint,
+    Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
 };
 pub use module::{
     ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind, ModuleManifest,
@@ -118,9 +118,9 @@ pub use settings::{
     Setting, SettingDefinition, SettingEntry, SettingProblem, SettingSource, Settings,
 };
 pub use shell::{
-    Confirmation, Document, DocumentId, FocusTarget, FolderRequest, NewPathRequest, OutputLog,
-    PathRequest, Question, RenamePathRequest, ResourceChange, SavePathRequest, Shell, Trace,
-    TraceEvent,
+    Confirmation, DesktopRequest, Document, DocumentId, FocusTarget, FolderRequest, NameRequest,
+    NewPathRequest, OutputLog, PathRequest, Question, ResourceChange, SavePathRequest, Shell,
+    Trace, TraceEvent,
 };
 pub use state::{LoadOutcome, PersistedState, StateStore};
 

@@ -235,44 +235,22 @@ impl ViewProvider for HealthView {
             .into_iter()
             .flat_map(|entry| {
                 [
-                    TreeNode {
-                        status: None,
-                        kind: None,
-                        id: entry.id.clone(),
-                        label: entry.title,
-                        is_folder: false,
-                        expanded: false,
-                        children: vec![],
-                    },
-                    TreeNode {
-                        status: None,
-                        kind: None,
-                        id: format!("{}/action", entry.id),
-                        label: format!("↻ {}", entry.action),
-                        is_folder: false,
-                        expanded: false,
-                        children: vec![],
-                    },
+                    TreeNode::leaf(entry.id.clone(), entry.title),
+                    TreeNode::leaf(
+                        format!("{}/action", entry.id),
+                        format!("↻ {}", entry.action),
+                    ),
                 ]
             })
             .collect();
         let state = self.0.state.borrow();
         for failure in &state.discovery_failures {
-            roots.extend(
-                failure
-                    .details
-                    .iter()
-                    .enumerate()
-                    .map(|(index, detail)| TreeNode {
-                        status: None,
-                        kind: None,
-                        id: format!("discovery-detail-{}-{index}", failure.generation),
-                        label: format!("{} · {detail}", failure.name()),
-                        is_folder: false,
-                        expanded: false,
-                        children: vec![],
-                    }),
-            );
+            roots.extend(failure.details.iter().enumerate().map(|(index, detail)| {
+                TreeNode::leaf(
+                    format!("discovery-detail-{}-{index}", failure.generation),
+                    format!("{} · {detail}", failure.name()),
+                )
+            }));
         }
         for session in std::iter::once(&state.active).chain(state.others.values()) {
             let Some(ProjectSession {
@@ -287,14 +265,11 @@ impl ViewProvider for HealthView {
                     .project_details(&session.configured.facts)
                     .into_iter()
                     .enumerate()
-                    .map(|(index, detail)| TreeNode {
-                        status: None,
-                        kind: None,
-                        id: format!("details-{}-{index}", session.id),
-                        label: format!("{} · {detail}", project.name),
-                        is_folder: false,
-                        expanded: false,
-                        children: vec![],
+                    .map(|(index, detail)| {
+                        TreeNode::leaf(
+                            format!("details-{}-{index}", session.id),
+                            format!("{} · {detail}", project.name),
+                        )
                     }),
             );
         }

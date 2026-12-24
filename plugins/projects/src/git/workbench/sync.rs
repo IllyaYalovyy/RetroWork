@@ -345,12 +345,14 @@ impl BranchForm {
             ("Filter branches", "switch", "Switch")
         };
         InputModel {
-            initial_text: String::new(),
             revision: self.revision,
-            caption: None,
             placeholder: placeholder.into(),
-            clear_on_submit: false,
-            actions: vec![InputAction { id, label, enabled }],
+            actions: vec![InputAction {
+                id,
+                label: label.into(),
+                enabled,
+            }],
+            ..InputModel::default()
         }
     }
 }
@@ -833,15 +835,7 @@ impl ViewProvider for SyncView {
         let roots: Vec<_> = matches
             .by_ref()
             .take(MAX_MATCHES)
-            .map(|branch| TreeNode {
-                status: None,
-                kind: None,
-                id: branch.reference.clone(),
-                label: branch.label.clone(),
-                is_folder: false,
-                expanded: false,
-                children: Vec::new(),
-            })
+            .map(|branch| TreeNode::leaf(branch.reference.clone(), branch.label.clone()))
             .collect();
         let enabled = roots.len() == 1
             || roots

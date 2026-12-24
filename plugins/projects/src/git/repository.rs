@@ -34,6 +34,8 @@ use gix::{
     },
 };
 
+use retrowork_platform::{RowMark, Tone, changes::Staged};
+
 use super::index::{MAX_INDEX_BYTES, invalid_index, read as read_index};
 const SCAN_TIME: Duration = Duration::from_secs(3);
 const MAX_COMPARE_BYTES: u64 = 32 * 1024 * 1024;
@@ -67,14 +69,59 @@ impl Kind {
             Self::Ignored => "Ignored",
         }
     }
+
+    /// The state as the row of a file shows it.
+    pub(super) fn mark(self) -> RowMark {
+        let (sign, tone) = match self {
+            Self::Added => ("A", Tone::Success),
+            Self::Untracked => ("U", Tone::Success),
+            Self::Modified => ("M", Tone::Info),
+            Self::Renamed => ("R", Tone::Info),
+            Self::Deleted => ("D", Tone::Error),
+            Self::Conflicted => ("!", Tone::Error),
+            Self::Ignored => ("", Tone::Muted),
+        };
+        RowMark {
+            meaning: self.label(),
+            sign,
+            tone,
+        }
+    }
 }
 
 /// One path can have both staged and unstaged changes.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FileStatus {
     pub(super) staged: Option<Kind>,
     pub(super) unstaged: Option<Kind>,
     pub(super) renamed_from: Option<PathBuf>,
+}
+
+impl FileStatus {
+    /// What the user sees happened to the file since the last commit.
+    pub(super) fn kind(&self) -> Option<Kind> {
+        match (self.staged, self.unstaged) {
+            (_, Some(Kind::Conflicted)) => Some(Kind::Conflicted),
+            (Some(Kind::Added), Some(Kind::Modified)) => Some(Kind::Added),
+            // The index gave the file up, but it is still on disk.
+            (Some(Kind::Deleted), Some(Kind::Untracked)) => Some(Kind::Modified),
+            (staged, unstaged) => unstaged.or(staged),
+        }
+    }
+
+    /// The kind of a file that a commit could contain.
+    pub(super) fn change(&self) -> Option<Kind> {
+        self.kind().filter(|kind| *kind != Kind::Ignored)
+    }
+
+    /// How much of the change is in the index.
+    pub(super) fn in_index(&self) -> Staged {
+        match (self.staged, self.unstaged) {
+            (None, _) => Staged::No,
+            (Some(_), Some(_)) => Staged::Partly,
+            (Some(_), None) => Staged::Yes,
+        }
+    }
 }
 
 /// Read-only snapshot of one worktree, keyed by repository-relative paths.

@@ -547,6 +547,7 @@ impl Workbench {
         let before = std::mem::take(&mut review.order);
         review.order = model.files.iter().map(|file| file.id.clone()).collect();
         review.files.retain(|id, _| review.order.contains(id));
+        review.leave_gone_file(&before);
         review.row_height = f64::from(f32::from(drawn.row_height));
         let (sections, height) = stack(
             (review.order.iter()).map(|id| review.files[id].rows() as f64 * review.row_height),
@@ -605,6 +606,9 @@ impl Workbench {
             });
         }
         let Some(mut goal) = review.goal.take() else {
+            if review.order.is_empty() {
+                self.work_on(drawn.key.1, None, window, cx);
+            }
             return;
         };
         let Some(index) = review.order.iter().position(|id| *id == goal.file) else {
@@ -676,14 +680,25 @@ impl Workbench {
         if reached.is_none() && free {
             review.focus.focus(window, cx);
         }
-        // Commands act on this file from now on.
-        let (before, host) = (shell_active(&self.platform), drawn.key.1);
-        (self.platform.shell_mut()).focus_held_document(host, reached);
+        self.work_on(drawn.key.1, reached, window, cx);
+    }
+
+    /// Lets commands act on `file`, a part of the review `host`, or on the
+    /// review itself.
+    fn work_on(
+        &mut self,
+        host: DocumentId,
+        file: Option<DocumentId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = shell_active(&self.platform);
+        (self.platform.shell_mut()).focus_held_document(host, file);
         if shell_active(&self.platform) != before {
             let owner = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 let _ = owner.update(cx, |this, cx| {
-                    this.platform.focus_held_document(host, reached);
+                    this.platform.focus_held_document(host, file);
                     this.after_change(window, cx);
                 });
             });

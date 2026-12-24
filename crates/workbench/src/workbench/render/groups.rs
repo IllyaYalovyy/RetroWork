@@ -17,6 +17,8 @@ struct DocumentTab {
     document: DocumentId,
     element_id: String,
     title: String,
+    /// Whether the next file that is looked at takes the tab over.
+    preview: bool,
     folder: Option<String>,
 }
 
@@ -118,6 +120,7 @@ impl Workbench {
                     document.title.clone()
                 },
                 folder,
+                preview: shell.is_preview(document.id),
             })
             .collect();
         let selected = (documents.iter())
@@ -181,12 +184,17 @@ impl Workbench {
             element_id,
             title,
             folder,
+            preview,
         } = tab;
         let close_id = format!("{element_id}.close");
         self.tab(element_id, &title, folder, selected, emphasized)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            .when(preview, |tab| tab.italic())
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.shutdown.is_some() {
                     return;
+                }
+                if event.click_count() > 1 {
+                    this.platform.shell_mut().keep_document(document);
                 }
                 this.platform.activate_tab(group, document);
                 this.clicked_tab = Some(document);
