@@ -14,3 +14,6 @@ ignore-dev-dependencies = true
 
 [rustc_apfloat]
 accepted = ["Apache-2.0 WITH LLVM-exception"]
+
+[xxhash-rust]
+accepted = ["BSL-1.0"]

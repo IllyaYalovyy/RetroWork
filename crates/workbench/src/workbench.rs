@@ -85,15 +85,30 @@ pub fn init(cx: &mut App) {
     render::bind_table_keys(cx);
 }
 
-/// Opens a window showing `platform`.
+/// Opens a window showing `platform`. Dropping the task before it completes
+/// cancels the request.
 pub fn open_workbench(
     platform: Platform,
     options: WindowOptions,
     cx: &mut App,
-) -> gpui::Result<(AnyWindowHandle, Entity<Workbench>)> {
+) -> Task<gpui::Result<(AnyWindowHandle, Entity<Workbench>)>> {
     gpui::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workbench::new(platform, window, cx))
     })
+}
+
+/// Opens a workbench window of the default size in a test.
+#[cfg(test)]
+fn open_test_workbench(
+    platform: Platform,
+    cx: &mut gpui::TestAppContext,
+) -> (AnyWindowHandle, Entity<Workbench>) {
+    let opening = cx.update(|cx| {
+        init(cx);
+        open_workbench(platform, WindowOptions::default(), cx)
+    });
+    cx.run_until_parked();
+    (futures::FutureExt::now_or_never(opening).expect("the window opened")).unwrap()
 }
 
 /// Scroll position and what the last frame showed of one virtualized list.

@@ -2,6 +2,7 @@
 //! with input delivered as platform events.
 
 use super::*;
+use futures::FutureExt as _;
 
 /// How long GPUI waits under a resting pointer before it shows a tooltip.
 const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
@@ -28,7 +29,7 @@ impl Headless {
         platform: Platform,
         (width, height): (u16, u16),
     ) -> Self {
-        let (window, workbench) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             retrowork_workbench::init(cx);
             open_workbench(
                 platform,
@@ -41,9 +42,12 @@ impl Headless {
                 },
                 cx,
             )
-            .expect("open the workbench window")
         });
         cx.run_until_parked();
+        let (window, workbench) = opening
+            .now_or_never()
+            .expect("the window opened")
+            .expect("open the workbench window");
         Self {
             cx: cx.clone(),
             window,

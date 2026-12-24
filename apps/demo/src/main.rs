@@ -69,29 +69,40 @@ fn main() -> ExitCode {
             app_id: Some("io.github.yalovyy.RetroWork".into()),
             ..Default::default()
         };
-        let (window, workbench) = match open_workbench(platform, window_options, cx) {
-            Ok(opened) => opened,
+        let opening = open_workbench(platform, window_options, cx);
+        cx.spawn(async move |cx| match opening.await {
+            Ok((window, workbench)) => cx.update(|cx| opened(&options, window, workbench, cx)),
             Err(error) => {
                 eprintln!("retrowork: cannot open a window: {error:#}");
                 std::process::exit(1);
             }
-        };
-        if let Some(path) = &options.exit_report {
-            automation::write_exit_report_on_quit(path.clone(), workbench.clone(), cx);
-        }
-        if let Some(socket) = &options.automation_socket
-            && let Err(error) = automation::serve(socket, window, workbench, cx)
-        {
-            // A test run that asked for automation must not continue without it.
-            eprintln!(
-                "retrowork: cannot serve automation on {}: {error}",
-                socket.display()
-            );
-            std::process::exit(1);
-        }
-        cx.activate(true);
+        })
+        .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// Starts what `options` asked for once the window is open.
+fn opened(
+    options: &Options,
+    window: gpui::AnyWindowHandle,
+    workbench: gpui::Entity<retrowork_workbench::Workbench>,
+    cx: &mut gpui::App,
+) {
+    if let Some(path) = &options.exit_report {
+        automation::write_exit_report_on_quit(path.clone(), workbench.clone(), cx);
+    }
+    if let Some(socket) = &options.automation_socket
+        && let Err(error) = automation::serve(socket, window, workbench, cx)
+    {
+        // A test run that asked for automation must not continue without it.
+        eprintln!(
+            "retrowork: cannot serve automation on {}: {error}",
+            socket.display()
+        );
+        std::process::exit(1);
+    }
+    cx.activate(true);
 }
 
 /// Lets a native test hold the worker before it checks the search baselines.

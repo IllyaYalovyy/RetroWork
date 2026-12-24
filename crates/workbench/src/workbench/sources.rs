@@ -1202,10 +1202,7 @@ mod tests {
         let platform = Platform::builder()
             .module(EditableSources(Rc::new(documents)))
             .build();
-        let (window, workbench) = cx.update(|cx| {
-            crate::init(cx);
-            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
-        });
+        let (window, workbench) = open_test_workbench(platform, cx);
         open_resource(cx, window, &workbench, sources[0].0);
         (window, workbench, sessions)
     }
@@ -1658,10 +1655,7 @@ mod tests {
         let platform = Platform::builder()
             .module(Switchable(Arc::from("(a)"), language.clone()))
             .build();
-        let (window, workbench) = cx.update(|cx| {
-            crate::init(cx);
-            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
-        });
+        let (window, workbench) = open_test_workbench(platform, cx);
         let run = |cx: &mut TestAppContext, change: &dyn Fn(&mut Workbench)| {
             cx.update_window(window, |_, window, cx| {
                 workbench.update(cx, |workbench, cx| {
@@ -1699,10 +1693,7 @@ mod tests {
         let platform = Platform::builder()
             .module(RustSource(large_source()))
             .build();
-        let (window, workbench) = cx.update(|cx| {
-            crate::init(cx);
-            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
-        });
+        let (window, workbench) = open_test_workbench(platform, cx);
         let run = |cx: &mut TestAppContext, change: &dyn Fn(&mut Workbench)| {
             cx.update_window(window, |_, window, cx| {
                 workbench.update(cx, |workbench, cx| {

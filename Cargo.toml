@@ -44,11 +44,11 @@ retrowork-projects = { path = "plugins/projects" }
 retrowork-rust = { path = "plugins/rust" }
 retrowork-workbench = { path = "crates/workbench" }
 
-# GPUI stack. `gpui-kit` pins the matching `gpui-pre` snapshot (=0.3.12) and the
+# GPUI stack. `gpui-kit` pins the matching `gpui-pre` snapshot (=0.3.16) and the
 # Longbridge component crates. Upgrade them together and rerun `bash scripts/check.sh`.
 # It is imported under the name `gpui` because GPUI's derive macros emit
 # `gpui::` paths and the kit re-exports all of GPUI at its root.
-gpui = { package = "gpui-kit", version = "=0.10.0" }
+gpui = { package = "gpui-kit", version = "=0.13.0" }
 
 # Reads `.editorconfig` files for the indentation of a source file.
 ec4rs = "1.2"

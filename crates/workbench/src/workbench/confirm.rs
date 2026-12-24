@@ -245,10 +245,7 @@ mod tests {
             launching,
         }))));
         let platform = Platform::builder().module(launch).build();
-        let (window, workbench) = cx.update(|cx| {
-            crate::init(cx);
-            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
-        });
+        let (window, workbench) = open_test_workbench(platform, cx);
         cx.update_window(window, |_, window, cx| {
             workbench.update(cx, |workbench, cx| {
                 // A failed thread spawn drops the shutdown handle and sender

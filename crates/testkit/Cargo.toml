@@ -22,6 +22,7 @@ url = { workspace = true }
 x11rb = { workspace = true }
 
 [dev-dependencies]
+futures = { workspace = true }
 retrowork-platform = { workspace = true, features = ["test-support"] }
 # Enables GPUI's headless test platform for the tests in `tests/` only; the
 # end-to-end runner and the demo executable are built without it.

@@ -505,10 +505,7 @@ mod tests {
     #[gpui::test]
     fn a_change_before_the_menu_is_drawn_leaves_it_the_keyboard(cx: &mut TestAppContext) {
         let platform = Platform::builder().module(Menu).build();
-        let (window, workbench) = cx.update(|cx| {
-            crate::init(cx);
-            crate::open_workbench(platform, WindowOptions::default(), cx).unwrap()
-        });
+        let (window, workbench) = open_test_workbench(platform, cx);
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             workbench.update(cx, |workbench, cx| {

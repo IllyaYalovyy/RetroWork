@@ -174,7 +174,7 @@ The fork supplies the same line-hunk interface and newline-aware tokens this
 feature needs from imara-diff 0.2. Adding upstream 0.2 would duplicate the
 algorithm and the existing gutter's dependency.
 
-The pinned gpui-component 0.10.0 `Diff` virtualizes unified and split patches,
+The pinned gpui-component `Diff` virtualizes unified and split patches,
 but both columns in split mode belong to its read-only row list. It cannot
 host the ordinary `EditorState` in one column, and its display offsets
 include rows for patch metadata and omissions. The editor component draws
@@ -221,7 +221,7 @@ attach and disconnect requests for process control. Test fixtures use the
 existing Python 3 prerequisite to call Linux `prctl` for a deliberately
 denied attach and then authorize tracing by the runner and its descendants.
 
-Use the tree and table from the existing `gpui-component` 0.10.0,
+Use the tree and table from the existing `gpui-component`,
 re-exported by `gpui-kit`, for variable expansion and thread and frame
 selection. Their scrolling and keyboard navigation are reused through the
 workbench's platform-model bridge. The plugin sends adapter-provided value
@@ -388,19 +388,32 @@ its storage and update costs. No new external tool is required.
   `regex::Captures::expand` directly. The regex crate uses the same expansion
   routine, but its public capture type would require matching again. The
   shared routine can also enforce the memory limit before copying a capture.
-- The preview uses the existing `gpui-component` 0.10.0 diff and the
+- The preview uses the existing `gpui-component` diff and the
   unified-patch adapter shared with the language-edit preview. Component
   checkboxes supply per-match and per-file selection. There are no new
   dependencies or external tools.
 
-## UI stack: GPUI through GPUI Kit 0.10.0
+## UI stack: GPUI through GPUI Kit 0.13.0
 
-Status: accepted for the foundation, 2026-11-17.
+Status: accepted for the foundation, 2026-11-17. Moved from 0.10.0 to 0.13.0
+on 2026-12-24.
 
-**Decision.** Use GPUI through the `gpui-kit` crate, pinned to `=0.10.0`
-(imported as `gpui`). It brings the matching GPUI snapshot `gpui-pre =0.3.12`,
-`gpui-base` and `gpui-component` 0.10.0, all Apache-2.0. `Cargo.lock` is
-committed and every gate uses `--locked`.
+**Decision.** Use GPUI through the `gpui-kit` crate, pinned to `=0.13.0`
+(imported as `gpui`). It brings the matching GPUI snapshot `gpui-pre =0.3.16`,
+`gpui-base` and `gpui-component` 0.13.0, all Apache-2.0. `Cargo.lock` is
+committed and every gate uses `--locked`. Its file watcher, `notify` 9, brings
+`xxhash-rust` under the Boost license (BSL-1.0). That license is permissive
+and asks for no notice in binaries, so the license list accepts it for this
+one crate.
+
+**Why 0.13.0.** Since 0.12 the editor can show blank rows beside a line
+(`SpacerProvider`), fill whole rows (`LineDecorationProvider`) and tell where
+a row is drawn (`row_bounds`). Two editors need these to stay level with each
+other while one of them is edited, which change review depends on. Versions 1.0
+and 1.1 have the same interfaces, but cannot be locked together with the
+embedded rust-analyzer crates: Cargo also resolves the kit's web backend, which
+is never built here, and it needs `unicode-properties` 0.1.3 where those crates
+need 0.1.5.
 
 **Why.** GPUI is the toolkit chosen for the project. GPUI Kit pins a GPUI
 snapshot together with a component library tested against it, and ships a
@@ -425,7 +438,7 @@ each needs a stable semantic id and a NetBeans-like look. Replacing them
 with kit components later is possible.
 
 Projects, Git Changes, Search Results and Find File use the pinned
-`gpui-component` 0.10.0 `Icon` component. The existing kit's Lucide catalog
+`gpui-component` `Icon` component. The existing kit's Lucide catalog
 has dedicated package, target, module and generated-source glyphs beyond
 the default component bundle. Registering the full kit catalog also
 supplies the controls' existing icons through the same asset source.
@@ -574,7 +587,7 @@ defaults, and the Settings document shows them.
   the platform now depends on it too. The folders holding the files are
   watched non-recursively, which also sees atomic replacement. Events are
   coalesced into one pending read on the UI thread.
-- **View: GPUI Kit's `setting` module (gpui-component 0.10.0).** The
+- **View: GPUI Kit's `setting` module (gpui-component).** The
   `Settings` layout gives the sidebar, groups, item layout and the search
   filter; values are drawn as read-only `SettingField::render` elements with
   the source and restart notes. Its editable fields are not used, because
@@ -624,7 +637,7 @@ Status: implemented, 2026-11-22.
 files, validation, precedence and live reload. The editor reads them for each
 document; the workbench reads the theme.
 
-- **Theme: gpui-component 0.10.0's theme (already a dependency).** The
+- **Theme: gpui-component's theme (already a dependency).** The
   workbench calls `Theme::change` for light and dark and
   `Theme::sync_system_appearance` for `system`, and watches
   `Window::observe_window_appearance` to follow the desktop. Its two bundled
@@ -911,7 +924,7 @@ is per machine and not per project, and the window size is not saved.
 
 ## Find, Replace and Go to Line
 
-- **Search engine: the editor component's own search (gpui-component 0.10.0,
+- **Search engine: the editor component's own search (gpui-component,
   `input/search.rs`), plus the `regex` crate.** A search without the whole-word
   and regular-expression options uses the component's search session for
   matching, highlighting, counting, stepping and replacing, driven with
@@ -964,7 +977,7 @@ is per machine and not per project, and the window size is not saved.
 No library or tool was added. The choices, with what was reused:
 
 - **Indent and Outdent are the editor component's.** Its block `Indent` and
-  `Outdent` actions (gpui-component 0.10.0, `input/editor/indent.rs`) indent
+  `Outdent` actions (gpui-component, `input/editor/indent.rs`) indent
   every selected line as one undo step and keep the selection. The workbench
   sends them to the focused editor instead of editing the text itself.
 - **Auto-close, step-over and Enter indentation are the component's.**
@@ -1003,8 +1016,8 @@ No library or tool was added. The choices, with what was reused:
 
 ## Command palette
 
-No library was added. The palette uses the `command` module of gpui-component
-0.10.0, already a dependency through GPUI Kit, and Nucleo, already used by the
+No library was added. The palette uses the `command` module of gpui-component,
+already a dependency through GPUI Kit, and Nucleo, already used by the
 File Finder. The Nucleo version moved to the workspace's dependencies so that
 the platform and the File Finder share it.
 
@@ -1031,7 +1044,7 @@ the platform and the File Finder share it.
 ## Context menus
 
 No library or tool was added. The menus use the `menu` module of
-gpui-component 0.10.0, already a dependency through GPUI Kit. The choices,
+gpui-component, already a dependency through GPUI Kit. The choices,
 with what was reused:
 
 - **The library's `PopupMenu` draws every context menu.** It gives keyboard
@@ -1142,7 +1155,7 @@ the process stays alive until queued cleanup finishes.
 
 ## Workspace language edits
 
-Use the `diff` module in the existing `gpui-component` 0.10.0 re-export
+Use the `diff` module in the existing `gpui-component` re-export
 from GPUI Kit for the preview. The component takes unified patch input.
 Use `similar` 2.7.0, already in the lockfile, to produce line hunks from
 in-memory texts. This keeps diff calculation independent of Git and
@@ -1279,7 +1292,7 @@ and [rustup environment variables](https://rust-lang.github.io/rustup/environmen
 ## Editor gutter marks
 
 Use the source editor's `GutterDecorationCollection` from the pinned
-`gpui-component` 0.10.0 API. It reserves and paints the strip beside line
+`gpui-component` API. It reserves and paints the strip beside line
 numbers and accounts for scrolling and folding. `DiffGutterMarker` renders
 in the separate diff viewer and addresses lines on a side of a diff. The
 diagnostic API underlines text ranges and presents diagnostic messages.
@@ -1307,7 +1320,7 @@ executable supplies the tokens. The native scenario uses the existing XTEST
 runner to compare rendered foregrounds against Tree-sitter with the setting
 disabled in each theme.
 
-Keep the pinned GPUI Kit 0.10.0 editor and its Tree-sitter adapter.
+Keep the pinned GPUI Kit editor and its Tree-sitter adapter.
 GPUI Base's public `EditorState::create_decorations_collection` accepts
 byte ranges and foreground styles layered over syntax. Its
 `DocumentRangeSemanticTokensProvider` asks for the whole buffer via its
