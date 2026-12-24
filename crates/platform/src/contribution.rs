@@ -13,11 +13,11 @@ use crate::{
     activation::ExtensionPointHandler,
     command::{CommandContext, CommandError, CommandSpec, RegisteredCommand},
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
-    model::{Severity, ViewProvider},
+    model::{Severity, Tone, ViewProvider},
     shell::Shell,
 };
 
-/// A top-level menu. Items are added separately, by any module.
+/// A menu. Items are added separately, by any module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuSpec {
     /// Unique across menus; part of the automation id `menu.<id>`.
@@ -26,6 +26,9 @@ pub struct MenuSpec {
     pub title: String,
     /// Position among menus, lowest first.
     pub order: i32,
+    /// Whether the menu bar has it. Another menu opens only from a status
+    /// label.
+    pub in_bar: bool,
     /// The module that registered it.
     pub owner: ModuleId,
 }
@@ -135,6 +138,9 @@ pub struct ToolbarItem {
     pub args: Option<Value>,
     /// Position on the toolbar, lowest first.
     pub order: i32,
+    /// The button is shown only while this command can run, such as the
+    /// controls of a debugger while it can be stopped.
+    pub shown_while: Option<CommandId>,
     /// The module that registered it.
     pub owner: ModuleId,
 }
@@ -230,6 +236,9 @@ pub struct ViewSpec {
     pub location: ViewLocation,
     /// Whether the empty editor can direct users here to open a document.
     pub opens_documents: bool,
+    /// Whether the view gets its tab only once something shows it. Others
+    /// have one from the start.
+    pub on_demand: bool,
     /// Position among views at the same location, lowest first.
     pub order: i32,
     /// The module that registered it.
@@ -504,11 +513,14 @@ impl fmt::Display for KeyChord {
 
 /// A visible status label and its optional hover detail.
 ///
-/// Keep `text` short enough to stay whole in a narrow window. Paths, scopes,
-/// progress messages and what a click does belong in `detail`.
+/// Keep what is shown short enough to stay whole in a narrow window. Paths,
+/// scopes, progress messages and what a click does belong in `detail`.
 pub struct StatusLabel {
-    /// Short label text.
+    /// What the label says in words.
     pub text: String,
+    /// What the status bar shows in place of `text`, which then starts the
+    /// hover detail. Empty to show `text` itself.
+    pub parts: Vec<StatusPart>,
     /// Longer text shown on hover, if any.
     pub detail: Option<String>,
     /// Work the label names that is still going on, if any.
@@ -516,6 +528,38 @@ pub struct StatusLabel {
     /// Marks the label as reporting an error or a warning. The status bar
     /// draws a different icon for each, so they differ without color.
     pub severity: Option<Severity>,
+}
+
+/// A piece of a status label: an icon, some text, or both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusPart {
+    /// The file name, without extension, of an icon in the front end's icon
+    /// catalog, such as `git-branch`.
+    pub icon: Option<&'static str>,
+    /// Text after the icon; empty for none.
+    pub text: String,
+    /// Colour of the icon. [`Tone::Muted`] mutes the text too.
+    pub tone: Tone,
+}
+
+impl StatusPart {
+    /// `icon` followed by `text`, which can be empty.
+    pub fn icon(icon: &'static str, text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            icon: Some(icon),
+            text: text.into(),
+            tone,
+        }
+    }
+
+    /// Text without an icon.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            icon: None,
+            text: text.into(),
+            tone: Tone::Normal,
+        }
+    }
 }
 
 /// How far the work a status label names has come.
@@ -532,6 +576,7 @@ impl StatusLabel {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            parts: Vec::new(),
             detail: None,
             progress: None,
             severity: None,
@@ -559,6 +604,7 @@ type StatusText = dyn Fn(&Shell) -> Option<StatusLabel>;
 
 pub(crate) struct StatusItem {
     pub id: Option<&'static str>,
+    pub order: i32,
     pub label: Rc<StatusText>,
     pub action: Option<StatusAction>,
 }
@@ -706,12 +752,12 @@ impl Contributions {
             .find(|spec| &spec.id == id)
     }
 
-    /// Text supplied by active modules for the status bar, in activation order.
+    /// Text supplied by active modules for the status bar, in display order.
     pub fn status_items<'a>(&'a self, shell: &'a Shell) -> impl Iterator<Item = String> + 'a {
         self.status_entries(shell).map(|(_, label, _)| label.text)
     }
 
-    /// Visible status labels and their optional controls, in activation order.
+    /// Visible status labels and their optional controls, in display order.
     pub fn status_entries<'a>(
         &'a self,
         shell: &'a Shell,
@@ -736,6 +782,7 @@ impl Contributions {
         self.document_factories.extend(staged.document_factories);
         self.extension_points.extend(staged.extension_points);
         self.status_items.extend(staged.status_items);
+        self.status_items.sort_by_key(|item| item.order);
         self.document_observers.extend(staged.document_observers);
         self.gutter_handlers.extend(staged.gutter_handlers);
         self.session_states.extend(staged.session_states);

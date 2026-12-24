@@ -35,7 +35,8 @@ use std::{
 };
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, TextPoint, Tone,
+    ActivationContext, ActivationError, CommandId, Dependency, MenuId, Module, ModuleManifest,
+    TextPoint, Tone,
     task::{
         Cancellation, Captured, MAX_LINE_BYTES, OutputLine, ProcessSpec, Stream, TaskOutcome,
         capture_with_cancel,
@@ -43,8 +44,8 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, DependencyFiles, Diagnostic, DiagnosticDetails, Interpretation,
-    Location, Project, ProjectProvider, ProjectRegistry, RelatedInformation, Request, Scope,
-    SettingField, Severity, Target, TargetKind,
+    Location, MENU_CARGO, Project, ProjectProvider, ProjectRegistry, RelatedInformation, Request,
+    Scope, SettingField, Severity, Target, TargetKind,
 };
 use semver::Version;
 use serde_json::Value;
@@ -1425,6 +1426,14 @@ impl Module for CargoModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let registry: Rc<ProjectRegistry> = cx.require_service()?;
         registry.register(cx, Arc::new(CargoProvider))?;
+        cx.menu_item(
+            MenuId::literal(MENU_CARGO),
+            "check",
+            "Check Now",
+            CommandId::literal("projects.action.cargo.check"),
+            None,
+            0,
+        )?;
         creation::contribute(cx)?;
         dependencies::contribute(cx)?;
         if let Some(home) =

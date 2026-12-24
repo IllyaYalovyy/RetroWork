@@ -26,9 +26,10 @@ use gpui::{
 use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, GutterMark, LoadOutcome,
-    MenuContext, MenuId, Module, ModuleManifest, Platform, PlatformBuilder, Shell, StateStore,
-    Tone, TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider, core::MENU_TOOLS,
+    ActivationContext, ActivationError, CommandError, CommandId, Dependency, GutterMark,
+    LoadOutcome, MenuContext, MenuId, Module, ModuleManifest, Platform, PlatformBuilder, Shell,
+    StateStore, Tone, TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider,
+    core::MENU_TOOLS,
 };
 use retrowork_testkit::{
     driver::{FileChange, Outcome, Ui, UiDriver},
@@ -43,6 +44,7 @@ mod recovery;
 mod review;
 mod search;
 mod sidebar;
+mod status;
 mod views;
 mod window;
 
@@ -72,7 +74,8 @@ fn pass(module: &str, cx: &mut TestAppContext) {
     let (mut driver, _folder) = match scenario.start {
         HeadlessStart::Samples => {
             let packages = sample_packages();
-            let driver = Headless::launch(cx, demo_platform(packages.path(), None));
+            let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
+            driver.files = Some(packages.path().to_owned());
             (driver, packages)
         }
         HeadlessStart::Settings => {

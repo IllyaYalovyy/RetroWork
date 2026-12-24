@@ -88,7 +88,7 @@ pub use command::{
 pub use contribution::{
     ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,
-    StatusProgress, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
+    StatusPart, StatusProgress, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
 };
 pub use groups::{EditorGroup, EditorGroups, GroupId, SplitAxis};
 pub use gutter::{

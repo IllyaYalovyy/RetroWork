@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// The button after the tabs of the bottom dock, which lists all its views.
+pub const ALL_PANELS: &str = "dock.bottom.more";
+
 /// The edge between the left dock and the documents, as a point to press on.
 pub(super) fn left_divider(dock: &Rect) -> (f32, f32) {
     (dock.x + dock.width, dock.y + dock.height / 2.)
@@ -11,6 +14,15 @@ pub(super) fn left_divider(dock: &Rect) -> (f32, f32) {
 /// The edge between the documents and the bottom dock, as a point to press on.
 pub(super) fn bottom_divider(dock: &Rect) -> (f32, f32) {
     (dock.x + dock.width / 2., dock.y)
+}
+
+/// Opens `view` in the bottom dock with the button after its tabs.
+pub(super) fn open_panel(ui: &mut Ui<'_>, view: &str) -> Outcome {
+    let item = format!("{ALL_PANELS}.{view}");
+    ui.click(ALL_PANELS)?;
+    ui.click(&item)?;
+    ui.expect_absent(&item)?;
+    ui.expect_selected(&panes::dock_tab(ViewLocation::Bottom, view), true)
 }
 
 /// Brings the last tab of the dock `location` (`left` or `bottom`) into

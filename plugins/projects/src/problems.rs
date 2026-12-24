@@ -7,6 +7,8 @@
 //! selection up only in the list Problems applies, and while that list does
 //! not hold it, nothing is selected and Problem Details is empty.
 
+use retrowork_platform::{StatusAction, StatusLabel, StatusPart, core::MENU_VIEW};
+
 use super::*;
 
 /// A row of Problems: a diagnostic, who reported it and its project.
@@ -114,6 +116,79 @@ fn ordinary_rows(state: &State, shell: &Shell) -> Vec<Problem> {
                 .collect::<Vec<_>>()
         });
     sorted(own.chain(documents))
+}
+
+/// How many errors and warnings there are in the active project's last task,
+/// its background tools and the open documents.
+fn count(state: &State, shell: &Shell) -> [usize; 2] {
+    let session = &state.active;
+    let background = (session.background_problems.iter()).flat_map(|(_, problems)| problems);
+    let own = (session.problems.iter().chain(background)).map(|problem| problem.severity);
+    let documents = (shell.documents().iter())
+        .filter_map(|document| document.provider.session())
+        .flat_map(|document| {
+            let problems = document.analysis_diagnostics();
+            (0..problems.len()).map(move |index| problems[index].severity)
+        });
+    let mut counts = [0; 2];
+    for severity in own.chain(documents) {
+        match severity {
+            Severity::Error => counts[0] += 1,
+            Severity::Warning => counts[1] += 1,
+            Severity::Note => {}
+        }
+    }
+    counts
+}
+
+/// Shows how many problems there are in the status bar. A click opens
+/// Problems.
+pub(super) fn contribute_status(
+    cx: &mut ActivationContext<'_>,
+    workspace: &Rc<ProjectWorkspace>,
+) -> Result<(), ActivationError> {
+    let command = CommandId::literal("projects.show-problems");
+    cx.command(command.clone(), "Problems", |cx| {
+        cx.shell.show_view(ViewId::literal(VIEW_PROBLEMS));
+        Ok(())
+    })?;
+    cx.menu_item(
+        MenuId::literal(MENU_VIEW),
+        "problems",
+        "Problems",
+        command.clone(),
+        None,
+        890,
+    )?;
+    let workspace = Rc::clone(workspace);
+    cx.status_indicator(
+        "status.problems",
+        20,
+        Some(StatusAction::Command(command)),
+        move |shell| {
+            let state = workspace.state.borrow();
+            state.active.current.as_ref()?;
+            let [errors, warnings] = count(&state, shell);
+            let many = |number: usize, what: &str| {
+                format!("{number} {what}{}", if number == 1 { "" } else { "s" })
+            };
+            let mut label = StatusLabel::new(format!(
+                "{}, {}",
+                many(errors, "error"),
+                many(warnings, "warning")
+            ));
+            let part = |icon, number: usize, tone| {
+                let tone = if number == 0 { Tone::Muted } else { tone };
+                StatusPart::icon(icon, number.to_string(), tone)
+            };
+            label.parts = vec![
+                part("circle-x", errors, Tone::Error),
+                part("triangle-alert", warnings, Tone::Warning),
+            ];
+            Some(label)
+        },
+    );
+    Ok(())
 }
 
 /// Errors first, then warnings, then notes, keeping the order within each.

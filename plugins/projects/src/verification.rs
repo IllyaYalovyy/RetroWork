@@ -1,13 +1,12 @@
 //! Cargo verification belongs to the session, configuration and saved sources it ran on.
 
 use retrowork_platform::{
-    NativeValue, Severity, StatusAction, StatusLabel, StatusProgress, task::OutputLine,
+    NativeValue, Severity, StatusAction, StatusLabel, StatusPart, StatusProgress, task::OutputLine,
 };
 
 use super::*;
 
 const CHECK: &str = "cargo.check";
-pub(super) const CHECK_COMMAND: &str = "projects.action.cargo.check";
 
 /// A Cargo result follows the run that produced it, even across project switches.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -746,19 +745,31 @@ impl Verification {
         Some((run.header(), log))
     }
 
-    /// The Cargo status: the verdict and work in progress stay short, and
-    /// the scope, configuration and Cargo's own progress lines are detail.
+    /// The Cargo status. The status bar shows only the verdict or the work in
+    /// progress; what that covers and what changed since is in words, and the
+    /// scope, configuration and Cargo's own progress lines are detail.
     fn label(&self, session: &Session, shell: &Shell) -> StatusLabel {
         let failure = self.failure();
         let mut label = StatusLabel::new("");
+        let mut shown = None;
         let mut parts = Vec::new();
         let mut details = Vec::new();
         if let Some((_, run)) = self.running_with_source_errors() {
+            shown = Some(StatusPart::text(format!(
+                "{} found errors",
+                run.operation()
+            )));
             parts.push(format!("{} source errors", run.operation()));
             label.mark(Severity::Error);
         }
         if let Some(failure) = failure {
             let verdict = format!("{} {}", failure.run.operation(), failure.outcome.label());
+            shown.get_or_insert_with(|| match failure.outcome {
+                VerificationOutcome::SourceErrors => {
+                    StatusPart::text(format!("{} found errors", failure.run.operation()))
+                }
+                _ => StatusPart::text(&verdict),
+            });
             if !parts.contains(&verdict) {
                 parts.push(verdict);
             }
@@ -773,6 +784,7 @@ impl Verification {
             }
         }
         for run in self.running.values().rev() {
+            shown.get_or_insert_with(|| StatusPart::text(run.activity()));
             parts.push(run.activity().to_owned());
             details.push(format!("{} · {}", run.activity(), run.coverage));
             if run.awaiting_sources {
@@ -794,7 +806,8 @@ impl Verification {
         }
         if let Some(success) = self.success.as_ref() {
             let run = &success.run;
-            let mut last = format!("{} {}", run.operation(), success.outcome.label());
+            let verdict = format!("{} {}", run.operation(), success.outcome.label());
+            let mut last = verdict.clone();
             let dirty = shell.documents().iter().any(|tab| {
                 tab.provider.session().is_some_and(|doc| {
                     let status = doc.status();
@@ -830,6 +843,14 @@ impl Verification {
             if run.scope != session.scope && !run.automatic {
                 last.push_str(" · selection changed");
             }
+            shown.get_or_insert_with(|| {
+                if last == verdict {
+                    StatusPart::icon("circle-check", verdict, Tone::Success)
+                } else {
+                    let outdated = format!("{} outdated", run.operation());
+                    StatusPart::icon("circle-dashed", outdated, Tone::Muted)
+                }
+            });
             if failure.is_some() || !self.running.is_empty() {
                 last.insert_str(0, "Last ");
             }
@@ -844,11 +865,15 @@ impl Verification {
             details.push("Cargo has not verified the saved sources in this workspace.".into());
         }
         if let Some(reason) = &session.refresh.cargo_inputs_error {
+            shown = Some(StatusPart::text("Sources unknown"));
             parts.insert(0, "Source ownership lookup failed".into());
             details.insert(0, reason.clone());
             label.mark(Severity::Error);
         }
         label.text = format!("Cargo: {}", parts.join(" · "));
+        label.parts = vec![
+            shown.unwrap_or_else(|| StatusPart::icon("circle-dashed", "Not checked", Tone::Muted)),
+        ];
         label.detail = Some(details.join("\n"));
         label
     }
@@ -888,6 +913,45 @@ fn folder(path: &Path) -> String {
         .into_owned()
 }
 
+/// What the status bar says about the open projects: which one is active when
+/// there are several, a search for projects that is going on, and trouble with
+/// finding or reading them. Nothing while one project is open and well.
+fn workspace_label(state: &State) -> Option<StatusLabel> {
+    let session = &state.active;
+    let active = session.current.as_ref().map(|open| &open.project);
+    let mut label = StatusLabel::new("");
+    let mut notes = Vec::new();
+    if let Some(discovery) = &state.pending {
+        notes.push(format!("Discovering {}", folder(&discovery.directory)));
+        label.detail = Some(discovery.directory.display().to_string());
+        label.progress = Some(StatusProgress::Unknown);
+    } else if let Some(failure) = state.discovery_failures.last() {
+        notes.push(format!("Discovery failed: {}", failure.name()));
+        label.mark(Severity::Error);
+    }
+    if session.refresh.error.is_some() {
+        notes.push("Reload failed".to_owned());
+        label.mark(Severity::Error);
+    }
+    if notes.is_empty() && state.others.is_empty() {
+        return None;
+    }
+    if let Some(project) = active {
+        label.text = format!("Workspace: {}", project.name);
+        label.parts = vec![StatusPart::icon("folder", &project.name, Tone::Muted)];
+        let root = || project.root.display().to_string();
+        label.detail.get_or_insert_with(root);
+    }
+    for note in notes {
+        if !label.text.is_empty() {
+            label.text.push_str(" · ");
+        }
+        label.text.push_str(&note);
+        label.parts.push(StatusPart::text(note));
+    }
+    (!label.text.is_empty()).then_some(label)
+}
+
 pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     workspace: &Rc<ProjectWorkspace>,
@@ -895,47 +959,10 @@ pub(super) fn contribute(
     let health = CommandId::literal("projects.show-health");
     let shown = Rc::clone(workspace);
     cx.status_indicator(
-        Some("status.workspace"),
+        "status.workspace",
+        0,
         Some(StatusAction::Command(health)),
-        move |_| {
-            let state = shown.state.borrow();
-            let session = &state.active;
-            let active = session
-                .current
-                .as_ref()
-                .map(|open| open.project.name.as_str());
-            let mut label = StatusLabel::new(active.map_or_else(
-                || "No workspace".to_owned(),
-                |name| format!("Workspace: {name}"),
-            ));
-            label.detail = session
-                .current
-                .as_ref()
-                .map(|open| open.project.root.display().to_string());
-            if let Some(discovery) = &state.pending {
-                label.text = match active {
-                    Some(_) => format!(
-                        "{} · Discovering {}",
-                        label.text,
-                        folder(&discovery.directory)
-                    ),
-                    None => format!("Discovering {}", folder(&discovery.directory)),
-                };
-                label.detail = Some(discovery.directory.display().to_string());
-                label.progress = Some(StatusProgress::Unknown);
-            } else if let Some(failure) = state.discovery_failures.last() {
-                label.text = match active {
-                    Some(_) => format!("{} · Discovery failed: {}", label.text, failure.name()),
-                    None => format!("Discovery failed: {}", failure.name()),
-                };
-                label.mark(Severity::Error);
-            }
-            if session.refresh.error.is_some() {
-                label.text.push_str(" · Reload failed");
-                label.mark(Severity::Error);
-            }
-            Some(label)
-        },
+        move |_| workspace_label(&shown.state.borrow()),
     );
     let command = CommandId::literal("projects.show-cargo-status");
     let shown = Rc::clone(workspace);
@@ -956,73 +983,62 @@ pub(super) fn contribute(
         }
         Ok(())
     })?;
+    let menu = MenuId::literal(MENU_CARGO);
+    cx.popup_menu(menu.clone(), "Cargo")?;
+    cx.menu_item(
+        menu.clone(),
+        "result",
+        "Show Last Result",
+        command,
+        None,
+        10,
+    )?;
     let shown = Rc::clone(workspace);
-    cx.status_indicator(
-        Some("status.cargo"),
-        Some(StatusAction::Command(command)),
-        move |shell| {
-            let state = shown.state.borrow();
-            let session = &state.active;
-            let project = &session.current.as_ref()?.project;
-            if project.provider != "cargo" {
-                return None;
-            }
-            let mut label = session.verification.label(session, shell);
-            if session.refresh.error.is_some() {
+    cx.status_menu("status.cargo", 30, menu, move |shell| {
+        let state = shown.state.borrow();
+        let session = &state.active;
+        let project = &session.current.as_ref()?.project;
+        if project.provider != "cargo" {
+            return None;
+        }
+        let mut label = session.verification.label(session, shell);
+        if session.refresh.error.is_some() {
+            label
+                .text
+                .insert_str("Cargo: ".len(), "Manifest or project reload failed · ");
+            label.mark(Severity::Error);
+        }
+        if let Some(launch) = shown.preparing.borrow().as_ref()
+            && let Some(owner) = launch.origin().and_then(|id| state.session(id))
+            && let Some(open) = &owner.current
+            && let Some(command) = cargo_action(&open.project.provider, launch.action.as_str())
+        {
+            let activity = if owner.id == session.id {
+                format!("Preparing {command}")
+            } else {
+                format!("{}: Preparing {command}", open.project.name)
+            };
+            if owner.id == session.id
+                && session.refresh.cargo_inputs_error.is_none()
+                && session.refresh.error.is_none()
+                && session.verification.failure().is_none()
+                && session.verification.running_with_source_errors().is_none()
+            {
                 label
                     .text
-                    .insert_str("Cargo: ".len(), "Manifest or project reload failed · ");
-                label.mark(Severity::Error);
+                    .insert_str("Cargo: ".len(), &format!("{activity} · "));
+                label.parts = vec![StatusPart::text(activity)];
+            } else {
+                label.text.push_str(" | ");
+                label.text.push_str(&activity);
             }
-            if let Some(launch) = shown.preparing.borrow().as_ref()
-                && let Some(owner) = launch.origin().and_then(|id| state.session(id))
-                && let Some(open) = &owner.current
-                && let Some(command) = cargo_action(&open.project.provider, launch.action.as_str())
-            {
-                let activity = if owner.id == session.id {
-                    format!("Preparing {command}")
-                } else {
-                    format!("{}: Preparing {command}", open.project.name)
-                };
-                if owner.id == session.id
-                    && session.refresh.cargo_inputs_error.is_none()
-                    && session.refresh.error.is_none()
-                    && session.verification.failure().is_none()
-                    && session.verification.running_with_source_errors().is_none()
-                {
-                    label
-                        .text
-                        .insert_str("Cargo: ".len(), &format!("{activity} · "));
-                } else {
-                    label.text.push_str(" | ");
-                    label.text.push_str(&activity);
-                }
-                if let Some(detail) = &mut label.detail {
-                    detail.push_str(&format!("\nPreparing {command} for {}", open.project.name));
-                }
-                label.progress.get_or_insert(StatusProgress::Unknown);
+            if let Some(detail) = &mut label.detail {
+                detail.push_str(&format!("\nPreparing {command} for {}", open.project.name));
             }
-            Some(label)
-        },
-    );
-    let shown = Rc::clone(workspace);
-    cx.status_indicator(
-        Some("status.check-now"),
-        Some(StatusAction::Command(CommandId::literal(CHECK_COMMAND))),
-        move |_| {
-            shown
-                .project()
-                .filter(|project| project.provider == "cargo")?;
-            let state = shown.state.borrow();
-            let verification = &state.active.verification;
-            verification
-                .running
-                .values()
-                .all(|run| run.awaiting_sources)
-                .then(|| StatusLabel::new("Check now"))
-        },
-    );
-    Ok(())
+            label.progress.get_or_insert(StatusProgress::Unknown);
+        }
+        Some(label)
+    })
 }
 
 #[cfg(test)]

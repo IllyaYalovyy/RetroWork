@@ -36,6 +36,7 @@ use session::{Effect, Phase, Session};
 const MENU: &str = "debug";
 const START: &str = "rust.debug";
 const TOGGLE: &str = "rust.breakpoint";
+const STOP: &str = "rust.debug.stop";
 const CURRENT: &str = "debug-current-line";
 
 #[derive(Clone, Copy, Debug)]
@@ -93,7 +94,7 @@ const CONTROLS: &[(Control, &str, &str, &str, &str, &str)] = &[
     ),
     (
         Control::Stop,
-        "rust.debug.stop",
+        STOP,
         "stop",
         "Stop Debugging",
         "shift-f2",
@@ -228,6 +229,7 @@ impl Debugger {
             .trace_mut()
             .record("debug.starting", session.client.pid().to_string());
         self.session.replace(Some(session));
+        views::open_tabs(cx.shell);
         Ok(())
     }
 
@@ -337,6 +339,7 @@ impl Debugger {
             }
             Ok(Effect::Stopped) => {
                 self.timer.take();
+                views::show_values(cx.shell);
             }
             Ok(Effect::Finished(reason)) => {
                 if phase != Phase::Stopping {
@@ -355,6 +358,7 @@ impl Debugger {
         self.timer.take();
         self.ending.take();
         self.session.take();
+        views::close_tabs(cx.shell);
         let tone = if error { Tone::Error } else { Tone::Normal };
         for line in message.lines() {
             cx.shell.output().append(line, tone);
@@ -601,6 +605,8 @@ pub(super) fn contribute(
         None,
         15,
     )?;
+    // After the button that runs the same target.
+    cx.toolbar_item("rust.debug", "Debug", Some("bug"), start.clone(), None, 38)?;
     cx.context_menu_item(
         MenuContext::TreeNode(retrowork_platform::ViewId::literal(
             retrowork_projects::VIEW_TREE,
@@ -701,6 +707,7 @@ pub(super) fn contribute(
         let order = 10 + index as i32;
         cx.menu_item(menu.clone(), item, title, command.clone(), None, order)?;
         cx.toolbar_item(id, title, Some(icon), command.clone(), None, 200 + order)?;
+        cx.toolbar_item_while(id, CommandId::literal(STOP))?;
         cx.key_binding(shortcut, command, None)?;
     }
     let detach = CommandId::literal("rust.debug.detach");

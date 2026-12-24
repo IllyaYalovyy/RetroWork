@@ -41,7 +41,7 @@ impl Module for ShortcutFixture {
             )
             .requires_arguments(),
         )?;
-        cx.status_menu(None, MenuId::literal(MENU_TOOLS), |_| {
+        cx.status_menu("test.tools", 0, MenuId::literal(MENU_TOOLS), |_| {
             Some(retrowork_platform::StatusLabel::new("Shortcut tools"))
         })
     }
@@ -73,7 +73,7 @@ workbench."test.shortcut-variant" = "f9"
 
     ui.click("doc.source").unwrap();
     ui.expect_focused("doc.source").unwrap();
-    ui.click("status.item.0").unwrap();
+    ui.click("test.tools").unwrap();
     ui.wait_for("the Editor menu without a shortcut", |snapshot| {
         snapshot
             .find("menu.tools.keyboard-shortcuts")
@@ -93,7 +93,7 @@ workbench."test.shortcut-variant" = "f9"
         .unwrap();
     ui.expect_text_contains("doc.keymap-problem.1", "requires arguments")
         .unwrap();
-    ui.click("status.item.0").unwrap();
+    ui.click("test.tools").unwrap();
     ui.expect_text("menu.tools.keyboard-shortcuts", "Ctrl+Alt+Shift+K")
         .unwrap();
     ui.press("escape").unwrap();

@@ -3,7 +3,10 @@
 
 use super::*;
 use gpui::component::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable};
-use retrowork_platform::DockLayout;
+use retrowork_platform::{
+    DockLayout,
+    core::{COMMAND_SHOW_PANEL, COMMAND_TOGGLE_BOTTOM_DOCK},
+};
 
 /// The size of each dock of [`ViewLocation::DOCKS`], or `None` while it is
 /// hidden or has no views.
@@ -161,26 +164,20 @@ impl Workbench {
         let selected = (views.iter().position(|(id, _)| Some(id) == active.as_ref()))
             .zip(active.as_ref().map(ViewId::as_str));
         let strip = self.tab_strip(name, selected);
-        let tabs = views.into_iter().map(|(id, title)| {
-            let element_id = format!("dock.{name}.tab.{id}");
-            self.tab(
-                element_id.clone(),
-                &title,
-                None,
-                active.as_ref() == Some(&id),
-                true,
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.activated(&element_id);
-                if this.shutdown.is_some() {
-                    return;
-                }
-                this.platform.activate_view(&id);
-                this.after_change(window, cx);
-            }))
-        });
-        let strip = strip.children(tabs.collect::<Vec<_>>());
-        let buttons = (active.as_ref()).map_or_else(Vec::new, |view| self.view_actions(view, cx));
+        let tabs: Vec<_> = (views.into_iter())
+            .map(|(id, title)| {
+                let front = active.as_ref() == Some(&id);
+                self.dock_tab(location, id, &title, front, cx)
+            })
+            .collect();
+        let bottom = location == ViewLocation::Bottom;
+        let more = bottom.then(|| self.panel_list(cx));
+        let mut buttons =
+            (active.as_ref()).map_or_else(Vec::new, |view| self.view_actions(view, cx));
+        if bottom {
+            buttons.push(self.hide_button(cx));
+        }
+        let strip = strip.children(tabs);
         let content = active.and_then(|view| {
             let content = self.platform.view_content(&view)?;
             Some(self.render_content(
@@ -202,6 +199,7 @@ impl Workbench {
                     .flex_none()
                     .flex()
                     .child(strip.flex_initial().min_w_0())
+                    .children(more)
                     // The buttons get what the tabs leave. Those without room
                     // go to a second line, which is not shown.
                     .child(
@@ -226,6 +224,94 @@ impl Workbench {
                     .element(&self.frame),
             )
             .into_any_element()
+    }
+
+    /// The tab of `view` in the dock at `location`. Outside the left dock a
+    /// middle click closes it, and so does the button on the `front` one.
+    fn dock_tab(
+        &self,
+        location: ViewLocation,
+        view: ViewId,
+        title: &str,
+        front: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let name = location.as_str();
+        let element_id = format!("dock.{name}.tab.{view}");
+        let clicked = view.clone();
+        let tab = self
+            .tab(element_id.clone(), title, None, front, true)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.activated(&element_id);
+                if this.shutdown.is_some() {
+                    return;
+                }
+                this.platform.activate_view(&clicked);
+                this.after_change(window, cx);
+            }));
+        if !matches!(location, ViewLocation::Bottom | ViewLocation::Right) {
+            return tab;
+        }
+        let closed = view.clone();
+        let button = front.then(|| {
+            self.tab_close_button(
+                format!("dock.{name}.close"),
+                format!("Close {title}"),
+                cx,
+                move |this| this.platform.close_view(&closed),
+            )
+        });
+        tab.on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                this.platform.close_view(&view);
+                this.after_change(window, cx);
+            }),
+        )
+        .children(button)
+    }
+
+    /// The button after the tabs of the bottom dock. It lists every view that
+    /// can be shown there; those with a tab are checked.
+    fn panel_list(&self, cx: &mut Context<Self>) -> Div {
+        const ID: &str = "dock.bottom.more";
+        let command = CommandId::literal(COMMAND_SHOW_PANEL);
+        let choices = self.platform.command_choices(&command).unwrap_or_default();
+        let items = self.choice_items(ID.to_owned(), command, choices, cx);
+        let button = Button::new(ID)
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Ellipsis))
+            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |menu, window, _| {
+                let height = window.viewport_size().height - px(CHROME_HEIGHT);
+                items(menu.scrollable(true).max_h(height))
+            });
+        div()
+            .relative()
+            .flex_none()
+            .h(px(TAB_STRIP_HEIGHT))
+            .flex()
+            .items_center()
+            .px_1()
+            .bg(chrome())
+            .border_b_1()
+            .border_color(border())
+            .child(button)
+            .child(Probe::new(ID, Role::Button, "All panels").element(&self.frame))
+    }
+
+    /// The button that hides the bottom dock.
+    fn hide_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let command = CommandId::literal(COMMAND_TOGGLE_BOTTOM_DOCK);
+        let mut tip = "Hide the dock".to_owned();
+        if let Some(chord) = self.keymap.chord(Scope::Workbench, &command, None) {
+            tip.push_str(&format!(" ({})", chord.display()));
+        }
+        let id = "dock.bottom.hide".to_owned();
+        let icon = IconName::ChevronDown;
+        self.icon_button(id, icon, tip, cx, move |this, window, cx| {
+            this.execute(&command, None, window, cx);
+        })
     }
 
     /// The buttons of `view`, for the end of the row of tabs.

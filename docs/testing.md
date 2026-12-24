@@ -203,7 +203,8 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `toolbar.<item>` | toolbar button or selector; a button's value says what it would start, a selector's is its choice |
 | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why the selected choice cannot run |
 | `dock.<left\|left-lower\|bottom\|right>` | shown dock or left pane |
-| `dock.<location>.tab.<view>` | docked view tab |
+| `dock.<location>.tab.<view>`, `dock.<location>.close` | docked view tab, and the close button on the front one |
+| `dock.bottom.more`, `dock.bottom.more.<view>`, `dock.bottom.hide` | button that lists every view of the bottom dock, a view in that list, selected while it has a tab, and the button that hides the dock |
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |
 | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
 | `view.<view>.stacked.<n>` | top cell of a row that stacks its cells in a narrow dock |
@@ -213,10 +214,13 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `doc2.…` | every `doc.…` id of a document's controls, in the second editor group |
 | `doc.filter`, `doc.summary`, `doc.row.<n>` | active document's filter field, summary, rows |
 | `doc.empty`, `view.<view>.empty` | placeholder text |
-| `status.message`, `status.modules` | status bar message with paths shortened to their last part, module count |
-| `status.<item>`, `….severity`, `….progress`, `….spinner` | status label (`workspace`, `git`, `cargo`, `analysis`, `check-now`, `enable-checks`), `error` or `warning` icon, bar with its percentage, spinner |
-| `doc.position`, `doc.save-state`, `doc.save-state.severity` | editor status line, full save state, its `error` or `warning` icon |
-| `<id>.tooltip` | the open tooltip of `status.message`, a status label, `doc.position` or an Output line; present only while it is drawn |
+| `status.message` | status bar message with paths shortened to their last part; absent once its time is over |
+| `status.<item>`, `….severity`, `….progress`, `….spinner` | status label (`workspace`, `git`, `problems`, `cargo`, `analysis`) with what it says in words, also when the bar draws icons; `error` or `warning` icon, bar with its percentage, spinner |
+| `status.modules` | how many modules could not be loaded; absent when all were |
+| `status.position`, `status.indentation`, `status.language`, `status.read-only` | caret and selection, indentation and language of the text the user works on; present for a text that cannot be edited |
+| `doc.position`, `doc.save-state` | place, language and indentation, and full save state of an editor; recorded for tests, not drawn |
+| `doc.notice`, `doc.notice.severity` | line below an editor that says why its file could not be saved, how it changed on disk or what it is |
+| `<id>.tooltip` | the open tooltip of `status.message`, a status label, a notice or an Output line; present only while it is drawn |
 
 The headless restart test also uses the real filesystem writer. It explicitly
 permits external I/O wakeups in GPUI's test scheduler and completes the first

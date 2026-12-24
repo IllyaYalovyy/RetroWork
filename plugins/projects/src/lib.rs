@@ -131,6 +131,8 @@ pub const VIEW_TESTS: &str = "projects.tests";
 pub const VIEW_CONFIGURATIONS: &str = "projects.configurations";
 /// Id of the Run menu.
 pub const MENU_RUN: &str = "run";
+/// The menu that opens from the Cargo label in the status bar.
+pub const MENU_CARGO: &str = "cargo";
 
 /// Opens the folder in the `directory` argument, or asks for one with the
 /// system picker. A folder that its provider cannot open without
@@ -1067,6 +1069,7 @@ impl Module for ProjectsModule {
             65,
             Rc::new(health::HealthView(Rc::clone(&workspace))),
         )?;
+        cx.view_on_demand(&ViewId::literal(VIEW_HEALTH))?;
         cx.view(
             ViewId::literal(VIEW_PROBLEMS),
             "Problems",
@@ -1074,6 +1077,7 @@ impl Module for ProjectsModule {
             30,
             Rc::new(ProblemsView(Rc::clone(&workspace))),
         )?;
+        problems::contribute_status(cx, &workspace)?;
         cx.view(
             ViewId::literal(VIEW_PROBLEM_DETAILS),
             "Problem Details",
@@ -1081,6 +1085,7 @@ impl Module for ProjectsModule {
             31,
             Rc::new(ProblemDetailsView(Rc::clone(&workspace))),
         )?;
+        cx.view_on_demand(&ViewId::literal(VIEW_PROBLEM_DETAILS))?;
         cx.view(
             ViewId::literal(VIEW_OUTPUT),
             "Build Output",

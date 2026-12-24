@@ -4,7 +4,8 @@ Performance testing is suspended until exclusive host access is available. `bash
 
 RetroWork is the start of a desktop IDE in Rust with a NetBeans-style
 workbench: menus and a toolbar over a docked source tree, document tabs in
-the centre, panels at the bottom and a status bar. The workbench is built on
+the centre, panels at the bottom and a status bar with the branch, the count of
+problems, the last Cargo check and the place of the caret. The workbench is built on
 a reusable application platform, and features arrive as plugins.
 
 This repository holds the **foundation** and the first IDE workflow: the
@@ -14,7 +15,9 @@ demo application, and the test, coverage and performance gates. See [docs/archit
 
 The left dock has two panes: Projects, Files and Changes are tabs of the upper
 one, and Outline is below them. View > Right Pane, also in the command palette
-(Ctrl+Shift+P), shows one view of the bottom dock on the right, or none. All
+(Ctrl+Shift+P), shows one view of the bottom dock on the right, or none. Tabs
+of the bottom dock close with their × or a middle click, and the ⋯ button after
+them lists every view that can be shown there. All
 panes resize by dragging their dividers. A table too wide for its dock stacks
 the cells of each row. View > Outline (Ctrl+Alt+U), Left Dock (Ctrl+B) and
 Bottom Dock (Ctrl+J) hide and show their panes, and Reset Layout (Ctrl+0)

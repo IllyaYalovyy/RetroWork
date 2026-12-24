@@ -10,8 +10,7 @@ use retrowork_cargo::CheckTool;
 use retrowork_language_server::{COMMAND_RESTART_SERVER, LanguageServers};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    MenuId, Shell, StatusAction, StatusLabel, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider,
+    MenuId, Shell, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
 };
 use retrowork_projects::{MENU_RUN, ProjectWorkspace};
 use serde::{Deserialize, Serialize};
@@ -285,24 +284,14 @@ pub(crate) fn contribute(
         cx.shell.show_view(ViewId::literal(VIEW_POLICY));
         Ok(())
     })?;
-    let projects = Rc::clone(workspace);
-    cx.status_indicator(
-        Some("status.enable-checks"),
-        Some(StatusAction::Command(enable)),
-        move |_| {
-            let project = projects
-                .project()
-                .filter(|project| project.provider == "cargo")?;
-            (Policy::at(&projects, &project.root).check == Check::Off).then(|| {
-                let mut label = StatusLabel::new("Enable checks");
-                label.detail = Some(
-                    "Saved files are not checked with Cargo. Click to choose checks on save."
-                        .into(),
-                );
-                label
-            })
-        },
-    );
+    cx.menu_item(
+        MenuId::literal(retrowork_projects::MENU_CARGO),
+        "check-on-save",
+        "Checks on Save…",
+        enable,
+        None,
+        20,
+    )?;
     let projects = Rc::clone(workspace);
     cx.command(
         CommandId::literal(RETRY_CHECK),

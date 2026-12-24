@@ -43,8 +43,7 @@ fn menu_by_pointer(ui: &mut Ui<'_>) -> Outcome {
     // An open menu covers the toolbar: a click at a toolbar button's position
     // must close the menu and must not run the button's command. This only
     // holds if clicks go through real hit testing.
-    // (Reload is the leftmost button, well clear of the Help popup itself;
-    // had it run, it would fail visibly because no log is open.)
+    // (Reload is the leftmost button, well clear of the Help popup itself.)
     let button = ui.visible("toolbar.logs.reload")?;
     let mark = ui.trace_mark()?;
     ui.click("menu.help")?;
@@ -52,9 +51,10 @@ fn menu_by_pointer(ui: &mut Ui<'_>) -> Outcome {
     let (x, y) = button.visible.expect("the button is visible").center();
     ui.click_at(x, y)?;
     ui.expect_absent("menu.help.list-modules")?;
-    ui.expect_no_trace(mark, "command.executed")?;
-    ui.expect_no_trace(mark, "command.failed")?;
-    // With the menu closed the same position does reach the button.
+    ui.expect_no_trace(mark, "ui.activate")?;
+    // With the menu closed the same position does reach the button, which
+    // says that no log is open.
     ui.click_at(x, y)?;
-    ui.expect_trace(mark, &[("command.failed", "logs.reload")])
+    ui.expect_trace(mark, &[("ui.activate", "toolbar.logs.reload")])?;
+    ui.expect_text_contains("status.message", "no log is open")
 }

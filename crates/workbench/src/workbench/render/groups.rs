@@ -186,7 +186,14 @@ impl Workbench {
             folder,
             preview,
         } = tab;
-        let close_id = format!("{element_id}.close");
+        let close = self.tab_close_button(
+            format!("{element_id}.close"),
+            format!("Close {title}"),
+            cx,
+            move |this| {
+                this.platform.close_tab(group, document);
+            },
+        );
         self.tab(element_id, &title, folder, selected, emphasized)
             .when(preview, |tab| tab.italic())
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -206,29 +213,43 @@ impl Workbench {
                     this.tab_right_clicked(group, document, event.position, window, cx);
                 }),
             )
-            .child(
-                div()
-                    .id(eid(close_id.clone()))
-                    .relative()
-                    .px_1()
-                    .rounded(px(2.))
-                    .text_color(text_muted())
-                    .hover(|style| style.bg(chrome_dark()).text_color(text()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        // Do not let the tab under the button activate.
-                        cx.stop_propagation();
-                        if this.shutdown.is_some() {
-                            return;
-                        }
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    if this.shutdown.is_none() {
                         this.platform.close_tab(group, document);
                         this.after_change(window, cx);
-                    }))
-                    .child("×")
-                    .child(
-                        Probe::new(close_id, Role::Button, format!("Close {title}"))
-                            .element(&self.frame),
-                    ),
+                    }
+                }),
             )
+            .child(close)
+    }
+
+    /// The button that closes a tab with `close`. The press does not bring the
+    /// tab to the front.
+    pub(super) fn tab_close_button(
+        &self,
+        id: String,
+        label: String,
+        cx: &Context<Self>,
+        close: impl Fn(&mut Self) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(eid(id.clone()))
+            .relative()
+            .px_1()
+            .rounded(px(2.))
+            .text_color(text_muted())
+            .hover(|style| style.bg(chrome_dark()).text_color(text()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if this.shutdown.is_none() {
+                    close(this);
+                    this.after_change(window, cx);
+                }
+            }))
+            .child("×")
+            .child(Probe::new(id, Role::Button, label).element(&self.frame))
     }
 
     /// The content of `view`.

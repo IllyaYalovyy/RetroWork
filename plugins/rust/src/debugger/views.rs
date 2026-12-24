@@ -348,6 +348,34 @@ fn breakpoint_target(debugger: &Debugger, shell: &Shell) -> Result<BreakpointEdi
     })
 }
 
+/// The docked views of a debug session, in the order of their tabs.
+const DOCKED: [&str; 4] = [STACK, VARIABLES, WATCHES, CONSOLE];
+
+/// Gives the views of a session their tabs when it starts.
+pub(super) fn open_tabs(shell: &mut Shell) {
+    for view in DOCKED {
+        shell.open_view_tab(&ViewId::literal(view));
+    }
+}
+
+/// Shows the variables when the program stops, unless the user already looks
+/// at another view of the session.
+pub(super) fn show_values(shell: &mut Shell) {
+    if !DOCKED.iter().any(|view| shell.is_view_shown(view)) {
+        shell.show_view(ViewId::literal(VARIABLES));
+    }
+}
+
+/// Takes away the tabs of a session that ended. The console stays, since it has
+/// what the program wrote.
+pub(super) fn close_tabs(shell: &mut Shell) {
+    for view in DOCKED {
+        if view != CONSOLE {
+            shell.close_view_tab(&ViewId::literal(view));
+        }
+    }
+}
+
 pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     debugger: &Rc<Debugger>,
@@ -403,6 +431,9 @@ pub(super) fn contribute(
                 breakpoint: breakpoint.clone(),
             }),
         )?;
+        if location != ViewLocation::Dialog {
+            cx.view_on_demand(&view)?;
+        }
         let debugger = debugger.clone();
         let edit = breakpoint.clone();
         let title = if matches!(panel, Panel::Stack) {

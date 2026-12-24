@@ -5,8 +5,8 @@ use super::*;
 
 const ANALYSIS_STATUS: &str = "status.analysis";
 
-/// Element id of the Language Servers tab in the bottom dock.
-pub const LANGUAGE_SERVERS_TAB: &str = "dock.bottom.tab.language-server.servers";
+/// Id of the Language Servers view in the bottom dock.
+pub const LANGUAGE_SERVERS: &str = "language-server.servers";
 
 /// Element id of the first server in the Language Servers view.
 pub const LANGUAGE_SERVER_ROW: &str = "view.language-server.servers.row.0";
@@ -226,12 +226,11 @@ const ASSISTANCE_INPUT: &str = "view.language-server.assist.input";
 
 /// Places the caret on the workspace function whose documentation is requested.
 pub fn prepare_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
-    ui.click(LANGUAGE_SERVERS_TAB)?;
+    docks::open_panel(ui, LANGUAGE_SERVERS)?;
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
         expect_rust_analyzer(ui, "Ready", "1", "0")
     })?;
-    ui.click(ASSISTANCE_TAB)?;
-    ui.expect_selected(ASSISTANCE_TAB, true)?;
+    docks::open_panel(ui, "language-server.assist")?;
 
     // `greeting` in `greeter::greeting("RetroWork")` on line 2.
     let column = 30;

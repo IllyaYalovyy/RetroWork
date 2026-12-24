@@ -32,8 +32,8 @@ native workbench views still need to be compiled into the application.
 | Restore and recover | Restore projects, source tabs and saved breakpoint state after normal exit. Restore drafts durably recorded before interruption. Conflicting disk revisions require explicit resolution. Project Health reports bad manifests and missing tools and offers actions to retry discovery or restart analysis. |
 
 Search covers open projects. Generated sources are excluded by default.
-Click the Cargo indicator after a compiler error to open Problems and jump to
-the reported source position. Build Output shows the compiler's full span.
+Click the problem counts in the status bar after a compiler error to open
+Problems and jump to the reported source position. Build Output shows the compiler's full span.
 A tool failure can leave Problems empty. Project Health shows the failure and
 the Retry Check action. Cargo can execute build scripts and macros. Analysis
 of code that needs them requires workspace consent.
@@ -141,9 +141,12 @@ closed may require a new measurement.
   resume the process. The IDE reports ptrace denials and calls out missing
   source locations with guidance on rebuilding with debug information.
 - The Rust debugger provides persisted source breakpoints, verification and
-  a current execution line. Continue, Pause, Step Over, Step Into, Step Out
-  and Stop are available through the Debug menu, toolbar and shortcuts
-  according to the session state. While stopped, the Debug view lists
+  a current execution line. The Debug button on the toolbar starts what Run
+  would run. Continue, Pause, Step Over, Step Into, Step Out
+  and Stop are available through the Debug menu and shortcuts
+  according to the session state, and on the toolbar while a session lasts. The
+  debugger's views get their tabs when a session starts and lose them when it
+  ends, except the console. While stopped, the Debug view lists
   threads and call frames, opens available local source, and labels frames
   without source. Variables shows arguments and locals with lazy expansion
   and the adapter's Rust formatting. Watches are editable and reevaluate
@@ -216,14 +219,33 @@ closed may require a new measurement.
   (Ctrl+0) hide, show and reset them; showing a view of a hidden dock shows the
   dock. Reset Layout also empties the right dock and brings the first tab of
   each dock to the front, as in a fresh launch. Sizes, visibility, the right
-  pane and the front view of each dock are saved in the state folder and come
-  back after a restart. A layout saved without the two newer panes keeps its
+  pane, open and closed tabs and the front view of each dock are saved in the
+  state folder and come back after a restart. A layout saved without the two newer panes keeps its
   sizes. A saved layout of
   another version, or one that cannot be read, is replaced by the default
   layout with a message in Output and the status bar. The library's resizable
   panels do the resizing; see the decisions for why its dock module is not
   used. Tabs keep their width: a row of tabs that does not fit scrolls
   sideways with the mouse wheel, and a selected tab is scrolled into view.
+- The bottom dock starts with Output, Problems, Test Results and Build Output.
+  Other views get a tab when something shows them: Navigation with the results
+  of a search for references, Assistance with an answer of the language server,
+  the debugger's views while a program runs under it. A tab closes with its ×
+  or a middle click, View > Panel and the ⋯ button after the tabs list every
+  view, and the arrow at the end hides the dock. The last tab does not close;
+  its × hides the dock.
+- The status bar has the branch, with the Git menu; the number of errors and
+  warnings, which opens Problems; the state of the last Cargo check, with a menu
+  to check now, see the result and choose checks on save; and the Rust analysis,
+  an icon while there is nothing to say. The active project is named only while
+  several are open. In the middle a message stays for eight seconds; what
+  failed is red, stays until the next message and opens Output with a click. At
+  the right are the line and column of the caret, which ask for a line to go to,
+  the size of the selection, the indentation and the language. They follow the
+  file the user works on, also inside a review.
+- A line below an editor appears only when there is something to know about its
+  file: that it could not be saved, that it changed on disk, or that it belongs
+  to a dependency.
 - Source editing is the Editor module (`plugins/editor`), separate from
   Projects. It owns source documents, Save, Save As, Save All, Reload from
   Disk, external-change detection and recovered-text restoration, and needs
@@ -344,10 +366,10 @@ closed may require a new measurement.
   the server fails and **Partial analysis** with a warning icon if it reports
   missing parts. If the selected project's workspace lookup fails, the status
   includes its failure alongside any active work from another project.
-- Status labels stay short and are never cut off: a narrow window hides the
-  transient message and the module count first. Scopes, configurations,
-  Cargo progress lines, full paths and what a click opens are in each label's
-  tooltip. The status message and the editor status line shorten absolute
+- Status labels stay short: a narrow window cuts the transient message first.
+  What a label's icons stand for, scopes, configurations, Cargo progress lines
+  and full paths are in its tooltip. The status message and the line below an
+  editor shorten absolute
   paths to their last part and show the full text on hover. Errors and warnings use different icons, so they differ without
   color. The editor status line keeps its cursor position after a long state
   such as a failed save, which it shortens to **Save failed** with an error
@@ -783,13 +805,12 @@ oversized replacement.
   (width and tab/space): `rustfmt.toml` or `.rustfmt.toml` in its folder or
   above it (Rust files; `tab_spaces`, `hard_tabs`), then `.editorconfig`
   (`indent_style`, `indent_size`, `tab_width`, read with `ec4rs`), then the
-  settings. The status line under the editor ends with `Spaces: 4 (settings)`,
-  `Tabs: 2 (rustfmt.toml)` and similar; the automation probe is
+  settings. The status bar shows `Spaces: 4` or `Tabs: 2`, and its tooltip where
+  that comes from, such as `rustfmt.toml`; the automation probe is
   `doc.indentation`, and `doc.font` reports the family, size and row height the
   editor laid out.
 - **Theme.** The workbench is light or dark with the component library's two
-  themes, or follows the desktop (`system`). The status bar shows the theme in
-  effect (`status.theme`). Syntax highlighting, diagnostics underlines and the
+  themes, or follows the desktop (`system`). Syntax highlighting, diagnostics underlines and the
   Output, Problems and status tones use the theme's colours; tones are mixed
   toward the text colour for contrast.
 - **Limits.** Only the library's light and dark themes exist; there is no

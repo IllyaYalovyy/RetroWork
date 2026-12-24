@@ -2,6 +2,7 @@
 
 use super::{
     tables::{STACKED_ROW_HEIGHT, rest_width, stacked_row, stacked_title},
+    tree::TREE_ROW_HEIGHT,
     *,
 };
 use gpui::{
@@ -95,22 +96,28 @@ impl Workbench {
         let frame = self.frame.clone();
         tree(&entry.state, move |_, entry, selected, _, _| {
             let item = entry.item();
-            let marker = if entry.is_folder() {
-                if entry.is_expanded() { "▾" } else { "▸" }
-            } else {
-                ""
+            let (state, marker) = match (entry.is_folder(), entry.is_expanded()) {
+                (false, _) => ("leaf", None),
+                (true, true) => ("expanded", Some(IconName::ChevronDown)),
+                (true, false) => ("collapsed", Some(IconName::ChevronRight)),
             };
+            let marker = marker.map(|icon| Icon::new(icon).size(px(14.)).text_color(text_muted()));
             let id = format!("{prefix}.node.{}", item.id);
             ListItem::new(eid(id.clone()))
                 .accessibility_label(item.label.clone())
+                .h(px(TREE_ROW_HEIGHT))
+                .px_2()
+                .py_0()
+                .text_size(px(FONT_SIZE))
                 .child(
                     div()
                         .relative()
                         .w_full()
                         .flex()
+                        .items_center()
                         .gap_1()
                         .pl(px(16. * entry.depth() as f32))
-                        .child(div().w(px(12.)).flex_none().child(marker))
+                        .child(div().size(px(14.)).flex_none().children(marker))
                         .child(
                             div()
                                 .id("value")
@@ -124,13 +131,7 @@ impl Workbench {
                         .child(
                             Probe::new(id, Role::TreeItem, item.label.to_string())
                                 .selected(selected)
-                                .value(if marker.is_empty() {
-                                    "leaf"
-                                } else if entry.is_expanded() {
-                                    "expanded"
-                                } else {
-                                    "collapsed"
-                                })
+                                .value(state)
                                 .element(&frame),
                         ),
                 )
@@ -221,22 +222,22 @@ impl Workbench {
         });
         let table_view = self.fill_width(cx, move |_, width, _, cx| {
             let stacked = state.update(cx, |state, cx| {
-                // The table has a border on both sides.
-                let width = width - 2.;
                 if state.delegate().width != width {
                     state.delegate_mut().width = width;
                     state.refresh(cx);
                 }
                 state.delegate().rest().is_none()
             });
-            let table = DataTable::new(&state).stripe(true);
-            if stacked {
-                (table.with_size(Size::Size(px(STACKED_ROW_HEIGHT))))
-                    .header_row_height(px(ROW_HEIGHT + 2.))
-                    .into_any_element()
+            let height = if stacked {
+                STACKED_ROW_HEIGHT
             } else {
-                table.into_any_element()
-            }
+                TREE_ROW_HEIGHT
+            };
+            DataTable::new(&state)
+                .bordered(false)
+                .with_size(Size::Size(px(height)))
+                .header_row_height(px(TREE_ROW_HEIGHT))
+                .into_any_element()
         });
         let table_view = div()
             .size_full()
@@ -315,20 +316,16 @@ impl TableDelegate for Rows {
             }
             None => (stacked_title(&self.model.columns), self.width),
         };
-        let column = Column::new(index.to_string(), title)
+        Column::new(index.to_string(), title)
             .width(px(width))
             .resizable(false)
-            .movable(false);
-        if self.rest().is_some() {
-            column
-        } else {
-            // Stacked cells use the full height of their row.
-            column.paddings(gpui::Edges {
+            .movable(false)
+            // Cells use the full height of their row.
+            .paddings(gpui::Edges {
                 left: px(8.),
                 right: px(8.),
                 ..Default::default()
             })
-        }
     }
 
     fn render_last_empty_col(
@@ -370,15 +367,22 @@ impl TableDelegate for Rows {
     ) -> impl IntoElement {
         let data = &self.model.rows[row];
         let cell = if self.rest().is_some() {
+            // The first cell says what the colour stands for, such as an
+            // error; the text of the row stays easy to read.
+            let tone = if col == 0 { data.tone } else { Tone::Normal };
             let text = self.cell_label(row, col, cx).unwrap_or_default();
-            div().truncate().child(text).into_any_element()
+            div()
+                .truncate()
+                .line_height(px(TREE_ROW_HEIGHT))
+                .text_color(theme::tone(tone))
+                .child(text)
+                .into_any_element()
         } else {
             let id = format!("{}.stacked.{row}", self.prefix);
             stacked_row(&self.model.columns, data, id, &self.frame).into_any_element()
         };
         div()
             .size_full()
-            .text_color(theme::tone(data.tone))
             .when(self.model.selected == Some(row), |cell| {
                 cell.font_weight(gpui::FontWeight::BOLD)
             })

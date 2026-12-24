@@ -5,10 +5,15 @@
 //! platform saves the layout with the rest of the session. Sizes are logical
 //! pixels.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{contribution::ViewLocation, id::ViewId};
+use crate::{
+    contribution::{ViewLocation, ViewSpec},
+    id::ViewId,
+};
 
 /// Version of the saved layout. A saved layout of another version is not
 /// used. A field added with a default keeps the version.
@@ -54,6 +59,10 @@ pub struct DockLayout {
     /// is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_view: Option<ViewId>,
+    /// The views whose tab was opened (`true`) or closed (`false`) against
+    /// what [`ViewSpec::on_demand`] says.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) tabs: BTreeMap<ViewId, bool>,
 }
 
 fn default_left_lower() -> DockState {
@@ -82,13 +91,15 @@ impl Default for DockLayout {
             },
             right_width: default_right_width(),
             right_view: None,
+            tabs: BTreeMap::new(),
         }
     }
 }
 
 impl std::fmt::Display for DockLayout {
     /// The layout in one line, e.g. `left 300 shown, left-lower 240 hidden,
-    /// bottom 190 shown, right 280 output`.
+    /// bottom 190 shown, right 280 output`, followed by the tabs that were
+    /// opened and closed, e.g. `, tab projects.coverage opened`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let word = |dock: &DockState| if dock.visible { "shown" } else { "hidden" };
         write!(
@@ -102,11 +113,30 @@ impl std::fmt::Display for DockLayout {
             word(&self.bottom),
             self.right_width,
             self.right_view.as_ref().map_or("empty", ViewId::as_str),
-        )
+        )?;
+        for (view, open) in &self.tabs {
+            let state = if *open { "opened" } else { "closed" };
+            write!(formatter, ", tab {view} {state}")?;
+        }
+        Ok(())
     }
 }
 
 impl DockLayout {
+    /// Whether `view` has a tab in its dock.
+    pub fn has_tab(&self, view: &ViewSpec) -> bool {
+        (self.tabs.get(&view.id).copied()).unwrap_or(!view.on_demand)
+    }
+
+    /// Gives `view` a tab in its dock or takes it away.
+    pub fn set_tab(&mut self, view: &ViewSpec, open: bool) {
+        if open == view.on_demand {
+            self.tabs.insert(view.id.clone(), open);
+        } else {
+            self.tabs.remove(&view.id);
+        }
+    }
+
     /// The size of the dock at `location`; `None` for a location that is not a
     /// dock.
     pub fn size(&self, location: ViewLocation) -> Option<f32> {

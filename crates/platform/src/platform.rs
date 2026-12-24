@@ -587,7 +587,7 @@ impl Platform {
         let message = format!("{what}: {error}");
         self.shell.trace_mut().record("command.failed", &message);
         self.shell.output().append(&message, Tone::Error);
-        self.shell.set_status(message);
+        self.shell.set_failure(message);
     }
 
     /// Carries out what handlers queued on the shell.
@@ -954,6 +954,16 @@ impl Platform {
         self.shell.set_view_context(location, context);
         self.save_if_changed();
         true
+    }
+
+    /// Takes the tab of `view` out of its dock, as
+    /// [`Shell::close_view_tab`] describes.
+    pub fn close_view(&mut self, view: &ViewId) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.close_view_tab(view);
+        self.save_if_changed();
     }
 
     /// Records the size a front end gave the dock at `location`, once the

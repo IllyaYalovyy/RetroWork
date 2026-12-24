@@ -78,7 +78,7 @@ fn restart_failed_server(ui: &mut Ui<'_>, folder: &Path) -> Outcome {
         ]
         .join("\t")
     };
-    ui.click(TAB)?;
+    ui.click("status.analysis")?;
     ui.expect_selected(TAB, true)?;
     // The file is read on a worker thread before its server is started.
     ui.allowing(Duration::from_secs(10), |ui| ui.expect_text(ROW, &row("0")))?;

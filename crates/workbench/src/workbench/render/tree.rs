@@ -11,7 +11,7 @@ use gpui::component::{checkbox::Checkbox, scroll::ScrollableElement as _};
 use retrowork_platform::{MenuContext, RowAction, RowKind, TreeNode, changes::Staged};
 
 /// Height of a row whose label does not wrap.
-const TREE_ROW_HEIGHT: f32 = 22.;
+pub(super) const TREE_ROW_HEIGHT: f32 = 22.;
 /// How much further to the right each level starts.
 const INDENT: f32 = 14.;
 /// The narrowest a wrapped label gets, so that a few words fit on each line
@@ -251,13 +251,9 @@ impl Workbench {
                     .child(icon)
             }))
             .child(self.tree_label(depth, node, cx))
-            .children(
-                (node.severity)
-                    .and_then(|severity| {
-                        severity_mark(severity, format!("{id}.severity"), &self.frame)
-                    })
-                    .map(|mark| mark.text_color(tone(node.severity.expect("marked").tone()))),
-            )
+            .children(node.severity.and_then(|severity| {
+                severity_mark(severity, format!("{id}.severity"), &self.frame)
+            }))
             .children(node.mark.filter(|mark| !mark.sign.is_empty()).map(|mark| {
                 div()
                     .flex_none()

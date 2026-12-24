@@ -95,7 +95,14 @@ pub(super) fn stacked_row(
                         .child(top.clone())
                         .child(Probe::new(id, Role::Text, top).element(frame)),
                 )
-                .child(div().flex().gap_2().opacity(0.75).children(others)),
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .opacity(0.75)
+                        .text_color(theme::tone(row.tone))
+                        .children(others),
+                ),
         )
         .tooltip(move |window, cx| {
             let lines = whole.clone();

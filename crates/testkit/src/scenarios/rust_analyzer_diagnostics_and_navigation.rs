@@ -40,7 +40,7 @@ fn rust_analyzer_diagnostics_and_navigation(ui: &mut Ui<'_>) -> Outcome {
 ///   one, and sees a symbol refused after its file was edited.
 pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     let main_tab = format!("doc.tab.projects.source:{main}");
-    ui.click(LANGUAGE_SERVERS_TAB)?;
+    open_panel(ui, LANGUAGE_SERVERS)?;
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
         expect_rust_analyzer(ui, "Ready", "1", "0")
     })?;

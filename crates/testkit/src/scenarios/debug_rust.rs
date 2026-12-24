@@ -182,12 +182,13 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
         }
     }
     ui.expect_text("status.message", "Debugging stopped")?;
-    ui.wait_for("the debugger toolbar is idle", |snapshot| {
-        snapshot
-            .find("toolbar.rust.debug.stop")
-            .is_some_and(|node| node.disabled_reason.is_some())
-    })?;
+    // The controls and tabs of the session are gone. The console stays, and
+    // the Debug menu opens the others.
+    ui.expect_absent("toolbar.rust.debug.stop")?;
+    ui.expect_absent(&panel_tab("variables"))?;
+    ui.expect_present(&panel_tab("console"))?;
     for panel in ["stack", "variables", "watches", "console"] {
+        open_debug_panel(ui, panel)?;
         select_panel_tab(ui, panel)?;
         ui.expect_text_contains(
             &format!("view.rust.debug.{panel}.empty"),
@@ -205,8 +206,12 @@ fn open_debug_panel(ui: &mut Ui<'_>, item: &str) -> Outcome {
     ui.click(&format!("menu.debug.{item}"))
 }
 
+fn panel_tab(panel: &str) -> String {
+    format!("dock.bottom.tab.rust.debug.{panel}")
+}
+
 fn select_panel_tab(ui: &mut Ui<'_>, panel: &str) -> Outcome {
-    reach_dock_tab(ui, "bottom", &format!("dock.bottom.tab.rust.debug.{panel}")).map(drop)
+    reach_dock_tab(ui, "bottom", &panel_tab(panel)).map(drop)
 }
 
 fn debug_row(ui: &mut Ui<'_>, prefix: &str, text: &str) -> Outcome<String> {

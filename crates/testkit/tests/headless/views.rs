@@ -542,7 +542,7 @@ fn automation_draws_a_spinning_status_still(cx: &mut TestAppContext) {
             ModuleManifest::bundled("test.spinning", "Spinning", semver::Version::new(1, 0, 0))
         }
         fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-            cx.status_indicator(Some("test.spinning"), None, |_| {
+            cx.status_indicator("test.spinning", 0, None, |_| {
                 let mut label = retrowork_platform::StatusLabel::new("Waiting");
                 label.progress = Some(retrowork_platform::StatusProgress::Unknown);
                 Some(label)

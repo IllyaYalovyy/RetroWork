@@ -18,7 +18,7 @@ use std::{
 
 use retrowork_platform::{
     DocumentId, DocumentObserver, GutterMark, Inbox, MAX_GUTTER_MARKS, RowMark, Severity,
-    StatusLabel, changes::Staged,
+    StatusLabel, StatusPart, changes::Staged,
 };
 
 use super::{
@@ -206,6 +206,8 @@ impl Git {
                         Err(_) => " · Repository state unavailable",
                     });
                 let mut label = StatusLabel::new(format!("Git: {}{operation}", status.branch));
+                let shown = format!("{}{operation}", status.branch);
+                label.parts = vec![StatusPart::icon("git-branch", shown, Tone::Muted)];
                 let warnings = [
                     status.limited.then(|| "Status limit reached".to_owned()),
                     filter_warning(status),
@@ -215,16 +217,18 @@ impl Git {
                 if !warnings.is_empty() {
                     label.mark(Severity::Warning);
                 }
-                label.detail = Some(
-                    std::iter::once(format!("Branch {}{operation}", status.branch))
-                        .chain(warnings)
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
+                let changed = (!status.limited).then(|| match status.files.len() {
+                    0 => "No changed files".to_owned(),
+                    1 => "1 changed file".to_owned(),
+                    count => format!("{count} changed files"),
+                });
+                let detail: Vec<_> = changed.into_iter().chain(warnings).collect();
+                label.detail = Some(detail.join("\n"));
                 label
             }
             Some(Err(error)) => {
                 let mut label = StatusLabel::new("Git: unavailable");
+                label.parts = vec![StatusPart::text("Git unavailable")];
                 label.detail = Some(error.to_string());
                 label.severity = Some(Severity::Error);
                 label

@@ -25,6 +25,8 @@
 //! | `dock.<left\|left-lower\|bottom\|right>` | a shown dock or pane of the left dock; its bounds are its size, and it is absent while hidden or empty |
 //! | `dock.area` | the area shared by the docks and documents |
 //! | `dock.<location>.tab.<view>` | tab of a docked view |
+//! | `dock.<location>.close` | button that closes the front tab of the bottom or right dock |
+//! | `dock.bottom.more`, `dock.bottom.hide` | list of all views of the bottom dock, and the button that hides it |
 //! | `view.<view>.action.<command>` | button of the view, beside the tabs of its dock |
 //! | `view.<view>.input` (`.caption`, `.<action>`) | text field above a view's content, what it is for, and its buttons |
 //! | `view.<view>.node.<node>` | tree node |
@@ -60,7 +62,10 @@
 //! | `doc.goto.line`, `.go`, `.close`, `.message` | line field, button, close button and message of the go-to-line bar |
 //! | `doc.row.<n>` | table row of the active document; value is its cells joined by tabs |
 //! | `doc.empty` | placeholder when no document is open |
-//! | `status.message`, `status.modules` | status bar texts |
+//! | `status.message` | the last message, until its time is over |
+//! | `status.position`, `status.indentation`, `status.language`, `status.read-only` | the text the user works on |
+//! | `status.modules` | how many modules could not be loaded |
+//! | `doc.notice` | what the user has to know about the file of an editor |
 
 use std::{cell::RefCell, rc::Rc};
 

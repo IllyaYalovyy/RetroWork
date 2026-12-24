@@ -278,8 +278,18 @@ impl<'a> ActivationContext<'a> {
             id,
             title: title.to_owned(),
             order,
+            in_bar: true,
             owner: self.manifest.id.clone(),
         });
+        Ok(())
+    }
+
+    /// Adds a menu that is not in the menu bar, for [`Self::status_menu`] to
+    /// open.
+    pub fn popup_menu(&mut self, id: MenuId, title: &str) -> Result<(), ActivationError> {
+        self.menu(id, title, i32::MAX)?;
+        let menu = self.staged.menus.last_mut().expect("the menu was added");
+        menu.in_bar = false;
         Ok(())
     }
 
@@ -421,8 +431,23 @@ impl<'a> ActivationContext<'a> {
             command,
             args,
             order,
+            shown_while: None,
             owner: self.manifest.id.clone(),
         });
+        Ok(())
+    }
+
+    /// Shows the toolbar button `id`, which this module added, only while
+    /// `command` can run.
+    pub fn toolbar_item_while(
+        &mut self,
+        id: &str,
+        command: CommandId,
+    ) -> Result<(), ActivationError> {
+        let item = (self.staged.toolbar.iter_mut())
+            .find(|item| item.id == id)
+            .ok_or_else(|| ActivationError::new(format!("the toolbar has no item `{id}`")))?;
+        item.shown_while = Some(command);
         Ok(())
     }
 
@@ -518,11 +543,23 @@ impl<'a> ActivationContext<'a> {
                 title: title.to_owned(),
                 location,
                 opens_documents: provider.opens_documents(),
+                on_demand: false,
                 order,
                 owner: self.manifest.id.clone(),
             },
             provider,
         ));
+        Ok(())
+    }
+
+    /// Gives the view `id`, which this module added, a tab only once something
+    /// shows it. For views that are empty until the user asks for what they
+    /// show.
+    pub fn view_on_demand(&mut self, id: &ViewId) -> Result<(), ActivationError> {
+        let (view, _) = (self.staged.views.iter_mut())
+            .find(|(view, _)| &view.id == id)
+            .ok_or_else(|| ActivationError::new(format!("this module has no view `{id}`")))?;
+        view.on_demand = true;
         Ok(())
     }
 
@@ -546,36 +583,45 @@ impl<'a> ActivationContext<'a> {
         Ok(())
     }
 
-    /// Adds text beside the transient status message. Return `None` to hide it.
+    /// Adds text after the other status labels. Return `None` to hide it.
     pub fn status_item(&mut self, text: impl Fn(&crate::Shell) -> Option<String> + 'static) {
-        self.status_indicator(None, None, move |shell| text(shell).map(StatusLabel::new));
+        self.staged.status_items.push(StatusItem {
+            id: None,
+            order: i32::MAX,
+            label: Rc::new(move |shell| text(shell).map(StatusLabel::new)),
+            action: None,
+        });
     }
 
-    /// Adds a status indicator, with an optional stable control id, that
-    /// opens an already registered menu. Return `None` from `label` to hide
-    /// the indicator.
+    /// Adds a status indicator that opens an already registered menu.
+    /// Indicators are shown by ascending `order`. Return `None` from `label`
+    /// to hide the indicator.
     pub fn status_menu(
         &mut self,
-        id: Option<&'static str>,
+        id: &'static str,
+        order: i32,
         menu: MenuId,
         label: impl Fn(&crate::Shell) -> Option<StatusLabel> + 'static,
     ) -> Result<(), ActivationError> {
         if !self.menu_exists(&menu) {
             return Err(ActivationError::new(format!("unknown menu `{menu}`")));
         }
-        self.status_indicator(id, Some(StatusAction::Menu(menu)), label);
+        self.status_indicator(id, order, Some(StatusAction::Menu(menu)), label);
         Ok(())
     }
 
-    /// Adds a status indicator with a stable control id. Return `None` to hide it.
+    /// Adds a status indicator with a stable control id. Indicators are shown
+    /// by ascending `order`. Return `None` to hide it.
     pub fn status_indicator(
         &mut self,
-        id: Option<&'static str>,
+        id: &'static str,
+        order: i32,
         action: Option<StatusAction>,
         label: impl Fn(&crate::Shell) -> Option<StatusLabel> + 'static,
     ) {
         self.staged.status_items.push(StatusItem {
-            id,
+            id: Some(id),
+            order,
             label: Rc::new(label),
             action,
         });
@@ -719,7 +765,11 @@ impl<'a> ActivationContext<'a> {
             check_command(&what, &item.command)?;
         }
         for item in &self.staged.toolbar {
-            check_command(&format!("toolbar item `{}`", item.id), &item.command)?;
+            let what = format!("toolbar item `{}`", item.id);
+            check_command(&what, &item.command)?;
+            if let Some(command) = &item.shown_while {
+                check_command(&what, command)?;
+            }
         }
         for action in &self.staged.view_actions {
             check_command(&format!("a button of `{}`", action.view), &action.command)?;

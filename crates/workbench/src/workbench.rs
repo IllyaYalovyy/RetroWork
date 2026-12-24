@@ -187,7 +187,9 @@ pub struct Workbench {
     /// A modal dialog owns input until it has finished closing.
     dialog_open: bool,
     open_menu: Option<MenuId>,
-    menu_from_status: bool,
+    /// The status label the open menu belongs to; `None` for the menu bar.
+    menu_from_status: Option<String>,
+    message: render::ShownMessage,
     menu_scope: Scope,
     /// What had the keyboard when the open menu was opened.
     focus_before_menu: Option<FocusHandle>,
@@ -402,7 +404,8 @@ impl Workbench {
             path_prompt: None,
             dialog_open: false,
             open_menu: None,
-            menu_from_status: false,
+            menu_from_status: None,
+            message: render::ShownMessage::default(),
             menu_scope: Scope::Workbench,
             focus_before_menu: None,
             return_focus: None,
@@ -547,18 +550,29 @@ impl Workbench {
             return;
         }
         self.activated(&format!("key.{}", action.chord));
-        let args = action.args.as_ref();
-        // A key is easily pressed at the wrong moment. That deserves a word
-        // about the reason, but not an error in Output. Nothing can run while
-        // the application shuts down, but Exit can end the wait for that.
+        self.run_or_explain(&action.command, action.args.as_ref(), window, cx);
+    }
+
+    /// Runs `command`, or says in the status bar why it cannot run now. A key
+    /// or button is easily used at the wrong moment. That deserves a word about
+    /// the reason, but not an error in Output.
+    fn run_or_explain(
+        &mut self,
+        command: &CommandId,
+        args: Option<&Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Nothing can run while the application shuts down, but Exit can end
+        // the wait for that.
         if self.shutdown.is_none()
-            && let Some(reason) = self.platform.command_disabled_reason(&action.command, args)
+            && let Some(reason) = self.platform.command_disabled_reason(command, args)
         {
             self.platform.shell_mut().set_status(reason);
             cx.notify();
             return;
         }
-        self.execute(&action.command, args, window, cx);
+        self.execute(command, args, window, cx);
     }
 
     /// Records that the user operated a contributed control, one of those

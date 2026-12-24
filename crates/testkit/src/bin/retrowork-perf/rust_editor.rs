@@ -32,7 +32,7 @@ const TYPED_LINE: &str = "pub fn probe() { let _ = unit01::retrowork_perf_answ";
 const POSITION: &str = "Ln 1, Col 52";
 const TYPED_POSITION: &str = "Ln 1, Col 53";
 const ANSWER: &str = "retrowork_perf_answer";
-const STATUS: &str = "status.item.0";
+const STATUS: &str = "status.analysis";
 const READY: &str = "editor: Analysis ready";
 const PROGRESS_EVENT: &str = "language-server.progress";
 const MODULES: usize = 48;

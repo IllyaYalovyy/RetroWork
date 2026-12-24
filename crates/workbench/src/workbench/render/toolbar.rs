@@ -15,6 +15,8 @@ const SELECTOR_WIDTH: f32 = 260.;
 /// Size of a button that shows only its icon.
 const ICON_BUTTON: f32 = 24.;
 const ICON_SIZE: f32 = 16.;
+/// How strongly a button is drawn whose command cannot run now.
+const DISABLED: f32 = 0.4;
 /// Font size of the titles below icons.
 const CAPTION_SIZE: f32 = 11.;
 
@@ -72,7 +74,13 @@ impl Workbench {
         let style = (self.platform.services().get::<ToolbarChoice>())
             .map_or_else(ToolbarStyle::default, |choice| choice.get());
         let contributions = self.platform.contributions();
+        let can_run = |command: &CommandId| {
+            self.platform
+                .command_disabled_reason(command, None)
+                .is_none()
+        };
         let mut items = (contributions.toolbar().into_iter())
+            .filter(|item| item.shown_while.as_ref().is_none_or(can_run))
             .map(|item| (item, self.platform.command_choices(&item.command)))
             .peekable();
         let mut groups = Vec::new();
@@ -151,10 +159,10 @@ impl Workbench {
                 let control = element_id.clone();
                 move |this, _: &ClickEvent, window, cx| {
                     this.activated(&control);
-                    this.execute(&command, args.as_ref(), window, cx);
+                    this.run_or_explain(&command, args.as_ref(), window, cx);
                 }
             }))
-            .when(disabled.is_some(), |button| button.text_color(text_muted()))
+            .when(disabled.is_some(), |button| button.opacity(DISABLED))
             .tooltip(tooltip(
                 &self.frame,
                 format!("{element_id}.tooltip"),

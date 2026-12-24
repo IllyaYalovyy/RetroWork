@@ -101,6 +101,32 @@ pub(super) struct SyncedSource {
     /// Where the marked brackets are.
     brackets: String,
 }
+
+/// What the status bar says about the text the user works on.
+pub(super) struct CaretStatus {
+    /// The line and column, and how much is selected.
+    pub(super) place: String,
+    /// The language as people write it.
+    pub(super) language: String,
+    pub(super) language_detail: String,
+    pub(super) indentation: String,
+    pub(super) indentation_detail: String,
+    pub(super) read_only: bool,
+}
+
+/// How people write the name of a language the editor knows as `name`.
+fn language_title(name: &str) -> String {
+    match name {
+        "" | "text" => "Plain Text".to_owned(),
+        "json" | "toml" | "yaml" | "html" | "css" | "sql" => name.to_uppercase(),
+        _ => {
+            let mut letters = name.chars();
+            let first = letters.next().into_iter().flat_map(char::to_uppercase);
+            first.chain(letters).collect()
+        }
+    }
+}
+
 /// Reports where the editor is pointing for commands that act on source.
 pub(super) fn report_session_selection(
     platform: &Platform,
@@ -676,7 +702,8 @@ impl Workbench {
         let mut source = self.sync_source(&view, &model, window, cx);
         let area = self.source_area(&view, &model, &mut source, None, window, cx);
         let bar = self.source_bar(&view, window, cx);
-        let footer = self.source_footer(&view, &model, &source, cx);
+        let notice = self.source_notice(&view, &model, &source);
+        let state = self.source_state(&view, &model, &source, cx);
         let id = view.document;
         div()
             .flex()
@@ -686,8 +713,8 @@ impl Workbench {
                 div.on_action(cx.listener(Self::on_escape(id)))
             })
             .children(bar)
-            .child(div().flex_1().min_h_0().child(area))
-            .child(footer)
+            .child(div().relative().flex_1().min_h_0().child(area).child(state))
+            .children(notice)
             .into_any_element()
     }
 
@@ -704,9 +731,100 @@ impl Workbench {
         Some(Self::render_bar(&self.frame, &view.prefix, bar, window, cx).into_any_element())
     }
 
-    /// The line below the source of `view`: its save state, the place of the
-    /// caret, the language and the indentation.
-    fn source_footer(
+    /// What the status bar says about the source the user works on, if they
+    /// work on one.
+    pub(super) fn caret_status(&self, cx: &App) -> Option<CaretStatus> {
+        /// Counting more characters than this would delay a frame.
+        const MOST_COUNTED: usize = 100_000;
+        let document = self.platform.shell().active_document()?;
+        let editor = self.source_editors.get(&document.id)?;
+        let state = editor.input.read(cx);
+        let caret = text_point_at(state.text(), state.cursor());
+        let mut place = format!("Ln {}, Col {}", caret.line, caret.column);
+        let selected = (state.selected_text().chars())
+            .take(MOST_COUNTED + 1)
+            .count();
+        if selected > MOST_COUNTED {
+            place.push_str(&format!(" (over {MOST_COUNTED} selected)"));
+        } else if selected > 0 {
+            place.push_str(&format!(" ({selected} selected)"));
+        }
+        let indentation = editor.indentation.unwrap_or_default();
+        let kind = if indentation.tabs { "Tabs" } else { "Spaces" };
+        let language = language_title(&state.language_name());
+        let session = document.provider.analysis_session();
+        let reduced = session
+            .and_then(|session| session.semantic_highlighting())
+            .is_some_and(|shown| matches!(shown, SemanticHighlighting::Reduced));
+        Some(CaretStatus {
+            place,
+            language_detail: if reduced {
+                format!("{language}: this file is too large for colours by meaning")
+            } else {
+                language.clone()
+            },
+            language,
+            indentation: format!("{kind}: {}", indentation.width),
+            indentation_detail: format!("Indentation: {indentation}"),
+            read_only: document.provider.session().is_none(),
+        })
+    }
+
+    /// A line below the source of `view` for what the user has to know about
+    /// its file: that it could not be saved, that it changed on disk, or that it
+    /// is no ordinary file. Nothing while all is well.
+    fn source_notice(
+        &self,
+        view: &DocumentView,
+        model: &SourceModel,
+        source: &SyncedSource,
+    ) -> Option<AnyElement> {
+        let status = model.editing.as_ref().map(|session| session.status());
+        let error = status.as_ref().and_then(|status| status.error.as_ref());
+        let external = status.as_ref().and_then(|status| status.external.as_ref());
+        let (text, severity) = if let Some(error) = error {
+            (format!("Save failed: {error}"), Severity::Error)
+        } else if source.protected {
+            ("File update in progress".to_owned(), Severity::Note)
+        } else if let Some(change) = external {
+            (change.to_string(), Severity::Warning)
+        } else if !model.message.is_empty() {
+            (model.message.clone(), Severity::Note)
+        } else {
+            return None;
+        };
+        let id = format!("{}.notice", view.prefix);
+        let shown = render::compact_paths(&text).into_owned();
+        let notice = div()
+            .id(eid(id.clone()))
+            .relative()
+            .flex_none()
+            .h(px(STATUS_BAR_HEIGHT))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .bg(chrome())
+            .border_t_1()
+            .border_color(border_light())
+            .tooltip(render::probed_tooltip(
+                text,
+                format!("{id}.tooltip"),
+                &self.frame,
+            ))
+            .children(render::severity_mark(
+                severity,
+                format!("{id}.severity"),
+                &self.frame,
+            ))
+            .child(div().min_w_0().truncate().child(shown.clone()))
+            .child(Probe::new(id, Role::Text, shown).element(&self.frame));
+        Some(notice.into_any_element())
+    }
+
+    /// Records the state of the source of `view` for tests. What a user needs of
+    /// it is in the status bar and in the notice.
+    fn source_state(
         &self,
         view: &DocumentView,
         model: &SourceModel,
@@ -735,7 +853,7 @@ impl Workbench {
         .collect::<Vec<_>>()
         .join("\n");
         let save = model.editing.as_ref().map(|session| session.status());
-        let save_label = save.as_ref().map_or("Read-only".to_owned(), |status| {
+        let save_state = save.as_ref().map_or("Read-only".to_owned(), |status| {
             if source.protected {
                 "File update in progress".to_owned()
             } else if status.saving {
@@ -748,54 +866,24 @@ impl Workbench {
                 "Saved".to_owned()
             }
         });
-        let language = state.language_name();
         let save_error = save.as_ref().and_then(|status| status.error.as_deref());
-        // The state stays first and may be cut short; the place after it
-        // never is. The full text of a long state is in the tooltip.
-        let shown_state = if !model.message.is_empty() {
-            render::compact_paths(&model.message).into_owned()
-        } else if save_error.is_some() {
-            "Save failed".to_owned()
+        let save_state = if model.message.is_empty() {
+            save_error.unwrap_or(&save_state)
         } else {
-            render::compact_paths(&save_label).into_owned()
+            &model.message
         };
-        let severity = if save_error.is_some() {
-            Some(Severity::Error)
-        } else if save
-            .as_ref()
-            .is_some_and(|status| status.external.is_some())
-        {
-            Some(Severity::Warning)
-        } else {
-            None
-        };
+        let language = state.language_name();
         let indentation = model.style.indentation;
-        let mut place = format!(" · Ln {}, Col {}", position.line, position.column);
-        if !language.is_empty() {
-            place.push_str(&format!(" · {language}"));
-        }
         let kind = if indentation.tabs { "Tabs" } else { "Spaces" };
-        place.push_str(&format!(" · {kind}: {}", indentation.width));
-        if source.reduced {
-            place.push_str(" · Syntax only");
-        }
-        let status = format!("{shown_state}{place}");
-        let indentation = indentation.to_string();
-        let hint = (self.definition_command(view.document))
-            .filter(|(_, available)| *available)
-            .map(|_| definition::hint(cx));
-        let details = [
-            (!model.message.is_empty()).then(|| model.message.clone()),
-            save_error.map(str::to_owned),
-            save.as_ref()
-                .and_then(|status| status.external.as_ref())
-                .map(ToString::to_string),
-            Some(format!("Indentation: {indentation}")),
-            (source.reduced)
-                .then(|| "Syntax only: the file exceeds the semantic highlighting limit".into()),
-            hint.map(str::to_owned),
-        ];
-        let details = details.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let reduced = if source.reduced {
+            " · Syntax only"
+        } else {
+            ""
+        };
+        let place = format!(
+            "{save_state} · Ln {}, Col {} · {language} · {kind}: {}{reduced}",
+            position.line, position.column, indentation.width
+        );
         // What the editor laid out, not what was asked for.
         let font = format!(
             "{} {}px, rows {}px",
@@ -807,82 +895,32 @@ impl Workbench {
             model.style.font_size,
             state.line_height().map_or(0., f32::from)
         );
+        let fact = |name: &str, label: &str, value: String| {
+            Probe::new(format!("{prefix}.{name}"), Role::Text, label)
+                .value(value)
+                .element(&self.frame)
+        };
+        let text = |name: &str, label: &str| {
+            Probe::new(format!("{prefix}.{name}"), Role::Text, label).element(&self.frame)
+        };
         div()
-            .id(eid(format!("{prefix}.footer")))
-            .relative()
-            .flex()
-            .items_center()
-            .text_color(text_muted())
-            .tooltip(render::probed_tooltip(
-                details,
-                format!("{prefix}.position.tooltip"),
-                &self.frame,
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(1.))
+            .child(text("position", &place))
+            .child(text("save-state", save_state))
+            .child(fact("language", "Language", language.to_string()))
+            .child(fact("indentation", "Indentation", indentation.to_string()))
+            .child(fact("font", "Font", font))
+            .child(fact("selection", "Selected text", selected))
+            .child(fact("diagnostics", "Diagnostics", diagnostics))
+            .child(fact(
+                "brackets",
+                "Matching brackets",
+                source.brackets.clone(),
             ))
-            .children(severity.and_then(|severity| {
-                render::severity_mark(
-                    severity,
-                    format!("{prefix}.save-state.severity"),
-                    &self.frame,
-                )
-                .map(|mark| mark.mr_1())
-            }))
-            .child(div().min_w_0().truncate().child(shown_state))
-            .child(div().flex_none().whitespace_nowrap().child(place))
-            .when_some(hint, |div, hint| {
-                div.child(
-                    Probe::new(format!("{prefix}.definition-gesture"), Role::Text, hint)
-                        .element(&self.frame),
-                )
-            })
-            .child(
-                Probe::new(format!("{prefix}.position"), Role::Text, status).element(&self.frame),
-            )
-            .child(
-                Probe::new(format!("{prefix}.language"), Role::Text, "Language")
-                    .value(language.to_string())
-                    .element(&self.frame),
-            )
-            .child(
-                Probe::new(
-                    format!("{prefix}.save-state"),
-                    Role::Text,
-                    if model.message.is_empty() {
-                        save_error.unwrap_or(&save_label)
-                    } else {
-                        &model.message
-                    },
-                )
-                .element(&self.frame),
-            )
-            .child(
-                Probe::new(format!("{prefix}.indentation"), Role::Text, "Indentation")
-                    .value(indentation)
-                    .element(&self.frame),
-            )
-            .child(
-                Probe::new(format!("{prefix}.font"), Role::Text, "Font")
-                    .value(font)
-                    .element(&self.frame),
-            )
-            .child(
-                Probe::new(format!("{prefix}.selection"), Role::Text, "Selected text")
-                    .value(selected)
-                    .element(&self.frame),
-            )
-            .child(
-                Probe::new(format!("{prefix}.diagnostics"), Role::Text, "Diagnostics")
-                    .value(diagnostics)
-                    .element(&self.frame),
-            )
-            .child(
-                Probe::new(
-                    format!("{prefix}.brackets"),
-                    Role::Text,
-                    "Matching brackets",
-                )
-                .value(source.brackets.clone())
-                .element(&self.frame),
-            )
             .into_any_element()
     }
 }

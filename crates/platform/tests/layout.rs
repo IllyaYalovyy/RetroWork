@@ -7,8 +7,8 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, DockLayout, Module, ModuleManifest, Platform,
     Shell, StateStore, TextModel, ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{
-        COMMAND_RESET_LAYOUT, COMMAND_RIGHT_PANE, COMMAND_SHOW_OUTPUT, COMMAND_TOGGLE_BOTTOM_DOCK,
-        COMMAND_TOGGLE_LEFT_DOCK, MENU_VIEW,
+        COMMAND_RESET_LAYOUT, COMMAND_RIGHT_PANE, COMMAND_SHOW_OUTPUT, COMMAND_SHOW_PANEL,
+        COMMAND_TOGGLE_BOTTOM_DOCK, COMMAND_TOGGLE_LEFT_DOCK, MENU_VIEW,
     },
 };
 use serde_json::{Value, json};
@@ -17,6 +17,25 @@ struct Blank;
 impl ViewProvider for Blank {
     fn content(&self, _: &Shell) -> ViewContent {
         ViewContent::Text(TextModel::default())
+    }
+}
+
+/// A view that is empty until the user asks for something.
+struct OnDemand;
+impl Module for OnDemand {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("on-demand", "On Demand", semver::Version::new(1, 0, 0))
+    }
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let view = ViewId::literal("views.answers");
+        cx.view(
+            view.clone(),
+            "Answers",
+            ViewLocation::Bottom,
+            20,
+            Rc::new(Blank),
+        )?;
+        cx.view_on_demand(&view)
     }
 }
 
@@ -364,6 +383,74 @@ fn the_right_dock_takes_one_view_of_the_bottom_dock_at_a_time() {
     }
     assert!(platform.execute(&command, None).is_err());
     assert_eq!(right(&platform), "");
+}
+
+/// Picks `view` in View > Panel.
+fn show_panel(platform: &mut Platform, view: &str) {
+    let args = json!({"view": view});
+    platform
+        .execute(&CommandId::literal(COMMAND_SHOW_PANEL), Some(&args))
+        .unwrap();
+}
+
+#[test]
+fn a_view_on_demand_has_a_tab_from_when_it_is_shown_until_it_is_closed() {
+    let folder = tempfile::tempdir().unwrap();
+    let start = || {
+        Platform::builder()
+            .module(Views)
+            .module(OnDemand)
+            .state_store(StateStore::new(folder.path().join("state.json")))
+            .build()
+    };
+    let bottom = |platform: &Platform| tabs(platform, ViewLocation::Bottom);
+    let mut platform = start();
+    assert_eq!(bottom(&platform), "[output] extra last");
+    let command = CommandId::literal(COMMAND_SHOW_PANEL);
+    let choices = platform.command_choices(&command).unwrap();
+    let selected = |id: &str| {
+        choices
+            .iter()
+            .any(|choice| choice.id == id && choice.selected)
+    };
+    assert!(selected("views.extra") && !selected("views.answers"));
+
+    show_panel(&mut platform, "views.answers");
+    assert_eq!(bottom(&platform), "output extra last [answers]");
+    show_panel(&mut platform, "views.extra");
+    flush(&platform);
+    drop(platform);
+
+    let mut platform = start();
+    assert_eq!(bottom(&platform), "output [extra] last answers");
+    platform.close_view(&ViewId::literal("views.answers"));
+    assert_eq!(bottom(&platform), "output [extra] last");
+    pick_right(&mut platform, "views.answers");
+    assert_eq!(tabs(&platform, ViewLocation::Right), "[answers]");
+    platform.close_view(&ViewId::literal("views.answers"));
+    assert_eq!(tabs(&platform, ViewLocation::Right), "");
+    assert_eq!(bottom(&platform), "output [extra] last answers");
+    run(&mut platform, COMMAND_RESET_LAYOUT);
+    assert_eq!(bottom(&platform), "[output] extra last");
+}
+
+#[test]
+fn closing_a_tab_shows_the_next_one_and_the_last_hides_the_dock() {
+    let mut platform = Platform::builder().module(Views).build();
+    let close = |platform: &mut Platform, view: &str| {
+        platform.close_view(&ViewId::new(view).unwrap());
+        tabs(platform, ViewLocation::Bottom)
+    };
+    show_panel(&mut platform, "views.extra");
+    assert_eq!(close(&mut platform, "output"), "[extra] last");
+    assert_eq!(close(&mut platform, "views.extra"), "[last]");
+    assert!(platform.shell().layout().bottom.visible);
+    assert_eq!(close(&mut platform, "views.last"), "[last]");
+    assert!(!platform.shell().layout().bottom.visible);
+
+    run(&mut platform, COMMAND_SHOW_OUTPUT);
+    assert_eq!(tabs(&platform, ViewLocation::Bottom), "[output] last");
+    assert!(platform.shell().layout().bottom.visible);
 }
 
 #[test]

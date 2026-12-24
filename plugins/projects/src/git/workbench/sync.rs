@@ -382,7 +382,7 @@ impl Git {
     ) -> Result<(), ActivationError> {
         cx.menu(MenuId::literal(MENU), "Git", 170)?;
         let git = self.clone();
-        cx.status_menu(Some("status.git"), MenuId::literal(MENU), move |_| {
+        cx.status_menu("status.git", 10, MenuId::literal(MENU), move |_| {
             git.status_label()
         })?;
         for (order, (operation, name, label)) in Operation::ALL.into_iter().enumerate() {
@@ -424,7 +424,7 @@ impl Git {
                 Rc::new(SyncView(self.clone(), operation)),
             )?;
         }
-        Ok(())
+        cx.view_on_demand(&ViewId::literal(OUTPUT))
     }
 
     fn sync_root(&self) -> Result<PathBuf, CommandError> {

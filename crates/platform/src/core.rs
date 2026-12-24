@@ -50,6 +50,9 @@ pub const COMMAND_CLEAR_OUTPUT: &str = "output.clear";
 pub const COMMAND_TOGGLE_LEFT_DOCK: &str = "view.toggle-left-dock";
 /// Shows or hides the bottom dock (View > Bottom Dock, Ctrl+J).
 pub const COMMAND_TOGGLE_BOTTOM_DOCK: &str = "view.toggle-bottom-dock";
+/// Brings a view of the bottom dock to the front, giving it a tab if it has
+/// none (View > Panel). Argument: `view`.
+pub const COMMAND_SHOW_PANEL: &str = "view.show-panel";
 /// Shows a view of the bottom dock in the right dock instead, or empties the
 /// right dock (View > Right Pane). Argument: `view`, the view's id or null.
 pub const COMMAND_RIGHT_PANE: &str = "view.right-pane";
@@ -87,6 +90,31 @@ pub(crate) struct CoreModule {
 }
 
 struct OutputView(Rc<OutputLog>);
+
+/// Every view that belongs in the bottom dock. Those with a tab are selected.
+fn panel_choices(shell: &Shell) -> Vec<Choice> {
+    (shell.views_of(ViewLocation::Bottom))
+        .map(|view| Choice {
+            id: view.id.to_string(),
+            label: view.title.clone(),
+            args: json!({"view": view.id}),
+            selected: shell.has_view_tab(&view.id),
+            unavailable: None,
+        })
+        .collect()
+}
+
+fn show_panel(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    let name = cx.string_arg("view")?;
+    let view = (cx.shell.views_of(ViewLocation::Bottom))
+        .find(|view| view.id.as_str() == name)
+        .map(|view| view.id.clone())
+        .ok_or_else(|| {
+            CommandError::InvalidArguments(format!("`{name}` is not a view of the bottom dock"))
+        })?;
+    cx.shell.show_view(view);
+    Ok(())
+}
 
 /// None, and every view that can be in the right dock.
 fn right_pane_choices(shell: &Shell) -> Vec<Choice> {
@@ -311,6 +339,21 @@ impl Module for CoreModule {
             )?;
             cx.key_binding(chord, CommandId::literal(command), None)?;
         }
+
+        cx.register_command(
+            CommandDefinition::new(CommandId::literal(COMMAND_SHOW_PANEL), "Panel", show_panel)
+                .requires_arguments()
+                .choices(|shell, _| panel_choices(shell))
+                .choices_in_submenu(),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_VIEW),
+            "panel",
+            "Panel",
+            CommandId::literal(COMMAND_SHOW_PANEL),
+            None,
+            112,
+        )?;
 
         cx.register_command(
             CommandDefinition::new(

@@ -5,15 +5,6 @@ use gpui::{
     Bounds, EntityInputHandler as _, Modifiers, MouseMoveEvent, Point, UnderlineStyle, point,
 };
 
-/// The shortcut shown beside the source position.
-pub(super) fn hint(cx: &App) -> &'static str {
-    if cx.platform_info().is_mac() {
-        "Cmd+Click for definition"
-    } else {
-        "Ctrl+Click for definition"
-    }
-}
-
 /// Reserves the unaccompanied modifier for navigation, leaving selection chords to the editor.
 fn definition_modifier(modifiers: Modifiers, cx: &App) -> bool {
     modifiers == Modifiers::secondary_key(cx)

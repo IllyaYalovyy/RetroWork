@@ -1,0 +1,309 @@
+//! The status bar: what the modules report at the left, the last message in
+//! the middle, and the place of the caret at the right.
+
+use std::time::Duration;
+
+use gpui::component::Sizable as _;
+use retrowork_platform::{
+    FocusTarget, StatusAction, StatusLabel, StatusPart, StatusProgress, Tone,
+    core::{COMMAND_LIST_MODULES, COMMAND_SHOW_OUTPUT},
+};
+
+use super::{toolbar::icon_named, *};
+
+/// How long a message stays. What failed stays until the next message.
+const MESSAGE_TIME: Duration = Duration::from_secs(8);
+
+/// The largest share of the bar one label takes, so that a long one does not
+/// push the others out of a narrow window.
+const LABEL_SHARE: f32 = 0.4;
+
+/// The message in the status bar.
+#[derive(Default)]
+pub(in crate::workbench) struct ShownMessage {
+    /// Which message it is, as the shell counts them. Zero for none.
+    revision: u64,
+    visible: bool,
+    /// Hides the message once it had its time.
+    _timer: Option<Task<()>>,
+}
+
+impl Workbench {
+    /// Gives a message that is new its time. Call it before drawing the bar.
+    pub(super) fn follow_message(&mut self, cx: &mut Context<Self>) {
+        let shell = self.platform.shell();
+        let revision = shell.status_revision();
+        if self.message.revision == revision {
+            return;
+        }
+        let timer = (!shell.status_is_failure()).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(MESSAGE_TIME).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.message.visible = false;
+                    cx.notify();
+                });
+            })
+        });
+        self.message = ShownMessage {
+            revision,
+            visible: true,
+            _timer: timer,
+        };
+    }
+
+    /// Labels keep their width; a narrow window cuts the message short first.
+    pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = self.platform.shell();
+        let labels: Vec<_> = (self
+            .platform
+            .contributions()
+            .status_entries(shell)
+            .enumerate())
+        .map(|(index, (id, label, action))| {
+            let id = id.map_or_else(|| format!("status.item.{index}"), str::to_owned);
+            self.render_status_label(id, label, action, cx)
+        })
+        .collect();
+        div()
+            .h(px(STATUS_BAR_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px_1()
+            .border_t_1()
+            .border_color(border())
+            .children(labels)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_2()
+                    .children(self.render_message(cx)),
+            )
+            .children(self.render_caret_status(cx))
+            .children(self.render_missing_modules(cx))
+    }
+
+    /// A piece of the bar, with the tooltip `tip` if there is one.
+    fn status_piece(&self, id: &str, tip: Option<String>) -> Stateful<Div> {
+        div()
+            .id(eid(id))
+            .relative()
+            .h_full()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .max_w(gpui::relative(LABEL_SHARE))
+            .px_1p5()
+            .when_some(tip, |piece, tip| {
+                let id = format!("{id}.tooltip");
+                piece.tooltip(probed_tooltip(tip, id, &self.frame))
+            })
+    }
+
+    /// The message, until its time is over. A click on what failed opens
+    /// Output, which keeps it.
+    fn render_message(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let shell = self.platform.shell();
+        let full = shell.status().to_owned();
+        if !self.message.visible || full.is_empty() {
+            return None;
+        }
+        let shown = compact_paths(&full).into_owned();
+        let message = div()
+            .id("status.message")
+            .relative()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .min_w_0()
+            .tooltip(probed_tooltip(full, "status.message.tooltip", &self.frame))
+            .when(shell.status_is_failure(), |message| {
+                message
+                    .cursor_pointer()
+                    .text_color(theme::tone(Tone::Error))
+                    .child(Icon::new(IconName::CircleX).size(px(14.)).flex_none())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        let output = CommandId::literal(COMMAND_SHOW_OUTPUT);
+                        this.execute(&output, None, window, cx);
+                    }))
+            })
+            .child(div().min_w_0().truncate().child(shown.clone()))
+            .child(Probe::new("status.message", Role::Text, shown).element(&self.frame));
+        Some(message)
+    }
+
+    /// Where the caret is in the text the user works on, and how that text is
+    /// written. A click on the place asks for the line to go to.
+    fn render_caret_status(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let Some(caret) = self.caret_status(cx) else {
+            return Vec::new();
+        };
+        let piece = |id: &str, shown: &str, tip: &str| {
+            self.status_piece(id, Some(tip.to_owned()))
+                .text_color(text_muted())
+                .child(shown.to_owned())
+                .child(Probe::new(id, Role::Text, shown).element(&self.frame))
+        };
+        let read_only = caret.read_only.then(|| {
+            let id = "status.read-only";
+            self.status_piece(id, Some("This text cannot be edited".to_owned()))
+                .text_color(text_muted())
+                .child(Icon::new(IconName::Lock).size(px(13.)))
+                .child("Read-only")
+                .child(Probe::new(id, Role::Text, "Read-only").element(&self.frame))
+        });
+        let place = piece("status.position", &caret.place, "Go to Line")
+            .cursor_pointer()
+            .hover(|style| style.bg(hover()))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                (this.platform.shell_mut()).request_focus(FocusTarget::DocumentGoToLine);
+                this.after_change(window, cx);
+            }));
+        let language = piece("status.language", &caret.language, &caret.language_detail);
+        let indentation = piece(
+            "status.indentation",
+            &caret.indentation,
+            &caret.indentation_detail,
+        );
+        (read_only.into_iter())
+            .chain([place, indentation, language])
+            .collect()
+    }
+
+    /// How many modules could not be loaded, if any. A click lists all of them
+    /// in Output.
+    fn render_missing_modules(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let modules = self.platform.modules();
+        let missing = modules.iter().filter(|module| !module.is_active()).count();
+        if missing == 0 {
+            return None;
+        }
+        let mut label = StatusLabel::new(format!("{missing} not loaded"));
+        label.detail = Some(format!(
+            "{missing} of {} modules could not be loaded. Click to list them.",
+            modules.len()
+        ));
+        label.severity = Some(Severity::Warning);
+        let list = StatusAction::Command(CommandId::literal(COMMAND_LIST_MODULES));
+        Some(self.render_status_label("status.modules".to_owned(), label, Some(&list), cx))
+    }
+
+    /// One label with its severity icon, progress and click action. What it says
+    /// in words is in the tooltip when the bar shows it shorter.
+    fn render_status_label(
+        &self,
+        id: String,
+        label: StatusLabel,
+        action: Option<&StatusAction>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let StatusLabel {
+            text,
+            parts,
+            detail,
+            progress,
+            severity,
+        } = label;
+        let tip = match detail {
+            Some(detail) if parts.is_empty() => detail,
+            Some(detail) => format!("{text}\n{detail}"),
+            None => text.clone(),
+        };
+        let parts = if parts.is_empty() {
+            vec![StatusPart::text(&text)]
+        } else {
+            parts
+        };
+        let severity = severity
+            .and_then(|severity| severity_mark(severity, format!("{id}.severity"), &self.frame));
+        let progress = progress.map(|progress| self.render_progress(&id, progress));
+        let role = match action {
+            Some(StatusAction::Menu(_)) => Role::Menu,
+            Some(StatusAction::Command(_)) => Role::Button,
+            None => Role::Text,
+        };
+        let probe = Probe::new(id.clone(), role, text);
+        let open = self.open_menu.is_some() && self.menu_from_status.as_ref() == Some(&id);
+        // The tooltip would cover the menu, which opens above the label.
+        self.status_piece(&id, (!open).then_some(tip))
+            .when(open, |piece| piece.bg(hover()))
+            .when_some(action.cloned(), |piece, action| {
+                status_action(piece, id, action, cx)
+            })
+            .children(severity)
+            .children(progress)
+            .children(parts.into_iter().map(render_part))
+            .child(probe.element(&self.frame))
+    }
+
+    /// How far the work that label `id` names has come.
+    fn render_progress(&self, id: &str, progress: StatusProgress) -> Div {
+        let shown = match progress {
+            StatusProgress::Unknown => div().child(Spinner::new().with_size(Size::XSmall)).child(
+                Probe::new(format!("{id}.spinner"), Role::Text, "Working").element(&self.frame),
+            ),
+            StatusProgress::Known(done) => {
+                let percent = (done.clamp(0., 1.) * 100.).round();
+                div()
+                    .w(px(48.))
+                    .child(
+                        Progress::new(eid(format!("{id}.progress")))
+                            .value(percent)
+                            .with_size(Size::XSmall),
+                    )
+                    .child(
+                        Probe::new(format!("{id}.progress"), Role::Text, format!("{percent}%"))
+                            .element(&self.frame),
+                    )
+            }
+        };
+        shown.relative().flex_none()
+    }
+}
+
+/// Lets a click on the label `id` run its command or open its menu above it.
+fn status_action(
+    piece: Stateful<Div>,
+    id: String,
+    action: StatusAction,
+    cx: &mut Context<Workbench>,
+) -> Stateful<Div> {
+    let piece = (piece.cursor_pointer()).hover(|style| style.bg(hover()));
+    match action {
+        StatusAction::Menu(menu) => piece
+            .capture_any_mouse_down(cx.listener(Workbench::remember_menu_focus))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.activated(&format!("status.menu.{menu}"));
+                this.menu_from_status = Some(id.clone());
+                this.open_menu = Some(menu.clone());
+                cx.notify();
+            })),
+        StatusAction::Command(command) => {
+            piece.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.activated(&id);
+                this.execute(&command, None, window, cx);
+            }))
+        }
+    }
+}
+
+/// An icon in its colour, with its text after it.
+fn render_part(part: StatusPart) -> Div {
+    let StatusPart { icon, text, tone } = part;
+    let icon = icon.and_then(icon_named).map(|icon| {
+        (Icon::new(icon).size(px(14.)).flex_none()).when(tone != Tone::Normal, |icon| {
+            icon.text_color(theme::tone(tone))
+        })
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .when(tone == Tone::Muted, |part| part.text_color(text_muted()))
+        .children(icon)
+        .children((!text.is_empty()).then(|| div().min_w_0().truncate().child(text)))
+}

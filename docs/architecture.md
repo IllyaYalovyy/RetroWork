@@ -445,9 +445,14 @@ A front end:
   are applied on the UI thread;
 - honours `shell.take_focus_request()`, including the request to open the
   command palette, and `shell.quit_requested()`;
+- draws the status labels of `contributions().status_entries(shell)`: the icons
+  and short texts of a label's `parts` when it has any, with its `text` in the
+  hover detail, else the `text`. It shows `shell.status()` for a while after
+  `shell.status_revision()` changes, and what failed until the next message;
 - draws the docks the way `shell.layout()` says (size and visibility), with
   the tabs of `shell.docked_views(location)`, and reports a finished resize with
-  `platform.set_dock_size(location, size)`. The View commands that hide, show
+  `platform.set_dock_size(location, size)` and a closed tab with
+  `platform.close_view(view)`. The View commands that hide, show
   and reset the docks and choose the right pane run in the platform. The layout
   is saved in the state file with the active views and read back loosely, so an
   outdated or damaged layout gives the default layout and a message, never a
@@ -456,7 +461,14 @@ A front end:
   in the bottom dock. The right dock shows at most one view of the bottom dock,
   which the user chooses and the layout records, and is not drawn without one.
   The view keeps its scroll position and its context there, and returns to its
-  place among the bottom tabs. A module adds buttons to the front view of a
+  place among the bottom tabs. A view that is empty until the user asks for
+  something is registered as shown on demand
+  (`ActivationContext::view_on_demand`): it gets its tab when something shows it
+  and keeps it until the user or its module closes it. View > Panel lists every
+  view of the bottom dock. A toolbar button of a mode, such as a debugger's
+  controls, names the command that can run in it
+  (`ActivationContext::toolbar_item_while`) and is drawn only then. A module adds
+  buttons to the front view of a
   dock with `ActivationContext::view_action`; they stand beside its tabs, show
   an icon and are disabled with the reason of their command. A tree whose model
   says what it follows, the

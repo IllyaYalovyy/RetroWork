@@ -399,6 +399,14 @@ struct HeldDocuments {
     focused: Option<DocumentId>,
 }
 
+/// The status bar text.
+struct Status {
+    text: String,
+    failure: bool,
+    /// How often the text was set.
+    revision: u64,
+}
+
 /// Workbench state that does not depend on how it is drawn. Handlers change
 /// it directly or queue requests that the platform carries out after the
 /// handler returns.
@@ -440,7 +448,7 @@ pub struct Shell {
     active_views: BTreeMap<ViewLocation, ViewId>,
     view_contexts: BTreeMap<ViewLocation, NativeValue>,
     layout: DockLayout,
-    status: String,
+    status: Status,
     output: Rc<OutputLog>,
     trace: Trace,
     quit_requested: bool,
@@ -486,7 +494,11 @@ impl Default for Shell {
             active_views: BTreeMap::new(),
             view_contexts: BTreeMap::new(),
             layout: DockLayout::default(),
-            status: "Ready".to_owned(),
+            status: Status {
+                text: "Ready".to_owned(),
+                failure: false,
+                revision: 0,
+            },
             output: Rc::default(),
             trace: Trace::new(Trace::DEFAULT_CAPACITY),
             quit_requested: false,
@@ -870,12 +882,34 @@ impl Shell {
 
     /// The status bar text.
     pub fn status(&self) -> &str {
-        &self.status
+        &self.status.text
+    }
+
+    /// How often the status bar text was set. A front end that hides a message
+    /// after a while tells by it that the same one was set again.
+    pub fn status_revision(&self) -> u64 {
+        self.status.revision
+    }
+
+    /// Whether the status bar text says that something failed.
+    pub fn status_is_failure(&self) -> bool {
+        self.status.failure
     }
 
     /// Replaces the status bar text.
     pub fn set_status(&mut self, status: impl Into<String>) {
-        self.status = status.into();
+        self.status = Status {
+            text: status.into(),
+            failure: false,
+            revision: self.status.revision + 1,
+        };
+    }
+
+    /// Replaces the status bar text with what failed, which a front end shows
+    /// more prominently than other messages.
+    pub fn set_failure(&mut self, message: impl Into<String>) {
+        self.set_status(message);
+        self.status.failure = true;
     }
 
     /// The Output view's lines.
@@ -1630,6 +1664,7 @@ impl Shell {
     /// only when the front view changes. The caller checks that `view` is
     /// docked at `location`.
     pub(crate) fn set_active_view(&mut self, location: ViewLocation, view: ViewId) {
+        self.open_view_tab(&view);
         if self.active_views.get(&location) != Some(&view) {
             self.trace.record("view.activated", view.as_str());
             self.active_views.insert(location, view);
@@ -1643,17 +1678,75 @@ impl Shell {
         self.settle_active_views();
     }
 
-    /// The views docked at `location`, in display order.
+    /// The views with a tab in the dock at `location`, in display order.
     pub fn docked_views(&self, location: ViewLocation) -> Vec<&ViewSpec> {
-        (self.dockable_views.iter())
-            .filter(|view| self.place_of(view) == location)
+        (self.views_of(location))
+            .filter(|view| self.layout.has_tab(view))
             .collect()
+    }
+
+    /// The views that belong in the dock at `location`, in display order, with
+    /// or without a tab there.
+    pub fn views_of(&self, location: ViewLocation) -> impl Iterator<Item = &ViewSpec> {
+        (self.dockable_views.iter()).filter(move |view| self.place_of(view) == location)
+    }
+
+    /// Whether `view` has a tab in its dock.
+    pub fn has_view_tab(&self, view: &ViewId) -> bool {
+        (self.dockable_view(view)).is_some_and(|view| self.layout.has_tab(view))
+    }
+
+    /// Gives `view` a tab in its dock without bringing it to the front.
+    pub fn open_view_tab(&mut self, view: &ViewId) {
+        self.set_view_tab(view, true);
+    }
+
+    /// Takes the tab of `view` out of its dock, and brings the next one to the
+    /// front if it was there. The last tab stays, and its dock is hidden. The
+    /// view in the right dock goes back to the bottom dock instead.
+    pub fn close_view_tab(&mut self, view: &ViewId) {
+        let Some(location) = self.dock_of(view) else {
+            return;
+        };
+        if location == ViewLocation::Right {
+            self.set_right_view(None);
+            return;
+        }
+        let views = self.docked_views(location);
+        let Some(position) = views.iter().position(|spec| &spec.id == view) else {
+            return;
+        };
+        let next = (views.get(position + 1))
+            .or_else(|| views.get(position.checked_sub(1)?))
+            .map(|spec| spec.id.clone());
+        let in_front = self.active_view(location) == Some(view);
+        match next {
+            None => self.set_dock_visible(location, false),
+            Some(next) => {
+                if in_front {
+                    self.set_active_view(location, next);
+                }
+                self.set_view_tab(view, false);
+            }
+        }
+    }
+
+    fn set_view_tab(&mut self, view: &ViewId, open: bool) {
+        let Some(spec) = self.dockable_view(view) else {
+            return;
+        };
+        let mut layout = self.layout.clone();
+        layout.set_tab(spec, open);
+        self.set_layout(layout);
+    }
+
+    fn dockable_view(&self, view: &ViewId) -> Option<&ViewSpec> {
+        self.dockable_views.iter().find(|spec| &spec.id == view)
     }
 
     /// Where `view` is docked; `None` for a view that is not docked.
     pub fn dock_of(&self, view: &ViewId) -> Option<ViewLocation> {
-        let view = self.dockable_views.iter().find(|spec| &spec.id == view)?;
-        Some(self.place_of(view))
+        Some(self.place_of(self.dockable_view(view)?))
     }
 
     fn place_of(&self, view: &ViewSpec) -> ViewLocation {
@@ -1682,6 +1775,9 @@ impl Shell {
             })
             .and_then(|location| self.view_contexts.remove(&location));
         let mut layout = self.layout.clone();
+        if let Some(spec) = view.as_ref().and_then(|view| self.dockable_view(view)) {
+            layout.set_tab(spec, true);
+        }
         layout.right_view = view;
         self.set_layout(layout);
         self.set_view_context(ViewLocation::Right, context);
@@ -1723,7 +1819,7 @@ impl Shell {
             }
         }
         self.trace.record("layout.changed", layout.to_string());
-        let moved = self.layout.right_view != layout.right_view;
+        let moved = self.layout.right_view != layout.right_view || self.layout.tabs != layout.tabs;
         self.layout = layout;
         if moved {
             self.settle_active_views();
@@ -1916,6 +2012,7 @@ mod tests {
             title: "Result".into(),
             location: ViewLocation::Bottom,
             opens_documents: false,
+            on_demand: false,
             order: 0,
             owner: ModuleId::literal("test"),
         }]);

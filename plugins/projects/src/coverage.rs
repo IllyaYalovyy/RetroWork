@@ -350,6 +350,7 @@ pub(super) fn contribute(
         37,
         Rc::new(CoverageView(workspace.clone())),
     )?;
+    cx.view_on_demand(&ViewId::literal(VIEW))?;
     for (order, item, title, key, forward) in [
         (
             25,

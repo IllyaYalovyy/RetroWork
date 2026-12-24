@@ -11,17 +11,19 @@ use gpui::component::{
     spinner::Spinner,
 };
 use gpui::{assets::IconName, component::Icon};
-use retrowork_platform::{Choice, Severity, StatusAction, StatusLabel, StatusProgress};
+use retrowork_platform::{Choice, Severity};
 mod components;
 mod content;
 mod docks;
 mod groups;
+mod status;
 mod tables;
 mod toolbar;
 mod tree;
 pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_table_keys};
 pub(super) use docks::ShownDocks;
 pub(super) use groups::DocumentView;
+pub(super) use status::ShownMessage;
 
 /// Keeps the first occurrence of each choice id and gives duplicates numbered
 /// suffixes that cannot take a later choice's original id.
@@ -100,7 +102,7 @@ impl Workbench {
         let menus: Vec<(MenuId, String)> = contributions
             .menus()
             .into_iter()
-            .filter(|menu| !contributions.menu_items(&menu.id).is_empty())
+            .filter(|menu| menu.in_bar && !contributions.menu_items(&menu.id).is_empty())
             .map(|menu| (menu.id.clone(), menu.title.clone()))
             .collect();
         div()
@@ -134,7 +136,7 @@ impl Workbench {
                         move |this, _: &ClickEvent, _, cx| {
                             this.open_menu =
                                 (this.open_menu.as_ref() != Some(&id)).then(|| id.clone());
-                            this.menu_from_status = false;
+                            this.menu_from_status = None;
                             cx.notify();
                         }
                     }))
@@ -143,7 +145,7 @@ impl Workbench {
                         move |this, hovered: &bool, _, cx| {
                             // With a menu open, moving along the bar switches menus.
                             if *hovered
-                                && !this.menu_from_status
+                                && this.menu_from_status.is_none()
                                 && this.open_menu.as_ref().is_some_and(|open| open != &id)
                             {
                                 this.open_menu = Some(id.clone());
@@ -264,7 +266,7 @@ impl Workbench {
             div()
                 .id("menu-backdrop")
                 .absolute()
-                .top(px(if self.menu_from_status {
+                .top(px(if self.menu_from_status.is_some() {
                     0.
                 } else {
                     MENU_BAR_HEIGHT
@@ -286,11 +288,12 @@ impl Workbench {
                 .child(
                     div()
                         .absolute()
+                        .left(px(left))
                         .map(|popup| {
-                            if self.menu_from_status {
-                                popup.bottom(px(STATUS_BAR_HEIGHT)).right_2()
+                            if self.menu_from_status.is_some() {
+                                popup.bottom(px(STATUS_BAR_HEIGHT))
                             } else {
-                                popup.top_0().left(px(left))
+                                popup.top_0()
                             }
                         })
                         .min_w(px(230.))
@@ -637,146 +640,6 @@ impl Workbench {
             self.menu_scope = Scope::focused(window);
         }
     }
-
-    /// Keeps each status label whole: labels do not shrink unless one takes
-    /// more than 40% of the bar, so a narrow window first hides the
-    /// transient message and then the module count.
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell = self.platform.shell();
-        let full = shell.status().to_owned();
-        let status = compact_paths(&full).into_owned();
-        let items = self.platform.contributions().status_entries(shell);
-        let theme = cx.theme().mode.name();
-        let modules = self.platform.modules();
-        let active = modules.iter().filter(|module| module.is_active()).count();
-        let modules = if active == modules.len() {
-            format!("{active} modules")
-        } else {
-            format!("{active} modules, {} not loaded", modules.len() - active)
-        };
-        div()
-            .h(px(STATUS_BAR_HEIGHT))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px_2()
-            .border_t_1()
-            .border_color(border())
-            .children(items.enumerate().map(|(index, (id, label, action))| {
-                let id = id.map_or_else(|| format!("status.item.{index}"), str::to_owned);
-                self.render_status_item(id, label, action, cx)
-            }))
-            .child(
-                div()
-                    .id("status.message")
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .px_1()
-                    .truncate()
-                    .tooltip(probed_tooltip(full, "status.message.tooltip", &self.frame))
-                    .child(status.clone())
-                    .child(Probe::new("status.message", Role::Text, status).element(&self.frame)),
-            )
-            .child(
-                div()
-                    .relative()
-                    .min_w_0()
-                    .pl_3()
-                    .truncate()
-                    .text_color(text_muted())
-                    .child(format!("{modules} · {theme} theme"))
-                    .child(Probe::new("status.modules", Role::Text, modules).element(&self.frame))
-                    .child(Probe::new("status.theme", Role::Text, theme).element(&self.frame)),
-            )
-    }
-
-    /// One status label with its severity icon, progress and click action.
-    /// Its detail, or its text when it has none, is the tooltip.
-    fn render_status_item(
-        &self,
-        id: String,
-        label: StatusLabel,
-        action: Option<&StatusAction>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        use gpui::component::Sizable as _;
-        let text = label.text;
-        let (title, role) = match action {
-            Some(StatusAction::Menu(_)) => (format!("{text} ▾"), Role::Menu),
-            Some(StatusAction::Command(_)) => (text.clone(), Role::Button),
-            None => (text.clone(), Role::Text),
-        };
-        let tooltip = label.detail.clone().unwrap_or_else(|| text.clone());
-        let severity = label
-            .severity
-            .and_then(|severity| severity_mark(severity, format!("{id}.severity"), &self.frame));
-        let progress = label.progress.map(|progress| {
-            let shown = match progress {
-                StatusProgress::Unknown => {
-                    div().child(Spinner::new().with_size(Size::XSmall)).child(
-                        Probe::new(format!("{id}.spinner"), Role::Text, "Working")
-                            .element(&self.frame),
-                    )
-                }
-                StatusProgress::Known(done) => {
-                    let percent = (done.clamp(0., 1.) * 100.).round();
-                    div()
-                        .w(px(48.))
-                        .child(
-                            Progress::new(eid(format!("{id}.progress")))
-                                .value(percent)
-                                .with_size(Size::XSmall),
-                        )
-                        .child(
-                            Probe::new(format!("{id}.progress"), Role::Text, format!("{percent}%"))
-                                .element(&self.frame),
-                        )
-                }
-            };
-            shown.relative().flex_none()
-        });
-        let probe = Probe::new(id.clone(), role, text);
-        div()
-            .id(eid(id.clone()))
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .max_w(gpui::relative(0.4))
-            .px_1()
-            .tooltip(probed_tooltip(
-                tooltip,
-                format!("{id}.tooltip"),
-                &self.frame,
-            ))
-            .when_some(action.cloned(), |item, action| {
-                let item = item.cursor_pointer().hover(|style| style.bg(hover()));
-                match action {
-                    StatusAction::Menu(menu) => item
-                        .capture_any_mouse_down(cx.listener(Self::remember_menu_focus))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.activated(&format!("status.menu.{menu}"));
-                            this.menu_from_status = true;
-                            this.open_menu = Some(menu.clone());
-                            cx.notify();
-                        })),
-                    StatusAction::Command(command) => {
-                        let control = id.clone();
-                        item.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.activated(&control);
-                            this.execute(&command, None, window, cx);
-                        }))
-                    }
-                }
-            })
-            .children(severity)
-            .children(progress)
-            .child(div().min_w_0().truncate().child(title))
-            .child(probe.element(&self.frame))
-    }
 }
 
 /// Room left beside a tooltip for its padding and border.
@@ -848,6 +711,7 @@ pub(super) fn severity_mark(severity: Severity, id: String, frame: &SharedFrame)
         div()
             .relative()
             .flex_none()
+            .text_color(theme::tone(severity.tone()))
             .child(Icon::new(icon).size(px(14.)))
             .child(Probe::new(id, Role::Text, severity.label()).element(frame)),
     )
@@ -862,12 +726,13 @@ impl Focusable for Workbench {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use_theme(cx);
-        // The popup is placed under its title, whose position the previous
-        // frame recorded.
+        self.follow_message(cx);
+        // The popup is placed at its title or status label, whose position the
+        // previous frame recorded.
         let menu_left = {
             let mut frame = self.frame.borrow_mut();
             let left = self.open_menu.as_ref().and_then(|menu| {
-                let id = format!("menu.{menu}");
+                let id = (self.menu_from_status.clone()).unwrap_or_else(|| format!("menu.{menu}"));
                 frame
                     .nodes
                     .iter()

@@ -272,7 +272,8 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
         Ok(())
     })?;
     cx.status_indicator(
-        Some("status.analysis"),
+        "status.analysis",
+        40,
         Some(StatusAction::Command(show)),
         move |shell| status.status_label(shell),
     );
@@ -283,6 +284,7 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
         66,
         Rc::new(ServerLog(Rc::clone(&servers))),
     )?;
+    cx.view_on_demand(&ViewId::literal(VIEW_LOG))?;
     let for_log = Rc::clone(&servers);
     cx.register_command(
         CommandDefinition::new(
@@ -318,6 +320,7 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
             selected: Rc::clone(&selected),
         }),
     )?;
+    cx.view_on_demand(&ViewId::literal(VIEW_SERVERS))?;
     let (restarted, started) = (Rc::clone(&servers), Rc::clone(&servers));
     let restart = CommandDefinition::new(
         CommandId::literal(COMMAND_RESTART),
@@ -418,6 +421,7 @@ fn activate_navigation(
         45,
         Rc::new(LocationsView(Rc::clone(&navigation))),
     )?;
+    cx.view_on_demand(&ViewId::literal(VIEW_LOCATIONS))?;
     let commands = [
         (
             Query::Definition,
@@ -514,6 +518,7 @@ fn activate_assist(
         46,
         Rc::new(AssistView(Rc::clone(&assist))),
     )?;
+    cx.view_on_demand(&ViewId::literal(VIEW_ASSIST))?;
     cx.menu(MenuId::literal(MENU_CODE), "Code", 160)?;
     let commands = [
         (Action::Complete, COMMAND_COMPLETE, "complete", "ctrl-space"),

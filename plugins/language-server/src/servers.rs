@@ -32,8 +32,8 @@ use lsp_types::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Document, DocumentId, DocumentObserver,
-    Inbox, ModuleResource, OutputLog, Registry, Severity, Shell, StatusLabel, StatusProgress,
-    TextLine, TextModel, Tone,
+    Inbox, ModuleResource, OutputLog, Registry, Severity, Shell, StatusLabel, StatusPart,
+    StatusProgress, TextLine, TextModel, Tone,
     document_session::{Diagnostic, DiagnosticDetails, DocumentSession, RelatedInformation},
     task::ProcessSpec,
 };
@@ -811,13 +811,14 @@ impl LanguageServers {
                     Some(String::new())
                 };
                 if let Some(name) = name {
-                    let mut label = StatusLabel::new(if pending {
-                        format!("{name}Discovering Rust workspace")
+                    if pending {
+                        let mut label =
+                            StatusLabel::new(format!("{name}Discovering Rust workspace"));
+                        label.progress = Some(StatusProgress::Unknown);
+                        label
                     } else {
-                        format!("{name}Rust analysis idle")
-                    });
-                    label.progress = pending.then_some(StatusProgress::Unknown);
-                    label
+                        quiet(StatusLabel::new(format!("{name}Rust analysis idle")))
+                    }
                 } else {
                     return background.map(|server| Self::server_label(&projects, server));
                 }
@@ -895,12 +896,14 @@ impl LanguageServers {
             let name = project.map_or_else(|| folder_name(&server.root), str::to_owned);
             text = format!("{name}: {text}");
         }
-        StatusLabel {
-            text,
-            detail: (!details.is_empty()).then(|| details.join("\n")),
-            progress,
-            severity,
+        let mut label = StatusLabel::new(text);
+        label.detail = (!details.is_empty()).then(|| details.join("\n"));
+        label.progress = progress;
+        label.severity = severity;
+        if label.progress.is_none() && label.severity.is_none() {
+            label = quiet(label);
         }
+        label
     }
 
     pub(crate) fn has_active_project(&self) -> bool {
@@ -2123,10 +2126,26 @@ fn failed_label(folder: Option<&str>, click: &str) -> StatusLabel {
     label
 }
 
+/// Shows a label that needs no attention as an icon.
+fn quiet(mut label: StatusLabel) -> StatusLabel {
+    label.parts = vec![StatusPart::icon("zap", "", Tone::Muted)];
+    label
+}
+
 /// Puts `second` after `first` in one label, keeping both details and the
 /// more serious severity. A label has one indicator: the first's progress,
 /// else the second's.
 fn join(mut first: StatusLabel, second: StatusLabel) -> StatusLabel {
+    if !(first.parts.is_empty() && second.parts.is_empty()) {
+        if first.parts.is_empty() {
+            first.parts.push(StatusPart::text(&first.text));
+        }
+        if second.parts.is_empty() {
+            first.parts.push(StatusPart::text(&second.text));
+        } else {
+            first.parts.extend(second.parts);
+        }
+    }
     first.text = format!("{} | {}", first.text, second.text);
     let details = [first.detail.take(), second.detail].into_iter().flatten();
     first.detail = Some(details.collect::<Vec<_>>().join("\n")).filter(|detail| !detail.is_empty());
