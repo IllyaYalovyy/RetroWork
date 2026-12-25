@@ -909,7 +909,11 @@ process-group cleanup. This change adds no dependencies or tools.
   `overflow_x_scroll` and `ScrollHandle::scroll_to_item` already give.
 
 **Limits.** A dock cannot be dragged closed; hiding is a command. The layout
-is per machine and not per project, and the window size is not saved.
+is per machine and not per project.
+
+**The window.** Its size and whether it is maximized are saved with the session,
+its position is not: Wayland neither tells it nor takes it, and on X11 a
+restored position moves by the width of the title bar at every start.
 
 
 ## Opening folders

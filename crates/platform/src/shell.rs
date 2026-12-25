@@ -22,6 +22,7 @@ use crate::{
     line_edit::LineCommand,
     model::{SourceChoices, TextPoint, Tone, ViewEvent, ViewProvider},
     review::ReviewCommand,
+    state::WindowSize,
     text_log::{TextLine, TextLog},
 };
 
@@ -472,6 +473,7 @@ pub struct Shell {
     active_views: BTreeMap<ViewLocation, ViewId>,
     view_contexts: BTreeMap<ViewLocation, NativeValue>,
     layout: DockLayout,
+    window_size: Option<WindowSize>,
     status: Status,
     output: Rc<OutputLog>,
     trace: Trace,
@@ -520,6 +522,7 @@ impl Default for Shell {
             active_views: BTreeMap::new(),
             view_contexts: BTreeMap::new(),
             layout: DockLayout::default(),
+            window_size: None,
             status: Status {
                 text: "Ready".to_owned(),
                 failure: false,
@@ -1916,6 +1919,17 @@ impl Shell {
     /// Size and visibility of the docks.
     pub fn layout(&self) -> &DockLayout {
         &self.layout
+    }
+
+    /// How large the window is, or was at the end of the last session. `None`
+    /// before the front end has ever told.
+    pub fn window_size(&self) -> Option<WindowSize> {
+        self.window_size
+    }
+
+    /// Takes how large the window is, which is saved for the next start.
+    pub fn set_window_size(&mut self, size: WindowSize) {
+        self.window_size = Some(size);
     }
 
     /// Replaces the layout. Records `layout.changed` when it differs. A dock

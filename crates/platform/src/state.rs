@@ -63,6 +63,17 @@ pub struct PersistedSplit {
     pub second_focused: bool,
 }
 
+/// How large the application's window is, in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowSize {
+    /// Its width while it is not maximized.
+    pub width: f32,
+    /// Its height while it is not maximized.
+    pub height: f32,
+    /// Whether it fills the screen.
+    pub maximized: bool,
+}
+
 /// Everything restored at the next start.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PersistedState {
@@ -90,6 +101,13 @@ pub struct PersistedState {
         skip_serializing_if = "Option::is_none"
     )]
     pub layout: Option<Value>,
+    /// How large the window was. Something that is not a size counts as missing.
+    #[serde(
+        default,
+        deserialize_with = "readable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window: Option<WindowSize>,
     /// The session of each module that keeps one, by module id. A module
     /// that is not loaded keeps its entry until it is loaded again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -99,6 +117,15 @@ pub struct PersistedState {
 /// Reads a field that is present as `Some`, even when its value is `null`.
 fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
+}
+
+/// Reads a field that is not worth losing the others for.
+fn readable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
 /// What [`StateStore::load`] found.
@@ -350,6 +377,11 @@ mod tests {
             }),
             active_views: BTreeMap::from([("bottom".into(), "output".into())]),
             layout: Some(serde_json::json!({ "version": 1 })),
+            window: Some(WindowSize {
+                width: 1400.,
+                height: 900.,
+                maximized: true,
+            }),
             modules: BTreeMap::from([(
                 "sample.projects".into(),
                 serde_json::json!({ "open": ["/work/app"] }),
@@ -379,6 +411,13 @@ mod tests {
             ..PersistedState::default()
         };
         assert!(!serde_json::to_string(&none).unwrap().contains("layout"));
+    }
+
+    #[test]
+    fn a_window_size_that_cannot_be_read_costs_nothing_else() {
+        let saved = r#"{"schema":1,"window":{"width":"wide"},"active_document":3}"#;
+        let state: PersistedState = serde_json::from_str(saved).unwrap();
+        assert_eq!((state.window, state.active_document), (None, Some(3)));
     }
 
     #[test]

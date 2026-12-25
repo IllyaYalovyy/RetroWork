@@ -131,7 +131,7 @@ pub use shell::{
     FolderRequest, NameRequest, NewPathRequest, OutputLog, PathRequest, Question, ResourceChange,
     SavePathRequest, Shell, Trace, TraceEvent,
 };
-pub use state::{LoadOutcome, PersistedState, StateStore};
+pub use state::{LoadOutcome, PersistedState, StateStore, WindowSize};
 pub use text_log::{EscapeCodes, TextLine, TextLog};
 
 pub use persistence::{Persistence, Shutdown, ShutdownWorker};

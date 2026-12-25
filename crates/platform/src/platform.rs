@@ -1172,6 +1172,7 @@ impl Platform {
                 })
                 .collect(),
             layout: serde_json::to_value(self.shell.layout()).ok(),
+            window: self.shell.window_size(),
             modules: self
                 .retained_sessions
                 .clone()
@@ -1759,6 +1760,9 @@ impl Platform {
             }
         };
 
+        if let Some(size) = state.window {
+            self.shell.set_window_size(size);
+        }
         let mut active = None;
         let mut reopened = Vec::new();
         let documents = if !reopen {

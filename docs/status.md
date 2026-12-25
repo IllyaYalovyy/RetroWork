@@ -668,6 +668,9 @@ to closed files, but the marks of such a file are right when it is opened.
   Source documents keep their cursor. A snapshot is also submitted when
   shutdown begins, before modules stop, so cursor moves without a platform
   turn are saved.
+- **The window.** It opens as large as it was, maximized if it was that;
+  `--window-size` overrides both. The very first window takes 85 % of the
+  screen.
 - **Reopening.** Tabs reopen before the first frame in their saved order;
   the editor checks only metadata and that the file opens for reading, and
   reads the files on its worker in the same order. First loads wait in a list
@@ -720,9 +723,8 @@ to closed files, but the marks of such a file are right when it is opened.
   while the scenario is under review it exports them, the state files and exit
   reports of the three instances as `session-restore-across-restart-*`.
 - **Limits.** While projects reopen, Open Folder reports that discovery is
-  running and Recent Projects is disabled. Window size, collapsed tree
-  folders, editor scroll positions and selections other than the cursor are
-  not restored. Only one instance should use a state directory at a time.
+  running and Recent Projects is disabled. Collapsed tree folders, editor
+  scroll positions and selections other than the cursor are not restored. Only one instance should use a state directory at a time.
 
 ### Editor groups
 
@@ -2056,9 +2058,8 @@ prove semantic clarity.
   sandbox and cannot supply views.
 - Refresh and launch configuration UI remain future features. Document IDs identify one live
   platform lifetime; provider IDs do not yet define refresh reconciliation.
-- A dock cannot be dragged closed, tabs cannot be rearranged or dragged
-  between editor groups, and the window size is not saved. Language-server progress and
-  coverage UI are not implemented.
+- A dock cannot be dragged closed, and tabs cannot be rearranged or dragged
+  between editor groups.
 - Native UI tests exercise selected X11 workflows on Xwayland and Xvfb. They do not establish
   native Wayland, IME, accessibility, scaling or other-platform support. Declared
   observation checks cannot detect a renderer's undeclared interactive elements.

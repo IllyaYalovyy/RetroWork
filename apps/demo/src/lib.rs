@@ -48,7 +48,8 @@ Options:
                               saved as usual and recent projects are kept
   --settings <FILE>           The user settings file, read at start and whenever it changes
                               [default: $XDG_CONFIG_HOME/retrowork-demo/settings.toml]
-  --window-size <W>x<H>       Initial window size in logical pixels [default: 1200x780]
+  --window-size <W>x<H>       Initial window size in logical pixels
+                              [default: as the last session left it]
   --automation-socket <PATH>  Serve the UI automation channel on this Unix socket.
                               For tests: lets a local process observe the window
                               and inject input.
@@ -71,8 +72,9 @@ pub struct Options {
     pub restore: bool,
     /// The user settings file; `None` uses only defaults and project settings.
     pub settings: Option<PathBuf>,
-    /// Initial window width and height in logical pixels.
-    pub window_size: (f32, f32),
+    /// Initial window width and height in logical pixels; `None` opens the
+    /// window as the last session left it.
+    pub window_size: Option<(f32, f32)>,
     /// Unix socket that serves UI automation; `None` leaves automation off.
     pub automation_socket: Option<PathBuf>,
     /// File written as the application quits; `None` writes nothing.
@@ -91,7 +93,7 @@ impl Default for Options {
             state_dir: None,
             restore: true,
             settings: None,
-            window_size: (1200., 780.),
+            window_size: None,
             automation_socket: None,
             exit_report: None,
             help: false,
@@ -175,7 +177,7 @@ impl Options {
                 "--exit-report" => options.exit_report = Some(value("--exit-report")?.into()),
                 "--window-size" => {
                     let text = value("--window-size")?;
-                    options.window_size = text
+                    let size = text
                         .split_once('x')
                         .and_then(|(width, height)| {
                             Some((width.parse::<f32>().ok()?, height.parse::<f32>().ok()?))
@@ -186,6 +188,7 @@ impl Options {
                         .ok_or_else(|| {
                             format!("`--window-size {text}` is not <width>x<height> between 200 and 10000")
                         })?;
+                    options.window_size = Some(size);
                 }
                 other => return Err(format!("unknown argument `{other}`")),
             }
@@ -398,7 +401,7 @@ mod tests {
         let options = parse(&[], &Environment::default()).unwrap();
         assert_eq!(options.packages, None);
         assert_eq!(options.state_dir, None, "no HOME, nowhere to save");
-        assert_eq!(options.window_size, (1200., 780.));
+        assert_eq!(options.window_size, None);
 
         assert_eq!(options.settings, None);
         let environment = Environment {
@@ -465,7 +468,7 @@ mod tests {
                 state_dir: Some("s".into()),
                 restore: true,
                 settings: Some("user.toml".into()),
-                window_size: (900., 600.),
+                window_size: Some((900., 600.)),
                 automation_socket: Some("/tmp/a.sock".into()),
                 exit_report: Some("/tmp/exit.json".into()),
                 help: false,

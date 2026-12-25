@@ -21,6 +21,7 @@ mod review;
 mod shortcut_dialog;
 mod sources;
 mod view_input;
+mod window_size;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -186,6 +187,8 @@ pub struct Workbench {
     path_prompt: Option<Task<()>>,
     /// Tells the modules about the caret once it rests.
     caret_rest: Option<Task<()>>,
+    /// Tells the platform the size of the window once it rests.
+    window_rest: Option<Task<()>>,
     /// A modal dialog owns input until it has finished closing.
     dialog_open: bool,
     /// Whether the open dialog shows a view of a module, other than a list.
@@ -402,7 +405,15 @@ impl Workbench {
             });
         });
         let focus_lost = cx.on_focus_lost(window, Self::return_keyboard);
-        let subscriptions = vec![filter_edits, keystrokes, shutdown, appearance, focus_lost];
+        let resizes = cx.observe_window_bounds(window, Self::follow_window);
+        let subscriptions = vec![
+            filter_edits,
+            keystrokes,
+            shutdown,
+            appearance,
+            focus_lost,
+            resizes,
+        ];
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -424,6 +435,7 @@ impl Workbench {
             focus_requested_frame: None,
             path_prompt: None,
             caret_rest: None,
+            window_rest: None,
             dialog_open: false,
             dialog_view: false,
             open_menu: None,

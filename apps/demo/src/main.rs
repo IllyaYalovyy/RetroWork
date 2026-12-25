@@ -2,8 +2,9 @@
 
 use std::process::ExitCode;
 
-use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use retrowork_demo::{BUILD_INFO, Environment, Options, USAGE, build_platform};
+use retrowork_platform::WindowSize;
 use retrowork_workbench::{automation, open_workbench};
 
 fn main() -> ExitCode {
@@ -45,13 +46,9 @@ fn main() -> ExitCode {
         {
             pause_search_delivery(&platform, marker.into());
         }
-        let (width, height) = options.window_size;
+        let last_size = platform.shell().window_size();
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(width), px(height)),
-                cx,
-            ))),
+            window_bounds: Some(window_bounds(options.window_size, last_size, cx)),
             titlebar: Some(TitlebarOptions {
                 title: Some("RetroWork".into()),
                 ..Default::default()
@@ -72,12 +69,38 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// How large the window opens: as `asked` on the command line, else as the
+/// `last` session left it, else with room to spare on the screen.
+fn window_bounds(asked: Option<(f32, f32)>, last: Option<WindowSize>, cx: &App) -> WindowBounds {
+    let last = last.filter(|last| last.width >= 200. && last.height >= 200.);
+    let (width, height) = asked
+        .or_else(|| last.map(|last| (last.width, last.height)))
+        .unwrap_or_else(|| first_size(cx));
+    let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+    if asked.is_none() && last.is_some_and(|last| last.maximized) {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
+}
+
+/// The size of the very first window.
+fn first_size(cx: &App) -> (f32, f32) {
+    const SHARE_OF_SCREEN: f32 = 0.85;
+    let screen = (cx.displays().first()).map(|display| display.visible_bounds().size);
+    screen.map_or((1200., 780.), |screen| {
+        [screen.width, screen.height]
+            .map(|length| f32::from(length) * SHARE_OF_SCREEN)
+            .into()
+    })
+}
+
 /// Starts what `options` asked for once the window is open.
 fn opened(
     options: &Options,
     window: gpui::AnyWindowHandle,
     workbench: gpui::Entity<retrowork_workbench::Workbench>,
-    cx: &mut gpui::App,
+    cx: &mut App,
 ) {
     if let Some(path) = &options.exit_report {
         automation::write_exit_report_on_quit(path.clone(), workbench.clone(), cx);
