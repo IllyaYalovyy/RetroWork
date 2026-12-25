@@ -266,7 +266,7 @@ closed may require a new measurement.
   undo step. Read-only sources offer search and Go to Line only. Escape closes
   the bar and returns focus to the editor. See
   [Find, Replace and Go to Line](#find-replace-and-go-to-line).
-- Edit > Toggle Comment (Ctrl+Shift+C), Indent (Alt+Shift+Right), Outdent
+- Edit > Toggle Comment (Ctrl+/ or Ctrl+Shift+C), Indent (Alt+Shift+Right), Outdent
   (Alt+Shift+Left), Duplicate Line (Ctrl+Shift+Down), Move Line Up and Down
   (Alt+Shift+Up and Down) and Delete Line (Ctrl+E) change the cursor line or
   every selected line of an editable source as one undo step. In Rust the
@@ -274,10 +274,11 @@ closed may require a new measurement.
   the bracket matching the one at the cursor. See
   [Line editing and bracket matching](#line-editing-and-bracket-matching).
 - Ctrl+Shift+P and View > Command Palette… open a palette of every registered
-  command with its menu path and shortcut, filtered by fuzzy matching. Enter
+  command with its place and shortcut, filtered by fuzzy matching. Enter
   or a click runs the entry in the context that was active before; commands
-  that cannot run are shown with their reason and are refused. See
-  [Command palette](#command-palette).
+  that cannot run are shown with their reason and are refused. Commands can be
+  pinned to the top, hidden and given another shortcut there, and the ones run
+  last come first. See [Command palette](#command-palette).
 - Right-clicking a node in Projects, a test in Test Results, a row of
   Language Servers or a place in the editor opens a context menu of the
   commands that apply there: Open (files and targets with a source), Build,
@@ -771,27 +772,41 @@ closed may require a new measurement.
 
 ### Keyboard shortcuts
 
-Tools > Keyboard Shortcuts (Ctrl+Alt+Shift+K) lists every registered command
-with its Workbench and Editor bindings and their sources. Search by command
-name, ID or key. Open Keymap File creates and opens the user `keymap.toml`
+Tools > Keyboard Shortcuts (Ctrl+Alt+Shift+K) lists what the command palette
+offers with the shortcuts in the workbench and in the editor, and marks the
+ones the user changed. Search by command name, menu, ID or key. A click on a
+row, and Alt+Enter in the palette, open a dialog that waits for the new keys.
+It names the commands those keys run now, or what they do in a text field, and
+refuses keys that would swallow typing. Save writes the keys for both contexts
+to the keymap file, Remove takes the shortcut away, and Use … brings the
+default back; the other lines of the file stay as they are. An assigned chord
+is taken from commands that have it by default.
+
+Open Keymap File creates and opens the user `keymap.toml`
 beside the settings file when its path is UTF-8. A saved or externally
 replaced file takes effect without restarting, including edits to the target
 of a symbolic link. Removing the file restores the NetBeans-style defaults.
 Use one assignment per line, such as
 `editor."workbench.show-settings" = "ctrl-alt-shift-y"`, or `false` to remove
-a binding. Errors identify the file and line while other entries still
-apply. Conflicts name the commands and scope. Menu hints follow the effective
-binding for their context.
+a binding. With `{ key = …, args = … }` an entry is about the command with
+those arguments only. Errors identify the file and line while other entries still
+apply. Conflicts between two entries of the file name the commands and scope.
+Menu hints follow the effective binding for their context; of several shortcuts
+of a command they show the first.
 
 The user file accepts single keystrokes and is limited to 64 KiB. Workbench
-and Editor scopes cover contributed commands. Project-specific maps, key
+and Editor scopes cover contributed commands. The dialog assigns one shortcut
+for both scopes; different ones need the file. Project-specific maps, key
 sequences, and shortcuts internal to widgets are outside this feature. An
 unreadable file leaves the previous bindings in effect until the next change.
 
 The `keyboard-shortcuts` scenario runs through headless GPUI. It exercises
 the menu, default and edited shortcuts, search, and the file button. It
 checks warnings, context isolation, menu hints and recovery after an
-oversized replacement.
+oversized replacement. The headless test
+`a_shortcut_is_changed_by_pressing_the_new_keys` assigns keys from the palette
+and from the list, takes keys from another command, removes a shortcut and
+brings the default back.
 
 ### Editor and appearance
 
@@ -813,9 +828,11 @@ oversized replacement.
   themes, or follows the desktop (`system`). Syntax highlighting, diagnostics underlines and the
   Output, Problems and status tones use the theme's colours; tones are mixed
   toward the text colour for contrast.
+  View > Theme and the palette's Theme entries write the choice to the user
+  settings file.
 - **Limits.** Only the library's light and dark themes exist; there is no
-  theme file, colour editor or per-language font. Values are changed by
-  editing the settings files, as for every setting. `.editorconfig` and
+  theme file, colour editor or per-language font. Values other than the theme
+  are changed by editing the settings files. `.editorconfig` and
   `rustfmt.toml` are read when a document loads or changes its name and when one
   of them is saved in RetroWork; another program's change to them applies after
   the document loads again. Each of these files, and `.rustfmt.toml`, is opened
@@ -1349,9 +1366,26 @@ to the command with the entry's arguments. The log commands, including Clear
 Filter, Reload Log and Summarize Levels, are unavailable while the active tab
 is not a log, in the palette as in menus and on the toolbar.
 
+Without a query the commands the user pinned come first, then the ones run last
+from the palette, then the rest, and last the ones that cannot run now. The
+highlighted row has buttons to pin the command (Alt+P), hide it (Alt+H) and
+change its shortcut (Alt+Enter). Hidden commands are left out until the user
+opens their list with "N hidden" in the footer and shows them again. Pinned,
+hidden and recent commands are kept with the session. A command whose module is
+missing is not listed but not forgotten either. The settings `palette.width`
+(400–2000, default 720), `palette.height` (120–2000, default 480),
+`palette.position` (`top` or `middle`), `palette.recent-commands` (0–50,
+default 8) and `palette.unavailable-commands` (default true) apply at once; the
+palette always fits into the window.
+
 Typing filters with Nucleo, the File Finder's matcher: letters in order, words
-in any order, case sensitive only with capitals, matched against the path and
-the registered name, best first. Up and Down move the highlight; Enter or a
+in any order, case sensitive only with capitals, matched against the path,
+the registered name and the words its module gave the command
+(`ActivationContext::command_keywords`), best first; these words count half. In
+each word of a text that a query word touches it must match the first letter,
+or three or more letters in a row, so `gtl` finds Go to Line but `rename` does
+not find Open Generated Documentation. Among equal matches the ones used last
+come first. The matched letters are drawn bold. Up and Down move the highlight; Enter or a
 click closes the palette, gives the keyboard back to what had it, and runs the
 entry, so editor commands act on the same selection and cursor and a command
 that asks for the keyboard, such as Go to Line, still gets it. A command whose
@@ -1367,7 +1401,7 @@ inside views and dialogs are not commands. Arguments cannot be typed, so a
 command that needs them is offered only with the arguments a control or
 shortcut gives; without any it is listed as unavailable. A command without an availability
 rule is listed as ready and reports a failure when run, as from its menu.
-Recently used commands are not ranked first. The palette cannot be opened
+Only commands run from the palette count as recent. The palette cannot be opened
 while another dialog is open, and like other dialogs it ignores the window's
 close button until it is closed. The list is built again on each frame while the
 palette is open, bounded by the number of registered commands and choices.
@@ -1382,7 +1416,10 @@ through the palette, moves the highlight with the arrow keys, runs rows by
 pointer, hides and shows the bottom dock, runs Go to Line, and clicks the
 search field, types a query without a match and closes by a click outside.
 `command_palette_lists_every_registered_command` checks that the palette
-lists every registered command. Platform tests cover what is listed and how
+lists every registered command.
+`pinned_and_recent_commands_come_first_in_the_palette` and
+`hidden_commands_leave_the_palette_until_they_are_shown_again` change the
+palette by keyboard and pointer. Platform tests cover what is listed and how
 queries match.
 
 ### Context menus

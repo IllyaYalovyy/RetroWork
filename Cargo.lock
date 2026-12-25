@@ -8251,6 +8251,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "toml_edit 0.25.19+spec-1.1.0",
  "winapi-util",
 ]
 

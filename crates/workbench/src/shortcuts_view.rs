@@ -1,27 +1,31 @@
 //! The Keyboard Shortcuts document and its keymap file control.
 
-use std::{cell::RefCell, fs, io, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription,
     component::{
-        Disableable as _,
+        Disableable as _, Sizable as _,
         button::Button,
         input::{Input, InputEvent, InputState},
+        kbd::Kbd,
+        scroll::ScrollableElement as _,
     },
     div, px,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
-    DocumentKind, MenuId, NativeModel, NativeProvider, OpenedDocument, Settings, Shell, Tone,
-    core::MENU_TOOLS,
+    DocumentKind, FocusTarget, KeyChord, MenuId, NativeModel, NativeProvider, OpenedDocument,
+    Settings, Shell, Tone, core::MENU_TOOLS,
 };
+use serde_json::Value;
 
 use crate::{
     keymap::{FILE_NAME, Keymap, ShortcutRow},
     semantics::{Control, Role},
-    theme::{border_light, text, text_muted, tone},
+    theme::{border_light, hover, text, text_muted, tone},
     views::{ViewContext, ViewRenderer, ViewRenderers},
 };
 
@@ -31,9 +35,6 @@ const COMMAND: &str = "workbench.show-shortcuts";
 const TITLE: &str = "Keyboard Shortcuts";
 const OPEN: &str = "open-keymap";
 const SEARCH: &str = "shortcut-search";
-const TEMPLATE: &str = "# RetroWork user keymap. Use one assignment per line.\n\
-    # workbench.\"workbench.show-shortcuts\" = \"ctrl-alt-shift-k\"\n\
-    # editor.\"workbench.show-shortcuts\" = false\n";
 
 pub(crate) fn contribute(
     cx: &mut ActivationContext<'_>,
@@ -45,6 +46,10 @@ pub(crate) fn contribute(
             .open_document(DocumentKind::literal(DOCUMENT), RESOURCE);
         Ok(())
     })?;
+    cx.command_keywords(
+        &CommandId::literal(COMMAND),
+        &["keymap", "keys", "bindings", "hotkeys"],
+    )?;
     cx.menu_item(
         MenuId::literal(MENU_TOOLS),
         "keyboard-shortcuts",
@@ -91,11 +96,17 @@ struct ShortcutModel {
     file: Option<String>,
 }
 
+/// What the user asked for in the document.
 #[derive(Clone, Debug, PartialEq)]
-struct OpenKeymap;
+enum Request {
+    /// The keymap file in the editor.
+    OpenFile,
+    /// Another shortcut for the command with these arguments.
+    Change(CommandId, Option<Value>),
+}
 
 impl NativeModel for ShortcutModel {
-    type Event = OpenKeymap;
+    type Event = Request;
 }
 
 impl NativeProvider for Shortcuts {
@@ -111,39 +122,26 @@ impl NativeProvider for Shortcuts {
 
     fn handle_native(
         &self,
-        _: &OpenKeymap,
+        request: &Request,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let file = self
-            .0
-            .file
-            .as_ref()
-            .ok_or_else(|| CommandError::failed("No user keymap file is configured"))?;
-        let resource = file.to_str().ok_or_else(|| {
-            CommandError::failed(format!(
-                "Cannot open {}: the editor requires a UTF-8 path",
-                file.display()
-            ))
-        })?;
-        let describe =
-            |error: io::Error| CommandError::failed(format!("{}: {error}", file.display()));
-        if let Some(folder) = file.parent() {
-            fs::create_dir_all(folder).map_err(describe)?;
-        }
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(file)
-        {
-            Ok(mut created) => {
-                use std::io::Write as _;
-                created.write_all(TEMPLATE.as_bytes()).map_err(describe)?;
+        match request {
+            Request::OpenFile => {
+                let file = self.0.create_file().map_err(CommandError::failed)?;
+                let resource = file.to_str().ok_or_else(|| {
+                    CommandError::failed(format!(
+                        "Cannot open {}: the editor requires a UTF-8 path",
+                        file.display()
+                    ))
+                })?;
+                cx.shell
+                    .open_document(DocumentKind::literal("projects.source"), resource);
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(describe(error)),
+            Request::Change(command, args) => {
+                let target = FocusTarget::ShortcutOf(command.clone(), args.clone());
+                cx.shell.request_focus(target);
+            }
         }
-        cx.shell
-            .open_document(DocumentKind::literal("projects.source"), resource);
         Ok(())
     }
 }
@@ -160,11 +158,7 @@ impl ViewRenderer for ShortcutsRenderer {
         &[OPEN, SEARCH]
     }
 
-    fn render(
-        &self,
-        model: &ShortcutModel,
-        context: &mut ViewContext<'_, OpenKeymap>,
-    ) -> AnyElement {
+    fn render(&self, model: &ShortcutModel, context: &mut ViewContext<'_, Request>) -> AnyElement {
         let mut search = self.search.borrow_mut();
         let (input, _) = search.get_or_insert_with(|| {
             let input = context.app.new(|cx| {
@@ -187,18 +181,14 @@ impl ViewRenderer for ShortcutsRenderer {
             .is_focused(context.window);
         let query = input.read(context.app).value();
         let needle = query.trim().to_lowercase();
-        let rows = model.rows.iter().filter(|row| {
-            needle.is_empty()
-                || row.title.to_lowercase().contains(&needle)
-                || row.id.as_str().contains(&needle)
-                || row.search_keys.to_lowercase().contains(&needle)
-        });
+        let rows = (model.rows.iter()).filter(|row| needle.is_empty() || mentions(row, &needle));
         let observer = context.observer();
         let enabled = model.file.is_some();
         let open = Button::new(OPEN)
+            .small()
             .label("Open Keymap File")
             .disabled(!enabled)
-            .on_click(context.component_listener(OPEN, |_: &ClickEvent| Some(OpenKeymap)));
+            .on_click(context.component_listener(OPEN, |_: &ClickEvent| Some(Request::OpenFile)));
         let reason = (!enabled).then(|| "No user keymap file is configured".into());
         let diagnostics = div()
             .id("keymap-diagnostics")
@@ -228,50 +218,72 @@ impl ViewRenderer for ShortcutsRenderer {
                     .gap_2()
                     .p_2()
                     .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .child(Input::new(input).small())
+                            .child(
+                                context.observe(
+                                    Control::new(
+                                        SEARCH,
+                                        Role::TextField,
+                                        "Filter by command or key",
+                                    )
+                                    .focused(focused)
+                                    .value(query.to_string()),
+                                ),
+                            ),
+                    )
+                    .child(
                         div().relative().child(open).child(
                             context.observe(
                                 Control::new(OPEN, Role::Button, "Open Keymap File")
                                     .disabled_reason(reason),
                             ),
                         ),
-                    )
-                    .child(
-                        div().relative().flex_1().child(Input::new(input)).child(
-                            context.observe(
-                                Control::new(SEARCH, Role::TextField, "Filter by command or key")
-                                    .focused(focused)
-                                    .value(query.to_string()),
-                            ),
-                        ),
                     ),
             )
             .child(diagnostics)
-            .child(columns("Command", "Workbench", "Editor").text_color(text_muted()))
+            .child(
+                columns(
+                    "Command".into(),
+                    "Where".into(),
+                    div().child("Shortcut"),
+                    "",
+                )
+                .text_color(text_muted()),
+            )
             .child(
                 div()
                     .id("keyboard-shortcuts-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .children(rows.map(|row| {
+                        let entry = &row.entry;
+                        let id = format!("shortcut.{}", entry.id);
+                        let (command, args) = (entry.command.clone(), entry.args.clone());
+                        let change = context.component_listener(&id, move |_: &ClickEvent| {
+                            Some(Request::Change(command.clone(), args.clone()))
+                        });
                         columns(
-                            div()
-                                .child(row.title.clone())
-                                .child(div().text_color(text_muted()).child(row.id.to_string())),
-                            row.keys[0].clone(),
-                            row.keys[1].clone(),
+                            entry.name.clone(),
+                            entry.place.clone(),
+                            keys(row),
+                            if row.by_user.contains(&true) {
+                                "Changed"
+                            } else {
+                                ""
+                            },
                         )
+                        .id(SharedString::from(id.clone()))
+                        .hover(|row| row.bg(hover()))
+                        .cursor_pointer()
+                        .on_click(change)
                         .child(
                             observer.observe(
-                                Control::new(
-                                    format!("shortcut.{}", row.id),
-                                    Role::Property,
-                                    row.title.clone(),
-                                )
-                                .value(format!(
-                                    "Workbench: {} · Editor: {}",
-                                    row.keys[0], row.keys[1]
-                                )),
+                                Control::new(id, Role::Property, entry.name.clone())
+                                    .value(row.summary()),
                             ),
                         )
                     })),
@@ -280,19 +292,64 @@ impl ViewRenderer for ShortcutsRenderer {
     }
 }
 
-fn columns(
-    command: impl IntoElement,
-    workbench: impl IntoElement,
-    editor: impl IntoElement,
-) -> gpui::Div {
+/// Whether the name, place, id or a shortcut of `row` contains `needle`, which
+/// is in lower case.
+fn mentions(row: &ShortcutRow, needle: &str) -> bool {
+    let entry = &row.entry;
+    entry.path().to_lowercase().contains(needle)
+        || entry.title.to_lowercase().contains(needle)
+        || entry.id.contains(needle)
+        || (row.keys.iter().flatten()).any(|key| {
+            key.as_str().contains(needle) || key.display().to_lowercase().contains(needle)
+        })
+}
+
+/// The shortcuts of a row, once when they are the same everywhere.
+fn keys(row: &ShortcutRow) -> gpui::Div {
+    let [workbench, editor] = &row.keys;
+    let part = |keys: &[KeyChord], place: &'static str| {
+        (!keys.is_empty()).then(|| {
+            div()
+                .flex()
+                .gap_1()
+                .children(keys.iter().map(|key| Kbd::label(key.display())))
+                .children((workbench != editor).then_some(place))
+        })
+    };
+    let both = workbench == editor;
+    div()
+        .flex()
+        .gap_3()
+        .text_color(text_muted())
+        .children(part(editor, "in the editor"))
+        .children(if both {
+            None
+        } else {
+            part(workbench, "elsewhere")
+        })
+}
+
+fn columns(command: String, place: String, keys: gpui::Div, note: &'static str) -> gpui::Div {
     div()
         .relative()
         .flex()
-        .gap_2()
-        .p_2()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .h(px(26.))
+        .px_2()
         .border_b_1()
         .border_color(border_light())
-        .child(div().flex_1().min_w_0().child(command))
-        .child(div().w_1_4().child(workbench))
-        .child(div().w_1_4().child(editor))
+        .child(div().flex_1().min_w_0().truncate().child(command))
+        .child(
+            (div().w(px(170.)).flex_none().truncate())
+                .text_color(text_muted())
+                .child(place),
+        )
+        .child(keys.w(px(300.)).flex_none().overflow_hidden())
+        .child(
+            (div().w(px(60.)).flex_none())
+                .text_color(text_muted())
+                .child(note),
+        )
 }

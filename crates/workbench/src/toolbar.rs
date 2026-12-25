@@ -4,8 +4,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, MenuId, SessionState, core::MENU_VIEW,
+    ActivationContext, ActivationError, Choice, CommandDefinition, CommandError, CommandId, MenuId,
+    core::MENU_VIEW,
 };
 use serde_json::{Value, json};
 
@@ -61,28 +61,26 @@ impl ToolbarChoice {
     pub fn get(&self) -> ToolbarStyle {
         self.0.get()
     }
-}
 
-impl SessionState for ToolbarChoice {
-    fn save(&self) -> Value {
-        json!({ "style": self.get().id() })
+    /// What the session keeps.
+    pub(crate) fn save(&self) -> Value {
+        self.get().id().into()
     }
 
-    /// Takes the saved style even when documents are not reopened, because it
-    /// is a preference rather than part of the work. An unknown style keeps
-    /// the default.
-    fn restore(&self, saved: &Value, _reopen: bool, _cx: &mut CommandContext<'_>) {
-        if let Some(style) =
-            (saved.get("style").and_then(Value::as_str)).and_then(ToolbarStyle::parse)
-        {
+    /// Takes over what [`Self::save`] returned. An unknown style keeps the
+    /// default.
+    pub(crate) fn restore(&self, saved: &Value) {
+        if let Some(style) = saved.as_str().and_then(ToolbarStyle::parse) {
             self.0.set(style);
         }
     }
 }
 
-/// Registers View > Toolbar, keeps its choice with the session and provides
-/// it to the workbench as a [`ToolbarChoice`] service.
-pub(crate) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+/// Registers View > Toolbar and provides its choice to the workbench as a
+/// [`ToolbarChoice`] service.
+pub(crate) fn contribute(
+    cx: &mut ActivationContext<'_>,
+) -> Result<Rc<ToolbarChoice>, ActivationError> {
     let choice = Rc::new(ToolbarChoice::default());
     let command = CommandId::literal(COMMAND_TOOLBAR);
     let chosen = Rc::clone(&choice);
@@ -120,6 +118,6 @@ pub(crate) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), Activatio
         None,
         116,
     )?;
-    cx.session_state(Rc::clone(&choice) as Rc<dyn SessionState>)?;
-    cx.provide(choice)
+    cx.provide(Rc::clone(&choice))?;
+    Ok(choice)
 }

@@ -210,8 +210,8 @@ An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file
 first, exactly as it is. Discarding a new file deletes it and asks before.
 The arrow at the end of a row in Changes discards the file as a whole.
 
-Enter a message above the list and choose Commit, or press Ctrl+Enter. Enter
-starts another line. A file is saved when you check it. Git makes the commit
+Enter a message above the list and choose Commit, or press Ctrl+Enter. Git >
+Commit… (Ctrl+K) goes to the message from anywhere. Enter starts another line. A file is saved when you check it. Git makes the commit
 from the checked files with your configured identity, hooks and signing.
 Failures appear in Output and keep the message for another try. Amend adds the
 checked files to the last commit and replaces its message.
@@ -530,18 +530,31 @@ at that end. Each direction remembers 50 places until you quit. Places are
 line and column numbers, so they do not move with later edits, and moving the
 cursor by hand or switching tabs adds nothing.
 
-`Ctrl+Shift+P` (View > Command Palette…) lists every command with its menu
-path and shortcut. Type a few letters to narrow the list: they match in order,
-words match in any order, and capitals make the match case sensitive. `Up` and
-`Down` move the highlight, and `Enter` or a click runs the entry where you
-were, with the same document, selection and cursor. A command that cannot run
-now is shown muted with the reason and stays open if you try it. A command
+`Ctrl+Shift+P` (View > Command Palette…) lists every command with its place and
+shortcut. Type a few letters to narrow the list: they match at the start of
+words (`gtl` finds Go to Line) or as three or more in a row inside one, words
+match in any order, and capitals make the match case sensitive. Other words
+find a command too, such as `diff` for Review Changes or `sidebar` for Left
+Dock. `Up` and `Down` move the highlight, and `Enter` or a click runs the entry
+where you were, with the same document, selection and cursor. A command that
+cannot run now is shown muted with the reason, below the others, and stays open
+if you try it. A command
 with choices, such as a build configuration or a recent project, has one entry
 for each choice, and so does each other set of arguments a control or shortcut
 runs a command with. `Escape` or a click outside closes the palette and gives the
 keyboard back. Only registered commands are listed: the editor's own keys,
 such as undo and select all, are not. A command without an availability rule is
 listed as ready and says why it did nothing, as from its menu.
+
+Before you type, the palette lists the commands you pinned, then the ones you
+ran from it last. Three keys, also buttons on the highlighted row, change the
+palette: `Alt+P` pins the command or unpins it, `Alt+H` hides it from the
+palette, and `Alt+Enter` asks for another shortcut. Hidden commands are listed
+by **N hidden** at the bottom, where `Alt+H` shows them again. These choices
+survive a restart. Settings change the rest: `palette.width` and
+`palette.height` in pixels, `palette.position` (`"top"` or `"middle"`),
+`palette.recent-commands` (how many recent ones, `0` for none) and
+`palette.unavailable-commands` (`false` leaves out what cannot run now).
 
 Right-click for the actions that apply where you click. A node in Projects
 offers Open (for files and targets with a source), Build, Run, Test and Close
@@ -579,7 +592,7 @@ keep secrets and machine-local values out of them.
 Appearance and editing are settings too. `workbench.theme` is `"light"` (the
 default), `"dark"` or `"system"`, which follows the desktop's light or dark
 choice; the whole workbench, the editor and the syntax colours change when the
-file is saved. `editor.font-family` (empty uses the theme's monospace font),
+file is saved. View > Theme changes it without opening the file. `editor.font-family` (empty uses the theme's monospace font),
 `editor.font-size` (6 to 72 pixels), `editor.tab-width` (1 to 16 columns) and
 `editor.insert-spaces` (`false` indents with tab characters) apply to every
 open editor at once. They decide what Tab and automatic indent after `{` insert.
@@ -950,7 +963,7 @@ a line leaves that line out). Each is one edit, so one **Ctrl+Z** reverts it:
 
 | Command | Shortcut |
 | --- | --- |
-| Toggle Comment | Ctrl+Shift+C |
+| Toggle Comment | Ctrl+/ or Ctrl+Shift+C |
 | Indent / Outdent | Alt+Shift+Right / Alt+Shift+Left |
 | Duplicate Line (the copy goes below and is selected) | Ctrl+Shift+Down |
 | Move Line Up / Move Line Down | Alt+Shift+Up / Alt+Shift+Down |
@@ -992,12 +1005,16 @@ Output says so and that file is not monitored.
 ## Keyboard shortcuts
 
 Open **Tools > Keyboard Shortcuts** with the menu or **Ctrl+Alt+Shift+K**.
-Filter by command name, command ID, or key. The Workbench and Editor columns
-show the binding and whether it came from the defaults or your keymap.
-**Open Keymap File** opens `keymap.toml` beside your user settings file and
-creates it if missing. Save to apply changes immediately. If the keymap is a
-symbolic link, edits to its target also apply. Opening in the editor requires
-a UTF-8 path.
+Filter by command name, menu, command ID, or key. Click a command, or press
+`Alt+Enter` on it in the command palette, and press the new keys. The dialog
+says what those keys run now, or what they do in a text field, before you
+save. **Use …** brings the default back and **Remove** leaves the command
+without a shortcut. The list marks the commands you changed.
+
+The dialog writes to `keymap.toml` beside your user settings file, and keeps
+the rest of that file as it is. **Open Keymap File** opens it, and creates it if
+missing. Saved changes apply immediately. If the keymap is a symbolic link,
+edits to its target also apply. Opening in the editor requires a UTF-8 path.
 
 Use one TOML assignment per line with a quoted command ID. Use `workbench`
 for focus outside the source editor and `editor` for focus inside it.
@@ -1007,12 +1024,12 @@ workbench."workbench.show-settings" = "ctrl-alt-shift-y"
 editor."workbench.show-settings" = false
 ```
 
-A key replaces the command's bindings in that context. Use `false` to remove
-them. The last valid assignment for a command and context wins. The view
-shows invalid lines with their file and line number, and conflicting keys
-with the names of the commands. Menus show the binding for the context in
-which they were opened. Deleting the file restores the NetBeans-style
-defaults.
+A key replaces the command's bindings in that context, and is taken from any
+command that has it by default. Use `false` to remove them. The last valid
+assignment for a command and context wins. The view shows invalid lines with
+their file and line number, and keys you gave to two commands with the names
+of both. Menus show the binding for the context in which they were opened.
+Deleting the file restores the NetBeans-style defaults.
 
 The keymap is user-wide and limited to 64 KiB. It accepts one keystroke per
 binding, using Ctrl or Alt with a key, or a function key spelled `f1` through

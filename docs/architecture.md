@@ -381,10 +381,12 @@ This is trusted native code, not panic rollback, isolation or hot unload.
 ### Command palette
 
 The palette is a front end over the command registry; modules contribute
-nothing for it. `Platform::palette_commands` lists the entries (a command with
+nothing for it, except other words to find a command by
+(`ActivationContext::command_keywords`). `Platform::palette_commands` lists the entries (a command with
 the arguments of a menu item, context menu item, toolbar button, shortcut or
-choice, its menu path, shortcut and why it cannot run with those arguments),
-and `matching_commands` ranks them for a query with Nucleo. Both are toolkit-independent, in `crates/platform/src/palette.rs`. A
+choice, its name, place, shortcut and why it cannot run with those arguments),
+and `matching_commands` ranks them for a query with Nucleo and says which
+letters of the name match. Both are toolkit-independent, in `crates/platform/src/palette.rs`. A
 command that cannot run without arguments declares it with
 `CommandDefinition::requires_arguments`.
 
@@ -399,8 +401,12 @@ requests behave as from a menu. The trace shows `dialog.opened palette`,
 `ui.activate palette.item.<entry>`, `dialog.closed palette` and, for a refused
 entry, `palette.refused`.
 
-Limits: the list holds registered commands only, arguments cannot be typed,
-and no usage history is kept.
+What the user decides about the palette is in `palette_choices.rs`: settings for
+its size and place, and the pinned, hidden and recent commands, which the
+workbench module saves with the session next to the look of the toolbar. An
+entry is remembered by its command and arguments, not by its position.
+
+Limits: the list holds registered commands only, and arguments cannot be typed.
 
 ## Module kinds
 
@@ -1754,13 +1760,16 @@ the read runs, and closing the inbox at shutdown ends the wait.
 Settings that need a restart keep the value they had when the files were first
 read; a later value is reported as pending.
 
-The Settings document (`workbench.settings`, File > Settings…, Ctrl+Alt+P)
+The Settings document (`workbench.settings`, File > Settings…, Ctrl+,)
 belongs to the workbench module. It draws GPUI Kit's `setting::Settings`
 layout with one group per module; the layout's own search field filters by
 key, description, value, source and module. Its buttons create a missing file
 with every applicable setting described in comments (a new file only, never a
 rewrite) and open it as an Editor `projects.source` document, so values are
-changed by editing the file. Nothing writes setting values programmatically.
+changed by editing the file. `Settings::set_user` is the one other way: it
+writes one value, for a command such as View > Theme, keeps the rest of the file
+with its comments, refuses a file with a mistake, and applies the file as after
+any other edit.
 The layout does not expose its search field, so the automation probe for it
 covers the sidebar header that holds the field; the field's text is not
 reported.
@@ -1782,8 +1791,9 @@ directories and missing targets. The workbench reads the file on startup and
 after a watcher notification delivered through the platform inbox. Reads are
 limited to 64 KiB, and unchanged contents skip rebuilding. Each non-comment line is parsed
 as a TOML assignment with a context and quoted command ID. A valid assignment
-replaces that command's bindings for the context, or removes them if its
-value is `false`. Invalid assignments report path and line and leave other
+replaces that command's bindings for the context and the same arguments and
+takes its chord from default bindings of other commands, or removes the
+command's bindings if its value is `false`. Invalid assignments report path and line and leave other
 assignments in effect. A read failure keeps the previous map until another
 notification, and a missing file restores the defaults.
 
@@ -1794,6 +1804,13 @@ are listed in the shortcuts view, and conflicts involving a user binding also
 appear in Output. User bindings take precedence over defaults, and the last
 one in the file takes precedence when user bindings conflict. An unavailable
 command yields to another available command that shares its chord.
+
+The shortcut dialog (`workbench/shortcut_dialog.rs`) opens for
+`FocusTarget::ShortcutOf`, from the palette and from the Keyboard Shortcuts
+document. While it has the keyboard, the workbench's keystroke interceptor
+hands it every key before GPUI dispatches it, so a chord in use can be pressed
+without running. `Keymap::change` rewrites the lines about the command in the
+file and keeps the others.
 
 The map covers registered platform commands. GPUI widget actions and the
 context-menu opener actions keep their library and workbench bindings.

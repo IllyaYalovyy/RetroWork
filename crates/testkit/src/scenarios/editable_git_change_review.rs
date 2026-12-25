@@ -338,7 +338,8 @@ fn exercise_git_writes(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_file(HISTORY, &history)?;
     ui.checkpoint("commit-hook-failed")?;
     ui.change_file(REJECT, FileChange::Remove)?;
-    ui.click(TAB)?;
+    ui.press("ctrl-k")?;
+    ui.expect_focused(MESSAGE)?;
     ui.expect_text(MESSAGE, "Compose selected changes")?;
     click_git_commit(ui)?;
     ui.expect_text_contains("status.message", "Created commit")?;

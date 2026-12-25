@@ -199,6 +199,11 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tab`, `tree.<view>`, `list.<view>`) and its item |
 | `palette.query`, `palette.count`, `palette.empty` | command palette's search field (value is its text), count of matches and no-match hint |
 | `palette.item.<entry>` | palette row: label is the menu path, value the shortcut; selected while highlighted |
+| `palette.pin`, `palette.hide`, `palette.shortcut` | buttons of the highlighted palette row |
+| `palette.hidden` | palette button that lists the hidden commands, and leads back |
+| `shortcut.command`, `shortcut.keys`, `shortcut.message` | shortcut dialog: its command, the field that waits for keys (value is the shortcut), and what those keys do now |
+| `shortcut.save`, `shortcut.cancel`, `shortcut.remove`, `shortcut.default` | buttons of the shortcut dialog |
+| `doc.shortcut-search`, `doc.shortcut.<entry>` | search field and a row of Keyboard Shortcuts; a row's value is the shortcut in each scope |
 | `doc.caret` | caret of the active source, where a right-click on that place aims |
 | `toolbar.<item>` | toolbar button or selector; a button's value says what it would start, a selector's is its choice |
 | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why the selected choice cannot run |
@@ -378,8 +383,8 @@ click outside. It checks the count of listed commands, that the palette
 replaces an open context menu, the first match with its menu path and
 shortcut, that commands run on the editor's selection and cursor, that a
 refused entry runs nothing, and which part has the keyboard after each close.
-Another headless test checks that every registered command of the demo is
-listed.
+Others check that every registered command of the demo is listed, and pin, hide
+and give another shortcut to commands by keyboard and pointer.
 
 The headless test `find_and_replace_search_the_source_by_keyboard_and_pointer`
 opens a plain text file and operates Edit > Find, Replace and Go to Line by

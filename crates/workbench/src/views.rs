@@ -2,16 +2,19 @@
 
 use crate::{
     Workbench,
+    palette_choices::PaletteChoices,
     semantics::{Control, SharedFrame},
+    toolbar::ToolbarChoice,
 };
 use gpui::{
     AnyElement, App, Context, FocusHandle, IntoElement, Styled, WeakEntity, Window,
     assets::IconName, component::Icon, px,
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, Module, ModuleId, ModuleManifest, NativeModel, NativeValue,
-    Registry, RowKind, ViewEvent, ViewTarget,
+    ActivationContext, ActivationError, CommandContext, Module, ModuleId, ModuleManifest,
+    NativeModel, NativeValue, Registry, RowKind, SessionState, ViewEvent, ViewTarget,
 };
+use serde_json::{Value, json};
 use std::{collections::HashMap, marker::PhantomData, rc::Rc};
 
 pub use crate::workbench::edit_preview::workspace_diff;
@@ -276,8 +279,29 @@ impl ViewRenderers {
     }
 }
 
-/// Provides native rendering before UI plugins activate, the Settings
-/// document, the theme setting and the toolbar style.
+/// Keeps the look of the toolbar and the choices of the command palette with
+/// the session.
+struct WorkbenchSession {
+    toolbar: Rc<ToolbarChoice>,
+    palette: Rc<PaletteChoices>,
+}
+
+impl SessionState for WorkbenchSession {
+    fn save(&self) -> Value {
+        json!({ "style": self.toolbar.save(), "palette": self.palette.save() })
+    }
+
+    /// Takes over what was saved even when documents are not reopened, because
+    /// it is a preference rather than part of the work.
+    fn restore(&self, saved: &Value, _reopen: bool, _cx: &mut CommandContext<'_>) {
+        self.toolbar.restore(&saved["style"]);
+        self.palette.restore(&saved["palette"]);
+    }
+}
+
+/// Provides native rendering before UI plugins activate, the Settings and
+/// Keyboard Shortcuts documents, the theme, and the user's choices about the
+/// toolbar and the command palette.
 pub struct WorkbenchModule;
 impl Module for WorkbenchModule {
     fn manifest(&self) -> ModuleManifest {
@@ -287,9 +311,11 @@ impl Module for WorkbenchModule {
         let renderers = Rc::new(ViewRenderers::default());
         crate::settings_view::contribute(cx, &renderers)?;
         crate::shortcuts_view::contribute(cx, &renderers)?;
-        crate::toolbar::contribute(cx)?;
-        let theme = crate::theme::register_setting(cx)?;
-        cx.provide(Rc::new(theme))?;
+        crate::theme::contribute(cx)?;
+        let toolbar = crate::toolbar::contribute(cx)?;
+        let palette = Rc::new(PaletteChoices::register(cx)?);
+        cx.provide(Rc::clone(&palette))?;
+        cx.session_state(Rc::new(WorkbenchSession { toolbar, palette }))?;
         cx.provide(renderers)
     }
 }

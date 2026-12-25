@@ -119,7 +119,7 @@ fn list_filter_and_run(ui: &mut Ui<'_>) -> Outcome {
         ui,
         "editor.toggle-comment",
         "Edit › Toggle Comment",
-        "Ctrl+Shift+C",
+        "Ctrl+/",
     )?;
     ui.checkpoint("fuzzy-filtered")?;
     enter_in_palette(ui, "editor.toggle-comment", "editor.toggle-comment")?;

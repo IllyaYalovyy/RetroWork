@@ -54,6 +54,7 @@ use notify::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
+    document_file::DocumentFile,
     id::ModuleId,
     model::Tone,
     services::{Completion, Inbox, ModuleResource, PostError},
@@ -563,6 +564,58 @@ impl Settings {
         // Watch the new folder at once rather than after its notification.
         self.rewatch(shell);
         Ok(file)
+    }
+
+    /// Writes `value` for `key` into the user settings file, which then
+    /// applies as after any other edit of the file. The rest of the file,
+    /// comments included, stays as it is. Fails with the reason when the value
+    /// is refused, or when the file has a mistake that has to be corrected
+    /// first.
+    pub fn set_user<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        shell: &mut Shell,
+    ) -> Result<(), String> {
+        let written = toml::Value::try_from(value).map_err(|error| error.to_string())?;
+        let validate = (self.inner.borrow().definitions.get(key))
+            .map(|definition| Rc::clone(&definition.validate))
+            .ok_or_else(|| format!("unknown setting `{key}`"))?;
+        validate(&written)?;
+        let path = self.create_file(SettingSource::User, shell)?;
+        let describe =
+            |reason: &dyn fmt::Display| format!("cannot change {}: {reason}", path.display());
+        let mut file =
+            DocumentFile::open(&path, MAX_SETTINGS_BYTES).map_err(|error| describe(&error))?;
+        let mut document: toml_edit::DocumentMut = (file.text().parse())
+            .map_err(|error: toml_edit::TomlError| describe(&error.message()))?;
+        let (section, name) = key.split_once('.').expect("keys are checked");
+        let changed = match document.get_mut(section) {
+            Some(table) => {
+                let value: toml_edit::Value = (written.to_string().parse())
+                    .map_err(|error: toml_edit::TomlError| describe(&error.message()))?;
+                (table.as_table_like_mut())
+                    .ok_or_else(|| describe(&format!("`{section}` is not a section")))?
+                    .insert(name, toml_edit::Item::Value(value));
+                document.to_string()
+            }
+            // Below the comments that a new file starts with.
+            None => {
+                let text = file.text();
+                format!(
+                    "{}
+
+[{section}]
+{name} = {written}
+",
+                    text.trim_end()
+                )
+            }
+        };
+        file.save(changed.into())
+            .map_err(|error| describe(&error))?;
+        self.reload(shell);
+        Ok(())
     }
 
     /// Comment text that starts a new settings file.

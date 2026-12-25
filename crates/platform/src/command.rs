@@ -273,6 +273,7 @@ impl CommandDefinition {
 /// A command and all policies committed with it during activation.
 pub(crate) struct RegisteredCommand {
     pub(crate) spec: CommandSpec,
+    pub(crate) keywords: &'static [&'static str],
     pub(crate) handler: CommandHandler,
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,

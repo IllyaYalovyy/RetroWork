@@ -148,3 +148,196 @@ fn command_palette_lists_every_registered_command(cx: &mut TestAppContext) {
     ui.expect_text("palette.count", &format!("{total} of {total} commands"))
         .unwrap();
 }
+
+/// A window with an editable source and a keymap file of its own.
+fn configurable_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    let source = folder.join("source.txt");
+    fs::write(&source, "Some text").unwrap();
+    let platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .user_settings(folder.join("settings.toml"))
+        .build();
+    Headless::launch(cx, open_test_source(platform, &source))
+}
+
+/// Element ids of the entries the palette shows, from the top.
+fn listed(snapshot: &UiSnapshot) -> Vec<String> {
+    let mut rows = snapshot.with_prefix("palette.item.");
+    rows.sort_by(|a, b| a.bounds.y.total_cmp(&b.bounds.y));
+    (rows.into_iter())
+        .map(|row| row.id.trim_start_matches("palette.item.").to_owned())
+        .collect()
+}
+
+#[gpui::test]
+fn pinned_and_recent_commands_come_first_in_the_palette(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut driver = configurable_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+    let output = "workbench.show-shortcuts";
+    let theme = "workbench.choose-theme~dark";
+
+    // By keyboard and by the button of the highlighted row.
+    ui.press("ctrl-shift-p").unwrap();
+    ui.type_text("dark").unwrap();
+    ui.expect_selected(&format!("palette.item.{theme}"), true)
+        .unwrap();
+    ui.press("alt-p").unwrap();
+    ui.expect_text_contains("status.message", "Pinned View › Theme: Dark")
+        .unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("keyboard shortcuts").unwrap();
+    ui.expect_selected(&format!("palette.item.{output}"), true)
+        .unwrap();
+    ui.click("palette.pin").unwrap();
+    ui.expect_focused("palette.query").unwrap();
+    // The theme is run, which makes it recent as well.
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("theme light").unwrap();
+    ui.expect_selected("palette.item.workbench.choose-theme~light", true)
+        .unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_absent("palette.query").unwrap();
+    assert!(
+        fs::read_to_string(folder.path().join("settings.toml"))
+            .unwrap()
+            .contains("theme = \"light\"")
+    );
+
+    ui.press("ctrl-shift-p").unwrap();
+    ui.wait_for("the pinned entries, then the recent one", |snapshot| {
+        listed(snapshot).starts_with(&[
+            theme.into(),
+            output.into(),
+            "workbench.choose-theme~light".into(),
+        ])
+    })
+    .unwrap();
+    ui.press("alt-p").unwrap();
+    ui.wait_for("the entry without its pin", |snapshot| {
+        listed(snapshot)
+            .first()
+            .is_some_and(|first| first == output)
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn a_shortcut_is_changed_by_pressing_the_new_keys(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let keymap = folder.path().join("keymap.toml");
+    let text = || fs::read_to_string(&keymap).unwrap_or_default();
+    let mut driver = configurable_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+
+    // From the palette. Keys that type text or run something are not lost on
+    // the way.
+    ui.press("ctrl-shift-p").unwrap();
+    ui.type_text("keyboard shortcuts").unwrap();
+    ui.expect_selected("palette.item.workbench.show-shortcuts", true)
+        .unwrap();
+    ui.press("alt-enter").unwrap();
+    ui.expect_focused("shortcut.keys").unwrap();
+    ui.expect_text("shortcut.keys", "Ctrl+Alt+Shift+K").unwrap();
+    ui.press("k").unwrap();
+    ui.expect_text_contains("shortcut.message", "would intercept")
+        .unwrap();
+    ui.press("ctrl-c").unwrap();
+    ui.expect_text_contains("shortcut.message", "use Ctrl+C to copy")
+        .unwrap();
+    ui.press("ctrl-shift-p").unwrap();
+    ui.expect_text_contains("shortcut.message", "Ctrl+Shift+P runs Command Palette… now")
+        .unwrap();
+    ui.press("ctrl-;").unwrap();
+    ui.expect_text("shortcut.message", "Ctrl+; is free")
+        .unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_absent("shortcut.keys").unwrap();
+    for scope in ["workbench", "editor"] {
+        let line = format!("{scope}.\"workbench.show-shortcuts\" = \"ctrl-;\"\n");
+        assert!(text().contains(&line), "{}", text());
+    }
+
+    // The new keys work, and the document lists them.
+    let mark = ui.trace_mark().unwrap();
+    ui.press("ctrl-;").unwrap();
+    ui.expect_trace(mark, &[("command.executed", "workbench.show-shortcuts")])
+        .unwrap();
+    let row = "doc.shortcut.workbench.show-shortcuts";
+    ui.expect_text(row, "Workbench: Ctrl+; (User) · Editor: Ctrl+; (User)")
+        .unwrap();
+
+    // From the document: another command takes the keys over.
+    ui.click("doc.shortcut-search").unwrap();
+    ui.type_text("command palette").unwrap();
+    ui.click("doc.shortcut.workbench.command-palette").unwrap();
+    ui.expect_focused("shortcut.keys").unwrap();
+    ui.press("ctrl-alt-shift-k").unwrap();
+    ui.expect_text("shortcut.message", "Ctrl+Alt+Shift+K is free")
+        .unwrap();
+    ui.press("ctrl-;").unwrap();
+    ui.expect_text_contains(
+        "shortcut.message",
+        "Ctrl+; runs Keyboard Shortcuts now. It will run Command Palette… instead.",
+    )
+    .unwrap();
+    ui.click("shortcut.save").unwrap();
+    ui.expect_absent("shortcut.keys").unwrap();
+    let mark = ui.trace_mark().unwrap();
+    ui.press("ctrl-;").unwrap();
+    ui.expect_trace(mark, &[("command.executed", "workbench.command-palette")])
+        .unwrap();
+    ui.press("escape").unwrap();
+
+    // Without a shortcut, and with its default again.
+    for (button, summary) in [
+        (
+            "shortcut.remove",
+            "Workbench: Unbound (User) · Editor: Unbound (User)",
+        ),
+        (
+            "shortcut.default",
+            "Workbench: Ctrl+Shift+P (Default) · Editor: Ctrl+Shift+P (Default)",
+        ),
+    ] {
+        ui.click("doc.shortcut.workbench.command-palette").unwrap();
+        ui.expect_focused("shortcut.keys").unwrap();
+        ui.click(button).unwrap();
+        ui.expect_absent("shortcut.keys").unwrap();
+        ui.expect_text("doc.shortcut.workbench.command-palette", summary)
+            .unwrap();
+    }
+    assert!(!text().contains("command-palette"), "{}", text());
+}
+
+#[gpui::test]
+fn hidden_commands_leave_the_palette_until_they_are_shown_again(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut driver = configurable_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+    let command = "palette.item.workbench.list-modules";
+    ui.press("ctrl-shift-p").unwrap();
+    ui.type_text("list modules").unwrap();
+    ui.expect_selected(command, true).unwrap();
+    ui.press("alt-h").unwrap();
+    ui.expect_absent(command).unwrap();
+    ui.expect_text("palette.empty", "No matching command")
+        .unwrap();
+
+    // The hidden ones have a list of their own, where the same key shows them.
+    ui.press("ctrl-a").unwrap();
+    ui.press("backspace").unwrap();
+    ui.click("palette.hidden").unwrap();
+    ui.expect_focused("palette.query").unwrap();
+    ui.expect_text("palette.count", "1 of 1 commands").unwrap();
+    ui.expect_selected(command, true).unwrap();
+    ui.click("palette.hide").unwrap();
+    ui.expect_absent(command).unwrap();
+    ui.click("palette.hidden").unwrap();
+    ui.type_text("list modules").unwrap();
+    ui.expect_selected(command, true).unwrap();
+}

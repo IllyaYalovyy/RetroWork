@@ -639,6 +639,16 @@ entries. Reuse the settings watcher and bounded file reader to handle atomic
 replacement, deletion and re-creation without introducing a second watcher.
 The existing XTEST runner and GPUI test platform drive the same scenario.
 
+New keys are chosen by pressing them. A dialog says what they run now, and the
+keymap file stays the one place that holds the result: the dialog replaces the
+lines about its command and leaves the rest alone. An assigned chord is taken
+from the commands that have it by default, because the user was told so; only
+two lines of the file with one chord are a conflict.
+
+`toml_edit`, already used by Projects for `Cargo.toml`, writes a single setting
+into the settings file, because it keeps comments and order. `toml` alone would
+write the file anew.
+
 ## Editor and appearance settings
 
 Status: implemented, 2026-11-22.
@@ -1049,6 +1059,13 @@ the platform and the File Finder share it.
   highlighted, and the workbench refuses to run them.
 - **Escape is handled before the list.** The component's Escape first clears
   the query and closes only on a second press; the palette closes at once.
+- **A match has to look meant.** Nucleo accepts any letters in order, and in
+  names of several words almost every query is found somewhere. A match counts
+  when it has the first letter of each word it touches, or three letters in a
+  row.
+- **Pinned, hidden and recent commands belong to the session**, not to the
+  settings files: they change with a key press and concern one machine. The size,
+  the place and the counts are settings.
 - **Rows are custom content.** The component shows a shortcut only for a GPUI
   action bound to a key and has no place for a reason, while RetroWork's
   shortcuts and availability come from the command registry.

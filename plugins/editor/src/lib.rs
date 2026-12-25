@@ -303,8 +303,23 @@ impl Module for EditorModule {
         }
         register_history(cx, history)?;
         register_search(cx)?;
+        // The first shortcut of a command is the one that menus show.
+        cx.key_binding("ctrl-/", CommandId::literal(COMMAND_TOGGLE_COMMENT), None)?;
         register_line_commands(cx, &languages)?;
         register_clipboard(cx)?;
+        for (command, words) in [
+            (COMMAND_NEW_FILE, &["create"] as &[_]),
+            (COMMAND_RELOAD, &["revert", "refresh"] as &[_]),
+            (COMMAND_FIND, &["search"] as &[_]),
+            (COMMAND_GO_TO_LINE, &["jump"] as &[_]),
+            (COMMAND_TOGGLE_COMMENT, &["uncomment"] as &[_]),
+            (COMMAND_DUPLICATE_LINE, &["copy line"] as &[_]),
+            (COMMAND_DELETE_LINE, &["remove line"] as &[_]),
+            (COMMAND_BACK, &["previous place"] as &[_]),
+            (COMMAND_FORWARD, &["next place"] as &[_]),
+        ] {
+            cx.command_keywords(&CommandId::literal(command), words)?;
+        }
         let items = [
             (
                 COMMAND_NEW_FILE,

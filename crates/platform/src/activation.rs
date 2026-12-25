@@ -220,6 +220,21 @@ impl<'a> ActivationContext<'a> {
         Ok(())
     }
 
+    /// Adds words that people look for a command of this module by, such as
+    /// `diff` for reviewing changes. The command palette finds it by them
+    /// besides its name and place.
+    pub fn command_keywords(
+        &mut self,
+        command: &CommandId,
+        keywords: &'static [&'static str],
+    ) -> Result<(), ActivationError> {
+        let registered = (self.staged.commands.get_mut(command)).ok_or_else(|| {
+            ActivationError::new(format!("command `{command}` is not registered"))
+        })?;
+        registered.keywords = keywords;
+        Ok(())
+    }
+
     /// Registers an always-available command. Fails if its id is taken.
     pub fn command(
         &mut self,
@@ -262,6 +277,7 @@ impl<'a> ActivationContext<'a> {
                 requires_arguments: definition.requires_arguments,
                 choices_in_submenu: definition.choices_in_submenu,
                 hide_when_unavailable: definition.hide_when_unavailable,
+                keywords: &[],
             },
         );
         Ok(())

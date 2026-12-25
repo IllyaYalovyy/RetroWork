@@ -45,7 +45,7 @@ use crate::{
 pub const DOCUMENT_SETTINGS: &str = "workbench.settings";
 /// The only resource of the Settings document.
 pub const SETTINGS_RESOURCE: &str = "all";
-/// Opens the Settings document (File > Settings…, Ctrl+Alt+P).
+/// Opens the Settings document (File > Settings…, Ctrl+, or Ctrl+Alt+P).
 pub const COMMAND_SHOW_SETTINGS: &str = "workbench.show-settings";
 /// The Editor module's document kind for a file; settings files open as one.
 const SOURCE_DOCUMENT: &str = "projects.source";
@@ -112,7 +112,13 @@ pub(crate) fn contribute(
         None,
         900,
     )?;
+    // The first shortcut of a command is the one that menus show.
+    cx.key_binding("ctrl-,", command.clone(), None)?;
     cx.key_binding("ctrl-alt-p", command, None)?;
+    cx.command_keywords(
+        &CommandId::literal(COMMAND_SHOW_SETTINGS),
+        &["preferences", "options"],
+    )?;
     renderers.register(cx, SettingsRenderer)
 }
 

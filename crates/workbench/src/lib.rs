@@ -14,6 +14,7 @@
 
 pub mod automation;
 mod keymap;
+mod palette_choices;
 pub mod semantics;
 pub mod settings_view;
 mod shortcuts_view;

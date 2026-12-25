@@ -219,6 +219,10 @@ pub(super) fn contribute(
         undo,
         None,
         22,
+    )?;
+    cx.command_keywords(
+        &CommandId::literal(COMMAND_SEARCH),
+        &["search", "grep", "text in files"],
     )
 }
 

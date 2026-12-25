@@ -516,6 +516,40 @@ fn create_file_writes_a_documented_template_once() {
 }
 
 #[test]
+fn a_value_written_by_the_application_applies_and_keeps_the_rest_of_the_file() {
+    let mut fixture = Fixture::start(Some("# Mine.\n[sample] # half\nlimit = 3\n"));
+    let settings = fixture.platform.settings();
+    let mut set =
+        |key: &str, value: &str| settings.set_user(key, &value, fixture.platform.shell_mut());
+    set("sample.mode", "thorough").unwrap();
+    // A section the file does not have yet.
+    set("tools.editor", "emacs").unwrap();
+    assert!(set("sample.mode", "slow").unwrap_err().contains("slow"));
+    assert_eq!(
+        set("sample.other", "x"),
+        Err("unknown setting `sample.other`".into())
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.user_file()).unwrap(),
+        "# Mine.\n[sample] # half\nlimit = 3\nmode = \"thorough\"\n\n[tools]\neditor = \"emacs\"\n"
+    );
+    assert_eq!(fixture.entry("sample.mode").value, "\"thorough\"");
+    assert_eq!(fixture.entry("tools.editor").source, SettingSource::User);
+
+    // A file with a mistake is not touched.
+    fs::write(fixture.user_file(), "[sample\n").unwrap();
+    let settings = fixture.platform.settings();
+    let error = settings
+        .set_user("sample.mode", &"fast", fixture.platform.shell_mut())
+        .unwrap_err();
+    assert!(error.starts_with("cannot change"), "{error}");
+    assert_eq!(
+        fs::read_to_string(fixture.user_file()).unwrap(),
+        "[sample\n"
+    );
+}
+
+#[test]
 fn registration_rejects_bad_definitions_and_leaves_nothing_behind() {
     fn rejects(
         definition: impl Fn(&mut ActivationContext<'_>) -> Result<(), ActivationError> + 'static,

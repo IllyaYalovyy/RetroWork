@@ -390,6 +390,8 @@ pub trait DocumentObserver {
 /// The text form is the one GPUI's keymap parses, restricted to what is safe
 /// as an application-wide shortcut: a chord must not swallow ordinary typing,
 /// so a bare character, Enter, Tab, Space, Backspace or Escape is rejected.
+/// A key with a sign is written as the sign it types, also with Shift held:
+/// `ctrl-/` and `ctrl-?`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyChord(String);
 
@@ -435,9 +437,9 @@ impl KeyChord {
     /// (`ctrl`, `alt`, `shift`).
     pub fn parse(text: &str) -> Result<Self, KeyChordError> {
         let chord = Self::outside_text(text)?;
-        let key = chord.0.rsplit('-').next().unwrap_or_default();
+        let (modifiers, key) = chord.parts();
         let is_function_key = key.len() > 1 && !NAMED_KEYS.contains(&key);
-        if !is_function_key && !chord.0.contains("ctrl-") && !chord.0.contains("alt-") {
+        if !is_function_key && !modifiers.contains("ctrl-") && !modifiers.contains("alt-") {
             return Err(KeyChordError::WouldInterceptTyping(text.to_owned()));
         }
         Ok(chord)
@@ -449,10 +451,16 @@ impl KeyChord {
         if text.is_empty() {
             return Err(KeyChordError::Empty);
         }
-        let mut parts: Vec<&str> = text.split('-').collect();
-        let key = parts.pop().unwrap_or_default();
+        // The minus key is written as it is: `ctrl--`.
+        let (modifiers, key) = match text.strip_suffix("--") {
+            Some(modifiers) => (Some(modifiers), "-"),
+            None => match text.rsplit_once('-').filter(|_| text != "-") {
+                Some((modifiers, key)) => (Some(modifiers), key),
+                None => (None, text),
+            },
+        };
         let (mut ctrl, mut alt, mut shift) = (false, false, false);
-        for modifier in parts {
+        for modifier in modifiers.into_iter().flat_map(|text| text.split('-')) {
             let flag = match modifier {
                 "ctrl" => &mut ctrl,
                 "alt" => &mut alt,
@@ -470,7 +478,7 @@ impl KeyChord {
         let is_character = key.len() == 1
             && key
                 .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+                .all(|c| c.is_ascii_graphic() && !c.is_ascii_uppercase());
         if !(is_function_key || is_character || NAMED_KEYS.contains(&key)) {
             return Err(KeyChordError::UnknownKey(key.to_owned()));
         }
@@ -489,17 +497,18 @@ impl KeyChord {
         &self.0
     }
 
+    /// The modifiers, each followed by `-`, and the key.
+    fn parts(&self) -> (&str, &str) {
+        let before_last = &self.0[..self.0.len() - 1];
+        let key = before_last.rfind('-').map_or(0, |end| end + 1);
+        self.0.split_at(key)
+    }
+
     /// Text for menus, e.g. `Ctrl+Shift+S`.
     pub fn display(&self) -> String {
-        self.0
-            .split('-')
-            .map(|part| {
-                let mut chars = part.chars();
-                match chars.next() {
-                    Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
-                    None => String::new(),
-                }
-            })
+        let (modifiers, key) = self.parts();
+        (modifiers.split_terminator('-').chain([key]))
+            .map(|part| part[..1].to_ascii_uppercase() + &part[1..])
             .collect::<Vec<_>>()
             .join("+")
     }
@@ -644,6 +653,11 @@ impl Contributions {
         self.commands
             .get(command)
             .is_some_and(|command| command.requires_arguments)
+    }
+
+    /// Words that find `command` in the command palette besides its name.
+    pub fn keywords(&self, command: &CommandId) -> &'static [&'static str] {
+        (self.commands.get(command)).map_or(&[], |command| command.keywords)
     }
 
     /// Menus in display order.
@@ -819,6 +833,24 @@ mod tests {
             KeyChord::parse("ctrl-shift-s").unwrap().display(),
             "Ctrl+Shift+S"
         );
+    }
+
+    #[test]
+    fn keys_with_a_sign_are_written_as_the_sign() {
+        for (text, display) in [
+            ("ctrl-/", "Ctrl+/"),
+            ("alt-ctrl-?", "Ctrl+Alt+?"),
+            ("ctrl--", "Ctrl+-"),
+            ("shift-ctrl--", "Ctrl+Shift+-"),
+        ] {
+            assert_eq!(KeyChord::parse(text).unwrap().display(), display);
+        }
+        for chord in ["/", "-", "shift--"] {
+            assert_eq!(
+                KeyChord::parse(chord),
+                Err(KeyChordError::WouldInterceptTyping(chord.to_owned()))
+            );
+        }
     }
 
     #[test]

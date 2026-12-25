@@ -55,6 +55,11 @@
 //! | `palette.query` | search field of the command palette; value is its text |
 //! | `palette.item.<entry>` | row of the command palette: label is the menu path, value the shortcut, selected while highlighted |
 //! | `palette.count`, `palette.empty` | count of matching commands; hint shown when none match |
+//! | `palette.pin`, `palette.hide`, `palette.shortcut` | buttons of the highlighted palette row |
+//! | `palette.hidden` | button that lists the hidden commands, and leads back |
+//! | `shortcut.command`, `shortcut.keys`, `shortcut.message` | shortcut dialog: its command, the field that waits for keys, what they do now |
+//! | `shortcut.save`, `shortcut.cancel`, `shortcut.remove`, `shortcut.default` | buttons of the shortcut dialog |
+//! | `doc.shortcut-search`, `doc.shortcut.<entry>` | search field and row of Keyboard Shortcuts; a row's value is the shortcut in each scope |
 //! | `doc.find.query`, `doc.find.replacement` | search and replacement fields of a source's bar; value is the text |
 //! | `doc.find.case`, `.word`, `.regex` | option toggles of the bar; selected while on |
 //! | `doc.find.previous`, `.next`, `.replace`, `.replace-all`, `.close` | buttons of the bar |

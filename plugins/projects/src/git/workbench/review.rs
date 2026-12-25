@@ -357,6 +357,7 @@ impl Git {
         let menu = MenuId::literal(retrowork_platform::core::MENU_VIEW);
         cx.menu_item(menu, "review", "Review Changes", id.clone(), None, 164)?;
         cx.key_binding("ctrl-alt-e", id.clone(), None)?;
+        cx.command_keywords(&id, &["diff", "compare"])?;
         cx.toolbar_item(
             "review",
             "Review Changes",

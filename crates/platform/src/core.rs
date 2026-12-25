@@ -395,6 +395,19 @@ impl Module for CoreModule {
 
         register_group_commands(cx)?;
         register_review_commands(cx)?;
+        for (command, words) in [
+            (COMMAND_PALETTE, &["actions"] as &[_]),
+            (COMMAND_EXIT, &["quit"] as &[_]),
+            (COMMAND_CLOSE_DOCUMENT, &["tab"] as &[_]),
+            (COMMAND_TOGGLE_LEFT_DOCK, &["sidebar", "explorer"] as &[_]),
+            (COMMAND_TOGGLE_BOTTOM_DOCK, &["panel"] as &[_]),
+            (COMMAND_SHOW_OUTPUT, &["console"] as &[_]),
+            (COMMAND_RESET_LAYOUT, &["default windows"] as &[_]),
+            (COMMAND_SPLIT_RIGHT, &["side by side", "columns"] as &[_]),
+            (COMMAND_SPLIT_DOWN, &["rows"] as &[_]),
+        ] {
+            cx.command_keywords(&CommandId::literal(command), words)?;
+        }
 
         cx.command(
             CommandId::literal(COMMAND_LIST_MODULES),

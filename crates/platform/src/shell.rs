@@ -272,6 +272,9 @@ impl ResourceChange {
 pub enum FocusTarget {
     /// The command palette, which the front end opens.
     CommandPalette,
+    /// The dialog that changes the shortcut which runs a command with these
+    /// arguments, which the front end opens.
+    ShortcutOf(CommandId, Option<Value>),
     /// The filter field of the active document.
     DocumentFilter,
     /// The input field of a docked view.

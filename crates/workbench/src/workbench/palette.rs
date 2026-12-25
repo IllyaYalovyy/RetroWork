@@ -7,16 +7,23 @@
 //! highlight past a disabled item, and Enter would then run a weaker match
 //! than the one typed.
 //!
+//! Without a query the commands the user pinned come first, then the ones they
+//! ran last. The highlighted entry can be pinned, hidden and given another
+//! shortcut. Hidden entries are listed on their own, to show them again.
+//!
 //! Opening the palette changes no platform state, and closing it gives the
 //! keyboard back to what had it, so a chosen command runs where the user was.
 
 use super::*;
+use crate::theme::accent;
 use gpui::{
+    SharedString, WeakEntity,
     base::actions::Cancel,
     component::{
         IndexPath, WindowExt as _,
-        command::{Command, CommandItem, CommandState},
+        command::{Command, CommandGroup, CommandItem, CommandState},
         dialog::DialogEntrance,
+        kbd::Kbd,
     },
 };
 use retrowork_platform::{PaletteCommand, matching_commands};
@@ -24,8 +31,41 @@ use retrowork_platform::{PaletteCommand, matching_commands};
 /// Name of the palette in `dialog.opened` and `dialog.closed` trace events.
 const DIALOG: &str = "palette";
 
-/// What a chosen entry runs once the palette has closed.
-type Chosen = (CommandId, Option<Value>);
+/// The palette while it is open.
+pub(super) struct OpenPalette {
+    state: Entity<CommandState>,
+    /// Decides which shortcuts the entries show.
+    scope: Scope,
+    /// Whether it lists the entries the user hid instead of the others.
+    hidden: bool,
+    /// The entries drawn last, by group.
+    groups: Rc<Vec<Group>>,
+}
+
+/// Entries under one heading. The matches of a query have none.
+struct Group {
+    heading: Option<&'static str>,
+    rows: Vec<Row>,
+}
+
+/// One entry as it is drawn.
+#[derive(Clone)]
+struct Row {
+    command: PaletteCommand,
+    /// The characters of its name that the query matches.
+    letters: Vec<usize>,
+    pinned: bool,
+    hidden: bool,
+}
+
+/// What happens once the palette has closed.
+enum Next {
+    /// The user goes on where they were.
+    Nothing,
+    Run(CommandId, Option<Value>),
+    /// The dialog that changes the shortcut of this command opens.
+    ChangeShortcut(CommandId, Option<Value>),
+}
 
 impl Workbench {
     /// Opens the palette over the window with an empty query and the keyboard
@@ -40,78 +80,153 @@ impl Workbench {
         if let Some(previous) = self.return_focus.take() {
             previous.focus(window, cx);
         }
-        let scope = Scope::focused(window);
         self.dialog_open = true;
         (self.platform.shell_mut().trace_mut()).record("dialog.opened", DIALOG);
         let state = cx.new(|cx| CommandState::new(window, cx));
-        let query = state.clone();
+        self.palette = Some(OpenPalette {
+            state: state.clone(),
+            scope: Scope::focused(window),
+            hidden: false,
+            groups: Rc::default(),
+        });
         let owner = cx.weak_entity();
         let frame = Rc::clone(&self.frame);
         let automation = self.automation_enabled;
+        let choices = Rc::clone(&self.palette_choices);
         window.open_dialog(cx, move |dialog, window, cx| {
-            let palette = owner.update(cx, |this, cx| {
-                this.render_palette(&state, scope, window, cx)
-            });
+            let palette = owner.update(cx, |this, cx| this.render_palette(window, cx));
             let dismissed = owner.clone();
+            let (width, _, top) = choices.bounds(window.viewport_size().height);
             dialog
-                .w(px(680.))
+                .w(width)
                 // Keeps the content, and the test frame marker in its corner,
                 // clear of the dialog's rounded border.
                 .p_2()
-                .margin_top(px(48.))
+                .margin_top(top)
                 .entrance(DialogEntrance::None)
                 .close_button(false)
-                .children(palette.ok())
+                .children(palette.ok().flatten())
                 .when(automation, |dialog| {
                     dialog.child(crate::semantics::frame_marker(&frame))
                 })
                 .on_ok(|_, _, _| false)
                 // A click outside the palette.
                 .on_cancel(move |_, window, cx| {
-                    let _ = dismissed.update(cx, |this, cx| this.close_palette(None, window, cx));
+                    let _ = dismissed.update(cx, |this, cx| {
+                        this.close_palette(Next::Nothing, window, cx);
+                    });
                     false
                 })
         });
-        query.update(cx, |state, cx| state.focus(window, cx));
+        state.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// The entries the palette lists for `query`, how many there are without
+    /// one, and how many the user hid.
+    fn palette_groups(&self, palette: &OpenPalette, query: &str) -> (Vec<Group>, usize, usize) {
+        let choices = &self.palette_choices;
+        let mut commands = self.keymap.palette_commands(palette.scope, &self.platform);
+        let all = commands.len();
+        commands.retain(|command| choices.hidden.contains(command) == palette.hidden);
+        let hidden = if palette.hidden {
+            commands.len()
+        } else {
+            all - commands.len()
+        };
+        if !choices.shows_unavailable() {
+            commands.retain(|command| command.disabled.is_none());
+        }
+        let row = |index: usize, letters| {
+            let command: &PaletteCommand = &commands[index];
+            Row {
+                command: command.clone(),
+                letters,
+                pinned: choices.pinned.contains(command),
+                hidden: palette.hidden,
+            }
+        };
+        let [pinned, recent] = choices.first(&commands);
+        let groups = if query.trim().is_empty() && palette.hidden {
+            vec![Group {
+                heading: Some("Hidden"),
+                rows: (0..commands.len())
+                    .map(|index| row(index, Vec::new()))
+                    .collect(),
+            }]
+        } else if query.trim().is_empty() {
+            let rest = (0..commands.len())
+                .filter(|index| !pinned.contains(index) && !recent.contains(index));
+            let (ready, waiting): (Vec<_>, Vec<_>) =
+                rest.partition(|index| commands[*index].disabled.is_none());
+            [
+                ("Pinned", pinned),
+                ("Used last", recent),
+                ("Commands", ready),
+                ("Not available now", waiting),
+            ]
+            .map(|(heading, indices)| Group {
+                heading: Some(heading),
+                rows: (indices.into_iter())
+                    .map(|index| row(index, Vec::new()))
+                    .collect(),
+            })
+            .into()
+        } else {
+            let first: Vec<_> = (pinned.iter().chain(&recent))
+                .map(|index| commands[*index].id.clone())
+                .collect();
+            let matches = matching_commands(&commands, query, &first);
+            vec![Group {
+                heading: None,
+                rows: (matches.into_iter())
+                    .map(|found| row(found.index, found.letters))
+                    .collect(),
+            }]
+        };
+        (groups, commands.len(), hidden)
     }
 
     /// The search field, the matching commands and the count, as the current
     /// query and availability give them.
     fn render_palette(
         &mut self,
-        state: &Entity<CommandState>,
-        scope: Scope,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let commands = self.keymap.palette_commands(scope, &self.platform);
-        let total = commands.len();
+    ) -> Option<AnyElement> {
+        let palette = self.palette.as_ref()?;
+        let state = palette.state.clone();
         let query = state.read(cx).query(cx);
-        let rows: Rc<Vec<PaletteCommand>> = Rc::new(
-            matching_commands(&commands, &query)
-                .into_iter()
-                .map(|index| commands[index].clone())
-                .collect(),
-        );
+        let (groups, total, hidden) = self.palette_groups(palette, &query);
+        let groups = Rc::new(groups);
+        self.palette.as_mut()?.groups = Rc::clone(&groups);
         // The list keeps its highlighted row while that row exists and
         // otherwise highlights the first.
         let highlighted = (state.read(cx).selected_index())
-            .map(|index| index.row)
-            .filter(|row| *row < rows.len())
-            .unwrap_or(0);
-        let items = rows.iter().enumerate().map(|(row, command)| {
-            palette_item(command.clone(), row == highlighted, Rc::clone(&self.frame))
-        });
-        let count = format!("{} of {total} commands", rows.len());
-        let (empty_frame, count_frame) = (Rc::clone(&self.frame), Rc::clone(&self.frame));
+            .filter(|index| row_at(&groups, *index).is_some())
+            .or_else(|| {
+                let first = groups.iter().position(|group| !group.rows.is_empty())?;
+                Some(IndexPath::new(0).section(first))
+            });
         let owner = cx.weak_entity();
-        let confirmed = Rc::clone(&rows);
-        let search = state.clone();
-        let list = Command::new(state)
-            .items(items)
+        let listed = groups.iter().enumerate().map(|(section, group)| {
+            let items = group.rows.iter().enumerate().map(|(index, row)| {
+                let highlighted = highlighted == Some(IndexPath::new(index).section(section));
+                self.palette_item(row.clone(), highlighted, &owner)
+            });
+            let list = CommandGroup::new().items(items);
+            match group.heading {
+                Some(heading) => list.label(heading),
+                None => list,
+            }
+        });
+        let shown: usize = groups.iter().map(|group| group.rows.len()).sum();
+        let count = format!("{shown} of {total} commands");
+        let empty_frame = Rc::clone(&self.frame);
+        let list = listed
+            .fold(Command::new(&state), Command::group)
             .filterable(false)
             .bordered(false)
-            .max_h(px(360.))
+            .max_h(self.palette_choices.bounds(window.viewport_size().height).1)
             .placeholder("Type a command name")
             .empty(move |_, _, _| {
                 let text = "No matching command";
@@ -123,45 +238,24 @@ impl Workbench {
                     .child(text)
                     .child(Probe::new("palette.empty", Role::Text, text).element(&empty_frame))
             })
-            .footer(move |_, _, _| {
-                div()
-                    .relative()
-                    .flex()
-                    .justify_between()
-                    .px_3()
-                    .py_1()
-                    .border_t_1()
-                    .border_color(border())
-                    .text_color(text_muted())
-                    .child(count.clone())
-                    .child("↑↓ select · Enter run · Esc close")
-                    .child(
-                        Probe::new("palette.count", Role::Text, count.clone())
-                            .element(&count_frame),
-                    )
-            })
-            .on_confirm(move |index: IndexPath, window, cx| {
-                let Some(command) = confirmed.get(index.row) else {
-                    return;
-                };
-                let ran = owner.update(cx, |this, cx| this.choose_command(command, window, cx));
-                if ran.is_ok_and(|ran| !ran) {
-                    // A click on the row took the keyboard from the search
-                    // field.
-                    search.update(cx, |state, cx| state.focus(window, cx));
+            .on_confirm({
+                let owner = owner.clone();
+                move |index: IndexPath, window, cx| {
+                    let _ = owner.update(cx, |this, cx| this.choose_command(index, window, cx));
                 }
             });
         let focused = state.focus_handle(cx).is_focused(window);
-        div()
+        let palette = div()
             .relative()
             .w_full()
             // Escape closes at once; the list alone would first only clear
             // the query.
             .capture_action(cx.listener(|this, _: &Cancel, window, cx| {
                 cx.stop_propagation();
-                this.close_palette(None, window, cx);
+                this.close_palette(Next::Nothing, window, cx);
             }))
             .child(list)
+            .child(self.palette_footer(count, hidden, cx))
             // The search field is the list's first row.
             .child(
                 div()
@@ -176,107 +270,367 @@ impl Workbench {
                             .focused(focused)
                             .element(&self.frame),
                     ),
-            )
-            .into_any_element()
+            );
+        Some(palette.into_any_element())
     }
 
-    /// Runs a chosen entry after closing the palette, or says why it cannot
-    /// run and stays open. Returns whether the entry will run.
-    fn choose_command(
+    /// How many commands match, the way to the `hidden` ones, and the keys that
+    /// act on the highlighted one.
+    fn palette_footer(
+        &self,
+        count: String,
+        hidden: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let listing = self.palette.as_ref().is_some_and(|palette| palette.hidden);
+        let hint = |key: &str, does: &'static str| {
+            (div().flex().items_center().gap_1())
+                .child(Kbd::label(key_text(key)))
+                .child(does)
+        };
+        let toggle = (hidden > 0 || listing).then(|| {
+            let label = if listing {
+                "Back to the others".to_owned()
+            } else {
+                format!("{hidden} hidden")
+            };
+            let button = Button::new("palette.hidden")
+                .ghost()
+                .xsmall()
+                .label(label.clone())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(palette) = &mut this.palette {
+                        palette.hidden = !palette.hidden;
+                    }
+                    this.activated("palette.hidden");
+                    this.focus_palette(window, cx);
+                    cx.notify();
+                }));
+            (div().relative().child(button))
+                .child(Probe::new("palette.hidden", Role::Button, label).element(&self.frame))
+        });
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .pt_1()
+            .border_t_1()
+            .border_color(border())
+            .text_size(px(12.))
+            .text_color(text_muted())
+            .child(
+                (div().relative().child(count.clone()))
+                    .child(Probe::new("palette.count", Role::Text, count).element(&self.frame)),
+            )
+            .children(toggle)
+            .child(div().flex_1())
+            .child(hint("enter", "Run"))
+            .child(hint(PIN_KEY, "Pin"))
+            .child(hint(HIDE_KEY, if listing { "Show" } else { "Hide" }))
+            .child(hint(CHANGE_KEY, "Change shortcut"))
+    }
+
+    /// One row: the name with the letters the query matches, why the command
+    /// cannot run, where it is found and its shortcut, observed as
+    /// `palette.item.<entry id>`. The highlighted one also has the buttons that
+    /// act on it.
+    fn palette_item(&self, row: Row, highlighted: bool, owner: &WeakEntity<Self>) -> CommandItem {
+        let frame = Rc::clone(&self.frame);
+        let owner = owner.clone();
+        CommandItem::new()
+            .label(row.command.path())
+            .child(move |_, _| {
+                let command = &row.command;
+                let chord = command.chord.as_ref().map(KeyChord::display);
+                let buttons = [
+                    RowButton {
+                        id: "palette.pin",
+                        icon: if row.pinned { "pin-off" } else { "pin" },
+                        does: if row.pinned {
+                            "Unpin"
+                        } else {
+                            "Pin to the top"
+                        },
+                        key: PIN_KEY,
+                        run: Self::pin_command,
+                    },
+                    RowButton {
+                        id: "palette.hide",
+                        icon: if row.hidden { "eye" } else { "eye-off" },
+                        does: if row.hidden { "Show again" } else { "Hide" },
+                        key: HIDE_KEY,
+                        run: Self::hide_command,
+                    },
+                    RowButton {
+                        id: "palette.shortcut",
+                        icon: "keyboard",
+                        does: "Change the shortcut",
+                        key: CHANGE_KEY,
+                        run: Self::change_highlighted_shortcut,
+                    },
+                ];
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_size(px(FONT_SIZE))
+                    .line_height(px(20.))
+                    .when(command.disabled.is_some(), |row| {
+                        row.text_color(text_muted())
+                    })
+                    // A long name, such as a recent project's, wraps: its end
+                    // is what tells it apart.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(marked(&command.name, &row.letters)),
+                    )
+                    .children(command.disabled.clone().map(|reason| {
+                        div()
+                            .max_w(px(280.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .italic()
+                            .child(reason)
+                    }))
+                    .when(highlighted, |line| {
+                        line.child(
+                            (div().flex().flex_none().my(px(-2.)))
+                                .children(buttons.map(|button| button.render(&owner, &frame))),
+                        )
+                    })
+                    .when(row.pinned && !highlighted, |line| {
+                        line.children(
+                            render::icon_named("pin")
+                                .map(|icon| Icon::new(icon).size(px(12.)).text_color(text_muted())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(180.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(text_muted())
+                            .child(command.place.clone()),
+                    )
+                    .children(chord.clone().map(|chord| Kbd::label(chord).flex_none()))
+                    .child(
+                        Probe::new(
+                            format!("palette.item.{}", command.id),
+                            Role::MenuItem,
+                            command.path(),
+                        )
+                        .value(chord.unwrap_or_default())
+                        .selected(highlighted)
+                        .disabled_reason(command.disabled.clone())
+                        .element(&frame),
+                    )
+            })
+    }
+
+    /// Handles the keys that act on the highlighted entry of the open palette.
+    /// Called before the search field sees them.
+    pub(super) fn palette_key(
         &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette.is_none() {
+            return;
+        }
+        match chord_text(key).as_str() {
+            CHANGE_KEY => self.change_highlighted_shortcut(window, cx),
+            PIN_KEY => self.pin_command(window, cx),
+            HIDE_KEY => self.hide_command(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// The entry the palette highlights.
+    fn highlighted_command(&self, cx: &App) -> Option<&PaletteCommand> {
+        let palette = self.palette.as_ref()?;
+        let index = palette.state.read(cx).selected_index()?;
+        row_at(&palette.groups, index).map(|row| &row.command)
+    }
+
+    /// Pins the highlighted command, or unpins it, and stays open.
+    fn pin_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(command) = self.highlighted_command(cx).cloned() {
+            let pinned = self.palette_choices.pinned.toggle(&command);
+            let outcome = if pinned { "Pinned" } else { "Unpinned" };
+            self.palette_changed(outcome, &command, window, cx);
+        }
+    }
+
+    /// Leaves the highlighted command out of the palette, or shows it again.
+    fn hide_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(command) = self.highlighted_command(cx).cloned() {
+            let hidden = self.palette_choices.hidden.toggle(&command);
+            let outcome = if hidden { "Hid" } else { "Shows again:" };
+            self.palette_changed(outcome, &command, window, cx);
+        }
+    }
+
+    /// Reports what was done with `command` and keeps the palette open.
+    fn palette_changed(
+        &mut self,
+        outcome: &str,
         command: &PaletteCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
+        let shell = self.platform.shell_mut();
+        (shell.trace_mut()).record("palette.changed", format!("{outcome} {}", command.id));
+        shell.set_status(format!("{outcome} {}", command.path()));
+        self.focus_palette(window, cx);
+        self.after_change(window, cx);
+    }
+
+    /// Closes the palette and asks for another shortcut of the highlighted
+    /// command.
+    fn change_highlighted_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(command) = self.highlighted_command(cx).cloned() else {
+            return;
+        };
+        let next = Next::ChangeShortcut(command.command, command.args);
+        self.close_palette(next, window, cx);
+    }
+
+    /// Gives the keyboard back to the search field after a click in the list.
+    fn focus_palette(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(palette) = &self.palette {
+            (palette.state).update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
+    /// Runs the entry at `index` after closing the palette, or says why it
+    /// cannot run and stays open.
+    fn choose_command(&mut self, index: IndexPath, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(command) = (self.palette.as_ref())
+            .and_then(|palette| row_at(&palette.groups, index))
+            .map(|row| row.command.clone())
+        else {
+            return;
+        };
         let control = format!("palette.item.{}", command.id);
-        let args = command.args.as_ref();
         // Background work may have changed availability since the row was drawn.
         let reason = (self.platform)
-            .command_disabled_reason(&command.command, args)
+            .command_disabled_reason(&command.command, command.args.as_ref())
             .or_else(|| command.disabled.clone());
         if let Some(reason) = reason {
             let shell = self.platform.shell_mut();
             shell.trace_mut().record("palette.refused", &control);
-            shell.set_status(format!("{} cannot run: {reason}", command.path));
+            shell.set_status(format!("{} cannot run: {reason}", command.path()));
+            self.focus_palette(window, cx);
             cx.notify();
-            return false;
+            return;
         }
         self.activated(&control);
-        let chosen = (command.command.clone(), command.args.clone());
-        self.close_palette(Some(chosen), window, cx);
-        true
+        self.palette_choices.ran(&command);
+        self.close_palette(Next::Run(command.command, command.args), window, cx);
     }
 
     /// Closes the palette, which returns the keyboard to what had it, and
-    /// then runs the chosen command, if any.
-    fn close_palette(
-        &mut self,
-        chosen: Option<Chosen>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// then does what comes next.
+    fn close_palette(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
         window.close_dialog(cx);
         (self.platform.shell_mut().trace_mut()).record("dialog.closed", DIALOG);
-        let Some((command, args)) = chosen else {
+        if matches!(next, Next::Nothing) {
             // Key dispatch can redraw before the next-frame callback runs.
             // The restored focus can accept shortcuts as soon as the dialog closes.
             self.dialog_open = false;
             self.after_change(window, cx);
             return;
-        };
+        }
         let owner = cx.weak_entity();
         // The command runs once a frame without the palette has been laid
         // out, so that focus and editor actions find their targets.
         window.on_next_frame(move |window, cx| {
             let _ = owner.update(cx, |this, cx| {
                 this.dialog_open = false;
-                this.execute(&command, args.as_ref(), window, cx);
+                match next {
+                    Next::Nothing => {}
+                    Next::Run(command, args) => {
+                        this.execute(&command, args.as_ref(), window, cx);
+                    }
+                    Next::ChangeShortcut(command, args) => {
+                        this.show_shortcut_dialog(&command, args.as_ref(), window, cx);
+                    }
+                }
             });
         });
         cx.notify();
     }
 }
 
-/// One row: where the command is found, why it cannot run, and its shortcut,
-/// observed as `palette.item.<entry id>`.
-fn palette_item(command: PaletteCommand, highlighted: bool, frame: SharedFrame) -> CommandItem {
-    let label = command.path.clone();
-    CommandItem::new().label(label).child(move |_, _| {
-        let id = format!("palette.item.{}", command.id);
-        let chord = (command.chord.as_ref()).map_or_else(String::new, |chord| chord.display());
-        div()
-            .relative()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_3()
-            .when(command.disabled.is_some(), |row| {
-                row.text_color(text_muted())
-            })
-            // A long path, such as a recent project's, wraps: its end is
-            // what tells it apart.
-            .child(div().flex_1().min_w_0().child(command.path.clone()))
-            .children(command.disabled.clone().map(|reason| {
-                div()
-                    .max_w(px(300.))
-                    .truncate()
-                    .text_xs()
-                    .italic()
-                    .text_color(text_muted())
-                    .child(reason)
-            }))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(text_muted())
-                    .child(chord.clone()),
-            )
-            .child(
-                Probe::new(id, Role::MenuItem, command.path.clone())
-                    .value(chord)
-                    .selected(highlighted)
-                    .disabled_reason(command.disabled.clone())
-                    .element(&frame),
-            )
-    })
+/// Changes the shortcut of the highlighted entry.
+const CHANGE_KEY: &str = "alt-enter";
+/// Pins the highlighted entry, or unpins it.
+const PIN_KEY: &str = "alt-p";
+/// Hides the highlighted entry, or shows it again.
+const HIDE_KEY: &str = "alt-h";
+
+/// The entry at `index` of the list.
+fn row_at(groups: &[Group], index: IndexPath) -> Option<&Row> {
+    groups.get(index.section)?.rows.get(index.row)
+}
+
+/// `name` with the characters at `letters` standing out.
+fn marked(name: &str, letters: &[usize]) -> gpui::StyledText {
+    let style = gpui::HighlightStyle {
+        color: Some(accent().into()),
+        font_weight: Some(gpui::FontWeight::BOLD),
+        ..Default::default()
+    };
+    let ranges: Vec<_> = (name.char_indices().enumerate())
+        .filter(|(position, _)| letters.binary_search(position).is_ok())
+        .map(|(_, (start, letter))| (start..start + letter.len_utf8(), style))
+        .collect();
+    gpui::StyledText::new(name.to_owned()).with_highlights(ranges)
+}
+
+/// How a shortcut of the palette is shown.
+fn key_text(key: &str) -> String {
+    KeyChord::outside_text(key).map_or_else(|_| key.to_owned(), |key| key.display())
+}
+
+/// A small button of the highlighted row.
+struct RowButton {
+    id: &'static str,
+    icon: &'static str,
+    does: &'static str,
+    key: &'static str,
+    run: fn(&mut Workbench, &mut Window, &mut Context<Workbench>),
+}
+
+impl RowButton {
+    /// Draws it. A click does not reach the row, which would run the command.
+    fn render(self, owner: &WeakEntity<Workbench>, frame: &SharedFrame) -> gpui::Div {
+        let owner = owner.clone();
+        let run = self.run;
+        let button = Button::new(self.id)
+            .ghost()
+            .xsmall()
+            .children(render::icon_named(self.icon).map(Icon::new))
+            .tooltip(SharedString::from(format!(
+                "{} ({})",
+                self.does,
+                key_text(self.key)
+            )))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = owner.update(cx, |this, cx| run(this, window, cx));
+            });
+        (div().relative().child(button))
+            .child(Probe::new(self.id, Role::Button, self.does).element(frame))
+    }
 }

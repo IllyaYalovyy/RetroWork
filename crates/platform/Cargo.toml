@@ -29,6 +29,7 @@ shlex = { workspace = true }
 similar = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+toml_edit = { workspace = true }
 tempfile = { workspace = true }
 sha2 = { workspace = true }
 

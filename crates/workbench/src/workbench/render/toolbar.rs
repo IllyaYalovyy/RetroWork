@@ -32,7 +32,7 @@ static ICONS: LazyLock<HashMap<String, IconName>> = LazyLock::new(|| {
 });
 
 /// The catalog icon `name` names, if there is one.
-pub(super) fn icon_named(name: &str) -> Option<IconName> {
+pub(in crate::workbench) fn icon_named(name: &str) -> Option<IconName> {
     ICONS.get(name).copied()
 }
 

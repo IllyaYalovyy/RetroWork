@@ -164,7 +164,10 @@ impl Module for FileFinderModule {
             None,
             11,
         )?;
-        Ok(())
+        cx.command_keywords(
+            &CommandId::literal(COMMAND_FIND),
+            &["go to file", "quick open"],
+        )
     }
 }
 

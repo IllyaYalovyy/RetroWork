@@ -2534,11 +2534,15 @@ const LINE_COMMANDS: [(&str, LineCommand, &str); 6] = [
 fn line_commands_have_the_netbeans_shortcuts() {
     let platform = platform();
     let contributions = platform.contributions();
-    let mut keys = vec![(COMMAND_TOGGLE_COMMENT, "ctrl-shift-c")];
-    keys.extend(LINE_COMMANDS.iter().map(|(id, _, key)| (*id, *key)));
-    for (id, key) in keys {
-        let chord = contributions.chord_for(&command(id), None).unwrap();
-        assert_eq!(chord.as_str(), key, "{id}");
+    let keys = |id: &str| -> Vec<_> {
+        (contributions.key_bindings().iter())
+            .filter(|binding| binding.command.as_str() == id)
+            .map(|binding| binding.chord.as_str())
+            .collect()
+    };
+    assert_eq!(keys(COMMAND_TOGGLE_COMMENT), ["ctrl-/", "ctrl-shift-c"]);
+    for (id, _, key) in LINE_COMMANDS {
+        assert_eq!(keys(id), [key], "{id}");
     }
 }
 

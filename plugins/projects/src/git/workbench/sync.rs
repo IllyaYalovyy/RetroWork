@@ -11,6 +11,7 @@ const MENU: &str = "git";
 const OUTPUT: &str = "git.output";
 const SWITCH: &str = "git.switch-branch";
 const NEW: &str = "git.new-branch";
+const COMMIT: &str = "git.commit";
 const MAX_BRANCHES: usize = 10_000;
 const MAX_MATCHES: usize = 100;
 
@@ -401,6 +402,16 @@ impl Git {
             cx.menu_item(MenuId::literal(MENU), name, label, id, None, order as i32)?;
         }
         cx.key_binding("ctrl-alt-b", CommandId::literal("git.switch-branch"), None)?;
+        self.contribute_commit(cx)?;
+        for (command, words) in [
+            (COMMIT, &["check in"] as &[_]),
+            (SWITCH, &["checkout"] as &[_]),
+            (NEW, &["create branch"] as &[_]),
+            ("git.pull", &["update"] as &[_]),
+            ("git.push", &["upload"] as &[_]),
+        ] {
+            cx.command_keywords(&CommandId::literal(command), words)?;
+        }
         for (view, title, location, operation) in [
             (
                 SWITCH,
@@ -425,6 +436,34 @@ impl Git {
             )?;
         }
         cx.view_on_demand(&ViewId::literal(OUTPUT))
+    }
+
+    /// Registers Commit, which leads to the message of the next commit.
+    fn contribute_commit(
+        self: &Rc<Self>,
+        cx: &mut ActivationContext<'_>,
+    ) -> Result<(), ActivationError> {
+        let git = self.clone();
+        let command = CommandDefinition::new(CommandId::literal(COMMIT), "Commit…", |cx| {
+            let view = ViewId::literal(VIEW);
+            cx.shell.show_view(view.clone());
+            cx.shell.request_focus(FocusTarget::ViewInput(view));
+            Ok(())
+        })
+        .available_when(move |_, _, _| match git.commit_root() {
+            Some(_) => Ok(()),
+            None => Err("No Git worktree is open".into()),
+        });
+        cx.register_command(command)?;
+        cx.menu_item(
+            MenuId::literal(MENU),
+            "commit",
+            "Commit…",
+            CommandId::literal(COMMIT),
+            None,
+            -1,
+        )?;
+        cx.key_binding("ctrl-k", CommandId::literal(COMMIT), None)
     }
 
     fn sync_root(&self) -> Result<PathBuf, CommandError> {

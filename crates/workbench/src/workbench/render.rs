@@ -24,6 +24,7 @@ pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_tab
 pub(super) use docks::ShownDocks;
 pub(super) use groups::DocumentView;
 pub(super) use status::ShownMessage;
+pub(super) use toolbar::icon_named;
 
 /// Keeps the first occurrence of each choice id and gives duplicates numbered
 /// suffixes that cannot take a later choice's original id.

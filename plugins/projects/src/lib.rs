@@ -1622,7 +1622,25 @@ impl ProjectsModule {
             "alt-shift-f10",
             CommandId::literal(COMMAND_EDIT_CONFIGURATIONS),
             None,
-        )
+        )?;
+        for (command, words) in [
+            (COMMAND_OPEN, &["import", "project"] as &[_]),
+            (COMMAND_BUILD, &["compile"] as &[_]),
+            (COMMAND_RUN, &["start", "launch"] as &[_]),
+            (COMMAND_STOP, &["kill", "cancel"] as &[_]),
+            (
+                COMMAND_EDIT_CONFIGURATIONS,
+                &["arguments", "environment"] as &[_],
+            ),
+            (
+                "projects.show-problems",
+                &["errors", "warnings", "diagnostics"] as &[_],
+            ),
+            ("projects.show-health", &["diagnose"] as &[_]),
+        ] {
+            cx.command_keywords(&CommandId::literal(command), words)?;
+        }
+        Ok(())
     }
 }
 

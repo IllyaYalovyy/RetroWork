@@ -63,6 +63,7 @@ impl Module for Offers {
             CommandDefinition::new(id("t.refused"), "Refused", |_| Ok(()))
                 .available_when(|_, _, _| Err("not today".into())),
         )?;
+        cx.command_keywords(&id("t.refused"), &["denied"])?;
 
         cx.menu_item(
             tools(),
@@ -146,9 +147,9 @@ fn entry<'a>(commands: &'a [PaletteCommand], entry: &str) -> &'a PaletteCommand 
 }
 
 fn paths(commands: &[PaletteCommand], query: &str) -> Vec<String> {
-    matching_commands(commands, query)
+    matching_commands(commands, query, &[])
         .into_iter()
-        .map(|index| commands[index].path.clone())
+        .map(|found| commands[found.index].path())
         .collect()
 }
 
@@ -166,7 +167,7 @@ fn every_command_is_listed_with_its_place_and_shortcut() {
     let listed = |id: &str| {
         let command = entry(&commands, id);
         let chord = command.chord.as_ref().map(|chord| chord.display());
-        (command.path.clone(), chord, command.disabled.clone())
+        (command.path(), chord, command.disabled.clone())
     };
     let plain = |path: &str| (path.to_owned(), None, None);
     assert_eq!(listed("t.plain"), plain("Tools › Do the Plain Thing"));
@@ -216,7 +217,7 @@ fn every_command_is_listed_with_its_place_and_shortcut() {
         )
     );
     // Menus come first, in menu order.
-    assert!(commands[0].path.starts_with("File › "));
+    assert_eq!(commands[0].place, "File");
 }
 
 #[test]
@@ -233,11 +234,10 @@ fn the_palette_command_asks_the_front_end_to_open_it() {
 fn queries_match_loosely_and_rank_the_closest_first() {
     let platform = platform();
     let commands = platform.palette_commands();
-    assert_eq!(matching_commands(&commands, "  ").len(), commands.len());
-    assert_eq!(
-        matching_commands(&commands, ""),
-        (0..commands.len()).collect::<Vec<_>>()
-    );
+    let all: Vec<_> = (matching_commands(&commands, "  ", &[]).into_iter())
+        .map(|found| found.index)
+        .collect();
+    assert_eq!(all, (0..commands.len()).collect::<Vec<_>>());
     // Letters in order, and words in any order across menu and item.
     assert_eq!(paths(&commands, "pltng")[0], "Tools › Do the Plain Thing");
     assert_eq!(paths(&commands, "high tools"), ["Tools › Set High"]);
@@ -255,6 +255,74 @@ fn queries_match_loosely_and_rank_the_closest_first() {
     assert_eq!(paths(&commands, "High"), ["Tools › Set High"]);
     assert!(paths(&commands, "qqqq").is_empty());
     assert!(paths(&commands, &"x".repeat(10_000)).is_empty());
+    // Other words find a command that cannot run, too.
+    assert_eq!(paths(&commands, "denied"), ["Tools › Refused"]);
+}
+
+#[test]
+fn a_word_matches_where_words_start_or_with_letters_in_a_row() {
+    let commands = [
+        "Select Build Configuration: Go",
+        "Go to Line",
+        "Open Generated Documentation",
+        "Rename",
+        "Toggle Comment",
+    ]
+    .map(|name| PaletteCommand {
+        id: name.into(),
+        command: id("t.named"),
+        args: None,
+        name: name.into(),
+        place: String::new(),
+        title: name.into(),
+        keywords: &[],
+        chord: None,
+        disabled: None,
+    });
+    for (query, expected) in [
+        ("go to line", &["Go to Line"] as &[&str]),
+        ("gtl", &["Go to Line"]),
+        ("rename", &["Rename"]),
+        ("tgcm", &["Toggle Comment"]),
+        ("gen doc", &["Open Generated Documentation"]),
+        ("ment", &["Toggle Comment", "Open Generated Documentation"]),
+        ("eti", &[]),
+    ] {
+        assert_eq!(paths(&commands, query), expected, "{query}");
+    }
+}
+
+#[test]
+fn a_match_says_which_letters_of_the_name_to_mark() {
+    let platform = platform();
+    let commands = platform.palette_commands();
+    let marked = |query: &str| {
+        let found = &matching_commands(&commands, query, &[])[0];
+        let name: Vec<_> = commands[found.index].name.chars().collect();
+        let letters: String = found.letters.iter().map(|letter| name[*letter]).collect();
+        (commands[found.index].path(), letters)
+    };
+    let set_high = || "Tools › Set High".to_owned();
+    assert_eq!(marked("shigh"), (set_high(), "SHigh".into()));
+    // Letters of the place are not letters of the name.
+    assert_eq!(marked("high tools"), (set_high(), "High".into()));
+    // Nor are other words, even when the name has some of their letters.
+    assert_eq!(
+        marked("denied"),
+        ("Tools › Refused".to_owned(), String::new())
+    );
+}
+
+#[test]
+fn among_equal_matches_the_ones_used_last_come_first() {
+    let platform = platform();
+    let commands = platform.palette_commands();
+    let first = |recent: &[String]| {
+        let found = &matching_commands(&commands, "set", recent)[0];
+        commands[found.index].path()
+    };
+    assert_eq!(first(&[]), "Tools › Set Low");
+    assert_eq!(first(&["t.set#1".into()]), "Tools › Set High");
 }
 
 /// Commands whose entries differ only by their arguments; each run records
@@ -375,7 +443,7 @@ fn entries_of(
         .map(|entry| {
             (
                 entry.id.clone(),
-                entry.path.clone(),
+                entry.path(),
                 entry.chord.as_ref().map(|chord| chord.display()),
                 entry.disabled.clone(),
             )
@@ -431,8 +499,8 @@ fn arguments_only_a_shortcut_gives_are_found_and_run_by_name() {
             None
         )]
     );
-    let found = matching_commands(&commands, "jump");
-    run(&mut platform, &commands[found[0]].id).unwrap();
+    let found = matching_commands(&commands, "jump", &[]);
+    run(&mut platform, &commands[found[0].index].id).unwrap();
     assert_eq!(*ran.borrow(), [Some(json!({ "by": 2 }))]);
 }
 

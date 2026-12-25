@@ -3,13 +3,16 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    fs, io,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
 use gpui::{App, KeyBinding, KeyBindingContextPredicate, Window};
 use retrowork_platform::{
-    CommandId, Contributions, KeyChord, Platform, Tone, settings::read_config_text,
+    CommandId, Contributions, KeyChord, PaletteCommand, Platform, Tone,
+    document_file::{DocumentFile, FileError},
+    settings::read_config_text,
 };
 use serde_json::Value;
 
@@ -17,6 +20,10 @@ use crate::{KEY_CONTEXT, RunCommand};
 
 pub(crate) const FILE_NAME: &str = "keymap.toml";
 const MAX_BYTES: u64 = 64 * 1024;
+/// What a new keymap file starts with.
+const TEMPLATE: &str = "# RetroWork user keymap. Use one assignment per line.\n\
+    # workbench.\"workbench.show-shortcuts\" = \"ctrl-alt-shift-k\"\n\
+    # editor.\"workbench.show-shortcuts\" = false\n";
 
 /// The two disjoint scopes of contributed commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,6 +39,14 @@ impl Scope {
         match self {
             Self::Workbench => "Workbench",
             Self::Editor => "Editor",
+        }
+    }
+
+    /// The table of the keymap file with this scope's assignments.
+    fn table(self) -> &'static str {
+        match self {
+            Self::Workbench => "workbench",
+            Self::Editor => "editor",
         }
     }
 
@@ -55,13 +70,35 @@ impl Scope {
     }
 }
 
-/// One command in the shortcuts view, with a summary per scope.
+/// One line of the shortcuts view: a command with certain arguments.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ShortcutRow {
-    pub id: CommandId,
-    pub title: String,
-    pub keys: [String; 2],
-    pub search_keys: String,
+    /// The entry of the command palette that runs the same.
+    pub entry: PaletteCommand,
+    /// Its shortcuts in the workbench and in an editor.
+    pub keys: [Vec<KeyChord>; 2],
+    /// In which of the two the keymap file decides about them.
+    pub by_user: [bool; 2],
+}
+
+impl ShortcutRow {
+    /// The shortcuts of both scopes and where they come from, in words.
+    pub(crate) fn summary(&self) -> String {
+        let scope = |index: usize| {
+            let keys = &self.keys[index];
+            let source = match self.by_user[index] {
+                true => " (User)",
+                false if keys.is_empty() => "",
+                false => " (Default)",
+            };
+            let keys = match keys.as_slice() {
+                [] => "Unbound".to_owned(),
+                keys => (keys.iter().map(KeyChord::display).collect::<Vec<_>>()).join(", "),
+            };
+            format!("{}: {keys}{source}", Scope::ALL[index].name())
+        };
+        format!("{} · {}", scope(0), scope(1))
+    }
 }
 
 struct Binding {
@@ -97,7 +134,9 @@ fn bind(
 }
 
 enum Override {
-    Remove,
+    /// Takes the shortcuts from a command, or only the ones that run it with
+    /// these arguments.
+    Remove(Option<Value>),
     Bind(KeyChord, Option<Value>),
 }
 
@@ -119,37 +158,72 @@ fn parse_entry(line: &str) -> Result<(Scope, CommandId, Override), String> {
     let (command, value) = only_field(commands).ok_or("expected one command per line")?;
     let command = CommandId::new(command).map_err(|error| error.to_string())?;
     let (key, args) = match value {
-        toml::Value::Boolean(false) => return Ok((scope, command, Override::Remove)),
-        toml::Value::String(key) => (key.as_str(), None),
         toml::Value::Table(fields) => {
             if fields.keys().any(|key| key != "key" && key != "args") {
                 return Err("only key and args are allowed in a binding table".into());
             }
-            let key = fields
-                .get("key")
-                .and_then(toml::Value::as_str)
-                .ok_or("key must be a string")?;
             let args = fields
                 .get("args")
                 .map(serde_json::to_value)
                 .transpose()
                 .map_err(|error| error.to_string())?;
-            (key, args)
+            (fields.get("key").ok_or("key must be a string")?, args)
+        }
+        value => (value, None),
+    };
+    let entry = match key {
+        toml::Value::Boolean(false) => Override::Remove(args),
+        toml::Value::String(key) => {
+            let chord = KeyChord::parse(key).map_err(|error| error.to_string())?;
+            Override::Bind(chord, args)
         }
         _ => return Err("expected a key string, a binding table, or false".into()),
     };
-    let chord = KeyChord::parse(key).map_err(|error| error.to_string())?;
-    Ok((scope, command, Override::Bind(chord, args)))
+    Ok((scope, command, entry))
+}
+
+/// The line of the keymap file that gives `command` with `args` a shortcut in
+/// `scope`, or with none takes its shortcuts away.
+fn entry_line(
+    scope: Scope,
+    command: &CommandId,
+    args: Option<&Value>,
+    chord: Option<&KeyChord>,
+) -> Result<String, String> {
+    let key = chord.map_or(toml::Value::Boolean(false), |chord| {
+        toml::Value::String(chord.to_string())
+    });
+    let value = match args {
+        None => key,
+        Some(args) => {
+            let args = toml::Value::try_from(args)
+                .map_err(|_| "The keymap file cannot hold these arguments".to_owned())?;
+            toml::Value::Table(
+                [("key".into(), key), ("args".into(), args)]
+                    .into_iter()
+                    .collect(),
+            )
+        }
+    };
+    Ok(format!("{}.\"{command}\" = {value}", scope.table()))
 }
 
 fn only_field(table: &toml::Table) -> Option<(&String, &toml::Value)> {
     table.iter().next().filter(|_| table.len() == 1)
 }
 
+/// A command whose shortcuts the user took away: all of them, or the ones that
+/// run it with these arguments.
+struct Removed {
+    scope: Scope,
+    command: CommandId,
+    args: Option<Value>,
+}
+
 #[derive(Default)]
 struct Effective {
     bindings: Vec<Binding>,
-    removed: BTreeSet<(Scope, CommandId)>,
+    removed: Vec<Removed>,
     problems: Vec<String>,
     default_conflicts: Vec<String>,
 }
@@ -192,7 +266,9 @@ impl Effective {
         result
     }
 
-    /// Validates the entire entry before replacing anything in its scope.
+    /// Validates the entire entry before replacing anything in its scope. A
+    /// shortcut the user assigns replaces the command's own for the same
+    /// arguments, and other commands that have it by default lose it.
     fn apply(
         &mut self,
         defaults: &Contributions,
@@ -204,8 +280,20 @@ impl Effective {
         if defaults.command(&command).is_none() {
             return Err(format!("unknown command {command}"));
         }
-        let replacement = match entry {
-            Override::Remove => None,
+        let ours = |action: &RunCommand| action.command == command && action.scope == scope;
+        let binding = match entry {
+            Override::Remove(args) => {
+                self.bindings.retain(|binding| {
+                    let action = &binding.action;
+                    !ours(action) || (args.is_some() && action.args != args)
+                });
+                self.removed.push(Removed {
+                    scope,
+                    command,
+                    args,
+                });
+                return Ok(());
+            }
             Override::Bind(key, args) => {
                 let args = match args {
                     Some(args) => Some(args),
@@ -216,17 +304,19 @@ impl Effective {
                         "{command} requires arguments; specify args explicitly"
                     ));
                 }
-                Some(bind(command.clone(), args, key, scope, Some(line), cx)?)
+                bind(command.clone(), args, key, scope, Some(line), cx)?
             }
         };
-        self.bindings
-            .retain(|binding| binding.action.command != command || binding.action.scope != scope);
-        if let Some(binding) = replacement {
-            self.removed.remove(&(scope, command));
-            self.bindings.push(binding);
-        } else {
-            self.removed.insert((scope, command));
-        }
+        let new = &binding.action;
+        self.bindings.retain(|binding| {
+            let action = &binding.action;
+            let replaced = ours(action) && action.args == new.args;
+            let taken =
+                binding.line.is_none() && action.scope == scope && action.chord == new.chord;
+            !replaced && !taken
+        });
+        (self.removed).retain(|removed| removed.scope != scope || removed.command != command);
+        self.bindings.push(binding);
         Ok(())
     }
 
@@ -268,48 +358,46 @@ impl Effective {
         }
     }
 
-    fn rows(&self, commands: &Contributions) -> Vec<ShortcutRow> {
-        let mut rows: Vec<_> = commands
-            .commands()
-            .map(|command| {
-                let mut search_keys = String::new();
+    /// What the command palette offers, in its order, with the shortcuts of
+    /// each entry. Choices of a command, which change while the program runs,
+    /// are listed when they have one.
+    fn rows(&self, platform: &Platform) -> Vec<ShortcutRow> {
+        let commands = platform.contributions();
+        let actions = self.bindings.iter().map(|binding| &binding.action);
+        platform
+            .palette_commands_with_bindings(
+                actions.map(|action| (&action.command, action.args.as_ref(), &action.chord)),
+            )
+            .into_iter()
+            .filter(|entry| entry.chord.is_some() || !entry.id.contains('~'))
+            .filter(|entry| entry.args.is_some() || !commands.requires_arguments(&entry.command))
+            .map(|entry| {
+                let in_scope = |scope: Scope| {
+                    (self.bindings.iter()).filter(move |binding| binding.action.scope == scope)
+                };
+                let runs = |action: &RunCommand| {
+                    action.command == entry.command && action.args == entry.args
+                };
                 let keys = Scope::ALL.map(|scope| {
-                    let text = self
-                        .bindings
-                        .iter()
-                        .filter(|binding| {
-                            binding.action.scope == scope && binding.action.command == command.id
+                    (in_scope(scope).filter(|binding| runs(&binding.action)))
+                        .map(|binding| binding.action.chord.clone())
+                        .collect()
+                });
+                let by_user = Scope::ALL.map(|scope| {
+                    in_scope(scope).any(|binding| binding.line.is_some() && runs(&binding.action))
+                        || self.removed.iter().any(|removed| {
+                            removed.scope == scope
+                                && removed.command == entry.command
+                                && (removed.args.is_none() || removed.args == entry.args)
                         })
-                        .map(|binding| {
-                            let chord = &binding.action.chord;
-                            let display = chord.display();
-                            search_keys.push_str(&format!(" {chord} {display}"));
-                            let source = if binding.line.is_some() {
-                                "User"
-                            } else {
-                                "Default"
-                            };
-                            format!("{display} ({source})")
-                        })
-                        .collect::<Vec<_>>();
-                    if !text.is_empty() {
-                        text.join(", ")
-                    } else if self.removed.contains(&(scope, command.id.clone())) {
-                        "Unbound (User)".into()
-                    } else {
-                        "Unbound".into()
-                    }
                 });
                 ShortcutRow {
-                    id: command.id.clone(),
-                    title: command.title.clone(),
+                    entry,
                     keys,
-                    search_keys,
+                    by_user,
                 }
             })
-            .collect();
-        rows.sort_by(|a, b| (&a.title, &a.id).cmp(&(&b.title, &b.id)));
-        rows
+            .collect()
     }
 }
 
@@ -330,6 +418,16 @@ fn default_args(defaults: &Contributions, command: &CommandId) -> Result<Option<
         ));
     }
     Ok(first.clone())
+}
+
+/// What to do with the shortcut of a command.
+pub(crate) enum Change {
+    /// Gives it this one.
+    Assign(KeyChord),
+    /// Leaves it without any.
+    Remove,
+    /// Gives back the default.
+    Reset,
 }
 
 /// The current effective map shared by the workbench and shortcuts view.
@@ -395,8 +493,7 @@ impl Keymap {
                 .output()
                 .append(problem.clone(), Tone::Warning);
         }
-        self.rows
-            .replace(Rc::new(effective.rows(platform.contributions())));
+        self.rows.replace(Rc::new(effective.rows(platform)));
         // GPUI only offers a whole-map reset. Keep framework and widget
         // bindings, and discard the previous generation of command actions.
         let mut bindings: Vec<_> = cx
@@ -417,11 +514,89 @@ impl Keymap {
         self.effective.replace(effective);
     }
 
+    /// The keymap file, which is created with a short explanation if it does
+    /// not exist.
+    pub(crate) fn create_file(&self) -> Result<&Path, String> {
+        let file = (self.file.as_deref()).ok_or("No user keymap file is configured")?;
+        let describe = |error: &dyn std::fmt::Display| format!("{}: {error}", file.display());
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder).map_err(|error| describe(&error))?;
+        }
+        match DocumentFile::create(file, TEMPLATE) {
+            Err(FileError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => Ok(file),
+            created => created.map(|()| file).map_err(|error| describe(&error)),
+        }
+    }
+
+    /// Writes to the keymap file that `chord` runs `command` with `args`
+    /// everywhere, or that nothing does, and applies the file. With
+    /// `Change::Reset` the defaults count again. Other lines stay as they are.
+    pub(crate) fn change(
+        &self,
+        command: &CommandId,
+        args: Option<&Value>,
+        change: Change,
+        platform: &Platform,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        let chord = match &change {
+            Change::Assign(chord) => Some(Some(chord)),
+            Change::Remove => Some(None),
+            Change::Reset => None,
+        };
+        // Without a need for them, the arguments are left out.
+        let written = match default_args(platform.contributions(), command) {
+            Ok(default) if default.as_ref() == args => None,
+            _ => args,
+        };
+        let added = match chord {
+            Some(chord) => (Scope::ALL.into_iter())
+                .map(|scope| entry_line(scope, command, written, chord))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
+        let path = self.create_file()?;
+        let describe = |error: FileError| format!("{}: {error}", path.display());
+        let mut file = DocumentFile::open(path, MAX_BYTES).map_err(describe)?;
+        let text = file.text();
+        let of_entry = |line: &&str| {
+            let Ok((_, of, entry)) = parse_entry(line.trim()) else {
+                return false;
+            };
+            let (Override::Remove(given) | Override::Bind(_, given)) = entry;
+            of == *command && (given.as_ref() == args || given.as_ref() == written)
+        };
+        let mut lines: Vec<_> = text.lines().filter(|line| !of_entry(line)).collect();
+        lines.extend(added.iter().map(String::as_str));
+        let mut text = lines.join("\n");
+        text.push('\n');
+        file.save(text.into()).map_err(describe)?;
+        self.revision.set(None);
+        self.reload(platform, cx);
+        Ok(())
+    }
+
+    /// The entries of the shortcuts view that `chord` runs now, in either
+    /// scope.
+    pub(crate) fn runs(&self, chord: &KeyChord) -> Vec<PaletteCommand> {
+        (self.rows.borrow().iter())
+            .filter(|row| row.keys.iter().flatten().any(|key| key == chord))
+            .map(|row| row.entry.clone())
+            .collect()
+    }
+
+    /// The line of the shortcuts view about `command` with `args`.
+    pub(crate) fn row(&self, command: &CommandId, args: Option<&Value>) -> Option<ShortcutRow> {
+        (self.rows.borrow().iter())
+            .find(|row| &row.entry.command == command && row.entry.args.as_ref() == args)
+            .cloned()
+    }
+
     pub(crate) fn palette_commands(
         &self,
         scope: Scope,
         platform: &Platform,
-    ) -> Vec<retrowork_platform::PaletteCommand> {
+    ) -> Vec<PaletteCommand> {
         let effective = self.effective.borrow();
         platform.palette_commands_with_bindings(
             effective
@@ -433,6 +608,7 @@ impl Keymap {
         )
     }
 
+    /// The shortcut to show for `command` with `args`: the first of several.
     pub(crate) fn chord(
         &self,
         scope: Scope,
@@ -443,7 +619,6 @@ impl Keymap {
             .borrow()
             .bindings
             .iter()
-            .rev()
             .map(|binding| &binding.action)
             .find(|action| {
                 action.scope == scope && &action.command == command && action.args.as_ref() == args

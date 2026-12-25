@@ -7,14 +7,18 @@
 //! copied once per frame by [`use_theme`] into this thread's [`Palette`].
 //! GPUI draws on one thread, so the copy is the one the frame uses.
 
-use std::{cell::Cell, sync::Arc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui::{
     App, Rgba,
     component::{ActiveTheme as _, Theme, ThemeMode},
 };
-use retrowork_platform::{ActivationContext, ActivationError, SettingDefinition, Tone};
+use retrowork_platform::{
+    ActivationContext, ActivationError, Choice, CommandDefinition, CommandError, CommandId, MenuId,
+    SettingDefinition, Settings, Tone, core::MENU_VIEW,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 pub(crate) const MENU_BAR_HEIGHT: f32 = 24.;
 pub(crate) const TOOLBAR_HEIGHT: f32 = 32.;
@@ -29,6 +33,9 @@ pub(crate) const FONT_SIZE: f32 = 13.;
 
 /// Key of the setting that picks the theme.
 pub const THEME_SETTING: &str = "workbench.theme";
+/// Picks the theme and writes it to the user settings. Argument: `theme`, one
+/// of the values of the setting.
+pub const COMMAND_THEME: &str = "workbench.choose-theme";
 
 /// Which theme the workbench uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +51,16 @@ pub enum ThemeChoice {
 }
 
 impl ThemeChoice {
+    const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::System => "Same as the Desktop",
+        }
+    }
+
     /// Makes the component library's theme the one chosen. Without a window
     /// to ask, `System` reads the application's idea of the desktop theme.
     pub(crate) fn apply(self, window: Option<&mut gpui::Window>, cx: &mut App) {
@@ -61,15 +78,45 @@ impl ThemeChoice {
     }
 }
 
-/// Registers [`THEME_SETTING`] and returns the handle that reads it.
-pub(crate) fn register_setting(
-    cx: &mut ActivationContext<'_>,
-) -> Result<retrowork_platform::Setting<ThemeChoice>, ActivationError> {
-    cx.setting(SettingDefinition::new(
+/// Registers [`THEME_SETTING`], provides the handle that reads it, and adds
+/// View > Theme, which changes it.
+pub(crate) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    let setting = Rc::new(cx.setting(SettingDefinition::new(
         THEME_SETTING,
         ThemeChoice::default(),
         "Colour theme: \"light\", \"dark\", or \"system\" to follow the desktop.",
-    ))
+    ))?);
+    let settings = cx.require_service::<Settings>()?;
+    let current = Rc::clone(&setting);
+    let command = CommandId::literal(COMMAND_THEME);
+    cx.register_command(
+        CommandDefinition::new(command.clone(), "Theme", move |cx| {
+            let theme = (cx.args.and_then(|args| args.get("theme")).cloned())
+                .and_then(|theme| serde_json::from_value::<ThemeChoice>(theme).ok())
+                .ok_or_else(|| CommandError::InvalidArguments("unknown theme".into()))?;
+            (settings.set_user(THEME_SETTING, &theme, cx.shell)).map_err(CommandError::failed)
+        })
+        .requires_arguments()
+        .choices(move |_, _| {
+            (ThemeChoice::ALL.into_iter())
+                .map(|theme| Choice {
+                    id: theme.label().to_lowercase().replace(' ', "-"),
+                    label: theme.label().into(),
+                    args: json!({ "theme": theme }),
+                    selected: current.get() == theme,
+                    unavailable: None,
+                })
+                .collect()
+        })
+        .choices_in_submenu(),
+    )?;
+    cx.command_keywords(
+        &CommandId::literal(COMMAND_THEME),
+        &["colour", "color", "appearance", "mode"],
+    )?;
+    let view = MenuId::literal(MENU_VIEW);
+    cx.menu_item(view, "theme", "Theme", command, None, 117)?;
+    cx.provide(setting)
 }
 
 /// The colours one frame draws with.

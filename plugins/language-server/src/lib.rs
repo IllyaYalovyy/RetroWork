@@ -613,6 +613,16 @@ fn activate_assist(
         None,
         CONTEXT_CODE_ORDER + 50,
     )?;
+    for (command, words) in [
+        (COMMAND_COMPLETE, &["suggest"] as &[_]),
+        (COMMAND_SIGNATURE, &["parameters"] as &[_]),
+        (COMMAND_DOCUMENTATION, &["type", "hover"] as &[_]),
+        (COMMAND_RENAME, &["refactor"] as &[_]),
+        (COMMAND_CODE_ACTIONS, &["quick fix", "refactor"] as &[_]),
+        (COMMAND_ORGANIZE_IMPORTS, &["sort", "use"] as &[_]),
+    ] {
+        cx.command_keywords(&CommandId::literal(command), words)?;
+    }
     Ok(())
 }
 

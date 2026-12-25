@@ -17,6 +17,7 @@ mod paths;
 mod recovery;
 mod render;
 mod review;
+mod shortcut_dialog;
 mod sources;
 mod view_input;
 
@@ -35,7 +36,8 @@ use gpui::{
     ScrollHandle, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, UniformListScrollHandle, Window, WindowOptions, canvas,
     component::{
-        Sizable as _, ThemeMode, WindowExt as _,
+        Icon, Sizable as _, ThemeMode, WindowExt as _,
+        button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         tooltip::Tooltip,
     },
@@ -52,6 +54,7 @@ use serde_json::Value;
 
 use crate::{
     keymap::{Keymap, Scope},
+    palette_choices::PaletteChoices,
     semantics::{Probe, Role, SharedFrame, UiSnapshot},
     theme::{self, ThemeChoice, *},
 };
@@ -179,6 +182,9 @@ fn chord_text(keystroke: &Keystroke) -> String {
 pub struct Workbench {
     pub(crate) platform: Platform,
     keymap: Rc<Keymap>,
+    palette_choices: Rc<PaletteChoices>,
+    palette: Option<palette::OpenPalette>,
+    shortcut_dialog: Option<shortcut_dialog::ShortcutDialog>,
     focus: FocusHandle,
     active_document: Option<retrowork_platform::DocumentId>,
     /// Protects newly requested focus until layout has registered its control.
@@ -268,6 +274,7 @@ impl Workbench {
     pub fn new(platform: Platform, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let keymap = platform.services().get::<Keymap>().unwrap_or_default();
         keymap.reload(&platform, cx);
+        let palette_choices = (platform.services().get::<PaletteChoices>()).unwrap_or_default();
 
         let filter_input = cx.new(|cx| InputState::new(window, cx));
         let filter_edits = cx.subscribe_in(
@@ -345,6 +352,8 @@ impl Workbench {
                         .trace_mut()
                         .record("ui.key_down", chord_text(&event.keystroke));
                     this.source_choice_key(&event.keystroke, window, cx);
+                    this.palette_key(&event.keystroke, window, cx);
+                    this.shortcut_key(&event.keystroke, window, cx);
                 });
             }
         });
@@ -399,6 +408,9 @@ impl Workbench {
                 .map(|document| document.id),
             platform,
             keymap,
+            palette_choices,
+            palette: None,
+            shortcut_dialog: None,
             focus,
             focus_requested_frame: None,
             path_prompt: None,
@@ -847,6 +859,10 @@ impl Workbench {
             Some(FocusTarget::CommandPalette) => {
                 self.show_palette(window, cx);
                 cx.notify();
+                return;
+            }
+            Some(FocusTarget::ShortcutOf(command, args)) => {
+                self.show_shortcut_dialog(&command, args.as_ref(), window, cx);
                 return;
             }
             Some(FocusTarget::DocumentFilter) => {

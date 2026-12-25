@@ -15,7 +15,7 @@ use crate::{
     platform::Platform,
 };
 
-/// Separates a menu from its item in [`PaletteCommand::path`].
+/// Separates the place of an entry from its name in [`PaletteCommand::path`].
 const SEPARATOR: &str = " › ";
 
 /// One runnable entry of a command palette: a command with the arguments of
@@ -31,15 +31,43 @@ pub struct PaletteCommand {
     pub command: CommandId,
     /// The arguments it runs with; `None` when it takes none.
     pub args: Option<Value>,
-    /// Where the command is found, such as `View › Left Dock`; the command's
-    /// name alone when no menu, context menu or toolbar offers it.
-    pub path: String,
+    /// What the control that offers the command is called, such as
+    /// `Left Dock`, with the choice it makes, if any.
+    pub name: String,
+    /// The menu or other place that offers it, such as `View`. Empty when no
+    /// menu, context menu or toolbar does.
+    pub place: String,
     /// The name the command was registered with.
     pub title: String,
+    /// Other words people look for the command by.
+    pub keywords: &'static [&'static str],
     /// The shortcut that runs the command with these arguments.
     pub chord: Option<KeyChord>,
     /// Why the entry cannot run now, if it cannot.
     pub disabled: Option<String>,
+}
+
+impl PaletteCommand {
+    /// Where the command is found, such as `View › Left Dock`; its name alone
+    /// when nothing offers it.
+    pub fn path(&self) -> String {
+        if self.place.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}{SEPARATOR}{}", self.place, self.name)
+        }
+    }
+}
+
+/// An entry that a query matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteMatch {
+    /// Its position among the entries that were searched.
+    pub index: usize,
+    /// Positions of the characters in its name that the query matches, in
+    /// ascending order, so that a front end can mark them. Empty when other
+    /// words of the entry match.
+    pub letters: Vec<usize>,
 }
 
 /// The entries collected so far, one for each command and arguments.
@@ -52,7 +80,7 @@ impl Listing<'_> {
     /// Adds what a control that runs `command` with `args` offers: a choosing
     /// command without arguments gets one entry for each of its choices.
     /// Anything an earlier control already runs is left out.
-    fn offer(&mut self, command: &CommandId, args: Option<&Value>, path: String) {
+    fn offer(&mut self, command: &CommandId, args: Option<&Value>, place: &str, name: &str) {
         let choices = match args {
             None => self.platform.command_choices(command),
             Some(_) => None,
@@ -61,8 +89,8 @@ impl Listing<'_> {
             Some(choices) if !choices.is_empty() => {
                 for choice in choices {
                     let id = format!("{command}~{}", choice.id);
-                    let path = format!("{path}: {}", choice.label);
-                    self.add(id, command, Some(choice.args), path, None);
+                    let name = format!("{name}: {}", choice.label);
+                    self.add(id, command, Some(choice.args), (place, name), None);
                 }
             }
             choices => {
@@ -79,7 +107,13 @@ impl Listing<'_> {
                     0 => command.to_string(),
                     number => format!("{command}#{number}"),
                 };
-                self.add(id, command, args.cloned(), path, missing);
+                self.add(
+                    id,
+                    command,
+                    args.cloned(),
+                    (place, name.to_owned()),
+                    missing,
+                );
             }
         }
     }
@@ -113,7 +147,7 @@ impl Listing<'_> {
         proposed: String,
         command: &CommandId,
         args: Option<Value>,
-        path: String,
+        (place, name): (&str, String),
         missing: Option<&str>,
     ) {
         let listed =
@@ -130,8 +164,10 @@ impl Listing<'_> {
             command: command.clone(),
             chord: None,
             args,
-            path,
+            name,
+            place: place.to_owned(),
             title: spec.title.clone(),
+            keywords: contributions.keywords(command),
             disabled,
         });
     }
@@ -151,8 +187,8 @@ impl Platform {
         )
     }
 
-    /// Lists the palette entries for the supplied shortcuts in application
-    /// order. The last shortcut for a command and arguments supplies its hint.
+    /// Lists the palette entries for the supplied shortcuts. Of several for a
+    /// command and arguments, the first is the one shown.
     pub fn palette_commands_with_bindings<'a>(
         &self,
         bindings: impl IntoIterator<Item = (&'a CommandId, Option<&'a Value>, &'a KeyChord)>,
@@ -164,8 +200,7 @@ impl Platform {
         };
         for menu in contributions.menus() {
             for item in contributions.menu_items(&menu.id) {
-                let path = format!("{}{SEPARATOR}{}", menu.title, item.title);
-                listing.offer(&item.command, item.args.as_ref(), path);
+                listing.offer(&item.command, item.args.as_ref(), &menu.title, &item.title);
             }
         }
         for context in contributions.menu_contexts() {
@@ -177,60 +212,154 @@ impl Platform {
                     .view(view)
                     .map_or(view.as_str(), |spec| spec.title.as_str()),
             };
+            let place = format!("{place} context menu");
             for item in contributions.context_menu_items(context) {
-                let path = format!("{place} context menu{SEPARATOR}{}", item.title);
-                listing.offer(&item.command, item.args.as_ref(), path);
+                listing.offer(&item.command, item.args.as_ref(), &place, &item.title);
             }
         }
         for item in contributions.toolbar() {
-            let path = format!("Toolbar{SEPARATOR}{}", item.title);
-            listing.offer(&item.command, item.args.as_ref(), path);
+            listing.offer(&item.command, item.args.as_ref(), "Toolbar", &item.title);
         }
         for (command, args, chord) in bindings {
             if let Some(spec) = contributions.command(command) {
-                listing.offer(command, args, spec.title.clone());
+                listing.offer(command, args, "", &spec.title);
                 if let Some(entry) = listing
                     .entries
                     .iter_mut()
                     .find(|entry| &entry.command == command && entry.args.as_ref() == args)
                 {
-                    entry.chord = Some(chord.clone());
+                    // Of several shortcuts the first is the one to show.
+                    entry.chord.get_or_insert_with(|| chord.clone());
                 }
             }
         }
         for spec in contributions.commands() {
             if listing.count(&spec.id) == 0 {
-                listing.offer(&spec.id, None, spec.title.clone());
+                listing.offer(&spec.id, None, "", &spec.title);
             }
         }
         listing.entries
     }
 }
 
-/// The positions in `commands` of the entries `query` fuzzy-matches, best
-/// first. Words match in any order against the path or the name, and case
-/// matters only for a query with capitals. Among equal scores a match of the
-/// name comes first, then the shorter path. A blank query keeps every entry
-/// in its order.
-pub fn matching_commands(commands: &[PaletteCommand], query: &str) -> Vec<usize> {
+/// The entries of `commands` that `query` matches, best first. Its words match
+/// in any order against the name, the place, the registered name and the
+/// keywords, and case matters only for a query with capitals. A word matches
+/// where words start, so that `gtl` finds `Go to Line`, or as three or more
+/// letters in a row inside a word.
+///
+/// Among equal scores a name that is the whole query comes first, then a match
+/// of the name, an entry that can run, the entries of `recent` in its order,
+/// and the shorter path. A blank query keeps every entry in its order.
+pub fn matching_commands(
+    commands: &[PaletteCommand],
+    query: &str,
+    recent: &[String],
+) -> Vec<PaletteMatch> {
     let query = query.trim();
     if query.is_empty() {
-        return (0..commands.len()).collect();
+        let all = |index| PaletteMatch {
+            index,
+            letters: Vec::new(),
+        };
+        return (0..commands.len()).map(all).collect();
     }
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-    let mut matcher = Matcher::new(Config::DEFAULT);
-    let mut buffer = Vec::new();
-    let mut score = |text: &str| pattern.score(Utf32Str::new(text, &mut buffer), &mut matcher);
-    let mut found: Vec<_> = commands
-        .iter()
-        .enumerate()
+    let mut search = Search {
+        pattern: Pattern::parse(query, CaseMatching::Smart, Normalization::Smart),
+        matcher: Matcher::new(Config::DEFAULT),
+        buffer: Vec::new(),
+    };
+    let whole = query.to_lowercase();
+    let mut found: Vec<_> = (commands.iter().enumerate())
         .filter_map(|(index, command)| {
-            let name = score(&command.title);
-            let best = name.max(score(&command.path))?;
-            let length = command.path.chars().count();
-            Some((Reverse(best), Reverse(name), length, index))
+            let path = command.path();
+            let mut score = |text: &str| search.find(text).map(|(score, _)| score);
+            let name = score(&command.name).max(score(&command.title));
+            // Other words find a command, but never better than its name.
+            let keywords = score(&command.keywords.join(" ")).map(|score| score / 2);
+            let best = name.max(score(&path)).max(keywords)?;
+            let exact = [&command.name, &command.title]
+                .iter()
+                .any(|name| name.trim_end_matches('…').to_lowercase() == whole);
+            let used = recent.iter().position(|id| *id == command.id);
+            let order = (
+                Reverse(best),
+                Reverse(exact),
+                Reverse(name),
+                command.disabled.is_some(),
+                used.unwrap_or(usize::MAX),
+                path.chars().count(),
+                index,
+            );
+            Some((order, search.letters(command, &path)))
         })
         .collect();
     found.sort_unstable();
-    found.into_iter().map(|(.., index)| index).collect()
+    (found.into_iter())
+        .map(|((.., index), letters)| PaletteMatch { index, letters })
+        .collect()
+}
+
+/// A query and what the matcher needs to compare it with texts.
+struct Search {
+    pattern: Pattern,
+    matcher: Matcher,
+    buffer: Vec<char>,
+}
+
+impl Search {
+    /// How well the query matches `text` and the positions of the characters
+    /// that match, or `None` if one of its words does not.
+    fn find(&mut self, text: &str) -> Option<(u32, Vec<u32>)> {
+        let text = Utf32Str::new(text, &mut self.buffer);
+        let mut score = 0;
+        let mut all = Vec::new();
+        for word in &self.pattern.atoms {
+            let mut letters = Vec::new();
+            score += u32::from(word.indices(text, &mut self.matcher, &mut letters)?);
+            letters.sort_unstable();
+            if !is_deliberate(text, &letters) {
+                return None;
+            }
+            all.extend(letters);
+        }
+        Some((score, all))
+    }
+
+    /// The characters of the entry's name that the query matches. With words
+    /// for its place too, those of the path that lie in the name.
+    fn letters(&mut self, command: &PaletteCommand, path: &str) -> Vec<usize> {
+        let in_name = self.find(&command.name).map(|(_, letters)| (0, letters));
+        let found = in_name.or_else(|| {
+            let start = path.chars().count() - command.name.chars().count();
+            self.find(path).map(|(_, letters)| (start, letters))
+        });
+        let Some((start, positions)) = found else {
+            return Vec::new();
+        };
+        let mut letters: Vec<_> = (positions.into_iter())
+            .filter_map(|position| (position as usize).checked_sub(start))
+            .collect();
+        letters.sort_unstable();
+        letters.dedup();
+        letters
+    }
+}
+
+/// Whether the matched `letters` of `text` look meant: in each word they touch
+/// they include its first letter, or they are three or more in a row. Letters
+/// scattered in the middle of words match almost every long text.
+fn is_deliberate(text: Utf32Str<'_>, letters: &[u32]) -> bool {
+    let starts_word = |index: u32| {
+        let letter = text.get(index);
+        (index.checked_sub(1).map(|before| text.get(before))).is_none_or(|before| {
+            !before.is_alphanumeric() || (before.is_lowercase() && letter.is_uppercase())
+        })
+    };
+    letters
+        .chunk_by(|a, b| !(a + 1..=*b).any(starts_word))
+        .all(|part| {
+            starts_word(part[0])
+                || (part.len() > 2 && part.windows(2).all(|pair| pair[0] + 1 == pair[1]))
+        })
 }

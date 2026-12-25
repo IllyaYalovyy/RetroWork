@@ -344,7 +344,7 @@ rejects calls from the creating UI thread. Both return ownership of rejected
 completions. Close wakes blocked producers; treat closure as cancellation.
 Only the host drains the queue and installs its waker.
 
-Register a `CommandDefinition` through `ActivationContext::register_command`, adding its predicate with `available_when`. Identity, title, handler and availability commit together. The `command` convenience method remains available for commands without a predicate. Checks must be cheap and pure. The workbench shows the reason on unavailable controls, and command dispatch enforces it for shortcuts and queued calls too. Availability checks do not replace validation of arguments inside a handler.
+Register a `CommandDefinition` through `ActivationContext::register_command`, adding its predicate with `available_when`. Identity, title, handler and availability commit together. The `command` convenience method remains available for commands without a predicate. Checks must be cheap and pure. The workbench shows the reason on unavailable controls, and command dispatch enforces it for shortcuts and queued calls too. Availability checks do not replace validation of arguments inside a handler. `command_keywords` adds words that people may look for the command by; the command palette finds it by them as well.
 
 ## Settings
 
