@@ -289,8 +289,15 @@ fn opened(directory: &Path) -> Platform {
     platform
 }
 
+/// Settings of a user who wants to be asked before a launch saves files.
+const ASK_BEFORE_SAVING: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/settings/ask-before-saving.toml"
+);
+
 fn cargo_platform() -> retrowork_platform::PlatformBuilder {
     Platform::builder()
+        .user_settings(ASK_BEFORE_SAVING)
         .module(retrowork_editor::EditorModule)
         .module(ProjectsModule::default())
         .module(IsolatedCargo::default())
@@ -3077,6 +3084,7 @@ fn build_waits_for_save_as_from_outside_to_a_new_glob_member() {
 
     let discovery_calls = Arc::new(AtomicUsize::new(0));
     let mut platform = Platform::builder()
+        .user_settings(ASK_BEFORE_SAVING)
         .module(retrowork_editor::EditorModule)
         .module(ProjectsModule::default())
         .module(IsolatedCargo {

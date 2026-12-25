@@ -301,7 +301,19 @@ impl Module for FakeModule {
 }
 
 fn platform() -> Platform {
-    let platform = Platform::builder()
+    built(Platform::builder())
+}
+
+/// A platform whose user wants to be asked before a launch saves files.
+fn asking_platform() -> Platform {
+    built(Platform::builder().user_settings(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/settings/ask-before-saving.toml"
+    )))
+}
+
+fn built(builder: retrowork_platform::PlatformBuilder) -> Platform {
+    let platform = builder
         .module(retrowork_editor::EditorModule)
         .module(ProjectsModule::default())
         .module(FakeModule)
@@ -4648,6 +4660,21 @@ fn task_started_since(platform: &Platform, mark: u64) -> bool {
 }
 
 #[test]
+fn a_build_reads_what_was_just_typed_without_a_question() {
+    let directory = project("cat tool.src > launched\n");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    let source = directory.path().join("tool.src");
+    editor_session(&mut platform, &source).edit("typed\n".into());
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    settle(&mut platform, "the build reads the new text", |_| {
+        let launched = fs::read_to_string(directory.path().join("launched"));
+        launched.is_ok_and(|text| text == "typed\n")
+    });
+    finish(&mut platform);
+}
+
+#[test]
 fn launch_saves_its_manifest_and_source_but_leaves_other_project_edits_alone() {
     let directory = project("cat fake.project tool.src > launched\n");
     let nested_path = directory.path().join("nested");
@@ -4658,7 +4685,7 @@ fn launch_saves_its_manifest_and_source_but_leaves_other_project_edits_alone() {
     for name in ["fake.project", "tool.src"] {
         fs::copy(directory.path().join(name), nested_path.join(name)).unwrap();
     }
-    let mut platform = platform();
+    let mut platform = asking_platform();
     open(&mut platform, &nested_path);
     let unrelated = editor_session(&mut platform, &nested_path.join("tool.src"));
     unrelated.edit("other edits\n".into());
@@ -4709,7 +4736,7 @@ fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
         let directory = project("cat tool.src > launched\n");
         let source = directory.path().join("tool.src");
         let marker = directory.path().join("launched");
-        let mut platform = platform();
+        let mut platform = asking_platform();
         open(&mut platform, directory.path());
         let action = if interruption == "arguments" {
             activate(&mut platform, "r-new").unwrap();
@@ -4808,7 +4835,7 @@ fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
 #[test]
 fn unrelated_save_completion_does_not_advance_a_batch_and_late_edit_blocks_launch() {
     let directory = project("cat main.src tool.src > launched\n");
-    let mut platform = platform();
+    let mut platform = asking_platform();
     open(&mut platform, directory.path());
     let first_path = directory.path().join("main.src");
     let last_path = directory.path().join("tool.src");
@@ -4878,7 +4905,7 @@ fn deferred_build_spawn_failure_can_retry_the_original_target() {
 
     let directory = project("echo built \"$1\"\n");
     let program = directory.path().join("missing-tool");
-    let mut platform = platform();
+    let mut platform = asking_platform();
     open(&mut platform, directory.path());
     execute(&mut platform, COMMAND_BUILD).unwrap();
     finish(&mut platform);
@@ -4955,7 +4982,7 @@ fn saving_a_workspace_file_elsewhere_does_not_admit_stale_source() {
     let elsewhere = tempfile::tempdir().unwrap();
     let original = directory.path().join("tool.src");
     let destination = elsewhere.path().join("elsewhere.src");
-    let mut platform = platform();
+    let mut platform = asking_platform();
     open(&mut platform, directory.path());
     let session = editor_session(&mut platform, &original);
     session.edit("moving away\n".into());

@@ -1,8 +1,12 @@
 //! Confirmation questions using the component library's modal and button controls.
 
 use super::*;
-use gpui::component::{WindowExt as _, button::Button, dialog::DialogFooter};
-use retrowork_platform::Confirmation;
+use gpui::component::{
+    Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogFooter,
+};
+use retrowork_platform::{Answer, Confirmation};
 
 impl Workbench {
     /// Holds the window open until the user acknowledges a shutdown failure.
@@ -29,6 +33,7 @@ impl Workbench {
                     .child(
                         Button::new("dialog.quit-error.exit")
                             .label("Exit")
+                            .small()
                             .on_click(move |_, window, cx| {
                                 let _ = owner.update(cx, |this, cx| {
                                     if this.defer_exit_for_plugin_launch(window, cx) {
@@ -45,6 +50,7 @@ impl Workbench {
                     ),
             );
             dialog
+                .text_size(px(FONT_SIZE))
                 .title("Could not finish saving")
                 .child(
                     div()
@@ -70,8 +76,8 @@ impl Workbench {
         });
     }
 
-    /// Puts a question to the user. Cancel, Escape and Enter
-    /// all refuse it; only its button agrees.
+    /// Puts a question to the user. Escape refuses it. Enter presses the
+    /// button with the keyboard, at first the one that stands out.
     pub(super) fn ask(
         &mut self,
         confirmation: Confirmation,
@@ -95,32 +101,46 @@ impl Workbench {
             .shell_mut()
             .trace_mut()
             .record("dialog.opened", question.kind);
-        window.open_dialog(cx, move |dialog, _, _| {
+        let save = (question.enter == Answer::Save).then_some((Answer::Save, "save", "Save"));
+        let answers = [
+            (Answer::Cancel, "cancel", "Cancel"),
+            (Answer::Agree, "confirm", question.agree),
+        ];
+        let answers: Rc<[_]> = (answers.into_iter().chain(save))
+            .map(|answer| (answer, cx.focus_handle()))
+            .collect();
+        let first = (answers.iter())
+            .find(|((answer, ..), _)| *answer == question.enter)
+            .map(|(_, focus)| focus.clone());
+        window.open_dialog(cx, move |dialog, window, _| {
             let [cancel, enter] = [(); 2].map(|()| (owner.clone(), Rc::clone(&confirmation)));
-            let footer = DialogFooter::new().children(
-                [
-                    (false, "cancel", "Cancel"),
-                    (true, "confirm", question.agree),
-                ]
-                .map(|(agreed, part, label)| {
+            let footer = DialogFooter::new().children(answers.iter().map(
+                |((answer, part, label), focus)| {
+                    let (answer, label) = (*answer, *label);
                     let (owner, confirmation) = (owner.clone(), Rc::clone(&confirmation));
                     let id = format!("dialog.{}.{part}", question.kind);
                     let button = Button::new(SharedString::from(id.clone()))
                         .label(label)
+                        .small()
+                        .track_focus(focus)
+                        .when(answer == question.enter, |button| button.primary())
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
                             let _ = owner.update(cx, |this, cx| {
-                                this.answer(&confirmation, agreed, window, cx)
+                                this.answer(&confirmation, answer, window, cx)
                             });
                         });
-                    div()
-                        .relative()
-                        .child(button)
-                        .child(Probe::new(id, Role::Button, label).element(&frame))
-                }),
-            );
+                    div().relative().child(button).child(
+                        Probe::new(id, Role::Button, label)
+                            .focused(focus.is_focused(window))
+                            .element(&frame),
+                    )
+                },
+            ));
             let message = format!("dialog.{}.message", question.kind);
+            let (answers, on_enter) = (Rc::clone(&answers), question.enter);
             dialog
+                .text_size(px(FONT_SIZE))
                 .title(question.title.clone())
                 .child(
                     div()
@@ -146,36 +166,50 @@ impl Workbench {
                 })
                 .on_cancel(move |_, window, cx| {
                     let (owner, confirmation) = &cancel;
-                    let _ =
-                        owner.update(cx, |this, cx| this.answer(confirmation, false, window, cx));
+                    let _ = owner.update(cx, |this, cx| {
+                        this.answer(confirmation, Answer::Cancel, window, cx)
+                    });
                     true
                 })
                 .on_ok(move |_, window, cx| {
                     let (owner, confirmation) = &enter;
+                    let answer = (answers.iter())
+                        .find(|(_, focus)| focus.is_focused(window))
+                        .map_or(on_enter, |((answer, ..), _)| *answer);
                     let _ =
-                        owner.update(cx, |this, cx| this.answer(confirmation, false, window, cx));
+                        owner.update(cx, |this, cx| this.answer(confirmation, answer, window, cx));
                     true
                 })
         });
+        if let Some(first) = first {
+            first.focus(window, cx);
+        }
     }
 
     /// Lets the library finish dismissal before another question can open.
     fn answer(
         &mut self,
         confirmation: &Confirmation,
-        agreed: bool,
+        answer: Answer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.dialog_open {
             return;
         }
-        let outcome = if agreed { "confirm" } else { "cancel" };
+        let outcome = match answer {
+            Answer::Cancel => "cancel",
+            Answer::Agree => "confirm",
+            Answer::Save => "save",
+        };
         self.platform.shell_mut().trace_mut().record(
             "dialog.closed",
             format!("{}.{outcome}", confirmation.question().kind),
         );
-        self.platform.answer_confirmation(confirmation, agreed);
+        match answer {
+            Answer::Save => self.platform.save_and_close(confirmation),
+            _ => (self.platform).answer_confirmation(confirmation, answer == Answer::Agree),
+        }
         let owner = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
             let _ = owner.update(cx, |this, cx| {

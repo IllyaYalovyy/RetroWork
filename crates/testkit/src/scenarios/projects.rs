@@ -326,6 +326,3 @@ pub const BUILD_SELECTOR: &str = "toolbar.projects.build-configuration";
 
 /// Element id of the Run Configuration selector on the toolbar.
 pub const RUN_SELECTOR: &str = "toolbar.projects.run-configuration";
-
-/// Element id of the button that saves the open files and launches.
-pub(super) const SAVE_LAUNCH_CONFIRM: &str = "dialog.save-before-launch.confirm";

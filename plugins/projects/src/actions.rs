@@ -336,6 +336,7 @@ impl ProjectWorkspace {
                 title: "Rerun Last".into(),
                 detail,
                 agree: "Rerun",
+                enter: retrowork_platform::Answer::Agree,
             },
             move |cx| {
                 let workspace = cx

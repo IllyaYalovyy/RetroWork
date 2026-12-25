@@ -95,9 +95,9 @@ use std::{
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
     CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, RowKind,
-    SessionState, Settings, Shell, TableColumn, TableModel, TableRow, TextLine, TextModel,
-    TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewProvider,
+    SessionState, Setting, SettingDefinition, Settings, Shell, TableColumn, TableModel, TableRow,
+    TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewProvider,
     core::MENU_FILE,
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
@@ -466,6 +466,8 @@ pub struct ProjectWorkspace {
     state: RefCell<State>,
     /// A worker holds the second reference until its filesystem scan returns.
     alias_scan: Arc<()>,
+    /// Whether the user wants to be asked before a launch saves files.
+    ask_before_saving: Setting<bool>,
     preparing: RefCell<Option<launch_save::PendingLaunch>>,
     argument_writer: RefCell<Option<argument_save::Writer>>,
     terminal_launches: Arc<()>,
@@ -506,10 +508,15 @@ fn uses_selection(args: Option<&serde_json::Value>) -> bool {
 }
 
 impl ProjectWorkspace {
-    fn new(registry: Rc<ProjectRegistry>, local_state: Option<PathBuf>) -> Self {
+    fn new(
+        registry: Rc<ProjectRegistry>,
+        local_state: Option<PathBuf>,
+        ask_before_saving: Setting<bool>,
+    ) -> Self {
         Self {
             registry,
             local_state,
+            ask_before_saving,
             observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             refresh_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             cargo_save_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
@@ -1042,7 +1049,14 @@ impl Module for ProjectsModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let registry = Rc::new(ProjectRegistry::default());
         cx.provide(Rc::clone(&registry))?;
-        let workspace = Rc::new(ProjectWorkspace::new(registry, self.local_state.clone()));
+        let ask_before_saving = cx.setting(SettingDefinition::new(
+            "projects.ask-before-saving",
+            false,
+            "Ask before Build, Run, Test and Debug save the files you changed.",
+        ))?;
+        let local_state = self.local_state.clone();
+        let workspace = ProjectWorkspace::new(registry, local_state, ask_before_saving);
+        let workspace = Rc::new(workspace);
         cx.provide(Rc::clone(&workspace))?;
         cx.manage(workspace.clone());
         cx.session_state(workspace.clone())?;

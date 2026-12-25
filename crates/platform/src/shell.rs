@@ -41,6 +41,20 @@ pub struct Question {
     pub detail: String,
     /// The label of the button that agrees.
     pub agree: &'static str,
+    /// What Enter does.
+    pub enter: Answer,
+}
+
+/// What the user can answer to a question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Nothing happens. What Enter does if agreeing loses something for good.
+    Cancel,
+    /// What the question is about happens.
+    Agree,
+    /// The document is saved, and closes if that succeeds. A front end offers
+    /// this only if it is what Enter does.
+    Save,
 }
 
 /// One question for the front end to put to the user.
@@ -75,6 +89,12 @@ enum Consent {
     Event(ViewEvent),
     /// Run the agreed action even when it concerns several tabs.
     Action(Option<ModuleId>, ConfirmedAction),
+}
+
+/// A document that closes once its edits are saved.
+struct Closing {
+    document: DocumentId,
+    quitting: bool,
 }
 
 /// A document open in the centre area.
@@ -420,6 +440,7 @@ pub struct Shell {
     confirmation: Option<Confirmation>,
     /// The question that awaits an answer, and what agreeing authorizes.
     consent: Option<(Confirmation, Consent)>,
+    closing: Option<Closing>,
     next_request_sequence: u64,
     path_request: Option<PathRequest>,
     desktop_request: Option<DesktopRequest>,
@@ -472,6 +493,7 @@ impl Default for Shell {
         Self {
             confirmation: None,
             consent: None,
+            closing: None,
             next_request_sequence: 0,
             path_request: None,
             desktop_request: None,
@@ -1396,14 +1418,26 @@ impl Shell {
     ) {
         if let crate::CloseError::Unsaved { revision } = reason {
             let document = &self.documents[index];
-            let question = Question {
-                kind: "discard",
-                title: format!("Discard changes to {}?", document.title),
-                detail: "Unsaved edits will be lost. Cancel to keep editing or save the file."
-                    .into(),
-                agree: "Discard",
+            let consent = consent(*revision);
+            let closes = matches!(consent, Consent::Close { .. });
+            let question = if closes && document.provider.session().is_some() {
+                Question {
+                    kind: "discard",
+                    title: format!("Save changes to {}?", document.title),
+                    detail: "Without saving, your changes are lost.".into(),
+                    agree: "Don't Save",
+                    enter: Answer::Save,
+                }
+            } else {
+                Question {
+                    kind: "discard",
+                    title: format!("Discard changes to {}?", document.title),
+                    detail: "Your unsaved changes will be lost.".into(),
+                    agree: "Discard",
+                    enter: Answer::Cancel,
+                }
             };
-            self.ask(Some(document.id), question, consent(*revision));
+            self.ask(Some(document.id), question, consent);
         }
     }
 
@@ -1427,6 +1461,48 @@ impl Shell {
         self.confirmation.take()
     }
 
+    /// Saves the document that `confirmation` is about, and closes it once that
+    /// is done.
+    pub(crate) fn save_and_close(&mut self, confirmation: &Confirmation) {
+        if self.consent.as_ref().map(|(asked, _)| asked) != Some(confirmation) {
+            return;
+        }
+        let (_, consent) = self.consent.take().expect("matching confirmation");
+        let (Consent::Close { quitting, .. }, Some(document)) = (consent, confirmation.document)
+        else {
+            return;
+        };
+        self.closing = Some(Closing { document, quitting });
+        let event = crate::document_session::SourceEvent::SaveDocument {
+            document,
+            through: Vec::new(),
+        };
+        self.requests.push_back(ShellRequest::DocumentEvent {
+            document,
+            event: event.into(),
+        });
+    }
+
+    /// Closes the document that waited for its edits to be saved. It stays open
+    /// if they were not, or if it was edited again.
+    pub(crate) fn finish_closing(&mut self) {
+        let Some(closing) = &self.closing else {
+            return;
+        };
+        let index = self.document_index(closing.document);
+        let ready = index.map(|index| (index, self.document_can_close(index)));
+        if matches!(ready, Some((_, Err(crate::CloseError::Blocked(_))))) {
+            return;
+        }
+        let quitting = self.closing.take().is_some_and(|closing| closing.quitting);
+        if let Some((index, Ok(()))) = ready {
+            self.remove_document(index);
+            if quitting {
+                self.request_quit();
+            }
+        }
+    }
+
     /// Applies an explicit response. Newer edits or an in-flight save invalidate
     /// consent to discard.
     pub(crate) fn answer_confirmation(&mut self, confirmation: &Confirmation, agreed: bool) {
@@ -1435,7 +1511,11 @@ impl Shell {
         }
         let (_, consent) = self.consent.take().expect("matching confirmation");
         if !agreed {
-            self.set_status(format!("{} cancelled", confirmation.question.agree));
+            let action = match confirmation.question.enter {
+                Answer::Save => "Closing",
+                _ => confirmation.question.agree,
+            };
+            self.set_status(format!("{action} cancelled"));
             return;
         }
         if let Consent::Action(owner, action) = consent {
@@ -2375,6 +2455,7 @@ mod tests {
             title: "Replace x?".into(),
             detail: "x exists".into(),
             agree: "Replace",
+            enter: Answer::Cancel,
         };
         let ask = |shell: &mut Shell, document| {
             shell.confirm_then(
@@ -2445,6 +2526,42 @@ mod tests {
         shell.answer_confirmation(&second, true);
         assert!(shell.quit_requested());
         assert!(shell.documents.is_empty());
+    }
+
+    #[test]
+    fn a_document_closes_after_its_save_and_quitting_goes_on() {
+        let mut shell = shell_with(&["a", "b"]);
+        let unsaved = Err(crate::CloseError::Unsaved { revision: 0 });
+        let guards: Vec<_> = (shell.documents.iter_mut())
+            .map(|document| {
+                let guard = Rc::new(Guard(RefCell::new(unsaved.clone())));
+                document.provider = guard.clone();
+                guard
+            })
+            .collect();
+        shell.request_quit();
+        let first = shell.take_confirmation().unwrap();
+        shell.save_and_close(&first);
+        assert!(matches!(
+            shell.requests.back(),
+            Some(ShellRequest::DocumentEvent { document, .. })
+                if Some(*document) == first.document()
+        ));
+        *guards[0].0.borrow_mut() = Err(crate::CloseError::Blocked("saving".into()));
+        shell.finish_closing();
+        assert_eq!(shell.documents.len(), 2);
+        *guards[0].0.borrow_mut() = Ok(());
+        shell.finish_closing();
+        assert_eq!(shell.documents.len(), 1);
+
+        // The save of the other one fails, so it stays and nothing quits.
+        let second = shell.take_confirmation().unwrap();
+        shell.save_and_close(&second);
+        shell.finish_closing();
+        *guards[1].0.borrow_mut() = Ok(());
+        shell.finish_closing();
+        assert_eq!(shell.documents.len(), 1);
+        assert!(!shell.quit_requested());
     }
 
     #[test]

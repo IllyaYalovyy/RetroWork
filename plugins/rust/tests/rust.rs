@@ -4384,18 +4384,6 @@ fn gdb_debugs_the_saved_binary_steps_and_stops() {
             .into(),
     );
     debug_command(&mut platform, "rust.debug");
-    settle(&mut platform, "the shared save prompt", |platform| {
-        platform
-            .shell()
-            .status()
-            .starts_with("Save files before Debug build")
-    });
-    let question = platform
-        .shell_mut()
-        .take_confirmation()
-        .expect("shared save prompt");
-    assert_eq!(question.question().agree, "Save and Continue");
-    platform.answer_confirmation(&question, true);
     debug_status(&mut platform, "debug.location", "main.rs:13", 0);
     assert!(
         session
@@ -4437,7 +4425,11 @@ fn debug_launch_waits_after_an_unresolved_save_conflict_and_can_retry() {
     let fixture = debug_fixture();
     let root = fixture.path();
     let file = root.join("src/main.rs");
-    let mut platform = platform();
+    let settings = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/settings/ask-before-saving.toml"
+    );
+    let mut platform = platform_builder().user_settings(settings).build();
     platform
         .execute(
             &CommandId::literal(COMMAND_OPEN),

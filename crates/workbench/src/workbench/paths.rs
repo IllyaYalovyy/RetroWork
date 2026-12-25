@@ -3,7 +3,7 @@
 use super::*;
 use futures::{FutureExt as _, future::LocalBoxFuture};
 use gpui::component::{
-    WindowExt as _,
+    Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
 };
@@ -74,6 +74,7 @@ impl Workbench {
         let stem = (request.name.rfind('.').filter(|&dot| dot > 0)).unwrap_or(request.name.len());
         let kind = request.kind;
         let request = Rc::new(request);
+        let cancel_button = cx.focus_handle();
         self.dialog_open = true;
         self.open_menu = None;
         (self.platform.shell_mut().trace_mut()).record("dialog.opened", kind);
@@ -112,7 +113,9 @@ impl Workbench {
                             .child(
                                 Button::new(eid(id.clone()))
                                     .label(label)
+                                    .small()
                                     .when(agree, |button| button.primary())
+                                    .when(!agree, |button| button.track_focus(&cancel_button))
                                     .on_click(move |_, window, cx| {
                                         window.close_dialog(cx);
                                         answer(window, cx);
@@ -121,10 +124,12 @@ impl Workbench {
                             .child(Probe::new(id, Role::Button, label).element(&frame))
                     }),
                 );
-                let cancel = answer(false);
+                let [cancel, refuse] = [answer(false), answer(false)];
                 let confirm = answer(true);
+                let cancel_button = cancel_button.clone();
                 let field = format!("dialog.{kind}.name");
                 dialog
+                    .text_size(px(FONT_SIZE))
                     .title(request.title.clone())
                     .child(div().text_color(text_muted()).child(request.detail.clone()))
                     .child(
@@ -146,7 +151,11 @@ impl Workbench {
                         true
                     })
                     .on_ok(move |_, window, cx| {
-                        confirm(window, cx);
+                        if cancel_button.is_focused(window) {
+                            refuse(window, cx);
+                        } else {
+                            confirm(window, cx);
+                        }
                         true
                     })
             }

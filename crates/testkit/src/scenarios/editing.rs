@@ -143,17 +143,11 @@ pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
     go_to(ui, "1", "Ln 1, Col 1", "red green red")?;
     ui.expect_text("doc.save-state", "Saved")?;
 
-    // Edit > Go to Line refuses places outside the document.
+    // Edit > Go to Line explains what it cannot read.
     ui.click("menu.edit")?;
     ui.click("menu.edit.go-to-line")?;
     ui.expect_focused("doc.goto.line")?;
-    ui.type_text("99")?;
-    ui.press("enter")?;
-    ui.expect_text_contains("doc.goto.message", "Line 99 is outside the document")?;
-    type_query(ui, "2:99")?;
-    ui.press("enter")?;
-    ui.expect_text_contains("doc.goto.message", "Column 99 is outside line 2")?;
-    type_query(ui, "two")?;
+    ui.type_text("two")?;
     ui.press("enter")?;
     ui.expect_text_contains("doc.goto.message", "Enter a line number")?;
     ui.checkpoint("go-to-line-refused")?;
@@ -162,6 +156,12 @@ pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
     ui.click("doc.goto.go")?;
     ui.expect_absent("doc.goto.line")?;
     ui.expect_text_contains("doc.position", "Ln 3, Col 7")?;
+    // Behind the last line is the last line.
+    ui.press("ctrl-g")?;
+    ui.expect_focused("doc.goto.line")?;
+    type_query(ui, "99")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 1")?;
     ui.press("ctrl-g")?;
     ui.expect_focused("doc.goto.line")?;
     ui.click("doc.goto.close")?;

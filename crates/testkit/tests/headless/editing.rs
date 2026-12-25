@@ -208,8 +208,9 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
         ui.expect_text("doc.source", "x").unwrap();
         ui.press("escape").unwrap();
         ui.expect_absent("dialog.discard.cancel").unwrap();
+        // This document cannot save itself, so Enter keeps it.
         ui.press("ctrl-w").unwrap();
-        ui.expect_present("dialog.discard.cancel").unwrap();
+        ui.expect_focused("dialog.discard.cancel").unwrap();
         ui.press("enter").unwrap();
         ui.expect_absent("dialog.discard.cancel").unwrap();
         ui.expect_text("doc.source", "x").unwrap();
@@ -495,6 +496,24 @@ fn save_all_operates_background_source_tabs_without_switching_them(cx: &mut Test
     ui.click("menu.file.save-all").unwrap();
     ui.expect_text("doc.save-state", "Saved").unwrap();
     assert_ne!(fs::read_to_string(&second).unwrap(), "second edited");
+
+    // Enter saves a tab that is closed with unsaved edits, unless another
+    // button has the keyboard.
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("at last").unwrap();
+    ui.press("ctrl-w").unwrap();
+    ui.expect_focused("dialog.discard.save").unwrap();
+    ui.press("tab").unwrap();
+    ui.expect_focused("dialog.discard.cancel").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_absent("dialog.discard.save").unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+    ui.press("ctrl-w").unwrap();
+    ui.expect_focused("dialog.discard.save").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_absent(&second_tab).unwrap();
+    assert_eq!(fs::read_to_string(&second).unwrap(), "at last");
 }
 
 #[gpui::test]

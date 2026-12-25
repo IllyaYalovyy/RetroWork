@@ -4,13 +4,18 @@
 
 use super::*;
 use futures::FutureExt as _;
-use gpui::component::{WindowExt as _, button::Button, dialog::DialogFooter};
+use gpui::component::{
+    Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogFooter,
+};
 use retrowork_platform::{RecoveryOffer, RefusedDraft};
 use std::path::{Path, PathBuf};
 
 impl Workbench {
-    /// Lists the documents with recovered changes. Enter and Escape both
-    /// restore, which keeps the work; only the Discard button deletes it.
+    /// Lists the documents with recovered changes. Escape restores, and so
+    /// does Enter at first, which keeps the work; only the Discard button
+    /// deletes it.
     pub(super) fn offer_recovery(
         &mut self,
         offer: RecoveryOffer,
@@ -27,14 +32,18 @@ impl Workbench {
             .record("dialog.opened", "recovery");
         // The offer can open before automation starts, so the builder, which
         // runs for every frame, reads the flag.
+        let buttons = [(false, "Discard"), (true, "Restore")]
+            .map(|(restore, label)| (restore, label, cx.focus_handle()));
+        let first = buttons[1].2.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
             let automation = owner
                 .upgrade()
                 .is_some_and(|this| this.read(cx).automation_enabled);
             let cancel = owner.clone();
             let enter = owner.clone();
-            let footer = DialogFooter::new().children(
-                [(false, "Discard"), (true, "Restore")].map(|(restore, label)| {
+            let discard = buttons[0].2.clone();
+            let footer =
+                DialogFooter::new().children(buttons.clone().map(|(restore, label, focus)| {
                     let owner = owner.clone();
                     let id = if restore {
                         "dialog.recovery.restore"
@@ -43,15 +52,21 @@ impl Workbench {
                     };
                     div()
                         .relative()
-                        .child(Button::new(id).label(label).on_click(move |_, window, cx| {
-                            window.close_dialog(cx);
-                            let _ = owner.update(cx, |this, cx| {
-                                this.finish_recovery(restore, window, cx)
-                            });
-                        }))
+                        .child(
+                            Button::new(id)
+                                .label(label)
+                                .small()
+                                .track_focus(&focus)
+                                .when(restore, |button| button.primary())
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.finish_recovery(restore, window, cx)
+                                    });
+                                }),
+                        )
                         .child(Probe::new(id, Role::Button, label).element(&frame))
-                }),
-            );
+                }));
             let documents = offer.documents.iter().enumerate().map(|(index, resource)| {
                 div().relative().child(resource.clone()).child(
                     Probe::new(
@@ -63,6 +78,7 @@ impl Workbench {
                 )
             });
             dialog
+                .text_size(px(FONT_SIZE))
                 .title("Restore unsaved changes?")
                 .child("RetroWork stopped before these documents were saved:")
                 .children(documents)
@@ -80,10 +96,12 @@ impl Workbench {
                     true
                 })
                 .on_ok(move |_, window, cx| {
-                    let _ = enter.update(cx, |this, cx| this.finish_recovery(true, window, cx));
+                    let restore = !discard.is_focused(window);
+                    let _ = enter.update(cx, |this, cx| this.finish_recovery(restore, window, cx));
                     true
                 })
         });
+        first.focus(window, cx);
     }
 
     /// Lets the library finish dismissal before another dialog can open.
@@ -142,6 +160,7 @@ impl Workbench {
                 let what = format!("{}: {}", draft.resource, draft.reason);
                 let button = Button::new(gpui::SharedString::from(id.clone()))
                     .label("Save a copy to a new file…")
+                    .small()
                     .on_click(move |_, window, cx| {
                         let draft = draft.clone();
                         let _ =
@@ -163,13 +182,14 @@ impl Workbench {
                     ))
             });
             dialog
+                .text_size(px(FONT_SIZE))
                 .title("Save recovered changes")
                 .child("These recovered changes could not be restored. They are kept until you save them to a new file.")
                 .children(rows)
                 .close_button(false)
                 .overlay_closable(false)
                 .footer(DialogFooter::new().child(div().relative().child(
-                    Button::new("dialog.recovery.drafts.close").label("Close").on_click(
+                    Button::new("dialog.recovery.drafts.close").label("Close").small().on_click(
                         move |_, window, cx| {
                             let _ = close.update(cx, |this, cx| this.finish_drafts(window, cx));
                         },

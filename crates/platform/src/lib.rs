@@ -122,9 +122,9 @@ pub use settings::{
     Setting, SettingDefinition, SettingEntry, SettingProblem, SettingSource, Settings,
 };
 pub use shell::{
-    Confirmation, DesktopRequest, Document, DocumentId, FocusTarget, FolderRequest, NameRequest,
-    NewPathRequest, OutputLog, PathRequest, Question, ResourceChange, SavePathRequest, Shell,
-    Trace, TraceEvent,
+    Answer, Confirmation, DesktopRequest, Document, DocumentId, FocusTarget, FolderRequest,
+    NameRequest, NewPathRequest, OutputLog, PathRequest, Question, ResourceChange, SavePathRequest,
+    Shell, Trace, TraceEvent,
 };
 pub use state::{LoadOutcome, PersistedState, StateStore};
 

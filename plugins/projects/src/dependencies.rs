@@ -88,6 +88,7 @@ impl ProjectWorkspace {
                 title: definition.title.into(),
                 detail,
                 agree: "Run",
+                enter: retrowork_platform::Answer::Agree,
             },
             move |cx| {
                 let projects = cx

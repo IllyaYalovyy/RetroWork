@@ -1078,6 +1078,20 @@ impl Platform {
             return;
         }
         self.shell.answer_confirmation(confirmation, agreed);
+        self.act_on_answer();
+    }
+
+    /// Answers the question about a document with unsaved edits by saving it.
+    /// It closes once that is done, and stays open if the save fails.
+    pub fn save_and_close(&mut self, confirmation: &crate::Confirmation) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.save_and_close(confirmation);
+        self.act_on_answer();
+    }
+
+    fn act_on_answer(&mut self) {
         if let Err(error) = self.drain_requests() {
             self.report_failure("Document action failed", &error);
         }
@@ -1236,6 +1250,7 @@ impl Platform {
     /// document observers, then saves state and recovery text that changed.
     fn save_if_changed(&mut self) {
         self.close_failed_restores();
+        self.shell.finish_closing();
         self.shell.keep_edited_preview();
         if !self.shutting_down.get() {
             for (owner, observer) in &self.contributions.document_observers {

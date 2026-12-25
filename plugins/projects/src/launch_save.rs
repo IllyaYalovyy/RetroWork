@@ -260,7 +260,8 @@ impl ProjectWorkspace {
         );
     }
 
-    /// Obtains consent for manifests first, then for sources in the refreshed workspace.
+    /// Saves the manifests first, then the sources of the refreshed workspace. If
+    /// the user wants that, it asks before each of the two.
     fn select_files(
         &self,
         mut pending: PendingLaunch,
@@ -322,6 +323,9 @@ impl ProjectWorkspace {
         {
             selected.retain(|_, source| source.display == root);
         }
+        if !self.ask_before_saving.get() {
+            return self.save_selected(pending, selected, cx);
+        }
         let files = selected
             .values()
             .map(|source| {
@@ -354,6 +358,7 @@ impl ProjectWorkspace {
                 pending.requested.project.name
             ),
             agree: "Save and Continue",
+            enter: retrowork_platform::Answer::Agree,
         };
         let title = question.title.clone();
         cx.confirm_action(question, move |cx| {
@@ -362,29 +367,35 @@ impl ProjectWorkspace {
                 .get::<ProjectWorkspace>()
                 .ok_or_else(|| CommandError::failed("Projects is unavailable"))?;
             let verification = pending.verification();
-            (|| {
-                workspace
-                    .available_on(&pending.action, &pending.launch.scope)
-                    .map_err(CommandError::failed)?;
-                let mut pending = pending;
-                for (id, mut source) in selected {
-                    let tab = cx.shell.document(id);
-                    let status = source.check(cx.shell, tab)?;
-                    if status.saving {
-                        source.waited = true;
-                        pending.waiting.insert(save_path(cx.shell, id, &source), id);
-                    } else if status.dirty {
-                        pending.queued.push_back(id);
-                    }
-                    pending.sources.insert(id, source);
-                }
-                workspace.advance_launch(pending, cx)
-            })()
-            .inspect_err(|error| workspace.launch_failed(verification, error))
+            (workspace.save_selected(pending, selected, cx))
+                .inspect_err(|error| workspace.launch_failed(verification, error))
         })
         .map_err(CommandError::failed)?;
         cx.shell.set_status(title);
         Ok(())
+    }
+
+    /// Goes on with the launch once `selected` are on disk.
+    fn save_selected(
+        &self,
+        mut pending: PendingLaunch,
+        selected: BTreeMap<DocumentId, SourceRevision>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.available_on(&pending.action, &pending.launch.scope)
+            .map_err(CommandError::failed)?;
+        for (id, mut source) in selected {
+            let tab = cx.shell.document(id);
+            let status = source.check(cx.shell, tab)?;
+            if status.saving {
+                source.waited = true;
+                pending.waiting.insert(save_path(cx.shell, id, &source), id);
+            } else if status.dirty {
+                pending.queued.push_back(id);
+            }
+            pending.sources.insert(id, source);
+        }
+        self.advance_launch(pending, cx)
     }
 
     fn owns_path(&self, project: &Project, path: &Path) -> bool {

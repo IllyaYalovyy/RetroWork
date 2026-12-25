@@ -2,12 +2,12 @@
 //! instead of a dock.
 
 use super::*;
-use gpui::component::{WindowExt as _, button::Button, dialog::DialogFooter};
+use gpui::component::{Sizable as _, WindowExt as _, button::Button, dialog::DialogFooter};
 
 impl Workbench {
     /// Opens the dialog of `view`, which draws the view's current content on
-    /// every frame. Escape and the Close button close it; Enter does not, so
-    /// it can submit the view's input field.
+    /// every frame. Escape and the Close button close it; Enter only does on
+    /// that button, so it can submit the view's input field.
     pub(super) fn show_dialog_view(
         &mut self,
         view: ViewId,
@@ -24,6 +24,7 @@ impl Workbench {
             .record("dialog.opened", view.as_str());
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
+        let close_button = cx.focus_handle();
         window.open_dialog(cx, move |dialog, window, cx| {
             let prefix = format!("view.{view}");
             let content = owner.update(cx, |this, cx| {
@@ -44,20 +45,24 @@ impl Workbench {
                 .upgrade()
                 .is_some_and(|this| this.read(cx).automation_enabled);
             let close_id = format!("dialog.{view}.close");
-            let close = owner.clone();
-            let cancel = owner.clone();
+            let [close, cancel, enter] = [(); 3].map(|()| owner.clone());
+            let button = Button::new(eid(close_id.clone()))
+                .label("Close")
+                .small()
+                .track_focus(&close_button)
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let _ = close.update(cx, |this, cx| this.close_dialog_view(window, cx));
+                });
             let footer = DialogFooter::new().child(
                 div()
                     .relative()
-                    .child(Button::new(eid(close_id.clone())).label("Close").on_click(
-                        move |_, window, cx| {
-                            window.close_dialog(cx);
-                            let _ = close.update(cx, |this, cx| this.close_dialog_view(window, cx));
-                        },
-                    ))
+                    .child(button)
                     .child(Probe::new(close_id, Role::Button, "Close").element(&frame)),
             );
+            let close_button = close_button.clone();
             dialog
+                .text_size(px(FONT_SIZE))
                 .title(title.clone())
                 .w(px(if compact { 620. } else { 760. }))
                 .margin_top(px(16.))
@@ -74,7 +79,13 @@ impl Workbench {
                 .when(automation, |dialog| {
                     dialog.child(crate::semantics::frame_marker(&frame))
                 })
-                .on_ok(|_, _, _| false)
+                .on_ok(move |_, window, cx| {
+                    let closes = close_button.is_focused(window);
+                    if closes {
+                        let _ = enter.update(cx, |this, cx| this.close_dialog_view(window, cx));
+                    }
+                    closes
+                })
                 .on_cancel(move |_, window, cx| {
                     let _ = cancel.update(cx, |this, cx| this.close_dialog_view(window, cx));
                     true

@@ -154,6 +154,7 @@ impl ProjectWorkspace {
             title: format!("Delete {name}?"),
             detail: format!("This moves {what} to the trash.\n{}", path.display()),
             agree: "Move to Trash",
+            enter: retrowork_platform::Answer::Agree,
         };
         cx.confirm_action(question, move |cx| {
             let inbox = cx.services.inbox();

@@ -925,9 +925,11 @@ projects without switching tabs. Files already saving finish their current
 snapshot; edits made during that save need a later save. Failures retain edits
 and identify the affected path in Output. Saves are independent, so a failure
 does not stop other documents from saving.
-Tabs with unsaved changes show `*`. Close and normal exit ask before discarding
-unsaved work. Cancel, Escape and Enter keep the edits; choose Discard explicitly
-to close without saving. Saves in progress must finish first. Read-only files remain viewable.
+Tabs with unsaved changes show `*`. Closing one, or the application, offers to
+save it: Enter saves, Escape goes back to the text, and **Don't Save** gives the
+changes up. Saves in progress must finish first. Read-only files remain viewable.
+Build, Run, Test and Debug save the files of the project that you changed. To
+be asked first, set `ask-before-saving = true` inside `[projects]`.
 Saves preserve supported Unix ownership and permissions, plus ACLs and
 extended attributes on Linux, and reject detected disk conflicts. A metadata
 update the filesystem explicitly reports as unsupported is skipped. Other

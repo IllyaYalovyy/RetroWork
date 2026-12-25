@@ -1496,7 +1496,8 @@ fn unchanged_state_is_retried_after_storage_recovers() {
     );
     assert!(!path.exists());
     fs::remove_file(&parent).unwrap();
-    fs::create_dir(&parent).unwrap();
+    // A retry of its own may have come first.
+    fs::create_dir_all(&parent).unwrap();
     open(&mut platform, "a").unwrap();
     platform
         .persistence()
@@ -1982,6 +1983,7 @@ fn confirmed_action_and_its_completion_retain_the_command_owner() {
                         title: "Continue?".into(),
                         detail: "Run the confirmed command".into(),
                         agree: "Continue",
+                        enter: retrowork_platform::Answer::Agree,
                     },
                     |cx| {
                         assert_eq!(cx.services.get::<u32>().as_deref(), Some(&42));

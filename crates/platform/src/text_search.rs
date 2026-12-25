@@ -213,10 +213,11 @@ fn reason(error: &regex::Error) -> String {
     last.strip_prefix("error: ").unwrap_or(last).to_owned()
 }
 
-/// Reads `line` or `line:column`, both counted from one, and checks them
-/// against a document of `lines` lines. `line_chars(n)` is the number of
-/// characters of the zero-based line `n`, without its line ending. A missing
-/// column is the start of the line. The error says what to correct.
+/// Reads `line` or `line:column`, both counted from one, for a document of
+/// `lines` lines. `line_chars(n)` is the number of characters of the zero-based
+/// line `n`, without its line ending. A missing column is the start of the
+/// line. A place behind the end of the line or the document is the end of it.
+/// The error says what to type.
 pub fn locate(
     input: &str,
     lines: usize,
@@ -226,19 +227,8 @@ pub fn locate(
         Some((line, column)) => (number(line)?, Some(number(column)?)),
         None => (number(input)?, None),
     };
-    if line > lines {
-        return Err(format!(
-            "Line {line} is outside the document, which has {lines} {}",
-            if lines == 1 { "line" } else { "lines" }
-        ));
-    }
-    let last = line_chars(line - 1) + 1;
-    let column = column.unwrap_or(1);
-    if column > last {
-        return Err(format!(
-            "Column {column} is outside line {line}, which has columns 1 to {last}"
-        ));
-    }
+    let line = line.min(lines.max(1));
+    let column = column.map_or(1, |column| column.min(line_chars(line - 1) + 1));
     Ok(TextPoint::new(line, column))
 }
 
@@ -502,21 +492,12 @@ mod tests {
     }
 
     #[test]
-    fn locate_rejects_places_outside_the_document() {
+    fn locate_ends_at_the_end_of_the_line_and_the_document() {
         let at = |input| locate(input, 3, lengths(&[4, 0, 2]));
-        assert_eq!(
-            at("4").unwrap_err(),
-            "Line 4 is outside the document, which has 3 lines"
-        );
-        assert_eq!(
-            locate("2", 1, lengths(&[0])).unwrap_err(),
-            "Line 2 is outside the document, which has 1 line"
-        );
-        assert_eq!(
-            at("1:6").unwrap_err(),
-            "Column 6 is outside line 1, which has columns 1 to 5"
-        );
-        assert!(at("2:2").is_err());
+        assert_eq!(at("4"), Ok(TextPoint::new(3, 1)));
+        assert_eq!(at("99:99"), Ok(TextPoint::new(3, 3)));
+        assert_eq!(at("1:6"), Ok(TextPoint::new(1, 5)));
+        assert_eq!(at("2:2"), Ok(TextPoint::new(2, 1)));
     }
 
     #[test]

@@ -453,6 +453,7 @@ impl Git {
                 title: "Discard Changes".into(),
                 detail,
                 agree: "Discard",
+                enter: retrowork_platform::Answer::Cancel,
             },
             move |cx| {
                 let git = cx

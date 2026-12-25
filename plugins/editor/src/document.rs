@@ -430,6 +430,7 @@ fn replace_question(path: &Path) -> Question {
             path.display()
         ),
         agree: "Replace",
+        enter: retrowork_platform::Answer::Cancel,
     }
 }
 

@@ -85,11 +85,6 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
             ui.click("menu.run.debug")?;
             "menu.run.debug"
         };
-        if surface == "menu" {
-            ui.expect_present(SAVE_LAUNCH_CONFIRM)?;
-            ui.expect_no_trace(started, "debug.starting")?;
-            ui.click(SAVE_LAUNCH_CONFIRM)?;
-        }
         ui.allowing(DEBUG_PATIENCE, |ui| {
             ui.expect_trace(
                 started,
