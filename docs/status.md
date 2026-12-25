@@ -134,8 +134,8 @@ to closed files, but the marks of such a file are right when it is opened.
   documentation and usual values, and those that open files use although the
   struct does not define them. The same key adds one after the other. The pane
   is on screen only when the user opened it and never takes the keyboard. It
-  knows Rust only, and has nothing to say inside macro calls. If the user chose
-  Claude, it also proposes fields and values. See
+  knows Rust only, and has nothing to say in the rules of a macro. If the user
+  chose Claude, it also proposes fields and values. See
   [Suggestions while writing](architecture.md#suggestions-while-writing).
 - Write Tests (Ctrl+Alt+W) has Claude write tests for the function at the caret.
   They run before they are listed, on Linux only, where they cannot change the

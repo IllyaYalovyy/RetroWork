@@ -1358,8 +1358,10 @@ tools for reading and searching, limited to that folder, and no others.
 
 `plugins/suggestions` follows the caret while its pane is on screen. When the
 caret rests, it parses the file and looks for the innermost struct around the
-caret, a definition or a value. For a value it asks the language server at the
-place right behind the opening brace: the completions there are the missing
+caret, a definition or a value. A syntax tree has only words for what a macro
+gets, so the name of a macro around the caret is blank when the file is parsed:
+`vec![Crate { … }]` is an array then. For a value it asks the language server at
+the place right behind the opening brace: the completions there are the missing
 fields, the documentation comes from resolving them, and the edit of the action
 "Fill struct fields" tells what each can get. The server is asked again only when
 a field was taken out, because one that was added is just left out of the list.

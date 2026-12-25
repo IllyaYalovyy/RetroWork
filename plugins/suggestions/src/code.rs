@@ -205,12 +205,8 @@ impl Struct {
     /// The innermost struct with the byte `offset` of `text` between its
     /// braces. Code in a block between them is about something else.
     pub(crate) fn at(text: &str, offset: usize) -> Option<Self> {
-        let at: TextSize = u32::try_from(offset)
-            .ok()
-            .filter(|_| offset <= text.len())?
-            .into();
-        let source = SourceFile::parse(text, Edition::CURRENT).tree();
-        source.syntax().token_at_offset(at).find_map(|token| {
+        let (source, at) = syntax_around(text, offset)?;
+        source.token_at_offset(at).find_map(|token| {
             (token.parent_ancestors())
                 .take_while(|node| !ast::BlockExpr::can_cast(node.kind()))
                 .find_map(|node| Self::listed_in(text, offset, node))
@@ -320,11 +316,33 @@ impl Struct {
     }
 }
 
+/// The syntax of `text`, and its byte `offset` in there. The macro calls around
+/// it are read as plain code: without its name, what a macro gets looks like a
+/// tuple, an array or a block. All else stays in its place.
+fn syntax_around(text: &str, offset: usize) -> Option<(SyntaxNode, TextSize)> {
+    let place = u32::try_from(offset).ok();
+    let at = TextSize::from(place.filter(|_| offset <= text.len())?);
+    let mut text = text.to_owned();
+    loop {
+        let source = SourceFile::parse(&text, Edition::CURRENT).tree();
+        let mut calls = (source.syntax().token_at_offset(at))
+            .filter_map(|token| token.parent_ancestors().find_map(ast::MacroCall::cast));
+        let name = calls.next().and_then(|call| {
+            let start = call.path()?.syntax().text_range().start();
+            Some(usize::from(start)..usize::from(call.excl_token()?.text_range().end()))
+        });
+        let Some(name) = name else {
+            return Some((source.syntax().clone(), at));
+        };
+        text.replace_range(name.clone(), &" ".repeat(name.len()));
+    }
+}
+
 /// The fields of the value that opens at `open` in `text`, each with the code
 /// of what it gets.
 pub(crate) fn values(text: &str, open: usize) -> Option<Vec<(String, String)>> {
-    let source = SourceFile::parse(text, Edition::CURRENT).tree();
-    let list = (source.syntax().descendants())
+    let (source, _) = syntax_around(text, open)?;
+    let list = (source.descendants())
         .filter_map(ast::RecordExprFieldList::cast)
         .find(|list| {
             let brace = list.l_curly_token();
@@ -446,6 +464,10 @@ mod tests {
                 "let a = Crate { one, size: |0| };",
             ),
             (
+                "assert_eq!(a, std::vec![Crate { one| }; 2]);",
+                "assert_eq!(a, std::vec![Crate { one, size: |0| }; 2]);",
+            ),
+            (
                 "let a = Crate { |..b };",
                 "let a = Crate { size: |0|, ..b };",
             ),
@@ -488,6 +510,7 @@ mod tests {
             "struct Crate(u8|);",
             "enum Kind { One { size|: u8 } }",
             "const A: Crate = Crate { size: { 1| } };",
+            "macro_rules! new { () => { Crate { size| } } }",
             "|",
         ] {
             let (text, at) = caret(text);
@@ -564,5 +587,7 @@ mod tests {
             [found("e", "e"), found("f", "Vec::new()")]
         );
         assert_eq!(values(text, open + 1), None);
+        let in_macro = text.replace("a(", "a![").replace(") }", "] }");
+        assert_eq!(values(&in_macro, open + 1).unwrap().len(), 2);
     }
 }
