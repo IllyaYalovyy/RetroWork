@@ -223,6 +223,12 @@ An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file
 first, exactly as it is. Discarding a new file deletes it and asks before.
 The arrow at the end of a row in Changes discards the file as a whole.
 
+When three or more changes make the same edit, such as a new name, the review
+shows the first one with their number beside it, for example **×12**. The
+others are in rows that tell what they do, and a click shows them. Staging the
+first one includes those that are still hidden. A new number, sign or
+indentation is never hidden, because its effect depends on the line.
+
 To review a whole branch, choose the main branch in the list of the toolbar.
 The review then has everything that changed since your branch left it: its
 commits, what is staged or saved, and what you just typed. It starts that way

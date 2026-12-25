@@ -695,7 +695,7 @@ impl Git {
                 Ok(())
             }
             ReviewEvent::Check { file, lines } => {
-                let (file, lines) = (listed(file)?, lines.as_ref());
+                let (file, lines) = (listed(file)?, lines.as_deref());
                 if review.stages() {
                     return self.stage(review, &file, lines, cx);
                 }
@@ -703,7 +703,7 @@ impl Git {
                 Ok(())
             }
             ReviewEvent::Uncheck { file, lines } => {
-                let (file, lines) = (listed(file)?, lines.as_ref());
+                let (file, lines) = (listed(file)?, lines.as_deref());
                 if review.stages() {
                     self.unstage(review, &file, lines, cx);
                 } else {
@@ -729,7 +729,7 @@ impl Git {
         &self,
         review: &Review,
         file: &ReviewFile,
-        lines: Option<&Range<usize>>,
+        lines: Option<&[Range<usize>]>,
         reviewed: bool,
         cx: &mut CommandContext<'_>,
     ) {
@@ -771,7 +771,7 @@ impl Git {
         &self,
         review: &Review,
         file: &ReviewFile,
-        lines: Option<&Range<usize>>,
+        lines: Option<&[Range<usize>]>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         if lines.is_some() && file.change == FileChange::Conflicted {
@@ -812,7 +812,7 @@ impl Git {
         &self,
         review: &Review,
         file: &ReviewFile,
-        lines: Option<&Range<usize>>,
+        lines: Option<&[Range<usize>]>,
         cx: &mut CommandContext<'_>,
     ) {
         let committed = review.committed(&file.id);
@@ -1231,9 +1231,9 @@ mod tests {
             fs::write(root.join("list.txt"), &new).unwrap();
         });
         let file = review.file("list.txt").id.clone();
-        let stage = |lines| ReviewEvent::Check {
+        let stage = |lines: Option<_>| ReviewEvent::Check {
             file: file.clone(),
-            lines,
+            lines: lines.map(|lines| vec![lines]),
         };
 
         // The unsaved edit is a second change. Staging it saves it first.
@@ -1248,7 +1248,7 @@ mod tests {
         assert_eq!(review.staged("list.txt"), only_second);
         review.wait_until_saved("list.txt", &edited);
 
-        // Both changes, one of them out again, and then the other.
+        // The other one goes in as well, and both come out at once.
         review.send(stage(Some(2..3)));
         await_git(&mut review.platform, |_| true);
         review.wait(|model| model.files[0].state == Staged::Yes);
@@ -1256,8 +1256,7 @@ mod tests {
             file: file.clone(),
             lines,
         };
-        review.send(unstage(Some(17..18)));
-        review.send(unstage(Some(2..3)));
+        review.send(unstage(Some(vec![2..3, 17..18])));
         assert_eq!(review.file("list.txt").state, Staged::No);
         review.settle();
         assert_eq!(review.staged("list.txt"), old);
@@ -1426,9 +1425,9 @@ mod tests {
 
         // What was typed just now is saved and marked with the rest.
         let list = review.file("list.txt").id.clone();
-        let check = |lines| ReviewEvent::Check {
+        let check = |lines: Option<_>| ReviewEvent::Check {
             file: list.clone(),
-            lines,
+            lines: lines.map(|lines| vec![lines]),
         };
         let session = review.enter("list.txt");
         let edited = new.replace("18\n", "eighteen\n");

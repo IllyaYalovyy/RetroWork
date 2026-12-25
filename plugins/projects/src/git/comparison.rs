@@ -311,7 +311,7 @@ impl Compared {
 
     /// The marks once the changes that touch `lines` are reviewed, or all of
     /// them without lines. Returns `None` when the lines have no change.
-    pub(super) fn check(&self, lines: Option<&Range<usize>>) -> Option<Mark> {
+    pub(super) fn check(&self, lines: Option<&[Range<usize>]>) -> Option<Mark> {
         if self.file.problem.is_some() {
             return Some(Mark {
                 old: self.base.clone(),
@@ -331,7 +331,7 @@ impl Compared {
 
     /// The marks without those of the changes that touch `lines` of the older
     /// text, or without all of them. Returns `None` when none is left.
-    pub(super) fn uncheck(&self, lines: Option<&Range<usize>>) -> Option<Mark> {
+    pub(super) fn uncheck(&self, lines: Option<&[Range<usize>]>) -> Option<Mark> {
         let mark = self.mark();
         let (Some(lines), Some(base), (Some(kept), _)) =
             (lines, &self.base, mark.apply(&self.base, &self.working))
@@ -689,7 +689,8 @@ mod tests {
         fn mark(&mut self, path: &str, lines: Option<Range<usize>>) {
             let mut comparison = self.compare();
             let id = navigation::file_id(Path::new(path));
-            let mark = comparison.file(&id).unwrap().check(lines.as_ref());
+            let lines = lines.as_ref().map(std::slice::from_ref);
+            let mark = comparison.file(&id).unwrap().check(lines);
             assert!(mark.is_some(), "nothing to mark in {path}");
             self.marks.set(&comparison.branch, &id, mark);
         }
@@ -792,7 +793,8 @@ mod tests {
         let mut comparison = fixture.compare();
         let id = navigation::file_id(Path::new("list.txt"));
         let compared = comparison.file(&id).unwrap();
-        let taken = compared.uncheck(Some(&(3..4)));
+        let third = 3..4;
+        let taken = compared.uncheck(Some(std::slice::from_ref(&third)));
         assert_eq!(compared.uncheck(None), None);
         fixture.marks.set(&comparison.branch, &id, taken);
         let (kept, _) = fixture.left("list.txt").unwrap();

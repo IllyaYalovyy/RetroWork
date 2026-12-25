@@ -5,8 +5,8 @@
 use std::ops::Range;
 
 use retrowork_platform::changes::{
-    Block, ChangeLayout, HiddenSet, SideLayout, Sides, Staged, editor_lines, line_changes, staged,
-    take_changes, undo_changes, word_changes,
+    Block, ChangeLayout, Edit, HiddenSet, SideLayout, Sides, Staged, editor_lines, edits,
+    line_changes, staged, take_changes, undo_changes, word_changes,
 };
 
 /// A small generator that gives the same numbers in every run.
@@ -95,8 +95,38 @@ fn draw(lines: usize, side: &SideLayout) -> Vec<Option<usize>> {
 
 /// Lays two texts out and checks every row on both sides.
 fn check(old: &str, new: &str, sides: Sides, hidden: &mut HiddenSet) -> ChangeLayout {
+    check_folded(old, new, |_| false, sides, hidden)
+}
+
+/// The same when the changes that `folds` accepts can be hidden.
+fn check_folded(
+    old: &str,
+    new: &str,
+    folds: impl Fn(usize) -> bool,
+    sides: Sides,
+    hidden: &mut HiddenSet,
+) -> ChangeLayout {
     let counts = (editor_lines(old), editor_lines(new));
-    let layout = ChangeLayout::new(line_changes(old, new), counts, hidden, sides);
+    let layout = ChangeLayout::new(line_changes(old, new), &folds, counts, hidden, sides);
+    let mut seen = Vec::new();
+    for placed in &layout.blocks {
+        match &placed.block {
+            Block::Same { .. } => {}
+            Block::Change(index) => seen.push(*index),
+            Block::Hidden { old, new, changes } => {
+                let hidden = &layout.changes[changes.clone()];
+                assert!(changes.clone().all(&folds));
+                assert!(hidden.iter().all(|change| {
+                    old.start <= change.old.start
+                        && change.old.end <= old.end
+                        && new.start <= change.new.start
+                        && change.new.end <= new.end
+                }));
+                seen.extend(changes.clone());
+            }
+        }
+    }
+    assert!(seen.into_iter().eq(0..layout.changes.len()), "{layout:#?}");
     let (old_lines, new_lines): (Vec<&str>, Vec<&str>) =
         (old.split('\n').collect(), new.split('\n').collect());
     let left = draw(counts.0, &layout.old_side());
@@ -137,6 +167,16 @@ fn check(old: &str, new: &str, sides: Sides, hidden: &mut HiddenSet) -> ChangeLa
         let (row, hidden) = layout.row_of_new(line);
         assert_eq!(right[row], (!hidden).then_some(line));
     }
+    // What is shown of the new text is shown of the old one too.
+    for line in 0..counts.1 {
+        if layout.row_of_new(line).1 {
+            let mut hidden = hidden.clone();
+            hidden.show(layout.old_lines(&(line..line + 1)));
+            let shown =
+                ChangeLayout::new(line_changes(old, new), &folds, counts, &mut hidden, sides);
+            assert!(!shown.row_of_new(line).1, "{line} {layout:#?} {shown:#?}");
+        }
+    }
     for line in (0..counts.0).filter(|_| split) {
         let (row, hidden) = layout.row_of_old(line);
         assert_eq!(left[row], (!hidden).then_some(line));
@@ -160,8 +200,24 @@ fn both_sides_draw_the_same_rows() {
             let from = numbers.below(41);
             hidden.show(from..from + numbers.below(6));
             check(&old, &new, sides, &mut hidden);
+
+            // The same with changes that are hidden too.
+            let folded: Vec<bool> = (0..41).map(|_| numbers.below(3) > 0).collect();
+            let folds = |index: usize| folded[index];
+            let mut hidden = HiddenSet::default();
+            let first = check_folded(&old, &new, folds, sides, &mut hidden);
+            assert!(first.rows() <= open.rows());
+            let again = check_folded(&old, &new, folds, sides, &mut hidden);
+            assert_eq!(again, first);
+            hidden.show(from..from + numbers.below(6));
+            check_folded(&old, &new, folds, sides, &mut hidden);
         }
     }
+}
+
+/// `old` with what `new` changes at `lines`.
+fn take(old: &str, new: &str, lines: Range<usize>) -> Option<String> {
+    take_changes(old, new, &[lines])
 }
 
 /// Changes can be taken into a text or undone one by one, in any order, and a
@@ -173,7 +229,7 @@ fn changes_move_between_texts() {
         let (old, new) = numbers.texts(24);
         let all = 0..editor_lines(&new) + 1;
         assert_eq!(
-            take_changes(&old, &new, &all).unwrap_or(old.clone()),
+            take(&old, &new, all).unwrap_or(old.clone()),
             if line_changes(&old, &new).is_empty() {
                 old.clone()
             } else {
@@ -187,7 +243,7 @@ fn changes_move_between_texts() {
                 break;
             };
             let lines = &changes[numbers.below(last + 1)].new;
-            text = take_changes(&text, &new, lines).unwrap();
+            text = take(&text, &new, lines.clone()).unwrap();
         }
         assert_eq!(text, new);
         for _ in 0..60 {
@@ -206,7 +262,7 @@ fn changes_move_between_texts() {
         let from = numbers.below(24);
         let lines = from..from + numbers.below(5);
         let known: Vec<&str> = old.split('\n').chain(new.split('\n')).collect();
-        if let Some(text) = take_changes(&old, &new, &lines) {
+        if let Some(text) = take(&old, &new, lines.clone()) {
             assert!(text.lines().all(|line| known.contains(&line)), "{text:?}");
         }
         for change in line_changes(&old, &new) {
@@ -237,15 +293,59 @@ fn changed_words_are_found_within_a_change() {
     );
 }
 
+/// The edits of a text in which each first line became the second one.
+fn edits_of(lines: &[(&str, &str)]) -> Vec<Option<Edit>> {
+    let text = |side: fn(&(&str, &str)) -> String| -> String {
+        let lines = lines.iter().enumerate();
+        (lines.map(|(index, line)| format!("same {index}\n{}\n", side(line)))).collect()
+    };
+    let (old, new) = (text(|line| line.0.into()), text(|line| line.1.into()));
+    let changes = line_changes(&old, &new);
+    assert_eq!(changes.len(), lines.len());
+    edits(&old, &new, &changes)
+}
+
+#[test]
+fn the_same_edit_is_recognized_on_different_lines() {
+    let edits = edits_of(&[
+        ("let a = first(1);", "let a = next(1);"),
+        ("b.first().await", "b.next().await"),
+        ("first(first(c))", "next(next(c))"),
+        ("first(first(c))", "next(first(c))"),
+        ("d.first", "d.next(4)"),
+        ("e.first()", "    e.next()"),
+    ]);
+    let name = edits[0].as_ref().unwrap();
+    let replaced: Vec<_> = name.replacements().collect();
+    assert_eq!(replaced, [("first".to_owned(), "next".to_owned())]);
+    let same: Vec<_> = edits
+        .iter()
+        .map(|edit| edit.as_ref() == Some(name))
+        .collect();
+    assert_eq!(same, [true, true, true, true, false, false]);
+}
+
+#[test]
+fn an_edit_that_depends_on_its_line_stands_alone() {
+    let edits = edits_of(&[
+        ("a = true", "a = false"),
+        ("wait(100)", "wait(2.5)"),
+        ("a < b", "a <= b"),
+        ("    a", "  a"),
+        ("one two three four", "1 zwei drei vier"),
+    ]);
+    assert!(edits.iter().all(Option::is_none), "{edits:?}");
+}
+
 #[test]
 fn a_part_of_a_change_has_the_lines_level_with_it() {
     let old = "a\nb\nc\nd\n";
     let new = "a\nB\nC\nX\nd\n";
     let change = &line_changes(old, new)[0];
     assert_eq!((change.old.clone(), change.new.clone()), (1..3, 1..4));
-    assert_eq!(take_changes(old, new, &(1..2)).unwrap(), "a\nB\nc\nd\n");
-    assert_eq!(take_changes(old, new, &(3..4)).unwrap(), "a\nb\nc\nX\nd\n");
-    assert_eq!(take_changes(old, new, &(0..1)), None);
+    assert_eq!(take(old, new, 1..2).unwrap(), "a\nB\nc\nd\n");
+    assert_eq!(take(old, new, 3..4).unwrap(), "a\nb\nc\nX\nd\n");
+    assert_eq!(take(old, new, 0..1), None);
     let (range, restored) = undo_changes(old, new, &[change.part(&(2..3))]).unwrap();
     assert_eq!((&new[range], restored.as_str()), ("C\n", "c\n"));
 }

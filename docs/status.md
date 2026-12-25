@@ -89,12 +89,14 @@ closed may require a new measurement.
   The changes follow each edit at once. The sides stay level, with room left
   beside added and removed lines, and one column shows both on request. The
   changed words of a line are marked, unchanged lines are folded away and open
-  on request, and the marks beside the scrollbar show where changes are.
-- Each change has a check box that stages or unstages it and a button that
-  undoes it. Keys do the same for the change at the caret or the selected
-  lines. A file's header stages, opens, discards or collapses it. The review
-  compares with the last commit, the index or any older commit, and comes back
-  after a restart.
+  on request, and the marks beside the scrollbar show where changes are. An
+  edit that three or more changes repeat, such as a new name, is shown once
+  with their number. The rows for the others tell what they do.
+- Each change has a check box that stages or unstages it, together with its
+  hidden repetitions, and a button that undoes it. Keys do the same for the
+  change at the caret or the selected lines. A file's header stages, opens,
+  discards or collapses it. The review compares with the last commit, the index
+  or any older commit, and comes back after a restart.
 - A comparison with a branch shows everything since the two parted: commits,
   staged, saved and unsaved changes, all still editable. The check marks say
   what the user reviewed. They are kept for each branch by the text that was

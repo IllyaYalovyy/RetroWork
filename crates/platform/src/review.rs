@@ -148,7 +148,7 @@ pub enum ReviewEvent {
         /// The file.
         file: String,
         /// Zero-based lines of the working text.
-        lines: Option<Range<usize>>,
+        lines: Option<Vec<Range<usize>>>,
     },
     /// Take the check from changes: those that touch `lines` of the base, or
     /// the whole file without them.
@@ -156,7 +156,7 @@ pub enum ReviewEvent {
         /// The file.
         file: String,
         /// Zero-based lines of the base.
-        lines: Option<Range<usize>>,
+        lines: Option<Vec<Range<usize>>>,
     },
     /// Undo every change of the file. Asks first when that loses work.
     Discard(String),

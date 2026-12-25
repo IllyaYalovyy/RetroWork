@@ -184,6 +184,11 @@ mod tests {
             .collect()
     }
 
+    /// `old` with what `new` changes at `lines`.
+    fn take(old: &str, new: &str, lines: Range<usize>) -> Option<String> {
+        take_changes(old, new, &[lines])
+    }
+
     /// What is left to review, each change as `old→new`.
     fn left(old: &str, new: &str, base: &str, working: &str) -> Vec<String> {
         let kept = Reviewed { old, new }.apply(base, working);
@@ -266,7 +271,7 @@ mod tests {
             new: &working,
         };
         let kept = second.apply(&main, &working);
-        let open = take_changes(&kept, &main, &(6..7)).unwrap();
+        let open = take(&kept, &main, 6..7).unwrap();
         let old = second.take_from(&main);
         assert_eq!(left(&old, &open, &main, &working), ["g→G"]);
         assert_eq!(left(&old, &open, &pushed, &working), ["g→G"]);
@@ -328,7 +333,7 @@ mod tests {
             assert_eq!(all.apply(&base, &working), working, "round {round}");
 
             let line = numbers.below(working.lines().count() + 1);
-            let marked = take_changes(&base, &working, &(line..line + 4));
+            let marked = take(&base, &working, line..line + 4);
             let marked = marked.unwrap_or_else(|| base.clone());
             let some = Reviewed {
                 old: &base,

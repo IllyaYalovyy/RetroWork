@@ -11,12 +11,14 @@
 //! Lines are counted from zero, as an editor shows them: a text that ends with
 //! a line break has an empty last line.
 
+mod repeated;
 mod reviewed;
 
 use std::ops::Range;
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
 
+pub use repeated::{Edit, edits};
 pub use reviewed::Reviewed;
 
 /// Unchanged lines that stay visible on each side of a change.
@@ -207,14 +209,15 @@ pub enum Block {
         /// How many lines there are.
         lines: usize,
     },
-    /// Unchanged lines that are hidden. One row stands for them.
+    /// Lines that are hidden. One row stands for them.
     Hidden {
-        /// First hidden line in the old text.
-        old: usize,
-        /// First hidden line in the new text.
-        new: usize,
-        /// How many lines are hidden.
-        lines: usize,
+        /// The hidden lines of the old text.
+        old: Range<usize>,
+        /// The hidden lines of the new text.
+        new: Range<usize>,
+        /// The changes among them, by their positions. The lines are the same
+        /// in both texts apart from these.
+        changes: Range<usize>,
     },
     /// A change, by its position among the changes of the layout.
     Change(usize),
@@ -274,9 +277,9 @@ pub struct SideLayout {
     pub skipped: usize,
 }
 
-/// The unchanged lines that are hidden, as lines of the old text. Lines leave
-/// this set when something makes them visible and do not come back by
-/// themselves, so nothing disappears while the user works on the file.
+/// The lines that are hidden if nothing needs them, as lines of the old text.
+/// Lines leave this set when something makes them visible and do not come back
+/// by themselves, so nothing disappears while the user works on the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HiddenSet(Vec<Range<usize>>);
 
@@ -333,55 +336,84 @@ pub struct ChangeLayout {
 
 impl ChangeLayout {
     /// Places two texts of `old_lines` and `new_lines` lines that differ in
-    /// `changes`. `hidden` says which unchanged lines may be left out; the
-    /// lines that turn out to be visible are removed from it.
+    /// `changes`. `hidden` says which lines may be left out; the lines that
+    /// turn out to be visible are removed from it. Those near a change stay
+    /// visible, and so does a change unless `folds` accepts its position.
     pub fn new(
         changes: Vec<LineChange>,
+        folds: impl Fn(usize) -> bool,
         (old_lines, new_lines): (usize, usize),
         hidden: &mut HiddenSet,
         sides: Sides,
     ) -> Self {
         let mut layout = Self {
-            changes: Vec::new(),
+            changes,
             blocks: Vec::new(),
             sides,
             old_lines,
             new_lines,
         };
-        let mut still_hidden = Vec::new();
+        let count = layout.changes.len();
+        let mut folded: Vec<_> = (0..count).map(folds).collect();
+        let mut parts = layout.hidden_parts(&folded, hidden);
+        // A change that is not hidden as a whole needs lines around it, which
+        // can uncover the next one.
+        loop {
+            let mut uncovered = false;
+            for (index, folded) in folded.iter_mut().enumerate().filter(|(_, folded)| **folded) {
+                let old = &layout.changes[index].old;
+                let covered = (parts.iter()).any(|part| {
+                    part.start <= old.start.saturating_sub(1) && old.end < part.end.max(1)
+                });
+                if !covered {
+                    *folded = false;
+                    uncovered = true;
+                }
+            }
+            if !uncovered {
+                break;
+            }
+            parts = layout.hidden_parts(&folded, hidden);
+        }
+
         let (mut old, mut new) = (0, 0);
-        for (index, change) in changes.iter().enumerate() {
-            let same = change.old.start - old;
-            layout.place_same(old, new, same, (index > 0, true), hidden, &mut still_hidden);
-            let rows = match sides {
-                Sides::Split => change.old.len().max(change.new.len()),
-                Sides::Unified => change.old.len() + change.new.len(),
+        let mut next = 0;
+        for part in &parts {
+            while next < count && layout.changes[next].old.start < part.start {
+                layout.place_change(&mut old, &mut new, next);
+                next += 1;
+            }
+            layout.place_same(&mut old, &mut new, part.start);
+            let first = next;
+            while next < count && layout.changes[next].old.end < part.end {
+                next += 1;
+            }
+            let (from, to) = (new, layout.new_line(part.end, next));
+            let block = Block::Hidden {
+                old: part.clone(),
+                new: from..to,
+                changes: first..next,
             };
-            layout.place(rows, Block::Change(index));
-            (old, new) = (change.old.end, change.new.end);
+            layout.place(1, block);
+            (old, new) = (part.end, to);
+        }
+        for index in next..count {
+            layout.place_change(&mut old, &mut new, index);
         }
         // Only one of the texts has an empty last line when the other lacks
         // the final line break.
         let (old_rest, new_rest) = (old_lines - old, new_lines - new);
-        let same = old_rest.min(new_rest);
-        let before = !changes.is_empty();
-        layout.place_same(old, new, same, (before, false), hidden, &mut still_hidden);
+        let level = old + old_rest.min(new_rest);
+        layout.place_same(&mut old, &mut new, level);
         let uneven = match sides {
-            Sides::Split => old_rest.max(new_rest) - same,
-            Sides::Unified => new_rest - same,
+            Sides::Split => old_rest.max(new_rest) - old_rest.min(new_rest),
+            Sides::Unified => new_lines - new,
         };
         if uneven > 0 {
-            layout.place(
-                uneven,
-                Block::Same {
-                    old: old + same,
-                    new: new + same,
-                    lines: uneven,
-                },
-            );
+            let lines = uneven;
+            layout.place(uneven, Block::Same { old, new, lines });
         }
-        layout.changes = changes;
-        hidden.0 = still_hidden;
+        hidden.0 = parts;
         layout
     }
 
@@ -393,52 +425,77 @@ impl ChangeLayout {
         });
     }
 
-    /// Places a run of `lines` unchanged lines. Those near a change before or
-    /// after the run stay visible, as `near` tells.
-    fn place_same(
-        &mut self,
-        old: usize,
-        new: usize,
-        lines: usize,
-        near: (bool, bool),
-        hidden: &HiddenSet,
-        still_hidden: &mut Vec<Range<usize>>,
-    ) {
-        let context = |near: bool| if near { CONTEXT_LINES } else { 0 };
-        let far = old + context(near.0)..(old + lines).saturating_sub(context(near.1));
-        let mut at = old;
-        let shift = |line: usize| line - old + new;
-        let far = if far.start < far.end { far } else { old..old };
-        for part in hidden.within(far) {
-            if part.len() < MIN_HIDDEN_LINES {
-                continue;
-            }
-            if part.start > at {
-                let block = Block::Same {
-                    old: at,
-                    new: shift(at),
-                    lines: part.start - at,
-                };
-                self.place(part.start - at, block);
-            }
-            let block = Block::Hidden {
-                old: part.start,
-                new: shift(part.start),
-                lines: part.len(),
-            };
-            self.place(1, block);
-            at = part.end;
-            still_hidden.push(part);
+    /// Places the unchanged lines from `old` and `new` up to the line `end` of
+    /// the old text.
+    fn place_same(&mut self, old: &mut usize, new: &mut usize, end: usize) {
+        let lines = end - *old;
+        if lines > 0 {
+            let (first, level) = (*old, *new);
+            self.place(
+                lines,
+                Block::Same {
+                    old: first,
+                    new: level,
+                    lines,
+                },
+            );
+            (*old, *new) = (end, level + lines);
         }
-        let rest = old + lines - at;
-        if rest > 0 {
-            let block = Block::Same {
-                old: at,
-                new: shift(at),
-                lines: rest,
-            };
-            self.place(rest, block);
+    }
+
+    /// Places the change at `index` with the unchanged lines before it.
+    fn place_change(&mut self, old: &mut usize, new: &mut usize, index: usize) {
+        let change = self.changes[index].clone();
+        self.place_same(old, new, change.old.start);
+        let rows = match self.sides {
+            Sides::Split => change.old.len().max(change.new.len()),
+            Sides::Unified => change.old.len() + change.new.len(),
+        };
+        self.place(rows, Block::Change(index));
+        (*old, *new) = (change.old.end, change.new.end);
+    }
+
+    /// The line of the new text level with the unchanged `line` of the old
+    /// one, which has `before` changes above it.
+    fn new_line(&self, line: usize, before: usize) -> usize {
+        match before.checked_sub(1).map(|last| &self.changes[last]) {
+            Some(change) => change.new.end + line - change.old.end,
+            None => line,
         }
+    }
+
+    /// The runs of old lines that `hidden` has and that are not near a change,
+    /// except for the `folded` ones.
+    fn hidden_parts(&self, folded: &[bool], hidden: &HiddenSet) -> Vec<Range<usize>> {
+        let mut parts = Vec::new();
+        let mut from = 0;
+        let mut shown = (self.changes.iter().zip(folded))
+            .filter(|(_, folded)| !**folded)
+            .map(|(change, _)| &change.old);
+        loop {
+            let next = shown.next();
+            // What only one text has at its end is not hidden.
+            let end = next.map_or_else(
+                || self.level_end(),
+                |old| old.start.saturating_sub(CONTEXT_LINES),
+            );
+            parts.extend(
+                hidden
+                    .within(from..end)
+                    .filter(|part| part.len() >= MIN_HIDDEN_LINES),
+            );
+            match next {
+                Some(old) => from = old.end + CONTEXT_LINES,
+                None => return parts,
+            }
+        }
+    }
+
+    /// The end of the lines that both texts have after the last change, in the
+    /// old text.
+    fn level_end(&self) -> usize {
+        let (old, new) = (self.changes.last()).map_or((0, 0), |last| (last.old.end, last.new.end));
+        old + (self.old_lines - old).min(self.new_lines - new)
     }
 
     /// How many rows there are.
@@ -446,7 +503,7 @@ impl ChangeLayout {
         self.blocks.last().map_or(0, |last| last.row + last.rows)
     }
 
-    /// The rows of the change at `index`.
+    /// The rows of the change at `index`, unless it is hidden.
     pub fn change_rows(&self, index: usize) -> Option<Range<usize>> {
         (self.blocks.iter())
             .find(|placed| placed.block == Block::Change(index))
@@ -457,7 +514,8 @@ impl ChangeLayout {
     /// in a unified layout.
     pub fn old_side(&self) -> SideLayout {
         self.side(self.old_lines, |block| match *block {
-            Block::Same { old, lines, .. } | Block::Hidden { old, lines, .. } => old..old + lines,
+            Block::Same { old, lines, .. } => old..old + lines,
+            Block::Hidden { ref old, .. } => old.clone(),
             Block::Change(index) => self.changes[index].old.clone(),
         })
     }
@@ -465,7 +523,8 @@ impl ChangeLayout {
     /// What the editor of the new text has to do.
     pub fn new_side(&self) -> SideLayout {
         self.side(self.new_lines, |block| match *block {
-            Block::Same { new, lines, .. } | Block::Hidden { new, lines, .. } => new..new + lines,
+            Block::Same { new, lines, .. } => new..new + lines,
+            Block::Hidden { ref new, .. } => new.clone(),
             Block::Change(index) => self.changes[index].new.clone(),
         })
     }
@@ -532,7 +591,8 @@ impl ChangeLayout {
         // New lines come after the old ones of a unified change.
         let below = self.sides == Sides::Unified;
         self.row_of(line, below, |block| match *block {
-            Block::Same { new, lines, .. } | Block::Hidden { new, lines, .. } => new..new + lines,
+            Block::Same { new, lines, .. } => new..new + lines,
+            Block::Hidden { ref new, .. } => new.clone(),
             Block::Change(index) => self.changes[index].new.clone(),
         })
     }
@@ -540,7 +600,8 @@ impl ChangeLayout {
     /// The row that shows `line` of the old text, and whether it is hidden.
     pub fn row_of_old(&self, line: usize) -> (usize, bool) {
         self.row_of(line, false, |block| match *block {
-            Block::Same { old, lines, .. } | Block::Hidden { old, lines, .. } => old..old + lines,
+            Block::Same { old, lines, .. } => old..old + lines,
+            Block::Hidden { ref old, .. } => old.clone(),
             Block::Change(index) => self.changes[index].old.clone(),
         })
     }
@@ -576,16 +637,35 @@ impl ChangeLayout {
         shown
     }
 
+    /// The lines of the old text level with `lines` of the new one. A change
+    /// that they touch counts as a whole, together with the lines beside it.
+    pub fn old_lines(&self, lines: &Range<usize>) -> Range<usize> {
+        let level = |line: usize| {
+            let before = (self.changes).partition_point(|change| change.new.end <= line);
+            let old = match before.checked_sub(1).map(|last| &self.changes[last]) {
+                Some(change) => change.old.end + line - change.new.end,
+                None => line,
+            };
+            (self.changes.get(before)).map_or(old, |next| old.min(next.old.start))
+        };
+        let level = level(lines.start)..level(lines.end);
+        (self.changes.iter())
+            .filter(|change| change.touches(lines))
+            .fold(level, |level, LineChange { old, .. }| {
+                level.start.min(old.start.saturating_sub(1))..level.end.max(old.end + 1)
+            })
+    }
+
     /// The line of the old text at `row`, or the last one before it when only
     /// the new text has a line there.
     pub fn old_line_at(&self, row: usize) -> Option<usize> {
         let placed = (self.blocks.iter()).rfind(|placed| placed.row <= row)?;
         let at = row - placed.row;
-        match placed.block {
+        match &placed.block {
             Block::Same { old, .. } => Some(old + at),
-            Block::Hidden { old, .. } => Some(old),
+            Block::Hidden { old, .. } => Some(old.start),
             Block::Change(index) => {
-                let old = &self.changes[index].old;
+                let old = &self.changes[*index].old;
                 Some((old.start + at).min(old.end.checked_sub(1)?))
             }
         }
@@ -648,19 +728,19 @@ pub fn staged(change: &LineChange, done: &[LineChange], left: &[LineChange]) -> 
 
 /// Moves changes from `new` into `old` and returns the text that results.
 ///
-/// `lines` chooses among the lines of `new`: of each change it touches, the
-/// [part](LineChange::part) with these lines is taken. An empty `lines` takes
-/// the changes that only removed lines there. Returns `None` when it touches
-/// no change.
-pub fn take_changes(old: &str, new: &str, lines: &Range<usize>) -> Option<String> {
+/// Each of `lines` chooses among the lines of `new`: of each change it touches,
+/// the [part](LineChange::part) with these lines is taken. An empty range takes
+/// the changes that only removed lines there. Returns `None` when no change is
+/// touched.
+pub fn take_changes(old: &str, new: &str, lines: &[Range<usize>]) -> Option<String> {
     let (old_starts, new_starts) = (line_starts(old), line_starts(new));
     let mut text = String::with_capacity(old.len().max(new.len()));
     let mut at = 0;
     let mut taken = false;
     for change in line_changes(old, new) {
-        if !change.touches(lines) {
+        let Some(lines) = lines.iter().find(|lines| change.touches(lines)) else {
             continue;
-        }
+        };
         let part = change.part(lines);
         let replaced = bytes_of(&old_starts, &part.old);
         let picked = &new[bytes_of(&new_starts, &part.new)];

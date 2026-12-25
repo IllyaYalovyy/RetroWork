@@ -3,7 +3,7 @@
 
 use gpui::component::input::{EditorState, RopeExt as _};
 use retrowork_platform::{
-    changes::{Staged, undo_changes},
+    changes::{LineChange, Staged, undo_changes},
     review::{Boxes, ReviewCommand},
 };
 
@@ -21,15 +21,17 @@ fn selected_lines(state: &EditorState) -> Range<usize> {
 }
 
 impl ReviewView {
-    /// Which change of all of them the user is at, if at one, counted from
-    /// one, and how many there are.
+    /// Which change of all that are not hidden the user is at, if at one,
+    /// counted from one, and how many there are.
     pub(super) fn place(&self) -> Option<(Option<usize>, usize)> {
-        let changes = |id: &String| self.files[id].layout.changes.len();
+        let changes = |id: &String| self.files[id].shown_changes().count();
         let count = self.order.iter().map(changes).sum();
         let at = self.spot().and_then(|(index, line)| {
             let before: usize = self.order[..index].iter().map(changes).sum();
             let file = &self.files[&self.order[index]];
-            Some(before + file.layout.change_at_new(line)? + 1)
+            let change = file.layout.change_at_new(line)?;
+            let within = file.shown_changes().position(|shown| shown == change)?;
+            Some(before + within + 1)
         });
         (count > 0).then_some((at, count))
     }
@@ -37,34 +39,38 @@ impl ReviewView {
     /// The place of the change after the user, or before, and whether it is
     /// on from the other end of the review. Collapsed files are left out.
     fn neighbor(&self, forward: bool) -> Option<(Goal, bool)> {
-        let changes = |index: usize| {
+        let changes = |index: usize| -> Vec<usize> {
             let file = &self.files[&self.order[index]];
-            if file.collapsed {
-                &[]
-            } else {
-                file.layout.changes.as_slice()
-            }
+            let shown = file.shown_changes();
+            shown.filter(|_| !file.collapsed).collect()
         };
         let goal = |index: usize, change: usize| Goal {
             file: self.order[index].clone(),
-            line: Some(changes(index)[change].new.start),
+            line: Some(
+                self.files[&self.order[index]].layout.changes[change]
+                    .new
+                    .start,
+            ),
             shown: false,
         };
         let (current, line) = self.current()?;
         let line = line.unwrap_or(0);
         let layout = &self.files[&self.order[current]].layout;
         let at = layout.change_at_new(line);
+        let shown = changes(current);
         let next = if forward {
-            at.map(|at| at + 1)
-                .or_else(|| (layout.changes.iter()).position(|change| change.new.start >= line))
+            (shown.iter()).find(|change| match at {
+                Some(at) => **change > at,
+                None => layout.changes[**change].new.start >= line,
+            })
         } else {
-            match at {
-                Some(at) => at.checked_sub(1),
-                None => (layout.changes.iter()).rposition(|change| change.new.end <= line),
-            }
+            (shown.iter()).rfind(|change| match at {
+                Some(at) => **change < at,
+                None => layout.changes[**change].new.end <= line,
+            })
         };
-        if let Some(next) = next.filter(|next| *next < changes(current).len()) {
-            return Some((goal(current, next), false));
+        if let Some(next) = next {
+            return Some((goal(current, *next), false));
         }
         // The rest of the files in the direction, and then those from the
         // other end up to this one.
@@ -80,10 +86,10 @@ impl ReviewView {
                 };
                 (index, wrapped)
             })
-            .find(|(index, _)| !changes(*index).is_empty())
-            .map(|(index, wrapped)| {
-                let change = if forward { 0 } else { changes(index).len() - 1 };
-                (goal(index, change), wrapped)
+            .find_map(|(index, wrapped)| {
+                let shown = changes(index);
+                let change = if forward { shown.first() } else { shown.last() };
+                Some((goal(index, *change?), wrapped))
             })
     }
 
@@ -100,11 +106,15 @@ impl ReviewView {
                 places.extend(left.then_some((index, None)));
                 continue;
             }
-            let left = (file.layout.changes.iter().zip(&file.checks)).filter(|(change, check)| {
-                let now = index == current && lines.is_none_or(|lines| change.touches(lines));
-                **check != Staged::Yes && !now
+            let left = file.shown_changes().filter(|change| {
+                let touched = |lines| file.layout.changes[*change].touches(lines);
+                let now = index == current && lines.is_none_or(touched);
+                file.checks[*change] != Staged::Yes && !now
             });
-            places.extend(left.map(|(change, _)| (index, Some(change.new.start))));
+            places.extend(left.map(|change| {
+                let line = file.layout.changes[change].new.start;
+                (index, Some(line))
+            }));
         }
         let here = (current, lines.map(|lines| lines.start));
         let (index, line) = (places.iter().find(|place| **place > here)).or(places.first())?;
@@ -155,7 +165,7 @@ impl ReviewView {
             .cloned();
         self.spot = next.clone().map(|file| Spot {
             line: (self.files.get(&file))
-                .and_then(|view| view.layout.changes.first())
+                .and_then(FileView::first_change)
                 .map_or(0, |change| change.new.start),
             file,
         });
@@ -421,8 +431,8 @@ impl Workbench {
     }
 
     /// Checks what changed in `lines` of the working text, or takes the checks
-    /// from these changes when all of them have one. Returns whether they are
-    /// checked now.
+    /// from these changes when all of them have one. A change that stands for
+    /// hidden ones acts for them too. Returns whether they are checked now.
     fn check_lines(
         &mut self,
         key: ReviewKey,
@@ -431,28 +441,51 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let file = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
-        let Some(file) = file.filter(|file| !file.checks.is_empty()) else {
+        let review = self.reviews.get(&key);
+        let file = review.and_then(|review| Some((review, review.files.get(id)?)));
+        let Some((review, file)) = file.filter(|(_, file)| !file.checks.is_empty()) else {
             let message = "Changes cannot be checked here";
             self.platform.shell_mut().set_status(message);
             return false;
         };
-        let touched: Vec<_> = (file.layout.changes.iter().zip(&file.checks))
-            .filter(|(change, _)| change.touches(&lines))
+        let changes = &file.layout.changes;
+        let touched: Vec<_> = (0..changes.len())
+            .filter(|change| changes[*change].touches(&lines))
             .collect();
-        let (Some((first, _)), Some((last, _))) = (touched.first(), touched.last()) else {
+        if touched.is_empty() {
             return false;
-        };
-        let checks = touched.iter().any(|(_, check)| **check != Staged::Yes);
-        let file = id.to_owned();
-        let event = if checks {
-            let lines = Some(lines);
-            ReviewEvent::Check { file, lines }
+        }
+        let checks = (touched.iter()).any(|change| file.checks[*change] != Staged::Yes);
+        let side = |change: &LineChange| if checks { &change.new } else { &change.old }.clone();
+        let mut chosen = BTreeMap::new();
+        for (index, change) in (touched.iter())
+            // Some lines of a change are not what the others repeat.
+            .filter(|change| changes[**change].part(&lines) == changes[**change])
+            .filter_map(|change| file.stands_for.get(change))
+            .flatten()
+        {
+            let id = &review.order[*index];
+            let lines = side(&review.files[id].layout.changes[*change]);
+            let all: &mut Vec<_> = chosen.entry(id.clone()).or_default();
+            all.push(lines);
+        }
+        (chosen.entry(id.to_owned()).or_default()).extend(if checks {
+            vec![lines]
         } else {
-            let lines = Some(first.old.start..last.old.end);
-            ReviewEvent::Uncheck { file, lines }
-        };
-        self.view_event(&ViewTarget::Document(key.1), event.into(), window, cx);
+            touched
+                .iter()
+                .map(|change| side(&changes[*change]))
+                .collect()
+        });
+        for (file, lines) in chosen {
+            let lines = Some(lines);
+            let event = if checks {
+                ReviewEvent::Check { file, lines }
+            } else {
+                ReviewEvent::Uncheck { file, lines }
+            };
+            self.view_event(&ViewTarget::Document(key.1), event.into(), window, cx);
+        }
         checks
     }
 }

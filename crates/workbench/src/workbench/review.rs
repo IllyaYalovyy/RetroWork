@@ -40,7 +40,7 @@ use super::{
 };
 pub(super) use dressing::Dressing;
 use dressing::{SideColors, without_fold_arrows};
-use file::{FileView, OldText, Panes};
+use file::{ChangeId, FileView, OldText, Panes};
 use old_lines::{OldSource, old_lines};
 use stack::{GAP, HEADER, Section, Slice, StackScroll, in_window, stack};
 
@@ -49,6 +49,10 @@ use stack::{GAP, HEADER, Section, Slice, StackScroll, in_window, stack};
 const SPLIT_WIDTH: f32 = 1000.;
 /// Width of the strip that has the controls of each change.
 const STRIP: f32 = 48.;
+/// How much wider it is when it has to tell how often edits repeat.
+const REPEATS: f32 = 30.;
+/// How many changes have to make the same edit until only one is shown.
+const MIN_REPEATS: usize = 3;
 /// Width of the scrollbar and the marks of the changes beside it.
 const SCROLLBAR: f32 = 14.;
 /// Rows that stay visible around the caret when the review follows it.
@@ -141,6 +145,8 @@ struct Drawn<'a> {
     row_height: Pixels,
     /// Width of the files.
     width: f32,
+    /// Width of the strip with the controls of the changes.
+    strip: f32,
 }
 
 impl ReviewView {
@@ -168,6 +174,47 @@ impl ReviewView {
             caret: None,
             revealed: None,
             _focused: focused,
+        }
+    }
+
+    /// Lets the changes that make the same edit be hidden, apart from the first
+    /// one. It has the same check as they have.
+    fn find_repeats(&mut self) {
+        let mut places: HashMap<_, Vec<ChangeId>> = HashMap::new();
+        for (index, id) in self.order.iter().enumerate() {
+            for (change, edit, checked) in self.files[id].whole_edits() {
+                let places = places.entry((edit, checked)).or_default();
+                places.push((index, change));
+            }
+        }
+        let mut repeats = vec![BTreeMap::new(); self.order.len()];
+        for places in places.values().filter(|places| places.len() >= MIN_REPEATS) {
+            for (index, change) in &places[1..] {
+                repeats[*index].insert(*change, places[0]);
+            }
+        }
+        for (id, repeats) in self.order.iter().zip(repeats) {
+            if let Some(file) = self.files.get_mut(id) {
+                file.set_repeats(repeats);
+            }
+        }
+    }
+
+    /// Tells each change which hidden ones it stands for.
+    fn count_repeats(&mut self) {
+        let mut stands_for = vec![BTreeMap::<_, Vec<_>>::new(); self.order.len()];
+        for (index, id) in self.order.iter().enumerate() {
+            for (change, (file, first)) in self.files[id].hidden_changes() {
+                stands_for[file]
+                    .entry(first)
+                    .or_default()
+                    .push((index, change));
+            }
+        }
+        for (id, stands_for) in self.order.iter().zip(stands_for) {
+            if let Some(file) = self.files.get_mut(id) {
+                file.stands_for = stands_for;
+            }
         }
     }
 
@@ -265,17 +312,25 @@ impl Workbench {
             .find_map(|document| Some(document.open()?.1.style.clone()))
             .unwrap_or_else(|| model.style.clone());
         let row_height = (style.font_size as f32 * 1.5).round();
-        let drawn = Drawn {
+        let mut drawn = Drawn {
             key: (view.place.group, view.document),
             prefix: format!("{}.review", view.prefix),
             model,
             documents,
             row_height: px(row_height),
             width: (review.scroll.width() - SCROLLBAR).max(0.),
+            strip: STRIP,
         };
         let active = self.active_review_file(&drawn);
         self.follow_editors(&drawn, active, review, window, cx);
         self.place_files(&drawn, active, review, cx);
+        if review
+            .files
+            .values()
+            .any(|file| !file.stands_for.is_empty())
+        {
+            drawn.strip += REPEATS;
+        }
         self.pursue_goal(&drawn, review, window, cx);
         let active = self.active_review_file(&drawn);
         self.enter_review(&drawn, active, review, window, cx);
@@ -510,16 +565,27 @@ impl Workbench {
         }
         let anchor = review.anchor();
         let sides = review.sides();
+        let mut regroup = false;
         for (file, document) in model.files.iter().zip(&drawn.documents) {
             let unchanged = review.unchanged;
             let state = (review.files)
                 .entry(file.id.clone())
                 .or_insert_with(|| FileView::new(unchanged));
             state.set_document(document.open().map(|(view, _)| view.document));
-            state.update(file, document.session(), sides, model.boxes);
+            regroup |= state.update(file, document.session(), sides, model.boxes);
             // Nobody sees a line of a collapsed file.
             state.collapsed &= !(review.goal.as_ref())
                 .is_some_and(|goal| goal.file == file.id && goal.line.is_some() && !goal.shown);
+        }
+        let before = std::mem::take(&mut review.order);
+        review.order = model.files.iter().map(|file| file.id.clone()).collect();
+        review.files.retain(|id, _| review.order.contains(id));
+        regroup |= review.order != before;
+        if regroup {
+            review.find_repeats();
+        }
+        for file in review.files.values_mut() {
+            regroup |= file.lay_out();
         }
         // The caret shows the lines around it when it goes to hidden ones.
         let caret = active.and_then(|index| {
@@ -541,7 +607,7 @@ impl Workbench {
             // A file that a jump just opened has its caret at the start until
             // the place is known.
             let entered = (review.caret.as_ref()).is_none_or(|(document, ..)| *document != caret.0);
-            let placed = !(entered && caret.2 == 0);
+            let known = !(entered && caret.2 == 0);
             review.caret = Some(caret);
             review.spot = Some(Spot {
                 file: file.id.clone(),
@@ -549,18 +615,17 @@ impl Workbench {
             });
             if let Some(state) = review.files.get_mut(&file.id) {
                 state.collapsed = false;
-                if placed {
+                if known {
                     state.show_line(line);
                 }
-                let session = drawn.documents[index].session();
-                state.update(file, session, sides, model.boxes);
+                regroup |= state.lay_out();
             }
             moved = Some((index, line, entered));
         }
 
-        let before = std::mem::take(&mut review.order);
-        review.order = model.files.iter().map(|file| file.id.clone()).collect();
-        review.files.retain(|id, _| review.order.contains(id));
+        if regroup {
+            review.count_repeats();
+        }
         review.leave_gone_file(&before);
         review.row_height = f64::from(f32::from(drawn.row_height));
         let (sections, height) = stack(
@@ -627,7 +692,7 @@ impl Workbench {
             return;
         }
         let file = &review.files[&goal.file];
-        let first = file.layout.changes.first();
+        let first = file.first_change();
         // A file without changes only shows its header.
         let nowhere = goal.line.is_none() && first.is_none();
         let line = (goal.line).unwrap_or_else(|| first.map_or(0, |change| change.new.start));
@@ -848,7 +913,7 @@ impl Workbench {
     ) -> AnyElement {
         let file = &drawn.model.files[index];
         let row_height = drawn.row_height;
-        let area = Panels::new(state.panes, drawn.width);
+        let area = Panels::new(state.panes, drawn.width, drawn.strip);
         let (top, height) = match slice {
             Some(slice) => (slice.top as f32, slice.height as f32),
             None => (PARKED, 8. * f32::from(row_height)),
@@ -1015,23 +1080,25 @@ impl Workbench {
 /// right.
 struct Panels {
     old: Option<Range<f32>>,
+    /// Where the strip starts.
     strip: f32,
     new: Option<Range<f32>>,
 }
 
 impl Panels {
-    fn new(panes: Panes, width: f32) -> Self {
+    /// Shares `width` among the texts and the `strip`, which is that wide.
+    fn new(panes: Panes, width: f32, strip: f32) -> Self {
         match panes {
             Panes::Both => {
-                let half = ((width - STRIP) / 2.).floor().max(0.);
+                let half = ((width - strip) / 2.).floor().max(0.);
                 Self {
                     old: Some(0. ..half),
                     strip: half,
-                    new: Some(half + STRIP..width.max(half + STRIP)),
+                    new: Some(half + strip..width.max(half + strip)),
                 }
             }
             _ => {
-                let text = Some(STRIP..width.max(STRIP));
+                let text = Some(strip..width.max(strip));
                 let old = panes == Panes::Old;
                 Self {
                     old: text.clone().filter(|_| old),

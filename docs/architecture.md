@@ -177,6 +177,16 @@ the text, caret and selection stay those of the file. Each edit is compared
 again before the next frame, which the size limit of a text keeps short. The
 rows above the caret keep their place.
 
+Changes that make the same edit fold into the first of them. `edits` compares
+the words of each change and gives the text that goes and the text that comes,
+without the words around them. Two edits are the same if these texts agree in
+every character. One that names nothing, such as a new number, sign or
+indentation, does not count, because its effect depends on the line. The
+workbench groups the edits of all files in the review. From three on, the
+layout may hide all but the first one, together with the unchanged lines around
+them. A change that was visible stays so, which means that nothing disappears
+while the user types.
+
 The Git worker reads the review with the status of the worktree and reads a
 file again only when it changed on disk or in the index. Texts are read as Git
 would check them out, with line endings and built-in attributes applied and

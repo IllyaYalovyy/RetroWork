@@ -26,7 +26,6 @@ fn git(root: &Path, commands: &[&[&str]]) {
 /// Commits files in `root`, changes them, and opens their review. With a
 /// `branch` the changes are committed there.
 fn review_window(cx: &mut TestAppContext, root: &Path, branch: Option<&str>) -> Headless {
-    cx.background_executor.allow_parking();
     let lines: Vec<_> = (1..=60).map(|line| format!("line {line}\n")).collect();
     let list = lines.concat();
     let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
@@ -59,6 +58,12 @@ fn review_window(cx: &mut TestAppContext, root: &Path, branch: Option<&str>) -> 
             ],
         );
     }
+    open_review(cx, root)
+}
+
+/// Opens the review of the repository at `root`.
+fn open_review(cx: &mut TestAppContext, root: &Path) -> Headless {
+    cx.background_executor.allow_parking();
     let mut platform = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(retrowork_editor::EditorModule)
@@ -140,6 +145,59 @@ fn changes_are_edited_staged_and_undone_in_the_review(cx: &mut TestAppContext) {
     ui.expect_text("doc.review.place", "3 changes").unwrap();
     ui.press("ctrl-z").unwrap();
     ui.expect_text("doc.review.place", "2 of 4 changes")
+        .unwrap();
+}
+
+#[gpui::test]
+fn an_edit_in_many_places_is_shown_and_staged_once(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let calls = |name: &str| -> String {
+        (1..=3)
+            .map(|call| format!("let a{call} = {name}({call});\n{}", "\n".repeat(9)))
+            .collect()
+    };
+    let write = |file: &str, text: &str| fs::write(root.join(file), text).unwrap();
+    write("a.txt", &calls("first"));
+    write("b.txt", &calls("first"));
+    git(
+        &root,
+        &[
+            &["init", "-b", "main"],
+            &["add", "."],
+            &["commit", "-m", "Base"],
+        ],
+    );
+    write("a.txt", &calls("next"));
+    write("b.txt", &format!("{}end\n", calls("next")));
+    let mut driver = open_review(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    let (a, b) = ("doc.review.a.txt", "doc.review.b.txt");
+
+    // One of the six changes is shown, and what else is new.
+    let (first, times) = (format!("{a}.change.1"), format!("{a}.change.1.times"));
+    ui.expect_text(&times, "×6").unwrap();
+    ui.expect_text("doc.review.place", "1 of 2 changes")
+        .unwrap();
+    let more = "first → next, 3 more times in 27 lines";
+    ui.expect_text(&format!("{b}.hidden.1"), more).unwrap();
+
+    // A click shows those that it stood for.
+    ui.click(&format!("{a}.hidden.5")).unwrap();
+    ui.expect_text(&times, "×4").unwrap();
+    ui.expect_text("doc.review.place", "1 of 4 changes")
+        .unwrap();
+
+    // Staging the first one stages those that are still hidden.
+    ui.click(&format!("{first}.stage")).unwrap();
+    ui.expect_text(&format!("{first}.stage"), "staged").unwrap();
+    ui.expect_text(&format!("{a}.change.2.stage"), "not staged")
+        .unwrap();
+    ui.scroll_at((800., 400.), 100).unwrap();
+    ui.expect_text(&format!("{b}.stage"), "partly staged")
+        .unwrap();
+    let staged = || git_fixture(&root, &["show", ":b.txt"]).unwrap();
+    ui.wait_for("the staged changes", |_| staged() == calls("next"))
         .unwrap();
 }
 

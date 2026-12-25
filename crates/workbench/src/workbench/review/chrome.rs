@@ -13,7 +13,7 @@ use gpui::{
     fill, linear_color_stop, linear_gradient, size,
 };
 use retrowork_platform::{
-    changes::{Block, Staged},
+    changes::{Block, Edit, Staged},
     review::{Boxes, FileChange, ReviewBase, ReviewCommand},
 };
 
@@ -31,6 +31,8 @@ const NARROW: f32 = 620.;
 const MARK: f32 = 4.;
 /// The most of the name or of the description of a compared text.
 const MAX_BASE: f32 = 340.;
+/// The most of a repeated piece of text in the row for the hidden changes.
+const MAX_WORDS: f32 = 260.;
 
 /// The letter and the colour that stand for what happened to a file.
 fn badge(change: FileChange) -> (&'static str, Tone) {
@@ -47,6 +49,58 @@ fn badge(change: FileChange) -> (&'static str, Tone) {
 fn counted(count: usize, noun: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };
     format!("{count} {noun}{plural}")
+}
+
+/// What the row for hidden changes says, as text and as it is drawn: how often
+/// they repeat `edit`, or else only how many there are, and among how many
+/// `lines`.
+fn repeats_hint(edit: Option<&Edit>, count: usize, lines: usize, cx: &App) -> (String, AnyElement) {
+    let lines = counted(lines, "line");
+    let Some(edit) = edit else {
+        let label = format!("{} in {lines}", counted(count, "repeated edit"));
+        return (label.clone(), label.into_any_element());
+    };
+    let times = match count {
+        1 => format!("once more in {lines}"),
+        _ => format!("{count} more times in {lines}"),
+    };
+    let (removed, added) = side_colors(cx);
+    let words = |words: &str, side: SideColors| {
+        (!words.is_empty()).then(|| {
+            div()
+                .max_w(px(MAX_WORDS))
+                .truncate()
+                .px_1()
+                .rounded_sm()
+                .bg(side.word)
+                .text_color(text())
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(words.to_owned())
+        })
+    };
+    let hint = div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .children(edit.replacements().map(|(old, new)| {
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .children(words(&old, removed))
+                .children((!old.is_empty() && !new.is_empty()).then_some("→"))
+                .children(words(&new, added))
+        }))
+        .child(times.clone());
+    let pieces = (edit.replacements()).map(|(old, new)| match (&*old, &*new) {
+        ("", new) => format!("+{new}"),
+        (old, "") => format!("−{old}"),
+        (old, new) => format!("{old} → {new}"),
+    });
+    let label = pieces.chain([times]).collect::<Vec<_>>().join(", ");
+    (label, hint.into_any_element())
 }
 
 /// Lines added and removed, in their colours.
@@ -602,7 +656,11 @@ impl Workbench {
             let id = format!("{}.{}.change.{}", drawn.prefix, file.path, number + 1);
             let stage = state.checks.get(number).map(|check| {
                 let file = file.id.clone();
-                let shown = (*check, "this change");
+                let what = match state.stands_for.get(&number) {
+                    Some(hidden) => format!("this change and {} like it", hidden.len()),
+                    None => "this change".to_owned(),
+                };
+                let shown = (*check, what.as_str());
                 let act = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                     this.check_change(key, &file, number, window, cx);
                 };
@@ -631,13 +689,30 @@ impl Workbench {
                     .gap_1()
                     .children(stage)
                     .child(revert)
+                    .when(drawn.strip > STRIP, |controls| {
+                        // The controls of all changes stay in one column.
+                        let hidden = state.stands_for.get(&number);
+                        controls.child(
+                            div()
+                                .relative()
+                                .w(px(REPEATS - 4.))
+                                .text_size(px(11.))
+                                .text_color(text_muted())
+                                .children(hidden.map(|hidden| {
+                                    let times = format!("×{}", hidden.len() + 1);
+                                    let probe =
+                                        Probe::new(format!("{id}.times"), Role::Text, &times);
+                                    div().child(times).child(probe.element(&self.frame))
+                                })),
+                        )
+                    })
                     .into_any_element(),
             );
         }
         div()
             .absolute()
             .left(px(left))
-            .w(px(STRIP))
+            .w(px(drawn.strip))
             .h_full()
             .overflow_hidden()
             .border_r_1()
@@ -663,9 +738,10 @@ impl Workbench {
         let last = state.layout.rows();
         let mut rows = Vec::new();
         for placed in &state.layout.blocks {
-            let Block::Hidden { old, lines, .. } = placed.block else {
+            let Block::Hidden { old, new, changes } = &placed.block else {
                 continue;
             };
+            let (old, lines) = (old.start, old.len());
             let top = placed.row as f64 * row - slice.above;
             if top + row <= 0. || top >= slice.height {
                 continue;
@@ -706,7 +782,12 @@ impl Workbench {
                     old + lines - OPEN_STEP..old + lines,
                 )
             });
-            let label = counted(lines, "unchanged line");
+            let (label, words) = if changes.is_empty() {
+                let label = counted(lines, "unchanged line");
+                (label.clone(), label.into_any_element())
+            } else {
+                repeats_hint(state.common_edit(changes), changes.len(), new.len(), cx)
+            };
             let all = show(old..old + lines);
             rows.push(
                 div()
@@ -737,7 +818,7 @@ impl Workbench {
                     }))
                     .children(above)
                     .child(Icon::new(IconName::UnfoldVertical).size(px(12.)))
-                    .child(label.clone())
+                    .child(words)
                     .children(below)
                     .child(Probe::new(id.clone(), Role::Button, label).element(&self.frame))
                     .into_any_element(),

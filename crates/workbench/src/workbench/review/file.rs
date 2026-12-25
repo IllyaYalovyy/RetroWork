@@ -7,8 +7,8 @@ use gpui::component::input::{EditorState, TabSize};
 use retrowork_platform::{
     SourceStyle,
     changes::{
-        Block, ChangeLayout, HiddenSet, LineChange, Sides, Staged, WordChanges, editor_lines,
-        line_changes, staged, word_changes,
+        Block, ChangeLayout, Edit, HiddenSet, LineChange, Sides, Staged, WordChanges, editor_lines,
+        edits, line_changes, staged, word_changes,
     },
     document_session::DocumentSession,
     review::{Boxes, ReviewFile},
@@ -24,6 +24,9 @@ use super::{
 /// [`OPEN_STEP`] beyond.
 pub(super) const OPEN_AT_ONCE: usize = 60;
 pub(super) const OPEN_STEP: usize = 20;
+
+/// A change of a review: the position of its file and its own in there.
+pub(super) type ChangeId = (usize, usize);
 
 /// Which texts of a file are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,8 +78,17 @@ pub(super) struct FileView {
     pub(super) sideways: Pixels,
     pub(super) panes: Panes,
     pub(super) layout: ChangeLayout,
+    /// Whether something changed that the rows of the layout do not have yet.
+    outdated: bool,
     /// How much of each change is checked.
     pub(super) checks: Vec<Staged>,
+    /// The edit that each change makes, if a few words can tell it.
+    edits: Vec<Option<Edit>>,
+    /// The changes that may be hidden because they repeat another one, with
+    /// that one.
+    repeats: BTreeMap<usize, ChangeId>,
+    /// The hidden changes that each of the visible ones stands for.
+    pub(super) stands_for: BTreeMap<usize, Vec<ChangeId>>,
     /// The working text that the layout is for.
     pub(super) text: Arc<str>,
     pub(super) old: Option<OldText>,
@@ -109,19 +121,20 @@ impl FileView {
         Some(&self.made.as_ref()?.file)
     }
 
-    /// Finds the changes again when a text or the way to show them changed.
-    /// `session` has the working text while the file is open.
+    /// Finds the changes again when a text or the way to show them changed,
+    /// and returns whether that was so. `session` has the working text while
+    /// the file is open. [`lay_out`](Self::lay_out) places the lines then.
     pub(super) fn update(
         &mut self,
         file: &Arc<ReviewFile>,
         session: Option<&DocumentSession>,
         sides: Sides,
         boxes: Boxes,
-    ) {
+    ) -> bool {
         let revision = session.map(DocumentSession::revision);
         if let Some(made) = &self.made {
             if Arc::ptr_eq(&made.file, file) && made.revision == revision && made.sides == sides {
-                return;
+                return false;
             }
             // The hidden lines are lines of the old text.
             if made.file.base != file.base {
@@ -140,13 +153,9 @@ impl FileView {
             _ if session.is_none() => file.changes.to_vec(),
             _ => line_changes(base, &self.text),
         };
-        let (old, new) = match self.panes {
-            Panes::Old => ("", base),
-            _ => (base, &*self.text),
-        };
-        let sides_drawn = match self.panes {
-            Panes::Both => Sides::Split,
-            _ => Sides::Unified,
+        self.edits = match self.panes {
+            Panes::Both | Panes::Working => edits(base, &self.text, &changes),
+            Panes::Old | Panes::Message => Vec::new(),
         };
         self.checks = match &file.checked {
             _ if boxes == Boxes::None || self.panes == Panes::Old => Vec::new(),
@@ -173,12 +182,8 @@ impl FileView {
             Some(Staged::Yes) | None => file.state,
             Some(first) => *first,
         };
-        self.layout = ChangeLayout::new(
-            changes,
-            (editor_lines(old), editor_lines(new)),
-            &mut self.hidden,
-            sides_drawn,
-        );
+        self.layout.changes = changes;
+        self.outdated = true;
         self.words = None;
         self.made = Some(Made {
             file: file.clone(),
@@ -191,6 +196,82 @@ impl FileView {
             self.reviewed = reviewed;
             self.collapsed = reviewed;
         }
+        true
+    }
+
+    /// The edits that others may repeat, each with the position of its change
+    /// and whether that is checked. A change that is partly checked needs a
+    /// look of its own.
+    pub(super) fn whole_edits(&self) -> impl Iterator<Item = (usize, &Edit, bool)> {
+        (self.edits.iter().enumerate()).filter_map(|(change, edit)| match self.checks.get(change) {
+            Some(Staged::Partly) => None,
+            check => Some((change, edit.as_ref()?, check == Some(&Staged::Yes))),
+        })
+    }
+
+    /// Lets the next layout hide the changes that repeat another one.
+    pub(super) fn set_repeats(&mut self, repeats: BTreeMap<usize, ChangeId>) {
+        self.outdated |= !self.repeats.keys().eq(repeats.keys());
+        self.repeats = repeats;
+    }
+
+    /// Places the lines on rows again after something changed, and returns
+    /// whether that was so.
+    pub(super) fn lay_out(&mut self) -> bool {
+        if !std::mem::take(&mut self.outdated) {
+            return false;
+        }
+        let base = (self.made.as_ref()).and_then(|made| made.file.base.as_deref());
+        let base = base.unwrap_or_default();
+        let (old, new) = match self.panes {
+            Panes::Old => ("", base),
+            _ => (base, &*self.text),
+        };
+        let sides = match self.panes {
+            Panes::Both => Sides::Split,
+            _ => Sides::Unified,
+        };
+        self.layout = ChangeLayout::new(
+            std::mem::take(&mut self.layout.changes),
+            |change| self.repeats.contains_key(&change),
+            (editor_lines(old), editor_lines(new)),
+            &mut self.hidden,
+            sides,
+        );
+        true
+    }
+
+    /// The changes that are hidden, each with the one that stands for it.
+    pub(super) fn hidden_changes(&self) -> impl Iterator<Item = (usize, ChangeId)> {
+        (self.layout.blocks.iter())
+            .filter_map(|placed| match &placed.block {
+                Block::Hidden { changes, .. } => Some(changes.clone()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|change| Some((change, *self.repeats.get(&change)?)))
+    }
+
+    /// The changes that are not hidden.
+    pub(super) fn shown_changes(&self) -> impl DoubleEndedIterator<Item = usize> {
+        (self.layout.blocks.iter()).filter_map(|placed| match placed.block {
+            Block::Change(change) => Some(change),
+            _ => None,
+        })
+    }
+
+    /// Where a visit of the file starts: at the first change that is not
+    /// hidden, if there is one.
+    pub(super) fn first_change(&self) -> Option<&LineChange> {
+        let shown = self.shown_changes().next();
+        self.layout.changes.get(shown.unwrap_or(0))
+    }
+
+    /// The edit that all of `changes` make, if it is the same one.
+    pub(super) fn common_edit(&self, changes: &Range<usize>) -> Option<&Edit> {
+        let edits = self.edits.get(changes.clone())?;
+        let first = edits.first()?.as_ref()?;
+        (edits.iter().all(|edit| edit.as_ref() == Some(first))).then_some(first)
     }
 
     /// Rows below the header.
@@ -271,13 +352,13 @@ impl FileView {
         } else {
             HiddenSet::default()
         };
-        self.made = None;
+        self.outdated = true;
     }
 
     /// Shows `lines` of the old text that were hidden.
     pub(super) fn show_old_lines(&mut self, lines: Range<usize>) {
         self.hidden.show(lines);
-        self.made = None;
+        self.outdated = true;
     }
 
     /// Shows hidden lines of the text in the pane of the old text.
@@ -288,23 +369,12 @@ impl FileView {
         }
     }
 
-    /// Shows hidden lines of the working text.
+    /// Shows hidden lines of the working text. A change that is among them is
+    /// shown as a whole.
     pub(super) fn show_lines(&mut self, lines: Range<usize>) {
-        for placed in &self.layout.blocks {
-            let Block::Hidden {
-                old,
-                new,
-                lines: count,
-            } = placed.block
-            else {
-                continue;
-            };
-            let first = lines.start.max(new);
-            let last = lines.end.min(new + count);
-            if first < last {
-                self.hidden.show(first - new + old..last - new + old);
-                self.made = None;
-            }
+        let hidden = lines.clone().any(|line| self.layout.row_of_new(line).1);
+        if hidden {
+            self.show_old_lines(self.layout.old_lines(&lines));
         }
     }
 
@@ -315,10 +385,8 @@ impl FileView {
             .layout
             .blocks
             .iter()
-            .find_map(|placed| match placed.block {
-                Block::Hidden { new, lines, .. } if (new..new + lines).contains(&line) => {
-                    Some(new..new + lines)
-                }
+            .find_map(|placed| match &placed.block {
+                Block::Hidden { new, .. } if new.contains(&line) => Some(new.clone()),
                 _ => None,
             });
         if let Some(run) = run {
