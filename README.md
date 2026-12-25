@@ -100,7 +100,7 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    to test the current editor revisions. Build Output shows compiler and
    test output. Open compiler diagnostics through Problems and use **Run >
    Rerun Tests** after repairing a failure.
-4. Select a Cargo binary or example, click a source line's gutter and
+4. Select a Cargo binary or example, click beside a source line's number and
    choose **Run > Debug**. Check for the verified breakpoint and execution
    line when the program stops. Use **Shift+F2** to end the debug session.
 5. Use **Ctrl+Shift+F** to search project text. Open the file from a matching
@@ -178,7 +178,8 @@ tab shows the full reply, including any partial Rust and diagnostics.
 
 **Run > Test with Coverage** measures the selected Cargo workspace or
 package, or the active run configuration when one is selected. Open a file
-from the Coverage dock to see its measured lines in the gutter. Use
+from the Coverage dock to see its measured lines in the gutter: the number of a
+covered line is green, and that of an uncovered line is red. Use
 **Next Uncovered Line** (Alt+Shift+F8) or **Previous Uncovered Line**
 (Alt+Shift+F7) in Run to navigate within that file. Lines without coverage
 instrumentation have no coverage mark. Editing a measured file marks the
@@ -448,9 +449,9 @@ selected case, including an ignored case. This uses Rust's standard unit
 and integration test harness with an executable that can run locally. Documentation tests, custom harnesses and
 whole test modules are outside this workflow.
 
-Click the gutter or press **F9** on a source line to toggle a breakpoint.
-The editor distinguishes unverified and verified breakpoints, and highlights
-the execution line when the program stops. Breakpoints move with edits and
+Click a line number or left of it, or press **F9**, to toggle a breakpoint.
+It is a red disc, and hollow when the debugger cannot use it. An arrow and a
+band mark the execution line when the program stops. Breakpoints move with edits and
 are stored per project in the machine's state directory. The Debug menu and
 toolbar offer **Continue** (F8), **Pause** (Shift+F8), **Step Over** (F10),
 **Step Into** (Alt+F11), **Step Out** (Shift+F11) and **Stop Debugging**

@@ -423,5 +423,5 @@ pub fn toggle_debug_breakpoint(ui: &mut Ui<'_>) -> Outcome {
         mark,
         &[("ui.mouse_down", ""), ("debug.breakpoint", "added line 13")],
     )?;
-    ui.expect_text_contains("doc.gutter.13", "Unverified breakpoint")
+    ui.expect_text_contains("doc.gutter.13", "· Breakpoint")
 }

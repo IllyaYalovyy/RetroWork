@@ -94,10 +94,21 @@ pub struct ReviewModel {
     pub empty_hint: String,
     /// What the user should know about the list, such as a limit it reached.
     pub note: Option<String>,
-    /// The file to go to, with a number that grows with each request.
-    pub reveal: Option<(u64, String)>,
+    /// The place to go to.
+    pub reveal: Option<ReviewPlace>,
     /// The font and the indentation while no file is open.
     pub style: SourceStyle,
+}
+
+/// A place in a review to go to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewPlace {
+    /// Grows with each request, so that the same place can be asked for again.
+    pub number: u64,
+    /// The id of the file.
+    pub file: String,
+    /// Zero-based line of its working text, or `None` for its first change.
+    pub line: Option<usize>,
 }
 
 /// Something the user asks for in a review.

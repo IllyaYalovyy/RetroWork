@@ -195,8 +195,8 @@ fn review_changes(ui: &mut Ui<'_>) -> Outcome {
 
 /// Edits the file in its own tab and checks its marks and its project rows.
 fn edit_ordinary_source(ui: &mut Ui<'_>) -> Outcome {
-    gutter(ui, 1, "Git: Modified relative to index")?;
-    gutter(ui, 2, "Git: Deleted")?;
+    gutter(ui, 1, "Modified, not staged")?;
+    gutter(ui, 2, "Deleted, not staged")?;
     super::reach_dock_tab(ui, "left", super::PROJECTS_TAB)?;
     let note_row = format!("{PROJECT}file:src/note.txt");
     expect_label(ui, &note_row, "note.txt [Modified]")?;
@@ -221,14 +221,21 @@ fn edit_ordinary_source(ui: &mut Ui<'_>) -> Outcome {
     ui.press("ctrl-end")?;
     ui.type_text("extra")?;
     ui.press("shift-home")?;
-    gutter(ui, 8, "Git: Added")?;
+    gutter(ui, 8, "Added")?;
     ui.expect_text_contains("doc.selection", "extra")?;
     ui.press("end")?;
     ui.press("enter")?;
     ui.press("ctrl-s")?;
     ui.expect_file(NOTE, &format!("{EDITED}extra\n"))?;
-    gutter(ui, 8, "Git: Added relative to index")?;
+    gutter(ui, 8, "Added, not staged")?;
     ui.checkpoint("ordinary-gutter")?;
+
+    // The bar beside a line leads to its change in the review.
+    ui.click("doc.gutter-bar.8")?;
+    ui.expect_focused(&note(".source"))?;
+    ui.expect_text(&note(".source"), "extra")?;
+    ui.click(&note(".open"))?;
+    ui.expect_focused("doc.source")?;
 
     ui.expect_selected(TAB, false)?;
     ui.click("menu.view")?;

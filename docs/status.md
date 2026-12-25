@@ -99,8 +99,11 @@ closed may require a new measurement.
   external filter, a link or submodule, or a size beyond its limits. It names
   the old path of a staged rename.
 - The editable source gutter marks added, modified and deleted lines relative to
-  the Git index, including unsaved edits. The marks stay in place while typing
-  and move with their lines until the next refresh. Background refresh also
+  the Git index, including unsaved edits, with a thin bar beside the text and
+  along the scroll bar; deleted lines are a short mark between two lines. The
+  marks stay in place while typing
+  and move with their lines until the next refresh. A click on a bar opens the
+  review at that change. Background refresh also
   picks up external staging, commits and checkouts. Binary and conflicted files and
   text over 1 MiB omit gutter marks. Status and the gutter report when a path
   requires an external clean filter. Files beneath collapsed sparse index

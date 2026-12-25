@@ -18,8 +18,8 @@ use std::{
 };
 
 use retrowork_platform::{
-    DocumentId, DocumentObserver, GutterMark, Inbox, MAX_GUTTER_MARKS, RowMark, Severity,
-    StatusLabel, StatusPart, changes::Staged,
+    DocumentId, DocumentObserver, GutterMark, GutterShape, Inbox, MAX_GUTTER_MARKS, RowMark,
+    Severity, StatusLabel, StatusPart, changes::Staged,
 };
 
 use super::{
@@ -352,16 +352,17 @@ impl Git {
     ) {
         let _ = cx.clear_gutter_marks(document);
         for (line, kind) in marks {
-            let tone = match kind {
-                Kind::Added => Tone::Success,
-                Kind::Modified => Tone::Info,
-                Kind::Deleted => Tone::Error,
+            let (tone, shape) = match kind {
+                Kind::Added => (Tone::Success, GutterShape::Bar),
+                Kind::Modified => (Tone::Info, GutterShape::Bar),
+                Kind::Deleted => (Tone::Error, GutterShape::Gap),
                 _ => continue,
             };
             let mark = GutterMark {
                 line,
-                kind: kind.label().to_ascii_lowercase(),
-                description: format!("Git: {} relative to index", kind.label()),
+                kind: review::mark_kind(kind),
+                description: format!("{}, not staged", kind.label()),
+                shape,
             };
             if cx
                 .set_gutter_mark_with_tone(document, revision, mark, tone)

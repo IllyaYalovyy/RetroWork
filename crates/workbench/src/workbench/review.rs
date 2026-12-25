@@ -584,13 +584,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((number, id)) = &drawn.model.reveal
-            && review.revealed != Some(*number)
+        if let Some(place) = &drawn.model.reveal
+            && review.revealed != Some(place.number)
         {
-            review.revealed = Some(*number);
+            review.revealed = Some(place.number);
             review.goal = Some(Goal {
-                file: id.clone(),
-                line: None,
+                file: place.file.clone(),
+                line: place.line,
                 shown: false,
             });
         }

@@ -94,7 +94,8 @@ pub use contribution::{
 };
 pub use groups::{EditorGroup, EditorGroups, GroupId, SplitAxis};
 pub use gutter::{
-    GutterClick, GutterMark, MAX_GUTTER_MARKS, MAX_GUTTER_SNAPSHOT_MARKS, PlacedGutterMark,
+    GutterClick, GutterMark, GutterShape, MAX_GUTTER_MARKS, MAX_GUTTER_SNAPSHOT_MARKS,
+    PlacedGutterMark,
 };
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};

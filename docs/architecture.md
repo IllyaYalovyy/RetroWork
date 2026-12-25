@@ -937,11 +937,23 @@ strip.
 `ActivationContext::on_gutter_click` subscribes to primary clicks in the
 strip, including unmarked rows. The platform checks the active document,
 line and revision before delivering the event in module ID order. Marks on
-the same line share one indicator, and its tooltip lists them by module ID,
-kind and description. The gutter uses the editor's display layout and
-decoration strip. Once a document has shown a menu button in the gutter, the
-button's room stays, so refreshing the buttons after an edit moves neither the
-marks nor the text. Changing a mark leaves the text and caret in place.
+the same line share one indicator, and its tooltip lists their descriptions.
+
+Each mark has a shape. A `Bar` and a `Gap` are painted by the editor itself in
+its decoration strip beside the text, and move with the text while it is
+edited, before a plugin answers. They are repeated along the scroll bar. A
+`Shade` tints the line number, so that coverage and changes are both seen. A `Disc`
+and an `Arrow` stand left of the line numbers, in a column that is always there,
+so that showing a sign or a button never moves the text. The line of an `Arrow`
+has a band. An `Icon` is a button in the same column. Of several marks with the
+same shape on a line, the one with the most important tone is drawn, and a sign
+hides an icon.
+
+Modules contribute commands for the marks of a kind to the menu
+`MenuContext::Gutter(kind)`. A click on a bar, a gap or an icon passes the
+clicked place to the command, as a `GutterClick`; if the menu has several
+commands, it opens first. A click elsewhere left of the bars goes to the
+handlers registered with `on_gutter_click`, which put breakpoints there.
 
 The editing session tracks byte positions through typing and undo so marks
 can return to their original lines after a join is undone. The document

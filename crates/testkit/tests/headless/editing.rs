@@ -3,8 +3,8 @@
 
 use super::*;
 
-/// Adds a button beside the first line, which the next edit removes until the
-/// plugin has looked at the text again.
+/// Adds a button beside the first line and the last, which the next edit
+/// removes until the plugin has looked at the text again.
 struct LineAction;
 
 impl Module for LineAction {
@@ -22,12 +22,16 @@ impl Module for LineAction {
         cx.command(command.clone(), "Show Line Action", |cx| {
             let document = cx.shell.active_document().expect("an open source");
             let revision = document.provider.session().expect("a source").revision();
-            let mark = GutterMark {
-                line: 1,
-                kind: "test-line-action".into(),
-                description: "Line action".into(),
-            };
-            cx.set_gutter_snapshot(document.id, revision, vec![(mark, Tone::Info)])
+            let marks = [1, 200].map(|line| {
+                let mark = GutterMark {
+                    line,
+                    kind: "test-line-action".into(),
+                    description: "Line action".into(),
+                    shape: GutterShape::Icon("play"),
+                };
+                (mark, Tone::Info)
+            });
+            cx.set_gutter_snapshot(document.id, revision, marks.into())
         })?;
         cx.context_menu_item(
             MenuContext::Gutter("test-line-action".into()),
@@ -46,7 +50,7 @@ fn typing_moves_no_text_while_gutter_buttons_are_refreshed(cx: &mut TestAppConte
     cx.background_executor.allow_parking();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.txt");
-    fs::write(&path, "note\n").unwrap();
+    fs::write(&path, "note\n".repeat(200)).unwrap();
     let mut platform = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(retrowork_editor::EditorModule)
@@ -68,6 +72,11 @@ fn typing_moves_no_text_while_gutter_buttons_are_refreshed(cx: &mut TestAppConte
         (before..before + 15.).contains(&typed),
         "{before} then {typed}"
     );
+
+    ui.press("ctrl-alt-shift-y").unwrap();
+    ui.press("ctrl-end").unwrap();
+    ui.visible("doc.gutter-action.200").unwrap();
+    ui.expect_absent("doc.gutter-action.1").unwrap();
 }
 
 #[gpui::test]

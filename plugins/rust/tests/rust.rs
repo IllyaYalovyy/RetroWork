@@ -4571,7 +4571,7 @@ fn debug_breakpoint_follows_edits_and_reopens_from_local_state() {
         session
             .gutter_marks()
             .iter()
-            .any(|mark| mark.mark.line == 14 && mark.mark.description == "Unverified breakpoint")
+            .any(|mark| mark.mark.line == 14 && mark.mark.description == "Breakpoint")
     );
 }
 

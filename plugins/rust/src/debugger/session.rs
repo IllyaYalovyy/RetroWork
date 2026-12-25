@@ -18,7 +18,7 @@ use retrowork_platform::{
 
 use super::{
     Control,
-    breakpoints::Lines,
+    breakpoints::{self, Lines},
     console::Console,
     inspection::{Inspection, MAX_CHILDREN, bounded, value_summary},
 };
@@ -787,9 +787,9 @@ impl Session {
             .get(&(file.to_owned(), line))
             .is_some_and(|breakpoint| breakpoint.verified)
         {
-            "Verified breakpoint"
+            breakpoints::VERIFIED
         } else {
-            "Unverified breakpoint"
+            breakpoints::UNVERIFIED
         }
     }
 

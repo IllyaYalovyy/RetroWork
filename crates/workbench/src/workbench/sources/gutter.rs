@@ -1,117 +1,187 @@
-//! Paints source marks with the editor and places pointer targets over its strip.
+//! Marks beside the text of an editor: bars at the text for changed lines,
+//! tinted numbers for measured ones, and signs and buttons left of the numbers.
+//! The editor paints the bars and keeps them at their text while it is typed in.
 
 use super::*;
 use gpui::{
-    AvailableSpace, Bounds, CursorStyle, Hsla, WeakEntity,
-    component::input::{GutterDecoration, GutterDecorationCollection},
-    point, size,
+    AvailableSpace, BorderStyle, Bounds, CursorStyle, DispatchPhase, HitboxBehavior, Hsla,
+    PathBuilder, WeakEntity,
+    component::input::{
+        GutterColumn, GutterDecoration, GutterDecorationCollection, LineDecoration,
+        LineDecorationCollection, LineDecorationProvider,
+    },
+    outline, point, size,
 };
-use retrowork_platform::{GutterClick, MenuContext, PlacedGutterMark, Tone};
+use retrowork_platform::{
+    Contributions, GutterClick, GutterShape, MenuContext, PlacedGutterMark, Tone,
+};
 
 use crate::workbench::context_menu::MenuOrigin;
+use std::cell::RefCell;
 
-const WIDTH: Pixels = px(10.);
-const ACTION_WIDTH: Pixels = px(20.);
+const BAR_WIDTH: Pixels = px(3.);
+/// Room between a bar and the margin of the text.
+const BAR_GAP: Pixels = px(4.);
+/// Room between the line numbers and the text: the bars with their gap, and
+/// the margin of the text.
+const BESIDE_NUMBERS: Pixels = px(3. + 4. + 6.);
+/// Side of a disc or an arrow.
+const SIGN: f32 = 11.;
+/// Width of the editor's column for signs, as a part of the line height.
+const SIGN_COLUMN: f32 = 0.8;
 
-/// The workbench shares a mark strip and places menu buttons beside it.
+/// The lines that stand out as a whole, such as the one a program stands at.
+/// Makes the editor keep a column for signs and buttons.
+#[derive(Default)]
+struct Bands(RefCell<Vec<(usize, Hsla)>>);
+
+impl LineDecorationProvider for Bands {
+    fn line_decorations(&self, rows: Range<usize>, _: &App) -> Vec<LineDecoration> {
+        (self.0.borrow().iter())
+            .filter(|(row, _)| rows.contains(row))
+            .map(|(row, color)| LineDecoration::new(*row).with_background(*color))
+            .collect()
+    }
+
+    fn has_gutter_icons(&self) -> bool {
+        true
+    }
+}
+
+/// What a click on the marks of one kind does.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MarkAction {
+    kind: String,
+    /// The command to run, with its title in the menu of the kind. Without it
+    /// the click opens the menu, which has several.
+    only: Option<(CommandId, String)>,
+}
+
+impl MarkAction {
+    /// What modules contributed to the menus of marks.
+    pub(super) fn all(contributions: &Contributions) -> Vec<Self> {
+        (contributions.menu_contexts().into_iter())
+            .filter_map(|context| {
+                let MenuContext::Gutter(kind) = context else {
+                    return None;
+                };
+                let only = match contributions.context_menu_items(context)[..] {
+                    [item] => Some((item.command.clone(), item.title.clone())),
+                    _ => None,
+                };
+                let kind = kind.clone();
+                Some(Self { kind, only })
+            })
+            .collect()
+    }
+}
+
+/// The marks of one editor.
 pub(super) struct SourceGutter {
-    decorations: GutterDecorationCollection,
+    bars: GutterDecorationCollection,
+    /// The bars again, along the scroll bar.
+    ruler: OverviewRulerDecorationCollection,
+    bands: Rc<Bands>,
+    lines: LineDecorationCollection,
     marks: Rc<[PlacedGutterMark]>,
     revision: u64,
-    colors: Option<[Hsla; 5]>,
-    menus: Rc<[String]>,
-    width: Pixels,
+    dark: bool,
+    actions: Rc<[MarkAction]>,
 }
 
 impl SourceGutter {
     pub(super) fn new(input: &Entity<EditorState>, cx: &mut App) -> Self {
-        Self {
-            decorations: input.update(cx, |state, cx| {
-                state.set_gutter_decorations_width(WIDTH, cx);
-                state.create_gutter_decorations_collection(Vec::new(), cx)
-            }),
-            marks: Rc::from([]),
-            revision: 0,
-            colors: None,
-            menus: Rc::from([]),
-            width: WIDTH,
-        }
+        let bands = Rc::new(Bands::default());
+        input.update(cx, |state, cx| {
+            state.set_gutter_decorations_width(BAR_WIDTH, cx);
+            let outward = [
+                GutterColumn::Decorations,
+                GutterColumn::FoldIcons,
+                GutterColumn::LineNumbers,
+                GutterColumn::Icons,
+            ];
+            state.set_gutter_order(outward, cx);
+            Self {
+                bars: state.create_gutter_decorations_collection(Vec::new(), cx),
+                ruler: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                lines: state.create_line_decorations_collection(bands.clone(), cx),
+                bands,
+                marks: Rc::from([]),
+                revision: 0,
+                dark: false,
+                actions: Rc::from([]),
+            }
+        })
     }
 
     pub(super) fn show(
         &mut self,
         marks: Rc<[PlacedGutterMark]>,
         revision: u64,
-        menus: Vec<String>,
+        actions: Vec<MarkAction>,
         input: &Entity<EditorState>,
         cx: &mut App,
     ) {
-        let colors = [
-            cx.theme().primary,
-            crate::theme::tone(Tone::Muted).into(),
-            crate::theme::tone(Tone::Warning).into(),
-            crate::theme::tone(Tone::Error).into(),
-            crate::theme::tone(Tone::Info).into(),
-        ];
+        let dark = cx.theme().mode.is_dark();
         if Rc::ptr_eq(&self.marks, &marks)
-            && self.revision == revision
-            && self.colors == Some(colors)
-            && self.menus.as_ref() == menus
+            && (self.revision, self.dark) == (revision, dark)
+            && self.actions.as_ref() == actions
         {
             return;
         }
-        // An edit removes menu buttons until their plugin has read the new text.
-        // Their room stays, so the marks and the text do not move meanwhile.
-        if marks.iter().any(|mark| menus.contains(&mark.mark.kind)) {
-            self.width = WIDTH + ACTION_WIDTH;
-        }
-        input.update(cx, |state, cx| {
-            state.set_gutter_decorations_width(self.width, cx)
-        });
         let text = input.read(cx).text();
-        let mut decorations = Vec::new();
+        let (mut bars, mut ruler, mut bands) = (Vec::new(), Vec::new(), Vec::new());
         for row in marks.chunk_by(|a, b| a.mark.line == b.mark.line) {
             let line = row[0].mark.line;
             if line > text.lines_len() {
                 continue;
             }
-            let Some(emphasis) = row
-                .iter()
-                .filter(|mark| !menus.contains(&mark.mark.kind))
-                .map(|placed| match placed.tone {
-                    Tone::Normal => 0,
-                    Tone::Muted => 1,
-                    Tone::Warning => 2,
-                    Tone::Error => 3,
-                    Tone::Info | Tone::Success => 4,
-                })
-                .max()
-            else {
-                continue;
-            };
             let start = text.line_start_offset(line - 1);
             let end = if line < text.lines_len() {
                 text.line_start_offset(line)
             } else {
                 text.len()
             };
-            decorations.push(
-                GutterDecoration::new(start..end)
-                    .with_color(colors[emphasis])
-                    .with_folded_color(gpui::transparent_black()),
-            );
+            for (shape, range) in [
+                (GutterShape::Bar, start..end),
+                (GutterShape::Gap, start..start),
+            ] {
+                if let Some(mark) = strongest(row, |other| other == shape) {
+                    let color = mark_color(mark.tone, cx);
+                    bars.push(
+                        GutterDecoration::new(range.clone())
+                            .with_color(color)
+                            .with_folded_color(gpui::transparent_black()),
+                    );
+                    ruler.push(
+                        OverviewRulerDecoration::new(range)
+                            .with_lane(OverviewRulerLane::Left)
+                            .with_color(color),
+                    );
+                }
+            }
+            if let Some(mark) = strongest(row, |shape| shape == GutterShape::Arrow) {
+                bands.push((line - 1, mark_color(mark.tone, cx).opacity(0.18)));
+            }
         }
-        self.decorations.set(decorations, cx);
+        self.bars.set(bars, cx);
+        self.ruler.set(ruler, cx);
+        *self.bands.0.borrow_mut() = bands;
         self.marks = marks;
         self.revision = revision;
-        self.colors = Some(colors);
-        self.menus = menus.into();
+        self.dark = dark;
+        self.actions = actions.into();
     }
 
     pub(super) fn remove(self, cx: &mut App) {
-        self.decorations.dispose(cx);
+        self.bars.dispose(cx);
+        self.ruler.dispose(cx);
+        self.lines.dispose(cx);
     }
 
+    /// What stands over the gutter: the signs, the buttons and the texts about
+    /// the marks. With `clickable`, a press beside a line is reported to the
+    /// plugins.
     pub(super) fn controls(
         &self,
         view: DocumentView,
@@ -121,11 +191,11 @@ impl SourceGutter {
         clickable: bool,
     ) -> AnyElement {
         let input = input.clone();
+        let (pressed, target) = (input.clone(), workbench.clone());
         let frame = frame.clone();
         let marks = self.marks.clone();
         let revision = self.revision;
-        let menus = self.menus.clone();
-        let width = self.width;
+        let actions = self.actions.clone();
         let DocumentView {
             document, prefix, ..
         } = view;
@@ -133,175 +203,293 @@ impl SourceGutter {
         canvas(
             move |_, window, cx| {
                 let state = input.read(cx);
-                let (Some(text), Some(height)) = (state.text_bounds(), state.line_height()) else {
-                    return (Vec::new(), Vec::new());
-                };
                 let editor = state.input_bounds();
                 let viewport = editor.intersect(&window.content_mask().bounds);
-                let map = state.display_map();
-                let first = ((viewport.top() - text.top()) / height).floor() as usize;
-                let end = (((viewport.bottom() - text.top()) / height).ceil() as usize)
-                    .min(map.display_row_count());
+                let gutter = state.line_number_width();
+                let clicked = Bounds::new(
+                    viewport.origin,
+                    size(gutter - BESIDE_NUMBERS, viewport.size.height),
+                );
+                let hitbox = window.insert_hitbox(clicked, HitboxBehavior::Normal);
+                let height = state.line_height().unwrap_or_default();
+                let lines: Vec<_> = (state.visible_row_range().into_iter().flatten())
+                    .filter_map(|row| Some((row + 1, state.row_bounds(row)?)))
+                    .collect();
+                let (mut shades, mut signs) = (Vec::new(), Vec::new());
                 let mut controls = Vec::new();
-                let mut covers = Vec::new();
-                for row in first..end {
-                    let map = input.read(cx).display_map();
-                    let line = map.display_row_to_buffer_line(row) + 1;
-                    let starts_line =
-                        row == 0 || map.display_row_to_buffer_line(row - 1) + 1 != line;
+                for (line, row) in lines {
+                    let at = gpui::point(editor.left(), row.top());
+                    let column = Bounds::new(at, size(height * SIGN_COLUMN, height));
+                    let numbers = Bounds::from_corners(
+                        column.top_right(),
+                        gpui::point(clicked.right(), column.bottom()),
+                    );
+                    if column.intersect(&viewport).size.height <= px(0.) {
+                        continue;
+                    }
                     let first = marks.partition_point(|item| item.mark.line < line);
-                    let row_marks =
-                        &marks[first..marks.partition_point(|item| item.mark.line <= line)];
-                    let action = row_marks
-                        .iter()
-                        .find(|mark| starts_line && menus.contains(&mark.mark.kind));
-                    let mark_width = if action.is_some() { WIDTH } else { width };
-                    let bounds = Bounds::new(
-                        point(editor.left(), text.top() + height * row as f32),
-                        size(mark_width, height),
-                    )
-                    .intersect(&viewport);
-                    if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+                    let last = marks.partition_point(|item| item.mark.line <= line);
+                    let row_marks = &marks[first..last];
+                    if !clickable && row_marks.is_empty() {
                         continue;
                     }
-                    let descriptions = row_marks
-                        .iter()
-                        .filter(|mark| !menus.contains(&mark.mark.kind))
-                        .map(|item| {
-                            format!(
-                                "{} · {} · {}",
-                                item.owner, item.mark.kind, item.mark.description
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !clickable && descriptions.is_empty() && action.is_none() {
-                        continue;
-                    }
-                    let beside = Bounds::new(
-                        point(editor.left() + WIDTH, bounds.top()),
-                        size(width - WIDTH, bounds.size.height),
-                    )
-                    .intersect(&viewport);
-                    if !descriptions.is_empty() && beside.size.width > px(0.) {
-                        covers.push(beside);
-                    }
+                    let is_icon = |shape| matches!(shape, GutterShape::Icon(_));
+                    let others: Vec<_> = (row_marks.iter())
+                        .filter(|item| !is_icon(item.mark.shape))
+                        .collect();
+                    let shade = strongest(row_marks, |shape| shape == GutterShape::Shade);
+                    shades.extend(shade.map(|mark| (mark.tone, numbers)));
+                    let sign = [GutterShape::Disc, GutterShape::Arrow]
+                        .into_iter()
+                        .find_map(|shape| strongest(row_marks, |other| other == shape));
+                    signs.extend(sign.map(|mark| (mark.mark.shape, mark.tone, column.center())));
+                    let icon = strongest(row_marks, is_icon).filter(|_| sign.is_none());
                     let id = format!("{prefix}.gutter.{line}");
+                    let described: Vec<_> = (others.iter())
+                        .map(|item| {
+                            let mark = &item.mark;
+                            format!("{} · {} · {}", item.owner, mark.kind, mark.description)
+                        })
+                        .collect();
                     Probe::new(
                         &id,
                         if clickable { Role::Button } else { Role::Text },
                         format!("Gutter line {line}"),
                     )
-                    .value(descriptions.clone())
-                    .selected(!descriptions.is_empty())
-                    .record(&frame, bounds, viewport);
-                    let owner = workbench.clone();
-                    let click = GutterClick {
-                        document,
-                        line,
-                        revision,
-                    };
-                    let mut element = div()
-                        // A press on an older frame cannot complete on a different source.
-                        .id(SharedString::from(format!("{id}:{document:?}:{revision}")))
-                        .size_full()
-                        .when(!descriptions.is_empty(), |div| {
-                            div.tooltip(move |window, cx| {
-                                Tooltip::new(descriptions.clone()).build(window, cx)
-                            })
-                        })
-                        .when(clickable, |div| {
-                            div.block_mouse_except_scroll()
-                                .cursor(CursorStyle::PointingHand)
-                                .on_click(move |_, window, cx| {
-                                    let _ = owner.update(cx, |this, cx| {
-                                        this.platform.gutter_click(click);
-                                        this.after_change(window, cx);
-                                    });
-                                })
-                        })
-                        .into_any_element();
-                    element.prepaint_as_root(
-                        bounds.origin,
-                        bounds.size.map(AvailableSpace::Definite),
-                        window,
-                        cx,
+                    .value(described.join("\n"))
+                    .selected(!others.is_empty())
+                    .record(
+                        &frame,
+                        match icon {
+                            Some(_) => numbers,
+                            None => column.union(&numbers),
+                        },
+                        viewport,
                     );
-                    controls.push(element);
-                    if let Some(action) = action
-                        && beside.size.width > px(0.)
-                    {
-                        let id = format!("{prefix}.gutter-action.{line}");
-                        Probe::new(&id, Role::Button, action.mark.description.clone())
-                            .record(&frame, beside, viewport);
-                        let mut button =
-                            action_button(action, click, id, beside, workbench.clone(), cx);
-                        button.prepaint_as_root(
-                            beside.origin,
-                            beside.size.map(AvailableSpace::Definite),
-                            window,
-                            cx,
+
+                    let mut place = |control: AnyElement, bounds: Bounds<Pixels>, cx: &mut App| {
+                        let mut control = control;
+                        let space = bounds.size.map(AvailableSpace::Definite);
+                        control.prepaint_as_root(bounds.origin, space, window, cx);
+                        controls.push(control);
+                    };
+                    if !others.is_empty() {
+                        let texts: Vec<_> =
+                            others.iter().map(|item| &*item.mark.description).collect();
+                        let whole = Bounds::new(at, size(gutter, height));
+                        place(about_line(id, texts.join("\n")), whole, cx);
+                    }
+                    let button = |mark: &PlacedGutterMark, name: &str, bounds| {
+                        let action = actions
+                            .iter()
+                            .find(|action| action.kind == mark.mark.kind)?;
+                        let id = format!("{prefix}.{name}.{line}");
+                        Probe::new(&id, Role::Button, mark.mark.description.clone())
+                            .record(&frame, bounds, viewport);
+                        let click = GutterClick {
+                            document,
+                            line,
+                            revision,
+                        };
+                        let workbench = workbench.clone();
+                        Some(mark_button(
+                            mark,
+                            action.clone(),
+                            click,
+                            id,
+                            bounds,
+                            workbench,
+                        ))
+                    };
+                    let is_bar = |shape| matches!(shape, GutterShape::Bar | GutterShape::Gap);
+                    if let Some(mark) = strongest(row_marks, is_bar) {
+                        let bar = Bounds::from_corners(
+                            gpui::point(numbers.right() - px(2.), row.top()),
+                            gpui::point(numbers.right() + BAR_WIDTH + BAR_GAP, column.bottom()),
                         );
-                        controls.push(button);
+                        let color = mark_color(mark.tone, cx).opacity(0.4);
+                        if let Some(button) = button(mark, "gutter-bar", bar) {
+                            let button = button.hover(move |button| button.bg(color));
+                            place(button.into_any_element(), bar, cx);
+                        }
+                    }
+                    if let Some(mark) = icon
+                        && let Some(button) = button(mark, "gutter-action", column)
+                    {
+                        let hovered = cx.theme().muted;
+                        let button = button
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .hover(move |button| button.bg(hovered))
+                            .children(mark_icon(mark, cx));
+                        place(button.into_any_element(), column, cx);
                     }
                 }
-                (covers, controls)
+                (hitbox, shades, signs, controls)
             },
-            |_, (covers, mut rows), window, cx| {
-                // The editor paints a mark as wide as the whole strip. Covering the
-                // button column keeps its width when a button comes or goes.
-                for cover in covers {
-                    window.paint_quad(gpui::fill(cover, cx.theme().background));
+            move |_, (hitbox, shades, signs, mut controls), window, cx| {
+                for (tone, numbers) in shades {
+                    window.paint_quad(gpui::fill(numbers, mark_color(tone, cx).opacity(0.25)));
                 }
-                for row in &mut rows {
-                    row.paint(window, cx);
+                for (shape, tone, center) in signs {
+                    paint_sign(shape, tone, center, window, cx);
                 }
+                for control in &mut controls {
+                    control.paint(window, cx);
+                }
+                if !clickable {
+                    return;
+                }
+                window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                window.on_mouse_event(move |press: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || press.button != MouseButton::Left
+                        || !hitbox.is_hovered(window)
+                    {
+                        return;
+                    }
+                    let hit = pressed.read(cx).hit_test(press.position);
+                    if let Some(row) = hit.filter(|hit| !hit.spacer).and_then(|hit| hit.row) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        let click = GutterClick {
+                            document,
+                            line: row + 1,
+                            revision,
+                        };
+                        let _ = target.update(cx, |this, cx| {
+                            this.platform.gutter_click(click);
+                            this.after_change(window, cx);
+                        });
+                    }
+                });
             },
         )
         .absolute()
+        .inset_0()
         .size_full()
         .into_any_element()
     }
 }
 
-/// Adds a menu button beside the mark strip, keeping primary gutter clicks independent.
-fn action_button(
-    action: &PlacedGutterMark,
+/// The most important mark of `row` with a shape that `is` one of those meant.
+fn strongest(
+    row: &[PlacedGutterMark],
+    is: impl Fn(GutterShape) -> bool,
+) -> Option<&PlacedGutterMark> {
+    (row.iter())
+        .filter(|mark| is(mark.mark.shape))
+        .max_by_key(|mark| match mark.tone {
+            Tone::Muted => 0,
+            Tone::Normal => 1,
+            Tone::Info => 2,
+            Tone::Success => 3,
+            Tone::Warning => 4,
+            Tone::Error => 5,
+        })
+}
+
+fn mark_color(tone: Tone, cx: &App) -> Hsla {
+    match tone {
+        Tone::Normal => cx.theme().primary,
+        tone => crate::theme::tone(tone).into(),
+    }
+}
+
+/// Tells what the marks of a line mean while the pointer is beside it.
+fn about_line(id: String, text: String) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .size_full()
+        .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+        .into_any_element()
+}
+
+/// Paints a disc, or an arrow that points at the text. A muted disc is hollow.
+fn paint_sign(
+    shape: GutterShape,
+    tone: Tone,
+    center: gpui::Point<Pixels>,
+    window: &mut Window,
+    cx: &App,
+) {
+    let color = mark_color(tone, cx);
+    let bounds = Bounds::centered_at(center, size(px(SIGN), px(SIGN)));
+    if shape == GutterShape::Disc {
+        let disc = if tone == Tone::Muted {
+            outline(bounds, color, BorderStyle::Solid).border_widths(px(1.5))
+        } else {
+            gpui::fill(bounds, color)
+        };
+        window.paint_quad(disc.corner_radii(px(SIGN / 2.)));
+        return;
+    }
+    let at = |x: f32, y: f32| bounds.origin + point(px(SIGN * x), px(SIGN * y));
+    let mut arrow = PathBuilder::fill();
+    arrow.add_polygon(
+        &[
+            at(0., 0.32),
+            at(0.45, 0.32),
+            at(0.45, 0.05),
+            at(1., 0.5),
+            at(0.45, 0.95),
+            at(0.45, 0.68),
+            at(0., 0.68),
+        ],
+        true,
+    );
+    if let Ok(arrow) = arrow.build() {
+        window.paint_path(arrow, color);
+    }
+}
+
+fn mark_icon(mark: &PlacedGutterMark, cx: &App) -> Option<Icon> {
+    let GutterShape::Icon(name) = mark.mark.shape else {
+        return None;
+    };
+    let icon = Icon::new(render::icon_named(name)?).size(px(SIGN + 1.));
+    Some(icon.text_color(mark_color(mark.tone, cx)))
+}
+
+/// Lies over a mark and carries out its `action` on a click.
+fn mark_button(
+    mark: &PlacedGutterMark,
+    action: MarkAction,
     click: GutterClick,
     id: String,
     bounds: Bounds<Pixels>,
     workbench: WeakEntity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let label = action.mark.description.clone();
-    let menu = MenuContext::Gutter(action.mark.kind.clone());
+) -> Stateful<Div> {
+    let mut about = mark.mark.description.clone();
+    if let Some((_, title)) = &action.only {
+        about.push_str(&format!("\nClick: {title}"));
+    }
     div()
         .id(SharedString::from(format!(
             "{id}:{:?}:{}",
             click.document, click.revision
         )))
         .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_xs()
-        .text_color(cx.theme().primary)
-        .bg(cx.theme().background)
-        .child("▶")
-        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+        .tooltip(move |window, cx| Tooltip::new(about.clone()).build(window, cx))
         .block_mouse_except_scroll()
         .cursor(CursorStyle::PointingHand)
         .on_click(move |_, window, cx| {
             let _ = workbench.update(cx, |this, cx| {
                 this.activated(&id);
-                this.open_context_menu(
-                    menu.clone(),
-                    gpui::point(bounds.left(), bounds.bottom()),
-                    Some(MenuOrigin::Gutter(click)),
-                    window,
-                    cx,
-                );
+                match &action.only {
+                    Some((command, _)) => {
+                        this.execute(command, Some(&serde_json::json!(click)), window, cx);
+                    }
+                    None => this.open_context_menu(
+                        MenuContext::Gutter(action.kind.clone()),
+                        gpui::point(bounds.left(), bounds.bottom()),
+                        Some(MenuOrigin::Gutter(click)),
+                        window,
+                        cx,
+                    ),
+                }
             });
         })
-        .into_any_element()
 }

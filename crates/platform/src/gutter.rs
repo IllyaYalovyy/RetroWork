@@ -26,6 +26,25 @@ const MAX_GROUP_CHANGES: usize = 1000;
 const MAX_SAVED_POSITIONS: usize = MAX_EDIT_GROUPS * MAX_GUTTER_MARKS;
 const LINE_ENDING: LineType = LineType::LF;
 
+/// How a mark is drawn beside the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GutterShape {
+    /// A thin bar along the line, for what holds for its text.
+    #[default]
+    Bar,
+    /// A short mark above the line, for text that is missing there.
+    Gap,
+    /// A tint behind the line number, for what was measured about the line.
+    Shade,
+    /// A disc, for something the user put on the line. Hollow if muted.
+    Disc,
+    /// An arrow at the line, which stands out as a whole: where a program is.
+    Arrow,
+    /// A button with this icon of the front end's catalog, for something that
+    /// can be opened or run. Hidden while the line has a disc or an arrow.
+    Icon(&'static str),
+}
+
 /// A plugin's annotation on a one-based source line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GutterMark {
@@ -35,6 +54,9 @@ pub struct GutterMark {
     pub kind: String,
     /// A nonempty human-readable label of at most 256 UTF-8 bytes.
     pub description: String,
+    /// How it is drawn. A click on a bar, a gap or an icon opens the menu of
+    /// the mark's kind, or runs its only command.
+    pub shape: GutterShape,
 }
 
 /// A visible mark and the plugin that supplied it.
@@ -165,12 +187,12 @@ impl GutterMarks {
         line: usize,
         byte: usize,
         kind: &str,
-        annotation: Option<(&str, Tone)>,
+        annotation: Option<(&str, GutterShape, Tone)>,
     ) -> Result<(), CommandError> {
         if kind.is_empty()
             || kind.len() > MAX_KIND_BYTES
             || annotation
-                .is_some_and(|(text, _)| text.is_empty() || text.len() > MAX_DESCRIPTION_BYTES)
+                .is_some_and(|(text, ..)| text.is_empty() || text.len() > MAX_DESCRIPTION_BYTES)
         {
             return Err(CommandError::failed(
                 "Invalid gutter mark kind or description",
@@ -181,13 +203,14 @@ impl GutterMarks {
                 && anchor.mark.line == line
                 && anchor.mark.kind == kind
         };
-        if let Some((text, tone)) = annotation {
+        if let Some((text, shape, tone)) = annotation {
             if let Some(mark) = self
                 .owners
                 .get_mut(owner)
                 .and_then(|marks| marks.iter_mut().find(|anchor| matches(anchor)))
             {
                 mark.mark.description = text.into();
+                mark.mark.shape = shape;
                 mark.tone = tone;
             } else {
                 if self.owners.values().map(Vec::len).sum::<usize>() >= MAX_GUTTER_MARKS {
@@ -200,6 +223,7 @@ impl GutterMarks {
                         line,
                         kind: kind.into(),
                         description: text.into(),
+                        shape,
                     },
                     position: Position::Live(byte),
                     tone,
@@ -1574,7 +1598,7 @@ mod tests {
                     1,
                     0,
                     &index.to_string(),
-                    Some(("Mark", Tone::Normal)),
+                    Some(("Mark", GutterShape::Bar, Tone::Normal)),
                 )
                 .unwrap();
         }
@@ -1617,7 +1641,7 @@ mod tests {
                     1,
                     0,
                     &index.to_string(),
-                    Some(("Mark", Tone::Normal)),
+                    Some(("Mark", GutterShape::Bar, Tone::Normal)),
                 )
                 .unwrap();
         }
@@ -1648,7 +1672,13 @@ mod tests {
         let owner = ModuleId::literal("test.gutter");
         let mut marks = GutterMarks::default();
         marks
-            .set(&owner, 1, 0, "bookmark", Some(("Bookmark", Tone::Normal)))
+            .set(
+                &owner,
+                1,
+                0,
+                "bookmark",
+                Some(("Bookmark", GutterShape::Bar, Tone::Normal)),
+            )
             .unwrap();
         let snapshot = || {
             vec![(
@@ -1656,6 +1686,7 @@ mod tests {
                     line: 2,
                     kind: "coverage".into(),
                     description: "Covered".into(),
+                    shape: GutterShape::Bar,
                 },
                 Tone::Info,
             )]
@@ -1668,7 +1699,13 @@ mod tests {
         marks.set_snapshot(&owner, Vec::new(), 2).unwrap();
         assert!(marks.visible().is_empty());
         marks
-            .set(&owner, 1, 0, "bookmark", Some(("Bookmark", Tone::Normal)))
+            .set(
+                &owner,
+                1,
+                0,
+                "bookmark",
+                Some(("Bookmark", GutterShape::Bar, Tone::Normal)),
+            )
             .unwrap();
         marks.set_snapshot(&owner, snapshot(), 2).unwrap();
         marks.remap(&Rope::from_str("a\nb"), &Rope::from_str("a\nc"), None);
@@ -1687,6 +1724,7 @@ mod tests {
                         line,
                         kind: "coverage".into(),
                         description: "Covered".into(),
+                        shape: GutterShape::Bar,
                     },
                     Tone::Info,
                 )
@@ -1697,7 +1735,13 @@ mod tests {
         let git = ModuleId::literal("test.changes");
         for line in 1..=MAX_GUTTER_MARKS {
             marks
-                .set(&git, line, 0, "changed", Some(("Changed", Tone::Normal)))
+                .set(
+                    &git,
+                    line,
+                    0,
+                    "changed",
+                    Some(("Changed", GutterShape::Bar, Tone::Normal)),
+                )
                 .unwrap();
             assert!(marks.visible.get().is_none());
         }

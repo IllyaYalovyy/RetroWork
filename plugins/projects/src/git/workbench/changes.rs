@@ -225,7 +225,7 @@ impl ViewProvider for Git {
             }
             ViewEvent::TreeActivate(id) | ViewEvent::TreePreview(id) => {
                 if let Some((root, file)) = row_place(&id) {
-                    review::open_review(cx.shell, &root, file.as_deref());
+                    review::open_review(cx.shell, &root, file.as_deref(), None);
                 }
                 id
             }
@@ -494,7 +494,7 @@ impl Git {
     pub(crate) fn review_file(&self, file: &Path, shell: &mut Shell) -> Result<(), CommandError> {
         let (root, path) = (self.listed_change(file))
             .ok_or_else(|| CommandError::failed("The file has no changes"))?;
-        review::open_review(shell, &root, Some(&path));
+        review::open_review(shell, &root, Some(&path), None);
         Ok(())
     }
 

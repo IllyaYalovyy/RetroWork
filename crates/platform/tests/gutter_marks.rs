@@ -113,6 +113,7 @@ fn mark(line: usize, kind: &str) -> GutterMark {
         line,
         kind: kind.into(),
         description: format!("Mark {kind}"),
+        shape: retrowork_platform::GutterShape::Bar,
     }
 }
 

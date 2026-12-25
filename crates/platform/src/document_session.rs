@@ -751,7 +751,7 @@ impl DocumentSession {
         revision: u64,
         line: usize,
         kind: &str,
-        annotation: Option<(&str, crate::Tone)>,
+        annotation: Option<(&str, crate::GutterShape, crate::Tone)>,
     ) -> Result<(), CommandError> {
         if !self.accepts_gutter_line(revision, line) {
             return Err(CommandError::failed(

@@ -58,7 +58,7 @@ impl CommandContext<'_> {
             revision,
             mark.line,
             &mark.kind,
-            Some((&mark.description, tone)),
+            Some((&mark.description, mark.shape, tone)),
         )
     }
 

@@ -6,7 +6,7 @@ use std::{
 };
 
 use retrowork_platform::{
-    CommandContext, CommandError, DocumentId, GutterClick, GutterMark,
+    CommandContext, CommandError, DocumentId, GutterClick, GutterMark, GutterShape,
     document_session::DocumentSession,
 };
 use retrowork_projects::ProjectWorkspace;
@@ -14,6 +14,11 @@ use retrowork_projects::ProjectWorkspace;
 use super::MODULE_ID;
 
 pub(super) const KIND: &str = "breakpoint";
+/// What a breakpoint says of itself: without a debug session, and once the
+/// debugger could or could not place it in the program.
+pub(super) const SET: &str = "Breakpoint";
+pub(super) const VERIFIED: &str = "Verified breakpoint";
+pub(super) const UNVERIFIED: &str = "Unverified breakpoint";
 const MAX_FILES: usize = 48;
 const MAX_LINES: usize = 128;
 
@@ -76,13 +81,7 @@ impl Breakpoints {
                     "the breakpoint limit has been reached",
                 ));
             }
-            mark(
-                click.document,
-                click.revision,
-                click.line,
-                "Unverified breakpoint",
-                cx,
-            )?;
+            mark(click.document, click.revision, click.line, SET, cx)?;
         }
         self.record(root, file, &source);
         cx.shell.trace_mut().record(
@@ -129,7 +128,7 @@ impl Breakpoints {
                 _ => {
                     if let Some(lines) = self.saved.get(&root).and_then(|files| files.get(&file)) {
                         for &line in lines {
-                            let _ = mark(id, revision, line, "Unverified breakpoint", cx);
+                            let _ = mark(id, revision, line, SET, cx);
                         }
                     }
                 }
@@ -206,11 +205,12 @@ pub(super) fn mark(
             line,
             kind: KIND.into(),
             description: description.into(),
+            shape: GutterShape::Disc,
         },
-        if description == "Verified breakpoint" {
-            retrowork_platform::Tone::Error
-        } else {
+        if description == UNVERIFIED {
             retrowork_platform::Tone::Muted
+        } else {
+            retrowork_platform::Tone::Error
         },
     )
 }

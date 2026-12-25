@@ -20,7 +20,8 @@ use gpui::component::{
     ActiveTheme as _, Rope, Sizable as _,
     highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity, LanguageRegistry},
     input::{
-        AutoClosingPair, Editor, EditorState, InputEditsEvent, Position, RangeDecoration,
+        AutoClosingPair, Editor, EditorState, InputEditsEvent, OverviewRulerDecoration,
+        OverviewRulerDecorationCollection, OverviewRulerLane, Position, RangeDecoration,
         RangeDecorationCollection, RangeDecorationStyle, RopeExt, SyntaxContext, TabSize,
         TextDecoration, TextDecorationCollection, language_config::LanguageConfig,
         set_language_config,
@@ -72,6 +73,8 @@ pub(super) struct SourceEditor {
     /// The diagnostics in the editor and the session revision they were
     /// placed for.
     diagnostics: Option<(Rc<[Diagnostic]>, u64)>,
+    /// The errors and warnings along the scroll bar.
+    problems: Option<OverviewRulerDecorationCollection>,
     semantic: Option<TextDecorationCollection>,
     semantic_colors: Option<(Rc<[SemanticColor]>, ThemeMode)>,
     brackets: BracketMatch,
@@ -240,6 +243,7 @@ impl Workbench {
             indentation: None,
             replacements: 0,
             diagnostics: None,
+            problems: None,
             semantic: None,
             semantic_colors: None,
             brackets: BracketMatch::default(),
@@ -572,17 +576,8 @@ impl Workbench {
                 let gutter = editor
                     .gutter
                     .get_or_insert_with(|| gutter::SourceGutter::new(&editor.input, cx));
-                let menus = self
-                    .platform
-                    .contributions()
-                    .menu_contexts()
-                    .into_iter()
-                    .filter_map(|context| match context {
-                        retrowork_platform::MenuContext::Gutter(kind) => Some(kind.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                gutter.show(marks, session.revision(), menus, &editor.input, cx);
+                let actions = gutter::MarkAction::all(self.platform.contributions());
+                gutter.show(marks, session.revision(), actions, &editor.input, cx);
                 Some(gutter.controls(
                     view.clone(),
                     &editor.input,
@@ -1090,7 +1085,7 @@ impl SourceEditor {
         }) {
             return;
         }
-        self.input.update(cx, |input, cx| {
+        let problems = self.input.update(cx, |input, cx| {
             let text = input.text().clone();
             let last = text.lines_len().saturating_sub(1);
             let place = |point: TextPoint| {
@@ -1113,7 +1108,29 @@ impl SourceEditor {
                 }));
             }
             cx.notify();
+            let marks = current.0.iter().filter_map(|diagnostic| {
+                let tone = match diagnostic.severity {
+                    Severity::Error => Tone::Error,
+                    Severity::Warning => Tone::Warning,
+                    Severity::Note => return None,
+                };
+                let start = text.position_to_offset(&place(diagnostic.start));
+                let end = text.position_to_offset(&place(diagnostic.end)).max(start);
+                Some(
+                    OverviewRulerDecoration::new(start..end)
+                        .with_lane(OverviewRulerLane::Right)
+                        .with_color(crate::theme::tone(tone).into()),
+                )
+            });
+            marks.collect()
         });
+        self.problems
+            .get_or_insert_with(|| {
+                self.input.update(cx, |input, cx| {
+                    input.create_overview_ruler_decorations_collection(Vec::new(), cx)
+                })
+            })
+            .set(problems, cx);
         self.diagnostics = Some(current);
     }
 }

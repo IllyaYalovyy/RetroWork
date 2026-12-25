@@ -1,6 +1,8 @@
 //! A source gutter sample using only the platform's plugin API.
 
-use retrowork_platform::{ActivationContext, ActivationError, GutterMark, Module, ModuleManifest};
+use retrowork_platform::{
+    ActivationContext, ActivationError, GutterMark, GutterShape, Module, ModuleManifest,
+};
 
 /// Lets users toggle bookmarks in the source gutter with the sample plugins enabled.
 pub struct GutterSample;
@@ -38,6 +40,7 @@ impl Module for GutterSample {
                         line: click.line,
                         kind: "bookmark".into(),
                         description: "Bookmark".into(),
+                        shape: GutterShape::Disc,
                     },
                 )
             }

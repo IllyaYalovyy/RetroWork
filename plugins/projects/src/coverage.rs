@@ -1,6 +1,6 @@
 //! Presents coverage supplied by a build tool and invalidates marks when source changes.
 
-use retrowork_platform::{DocumentId, GutterMark};
+use retrowork_platform::{DocumentId, GutterMark, GutterShape};
 
 use super::*;
 
@@ -209,7 +209,7 @@ impl ProjectWorkspace {
                 .iter()
                 .map(|&(line, covered)| {
                     let (kind, description, tone) = if covered {
-                        ("covered", "Covered", Tone::Info)
+                        ("covered", "Covered", Tone::Success)
                     } else {
                         ("uncovered", "Uncovered", Tone::Error)
                     };
@@ -218,6 +218,7 @@ impl ProjectWorkspace {
                             line,
                             kind: kind.into(),
                             description: description.into(),
+                            shape: GutterShape::Shade,
                         },
                         tone,
                     )

@@ -19,8 +19,8 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentObserver, GutterClick, GutterMark, Inbox, MenuContext, MenuId, ModuleResource,
-    SessionState, Setting, SettingDefinition, Shell, Tone,
+    DocumentObserver, GutterClick, GutterMark, GutterShape, Inbox, MenuContext, MenuId,
+    ModuleResource, SessionState, Setting, SettingDefinition, Shell, Tone,
     core::VIEW_OUTPUT,
     dap::{Client, Update, requests::Command},
     task::ProcessSpec,
@@ -434,7 +434,7 @@ impl Debugger {
                         let _ = cx.remove_gutter_mark(id, revision, mark.mark.line, CURRENT);
                     }
                 } else if mark.mark.kind == breakpoints::KIND {
-                    let desc = session.as_ref().map_or("Unverified breakpoint", |session| {
+                    let desc = session.as_ref().map_or(breakpoints::SET, |session| {
                         session.description(&path, mark.mark.line)
                     });
                     if mark.mark.description != desc {
@@ -451,8 +451,9 @@ impl Debugger {
                         line,
                         kind: CURRENT.into(),
                         description: "Current execution line".into(),
+                        shape: GutterShape::Arrow,
                     },
-                    Tone::Info,
+                    Tone::Warning,
                 );
             }
         }

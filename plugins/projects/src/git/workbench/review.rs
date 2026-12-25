@@ -5,11 +5,11 @@ use std::{ops::Range, rc::Weak};
 
 use retrowork_editor::{DOCUMENT_SOURCE, DefaultStyle};
 use retrowork_platform::{
-    CommandDefinition, Document, DocumentFactory, DocumentKind, NativeValue, OpenedDocument,
-    SourceStyle,
+    CommandDefinition, Document, DocumentFactory, DocumentKind, GutterClick, MenuContext,
+    NativeValue, OpenedDocument, SourceStyle,
     changes::{Staged, line_changes, take_changes},
     document_session::SourceEvent,
-    review::{FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel},
+    review::{FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel, ReviewPlace},
 };
 
 use super::*;
@@ -23,9 +23,10 @@ pub(super) const KIND: &str = "git.review";
 /// Opens the review at the file the user is in.
 pub(super) const REVIEW: &str = "git.review";
 
-/// Asks an open review to go to the file with this id.
+/// Asks an open review to go to the file with this id, and there to a
+/// zero-based line of the working text.
 #[derive(Clone, Debug, PartialEq)]
-struct ShowFile(String);
+struct ShowFile(String, Option<usize>);
 
 /// What a review compares the files with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,7 +118,7 @@ struct State {
     /// The file the user was in when its changes were committed or discarded
     /// elsewhere. It does not stay listed without changes.
     done: Option<String>,
-    reveal: Option<(u64, String)>,
+    reveal: Option<ReviewPlace>,
     style: SourceStyle,
     model: Rc<ReviewModel>,
 }
@@ -199,8 +200,9 @@ impl Review {
         file.base.clone()
     }
 
-    /// Goes to the file `id`, with the base that lists it.
-    fn show(&self, id: String) {
+    /// Goes to a line of the file `id`, or to its first change, with the base
+    /// that lists the file.
+    fn show(&self, id: String, line: Option<usize>) {
         self.update(|state| {
             if let Some(Ok(snapshot)) = &state.snapshot {
                 let listed = |base: Base| base.files(snapshot).iter().any(|file| file.id == id);
@@ -208,8 +210,12 @@ impl Review {
                     state.base = Base::Commit;
                 }
             }
-            let number = state.reveal.as_ref().map_or(0, |(number, _)| *number);
-            state.reveal = Some((number + 1, id));
+            let number = state.reveal.as_ref().map_or(0, |place| place.number) + 1;
+            state.reveal = Some(ReviewPlace {
+                number,
+                file: id,
+                line,
+            });
         });
     }
 
@@ -290,8 +296,8 @@ impl ViewProvider for Review {
         let ViewEvent::Native(event) = event else {
             return Ok(());
         };
-        if let Some(ShowFile(id)) = event.get() {
-            self.show(id.clone());
+        if let Some(ShowFile(id, line)) = event.get() {
+            self.show(id.clone(), *line);
             return Ok(());
         }
         let git = (cx.services.get::<Git>())
@@ -346,14 +352,21 @@ impl Git {
         let id = CommandId::literal(REVIEW);
         let (git, available) = (self.clone(), self.clone());
         let command = CommandDefinition::new(id.clone(), "Review Changes", move |cx| {
-            let (root, file) = git.place_to_review(cx.shell).ok_or_else(no_worktree)?;
-            open_review(cx.shell, &root, file.as_deref());
+            let clicked: Option<GutterClick> =
+                (cx.args).and_then(|args| serde_json::from_value(args.clone()).ok());
+            let (root, file) = (git.place_to_review(cx.shell, clicked)).ok_or_else(no_worktree)?;
+            let line = clicked.map(|click| click.line - 1);
+            open_review(cx.shell, &root, file.as_deref(), line);
             Ok(())
         });
         cx.register_command(command.available_when(move |shell, _, _| {
-            let place = available.place_to_review(shell);
+            let place = available.place_to_review(shell, None);
             place.map(drop).ok_or_else(|| no_worktree().to_string())
         }))?;
+        for kind in [Kind::Added, Kind::Modified, Kind::Deleted] {
+            let context = MenuContext::Gutter(mark_kind(kind));
+            cx.context_menu_item(context, "review", "Review This Change", id.clone(), None, 0)?;
+        }
         let menu = MenuId::literal(retrowork_platform::core::MENU_VIEW);
         cx.menu_item(menu, "review", "Review Changes", id.clone(), None, 164)?;
         cx.key_binding("ctrl-alt-e", id.clone(), None)?;
@@ -368,12 +381,19 @@ impl Git {
         )
     }
 
-    /// The worktree to review and the file to go to: the one in front, or the
-    /// worktree chosen in Changes.
-    fn place_to_review(&self, shell: &Shell) -> Option<(PathBuf, Option<PathBuf>)> {
-        let front = shell.active_document().and_then(Document::backing_file);
+    /// The worktree to review and the file to go to: the one that was clicked
+    /// or is in front, or the worktree chosen in Changes.
+    fn place_to_review(
+        &self,
+        shell: &Shell,
+        clicked: Option<GutterClick>,
+    ) -> Option<(PathBuf, Option<PathBuf>)> {
+        let document = match clicked {
+            Some(click) => shell.document(click.document),
+            None => shell.active_document(),
+        };
         let repos = self.repositories.borrow();
-        let within = front.and_then(|path| {
+        let within = document.and_then(Document::backing_file).and_then(|path| {
             let roots = (repos.worktrees.keys()).filter(|root| path.starts_with(root));
             let root = roots.max_by_key(|root| root.components().count())?;
             Some((root.clone(), path.strip_prefix(root).ok()?.to_owned()))
@@ -399,7 +419,7 @@ impl Git {
         {
             for review in self.reviews.list() {
                 if review.root == root {
-                    review.show(navigation::file_id(file));
+                    review.show(navigation::file_id(file), None);
                 }
             }
         }
@@ -729,14 +749,25 @@ fn no_worktree() -> CommandError {
     CommandError::failed("Open a project inside a Git worktree")
 }
 
-/// Opens the review of the worktree at `root` and goes to `file` in it.
-pub(super) fn open_review(shell: &mut Shell, root: &Path, file: Option<&Path>) {
+/// The kind of the marks beside changed lines of a source.
+pub(super) fn mark_kind(change: Kind) -> String {
+    format!("git.{}", change.label().to_ascii_lowercase())
+}
+
+/// Opens the review of the worktree at `root` and goes to `file` in it: to a
+/// zero-based `line` of its working text, or to its first change.
+pub(super) fn open_review(
+    shell: &mut Shell,
+    root: &Path,
+    file: Option<&Path>,
+    line: Option<usize>,
+) {
     let (kind, root) = (DocumentKind::literal(KIND), root.to_string_lossy());
     match file {
         Some(file) => shell.open_document_with_event(
             kind,
             root,
-            ViewEvent::Native(NativeValue::new(ShowFile(navigation::file_id(file)))),
+            ViewEvent::Native(NativeValue::new(ShowFile(navigation::file_id(file), line))),
         ),
         None => shell.open_document(kind, root),
     }
@@ -801,7 +832,7 @@ mod tests {
             git(&root, &["commit", "-m", "Base"]);
             change(&root);
             let mut platform = platform();
-            open_review(platform.shell_mut(), &root, None);
+            open_review(platform.shell_mut(), &root, None, None);
             platform.flush_requests().unwrap();
             let review = platform.shell().active_document().unwrap().id;
             let mut fixture = Self {
@@ -964,7 +995,7 @@ mod tests {
         let model = review.model();
         assert_eq!(model.base, 0);
         assert_eq!(
-            model.reveal.as_ref().unwrap().1,
+            model.reveal.as_ref().unwrap().file,
             review.file("staged.txt").id
         );
     }
@@ -1147,7 +1178,7 @@ mod tests {
     fn only_a_worktree_can_be_reviewed() {
         let directory = tempfile::tempdir().unwrap();
         let mut platform = platform();
-        open_review(platform.shell_mut(), directory.path(), None);
+        open_review(platform.shell_mut(), directory.path(), None, None);
         let error = platform.flush_requests().unwrap_err().to_string();
         assert!(error.contains("not a Git worktree"), "{error}");
         let review = CommandId::literal(REVIEW);

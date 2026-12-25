@@ -52,7 +52,8 @@
 //! | `doc.review.<path>.change.<n>.stage`, `.revert` | check box and undo button of the n-th change of a file, from 1 |
 //! | `doc.review.<path>.hidden.<line>` (`.above`, `.below`) | bar in place of the unchanged lines from a one-based working line, and its buttons that show some of them |
 //! | `doc.review.<path>.empty`, `doc.review.empty` | why a file has no texts; hint when nothing changed |
-//! | `doc.gutter.<line>` | visible mark strip for a one-based source line |
+//! | `doc.gutter.<line>` | the place beside a one-based source line; the value describes its marks |
+//! | `doc.gutter-bar.<line>`, `doc.gutter-action.<line>` | bar and icon beside a line that a click acts on |
 //! | `context.<context>` | the open context menu: `editor`, `tree.<view>` or `list.<view>` |
 //! | `context.<context>.<item>` | item of the open context menu |
 //! | `palette.query` | search field of the command palette; value is its text |

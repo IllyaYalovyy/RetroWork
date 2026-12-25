@@ -12,7 +12,8 @@ use lsp_types::{LocationLink, Position, Uri};
 use retrowork_language_server::{LanguageServers, RequestError, RequestHandle};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentId, DocumentObserver, GutterClick, GutterMark, MenuContext, MenuId, Shell, Tone,
+    DocumentId, DocumentObserver, GutterClick, GutterMark, GutterShape, MenuContext, MenuId, Shell,
+    Tone,
 };
 use retrowork_projects::{
     ActionId, Location, MENU_RUN, ProjectWorkspace, Scope, SourceRunnable, SourceTest, TargetKind,
@@ -240,8 +241,9 @@ impl DocumentObserver for Runnables {
                             line,
                             kind: TEST_MARK.into(),
                             description: "Run or debug Rust test".into(),
+                            shape: GutterShape::Icon("play"),
                         },
-                        Tone::Info,
+                        Tone::Success,
                     )
                 })
                 .collect())
