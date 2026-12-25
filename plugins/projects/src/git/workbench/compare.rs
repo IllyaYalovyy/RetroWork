@@ -142,7 +142,8 @@ impl Git {
         let id = CommandId::literal(COMMAND);
         let (git, available) = (self.clone(), self.clone());
         let command = CommandDefinition::new(id.clone(), title, move |cx| {
-            let (root, file) = git.review_or_place(cx.shell).ok_or_else(no_worktree)?;
+            let (root, file) = (git.review_or_place(cx.shell))
+                .ok_or_else(|| CommandError::failed(git.no_worktree()))?;
             if git.review_of(&root).is_none() {
                 review::open_review(cx.shell, &root, file.as_deref(), None);
             }
@@ -150,7 +151,7 @@ impl Git {
         });
         cx.register_command(command.available_when(move |shell, _, _| {
             let place = available.review_or_place(shell);
-            place.map(drop).ok_or_else(|| no_worktree().to_string())
+            (place.map(drop)).ok_or_else(|| available.no_worktree().to_owned())
         }))?;
         cx.command_keywords(&id, &["review", "diff", "branch", "tag", "since", "base"])?;
         let menu = MenuId::literal(retrowork_platform::core::MENU_VIEW);
@@ -262,10 +263,6 @@ impl Git {
             },
         )
     }
-}
-
-fn no_worktree() -> CommandError {
-    CommandError::failed("Open a project inside a Git worktree")
 }
 
 impl ViewProvider for CompareView {

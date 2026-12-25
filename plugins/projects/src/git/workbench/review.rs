@@ -610,14 +610,15 @@ impl Git {
         let command = CommandDefinition::new(id.clone(), "Review Changes", move |cx| {
             let clicked: Option<GutterClick> =
                 (cx.args).and_then(|args| serde_json::from_value(args.clone()).ok());
-            let (root, file) = (git.place_to_review(cx.shell, clicked)).ok_or_else(no_worktree)?;
+            let (root, file) = (git.place_to_review(cx.shell, clicked))
+                .ok_or_else(|| CommandError::failed(git.no_worktree()))?;
             let line = clicked.map(|click| click.line - 1);
             open_review(cx.shell, &root, file.as_deref(), line);
             Ok(())
         });
         cx.register_command(command.available_when(move |shell, _, _| {
             let place = available.place_to_review(shell, None);
-            place.map(drop).ok_or_else(|| no_worktree().to_string())
+            (place.map(drop)).ok_or_else(|| available.no_worktree().to_owned())
         }))?;
         for kind in [Kind::Added, Kind::Modified, Kind::Deleted] {
             let context = MenuContext::Gutter(mark_kind(kind));
@@ -1077,10 +1078,6 @@ pub(super) fn save_exactly(path: &Path, cx: &mut CommandContext<'_>) -> Result<b
     };
     provider.handle(save.into(), cx)?;
     Ok(true)
-}
-
-fn no_worktree() -> CommandError {
-    CommandError::failed("Open a project inside a Git worktree")
 }
 
 /// The same change as the rows of Changes tell it.

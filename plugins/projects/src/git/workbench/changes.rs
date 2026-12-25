@@ -220,7 +220,7 @@ impl ViewProvider for Git {
             selected,
             follows,
             input: self.commit_input(),
-            empty_hint: "Open a project inside a Git worktree.".into(),
+            empty_hint: self.no_worktree().into(),
         })
     }
 

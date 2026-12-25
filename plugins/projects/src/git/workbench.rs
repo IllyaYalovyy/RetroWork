@@ -63,6 +63,7 @@ struct Request {
 
 #[derive(Default, PartialEq, Eq)]
 struct Repositories {
+    /// The worktree of each project that was read.
     projects: BTreeMap<PathBuf, Result<Option<PathBuf>, String>>,
     worktrees: BTreeMap<PathBuf, Result<Status, String>>,
     operations: BTreeMap<PathBuf, Result<Option<sync::InProgress>, String>>,
@@ -86,9 +87,7 @@ impl Repositories {
                         root
                     })
                 });
-            if !matches!(repository, Ok(None)) {
-                result.projects.insert(project.clone(), repository);
-            }
+            result.projects.insert(project.clone(), repository);
         }
         result
     }
@@ -194,6 +193,17 @@ impl Git {
         git.contribute_actions(cx)?;
         git.contribute_sync(cx)?;
         Ok(git)
+    }
+
+    /// Why there is no worktree to work with.
+    fn no_worktree(&self) -> &'static str {
+        let known = &self.repositories.borrow().projects;
+        let projects = self.workspace.open_projects();
+        if (projects.iter()).all(|project| known.contains_key(&project.root)) {
+            "Open a project inside a Git worktree"
+        } else {
+            "Git is still reading the project"
+        }
     }
 
     /// The branch of the active project, with any operation in progress.
@@ -785,6 +795,13 @@ mod tests {
             .unwrap();
         let service = platform.services().get::<Git>().unwrap();
         await_git(&mut platform, |_| service.workspace.project().is_some());
+        let reason = |platform: &Platform| {
+            platform.command_disabled_reason(&CommandId::literal("git.review"), None)
+        };
+        *service.repositories.borrow_mut() = Arc::default();
+        let reading = "Git is still reading the project";
+        assert_eq!(reason(&platform).as_deref(), Some(reading));
+        assert_eq!(changes_rows(&platform).empty_hint, reading);
 
         let change = |platform: &Platform, view, label: &str, status: &str| {
             let ViewContent::Tree(tree) = platform.view_content(&ViewId::literal(view)).unwrap()
@@ -801,6 +818,7 @@ mod tests {
         *service.repositories.borrow_mut() =
             Arc::new(Repositories::read(std::slice::from_ref(&project)));
         change(&platform, VIEW, "nested/generated/model.rs", "[Modified]");
+        assert_eq!(reason(&platform), None);
 
         fs::remove_file(&path).unwrap();
         *service.repositories.borrow_mut() = Arc::new(Repositories::read(&[project]));

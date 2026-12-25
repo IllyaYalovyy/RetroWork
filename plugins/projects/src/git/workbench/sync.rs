@@ -477,9 +477,10 @@ impl Git {
         match self.repositories.borrow().projects.get(&project.root) {
             Some(Ok(Some(root))) => Ok(root.clone()),
             Some(Err(error)) => Err(CommandError::failed(error)),
-            _ => Err(CommandError::failed(
+            Some(Ok(None)) => Err(CommandError::failed(
                 "No Git worktree found for the active project",
             )),
+            None => Err(CommandError::failed(self.no_worktree())),
         }
     }
 
