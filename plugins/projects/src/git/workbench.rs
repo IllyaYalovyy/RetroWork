@@ -5,6 +5,7 @@ mod affected;
 mod blame;
 mod changes;
 mod compare;
+mod repeat;
 mod review;
 mod sync;
 mod trials;
@@ -194,6 +195,7 @@ impl Git {
         git.contribute_review(cx)?;
         git.contribute_tests(cx)?;
         git.contribute_trials(cx)?;
+        git.contribute_repeat(cx)?;
         git.contribute_compare(cx)?;
         git.contribute_blame(cx)?;
         git.contribute_actions(cx)?;

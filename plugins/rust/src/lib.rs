@@ -21,6 +21,7 @@ mod debugger;
 mod macro_expansion;
 mod modules;
 mod policy;
+mod rule;
 mod runnables;
 mod save_checks;
 mod test_code;
@@ -55,6 +56,7 @@ const LANGUAGE: &str = "rust";
 const KNOWN: Language = Language {
     tested_code: tested_code::tested_code,
     test_files: modules::reader::test_files,
+    rule: rule::from_example,
 };
 const EXTENSIONS: &[&str] = &["rs"];
 const CLOSING_PAIRS: &[ClosingPair] = &[

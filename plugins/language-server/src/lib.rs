@@ -170,6 +170,11 @@ pub const COMMAND_PIN_DOCUMENTATION: &str = "language-server.pin-documentation";
 /// (Code > Rename Symbol).
 pub const COMMAND_RENAME: &str = "language-server.rename";
 
+/// Asks for a rule, then replaces all code of one form with another
+/// (Code > Replace Structurally…). The argument `rule` is what the user starts
+/// with: `{"rule": "open($path, true) ==>> open_new($path)"}`.
+pub const COMMAND_REPLACE: &str = "language-server.replace";
+
 /// Lists code actions at the caret for the current selection or position.
 /// Picking one opens the edit preview.
 pub const COMMAND_CODE_ACTIONS: &str = "language-server.code-actions";
@@ -598,6 +603,23 @@ fn activate_assist(
         )?;
         cx.key_binding(key, CommandId::literal(id), None)?;
     }
+    let replace = CommandId::literal(COMMAND_REPLACE);
+    let (runner, checker) = (Rc::clone(&assist), Rc::clone(&assist));
+    let title = "Replace Structurally…";
+    cx.register_command(
+        CommandDefinition::new(replace.clone(), title, move |cx| {
+            runner.run(Action::Replace, cx)
+        })
+        .available_when(move |shell, _, _| checker.available(shell, Action::Replace)),
+    )?;
+    cx.menu_item(
+        MenuId::literal(MENU_CODE),
+        "replace",
+        title,
+        replace,
+        None,
+        5,
+    )?;
     let organize = Action::OrganizeImports;
     let (runner, checker) = (Rc::clone(&assist), Rc::clone(&assist));
     cx.register_command(
@@ -645,6 +667,10 @@ fn activate_assist(
     for (command, words) in [
         (COMMAND_COMPLETE, &["suggest"] as &[_]),
         (COMMAND_RENAME, &["refactor"] as &[_]),
+        (
+            COMMAND_REPLACE,
+            &["refactor", "rule", "pattern", "ssr"] as &[_],
+        ),
         (COMMAND_CODE_ACTIONS, &["quick fix", "refactor"] as &[_]),
         (COMMAND_ORGANIZE_IMPORTS, &["sort", "use"] as &[_]),
     ] {

@@ -338,6 +338,53 @@ fn the_missing_fields_of_a_value_are_added_with_a_key(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// One call is changed by hand. The rule that comes from it changes all others,
+/// once they were shown.
+#[gpui::test]
+fn a_change_made_by_hand_is_repeated_elsewhere(cx: &mut TestAppContext) {
+    const FIELD: &str = "view.language-server.assist.input";
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
+    let base = [&["init"][..], &["add", "."], &["commit", "-m", "Base"]];
+    review::git(&workspace, &base);
+    let (platform, _) = open_rust_main(&workspace, rust_modules());
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    scenarios::enlarge_edit_preview(&mut ui).unwrap();
+    scenarios::prepare_rust_assistance(&mut ui).unwrap();
+    ui.press("end").unwrap();
+    ui.press_repeatedly("left", 3).unwrap();
+    ui.type_text(".trim()").unwrap();
+    let changed = "greeter::greeting(\"RetroWork\".trim())";
+    ui.expect_text_contains("doc.source", changed).unwrap();
+
+    ui.press("shift-f10").unwrap();
+    ui.click("context.editor.repeat-change").unwrap();
+    ui.expect_focused(FIELD).unwrap();
+    let rule = "greeter::greeting($value) ==>> greeter::greeting($value.trim())";
+    ui.expect_text(FIELD, rule).unwrap();
+    ui.press("enter").unwrap();
+    ui.allowing(Duration::from_secs(60), |ui| {
+        ui.expect_text("status.message", "Review changes to 2 files")
+    })
+    .unwrap();
+    let test = workspace.join("greeter/tests/greeting.rs");
+    let original = fs::read_to_string(&test).unwrap();
+    ui.click(scenarios::EDIT_APPLY).unwrap();
+    ui.expect_text(
+        "status.message",
+        "Replaced `greeter::greeting($value)` in 2 files",
+    )
+    .unwrap();
+    // The call that was the example has not changed once more.
+    ui.expect_text_contains("doc.source", changed).unwrap();
+    assert_eq!(
+        fs::read_to_string(&test).unwrap(),
+        original.replace("\"you\"", "\"you\".trim()")
+    );
+}
+
 #[gpui::test]
 fn workspace_edit_preview_uses_the_real_apply_control(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();

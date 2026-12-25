@@ -18,7 +18,7 @@ use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
     COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
     COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_PIN_DOCUMENTATION,
-    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_RESTART_SERVER,
+    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_REPLACE, COMMAND_RESTART, COMMAND_RESTART_SERVER,
     COMMAND_REVIEW_USES, COMMAND_SIGNATURE, COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION,
     COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS, LanguageServerModule, LanguageServers,
     MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS, RequestError, RequestHandle, ServerSpec,
@@ -4554,7 +4554,7 @@ fn a_rename_asks_for_a_name_then_changes_every_file_and_is_undone_together() {
     run(&mut pair.platform, COMMAND_RENAME).unwrap();
     assert_eq!(
         assistance(&pair.platform),
-        ["Rename `greet`: type the new name below and press Enter"]
+        ["Rename `greet`: type the new name and press Enter"]
     );
     assert_eq!(project_requests(&pair.project, "textDocument/rename"), 0);
     // A blank or spaced name is refused before anything is asked.
@@ -4662,6 +4662,76 @@ fn closed_rename_preview_can_cancel_or_apply_and_undo_across_packages() {
     pair.wait_for_status("Undid the language edit");
     assert_eq!(pair.text(pair.main), "greet(); greet();");
     assert_eq!(fs::read_to_string(path).unwrap(), "greet");
+}
+
+/// A rule can find more code than the user thinks of, so all of it is shown
+/// before it changes. Code that has the new form already stays as it is.
+#[test]
+fn code_of_one_form_is_replaced_after_a_preview() {
+    const RULE: &str = "greet() ==>> greet()?";
+    let mut pair = Pair::new(&["--capabilities", r#"{"experimental":{"ssr":true}}"#]);
+    let main = pair.project.uri("main.fake");
+    let closed = pair.project.file("other-package/closed.fake");
+    let replace = |pair: &mut Pair, given: Option<Value>, rule: &str| {
+        let command = CommandId::literal(COMMAND_REPLACE);
+        pair.platform.execute(&command, given.as_ref()).unwrap();
+        let view = ViewId::literal(VIEW_ASSIST);
+        let Some(ViewContent::Tree(tree)) = pair.platform.view_content(&view) else {
+            panic!("no field: {}", pair.platform.shell().status());
+        };
+        let started_with = tree.input.unwrap().initial_text;
+        let submitted = ViewEvent::InputSubmitted(rule.into());
+        assist_event(&mut pair.platform, submitted).map(|()| started_with)
+    };
+    let incomplete = replace(&mut pair, None, "greet()").unwrap_err();
+    assert!(incomplete.contains("==>>"), "{incomplete}");
+    // No answer is scripted yet.
+    assert_eq!(replace(&mut pair, None, RULE).unwrap(), "");
+    pair.wait_for_status("Replace Structurally: no other code has this form");
+
+    let places = |places: Value| {
+        let elsewhere = [replace_at(0, 5, "greet()?")];
+        json!({ "changes": { main.clone(): places, uri_of(&closed): elsewhere } })
+    };
+    answering(
+        &pair.project,
+        &json!({ "experimental/ssr": {
+            "greet()? ==>> greet()?": { "changes": { main.clone(): [replace_at(9, 17, "greet()?")] } },
+            RULE: places(json!([replace_at(0, 7, "greet()?"), replace_at(9, 16, "greet()?")])),
+        }}),
+    );
+    assert_eq!(replace(&mut pair, None, RULE).unwrap(), RULE);
+    pair.wait_for_status("Review changes to 2 files");
+    assert_eq!(pair.text(pair.main), "greet(); greet();");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Replaced `greet()` in 2 files");
+    assert_eq!(pair.text(pair.main), "greet()?; greet();");
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "greet()?");
+    assert_eq!(
+        pair.project.received_of("experimental/ssr").last().unwrap()["params"],
+        json!({
+            "query": RULE,
+            "parseOnly": false,
+            "textDocument": { "uri": main },
+            "position": { "line": 0, "character": 1 },
+            "selections": [],
+        })
+    );
+
+    // Another command can bring the rule. An edit of the file in front is shown
+    // first as well.
+    let given = "greet() ==>> wave()";
+    answering(
+        &pair.project,
+        &json!({ "experimental/ssr": {
+            given: { "changes": { main.clone(): [replace_at(10, 17, "wave()")] } },
+        }}),
+    );
+    let args = json!({ "rule": given });
+    assert_eq!(replace(&mut pair, Some(args), given).unwrap(), given);
+    pair.wait_for_status("Review changes to 1 file");
+    assist_event(&mut pair.platform, PreviewDecision::Cancel.into()).unwrap();
+    assert_eq!(pair.text(pair.main), "greet()?; greet();");
 }
 
 #[test]

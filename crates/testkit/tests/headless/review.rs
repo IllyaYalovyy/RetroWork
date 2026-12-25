@@ -23,7 +23,7 @@ fn id(rest: &str) -> String {
 }
 
 /// Runs Git commands in `root`.
-fn git(root: &Path, commands: &[&[&str]]) {
+pub(super) fn git(root: &Path, commands: &[&[&str]]) {
     let identity = [
         "-c",
         "user.name=RetroWork",
@@ -127,6 +127,7 @@ impl Module for Tests {
         let language = Language {
             tested_code: str::to_owned,
             test_files: |_| Default::default(),
+            rule: |_, _| None,
         };
         projects.register_language(cx, "txt", language)?;
         cx.require_service::<ProjectRegistry>()?

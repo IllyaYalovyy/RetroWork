@@ -18,6 +18,10 @@ pub struct Language {
     /// Returns the sources that only the tests need of the program or library
     /// with this main file.
     pub test_files: fn(&Path) -> BTreeSet<PathBuf>,
+    /// Returns the rule that does to other code what turned the first text into
+    /// the second one, as the language server understands it. There is none if
+    /// more than one expression or type is different.
+    pub rule: fn(&str, &str) -> Option<String>,
 }
 
 impl ProjectWorkspace {

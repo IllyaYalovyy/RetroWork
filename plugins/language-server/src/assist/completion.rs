@@ -412,7 +412,7 @@ impl Assist {
         let Some((spot, fragment)) = self.completion.borrow().live.clone() else {
             return Ok(());
         };
-        let (asked, _) = self.capture(Action::Complete, spot, DiskSnapshot::default(), cx.shell)?;
+        let asked = self.capture(Action::Complete, spot, DiskSnapshot::default(), cx.shell)?;
         let document = asked.spot.document;
         let position = text::position(&fragment.text, asked.spot.point, asked.spot.encoding);
         let serial = {

@@ -1,4 +1,5 @@
-//! Language assistance on request: completion, rename and code actions.
+//! Language assistance on request: completion, rename, replacing and code
+//! actions.
 //!
 //! Assistance actions run from commands on the active document. The import
 //! probe only determines whether the Organize Imports command can be offered.
@@ -7,6 +8,7 @@
 //! Edit takes a change back across all its files.
 
 mod completion;
+pub(crate) mod replace;
 mod snippet;
 
 use std::{
@@ -51,6 +53,8 @@ use crate::{
 pub(crate) enum Action {
     Complete,
     Rename,
+    /// Replaces all code of one form with another.
+    Replace,
     CodeActions,
     OrganizeImports,
 }
@@ -61,6 +65,7 @@ impl Action {
         match self {
             Self::Complete => "Complete",
             Self::Rename => "Rename Symbol",
+            Self::Replace => "Replace Structurally",
             Self::CodeActions => "Code Actions",
             Self::OrganizeImports => "Organize Imports",
         }
@@ -70,6 +75,7 @@ impl Action {
         match self {
             Self::Complete => Completion::METHOD,
             Self::Rename => Rename::METHOD,
+            Self::Replace => replace::METHOD,
             Self::CodeActions | Self::OrganizeImports => CodeActionRequest::METHOD,
         }
     }
@@ -95,6 +101,7 @@ impl Action {
                 new_name: name.to_owned(),
                 work_done_progress_params: Default::default(),
             }),
+            Self::Replace => Ok(replace::params(name, &document, &text, spot)),
             Self::CodeActions | Self::OrganizeImports => {
                 let organize = self == Self::OrganizeImports;
                 let range = match (organize, &spot.selection) {
@@ -141,6 +148,7 @@ impl Action {
             Self::CodeActions => ("code action", "code actions", " at"),
             Self::OrganizeImports => ("organize-imports action", "organize-imports actions", ""),
             Self::Rename => return format!("Renamed{}", subject("")),
+            Self::Replace => return format!("Replaced{}", subject("")),
         };
         match count {
             0 => format!("No {many}{}", subject(relation)),
@@ -200,8 +208,10 @@ struct Asked {
     disk: Arc<DiskSnapshot>,
     generation: u64,
     synchronized: BTreeSet<PathBuf>,
-    /// The word at the cursor, for messages.
+    /// The word at the cursor or the code to replace, for messages.
     word: String,
+    /// The code that a replacement leaves alone.
+    done: replace::Done,
 }
 
 /// What the Assistance view shows.
@@ -213,9 +223,38 @@ struct Shown {
     selected: Option<String>,
     /// Where choices were asked for, so that picking one can be checked.
     asked: Option<Asked>,
-    /// A rename waiting for its new name.
-    rename: Option<Spot>,
+    /// A request that waits for what the user types.
+    input: Option<Input>,
+    /// What helps the user to type it.
+    notes: &'static [&'static str],
     preview: Option<Preview>,
+}
+
+impl Shown {
+    /// Asks the user whether to make `edit`.
+    fn preview(edit: WorkspaceEdit, applied_summary: String) -> Self {
+        Self {
+            summary: format!("Review changes to {}", files_text(edit.len())),
+            preview: Some(Preview {
+                edit,
+                applied_summary,
+                created: None,
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+/// A request that waits for a text in the input field of the view.
+#[derive(Clone)]
+struct Input {
+    action: Action,
+    spot: Spot,
+    /// What the field has at first.
+    text: String,
+    placeholder: &'static str,
+    /// Another number empties the field.
+    revision: u64,
 }
 
 struct Preview {
@@ -274,6 +313,8 @@ pub(crate) struct Assist {
     imports: Rc<RefCell<Option<(ImportTarget, ImportProbe)>>>,
     shown: RefCell<Shown>,
     last_edit: RefCell<Option<Preview>>,
+    /// The last rule, which the user may want to correct.
+    rule: RefCell<String>,
     snapshot: RefCell<Option<Cancellation>>,
     disk_task: RefCell<Option<Preview>>,
     worker: RefCell<Option<thread::JoinHandle<()>>>,
@@ -289,6 +330,7 @@ impl Assist {
             imports: Rc::default(),
             shown: RefCell::default(),
             last_edit: RefCell::default(),
+            rule: RefCell::default(),
             snapshot: RefCell::default(),
             disk_task: RefCell::default(),
             worker: RefCell::default(),
@@ -335,8 +377,8 @@ impl Assist {
         }
     }
 
-    /// Runs `action` in the active document. Rename first
-    /// asks for the new name in the view.
+    /// Runs `action` in the active document. Rename and Replace first ask for
+    /// the new name or the rule in the view.
     pub(crate) fn run(
         self: &Rc<Self>,
         action: Action,
@@ -359,8 +401,14 @@ impl Assist {
             }
             return result;
         }
-        if action != Action::Rename {
+        if action == Action::OrganizeImports {
             return self.ask(action, spot, "", cx);
+        }
+        if action == Action::Replace {
+            let given = cx.args.and_then(|args| args.get("rule")?.as_str());
+            let rule = given.map_or_else(|| self.rule.borrow().clone(), str::to_owned);
+            self.ask_for_rule(spot, rule, cx.shell);
+            return Ok(());
         }
         let word = text::word_at(&session.text(), spot.point);
         if word.is_empty() {
@@ -368,19 +416,37 @@ impl Assist {
                 "Rename Symbol: put the cursor in a name first",
             ));
         }
-        self.withdraw();
-        *self.shown.borrow_mut() = Shown {
-            summary: format!("Rename `{word}`: type the new name below and press Enter"),
-            rename: Some(spot),
+        let shown = Shown {
+            summary: format!("Rename `{word}`: type the new name and press Enter"),
+            input: Some(self.input(action, spot, String::new())),
             ..Shown::default()
         };
-        cx.shell.show_view(ViewId::literal(VIEW_ASSIST));
-        cx.shell
-            .request_focus(FocusTarget::ViewInput(ViewId::literal(VIEW_ASSIST)));
+        self.ask_user(shown, cx.shell);
         cx.shell.set_status(format!(
             "Rename `{word}`: enter the new name in the Assistance view"
         ));
         Ok(())
+    }
+
+    /// A field that starts with `text`, for the request at `spot`.
+    fn input(&self, action: Action, spot: Spot, text: String) -> Input {
+        self.presentation.set(self.presentation.get() + 1);
+        Input {
+            action,
+            spot,
+            text,
+            placeholder: "New name for Rename Symbol, then press Enter",
+            revision: self.presentation.get(),
+        }
+    }
+
+    /// Shows the input field of the view with the keyboard in it.
+    fn ask_user(&self, shown: Shown, shell: &mut Shell) {
+        self.withdraw();
+        *self.shown.borrow_mut() = shown;
+        let view = ViewId::literal(VIEW_ASSIST);
+        shell.show_view(view.clone());
+        shell.request_focus(FocusTarget::ViewInput(view));
     }
 
     /// Withdraws the request still waiting for an answer.
@@ -412,7 +478,7 @@ impl Assist {
         self.withdraw();
         if matches!(
             action,
-            Action::Rename | Action::CodeActions | Action::OrganizeImports
+            Action::Rename | Action::Replace | Action::CodeActions | Action::OrganizeImports
         ) && let Some(root) = self.servers.root(spot.document)
         {
             let cancellation = Cancellation::default();
@@ -457,29 +523,43 @@ impl Assist {
         disk: DiskSnapshot,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
+        let asked = self.capture(action, spot, disk, cx.shell)?;
+        if action == Action::Replace {
+            return self.find_replaced(asked, name, cx);
+        }
+        let (this, first, new_name) = (Rc::clone(self), asked.clone(), name.to_owned());
+        let reply = move |result, cx: &mut CommandContext<'_>| match action {
+            Action::Rename => this.rename_reply(first, Some(&new_name), result, cx),
+            _ => this.reply(action, first, result, cx),
+        };
+        self.request(&asked, name, reply, cx)
+    }
+
+    /// Sends the request of `asked` with `name`, a new name or a rule.
+    fn request(
+        &self,
+        asked: &Asked,
+        name: &str,
+        reply: impl FnOnce(Result<crate::servers::Answered, RequestError>, &mut CommandContext<'_>)
+        + 'static,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (action, spot) = (asked.action, &asked.spot);
         let title = action.title();
-        let (asked, session) = self.capture(action, spot, disk, cx.shell)?;
-        let status = format!("{title}: asking about `{}`…", asked.word);
-        let this = Rc::clone(self);
-        let requested_name = name.to_owned();
-        let request_spot = asked.spot.clone();
+        let fail = |error| CommandError::failed(format!("{title}: {error}"));
+        let session = spot.session(cx.shell);
+        let session = session.ok_or_else(|| fail(RequestError::Outdated))?;
         let handle = (self.servers)
             .request_synced(
                 cx.shell,
-                asked.spot.document,
+                spot.document,
                 action.method(),
-                |identifier| action.params(identifier, &request_spot, &session, name),
-                move |result, cx| {
-                    if action == Action::Rename {
-                        this.rename_reply(asked, Some(&requested_name), result, cx);
-                    } else {
-                        this.reply(action, asked, result, cx);
-                    }
-                },
+                |identifier| action.params(identifier, spot, &session, name),
+                reply,
             )
-            .map_err(|error| CommandError::failed(format!("{title}: {error}")))?;
+            .map_err(fail)?;
         *self.pending.borrow_mut() = Some(handle);
-        cx.shell.set_status(status);
+        (cx.shell).set_status(format!("{title}: asking about `{}`…", asked.word));
         Ok(())
     }
 
@@ -490,7 +570,7 @@ impl Assist {
         mut spot: Spot,
         disk: DiskSnapshot,
         shell: &Shell,
-    ) -> Result<(Asked, DocumentSession), CommandError> {
+    ) -> Result<Asked, CommandError> {
         let title = action.title();
         let session = spot
             .session(shell)
@@ -513,9 +593,10 @@ impl Assist {
             generation: self.servers.generation(spot.document).unwrap_or_default(),
             synchronized: BTreeSet::new(),
             word: text::word_at(&text, word_point),
+            done: replace::Done::default(),
             spot,
         };
-        Ok((asked, session))
+        Ok(asked)
     }
 
     /// Uses the first answer only to find closed targets. The second answer
@@ -601,20 +682,23 @@ impl Assist {
         cx: &mut CommandContext<'_>,
     ) {
         self.pending.take();
+        let action = asked.action;
         let result = (|| {
             let answer = result.map_err(|error| error.to_string())?;
-            let incomplete = || {
-                answer
-                    .loading
-                    .clone()
-                    .map(|name| RequestError::Loading(name).to_string())
+            let nothing = || {
+                let loading = answer.loading.clone().map(RequestError::Loading);
+                let replaced = || {
+                    (action == Action::Replace).then(|| "no other code has this form".to_owned())
+                };
+                loading.map(|error| error.to_string()).or_else(replaced)
             };
-            let files = answers::rename(answer.value)?.ok_or_else(|| {
-                incomplete().unwrap_or_else(|| "there is nothing to rename here".into())
+            let mut files = answers::rename(answer.value)?.ok_or_else(|| {
+                nothing().unwrap_or_else(|| "there is nothing to rename here".into())
             })?;
+            asked.done.leave_out(&mut files);
             if let Some(name) = discovery_name
                 && self
-                    .retry(asked.clone(), Action::Rename, name, None, &files, cx)
+                    .retry(asked.clone(), action, name, None, &files, cx)
                     .map_err(|error| error.to_string())?
             {
                 return Ok(None);
@@ -623,19 +707,19 @@ impl Assist {
                 .plan(&asked, &files, cx.shell)
                 .map_err(|error| error.to_string())?;
             if plan.is_empty()
-                && let Some(message) = incomplete()
+                && let Some(message) = nothing()
             {
                 return Err(message);
             }
             let word = asked.word;
             let summary = match plan.len() {
                 0 => format!("Renaming `{word}` changed nothing"),
-                changed => format!(
-                    "{} in {}",
-                    Action::Rename.summary(0, &word),
-                    files_text(changed)
-                ),
+                changed => format!("{} in {}", action.summary(0, &word), files_text(changed)),
             };
+            // A rule can find more than the user thinks of.
+            if action == Action::Replace {
+                return Ok(Some(Shown::preview(plan, summary)));
+            }
             self.offer(plan, summary, cx.shell)
                 .map(Some)
                 .map_err(|error| error.to_string())
@@ -643,7 +727,7 @@ impl Assist {
         match result {
             Ok(Some(shown)) => self.show(shown, cx.shell),
             Ok(None) => {}
-            Err(error) => report(cx.shell, Action::Rename, &error),
+            Err(error) => report(cx.shell, action, &error),
         }
     }
 
@@ -866,15 +950,7 @@ impl Assist {
         shell: &mut Shell,
     ) -> Result<Shown, EditError> {
         if edit.needs_preview() {
-            return Ok(Shown {
-                summary: format!("Review changes to {}", files_text(edit.len())),
-                preview: Some(Preview {
-                    edit,
-                    applied_summary,
-                    created: None,
-                }),
-                ..Shown::default()
-            });
+            return Ok(Shown::preview(edit, applied_summary));
         }
         if !edit.is_empty() {
             edit.apply(shell)?;
@@ -1125,22 +1201,38 @@ impl Assist {
         }
     }
 
+    /// Sends the request that waited for `text`.
+    fn submit(
+        self: &Rc<Self>,
+        text: &str,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let input = self.shown.borrow().input.clone();
+        match input {
+            Some(Input {
+                action: Action::Replace,
+                spot,
+                ..
+            }) => self.replace_with(text, spot, cx),
+            Some(Input { spot, .. }) => self.rename_to(text, spot, cx),
+            None => Err(CommandError::failed("Run Rename Symbol first")),
+        }
+    }
+
     /// Asks the server to rename the symbol where Rename Symbol was run.
     fn rename_to(
         self: &Rc<Self>,
         name: &str,
+        spot: Spot,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let name = name.trim();
-        let Some(spot) = self.shown.borrow().rename.clone() else {
-            return Err(CommandError::failed("Run Rename Symbol first"));
-        };
         if name.is_empty() || name.contains(char::is_whitespace) {
             return Err(CommandError::failed(
                 "Rename Symbol: the new name must be one word",
             ));
         }
-        self.shown.borrow_mut().rename = None;
+        self.shown.borrow_mut().input = None;
         self.ask(Action::Rename, spot, name, cx)
     }
 
@@ -1394,7 +1486,7 @@ fn diagnostics_in(
 }
 
 /// Shows the latest answer; activating a choice applies it, and Enter in the
-/// input field submits the new name of a rename.
+/// input field submits the new name or the rule.
 pub(crate) struct AssistView(pub(crate) Rc<Assist>);
 
 impl ViewProvider for AssistView {
@@ -1414,6 +1506,8 @@ impl ViewProvider for AssistView {
                 let label = format!("{}  {}", choice.label, choice.detail);
                 TreeNode::leaf(format!("choice:{index}"), label.trim_end())
             });
+        let notes = (shown.notes.iter().enumerate())
+            .map(|(index, note)| TreeNode::leaf(format!("note:{index}"), *note));
         let roots = if shown.summary.is_empty() {
             Vec::new()
         } else {
@@ -1421,15 +1515,17 @@ impl ViewProvider for AssistView {
                 "summary",
                 shown.summary.clone(),
                 true,
-                choices.collect(),
+                choices.chain(notes).collect(),
             )]
         };
         ViewContent::Tree(TreeModel {
             roots,
             selected: shown.selected.clone(),
             empty_hint: "Use the Code menu on a source file.".into(),
-            input: shown.rename.is_some().then(|| InputModel {
-                placeholder: "New name for Rename Symbol, then press Enter".into(),
+            input: shown.input.as_ref().map(|input| InputModel {
+                initial_text: input.text.clone(),
+                revision: input.revision,
+                placeholder: input.placeholder.into(),
                 ..InputModel::default()
             }),
             ..TreeModel::default()
@@ -1474,7 +1570,7 @@ impl ViewProvider for AssistView {
             }
             ViewEvent::InputSubmitted(name) => {
                 self.0.idle().map_err(CommandError::failed)?;
-                self.0.rename_to(&name, cx)
+                self.0.submit(&name, cx)
             }
             _ => Ok(()),
         }

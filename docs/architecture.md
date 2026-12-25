@@ -1791,9 +1791,17 @@ Markdown, which the workbench draws with the text view of the component library.
 and Code Actions for the active document's cursor, one request at a time; a
 new request withdraws the one waiting. Answers are read in `answers.rs` with
 `lsp-types` into choices, capped at 1000 items.
+`assist/replace.rs` sends a rule of rust-analyzer's structural replace the same
+way. It first asks which code has the new form already and leaves that alone,
+since `load($x)?` still has `load($x)` in it. The edit is always shown before it
+is made. `git/workbench/repeat.rs` of the Projects module makes such a rule from
+the change at the caret: it takes only this change back, and the module that
+registered the language compares the two texts. For Rust, `rule.rs` finds the
+smallest expression, type or pattern that is different, and leaves open what both
+sides have in common.
 The Assistance view is a tree with the heading, then its choices; its
-input field holds the name for Rename Symbol. Activating a choice or submitting
-a new name prepares the edit. The adapter reads text edits and ordered
+input field holds the name for Rename Symbol or the rule. Activating a choice or
+submitting the field prepares the edit. The adapter reads text edits and ordered
 create, rename and delete operations with `lsp-types`. It checks the
 open-document revisions recorded when the request was sent and the optional
 versions returned by the server. Before sending rename or code-action

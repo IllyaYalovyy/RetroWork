@@ -602,18 +602,28 @@ pub(super) fn sparse_parent(index: &gix::index::State, relative: &Path) -> bool 
         })
 }
 
-/// Compares UTF-8 buffer text to stage zero, applying built-in Git attributes.
-/// Conflict stages, binary blobs and oversized inputs have no line marks.
+/// Compares UTF-8 buffer text to stage zero. A file without a [`baseline`] has
+/// no line marks.
 pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(usize, Kind)>> {
-    let empty = Vec::new();
+    let Some((before, after)) = baseline(path, text)? else {
+        return Ok(Vec::new());
+    };
+    let lines = text.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    Ok(line_changes(&before, &after, lines, limit))
+}
+
+/// The staged text of the file at `path`, and `text` as Git would store it, by
+/// the built-in attributes. Both have the lines of `text` where nothing changed.
+/// There is none for conflict stages, binary blobs and oversized inputs.
+pub(super) fn baseline(path: &Path, text: &str) -> gix::Result<Option<(String, String)>> {
     if text.contains('\0') || text.len() > MAX_TEXT_BYTES {
-        return Ok(empty);
+        return Ok(None);
     }
     let Some(mut repo) = discover(path.parent().unwrap_or(path))? else {
-        return Ok(empty);
+        return Ok(None);
     };
     let Some(relative) = repo.workdir().and_then(|root| path.strip_prefix(root).ok()) else {
-        return Ok(empty);
+        return Ok(None);
     };
     let index = read_index(&repo, &AtomicBool::new(false))?;
     let mut attrs = repo.attributes(
@@ -626,7 +636,7 @@ pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(
     let matched = attrs.at_path(relative, None)?;
     matched.matching_attributes(&mut matches);
     if binary_attribute(&repo, &matches) {
-        return Ok(empty);
+        return Ok(None);
     }
     let key = BStr::new(relative.as_os_str().as_bytes());
     let baseline = if let Some(entry) =
@@ -637,7 +647,7 @@ pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(
             gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE
         ) || repo.find_header(entry.id)?.size() > MAX_TEXT_BYTES as u64
         {
-            return Ok(empty);
+            return Ok(None);
         }
         repo.find_blob(entry.id)?.take_data()
     } else {
@@ -647,32 +657,22 @@ pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(
             ));
         }
         if index.entry_by_path(key).is_some() || matched.is_excluded() {
-            return Ok(empty);
+            return Ok(None);
         }
         Vec::new()
     };
     drop(attrs);
     let relative = relative.to_owned();
     let normalized = stored_text(&mut repo, &index, &relative, text)?;
-    let (Ok(before), Ok(after)) = (
-        std::str::from_utf8(&baseline),
-        std::str::from_utf8(&normalized),
-    ) else {
-        return Ok(empty);
+    let (Ok(before), Ok(after)) = (String::from_utf8(baseline), String::from_utf8(normalized))
+    else {
+        return Ok(None);
     };
-    if normalized.len() > MAX_TEXT_BYTES
-        || baseline.contains(&0)
-        || normalized.contains(&0)
-        || after.lines().count() != text.lines().count()
-    {
-        return Ok(empty);
-    }
-    Ok(line_changes(
-        before,
-        after,
-        text.bytes().filter(|byte| *byte == b'\n').count() + 1,
-        limit,
-    ))
+    let is_comparable = after.len() <= MAX_TEXT_BYTES
+        && !before.contains('\0')
+        && !after.contains('\0')
+        && after.lines().count() == text.lines().count();
+    Ok(is_comparable.then_some((before, after)))
 }
 
 /// `text`, that of the file at `relative`, as Git would store it. It has one

@@ -1697,3 +1697,13 @@ distribution, and util-linux is.
 default value, and tells which of these no test notices. A review asks about the
 changes that are there: taking one back is the change to try. cargo-mutants also
 builds a copy of the project, and knows no other build tool.
+
+## Refactoring by example
+
+Use rust-analyzer's structural replace, `experimental/ssr`, to find and change
+code of one form. It resolves names, so another function with the same name is
+left alone, and it writes paths that are right in each file. A text or syntax
+search such as `ast-grep` does neither. The rule comes from a change that the
+user made, by comparing two syntax trees of the `ra_ap_syntax` crate that the
+Rust module already uses. No language model is asked: the same example always
+gives the same rule, and the user can read and correct it.

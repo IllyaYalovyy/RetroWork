@@ -625,7 +625,9 @@ to closed files, but the marks of such a file are right when it is opened.
   Completions show their kind, their type, the letters that match, and the
   documentation of the selected one; a function is inserted with its
   parentheses.
-  Rename Symbol (F2) takes the new name in the Assistance view. Show
+  Rename Symbol (F2) takes the new name in the Assistance view. Repeat Change
+  Elsewhere makes a rule from a change at the caret and does the same to all
+  code of this form, and Replace Structurally takes a typed rule. Show
   Documentation (Ctrl+Alt+D) and Signature Help (Ctrl+Shift+Space) open the
   Documentation pane on the right, which follows the caret while it is open and
   not pinned. Multi-file edits and edits to closed

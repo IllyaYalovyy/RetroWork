@@ -303,8 +303,18 @@ impl Module for FakeModule {
                 code.collect::<Vec<_>>().join("\n")
             },
             test_files: |main| [main.with_file_name("checks.src")].into(),
+            rule: |old, new| {
+                let mut lines = old.lines().zip(new.lines()).filter(|(old, new)| old != new);
+                let (old, new) = lines.next()?;
+                lines.next().is_none().then(|| format!("{old} -> {new}"))
+            },
         };
         workspace.register_language(cx, "src", language)?;
+        cx.command(command("language-server.replace"), "Replace", |cx| {
+            let rule = cx.string_arg("rule")?;
+            cx.shell.set_status(format!("asked for {rule}"));
+            Ok(())
+        })?;
         cx.command(command("test.import-created"), "Import generated files", {
             let workspace = workspace.clone();
             move |cx| {
@@ -5363,6 +5373,38 @@ fn commit(root: &Path) {
             .status();
         assert!(git.unwrap().success());
     }
+}
+
+/// The rule is about the change at the caret alone, against the staged text in
+/// an editor and against the chosen text in a review.
+#[test]
+fn a_change_at_the_caret_becomes_a_rule_for_other_code() {
+    let directory = project("");
+    let root = canonical(&directory);
+    let main = root.join("main.src");
+    fs::write(&main, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    commit(&root);
+    let mut platform = platform();
+    open(&mut platform, &root);
+    let session = editor_session(&mut platform, &main);
+    session.edit("one\n2\nthree\n4\n5\n".into());
+    let repeat = |platform: &mut Platform, line| {
+        session.set_cursor(TextPoint::new(line, 1));
+        platform.shell_mut().set_status("");
+        execute(platform, "git.repeat-change").unwrap();
+        settle(platform, "the change is read", |platform| {
+            !platform.shell().status().is_empty()
+        });
+        platform.shell().status().to_owned()
+    };
+    assert_eq!(repeat(&mut platform, 2), "asked for two -> 2");
+    let nothing = repeat(&mut platform, 3);
+    assert!(
+        nothing.contains("Put the caret in changed lines"),
+        "{nothing}"
+    );
+    let unclear = repeat(&mut platform, 4);
+    assert!(unclear.contains("There is no rule"), "{unclear}");
 }
 
 #[test]

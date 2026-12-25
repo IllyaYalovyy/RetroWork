@@ -228,7 +228,7 @@ impl File {
 }
 
 /// `text` without `changes`, or `None` if these are none.
-fn undone(base: &str, text: &str, changes: &[LineChange]) -> Option<String> {
+pub(super) fn undone(base: &str, text: &str, changes: &[LineChange]) -> Option<String> {
     let (range, old) = undo_changes(base, text, changes)?;
     Some([&text[..range.start], &old, &text[range.end..]].concat())
 }

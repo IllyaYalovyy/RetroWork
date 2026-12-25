@@ -387,6 +387,8 @@ impl Server {
 
         let caps = &self.capabilities;
         let supported = match method {
+            crate::assist::replace::METHOD => (caps.experimental.as_ref())
+                .is_some_and(|caps| caps.get("ssr") == Some(&true.into())),
             SemanticTokensFullRequest::METHOD => {
                 self.spec.language_id == "rust" && crate::semantic::full_options(caps).is_some()
             }

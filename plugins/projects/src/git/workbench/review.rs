@@ -412,6 +412,12 @@ impl Review {
         self.state.borrow().model.boxes == Boxes::Stage
     }
 
+    /// The text that a listed file is compared with.
+    pub(super) fn base_of(&self, file: &Path) -> Option<Arc<str>> {
+        let path = file.strip_prefix(&self.root).ok()?;
+        self.file(&navigation::file_id(path))?.base.clone()
+    }
+
     /// The text of the file `id` in the last commit.
     fn committed(&self, id: &str) -> Option<Arc<str>> {
         let state = self.state.borrow();

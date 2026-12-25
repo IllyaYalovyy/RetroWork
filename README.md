@@ -1050,6 +1050,16 @@ network nor your other programs. This needs Linux with user namespaces and
 util-linux 2.39. Elsewhere the tests do not run, and the panel says why. They do
 not run either if the project is built into a folder outside of itself.
 
+Change code of one form in all places without AI. Change one place by hand, leave
+the caret there and choose **Repeat Change Elsewhere…** in the context menu, in an
+editor or in a review. RetroWork makes a rule from your change, for example
+`open($path, true) ==>> open_new($path)`, and shows it in *Assistance*, where you
+can correct it. `Enter` finds the other places by their meaning: `$path` is any
+code, and only calls of this very function are found, so keep the old function
+until then. A method is found by its name, whatever type has it. You see all
+changes before they are made. Code > Replace Structurally… takes a rule that you
+type.
+
 Rename Symbol (`F2`) asks for the new name in the *Assistance* view. Edits to
 several files or any closed file show
 a line-by-line preview in *Assistance*. **Apply** makes the changes and

@@ -17,7 +17,9 @@
 //! - `fake/publish` by publishing its parameters as diagnostics, then with
 //!   `null`;
 //! - navigation and assistance requests with the value for that method in
-//!   the `--answers` JSON file, or `null`.
+//!   the `--answers` JSON file, or `null`;
+//! - `experimental/ssr` with the value for the `query` in the value for that
+//!   method, or `null`.
 //!
 //! Options change that behaviour:
 //!
@@ -467,6 +469,11 @@ fn main() {
                     } else {
                         send(Response::new_ok(request.id, reply));
                     }
+                }
+                "experimental/ssr" => {
+                    let answers = navigation_answer(&options, &request.method);
+                    let query = request.params["query"].as_str().unwrap_or_default();
+                    send(Response::new_ok(request.id, &answers[query]));
                 }
                 method if SCRIPTED.contains(&method) && options.defer_answers => {
                     deferred.push((request.id, request.method));
