@@ -1110,7 +1110,8 @@ another language edit until that operation finishes. If an affected buffer
 changes during the operation, RetroWork restores its disk writes and
 keeps the newer text. If an outside writer changes a file just published by the
 edit, RetroWork keeps the outside change and restores the other writes.
-Editing, closing, or saving an affected tab after Apply prevents this undo.
+Editing or closing an affected tab after Apply prevents this undo. Saving it does
+not, unless the edit moved or deleted its file.
 Regular UTF-8 files within the server's workspace are eligible for disk edits. Ignored
 files, generated output, directory operations and actions that require a
 separate server command are outside this workflow.

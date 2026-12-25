@@ -397,6 +397,9 @@ impl FileChange<Baseline> {
                         .resource
                         .as_ref()
                         .is_some_and(|resource| resource.destination.is_none());
+                // A save leaves the text as it is. It only matters to an edit of
+                // the file itself, or one that was planned from the saved text.
+                let reads_file = open.resource.is_some() || open.searched_disk.is_some();
                 let unchanged = shell
                     .document(open.document)
                     .and_then(|document| document.provider.session())
@@ -406,7 +409,8 @@ impl FileChange<Baseline> {
                             && session.removed_by_edit() == detached
                             && session == open.session
                             && session.revision() == open.revision
-                            && session.baseline().load(Ordering::Acquire) == open.saved
+                            && (!reads_file
+                                || session.baseline().load(Ordering::Acquire) == open.saved)
                     });
                 if unchanged {
                     Ok(())

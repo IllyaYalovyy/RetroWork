@@ -4658,9 +4658,17 @@ fn closed_rename_preview_can_cancel_or_apply_and_undo_across_packages() {
     pair.wait_for_status("Renamed");
     assert_eq!(pair.text(pair.main), "hello(); greet();");
     assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+    // The user can save the open file to try the edit, and still undo it.
+    let main = session(&pair.platform, pair.main).unwrap();
+    execute(&mut pair.platform, retrowork_editor::COMMAND_SAVE);
+    settle(&mut pair.platform, "the open file is saved", |_| {
+        !main.status().saving
+    });
+    assert!(!main.status().dirty);
     run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
     pair.wait_for_status("Undid the language edit");
     assert_eq!(pair.text(pair.main), "greet(); greet();");
+    assert!(main.status().dirty);
     assert_eq!(fs::read_to_string(path).unwrap(), "greet");
 }
 
