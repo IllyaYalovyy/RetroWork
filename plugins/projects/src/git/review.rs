@@ -61,6 +61,8 @@ pub(super) struct Snapshot {
     pub(super) entries: BTreeMap<String, Option<String>>,
     /// Which files are missing from the lists.
     pub(super) note: Option<String>,
+    /// The files that were to stay listed.
+    pub(super) kept: BTreeSet<PathBuf>,
     /// Which commit is the last one, unless there is none yet.
     pub(super) head: Option<String>,
     /// The older commits that the files can be compared with.
@@ -225,6 +227,7 @@ impl Reader {
                 texts: None,
             };
             let mut snapshot = self.read_uncommitted(&worktree, &mut texts)?;
+            snapshot.kept.clone_from(&wanted.keep);
             snapshot.head = (repo.head_commit().and_then(|head| Title::of(&head)).ok())
                 .map(|title| title.since());
             snapshot.choices = self.comparer.choices(&repo, wanted.chosen.as_ref());
@@ -333,10 +336,12 @@ impl Known {
                 (none, Some(problem))
             }
         };
+        let clean = source.staged.is_none() && source.unstaged.is_none();
         let change = |had_file: bool| match source.unstaged {
             Some(Kind::Conflicted) => FileChange::Conflicted,
             _ if source.working.is_none() => FileChange::Deleted,
             _ if !had_file => FileChange::Added,
+            _ if clean => FileChange::Unchanged,
             _ => FileChange::Modified,
         };
         let file = |change, old_path, base: &Text, state| ReviewFile {
@@ -352,6 +357,7 @@ impl Known {
             state,
             discards: true,
             problem: problem.clone(),
+            uses: None,
         };
         let in_index = match (source.staged, source.unstaged) {
             (None, _) => Staged::No,
@@ -592,7 +598,7 @@ mod tests {
         assert_eq!(problem("wide.txt"), "The file is larger than 1 MiB");
         // A file that the user is in stays without a change, and one that Git
         // never saw is left out.
-        assert!(file(&first, "same.txt").changes.is_empty());
+        assert_eq!(file(&first, "same.txt").change, FileChange::Unchanged);
         assert_eq!(first.commit.len(), 6);
 
         write("lines.crlf", b"one\r\nfour\r\n");

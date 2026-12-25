@@ -213,6 +213,7 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Go to the next or previous file | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up |
 | Stage or unstage a change | Its check box, or Ctrl+Alt+A at the caret |
 | Undo a change | Its arrow button, or Ctrl+Alt+R at the caret |
+| Show who uses the function at the caret, or leave that | Ctrl+F12 |
 | Stage, open or discard a whole file | The buttons in its header |
 | Compare with the last commit, with what is staged or with another branch | The list in the toolbar |
 | Show the texts in one column, or all unchanged lines | The other toolbar buttons |
@@ -228,6 +229,17 @@ shows the first one with their number beside it, for example **×12**. The
 others are in rows that tell what they do, and a click shows them. Staging the
 first one includes those that are still hidden. A new number, sign or
 indentation is never hidden, because its effect depends on the line.
+
+A changed function may break code that nobody touched. Put the caret in it and
+choose Go > Show Uses in Review (Ctrl+F12). The review then also shows the
+calls in files without changes, and Ctrl+Alt+J goes through them like through
+the changes. Edit them in place. A method that implements a trait of the
+project has the calls through that trait too, and the method of a trait has its
+implementations. For a type, a field or a selected name the review shows where
+that is mentioned. The same key inside a caller goes one step further up, and
+for the same function a second time, or the **×** in the toolbar, it leaves
+only the changes. Files that Git ignores and those outside the worktree are
+only counted.
 
 To review a whole branch, choose the main branch in the list of the toolbar.
 The review then has everything that changed since your branch left it: its

@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use retrowork_platform::changes::{
     Block, ChangeLayout, Edit, HiddenSet, SideLayout, Sides, Staged, editor_lines, edits,
-    line_changes, staged, take_changes, undo_changes, word_changes,
+    line_after, line_changes, staged, take_changes, undo_changes, word_changes,
 };
 
 /// A small generator that gives the same numbers in every run.
@@ -367,4 +367,20 @@ fn a_change_is_staged_when_nothing_of_it_is_left() {
         staged(change, &first, &line_changes(index, edited)),
         Staged::Partly
     );
+}
+
+#[test]
+fn a_line_is_followed_through_edits_around_it_and_of_it() {
+    let old = "a\nb\nc\nd\ne\nf\n";
+    let after = |new: &str, line| line_after(&line_changes(old, new), line);
+    assert_eq!(after(old, 2), Some(2));
+    // Lines come in above, right above, and go away.
+    assert_eq!(after("0\n0\na\nb\nc\nd\ne\nf\n", 2), Some(4));
+    assert_eq!(after("a\nb\n0\nc\nd\ne\nf\n", 2), Some(3));
+    assert_eq!(after("a\nb\n0\nc\nd\ne\nf\n", 1), Some(1));
+    assert_eq!(after("c\nd\ne\nf\n", 2), Some(0));
+    // The line itself is edited, joined with the next one, or gone.
+    assert_eq!(after("a\nb\nC\nd\ne\nf\n", 2), Some(2));
+    assert_eq!(after("a\nb\nC D\ne\nf\n", 3), Some(2));
+    assert_eq!(after("a\nb\nd\ne\nf\n", 2), None);
 }

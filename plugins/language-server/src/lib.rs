@@ -61,6 +61,7 @@ mod servers;
 mod source;
 mod symbols;
 mod text;
+mod uses;
 
 use std::{
     cell::RefCell,
@@ -90,6 +91,7 @@ pub use servers::{
 };
 pub use servers::{file_uri, path_of};
 pub use text::Encoding;
+pub use uses::COMMAND_REVIEW_USES;
 
 /// Module id that adapter modules depend on.
 pub const MODULE_ID: &str = "retrowork.language-server";
@@ -399,6 +401,7 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.provide(Rc::clone(&navigation))?;
     cx.observe_documents(navigation.clone());
     activate_navigation(cx, navigation)?;
+    uses::contribute(cx, Rc::clone(&servers))?;
     let assist = Rc::new(Assist::new(Rc::clone(&servers)));
     cx.provide(Rc::clone(&assist))?;
     cx.manage(assist.clone());

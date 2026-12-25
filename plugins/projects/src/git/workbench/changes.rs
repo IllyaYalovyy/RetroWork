@@ -3,7 +3,7 @@
 //! The files of a review since an older commit follow, each with a checkbox
 //! that tells whether the user reviewed it.
 
-use retrowork_platform::{CommandDefinition, FocusTarget, RowAction};
+use retrowork_platform::{CommandDefinition, FocusTarget, RowAction, review::FileChange};
 
 use super::{
     review::{Progress, open_document, save_exactly},
@@ -390,7 +390,8 @@ impl Git {
         let (reviewed, count) = model.progress?;
         let id = format!("{REVIEW}{}", worktree_row_id(root));
         let generated = repos.generated(root, &self.workspace.open_projects());
-        let rows = (model.files.iter()).filter_map(|file| {
+        let changed = (model.files.iter()).filter(|file| file.change != FileChange::Unchanged);
+        let rows = changed.filter_map(|file| {
             let path = navigation::file_id_path(&file.id)?;
             let row = file_row(
                 format!("{REVIEW}{}", change_row_id(root, &path)),

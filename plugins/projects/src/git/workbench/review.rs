@@ -10,10 +10,13 @@ use retrowork_platform::{
     NativeValue, OpenedDocument, SourceStyle,
     changes::{Staged, take_changes},
     document_session::SourceEvent,
-    review::{Boxes, FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel, ReviewPlace},
+    review::{
+        Boxes, FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel, ReviewPlace,
+        ReviewUses,
+    },
 };
 
-use super::{compare::CHOOSE, *};
+use super::{compare::CHOOSE, uses::Uses, *};
 use crate::git::{
     comparison::{Comparison, Since},
     mutation::{self, Target},
@@ -123,6 +126,7 @@ struct State {
     /// The file the user was in when its changes were committed or discarded
     /// elsewhere. It does not stay listed without changes.
     done: Option<String>,
+    uses: Option<Uses>,
     reveal: Option<ReviewPlace>,
     style: SourceStyle,
     model: Rc<ReviewModel>,
@@ -150,6 +154,16 @@ impl State {
             (Some(Ok(snapshot)), Base::Since(since)) => {
                 self.show_since(since, snapshot, &mut model);
             }
+        }
+        if let Some(uses) = &mut self.uses
+            && let Some(Ok(snapshot)) = &self.snapshot
+        {
+            model.files = uses.arrange(model.files);
+            if let Some((file, line)) = uses.enter(&model.files, &snapshot.kept) {
+                self.reveal = Some(next_place(self.reveal.as_ref(), file, Some(line)));
+                model.reveal.clone_from(&self.reveal);
+            }
+            model.uses = Some(uses.shown(&model.files));
         }
         if *self.model != model {
             self.model = Rc::new(model);
@@ -232,22 +246,23 @@ impl State {
                 &comparison.files
             }
         };
-        let left: Vec<_> = (files.iter())
-            .filter(|compared| {
-                let file = &compared.file;
-                file.state != Staged::Yes || self.unsaved.contains(&file.id)
-            })
-            .map(|compared| Arc::clone(&compared.open))
-            .collect();
-        model.progress = Some((files.len() - left.len(), files.len()));
+        let changed = (files.iter()).map(|compared| &compared.file);
+        let changed = changed.filter(|file| file.change != FileChange::Unchanged);
+        let left = |file: &ReviewFile| file.state != Staged::Yes || self.unsaved.contains(&file.id);
+        let count = changed.clone().count();
+        model.progress = Some((changed.filter(|file| !left(file)).count(), count));
+        let used = |id: &str| self.uses.as_ref().is_some_and(|uses| uses.are_in(id));
         model.files = if self.hides_reviewed {
-            left
+            (files.iter())
+                .filter(|compared| left(&compared.file) || used(&compared.file.id))
+                .map(|compared| Arc::clone(&compared.open))
+                .collect()
         } else {
             (files.iter())
                 .map(|compared| Arc::clone(&compared.file))
                 .collect()
         };
-        model.empty_hint = if files.is_empty() {
+        model.empty_hint = if count == 0 {
             "There is nothing to review: no file differs from this commit.".into()
         } else {
             "You reviewed every change.".into()
@@ -261,6 +276,35 @@ impl State {
         };
         let (read, comparison) = snapshot.since.as_mut()?;
         comparison.as_mut().ok().filter(|_| read == since)
+    }
+
+    /// Shows the uses `next` in place of others, which it returns. The files
+    /// that were only listed for those go, unless they have unsaved edits.
+    fn replace_uses(&mut self, next: Option<Uses>) -> Option<Uses> {
+        let uses = std::mem::replace(&mut self.uses, next)?;
+        let stays = |file: &ReviewFile| {
+            file.change != FileChange::Unchanged
+                || !uses.brought(&file.id)
+                || self.unsaved.contains(&file.id)
+                || self.uses.as_ref().is_some_and(|next| next.are_in(&file.id))
+        };
+        if let Some(Ok(snapshot)) = &mut self.snapshot {
+            snapshot.commit.retain(|file| stays(file));
+            snapshot.index.retain(|file| stays(file));
+            if let Some((_, Ok(comparison))) = &mut snapshot.since {
+                comparison.files.retain(|compared| stays(&compared.file));
+            }
+        }
+        Some(uses)
+    }
+}
+
+/// The place in the file `id` to go to after `last`.
+fn next_place(last: Option<&ReviewPlace>, id: String, line: Option<usize>) -> ReviewPlace {
+    ReviewPlace {
+        number: last.map_or(0, |place| place.number) + 1,
+        file: id,
+        line,
     }
 }
 
@@ -359,13 +403,41 @@ impl Review {
                     state.base = Base::Commit;
                 }
             }
-            let number = state.reveal.as_ref().map_or(0, |place| place.number) + 1;
-            state.reveal = Some(ReviewPlace {
-                number,
-                file: id,
-                line,
-            });
+            state.reveal = Some(next_place(state.reveal.as_ref(), id, line));
         });
+    }
+
+    /// Shows where something is used, or hides that if it is shown already.
+    fn show_uses(&self, asked: &ReviewUses, shell: &mut Shell) {
+        let shown = (self.state.borrow().uses.as_ref()).is_some_and(|uses| uses.are_of(asked));
+        if shown {
+            return self.hide_uses(shell);
+        }
+        let message = self.update(|state| {
+            let uses = Uses::new(asked, &self.root, shell, state.uses.as_ref());
+            let message = uses.summary();
+            state.replace_uses(Some(uses));
+            message
+        });
+        shell.set_status(message);
+    }
+
+    /// Shows nothing but the changes again. A user who is in a file that goes
+    /// away returns to where they left the changes.
+    fn hide_uses(&self, shell: &mut Shell) {
+        let active = shell.active_document().and_then(Document::backing_file);
+        let active =
+            (active.and_then(|file| file.strip_prefix(&self.root).ok())).map(navigation::file_id);
+        self.update(|state| {
+            let Some(uses) = state.replace_uses(None) else {
+                return;
+            };
+            if active.is_some_and(|id| uses.brought(&id)) {
+                let (file, line) = uses.from();
+                state.reveal = Some(next_place(state.reveal.as_ref(), file, Some(line)));
+            }
+        });
+        shell.set_status("The review shows only the changes again");
     }
 
     fn ask(&self, id: &str, staged: Option<Arc<str>>, in_index: Staged, write: Write) {
@@ -509,7 +581,7 @@ pub(super) fn open_document<'a>(shell: &'a Shell, path: &Path) -> Option<&'a Doc
 }
 
 /// The text of the file at `path` as its editor shows it, if it is open.
-fn shown_text(shell: &Shell, path: &Path) -> Text {
+pub(super) fn shown_text(shell: &Shell, path: &Path) -> Text {
     let session = open_document(shell, path)?.provider.session()?;
     Some(session.text().to_string().into())
 }
@@ -655,8 +727,9 @@ impl Git {
         }
         let style = (cx.services.get::<DefaultStyle>()).map(|style| style.get());
         let wanted = |review: Rc<Review>| {
-            let (keep, unsaved) = review.files_in_use(cx.shell);
+            let (mut keep, unsaved) = review.files_in_use(cx.shell);
             let mut state = review.state.borrow_mut();
+            keep.extend((state.uses.iter()).flat_map(Uses::paths).cloned());
             let style = style.clone().unwrap_or_else(|| state.style.clone());
             if state.unsaved != unsaved || state.style != style {
                 (state.unsaved, state.style) = (unsaved, style);
@@ -732,6 +805,14 @@ impl Git {
             }
             ReviewEvent::ShowReviewed(shown) => {
                 review.update(|state| state.hides_reviewed = !shown);
+                Ok(())
+            }
+            ReviewEvent::ShowUses(uses) => {
+                review.show_uses(uses, cx.shell);
+                Ok(())
+            }
+            ReviewEvent::HideUses => {
+                review.hide_uses(cx.shell);
                 Ok(())
             }
             ReviewEvent::Check { file, lines } => {
@@ -1007,7 +1088,8 @@ pub(super) fn kind_of(change: FileChange) -> Kind {
     match change {
         FileChange::Added => Kind::Added,
         FileChange::Deleted => Kind::Deleted,
-        FileChange::Modified => Kind::Modified,
+        // It may have unsaved edits.
+        FileChange::Modified | FileChange::Unchanged => Kind::Modified,
         FileChange::Conflicted => Kind::Conflicted,
         FileChange::Renamed => Kind::Renamed,
     }
@@ -1065,7 +1147,9 @@ mod tests {
     use std::fs;
 
     use retrowork_platform::{
-        Platform, TextPoint, ViewTarget, document_session::DocumentSession, review::ReviewFile,
+        Platform, TextPoint, ViewTarget,
+        document_session::DocumentSession,
+        review::{FileLine, ReviewFile, ReviewUse},
     };
 
     use super::{
@@ -1587,6 +1671,134 @@ mod tests {
         session.edit("newer\n".into());
         send(&mut review.platform, ViewEvent::TreeSelect(list)).unwrap();
         assert_eq!(rows(&review)[1], file("list.txt", Staged::Partly));
+    }
+
+    #[test]
+    fn uses_of_a_changed_function_are_shown_beside_the_changes() {
+        let text = |call: usize| -> String {
+            let line = |line| match line == call {
+                true => "    changed()\n".into(),
+                false => format!("{line}\n"),
+            };
+            (0..30).map(line).collect()
+        };
+        let files = [
+            (".gitignore", "ignored.txt\n"),
+            ("b.txt", &text(4)),
+            ("lib.txt", "changed\n1\n"),
+            ("other.txt", &text(8)),
+            ("z.txt", &text(20)),
+        ];
+        let mut review = Fixture::new(&files, |root| {
+            let other = format!("new\n{}", text(8));
+            branch(root, &[("lib.txt", "changed\n2\n"), ("other.txt", &other)]);
+            fs::write(root.join("ignored.txt"), text(1)).unwrap();
+        });
+        review.wait(|model| model.files.len() == 2);
+        let root = review.root.clone();
+        let place = |file: &str, line| FileLine {
+            file: root.join(file),
+            line,
+        };
+        let uses = |definition: FileLine, asked: FileLine, uses: &[(&str, usize)]| {
+            let uses = (uses.iter()).map(|(file, line)| ReviewUse {
+                place: place(file, *line),
+                within: Some(line - 1),
+            });
+            ReviewEvent::ShowUses(ReviewUses {
+                name: "changed".into(),
+                asked,
+                definition,
+                uses: uses.collect(),
+            })
+        };
+        let first = || {
+            let places = [
+                ("ignored.txt", 1),
+                ("/outside/its.txt", 1),
+                ("other.txt", 9),
+                ("z.txt", 20),
+                ("b.txt", 4),
+            ];
+            uses(place("lib.txt", 0), place("lib.txt", 1), &places)
+        };
+        let listed = |model: &ReviewModel| -> Vec<_> {
+            let lines = |file: &ReviewFile| file.uses.as_ref().map(|uses| uses.lines.clone());
+            let row = |file: &Arc<ReviewFile>| (file.path.clone(), file.change, lines(file));
+            model.files.iter().map(row).collect()
+        };
+        let row = |path: &str, change, lines| (path.to_owned(), change, lines);
+        let changed = |path: &str, lines| row(path, FileChange::Modified, lines);
+        let brought = |path: &str, line| row(path, FileChange::Unchanged, Some(vec![line]));
+
+        // The files without changes follow the one the user asked in.
+        review.send(first());
+        let status = review.platform.shell().status().to_owned();
+        assert_eq!(
+            status,
+            "Found 4 uses of `changed` in 4 files and 1 outside this worktree"
+        );
+        review.wait(|model| model.files.len() == 4);
+        let model = review.model();
+        assert_eq!(
+            listed(&model),
+            [
+                changed("lib.txt", Some(vec![])),
+                brought("b.txt", 4),
+                brought("z.txt", 20),
+                changed("other.txt", Some(vec![9])),
+            ]
+        );
+        assert_eq!(model.progress, Some((0, 2)), "they need no review");
+        let shown = model.uses.clone().unwrap();
+        assert_eq!((shown.count, shown.missing), (5, 2));
+        let goal = model.reveal.clone().unwrap();
+        assert_eq!(
+            (goal.file, goal.line),
+            (review.file("b.txt").id.clone(), Some(4))
+        );
+
+        // A file with uses stays when only what is left is shown.
+        let lib = review.file("lib.txt").id.clone();
+        let lines = None;
+        review.send(ReviewEvent::Check { file: lib, lines });
+        review.send(ReviewEvent::ShowReviewed(false));
+        assert_eq!(review.model().files.len(), 4);
+        review.send(ReviewEvent::ShowReviewed(true));
+
+        // The next question from there keeps the place and what was edited.
+        let session = review.enter("b.txt");
+        session.edit(format!("new\n{}", text(4)).into());
+        review.platform.pump();
+        let next = uses(place("b.txt", 0), place("b.txt", 5), &[("lib.txt", 1)]);
+        review.send(next);
+        review.wait(|model| model.reveal.as_ref().is_some_and(|goal| goal.number == 2));
+        assert_eq!(
+            listed(&review.model()),
+            [
+                changed("lib.txt", Some(vec![1])),
+                row("b.txt", FileChange::Unchanged, Some(vec![])),
+                changed("other.txt", None),
+            ]
+        );
+
+        // Without the uses the user is back where they asked first.
+        session.edit(text(4).as_str().into());
+        review.platform.pump();
+        review.send(ReviewEvent::HideUses);
+        let model = review.model();
+        assert_eq!(model.uses, None);
+        let goal = model.reveal.clone().unwrap();
+        assert_eq!(
+            (goal.file, goal.line),
+            (review.file("lib.txt").id.clone(), Some(1))
+        );
+
+        // The same question for a second time hides the uses too.
+        review.send(first());
+        assert!(review.model().uses.is_some());
+        review.send(first());
+        assert_eq!(review.model().uses, None);
     }
 
     #[test]

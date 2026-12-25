@@ -1,7 +1,10 @@
 //! The review of changed files: editing, staging and undoing in it.
 
 use super::*;
-use retrowork_platform::DocumentKind;
+use retrowork_platform::{
+    CommandDefinition, DocumentKind,
+    review::{FileLine, ReviewEvent, ReviewUse, ReviewUses},
+};
 use retrowork_testkit::scenarios::git_fixture;
 
 const FILE: &str = "doc.review.list.txt";
@@ -61,6 +64,44 @@ fn review_window(cx: &mut TestAppContext, root: &Path, branch: Option<&str>) -> 
     open_review(cx, root)
 }
 
+/// Stands in for a language server, which knows where the function in the
+/// first line of `lib.txt` is called: in line 30 of `calls.txt`.
+struct Callers(PathBuf);
+
+impl Module for Callers {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.callers", "Callers", semver::Version::new(1, 0, 0))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let place = |file, line| FileLine {
+            file: self.0.join(file),
+            line,
+        };
+        let uses = ReviewUses {
+            name: "changed".into(),
+            asked: place("lib.txt", 1),
+            definition: place("lib.txt", 0),
+            uses: vec![ReviewUse {
+                place: place("calls.txt", 29),
+                within: Some(9),
+            }],
+        };
+        let command = CommandId::literal("test.callers");
+        cx.register_command(CommandDefinition::new(
+            command.clone(),
+            "Show Uses",
+            move |cx| {
+                let review = cx.shell.front_document().unwrap().id;
+                let event = ReviewEvent::ShowUses(uses.clone());
+                cx.shell.send_to_document(review, event.into());
+                Ok(())
+            },
+        ))?;
+        cx.key_binding("ctrl-f12", command, None)
+    }
+}
+
 /// Opens the review of the repository at `root`.
 fn open_review(cx: &mut TestAppContext, root: &Path) -> Headless {
     cx.background_executor.allow_parking();
@@ -68,6 +109,7 @@ fn open_review(cx: &mut TestAppContext, root: &Path) -> Headless {
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(retrowork_editor::EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
+        .module(Callers(root.to_owned()))
         .build();
     let review = DocumentKind::literal("git.review");
     (platform.shell_mut()).open_document(review, root.to_string_lossy());
@@ -199,6 +241,89 @@ fn an_edit_in_many_places_is_shown_and_staged_once(cx: &mut TestAppContext) {
     let staged = || git_fixture(&root, &["show", ":b.txt"]).unwrap();
     ui.wait_for("the staged changes", |_| staged() == calls("next"))
         .unwrap();
+}
+
+#[gpui::test]
+fn unchanged_callers_are_visited_and_edited_in_the_review(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let lines = |used: &str| -> String {
+        (1..=60)
+            .map(|line| match line {
+                10 => "fn caller\n".to_owned(),
+                30 => format!("{used}\n"),
+                _ => format!("line {line}\n"),
+            })
+            .collect()
+    };
+    let write = |file: &str, text: &str| fs::write(root.join(file), text).unwrap();
+    write("calls.txt", &lines("changed"));
+    write("lib.txt", "fn changed\n1\n");
+    write("other.txt", "1\n");
+    git(
+        &root,
+        &[
+            &["init", "-b", "main"],
+            &["add", "."],
+            &["commit", "-m", "Base"],
+        ],
+    );
+    write("lib.txt", "fn changed\n2\n");
+    write("other.txt", "2\n");
+    let mut driver = open_review(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    let (calls, lib) = ("doc.review.calls.txt", "doc.review.lib.txt");
+    ui.expect_text("doc.review.summary", "2 files, +2 −2")
+        .unwrap();
+    ui.expect_absent(calls).unwrap();
+
+    // The keyboard goes to the call in a file that did not change.
+    ui.press("ctrl-f12").unwrap();
+    ui.expect_text("doc.review.uses", "changed: 1 of 1 use")
+        .unwrap();
+    ui.expect_focused(&format!("{calls}.source")).unwrap();
+    ui.expect_text(calls, "Unchanged +0 −0").unwrap();
+    ui.expect_text(&format!("{calls}.uses"), "uses changed")
+        .unwrap();
+    ui.expect_absent(&format!("{calls}.stage")).unwrap();
+    ui.expect_text("doc.review.summary", "2 files, +2 −2")
+        .unwrap();
+    let bar = format!("{calls}.use.30");
+    let (line, caret) = (top(&mut ui, &bar), top(&mut ui, &format!("{calls}.caret")));
+    assert!(
+        (line - caret).abs() < 10.,
+        "caret at {caret}, use at {line}"
+    );
+
+    // Between its lines and the line that names the caller nothing is shown.
+    ui.visible(&format!("{calls}.hidden.1")).unwrap();
+    ui.visible(&format!("{calls}.hidden.11")).unwrap();
+
+    // It is one of the places that the keys for the changes go through.
+    ui.press("ctrl-alt-k").unwrap();
+    ui.expect_focused(&format!("{lib}.source")).unwrap();
+    ui.expect_text("doc.review.uses", "changed: 1 use").unwrap();
+    ui.press("ctrl-alt-j").unwrap();
+    ui.expect_focused(&format!("{calls}.source")).unwrap();
+    ui.press("ctrl-alt-j").unwrap();
+    ui.expect_focused("doc.review.other.txt.source").unwrap();
+    ui.press("ctrl-alt-k").unwrap();
+
+    // What the user types there is a change like any other, and stays.
+    ui.press("end").unwrap();
+    ui.type_text("(2)").unwrap();
+    ui.expect_text(calls, "Modified +1 −1 unsaved").unwrap();
+    ui.press("ctrl-s").unwrap();
+    ui.expect_text("doc.review.summary", "3 files, +3 −3")
+        .unwrap();
+    ui.click("doc.review.hide-uses").unwrap();
+    ui.expect_absent("doc.review.uses").unwrap();
+    ui.expect_absent(&format!("{calls}.uses")).unwrap();
+    ui.expect_text(calls, "Modified +1 −1").unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("calls.txt")).unwrap(),
+        lines("changed(2)")
+    );
 }
 
 #[gpui::test]

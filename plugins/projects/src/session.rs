@@ -51,7 +51,7 @@ pub(super) struct Restoring {
 }
 
 /// `count` followed by `noun`, in the plural unless it is one.
-fn counted(count: usize, noun: &str) -> String {
+pub(crate) fn counted(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 

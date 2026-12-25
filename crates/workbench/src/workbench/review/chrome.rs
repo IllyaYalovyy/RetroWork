@@ -14,7 +14,7 @@ use gpui::{
 };
 use retrowork_platform::{
     changes::{Block, Edit, Staged},
-    review::{Boxes, FileChange, ReviewBase, ReviewCommand},
+    review::{Boxes, FileChange, ReviewBase, ReviewCommand, ShownUses},
 };
 
 use super::{
@@ -29,6 +29,8 @@ const TOOLBAR: f32 = 30.;
 const NARROW: f32 = 620.;
 /// Width of the marks beside the scrollbar.
 const MARK: f32 = 4.;
+/// Width of the bar beside a line that uses something.
+const USE_BAR: f32 = 3.;
 /// The most of the name or of the description of a compared text.
 const MAX_BASE: f32 = 340.;
 /// The most of a repeated piece of text in the row for the hidden changes.
@@ -42,6 +44,7 @@ fn badge(change: FileChange) -> (&'static str, Tone) {
         FileChange::Deleted => ("D", Tone::Error),
         FileChange::Renamed => ("R", Tone::Info),
         FileChange::Conflicted => ("!", Tone::Error),
+        FileChange::Unchanged => ("", Tone::Muted),
     }
 }
 
@@ -160,7 +163,9 @@ impl Workbench {
         let split = review.sides() == Sides::Split;
         let any_open = review.files.values().any(|file| !file.collapsed);
         let key = drawn.key;
-        let count = (model.progress).map_or(model.files.len(), |(_, count)| count);
+        let changed = (model.files.iter())
+            .filter(|file| review.files[&file.id].change() != FileChange::Unchanged);
+        let count = model.progress.map_or(changed.count(), |(_, count)| count);
         let files = match model.progress {
             Some((done, _)) => format!("{done} of {} reviewed", counted(count, "file")),
             None => counted(count, "file"),
@@ -211,6 +216,7 @@ impl Workbench {
                             .element(&self.frame),
                     )
             }))
+            .children(self.shown_uses(drawn, review, cx))
             .child(div().flex_1())
             .children(position.map(|position| {
                 div()
@@ -293,6 +299,51 @@ impl Workbench {
                 },
             ))
             .into_any_element()
+    }
+
+    /// Tells how often something is used, while the files show that beside
+    /// their changes, with a button that hides it.
+    fn shown_uses(
+        &self,
+        drawn: &Drawn,
+        review: &ReviewView,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let ShownUses {
+            name,
+            count,
+            missing,
+        } = drawn.model.uses.clone()?;
+        let mut label = counted(count, "use");
+        if let Some(place) = review.use_place() {
+            label = format!("{place} of {label}");
+        }
+        if missing > 0 {
+            label = format!("{label}, {missing} elsewhere");
+        }
+        let probe = Probe::new(
+            format!("{}.uses", drawn.prefix),
+            Role::Text,
+            format!("{name}: {label}"),
+        );
+        let hide =
+            self.review_command(drawn, "hide-uses", IconName::X, ReviewCommand::HideUses, cx);
+        Some(
+            div()
+                .relative()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .pl_2()
+                .rounded_sm()
+                .bg(gpui::Hsla::from(accent()).opacity(0.16))
+                .child(div().max_w(px(MAX_WORDS)).truncate().child(name))
+                .child(div().flex_none().text_color(text_muted()).child(label))
+                .child(hide)
+                .child(probe.element(&self.frame))
+                .into_any_element(),
+        )
     }
 
     /// The choice of what the files are compared with.
@@ -389,7 +440,9 @@ impl Workbench {
         let file = &drawn.model.files[index];
         let key = drawn.key;
         let prefix = format!("{}.{}", drawn.prefix, file.path);
-        let (letter, color) = badge(file.change);
+        let change = state.change();
+        let is_changed = change != FileChange::Unchanged;
+        let (letter, color) = badge(change);
         let (added, removed) = state.counts();
         let dirty = (drawn.documents[index].session()).is_some_and(|session| {
             let status = session.status();
@@ -401,7 +454,7 @@ impl Workbench {
         };
         let value = format!(
             "{} +{added} −{removed}{}",
-            file.change.label(),
+            change.label(),
             if dirty { " unsaved" } else { "" }
         );
         let toggle = {
@@ -432,13 +485,17 @@ impl Workbench {
         let exists = file.working.is_some() || drawn.documents[index].open().is_some();
         // The text of an older commit comes back as an edit of the open file.
         let discards = file.discards
+            && is_changed
             && (drawn.model.boxes != Boxes::Review || drawn.documents[index].open().is_some());
-        let discard = if file.change == FileChange::Deleted {
-            "Restore the file"
-        } else if file.change == FileChange::Added {
-            "Delete the file"
-        } else {
-            "Discard all changes in the file"
+        let uses = (state.uses.as_ref()).map(|uses| match uses.lines.len() {
+            0 => format!("defines {}", uses.name),
+            1 => format!("uses {}", uses.name),
+            count => format!("uses {} {count} times", uses.name),
+        });
+        let discard = match change {
+            FileChange::Deleted => "Restore the file",
+            FileChange::Added => "Delete the file",
+            _ => "Discard all changes in the file",
         };
         div()
             .id(eid(prefix.clone()))
@@ -467,7 +524,7 @@ impl Workbench {
                     move |this, _, _| toggle(this)
                 }),
             )
-            .children((drawn.model.boxes != Boxes::None).then(|| {
+            .children((drawn.model.boxes != Boxes::None && is_changed).then(|| {
                 let id = file.id.clone();
                 let shown = (state.state, "the file");
                 let act = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
@@ -522,6 +579,16 @@ impl Workbench {
                     .text_color(text_muted())
                     .child(format!("← {old}"))
             }))
+            .children(uses.map(|uses| {
+                let probe = Probe::new(format!("{prefix}.uses"), Role::Text, uses.clone());
+                div()
+                    .relative()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(accent())
+                    .child(uses)
+                    .child(probe.element(&self.frame))
+            }))
             .children(dirty.then(|| {
                 div()
                     .flex_none()
@@ -530,7 +597,7 @@ impl Workbench {
                     .bg(tone(Tone::Warning))
             }))
             .child(div().flex_1())
-            .when(file.problem.is_none(), |row| {
+            .when(file.problem.is_none() && is_changed, |row| {
                 row.child(counts((added, removed)))
             })
             .children(discards.then(|| {
@@ -710,6 +777,25 @@ impl Workbench {
                     .into_any_element(),
             );
         }
+        for line in state.uses.iter().flat_map(|uses| &uses.lines) {
+            let (at, hidden) = state.layout.row_of_new(*line);
+            let top = at as f64 * row - slice.above;
+            if hidden || top + row <= 0. || top >= slice.height {
+                continue;
+            }
+            let id = format!("{}.{}.use.{}", drawn.prefix, file.path, line + 1);
+            children.push(
+                div()
+                    .absolute()
+                    .right_0()
+                    .w(px(USE_BAR))
+                    .top(px(top as f32))
+                    .h(drawn.row_height)
+                    .bg(accent())
+                    .child(Probe::new(id, Role::Text, "Use").element(&self.frame))
+                    .into_any_element(),
+            );
+        }
         div()
             .absolute()
             .left(px(left))
@@ -859,6 +945,11 @@ impl Workbench {
                 let (_, new) = state.side_lines(number);
                 let color = if new == 0 { removed.word } else { added.word };
                 marks.push((top, tall, color.opacity(0.9)));
+            }
+            for line in state.uses.iter().flat_map(|uses| &uses.lines) {
+                let row = state.layout.row_of_new(*line).0 as f64;
+                let top = (section.rows_top() + row * review.row_height) / content * height;
+                marks.push((top as f32, 2., accent().into()));
             }
         }
         div()

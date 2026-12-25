@@ -11,7 +11,7 @@ use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use crate::{
     SourceStyle, ViewEvent,
-    changes::{LineChange, Staged},
+    changes::{LineChange, Staged, line_after, line_changes},
 };
 
 /// What happened to a file since the text it is compared with.
@@ -27,6 +27,8 @@ pub enum FileChange {
     Renamed,
     /// A merge left conflicts in it.
     Conflicted,
+    /// Nothing. The user works in it or asked for something in it.
+    Unchanged,
 }
 
 impl FileChange {
@@ -38,11 +40,12 @@ impl FileChange {
             Self::Deleted => "Deleted",
             Self::Renamed => "Renamed",
             Self::Conflicted => "Conflicted",
+            Self::Unchanged => "Unchanged",
         }
     }
 }
 
-/// One changed file and its texts.
+/// One file of a review and its texts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewFile {
     /// Names the file in events and stays the same while it is listed.
@@ -71,6 +74,86 @@ pub struct ReviewFile {
     pub discards: bool,
     /// Why the file cannot be shown as text; it then has no texts.
     pub problem: Option<String>,
+    /// What the user asked to see of the file beside its changes.
+    pub uses: Option<Arc<FileUses>>,
+}
+
+/// The lines of a file that use something the user reviews, such as a changed
+/// function. They count from zero and are in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileUses {
+    /// Its name.
+    pub name: String,
+    /// The text that the lines are from.
+    pub text: Arc<str>,
+    /// The lines that use it.
+    pub lines: Vec<usize>,
+    /// The lines that tell where those are: its definition, and where the
+    /// functions that use it begin.
+    pub around: Vec<usize>,
+}
+
+impl FileUses {
+    /// The same lines in `text`, which the file has now, apart from those that
+    /// are gone.
+    pub fn in_text(&self, text: &Arc<str>) -> Self {
+        let mut uses = self.clone();
+        if self.text != *text {
+            let changes = line_changes(&self.text, text);
+            for lines in [&mut uses.lines, &mut uses.around] {
+                *lines = (lines.iter())
+                    .filter_map(|line| line_after(&changes, *line))
+                    .collect();
+                lines.dedup();
+            }
+            uses.text = Arc::clone(text);
+        }
+        uses
+    }
+}
+
+/// A line of a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLine {
+    /// Where the file is on disk.
+    pub file: PathBuf,
+    /// The line, counted from zero.
+    pub line: usize,
+}
+
+/// A line that uses something.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewUse {
+    /// The line.
+    pub place: FileLine,
+    /// The line of the same file on which the function around it begins, if it
+    /// is in one.
+    pub within: Option<usize>,
+}
+
+/// Where something is used, as a module found it for the review in front.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewUses {
+    /// Its name.
+    pub name: String,
+    /// Where the user was when they asked.
+    pub asked: FileLine,
+    /// Where it is defined.
+    pub definition: FileLine,
+    /// The lines that use it.
+    pub uses: Vec<ReviewUse>,
+}
+
+/// The uses that a review shows, all together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownUses {
+    /// What is used.
+    pub name: String,
+    /// How many lines use it.
+    pub count: usize,
+    /// How many of them the review cannot show, because their files are not
+    /// tracked in its worktree.
+    pub missing: usize,
 }
 
 /// A text that a review can compare the working files with.
@@ -112,6 +195,8 @@ pub struct ReviewModel {
     pub progress: Option<(usize, usize)>,
     /// Whether the files only show what is left to review.
     pub hides_reviewed: bool,
+    /// The uses that the files show beside their changes.
+    pub uses: Option<ShownUses>,
     /// Shown while there are no files, such as `No changes`.
     pub empty_hint: String,
     /// What the user should know about the list, such as a limit it reached.
@@ -142,6 +227,11 @@ pub enum ReviewEvent {
     Compare(String),
     /// Show what was reviewed, or only what is left.
     ShowReviewed(bool),
+    /// Show where something is used, also in files that did not change. Asked
+    /// for a second time, hide that again.
+    ShowUses(ReviewUses),
+    /// Show nothing but the changes.
+    HideUses,
     /// Check changes: those that touch `lines` of the working text, or the
     /// whole file without them.
     Check {
@@ -174,9 +264,10 @@ impl From<ReviewEvent> for ViewEvent {
 /// carries out because it knows where the user is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewCommand {
-    /// Go to the change after the caret, in this file or a later one.
+    /// Go to the change or the use after the caret, in this file or a later one.
     NextChange,
-    /// Go to the change before the caret, in this file or an earlier one.
+    /// Go to the change or the use before the caret, in this file or an earlier
+    /// one.
     PreviousChange,
     /// Go to the next file.
     NextFile,
@@ -193,11 +284,13 @@ pub enum ReviewCommand {
     ToggleUnchanged,
     /// Show what was reviewed, or only what is left.
     ToggleReviewed,
+    /// Show nothing but the changes after a look at the uses of something.
+    HideUses,
 }
 
 impl ReviewCommand {
     /// Every command of a review, in the order menus list them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::NextChange,
         Self::PreviousChange,
         Self::NextFile,
@@ -207,6 +300,7 @@ impl ReviewCommand {
         Self::ToggleSides,
         Self::ToggleUnchanged,
         Self::ToggleReviewed,
+        Self::HideUses,
     ];
 
     /// Id of the platform command that asks for it.
@@ -221,6 +315,7 @@ impl ReviewCommand {
             Self::ToggleSides => "review.toggle-sides",
             Self::ToggleUnchanged => "review.toggle-unchanged",
             Self::ToggleReviewed => "review.toggle-reviewed",
+            Self::HideUses => "review.hide-uses",
         }
     }
 
@@ -236,6 +331,30 @@ impl ReviewCommand {
             Self::ToggleSides => "Toggle Side by Side",
             Self::ToggleUnchanged => "Toggle Unchanged Lines",
             Self::ToggleReviewed => "Toggle Reviewed Changes",
+            Self::HideUses => "Hide Uses",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_follow_their_lines_through_edits() {
+        let uses = FileUses {
+            name: "call".into(),
+            text: "fn one\ncall\nfn two\ncall\n".into(),
+            lines: vec![1, 3],
+            around: vec![0, 2],
+        };
+        let edited: Arc<str> = "new\nfn one\nfn two\ncall(2)\n".into();
+        let after = uses.in_text(&edited);
+        assert_eq!(
+            (after.lines.as_slice(), after.around.as_slice()),
+            (&[3][..], &[1, 2][..])
+        );
+        assert_eq!(after.text, edited);
+        assert_eq!(uses.in_text(&uses.text), uses);
     }
 }

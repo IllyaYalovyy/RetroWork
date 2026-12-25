@@ -84,6 +84,20 @@ pub fn line_changes(old: &str, new: &str) -> Vec<LineChange> {
         .collect()
 }
 
+/// Follows `line` of the old text to the new one. A changed line leads to the
+/// one level with it, and a line that is gone to `None`.
+pub fn line_after(changes: &[LineChange], line: usize) -> Option<usize> {
+    let above = changes.partition_point(|change| change.old.end <= line);
+    if let Some(change) = changes.get(above).filter(|next| next.old.start <= line) {
+        let level = change.new.start + line - change.old.start;
+        return (!change.new.is_empty()).then(|| level.min(change.new.end - 1));
+    }
+    Some(match above.checked_sub(1).map(|last| &changes[last]) {
+        Some(change) => change.new.end + line - change.old.end,
+        None => line,
+    })
+}
+
 /// How many lines an editor shows for `text`.
 pub fn editor_lines(text: &str) -> usize {
     text.bytes().filter(|byte| *byte == b'\n').count() + 1

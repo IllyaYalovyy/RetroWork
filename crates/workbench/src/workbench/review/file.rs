@@ -7,11 +7,11 @@ use gpui::component::input::{EditorState, TabSize};
 use retrowork_platform::{
     SourceStyle,
     changes::{
-        Block, ChangeLayout, Edit, HiddenSet, LineChange, Sides, Staged, WordChanges, editor_lines,
-        edits, line_changes, staged, word_changes,
+        Block, CONTEXT_LINES, ChangeLayout, Edit, HiddenSet, LineChange, Sides, Staged,
+        WordChanges, editor_lines, edits, line_changes, staged, word_changes,
     },
     document_session::DocumentSession,
-    review::{Boxes, ReviewFile},
+    review::{Boxes, FileChange, FileUses, ReviewFile},
 };
 
 use super::{
@@ -89,12 +89,18 @@ pub(super) struct FileView {
     repeats: BTreeMap<usize, ChangeId>,
     /// The hidden changes that each of the visible ones stands for.
     pub(super) stands_for: BTreeMap<usize, Vec<ChangeId>>,
+    /// What the user asked to see beside the changes, in the working text.
+    pub(super) uses: Option<FileUses>,
+    /// The name that is used, where it is in its lines, in bytes.
+    names: Vec<Range<usize>>,
     /// The working text that the layout is for.
     pub(super) text: Arc<str>,
     pub(super) old: Option<OldText>,
     /// The old text, while it is painted between the lines of the working one.
     pub(super) painted: Option<Rc<OldSource>>,
     hidden: HiddenSet,
+    /// What is hidden again once the user leaves the uses.
+    before_uses: Option<HiddenSet>,
     made: Option<Made>,
     words: Option<WordChanges>,
 }
@@ -138,7 +144,7 @@ impl FileView {
             }
             // The hidden lines are lines of the old text.
             if made.file.base != file.base {
-                self.hidden = HiddenSet::default();
+                self.hide(HiddenSet::default());
             }
         }
         self.panes = Panes::of(file, sides);
@@ -183,9 +189,16 @@ impl FileView {
             Some(first) => *first,
         };
         self.layout.changes = changes;
+        self.uses = match self.panes {
+            Panes::Both | Panes::Working => {
+                (file.uses.as_ref()).map(|uses| uses.in_text(&self.text))
+            }
+            Panes::Old | Panes::Message => None,
+        };
+        self.names = self.uses.as_ref().map_or_else(Vec::new, names);
         self.outdated = true;
         self.words = None;
-        self.made = Some(Made {
+        let before = self.made.replace(Made {
             file: file.clone(),
             revision,
             sides,
@@ -196,7 +209,46 @@ impl FileView {
             self.reviewed = reviewed;
             self.collapsed = reviewed;
         }
+        if before.is_none_or(|before| before.file.uses != file.uses) {
+            self.collapsed = reviewed && self.uses.is_none();
+            if let Some(hidden) = self.before_uses.take() {
+                self.hidden = hidden;
+            }
+            self.before_uses = self.uses.as_ref().map(|_| self.hidden.clone());
+        }
         true
+    }
+
+    fn hide(&mut self, lines: HiddenSet) {
+        if self.before_uses.is_some() {
+            self.before_uses = Some(lines.clone());
+        }
+        self.hidden = lines;
+    }
+
+    /// The lines of the change at `line` of the working text, or that line if
+    /// there is none that is shown.
+    pub(super) fn stop_at(&self, line: usize) -> Range<usize> {
+        let at = self.layout.change_at_new(line);
+        match self.shown_changes().find(|shown| Some(*shown) == at) {
+            Some(change) => self.layout.changes[change].new.clone(),
+            None => line..line + 1,
+        }
+    }
+
+    /// The places that the user goes through, as lines of the working text: the
+    /// changes that are not hidden, and the uses in between.
+    pub(super) fn stops(&self) -> Vec<Range<usize>> {
+        let changes = self
+            .shown_changes()
+            .map(|change| &self.layout.changes[change].new);
+        let uses = self.uses.iter().flat_map(|uses| &uses.lines);
+        let mut stops: Vec<_> = (changes.cloned())
+            .chain(uses.map(|line| self.stop_at(*line)))
+            .collect();
+        stops.sort_by_key(|stop| (stop.start, stop.end));
+        stops.dedup();
+        stops
     }
 
     /// The edits that others may repeat, each with the position of its change
@@ -231,6 +283,13 @@ impl FileView {
             Panes::Both => Sides::Split,
             _ => Sides::Unified,
         };
+        if let Some(uses) = &self.uses {
+            let near = |line: &usize| line.saturating_sub(CONTEXT_LINES)..line + CONTEXT_LINES + 1;
+            let around = uses.around.iter().map(|line| *line..line + 1);
+            for lines in uses.lines.iter().map(near).chain(around) {
+                self.hidden.show(self.layout.old_lines(&lines));
+            }
+        }
         self.layout = ChangeLayout::new(
             std::mem::take(&mut self.layout.changes),
             |change| self.repeats.contains_key(&change),
@@ -293,6 +352,18 @@ impl FileView {
         }
     }
 
+    /// What happened to the file, on disk or in its editor.
+    pub(super) fn change(&self) -> FileChange {
+        let on_disk = self
+            .file()
+            .map_or(FileChange::Unchanged, |file| file.change);
+        if on_disk == FileChange::Unchanged && !self.layout.changes.is_empty() {
+            FileChange::Modified
+        } else {
+            on_disk
+        }
+    }
+
     /// Lines added and lines removed.
     pub(super) fn counts(&self) -> (usize, usize) {
         (0..self.layout.changes.len()).fold((0, 0), |(added, removed), change| {
@@ -347,11 +418,11 @@ impl FileView {
 
     /// Hides the far unchanged lines again, or shows them all.
     pub(super) fn set_unchanged(&mut self, shown: bool) {
-        self.hidden = if shown {
+        self.hide(if shown {
             HiddenSet::none()
         } else {
             HiddenSet::default()
-        };
+        });
         self.outdated = true;
     }
 
@@ -423,12 +494,14 @@ impl FileView {
                 side: self.layout.new_side(),
                 lines: lines(|change| &change.new),
                 words: Vec::new(),
+                names: Vec::new(),
                 colors: removed,
             },
             _ => Look {
                 side: self.layout.old_side(),
                 lines: lines(|change| &change.old),
                 words: words.old.clone(),
+                names: Vec::new(),
                 colors: removed,
             },
         };
@@ -436,6 +509,7 @@ impl FileView {
             side: self.layout.new_side(),
             lines: lines(|change| &change.new),
             words: words.new.clone(),
+            names: self.names.clone(),
             colors: SideColors {
                 blank: match self.panes {
                     // The blank rows are where the old lines are painted.
@@ -447,6 +521,32 @@ impl FileView {
         };
         (old, new)
     }
+}
+
+/// Where the lines of `uses` have the name, as a word of its own.
+fn names(uses: &FileUses) -> Vec<Range<usize>> {
+    let part_of_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = 0;
+    let mut found = Vec::new();
+    for (line, text) in uses.text.split_inclusive('\n').enumerate() {
+        if [&uses.lines, &uses.around]
+            .iter()
+            .any(|lines| lines.binary_search(&line).is_ok())
+        {
+            let whole = |at: &usize| {
+                !text[..*at].ends_with(part_of_word)
+                    && !text[at + uses.name.len()..].starts_with(part_of_word)
+            };
+            let places = text.match_indices(&uses.name).map(|(at, _)| at);
+            found.extend(
+                places
+                    .filter(whole)
+                    .map(|at| start + at..start + at + uses.name.len()),
+            );
+        }
+        start += text.len();
+    }
+    found
 }
 
 /// The read-only editor of the text that a file is compared with.

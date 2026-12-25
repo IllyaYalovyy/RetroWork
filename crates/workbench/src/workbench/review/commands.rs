@@ -4,7 +4,7 @@
 use gpui::component::input::{EditorState, RopeExt as _};
 use retrowork_platform::{
     changes::{LineChange, Staged, undo_changes},
-    review::{Boxes, ReviewCommand},
+    review::{Boxes, FileChange, ReviewCommand},
 };
 
 use super::*;
@@ -36,41 +36,51 @@ impl ReviewView {
         (count > 0).then_some((at, count))
     }
 
-    /// The place of the change after the user, or before, and whether it is
-    /// on from the other end of the review. Collapsed files are left out.
-    fn neighbor(&self, forward: bool) -> Option<(Goal, bool)> {
-        let changes = |index: usize| -> Vec<usize> {
-            let file = &self.files[&self.order[index]];
-            let shown = file.shown_changes();
-            shown.filter(|_| !file.collapsed).collect()
+    /// Which of the lines that use something the user is at, if at one, counted
+    /// from one.
+    pub(super) fn use_place(&self) -> Option<usize> {
+        let (index, line) = self.spot()?;
+        let lines = |id: &String| {
+            self.files[id]
+                .uses
+                .as_ref()
+                .map_or(&[][..], |uses| &uses.lines)
         };
-        let goal = |index: usize, change: usize| Goal {
+        let within = lines(&self.order[index])
+            .iter()
+            .position(|used| *used == line)?;
+        let before: usize = self.order[..index].iter().map(|id| lines(id).len()).sum();
+        Some(before + within + 1)
+    }
+
+    /// The change or the use after the user, or before, and whether it is on
+    /// from the other end of the review. Collapsed files are left out.
+    fn neighbor(&self, forward: bool) -> Option<(Goal, bool)> {
+        let stops = |index: usize| {
+            let file = &self.files[&self.order[index]];
+            if file.collapsed {
+                Vec::new()
+            } else {
+                file.stops()
+            }
+        };
+        let goal = |index: usize, stop: &Range<usize>| Goal {
             file: self.order[index].clone(),
-            line: Some(
-                self.files[&self.order[index]].layout.changes[change]
-                    .new
-                    .start,
-            ),
+            line: Some(stop.start),
             shown: false,
         };
         let (current, line) = self.current()?;
         let line = line.unwrap_or(0);
-        let layout = &self.files[&self.order[current]].layout;
-        let at = layout.change_at_new(line);
-        let shown = changes(current);
+        let here = self.files[&self.order[current]].stop_at(line);
+        let near = stops(current);
+        let mut others = near.iter().filter(|stop| **stop != here);
         let next = if forward {
-            (shown.iter()).find(|change| match at {
-                Some(at) => **change > at,
-                None => layout.changes[**change].new.start >= line,
-            })
+            others.find(|stop| stop.start >= here.end)
         } else {
-            (shown.iter()).rfind(|change| match at {
-                Some(at) => **change < at,
-                None => layout.changes[**change].new.end <= line,
-            })
+            others.rfind(|stop| stop.end <= here.start)
         };
         if let Some(next) = next {
-            return Some((goal(current, *next), false));
+            return Some((goal(current, next), false));
         }
         // The rest of the files in the direction, and then those from the
         // other end up to this one.
@@ -87,9 +97,9 @@ impl ReviewView {
                 (index, wrapped)
             })
             .find_map(|(index, wrapped)| {
-                let shown = changes(index);
-                let change = if forward { shown.first() } else { shown.last() };
-                Some((goal(index, *change?), wrapped))
+                let stops = stops(index);
+                let stop = if forward { stops.first() } else { stops.last() };
+                Some((goal(index, stop?), wrapped))
             })
     }
 
@@ -101,6 +111,9 @@ impl ReviewView {
         let mut places = Vec::new();
         for (index, id) in self.order.iter().enumerate() {
             let file = &self.files[id];
+            if file.change() == FileChange::Unchanged {
+                continue;
+            }
             if file.checks.is_empty() {
                 let left = file.state != Staged::Yes && index != current;
                 places.extend(left.then_some((index, None)));
@@ -266,6 +279,10 @@ impl Workbench {
                 }
             }
             ReviewCommand::ToggleReviewed => self.toggle_reviewed(key, window, cx),
+            ReviewCommand::HideUses => {
+                let event = ReviewEvent::HideUses.into();
+                self.view_event(&ViewTarget::Document(key.1), event, window, cx);
+            }
             ReviewCommand::RevertChange | ReviewCommand::StageChange => {
                 if let Some((id, lines)) = self.chosen_lines(key, cx) {
                     if command == ReviewCommand::RevertChange {

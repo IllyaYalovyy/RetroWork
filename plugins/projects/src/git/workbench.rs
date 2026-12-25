@@ -6,6 +6,7 @@ mod changes;
 mod compare;
 mod review;
 mod sync;
+mod uses;
 
 use std::{
     cell::Cell,

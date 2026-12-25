@@ -1350,6 +1350,14 @@ impl Shell {
         }
     }
 
+    /// Delivers `event` to a document once the running handler has returned, as
+    /// if it came from the document's view. The module of the document handles
+    /// it with its own services, also when another module sends it.
+    pub fn send_to_document(&mut self, document: DocumentId, event: ViewEvent) {
+        self.requests
+            .push_back(ShellRequest::DocumentEvent { document, event });
+    }
+
     /// Delivers a document event after consent to discard its current edits.
     /// Clean documents need no question. Busy or closed documents reject the request.
     pub fn discard_then(&mut self, document: DocumentId, event: ViewEvent) -> Result<(), String> {

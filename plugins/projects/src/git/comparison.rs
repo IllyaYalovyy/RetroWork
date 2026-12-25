@@ -303,6 +303,9 @@ impl Compared {
         if self.file.problem.is_none() && self.working.as_ref() != Some(&text) {
             let mut file = ReviewFile::clone(&self.file);
             file.working = Some(text);
+            if file.change == FileChange::Unchanged {
+                file.change = FileChange::Modified;
+            }
             let (base, working) = (self.base.clone(), file.working.clone());
             file.changes = changes(&base, &working);
             *self = Self::new(file, base, working, self.marked.clone());
@@ -375,14 +378,13 @@ impl Source {
 
     /// Describes the file from the `texts` that were read, or the reason why
     /// there are none.
-    fn describe(&self, root: &Path, path: &Path, texts: Result<[Text; 2], String>) -> Compared {
-        let change = match (&self.old, &self.working) {
-            _ if self.conflicted => FileChange::Conflicted,
-            (_, None) if !self.sparse => FileChange::Deleted,
-            (None, _) => FileChange::Added,
-            _ if self.old_path.is_some() => FileChange::Renamed,
-            _ => FileChange::Modified,
-        };
+    fn describe(
+        &self,
+        root: &Path,
+        path: &Path,
+        texts: Result<[Text; 2], String>,
+        checks_mode: bool,
+    ) -> Compared {
         let (shown, problem) = match texts {
             Ok(texts) => (texts, None),
             Err(problem) => ([None, None], Some(problem)),
@@ -394,6 +396,18 @@ impl Source {
             let working = self.stored.map(|id| id.to_string()).or_else(stamp);
             [self.old.map(|(id, _)| id.to_string()), working].map(|id| id.map(Arc::from))
         };
+        let same_text = match problem {
+            Some(_) => self.old.is_some_and(|(id, _)| self.stored == Some(id)),
+            None => base == working,
+        };
+        let change = match (&self.old, &self.working) {
+            _ if self.conflicted => FileChange::Conflicted,
+            (_, None) if !self.sparse => FileChange::Deleted,
+            (None, _) => FileChange::Added,
+            _ if self.old_path.is_some() => FileChange::Renamed,
+            _ if same_text && !(checks_mode && self.changed_mode()) => FileChange::Unchanged,
+            _ => FileChange::Modified,
+        };
         let file = ReviewFile {
             id: navigation::file_id(path),
             path: path.display().to_string(),
@@ -403,28 +417,22 @@ impl Source {
             changes: changes(&shown[0], &shown[1]),
             checked: None,
             state: Staged::No,
-            discards: change == FileChange::Modified && problem.is_none(),
+            discards: matches!(change, FileChange::Modified | FileChange::Unchanged)
+                && problem.is_none(),
             problem,
+            uses: None,
             base: shown[0].clone(),
             working: shown[1].clone(),
         };
         Compared::new(file, base, working, None)
     }
 
-    /// Whether the file is as it was in the older commit.
-    fn is_same(&self, compared: &Compared, checks_mode: bool) -> bool {
-        let Some((id, mode)) = self.old else {
-            return false;
-        };
-        let same_mode = !checks_mode
-            || !mode.is_blob()
-            || (self.working).is_none_or(|now| now.is_executable() == mode.is_executable());
-        let same_text = if compared.file.problem.is_some() {
-            self.stored == Some(id)
-        } else {
-            compared.base == compared.working
-        };
-        self.old_path.is_none() && !self.conflicted && same_mode && same_text
+    /// Whether the user may execute the file now but not before, or the other
+    /// way round.
+    fn changed_mode(&self) -> bool {
+        (self.old.zip(self.working)).is_some_and(|((_, before), now)| {
+            before.is_blob() && now.is_executable() != before.is_executable()
+        })
     }
 }
 
@@ -535,8 +543,9 @@ impl Comparer {
                     ),
                 working,
             };
-            // It came and went since then, or was never saved.
-            if source.old.is_none() && source.working.is_none() {
+            // It came and went since then, or was never saved, or Git ignores it.
+            let listed = index.is_some() || file.is_some_and(|file| file.change().is_some());
+            if source.old.is_none() && (source.working.is_none() || !listed) {
                 continue;
             }
             let mut compared = match self.known.remove(&path) {
@@ -546,7 +555,7 @@ impl Comparer {
                         Ok(()) => source.read(root, &path, texts.get()?),
                         Err(problem) => Err(problem),
                     };
-                    source.describe(root, &path, read)
+                    source.describe(root, &path, read, checks_mode)
                 }
             };
             let marked = Marked::of(marks, &branch, &compared.file);
@@ -555,7 +564,8 @@ impl Comparer {
             }
             let kept = &compared.file.checked;
             budget.spend(&[&compared.base, &compared.working, kept]);
-            if worktree.keep.contains(&path) || !source.is_same(&compared, checks_mode) {
+            let changed = compared.file.change != FileChange::Unchanged;
+            if changed || worktree.keep.contains(&path) {
                 files.push(compared.clone());
             }
             known.insert(path, (source, compared));
@@ -756,6 +766,26 @@ mod tests {
         assert_eq!(committed.base.as_deref(), Some("old\n"));
         assert_eq!(committed.working.as_deref(), Some("new\n"));
         assert!(committed.discards && !file("fresh.txt").discards);
+
+        // A file that the user asked for is listed without a change, unless Git
+        // ignores it.
+        fixture.write(".git/info/exclude", "ignored.txt\n");
+        fixture.write("ignored.txt", "new\n");
+        let kept = ["back.txt", "ignored.txt", "same.txt", "saved.txt"];
+        fixture.wanted.keep = kept.map(PathBuf::from).into();
+        let listed = fixture.listed().into_iter();
+        let kept: Vec<_> = (listed.map(|(path, change, _)| (path, change)))
+            .filter(|(path, _)| kept.contains(&path.as_str()))
+            .collect();
+        let row = |path: &str, change| (path.to_owned(), change);
+        assert_eq!(
+            kept,
+            [
+                row("back.txt", FileChange::Unchanged),
+                row("same.txt", FileChange::Unchanged),
+                row("saved.txt", FileChange::Modified),
+            ]
+        );
     }
 
     #[test]

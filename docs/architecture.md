@@ -187,6 +187,19 @@ layout may hide all but the first one, together with the unchanged lines around
 them. A change that was visible stays so, which means that nothing disappears
 while the user types.
 
+A review can show uses beside the changes. The language plugin finds them and
+sends `ReviewEvent::ShowUses` to the review in front, so neither plugin depends
+on the other. It asks the server for the symbol around the caret, then for the
+incoming calls of a function, and for the references of anything else or when
+the server cannot tell calls. A function that implements one of a trait in the
+project also has the calls of that one, and the function of a trait has its
+implementations. The lines are those of the texts that were open
+when the user asked. `FileUses::in_text` follows them through later edits, and
+a line that is gone is no longer a use. The worker lists the files that have
+any, also without a change, which is `FileChange::Unchanged`. Such files have
+no check box and do not count as files to review. They stay in place when the
+user edits them, and are dropped with the uses if nothing in them changed.
+
 The Git worker reads the review with the status of the worktree and reads a
 file again only when it changed on disk or in the index. Texts are read as Git
 would check them out, with line endings and built-in attributes applied and

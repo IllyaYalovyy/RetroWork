@@ -16,19 +16,22 @@ use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
     COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
     COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_PIN_DOCUMENTATION,
-    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_RESTART_SERVER, COMMAND_SIGNATURE,
-    COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION, COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS,
-    LanguageServerModule, LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS,
-    RequestError, RequestHandle, ServerSpec, ServerState, VIEW_ASSIST, VIEW_DOCUMENTATION,
-    VIEW_LOCATIONS, VIEW_SERVERS, VIEW_SYMBOLS, WorkspaceRoot,
+    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_RESTART_SERVER,
+    COMMAND_REVIEW_USES, COMMAND_SIGNATURE, COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION,
+    COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS, LanguageServerModule, LanguageServers,
+    MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS, RequestError, RequestHandle, ServerSpec,
+    ServerState, VIEW_ASSIST, VIEW_DOCUMENTATION, VIEW_LOCATIONS, VIEW_SERVERS, VIEW_SYMBOLS,
+    WorkspaceRoot,
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
-    ActivationContext, ActivationError, ChooserModel, CommandId, Dependency, DesktopRequest,
-    DocumentId, DocumentKind, FocusTarget, MenuId, Module, ModuleManifest, NameKind, Platform,
-    RowKind, SourceChoiceEvent, StatusProgress, TableModel, TextPoint, ViewContent, ViewEvent,
-    ViewId, ViewLocation, ViewTarget,
+    ActivationContext, ActivationError, ChooserModel, CommandContext, CommandError, CommandId,
+    Dependency, DesktopRequest, DocumentFactory, DocumentId, DocumentKind, FocusTarget, MenuId,
+    Module, ModuleManifest, NameKind, OpenedDocument, Platform, RowKind, Shell, SourceChoiceEvent,
+    StatusProgress, TableModel, TextPoint, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewProvider, ViewTarget,
     document_session::{DiagnosticDetails, DocumentSession, RelatedInformation, SourceEvent},
+    review::{FileLine, ReviewEvent, ReviewUse, ReviewUses},
     task::Cancellation,
 };
 use semver::Version;
@@ -2484,6 +2487,193 @@ fn call_hierarchy_discards_an_interrupted_chain_and_retries_both_directions() {
     );
     select_location(&mut platform, 1).unwrap();
     assert_eq!(revealed(&platform, origin), Some(TextPoint::new(1, 3)));
+}
+
+/// A review that shows any file and notes what it is asked for.
+#[derive(Clone, Default)]
+struct FakeReview(Rc<RefCell<Vec<ReviewEvent>>>);
+
+impl Module for FakeReview {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.review", "Review", Version::new(1, 0, 0))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let kind = DocumentKind::literal("test.review");
+        cx.document_factory(kind, Rc::new(self.clone()))
+    }
+}
+
+impl DocumentFactory for FakeReview {
+    fn open(&self, _: &str, _: &mut CommandContext<'_>) -> Result<OpenedDocument, CommandError> {
+        Ok(OpenedDocument {
+            title: "Review".into(),
+            provider: Rc::new(self.clone()),
+        })
+    }
+}
+
+impl ViewProvider for FakeReview {
+    fn is_review(&self) -> bool {
+        true
+    }
+
+    fn content(&self, _: &Shell) -> ViewContent {
+        ViewContent::Review(Rc::default())
+    }
+
+    fn handle(&self, event: ViewEvent, _: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        if let ViewEvent::Native(event) = event {
+            self.0
+                .borrow_mut()
+                .extend(event.get::<ReviewEvent>().cloned());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_review_shows_who_uses_what_is_at_the_caret() {
+    let project = Project::new();
+    let main = project.file("main.fake");
+    fs::write(&main, "struct One {\n    two: u8,\n    fn three() {}\n}\n").unwrap();
+    let lines = |start: u32, end: u32| {
+        json!({
+            "start": { "line": start, "character": 0 },
+            "end": { "line": end, "character": 1 },
+        })
+    };
+    let symbols = json!([{
+        "name": "One", "kind": 23, "range": lines(0, 3), "selectionRange": range(0, 7),
+        "children": [
+            { "name": "two", "kind": 8, "range": lines(1, 1), "selectionRange": range(1, 4) },
+            { "name": "three", "kind": 6, "range": lines(2, 2), "selectionRange": range(2, 7) },
+        ],
+    }]);
+    let mut three = call_item(&project, "three", 7);
+    three["selectionRange"] = range(2, 7);
+    let mut caller = call_item(&project, "caller", 3);
+    caller["uri"] = project.uri("other.fake").into();
+    caller["selectionRange"] = range(5, 3);
+    let calls = json!({
+        "textDocument/documentSymbol": symbols,
+        "textDocument/prepareCallHierarchy": [three],
+        "callHierarchy/incomingCalls": [
+            { "from": caller, "fromRanges": [range(6, 4), range(8, 4)] },
+        ],
+    });
+    let review = FakeReview::default();
+    let flags = answering(&project, &calls);
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .module(project.adapter(FAKE, &flags, Duration::from_secs(20)))
+        .module(review.clone())
+        .build();
+    let document = open_ready(&mut platform, &project);
+    let command = CommandId::literal(COMMAND_REVIEW_USES);
+    let refusal = platform.execute(&command, None).unwrap_err();
+    assert!(refusal.to_string().contains("Open a review"));
+
+    let shell = platform.shell_mut();
+    shell.open_document(DocumentKind::literal("test.review"), "review");
+    platform.flush_requests().unwrap();
+    let front = platform.shell().front_document().unwrap().id;
+    let source = DocumentKind::literal(DOCUMENT_SOURCE);
+    (platform.shell_mut()).hold_document(front, source, main.clone());
+    platform.flush_requests().unwrap();
+    platform.focus_held_document(front, Some(document));
+    let session = session(&platform, document).unwrap();
+    let mut ask = |line| {
+        session.set_cursor(TextPoint::new(line, 5));
+        platform.shell_mut().set_status("");
+        platform.execute(&command, None).unwrap();
+        settle(&mut platform, "the uses", |platform| {
+            !review.0.borrow().is_empty() || platform.shell().status().starts_with("Nothing ")
+        });
+        match review.0.borrow_mut().pop() {
+            Some(ReviewEvent::ShowUses(uses)) => Ok(uses),
+            Some(other) => panic!("another event: {other:?}"),
+            None => Err(platform.shell().status().to_owned()),
+        }
+    };
+    let place = |file: &str, line| FileLine {
+        file: project.file(file),
+        line,
+    };
+
+    // The calls of the function around the caret, with the caller of each.
+    let call = |line| ReviewUse {
+        place: place("other.fake", line),
+        within: Some(5),
+    };
+    let expected = ReviewUses {
+        name: "three".into(),
+        asked: place("main.fake", 2),
+        definition: place("main.fake", 2),
+        uses: vec![call(6), call(8)],
+    };
+    assert_eq!(ask(3), Ok(expected));
+
+    // Calls can also go through what declares the function, and what implements
+    // it has to follow its changes.
+    let mut answers = calls.clone();
+    let at = |file: &str, line| json!({ "uri": project.uri(file), "range": range(line, 7) });
+    answers["textDocument/declaration"] = at("trait.fake", 1);
+    answering(&project, &answers);
+    let direct_and_declared = vec![call(6), call(8), call(6), call(8)];
+    assert_eq!(ask(3).unwrap().uses, direct_and_declared);
+    let asked = project.received_of("textDocument/prepareCallHierarchy");
+    let asked = &asked.last().unwrap()["params"];
+    assert_eq!(asked["textDocument"]["uri"], project.uri("trait.fake"));
+    assert_eq!(asked["position"], json!({ "line": 1, "character": 7 }));
+
+    answers["textDocument/declaration"] = at("main.fake", 2);
+    answers["textDocument/implementation"] = json!([at("main.fake", 2), at("other.fake", 1)]);
+    answering(&project, &answers);
+    let implementation = ReviewUse {
+        place: place("other.fake", 1),
+        within: None,
+    };
+    assert_eq!(ask(3).unwrap().uses, [implementation, call(6), call(8)]);
+
+    // What another project declares may be called where nobody can look.
+    answers["textDocument/declaration"] =
+        json!({ "uri": "file:///elsewhere/trait.fake", "range": range(1, 7) });
+    answers["callHierarchy/incomingCalls"] = json!([]);
+    answering(&project, &answers);
+    let hint = "Nothing calls `three` directly. It implements a function from outside this project";
+    assert_eq!(ask(3), Err(hint.to_owned()));
+
+    // Nothing calls a field, but the server knows where it is mentioned.
+    answering(
+        &project,
+        &json!({
+            "textDocument/documentSymbol": symbols,
+            "textDocument/prepareCallHierarchy": null,
+            "textDocument/references": [
+                { "uri": project.uri("other.fake"), "range": range(7, 0) },
+            ],
+        }),
+    );
+    let expected = ReviewUses {
+        name: "two".into(),
+        asked: place("main.fake", 1),
+        definition: place("main.fake", 1),
+        uses: vec![ReviewUse {
+            place: place("other.fake", 7),
+            within: None,
+        }],
+    };
+    assert_eq!(ask(2), Ok(expected));
+    let asked = &project.received_of("textDocument/references")[0]["params"];
+    assert_eq!(asked["position"], json!({ "line": 1, "character": 4 }));
+    assert_eq!(asked["context"]["includeDeclaration"], false);
+
+    // The review stays as it is when there is nothing to show.
+    answering(&project, &json!({ "textDocument/documentSymbol": symbols }));
+    assert_eq!(ask(1), Err("Nothing uses `One`".to_owned()));
 }
 
 #[test]
@@ -5980,6 +6170,7 @@ fn the_go_and_code_commands_follow_the_clipboard_in_the_editor_context_menu() {
         COMMAND_DEFINITION,
         COMMAND_REFERENCES,
         COMMAND_SYMBOLS,
+        COMMAND_REVIEW_USES,
         COMMAND_COMPLETE,
         COMMAND_SIGNATURE,
         COMMAND_DOCUMENTATION,

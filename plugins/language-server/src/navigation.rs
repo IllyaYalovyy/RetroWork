@@ -561,14 +561,29 @@ fn invalid(error: serde_json::Error) -> String {
     format!("the server sent an invalid answer ({error})")
 }
 
-fn decode_list<T: serde::de::DeserializeOwned>(value: Value) -> Result<Vec<T>, String> {
+pub(crate) fn decode_list<T: serde::de::DeserializeOwned>(value: Value) -> Result<Vec<T>, String> {
     serde_json::from_value::<Option<Vec<T>>>(value)
         .map(Option::unwrap_or_default)
         .map_err(invalid)
 }
 
+/// The places in the answer to a search for definitions, declarations or
+/// implementations.
+pub(crate) fn decode_targets(value: Value) -> Result<Vec<(Uri, Position)>, String> {
+    let at = |location: Location| (location.uri, location.range.start);
+    let answer: Option<GotoDefinitionResponse> = serde_json::from_value(value).map_err(invalid)?;
+    Ok(match answer {
+        None => Vec::new(),
+        Some(GotoDefinitionResponse::Scalar(location)) => vec![at(location)],
+        Some(GotoDefinitionResponse::Array(locations)) => locations.into_iter().map(at).collect(),
+        Some(GotoDefinitionResponse::Link(links)) => (links.into_iter())
+            .map(|link| (link.target_uri, link.target_selection_range.start))
+            .collect(),
+    })
+}
+
 /// Distinguishes an empty reply during server loading from a finished search.
-fn decode_reply<T>(
+pub(crate) fn decode_reply<T>(
     result: Result<crate::servers::Answered, RequestError>,
     decode: impl FnOnce(Value) -> Result<Vec<T>, String>,
 ) -> Result<Vec<T>, String> {
@@ -583,7 +598,7 @@ fn decode_reply<T>(
 }
 
 /// Bounds follow-up requests when a cursor resolves to several call items.
-const MAX_CALL_ITEMS: usize = 8;
+pub(crate) const MAX_CALL_ITEMS: usize = 8;
 
 #[derive(Clone, Copy)]
 enum Direction {
@@ -758,29 +773,10 @@ impl Answer {
                     Query::Implementations => "implementation",
                     _ => "definition",
                 };
-                match serde_json::from_value::<Option<GotoDefinitionResponse>>(value)
-                    .map_err(invalid)?
-                {
-                    None => Vec::new(),
-                    Some(GotoDefinitionResponse::Scalar(location)) => {
-                        (at(subject, kind, &location.uri, location.range.start))
-                            .into_iter()
-                            .collect()
-                    }
-                    Some(GotoDefinitionResponse::Array(locations)) => (locations.iter())
-                        .filter_map(|location| {
-                            at(subject, kind, &location.uri, location.range.start)
-                        })
-                        .take(MAX_RESULTS)
-                        .collect(),
-                    Some(GotoDefinitionResponse::Link(links)) => (links.iter())
-                        .filter_map(|link| {
-                            let start = link.target_selection_range.start;
-                            at(subject, kind, &link.target_uri, start)
-                        })
-                        .take(MAX_RESULTS)
-                        .collect(),
-                }
+                (decode_targets(value)?.iter())
+                    .filter_map(|(uri, start)| at(subject, kind, uri, *start))
+                    .take(MAX_RESULTS)
+                    .collect()
             }
             Query::References => serde_json::from_value::<Option<Vec<Location>>>(value)
                 .map_err(invalid)?

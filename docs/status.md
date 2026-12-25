@@ -104,6 +104,12 @@ closed may require a new measurement.
   are open again. Reviewed files collapse, and all that was reviewed can be
   hidden. Changes lists the files of such a comparison below the uncommitted
   ones, with check boxes for the same marks.
+- Go > Show Uses in Review (Ctrl+F12) adds the callers of the function at the
+  caret to a review, also those that call it through a trait of the project, or
+  the mentions of a type, a field or the selected name. For the method of a
+  trait it adds the implementations. Files without changes are listed for that
+  after the one where the user asked, open for editing, and leave with the uses
+  unless they were edited. The keys for the changes stop at each use.
 - The review tells why it cannot show a file: binary or non-UTF-8 content, an
   external filter, a link or submodule, or a size beyond its limits. It names
   the old path of a staged rename.

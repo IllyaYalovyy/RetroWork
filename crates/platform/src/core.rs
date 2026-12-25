@@ -504,7 +504,8 @@ fn register_review_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activa
             ReviewCommand::StageChange => "ctrl-alt-a",
             ReviewCommand::ToggleSides
             | ReviewCommand::ToggleUnchanged
-            | ReviewCommand::ToggleReviewed => continue,
+            | ReviewCommand::ToggleReviewed
+            | ReviewCommand::HideUses => continue,
         };
         cx.key_binding(chord, id, None)?;
     }

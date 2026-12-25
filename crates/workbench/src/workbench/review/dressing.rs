@@ -25,6 +25,9 @@ use retrowork_platform::changes::SideLayout;
 
 use super::*;
 
+/// How strong the colour is behind a name whose uses the user looks at.
+const NAME_OPACITY: f32 = 0.4;
+
 /// The colours of the changes on one side.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct SideColors {
@@ -44,6 +47,8 @@ pub(super) struct Look {
     pub(super) lines: Vec<Range<usize>>,
     /// The changed words, in bytes.
     pub(super) words: Vec<Range<usize>>,
+    /// The names whose uses the user looks at, in bytes.
+    pub(super) names: Vec<Range<usize>>,
     pub(super) colors: SideColors,
 }
 
@@ -205,14 +210,17 @@ impl Dressing {
         // The editor moves the marks when its text changes, and stretches them
         // when all of it is replaced.
         if recolored
-            || before.is_none_or(|before| before.words != look.words)
+            || before
+                .is_none_or(|before| (&before.words, &before.names) != (&look.words, &look.names))
             || self.words.get_ranges(cx) != self.marked
         {
-            let words = (look.words.iter())
-                .map(|word| {
-                    RangeDecoration::new(word.clone())
+            let name = Hsla::from(accent()).opacity(NAME_OPACITY);
+            let words = (look.words.iter().map(|word| (word, look.colors.word)))
+                .chain(look.names.iter().map(|found| (found, name)))
+                .map(|(range, color)| {
+                    RangeDecoration::new(range.clone())
                         .with_style(RangeDecorationStyle::Fill)
-                        .with_color(look.colors.word)
+                        .with_color(color)
                 })
                 .collect();
             self.words.set(words, cx);
