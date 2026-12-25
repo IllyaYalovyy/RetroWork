@@ -1614,3 +1614,31 @@ the meaning of each colour code would be code of our own.
 rustc prints them in a terminal, so nothing has to guess which part of a message
 is what. The colours are mixed with the one of the text, as all signal colours
 are, and stay readable in light and dark themes.
+
+## Questions to a language model
+
+**Decision.** The assistant module runs the command line program of Claude for
+each question and gets an answer in the form of a JSON schema. The program can
+change nothing and run nothing. Nothing is sent before the user chose who
+answers.
+
+**Why the program.** It uses the login that the user has, a subscription
+included, so there is no key to keep and no second bill. An HTTP client would
+need a key of its own and pay for every question. The program also stays up to
+date with the models.
+
+**Why a new process for each question.** The program keeps a conversation, and a
+question about one struct should not carry the text of the last one along. It
+needs about two seconds to get ready, which happens while the user is still
+typing, and then it waits for the question.
+
+**Which model.** On structs of a public project, the smallest model proposed 27 of
+36 fields by their real names from the code above them, in 4 to 10 seconds and
+for about a tenth of a cent each. That is enough for a list to choose from.
+
+**What works without a model.** The missing fields of a value, their types, their
+documentation and usual values are facts that rust-analyzer has at hand within
+20 milliseconds. They come first and need no choice in the settings.
+
+**Libraries.** `ra_ap_syntax`, which the Rust module uses already, finds the
+struct at the caret and rejects proposals that are not Rust.

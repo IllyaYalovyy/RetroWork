@@ -332,7 +332,7 @@ fn byte_at(text: &Rope, point: TextPoint) -> usize {
 }
 
 /// The place of a byte of `text`.
-fn point_at(text: &Rope, byte: usize) -> TextPoint {
+pub(crate) fn point_at(text: &Rope, byte: usize) -> TextPoint {
     let row = row_at(text, byte);
     let before = text.slice(line_start(text, row)..byte);
     TextPoint::new(row + 1, before.chars().count() + 1)

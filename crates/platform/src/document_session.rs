@@ -287,6 +287,8 @@ struct State {
     echo: Option<Rope>,
     /// Where the latest replacement asked for the cursor to go, if it did.
     replacement_cursor: Option<TextPoint>,
+    /// What it asked the editor to select, if anything.
+    replacement_selection: Option<Range<usize>>,
     baseline: Arc<AtomicU64>,
     cursor: TextPoint,
     selection: Option<Range<usize>>,
@@ -421,6 +423,7 @@ impl DocumentSession {
             replacements: 0,
             echo: None,
             replacement_cursor: None,
+            replacement_selection: None,
             baseline: Arc::new(AtomicU64::new(0)),
             cursor: TextPoint::default(),
             selection: None,
@@ -750,6 +753,7 @@ impl DocumentSession {
                 state.replacements += 1;
                 state.echo = Some(state.current.clone());
                 state.replacement_cursor = Some(state.cursor);
+                state.replacement_selection = None;
             }
             return;
         }
@@ -885,7 +889,22 @@ impl DocumentSession {
             state.replacements += 1;
             state.echo = Some(text);
             state.replacement_cursor = cursor;
+            state.replacement_selection = None;
         }
+        Ok(())
+    }
+
+    /// Replaces the text as [`Self::replace`] does. The editor then selects the
+    /// bytes `selected` of the new text, so that typing replaces them.
+    pub fn replace_selecting(
+        &self,
+        revision: u64,
+        text: Rope,
+        selected: Range<usize>,
+    ) -> Result<(), String> {
+        let cursor = diagnostics::point_at(&text, selected.end);
+        self.replace(revision, text, Some(cursor))?;
+        self.0.borrow_mut().replacement_selection = Some(selected);
         Ok(())
     }
 
@@ -908,6 +927,11 @@ impl DocumentSession {
     /// The cursor that the latest [`Self::replace`] asked for.
     pub fn replacement_cursor(&self) -> Option<TextPoint> {
         self.0.borrow().replacement_cursor
+    }
+
+    /// The bytes that the latest replacement asked to select.
+    pub fn replacement_selection(&self) -> Option<Range<usize>> {
+        self.0.borrow().replacement_selection.clone()
     }
 
     /// The serial of the latest editor synchronization. Editors apply it once.

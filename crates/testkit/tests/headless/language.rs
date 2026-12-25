@@ -210,6 +210,57 @@ fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppCon
     scenarios::complete_by_context_menu(&mut ui).unwrap();
 }
 
+/// The pane lists what a value of a struct still lacks. A key adds one field
+/// after the other, and the value of the new one is ready to be typed over.
+#[gpui::test]
+fn the_missing_fields_of_a_value_are_added_with_a_key(cx: &mut TestAppContext) {
+    const FIRST: &str = "view.suggestions.list.row.0";
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
+    let code = "struct Order {\n    /// Who pays.\n    customer: String,\n    count: u32,\n}\n\n\
+                fn main() {\n    let order = Order {};\n}\n";
+    fs::write(workspace.join("app/src/main.rs"), code).unwrap();
+    let modules = rust_modules()
+        .module(retrowork_assistant::AssistantModule)
+        .module(retrowork_suggestions::SuggestionsModule);
+    let (platform, _) = open_rust_main(&workspace, modules);
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press_repeatedly("down", 7).unwrap();
+    ui.press("end").unwrap();
+    ui.press_repeatedly("left", 2).unwrap();
+    ui.press("ctrl-alt-i").unwrap();
+    // The language server reads the project first.
+    ui.allowing(Duration::from_secs(120), |ui| {
+        ui.expect_text_contains(FIRST, "customer")
+    })
+    .unwrap();
+    ui.expect_text_contains("view.suggestions.list.text", "Who pays.")
+        .unwrap();
+    ui.expect_text_contains("doc.source", "Order {}").unwrap();
+
+    ui.press("ctrl-alt-i").unwrap();
+    ui.expect_text_contains("doc.source", "Order { customer: String::new() }")
+        .unwrap();
+    ui.type_text("name").unwrap();
+    ui.expect_text_contains("doc.source", "Order { customer: name }")
+        .unwrap();
+    ui.expect_text_contains(FIRST, "count").unwrap();
+    // A double click does the same, and the editor has the keyboard again.
+    ui.double_click(FIRST).unwrap();
+    ui.type_text("2").unwrap();
+    ui.expect_text_contains("doc.source", "Order { customer: name, count: 2 }")
+        .unwrap();
+    ui.expect_text(
+        "view.suggestions.list.header",
+        "Nothing is missing in Order",
+    )
+    .unwrap();
+}
+
 #[gpui::test]
 fn workspace_edit_preview_uses_the_real_apply_control(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();

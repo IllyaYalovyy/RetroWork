@@ -153,6 +153,7 @@ impl SourceEditor {
         self.brackets.cursor = None;
         let text = session.text();
         let cursor = session.replacement_cursor().map(editor_position);
+        let selected = session.replacement_selection();
         let state = self.input.read(cx);
         let changes = differing_lines(state, &text);
         let colors = self.semantic.after(&changes, state.text(), &text, cx);
@@ -163,6 +164,9 @@ impl SourceEditor {
             // The session also takes back an edit it had to refuse.
             input.set_readonly(false, cx);
             exchange_lines(input, &text, &changes, cursor, window, cx);
+            if let Some(selected) = selected {
+                input.set_selected_range(selected, cx);
+            }
             input.set_readonly(read_only, cx);
             if let Some(screen) = screen {
                 screen.restore(input, &changes, cx);

@@ -27,11 +27,13 @@ retrowork-platform = { workspace = true, features = ["test-support"] }
 # Enables GPUI's headless test platform for the tests in `tests/` only; the
 # end-to-end runner and the demo executable are built without it.
 gpui = { workspace = true, features = ["test-support"] }
+retrowork-assistant = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-file-finder = { workspace = true }
 retrowork-language-server = { workspace = true }
 retrowork-log-stats = { workspace = true }
 retrowork-rust = { workspace = true }
+retrowork-suggestions = { workspace = true }
 semver = { workspace = true }
 
 [lints]

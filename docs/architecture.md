@@ -1287,6 +1287,33 @@ the browser.
 
 A comment can have up to 500 lines, and its file up to 4 MiB.
 
+## Suggestions while writing
+
+`plugins/assistant` is the only module that talks to a language model. Another
+module describes a kind of question as a `Topic`: what the model is to do and the
+JSON schema of the answer. `Assistant::listen` starts a model that waits for one
+question, and `Listener::ask` asks it. Dropping the listener withdraws the
+question. The answer arrives on the thread of the window, through the inbox of the
+module that asked, which can use its own services then. The settings of the
+module apply to the user only, so a project cannot choose who gets the code.
+A topic can name a folder that the model may read. The program then has its
+tools for reading and searching, limited to that folder, and no others.
+
+`plugins/suggestions` follows the caret while its pane is on screen. When the
+caret rests, it parses the file and looks for the innermost struct around the
+caret, a definition or a value. For a value it asks the language server at the
+place right behind the opening brace: the completions there are the missing
+fields, the documentation comes from resolving them, and the edit of the action
+"Fill struct fields" tells what each can get. The server is asked again only when
+a field was taken out, because one that was added is just left out of the list.
+For a definition, the fields in use come from the diagnostics of open documents.
+
+A model is asked once for each struct, after a pause of a second. A definition is
+known by its file, name and documentation, and a value by its place. The answers
+are kept for the session. What is no Rust is dropped. A field goes into the text
+as one edit that Undo takes back, and `DocumentSession::replace_selecting` lets
+the editor select its value.
+
 ## Appearance
 
 The workbench module registers `workbench.theme` (`"light"`, the default,

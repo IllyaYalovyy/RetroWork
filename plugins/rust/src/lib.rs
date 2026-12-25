@@ -108,6 +108,8 @@ fn options(
         // Go to Symbol finds functions, too.
         "workspace": { "symbol": { "search": { "kind": "all_symbols", "limit": MAX_RESULTS } } },
         "checkOnSave": false,
+        // The fields that a struct lacks get usual values where there are any.
+        "assist": { "expressionFillDefault": "default" },
         // A call gets its parentheses. Names in place of its arguments would
         // have to be typed over one by one, and a semicolon would be doubled
         // by the one that is typed by habit.

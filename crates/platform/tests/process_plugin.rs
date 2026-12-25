@@ -15,6 +15,7 @@ use std::{
 use retrowork_platform::{
     CommandId, ModuleId, ModuleState, Package, Platform,
     external::{Effect, MAX_QUEUED_REQUESTS, PluginError, ProcessHost},
+    test_support::write_script,
 };
 use serde_json::{Value, json};
 
@@ -36,30 +37,9 @@ done
 }
 
 /// Creates an executable script.
-///
-/// The file is written by a helper process, never by this one. A test binary
-/// runs tests on several threads; if this process held the script open for
-/// writing while another thread forked a child, that child would inherit the
-/// descriptor and executing the script would fail with "Text file busy".
 fn script(directory: &Path, name: &str, body: &str) -> PathBuf {
-    use std::{
-        io::Write as _,
-        process::{Command, Stdio},
-    };
     let path = directory.join(name);
-    let mut writer = Command::new("/bin/sh")
-        .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
-        .arg(&path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    writer
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("#!/bin/sh\n{body}").as_bytes())
-        .unwrap();
-    assert!(writer.wait().unwrap().success());
+    write_script(&path, body);
     path
 }
 

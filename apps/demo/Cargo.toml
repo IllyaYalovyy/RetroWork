@@ -14,6 +14,7 @@ path = "src/main.rs"
 serde_json = { workspace = true }
 semver = { workspace = true }
 gpui = { workspace = true }
+retrowork-assistant = { workspace = true }
 retrowork-cargo = { workspace = true }
 retrowork-comments = { workspace = true }
 retrowork-comments-view = { workspace = true }
@@ -26,6 +27,7 @@ retrowork-logs = { workspace = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
 retrowork-rust = { workspace = true }
+retrowork-suggestions = { workspace = true }
 retrowork-workbench = { workspace = true }
 
 [dev-dependencies]

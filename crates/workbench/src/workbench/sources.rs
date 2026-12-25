@@ -1713,6 +1713,17 @@ mod tests {
             cursor(cx),
             ("hello there world".into(), Position::new(0, 5))
         );
+
+        // The tool can also select what the user may want to change.
+        session
+            .replace_selecting(session.revision(), "hello new world".into(), 6..9)
+            .unwrap();
+        draw(cx, window);
+        let selected = workbench.read_with(cx, |workbench, cx| {
+            let editor = workbench.source_editors.values().next().unwrap();
+            editor.input.read(cx).selected_range()
+        });
+        assert_eq!(selected, 6..9);
     }
 
     /// The text of a tool changes only the lines that differ: the caret stays

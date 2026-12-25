@@ -7401,6 +7401,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "retrowork-assistant"
+version = "0.8.7"
+dependencies = [
+ "retrowork-platform",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "retrowork-cargo"
 version = "0.8.7"
 dependencies = [
@@ -7454,6 +7465,7 @@ name = "retrowork-demo"
 version = "0.8.7"
 dependencies = [
  "gpui-kit",
+ "retrowork-assistant",
  "retrowork-cargo",
  "retrowork-comments",
  "retrowork-comments-view",
@@ -7466,6 +7478,7 @@ dependencies = [
  "retrowork-platform",
  "retrowork-projects",
  "retrowork-rust",
+ "retrowork-suggestions",
  "retrowork-workbench",
  "semver",
  "serde_json",
@@ -7572,6 +7585,7 @@ dependencies = [
  "nucleo",
  "regex",
  "regex-automata",
+ "retrowork-platform",
  "ropey",
  "rustix",
  "semver",
@@ -7636,12 +7650,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "retrowork-suggestions"
+version = "0.8.7"
+dependencies = [
+ "lsp-types",
+ "ra_ap_syntax",
+ "retrowork-assistant",
+ "retrowork-cargo",
+ "retrowork-editor",
+ "retrowork-language-server",
+ "retrowork-platform",
+ "retrowork-projects",
+ "retrowork-rust",
+ "ropey",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "retrowork-testkit"
 version = "0.8.7"
 dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "retrowork-assistant",
  "retrowork-cargo",
  "retrowork-demo",
  "retrowork-editor",
@@ -7652,6 +7687,7 @@ dependencies = [
  "retrowork-platform",
  "retrowork-projects",
  "retrowork-rust",
+ "retrowork-suggestions",
  "retrowork-workbench",
  "semver",
  "serde",

@@ -958,6 +958,30 @@ it follows the caret and leaves the keyboard in the editor. The pin beside its
 tab keeps the text until you ask again. A link to a type or function opens its
 source, and other links open in the browser.
 
+**Suggestions** (`Ctrl+Alt+I`) opens a pane on the right that tells which fields
+the struct at the caret needs. Nothing appears in the text by itself, and the
+pane never opens on its own or takes the keyboard.
+
+- Between the braces of a value, such as `Order { … }`, it lists the fields that
+  are still missing, with their types, their documentation and a value for each:
+  a variable that has the name and the type of the field, or else a usual value
+  such as `String::new()`. All this comes from rust-analyzer.
+- Where a struct is defined, it lists the fields that code in open files uses
+  already although the struct has none of the name.
+
+`Ctrl+Alt+I` adds the selected field and selects the next one in the list. The
+new value is selected in the text, so typing replaces it. A double click on a
+field or Enter does the same.
+
+Claude can propose more: fields for a new struct from its name, its documentation
+and the code around it, and values that fit this code. It is off until you choose
+**Use Claude** in the pane, which sets `assistant.provider`. RetroWork then runs
+the program `claude`, which must be installed and logged in, without any tools.
+It sends up to 12 KB of the file around the struct to Anthropic: once for each
+struct, when you pause in one for a second while the pane is on screen. The pane
+shows how many questions there were and what they are worth.
+`assistant.quick-model` chooses another model.
+
 Rename Symbol (`F2`) asks for the new name in the *Assistance* view. Edits to
 several files or any closed file show
 a line-by-line preview in *Assistance*. **Apply** makes the changes and
@@ -1203,7 +1227,7 @@ has no single default set.
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
 | `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST: one scenario for each everyday Rust workflow. Add `-- --only installed-application` for the installed release application, which needs `cargo-about`. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |
-| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the eleven measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
+| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the thirteen measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
 
 Before running E2E directly, build its application and sample executable with
 `cargo build -p retrowork-demo -p retrowork-plugin-sample`. For an exclusive-host
@@ -1229,6 +1253,8 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
 | `plugins/comments` | Bundled module: comments on lines of code, kept outside the code, and how they find their lines again. |
 | `plugins/comments-view` | The Comments view, drawn with GPUI. |
+| `plugins/assistant` | Bundled module: answers questions about code with a language model that the user chose. |
+| `plugins/suggestions` | Bundled module: the Suggestions pane with the fields that the struct at the caret needs. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the Navigation view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo workspaces and standalone packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |

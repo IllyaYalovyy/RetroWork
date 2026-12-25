@@ -102,9 +102,10 @@ fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_absent(RESULT_LIMIT)?;
     expect_setting(ui, RESTORE_DOCUMENTS, "true")?;
     ui.checkpoint("settings-filtered")?;
+    // The whole list is back, with this one out of view.
     ui.press("ctrl-a")?;
     ui.press("backspace")?;
-    ui.expect_present("doc.setting.editor.font-family")?;
+    ui.expect_absent(RESTORE_DOCUMENTS)?;
 
     // The user file opens with every setting described; saved edits apply.
     edit_settings_file(

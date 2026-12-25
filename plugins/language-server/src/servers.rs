@@ -1536,7 +1536,7 @@ impl LanguageServers {
     }
 
     /// How the server of `document` counts columns.
-    pub(crate) fn encoding(&self, document: DocumentId) -> Encoding {
+    pub fn encoding(&self, document: DocumentId) -> Encoding {
         let state = self.state.borrow();
         (state.documents.get(&document))
             .and_then(|tracked| state.servers.get(tracked.server?))

@@ -122,6 +122,14 @@ to closed files, but the marks of such a file are right when it is opened.
   text after other programs changed the file. Other programs can write them
   too. See [Comments on code](architecture.md#comments-on-code). They are not
   sent to a code host.
+- Suggestions (Ctrl+Alt+I) opens a pane that tells which fields the struct at
+  the caret needs: those that a value still lacks, with their types,
+  documentation and usual values, and those that open files use although the
+  struct does not define them. The same key adds one after the other. The pane
+  is on screen only when the user opened it and never takes the keyboard. It
+  knows Rust only, and has nothing to say inside macro calls. If the user chose
+  Claude, it also proposes fields and values. See
+  [Suggestions while writing](architecture.md#suggestions-while-writing).
 - The editable source gutter marks added, modified and deleted lines relative to
   the Git index, including unsaved edits, with a thin bar beside the text and
   along the scroll bar; deleted lines are a short mark between two lines. The

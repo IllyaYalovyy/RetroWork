@@ -69,6 +69,8 @@ fn replacing_text_needs_the_current_revision_and_ignores_the_editor_echo() {
 
     // An out-of-date revision, or text that is already there, changes nothing.
     assert!(session.replace(revision, Rope::from("late"), None).is_err());
+    let late = session.replace_selecting(revision, Rope::from("late"), 0..1);
+    assert!(late.is_err() && session.replacement_selection().is_none());
     assert_eq!(session.text(), "replaced");
     session
         .replace(after, Rope::from("replaced"), None)

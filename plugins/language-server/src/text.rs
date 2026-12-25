@@ -33,6 +33,16 @@ impl Encoding {
         vec![PositionEncodingKind::UTF32, PositionEncodingKind::UTF16]
     }
 
+    /// The position that the byte `offset` of `text` has for the server.
+    pub fn position(self, text: &Rope, offset: usize) -> Position {
+        position_at(text, offset, self)
+    }
+
+    /// The byte of `text` at a server's `position`, if there is such a place.
+    pub fn offset(self, text: &Rope, position: Position) -> Option<usize> {
+        offset(text, position, self).ok()
+    }
+
     fn units(self, character: char) -> usize {
         match self {
             Self::Utf16 => character.len_utf16(),

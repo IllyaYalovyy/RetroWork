@@ -85,6 +85,8 @@ mod source_language;
 pub use source_language::{ClosingPair, SourceLanguage, SourceLanguages};
 pub mod state;
 pub mod task;
+#[cfg(all(unix, feature = "test-support"))]
+pub mod test_support;
 mod text_log;
 pub mod text_search;
 pub mod workspace_edit;

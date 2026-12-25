@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use retrowork_assistant::AssistantModule;
 use retrowork_cargo::CargoModule;
 use retrowork_comments::CommentsModule;
 use retrowork_comments_view::CommentsViewModule;
@@ -26,6 +27,7 @@ use retrowork_logs::LogsModule;
 use retrowork_platform::{Platform, StateStore, Tone, load_packages};
 use retrowork_projects::ProjectsModule;
 use retrowork_rust::RustModule;
+use retrowork_suggestions::SuggestionsModule;
 
 pub use about::BUILD_INFO;
 
@@ -229,6 +231,8 @@ pub fn build_platform(options: &Options) -> Platform {
             (options.state_dir.as_ref()).map(|directory| directory.join("comments")),
         ))
         .module(CommentsViewModule)
+        .module(AssistantModule)
+        .module(SuggestionsModule)
         .module(CargoModule)
         .module(retrowork_ninja::NinjaModule)
         .module(LanguageServerModule)
