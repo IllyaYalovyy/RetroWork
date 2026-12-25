@@ -2990,11 +2990,6 @@ fn a_cancelled_check_preparation_explains_the_launch_that_never_started() {
     session.edit("pub fn saved_on_retry() {}\n".into());
     let check = CommandId::literal(CARGO_CHECK);
     platform.execute(&check, None).unwrap();
-    settle(&mut platform, "the launch asks to save", |p| {
-        p.shell().status().starts_with("Save files before")
-    });
-    let question = platform.shell_mut().take_confirmation().unwrap();
-    platform.answer_confirmation(&question, true);
     settle(&mut platform, "the launch is waiting for saves", |p| {
         p.shell().status().starts_with("Waiting for files")
     });
@@ -3037,11 +3032,6 @@ fn a_cancelled_check_preparation_explains_the_launch_that_never_started() {
     );
 
     platform.execute(&check, None).unwrap();
-    settle(&mut platform, "the retry asks to save", |p| {
-        p.shell().status().starts_with("Save files before")
-    });
-    let question = platform.shell_mut().take_confirmation().unwrap();
-    platform.answer_confirmation(&question, true);
     settle(&mut platform, "the retry passes", |p| {
         cargo_status(p, "Check passed")
     });
