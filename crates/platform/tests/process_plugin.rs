@@ -51,6 +51,9 @@ fn host(program: PathBuf, timeout_ms: u64) -> ProcessHost {
     )
 }
 
+/// Four times what a pipe holds, so writing it blocks until someone reads.
+const MORE_THAN_A_PIPE: usize = 256 * 1024;
+
 type Outcome = Result<Vec<Effect>, PluginError>;
 
 fn submit(host: &ProcessHost, context: Value) -> Receiver<Outcome> {
@@ -162,8 +165,7 @@ fn plugin_that_stops_reading_its_input_cannot_hang_the_host() {
         ),
     );
     let host = host(program, 400);
-    // Far larger than a pipe buffer: the write blocks until someone reads.
-    let context = json!({ "padding": "x".repeat(4 * 1024 * 1024) });
+    let context = json!({ "padding": "x".repeat(MORE_THAN_A_PIPE) });
     let started = Instant::now();
     assert_eq!(
         outcome(&submit(&host, context)),
@@ -479,7 +481,7 @@ fi
         let warmup = submit(&host, json!({}));
         let helper = Helper::observe(directory.path());
         assert_eq!(outcome(&warmup), reply(1));
-        let pending = submit(&host, json!({ "padding": "x".repeat(4 * 1024 * 1024) }));
+        let pending = submit(&host, json!({ "padding": "x".repeat(MORE_THAN_A_PIPE) }));
         helper.wait_for_input();
         if crash {
             helper.crash_leader();
