@@ -4,6 +4,7 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
@@ -4667,6 +4668,225 @@ fn gdb_debug_updates_breakpoints_while_running() {
 }
 
 #[test]
+fn gdb_runs_to_the_cursor_changes_a_value_and_stops_at_the_panic_that_follows() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    let file = root.join("src/main.rs");
+    fs::write(
+        &file,
+        r#"struct Sample {
+    total: usize,
+}
+
+fn main() {
+    let mut sample = Sample { total: 0 };
+    let values = [7, 8, 9];
+    sample.total += 1;
+    let at = sample.total;
+    println!("{}", values[at]);
+}
+"#,
+    )
+    .unwrap();
+    let mut platform = platform();
+    open_debug_project(&mut platform, root);
+    let id = open(&mut platform, &file);
+    let source = platform.shell().document(id).unwrap().provider.session();
+    let source = source.unwrap();
+    platform.gutter_click(retrowork_platform::GutterClick {
+        document: id,
+        line: 7,
+        revision: source.revision(),
+    });
+    let variables = ViewId::literal("rust.debug.variables");
+    // The value of a row, and whether it is another one than at the last stop.
+    let value = |platform: &Platform, row: &str| {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&variables) else {
+            return None;
+        };
+        let rows = tree.visible();
+        let (_, row) = rows.into_iter().find(|(_, node)| node.id == row)?;
+        Some((row.detail.clone()?, row.mark.is_some()))
+    };
+    let send = |platform: &mut Platform, event| {
+        platform
+            .view_event(&ViewTarget::View(variables.clone()), event)
+            .unwrap();
+    };
+    debug_command(&mut platform, "rust.debug");
+    debug_status(&mut platform, "debug.location", "main.rs:7", 0);
+    settle(&mut platform, "the locals", |platform| {
+        value(platform, "Locals/sample").is_some()
+    });
+    send(&mut platform, ViewEvent::TreeToggle("Locals/sample".into()));
+    let total = "Locals/sample/total";
+    settle(&mut platform, "the parts of the value", |platform| {
+        value(platform, total) == Some(("0".into(), false))
+    });
+
+    source.set_cursor(TextPoint::new(9, 5));
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.to-cursor");
+    debug_status(&mut platform, "debug.location", "main.rs:9", mark);
+    settle(
+        &mut platform,
+        "the new value where the old one was",
+        |platform| value(platform, total) == Some(("1".into(), true)),
+    );
+
+    send(&mut platform, ViewEvent::TreeSelect(total.into()));
+    platform
+        .execute(
+            &CommandId::literal("rust.debug.set-value"),
+            Some(&json!({ "name": "3" })),
+        )
+        .unwrap();
+    settle(&mut platform, "the value that was set", |platform| {
+        value(platform, total) == Some(("3".into(), true))
+    });
+
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.continue");
+    debug_status(&mut platform, "debug.stopped", "Panic", mark);
+    debug_status(&mut platform, "debug.location", "main.rs:10", mark);
+    settle(
+        &mut platform,
+        "the values in the frame of the panic",
+        |platform| value(platform, total).is_some(),
+    );
+    debug_command(&mut platform, "rust.debug.continue");
+    debug_status(&mut platform, "debug.ended", "exited with status 101", mark);
+}
+
+#[test]
+fn gdb_shows_values_as_the_source_has_them_and_finds_items_of_collections() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    let file = root.join("src/main.rs");
+    fs::write(
+        &file,
+        r#"use std::collections::HashMap;
+
+enum Kind {
+    Word,
+    Sign { symbol: char },
+}
+
+struct Token {
+    text: String,
+    kind: Kind,
+}
+
+trait Named {
+    fn name(&self) -> &str;
+}
+
+impl Named for Token {
+    fn name(&self) -> &str {
+        &self.text
+    }
+}
+
+fn main() {
+    let bytes = vec![7u8; 1_000_000];
+    let token = |text: &str, kind| Token { text: text.to_owned(), kind };
+    let tokens = [token("fox", Kind::Word), token("--", Kind::Sign { symbol: '-' })];
+    let counts = HashMap::from([("fox".to_owned(), 2)]);
+    let last = &tokens[1];
+    let named: Box<dyn Named> = Box::new(token("dog", Kind::Word));
+    let first = bytes.first();
+    println!("{} {} {} {first:?}", counts["fox"], last.name(), named.name());
+}
+"#,
+    )
+    .unwrap();
+    let mut platform = platform();
+    open_debug_project(&mut platform, root);
+    let id = open(&mut platform, &file);
+    let source = platform.shell().document(id).unwrap().provider.session();
+    platform.gutter_click(retrowork_platform::GutterClick {
+        document: id,
+        line: 31,
+        revision: source.unwrap().revision(),
+    });
+    let (variables, watches) = ("rust.debug.variables", "rust.debug.watches");
+    let rows = |platform: &Platform, view: &'static str| -> BTreeMap<String, String> {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(view)) else {
+            return BTreeMap::new();
+        };
+        let rows = tree.visible().into_iter();
+        rows.map(|(_, node)| (node.id.clone(), node.detail.clone().unwrap_or_default()))
+            .collect()
+    };
+    let send = |platform: &mut Platform, view: &'static str, event| {
+        platform
+            .view_event(&ViewTarget::View(ViewId::literal(view)), event)
+            .unwrap();
+    };
+    debug_command(&mut platform, "rust.debug");
+    debug_status(&mut platform, "debug.location", "main.rs:31", 0);
+    for opened in ["Locals/counts", "Locals/last", "Locals/last/kind"] {
+        settle(&mut platform, opened, |platform| {
+            rows(platform, variables).contains_key(opened)
+        });
+        send(
+            &mut platform,
+            variables,
+            ViewEvent::TreeToggle(opened.into()),
+        );
+    }
+    let symbol = "Locals/last/kind/symbol";
+    settle(&mut platform, symbol, |platform| {
+        rows(platform, variables).contains_key(symbol)
+    });
+    let shown = rows(&platform, variables);
+    for (row, value) in [
+        ("bytes", "Vec(size=1000000) = {7, 7, 7, 7, 7, 7, 7, 7...}"),
+        (
+            "tokens",
+            r#"[Token {text: "fox", kind: Word}, Token {text: "--", kind: Sign{symbol: '-'}}]"#,
+        ),
+        ("counts", r#"HashMap(size=1) = {["fox"] = 2}"#),
+        (r#"counts/["fox"]"#, "2"),
+        ("last", r#"Token {text: "--", kind: Sign{symbol: '-'}}"#),
+        ("last/text", r#""--""#),
+        ("last/kind/symbol", "'-'"),
+        ("named", r#"Token {text: "dog", kind: Word}"#),
+        ("first", "Some(7)"),
+    ] {
+        assert_eq!(
+            shown.get(&format!("Locals/{row}")).map(String::as_str),
+            Some(value),
+            "{row}"
+        );
+    }
+
+    let entry = r#"Locals/counts/["fox"]"#;
+    send(
+        &mut platform,
+        variables,
+        ViewEvent::TreeSelect(entry.into()),
+    );
+    let pane = json!({ "pane": "variables" });
+    platform
+        .execute(&CommandId::literal("rust.debug.watch"), Some(&pane))
+        .unwrap();
+    for text in ["bytes[999999]", "tokens[1].kind", "bytes[1000000]"] {
+        send(
+            &mut platform,
+            watches,
+            ViewEvent::InputSubmitted(text.into()),
+        );
+    }
+    settle(&mut platform, "the watches", |platform| {
+        let shown: Vec<_> = rows(platform, watches).into_values().collect();
+        shown == ["2", "7", "Sign{symbol: '-'}", "bytes has no item 1000000"]
+    });
+    debug_command(&mut platform, "rust.debug.stop");
+    debug_status(&mut platform, "debug.ended", "Debugging stopped", 0);
+}
+
+#[test]
 fn gdb_debug_reaps_a_child_after_its_group_leader_exits() {
     let fixture = debug_fixture();
     let root = fixture.path();
@@ -5149,6 +5369,11 @@ def stop():
 
 first = True
 held = []
+def hold(request, body):
+    held.append((request, body))
+    if len(held) == 3:
+        event("output", category="stdout", output="requests held\n")
+
 while True:
     request = receive()
     command = request["command"]
@@ -5189,7 +5414,7 @@ while True:
         elif ref == 2:
             reply(request, dict(variables=[dict(name="arg", value="8", variablesReference=0)]))
         elif first:
-            held.append((request, dict(variables=[dict(name="stale child", value="old", variablesReference=0)])))
+            hold(request, dict(variables=[dict(name="stale child", value="old", variablesReference=0)]))
         else:
             reply(request, dict(variables=[dict(name="current child", value="new", variablesReference=0)]))
             for old, response in held:
@@ -5205,9 +5430,7 @@ while True:
             event("output", category="stdout", output="x" * 2048)
             event("output", category="stdout", output="overflow\n")
         elif first:
-            held.append((request, dict(result="stale result", variablesReference=0)))
-            if len(held) == 3:
-                event("output", category="stdout", output="requests held\n")
+            hold(request, dict(result="late result", variablesReference=0))
         else:
             assert args["context"] == "watch" and args["expression"] == "sample"
             reply(request, dict(result="fresh watch", variablesReference=0))
@@ -5243,8 +5466,8 @@ while True:
             .unwrap();
     };
     let has_variable = |platform: &Platform, expected: &str| {
-        matches!(platform.view_content(&variables), Some(ViewContent::ComponentTree(model))
-            if model.visible().iter().any(|(_, node)| node.label.contains(expected)))
+        matches!(platform.view_content(&variables), Some(ViewContent::Tree(model))
+            if model.visible().iter().any(|(_, node)| node.display_label().contains(expected)))
     };
     let has_console = |platform: &Platform, expected: &str| {
         matches!(platform.view_content(&console), Some(ViewContent::InputText(model, _))
@@ -5252,7 +5475,7 @@ while True:
     };
     let has_watch = |platform: &Platform, expected: &str| {
         matches!(platform.view_content(&watches), Some(ViewContent::Tree(model))
-            if model.roots.iter().any(|node| node.label.contains(expected)))
+            if model.roots.iter().any(|node| node.display_label().contains(expected)))
     };
 
     debug_command(&mut platform, "rust.debug");
@@ -5343,22 +5566,14 @@ while True:
         |p| has_console(p, "condition delivered"),
     );
 
-    let expand = |platform: &mut Platform| {
-        let Some(ViewContent::ComponentTree(model)) = platform.view_content(&variables) else {
-            panic!("missing variables tree");
-        };
-        let id = model
-            .visible()
-            .iter()
-            .find(|(_, node)| node.label == "sample = Sample")
-            .map(|(_, node)| node.id.clone())
-            .unwrap();
-        send(platform, &variables, ViewEvent::TreeToggle(id));
-    };
     settle(&mut platform, "reselected main frame variables", |p| {
         has_variable(p, "sample = Sample")
     });
-    expand(&mut platform);
+    send(
+        &mut platform,
+        &variables,
+        ViewEvent::TreeToggle("Locals/sample".into()),
+    );
     send(
         &mut platform,
         &watches,
@@ -5383,19 +5598,21 @@ while True:
         "the next stop evaluates the same watch",
         |p| has_watch(p, "sample = fresh watch") && has_variable(p, "sample = Sample"),
     );
-    expand(&mut platform);
+    // What was open at the first stop is open again.
     settle(&mut platform, "new and delayed responses arrive", |p| {
-        has_console(p, "delayed replies delivered")
+        has_variable(p, "current child = new") && has_console(p, "delayed replies delivered")
     });
-    assert!(has_variable(&platform, "current child = new"));
     assert!(!has_variable(&platform, "stale child"));
     assert!(has_watch(&platform, "sample = fresh watch"));
-    assert!(!has_console(&platform, "stale result"));
+    // The console answers what the user typed, also when the program went on.
+    assert!(has_console(&platform, "late result"));
 
     let mark = platform.shell().trace().last_seq();
     debug_command(&mut platform, "rust.debug.stop");
     debug_status(&mut platform, "debug.ended", "", mark);
-    assert!(!has_watch(&platform, "sample"));
+    // The expression stays for the next session, without its value.
+    assert!(has_watch(&platform, "sample"));
+    assert!(!has_watch(&platform, "fresh watch"));
     assert!(has_console(&platform, "requests held"));
     assert!(!has_variable(&platform, "current child"));
     assert!(matches!(

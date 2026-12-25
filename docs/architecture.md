@@ -2296,8 +2296,8 @@ selected thread drops the old stack requests, and changing the frame drops
 scope, variable and evaluation requests. Reply matching uses request
 sequence numbers because adapters may reuse frame and variable IDs.
 Editing or removing a watch invalidates its outstanding evaluation.
-The workbench renders the platform models through the pinned GPUI
-component tree and table.
+While the program runs or the next values load, the panes keep what they showed
+for up to 300 ms, so that a step replaces the values at once.
 
 Stop requests a terminating disconnect for launched programs. Detach and
 Stop both send a non-terminating disconnect for attached processes. The Linux

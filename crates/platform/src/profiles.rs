@@ -565,6 +565,7 @@ fn ask(
             .to_owned(),
         confirm,
         name: name.to_owned(),
+        keeps_extension: false,
         command: CommandId::literal(command),
         args: serde_json::Map::new(),
     });

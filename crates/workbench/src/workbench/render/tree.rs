@@ -66,7 +66,7 @@ fn pressed(node: &TreeNode, twice: bool) -> ViewEvent {
 /// The icon of a row and its colour.
 fn icon(node: &TreeNode, cx: &App) -> Option<Icon> {
     let (name, color) = match node.kind? {
-        RowKind::Output => return None,
+        RowKind::Output | RowKind::Value => return None,
         kind @ RowKind::Name(name) => {
             let color = crate::views::name_color(name, cx);
             let icon = crate::views::row_icon(kind);
@@ -250,10 +250,14 @@ impl Workbench {
                     }),
                 )
             })
-            .when(node.title.is_some() || node.mark.is_some(), |row| {
-                let label = SharedString::from(node.display_label());
-                row.tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-            })
+            // A tooltip would cover the open menu of the row.
+            .when(
+                (node.title.is_some() || node.mark.is_some()) && self.context_menu.is_none(),
+                |row| {
+                    let shown = format!("{id}.tooltip");
+                    row.tooltip(probed_tooltip(node.display_label(), shown, &self.frame))
+                },
+            )
             // A wrapped label uses the room of the marker it never has.
             .when(tree.has_folders && !wraps, |row| {
                 row.child(self.tree_marker(tree, &id, node, cx))
@@ -419,6 +423,11 @@ impl Workbench {
             (Some(Severity::Error), _) => Some(Tone::Error),
             (_, mark) => mark.map(|mark| mark.tone),
         };
+        // The state of a value is about the value, not about its name.
+        let (color, detail_color) = match node.kind {
+            Some(RowKind::Value) => (Some(Tone::Info), color.unwrap_or(Tone::Normal)),
+            _ => (color, Tone::Muted),
+        };
         let heading = depth == 0
             && matches!(
                 node.kind,
@@ -438,8 +447,8 @@ impl Workbench {
                     .child(node.label.clone()),
             )
             .children(node.detail.clone().map(|detail| {
-                // The end of a folder says most, and the start of a signature.
-                let is_code = matches!(node.kind, Some(RowKind::Name(_)));
+                // The end of a folder says most, and the start of code.
+                let is_code = matches!(node.kind, Some(RowKind::Name(_) | RowKind::Value));
                 div()
                     .flex_1()
                     .min_w_0()
@@ -452,7 +461,7 @@ impl Workbench {
                             part.text_ellipsis_start()
                         }
                     })
-                    .text_color(text_muted())
+                    .text_color(tone(detail_color))
                     .child(detail)
             }))
             .into_any_element()

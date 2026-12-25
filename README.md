@@ -582,10 +582,13 @@ band mark the execution line when the program stops. Breakpoints move with edits
 are stored per project in the machine's state directory. The Debug menu and
 the toolbar of the *Debug* profile offer **Continue** (F8), **Pause** (Shift+F8), **Step Over** (F10),
 **Step Into** (Alt+F11), **Step Out** (Shift+F11) and **Stop Debugging**
-(Shift+F2). During the save or build phase, use **Run > Stop** (Ctrl+F2).
+(Shift+F2). **Run to Cursor** (F4) lets the program go on until it reaches the
+line of the caret. A program that panics stops too, at the line of your own code
+that led there; **Debug > Stop at Panics** turns this off. During the save or
+build phase, use **Run > Stop** (Ctrl+F2).
 
 Linux defaults to GDB through the Rust toolchain's pretty-printer wrapper.
-To use CodeLLDB's Rust formatters, set `debug-adapter = "codelldb"` in
+To use CodeLLDB, set `debug-adapter = "codelldb"` in
 `[rust]` in the user settings. Set `debug-executable` there when the
 adapter is outside PATH. CodeLLDB 1.12.1's stdio entry point is supported by
 configuration. The real-session tests use GDB 18.1. This workflow supports
@@ -604,15 +607,22 @@ restart the process, and attach again.
 
 While stopped, open **Debug > Threads and Call Stack** to select a thread or stack frame.
 Selecting a frame opens its local source when available. **Variables**
-shows the selected frame's arguments and locals. Expand a value to request
-its children from the debugger. The adapter and its Rust formatters determine
-which values and children are available, including in optimized builds.
+shows the selected frame's arguments and locals, each in one line such as
+`Some("fox")` or `Vec(size=2) = {1, 2}`. A reference shows what it points to.
+Click a value to see its parts. What is open stays open when you step, and a
+value that is not what it was at the last stop has another colour. **F2** or a
+double click gives a number, a character or a boolean another value, **Ctrl+C**
+copies a value, and its context menu adds it to the watches. An optimized build
+does not keep all values.
 
-In **Watches**, enter an expression and press Enter. Select a watch to
-replace its expression or remove it. Watches evaluate in the selected
-frame at each stop. **Debug Console** keeps recent program and adapter
-output and evaluates expressions in that frame. Watches and console output
-clear when the session ends.
+In **Watches**, enter an expression and press Enter, or choose **Add to
+Watches** in the context menu of the editor for the expression at the caret.
+An index works for collections too: `tokens[2].kind` or `counts["fox"]`.
+**F2** or Enter changes the expression of a watch and **Delete** removes it.
+Watches evaluate in the selected frame at each stop and are kept for the next
+session and the next start. They never call a function of the program.
+**Debug Console** shows what the program writes, until the next session starts,
+and evaluates expressions in that frame.
 
 Place the cursor on a breakpoint and choose **Debug > Breakpoint Options**
 to edit its condition or hit count during the session. The menu offers

@@ -47,9 +47,6 @@ impl Workbench {
                 }),
             ViewContent::EditPreview(files) => self.render_edit_preview(&prefix, target, files, cx),
             ViewContent::Tree(model) => self.render_tree(prefix, target, model, window, cx),
-            ViewContent::ComponentTree(model) => {
-                self.render_component_tree(prefix, target, model, window, cx)
-            }
             ViewContent::ComponentTable(model) => {
                 self.render_component_table(prefix, target, model, window, cx)
             }

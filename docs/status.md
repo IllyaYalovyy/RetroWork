@@ -188,13 +188,20 @@ to closed files, but the marks of such a file are right when it is opened.
   beside the text, the call stack in the left dock and the console at the
   bottom. While stopped, Call Stack lists
   threads and call frames, opens available local source, and labels frames
-  without source. Variables shows arguments and locals with lazy expansion
-  and the adapter's Rust formatting. Watches are editable and reevaluate
-  per frame at each stop. The bounded Debug Console shows program and
-  adapter output and evaluates expressions in the selected frame.
+  without source. Variables shows arguments and locals, each value in one line,
+  with parts that load when it is opened. What is open stays open from stop to stop,
+  a step changes the panes at once without emptying them first, and changed
+  values have another colour. A value can be copied, watched and, when the
+  adapter supports it, set (F2). Watches are editable, can index vectors and maps,
+  reevaluate per frame at each stop and are saved with the session of the IDE.
+  The bounded Debug Console shows program output and evaluates expressions in the
+  selected frame.
+- Run to Cursor (F4) continues to the line of the caret. A panic stops the
+  program in the topmost frame of the project, unless Debug > Stop at Panics
+  (`rust.debug-stop-at-panics`) is off.
 - Conditional and hit-count breakpoint options are available in a session
-  when the adapter advertises support. Session end clears inspection data,
-  watches and breakpoint options. The console keeps what the program wrote until
+  when the adapter advertises support. Session end clears inspection data
+  and breakpoint options. The console keeps what the program wrote until
   the next session. GDB 18.1 drives the native
   `debug-rust` scenario. CodeLLDB
   1.12.1 is a configured stdio alternative for launches. On Linux a

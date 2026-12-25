@@ -75,6 +75,7 @@ impl ProjectWorkspace {
                 detail: format!("In {}", directory.display()),
                 confirm: "Create",
                 name: String::new(),
+                keeps_extension: true,
                 command: CommandId::literal(command),
                 args: args.into_iter().collect(),
             });

@@ -17,6 +17,7 @@ pub(super) const SCENARIO: NativeScenario = NativeScenario {
         "debug-breakpoint-options",
         "debug-stack",
         "debug-watch-refreshed",
+        "debug-value-set",
         "debug-session-ended",
     ],
 };
@@ -186,12 +187,12 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_absent(&panel_tab("variables"))?;
     select_panel_tab(ui, "console")?;
     debug_row(ui, CONSOLE, "debug fixture output")?;
-    for panel in ["stack", "variables", "watches"] {
+    for panel in ["stack", "variables"] {
         open_debug_panel(ui, panel)?;
         select_panel_tab(ui, panel)?;
         ui.expect_text_contains(
             &format!("view.rust.debug.{panel}.empty"),
-            "No active debug session",
+            "Nothing is being debugged",
         )?;
     }
     ui.click("menu.debug")?;
@@ -286,14 +287,14 @@ fn inspect_debug_stop(ui: &mut Ui<'_>) -> Outcome {
         &[("ui.mouse_down", ""), ("debug.variables.toggle", "")],
     )?;
     debug_row(ui, VALUES, "text = \"two words\"")?;
-    let state = debug_row(ui, VALUES, "state = debug_rust::State")?;
+    let state = debug_row(ui, VALUES, "state = Ready(7)")?;
     ui.click(&state)?;
-    debug_row(ui, VALUES, "Ready")?;
+    debug_row(ui, &format!("{state}/"), "0 = 7")?;
     ui.checkpoint("debug-enum")?;
     ui.click(&state)?;
     let counts = debug_row(ui, VALUES, "counts = HashMap(size=1)")?;
     ui.click(&counts)?;
-    debug_row(ui, VALUES, "key0 = \"from configuration\"")?;
+    debug_row(ui, &format!("{counts}/"), "[\"from configuration\"] = 3")?;
     ui.checkpoint("debug-map")?;
     ui.click(&counts)?;
     let items = debug_row(ui, VALUES, "items = Vec(size=3)")?;
@@ -307,12 +308,16 @@ fn inspect_debug_stop(ui: &mut Ui<'_>) -> Outcome {
 
     open_debug_panel(ui, "watches")?;
     select_session_tab(ui, "watches")?;
-    ui.click(&format!("{WATCHES}.node.new"))?;
     submit(ui, WATCHES, "1 + 2")?;
     debug_row(ui, WATCHES, "1 + 2 = 3")?;
+    // The field takes the expression of the row, to be typed over.
     ui.click(&format!("{WATCHES}.node.1"))?;
-    submit(ui, WATCHES, "result")?;
-    debug_row(ui, WATCHES, "result = Error:")?;
+    ui.press("f2")?;
+    ui.expect_text(&format!("{WATCHES}.input"), "1 + 2")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("result")?;
+    ui.press("enter")?;
+    debug_row(ui, WATCHES, "result: No symbol")?;
     ui.checkpoint("debug-watch-error")?;
 
     open_debug_panel(ui, "console")?;
@@ -399,12 +404,24 @@ fn select_caller(ui: &mut Ui<'_>, row: &str) -> Outcome {
 fn inspect_arguments_and_watch(ui: &mut Ui<'_>) -> Outcome {
     select_session_tab(ui, "variables")?;
     debug_row(ui, VALUES, "input = 10")?;
-    debug_row(ui, VALUES, "result = 10")?;
+    let result = debug_row(ui, VALUES, "result = 10")?;
     select_session_tab(ui, "watches")?;
     debug_row(ui, WATCHES, "result = 10")?;
     ui.checkpoint("debug-watch-refreshed")?;
+    // A new value shows in both panes.
+    select_session_tab(ui, "variables")?;
+    ui.click(&result)?;
+    ui.press("f2")?;
+    ui.expect_text("dialog.set-value.name", "10")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("12")?;
+    ui.press("enter")?;
+    debug_row(ui, VALUES, "result = 12")?;
+    ui.checkpoint("debug-value-set")?;
+    select_session_tab(ui, "watches")?;
+    debug_row(ui, WATCHES, "result = 12")?;
     ui.click(&format!("{WATCHES}.node.1"))?;
-    ui.click(&format!("{WATCHES}.node.remove"))?;
+    ui.press("delete")?;
     ui.expect_absent(&format!("{WATCHES}.node.1"))
 }
 

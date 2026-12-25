@@ -417,6 +417,14 @@ impl Workbench {
                     return rows.collect();
                 }
                 let args = gutter_args.clone().or_else(|| item.args.clone());
+                let disabled = self
+                    .platform
+                    .command_disabled_reason(&item.command, args.as_ref());
+                if disabled.is_some()
+                    && self.platform.command_hidden_when_unavailable(&item.command)
+                {
+                    return Vec::new();
+                }
                 vec![ContextRow {
                     id,
                     title: item.title.clone(),
@@ -427,9 +435,7 @@ impl Workbench {
                         .map(|chord| chord.display())
                         .unwrap_or_default(),
                     command: item.command.clone(),
-                    disabled: self
-                        .platform
-                        .command_disabled_reason(&item.command, args.as_ref()),
+                    disabled,
                     args,
                     selected: false,
                     group: item.order.div_euclid(100),

@@ -239,7 +239,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `status.position`, `status.indentation`, `status.language`, `status.read-only` | caret and selection, indentation and language of the text the user works on; present for a text that cannot be edited |
 | `doc.position`, `doc.save-state` | place, language and indentation, and full save state of an editor; recorded for tests, not drawn |
 | `doc.notice`, `doc.notice.severity` | line below an editor that says why its file could not be saved, how it changed on disk or what it is |
-| `<id>.tooltip` | the open tooltip of `status.message`, a status label, a notice or an Output line; present only while it is drawn |
+| `<id>.tooltip` | the open tooltip of `status.message`, a status label, a notice, an Output line or a row of a tree; present only while it is drawn |
 
 The headless restart test also uses the real filesystem writer. It explicitly
 permits external I/O wakeups in GPUI's test scheduler and completes the first

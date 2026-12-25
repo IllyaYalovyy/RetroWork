@@ -25,7 +25,7 @@ mod text;
 mod toolbar;
 mod tree;
 pub(super) use carry::CarriedTitle;
-pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_table_keys};
+pub(super) use components::{ComponentTable, bind_keys as bind_table_keys};
 pub(super) use docks::ShownDocks;
 pub(super) use groups::DocumentView;
 pub(super) use markdown::ShownMarkdown;
@@ -684,6 +684,8 @@ impl Workbench {
     }
 }
 
+/// How wide a tooltip can be before its text continues on another line.
+const TOOLTIP_WIDTH: f32 = 640.;
 /// Room left beside a tooltip for its padding and border.
 const TOOLTIP_MARGIN: f32 = 32.;
 
@@ -704,7 +706,7 @@ pub(super) fn probed_tooltip(
             let fits = window.viewport_size().width - px(TOOLTIP_MARGIN);
             div()
                 .relative()
-                .max_w(px(960.).min(fits))
+                .max_w(px(TOOLTIP_WIDTH).min(fits))
                 .whitespace_normal()
                 .child(text.clone())
                 .child(Probe::new(id.clone(), Role::Text, text.clone()).element(&frame))

@@ -4,9 +4,13 @@ mod adapter;
 mod breakpoints;
 mod console;
 mod inspection;
+mod names;
+mod panes;
 mod processes;
 mod session;
+mod values;
 mod views;
+mod watches;
 
 use std::{
     cell::{Cell, RefCell},
@@ -20,7 +24,7 @@ use std::{
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     DocumentObserver, GutterClick, GutterMark, GutterShape, Inbox, MenuContext, MenuId,
-    ModuleResource, SessionState, Setting, SettingDefinition, Shell, Tone,
+    ModuleResource, SessionState, Setting, SettingDefinition, Settings, Shell, Tone,
     core::VIEW_OUTPUT,
     dap::{Client, Update, requests::Command},
     task::ProcessSpec,
@@ -32,15 +36,22 @@ use crate::MODULE_ID;
 use adapter::Adapter;
 use breakpoints::Breakpoints;
 use console::Console;
+use panes::{Panes, Texts};
 use session::{Effect, Phase, Session};
 
 const MENU: &str = "debug";
 const START: &str = "rust.debug";
 const TOGGLE: &str = "rust.breakpoint";
 const STOP: &str = "rust.debug.stop";
+const TO_CURSOR: &str = "rust.debug.to-cursor";
+const PANICS: &str = "rust.debug.panics";
+const PANICS_SETTING: &str = "rust.debug-stop-at-panics";
 /// The group of toolbar buttons that control a debug session.
 const BUTTONS: &str = "debugger";
 const CURRENT: &str = "debug-current-line";
+/// How long the panes keep what they show while the program or the adapter is
+/// busy.
+const MOMENT: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Control {
@@ -109,11 +120,13 @@ pub(super) struct Debugger {
     workspace: Rc<ProjectWorkspace>,
     adapter: Setting<String>,
     executable: Setting<String>,
+    panics: Setting<bool>,
     inbox: Inbox,
     breakpoints: RefCell<Breakpoints>,
     session: RefCell<Option<Session>>,
     /// What the last session wrote, with its folder, until the next one starts.
     written: RefCell<Option<(Console, PathBuf)>>,
+    panes: Panes,
     generation: Cell<u64>,
     timer: RefCell<Option<Sender<()>>>,
     ending: RefCell<Option<(String, bool)>>,
@@ -223,7 +236,8 @@ impl Debugger {
                 }
             }));
         })?;
-        let session = Session::new(client, root, request, adapter.name.clone())?;
+        let (panes, panics) = (self.panes.clone(), self.panics.clone());
+        let session = Session::new(client, root, request, adapter.name.clone(), panes, panics)?;
         self.deadline(Phase::Starting, Duration::from_secs(20))?;
         cx.shell.set_status(if session.attached {
             "Attaching debugger…"
@@ -258,11 +272,34 @@ impl Debugger {
         Ok(())
     }
 
+    /// Lets the panes keep what they show for a moment, or until the new values
+    /// are here.
+    fn wait_a_moment(&self) -> Result<(), String> {
+        let phase = self.session.borrow().as_ref().map(|session| session.phase);
+        match phase {
+            // The deadline of the start or the end stays.
+            None | Some(Phase::Starting | Phase::Stopping) => Ok(()),
+            Some(_) => self.deadline(Phase::Stopped, MOMENT),
+        }
+    }
+
     fn timed_out(&self, generation: u64, expected: Phase, cx: &mut CommandContext<'_>) {
         if self.generation.get() != generation {
             return;
         }
         let mut active = self.session.borrow_mut();
+        if expected == Phase::Stopped {
+            let Some(session) = active.as_mut() else {
+                return;
+            };
+            let result = session.show_now();
+            if session.phase == Phase::Running {
+                cx.shell.set_status("Debug program running");
+            }
+            drop(active);
+            self.follow(result, cx);
+            return;
+        }
         let Some(session) = active.as_mut().filter(|session| session.phase == expected) else {
             return;
         };
@@ -323,7 +360,6 @@ impl Debugger {
             }
             Update::Message(message) => session.update(*message, desired, cx),
         };
-        let phase = session.phase;
         if session.attached
             && let Err(reason) = result
         {
@@ -334,19 +370,29 @@ impl Debugger {
         }
         drop(breakpoints);
         drop(active);
+        self.follow(result, cx);
+    }
+
+    /// Does what follows from a message of the adapter or from the end of a
+    /// moment.
+    fn follow(&self, result: Result<Effect, String>, cx: &mut CommandContext<'_>) {
+        let result = result.and_then(|effect| {
+            if matches!(effect, Effect::Running | Effect::Stopped) {
+                self.wait_a_moment()?;
+            }
+            Ok(effect)
+        });
         match result {
             Ok(Effect::Running) => {
-                self.timer.take();
-                cx.shell.set_status("Debug program running");
                 cx.shell
                     .trace_mut()
                     .record("debug.running", "program running");
             }
-            Ok(Effect::Stopped) => {
-                self.timer.take();
-            }
+            Ok(Effect::Stopped) => {}
             Ok(Effect::Finished(reason)) => {
-                if phase != Phase::Stopping {
+                let stopping = (self.session.borrow().as_ref())
+                    .is_none_or(|session| session.phase == Phase::Stopping);
+                if !stopping {
                     self.ending.replace(Some((reason.clone(), false)));
                     if self.control(Control::Stop, cx).is_err() {
                         self.finish(reason, false, cx);
@@ -365,6 +411,8 @@ impl Debugger {
             let console = std::mem::take(&mut session.console);
             (self.written).replace(Some((console, session.root.clone())));
         }
+        self.panes.clear();
+        self.panes.remember(Texts::default());
         let tone = if error { Tone::Error } else { Tone::Normal };
         for line in message.lines() {
             cx.shell.output().append(line, tone);
@@ -377,13 +425,15 @@ impl Debugger {
     }
 
     fn control(&self, control: Control, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let attached = {
+        let (attached, waits) = {
             let mut active = self.session.borrow_mut();
             let session = active
                 .as_mut()
                 .ok_or_else(|| CommandError::failed("no active debug session"))?;
+            // The step before this one is not over yet.
+            let waits = session.shows_the_past();
             session.control(control).map_err(CommandError::failed)?;
-            session.attached
+            (session.attached, waits)
         };
         cx.shell
             .trace_mut()
@@ -399,9 +449,29 @@ impl Debugger {
                     .map_err(CommandError::failed)?;
             }
             Control::Pause => cx.shell.set_status("Pausing debugger…"),
-            _ => cx.shell.set_status("Debug program running"),
+            _ if waits => {}
+            _ => self.wait_a_moment().map_err(CommandError::failed)?,
         }
         Ok(())
+    }
+
+    /// Lets the program go on until it reaches the line of the caret.
+    fn run_to_cursor(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let (file, line) = cursor_line(cx.shell).map_err(CommandError::failed)?;
+        {
+            let mut active = self.session.borrow_mut();
+            let session = active
+                .as_mut()
+                .ok_or_else(|| CommandError::failed("start a debug session first"))?;
+            let breakpoints = self.breakpoints.borrow();
+            let empty = Default::default();
+            let desired = breakpoints.saved.get(&session.root).unwrap_or(&empty);
+            (session.run_to(file, line, desired)).map_err(CommandError::failed)?;
+        }
+        cx.shell
+            .trace_mut()
+            .record("debug.control", format!("Run to line {line}"));
+        self.wait_a_moment().map_err(CommandError::failed)
     }
 
     fn toggle(&self, click: GutterClick, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
@@ -413,12 +483,11 @@ impl Debugger {
         breakpoints.toggle(click, &self.workspace, cx)
     }
 
+    /// Marks the lines where the program stands, and tells whether the adapter
+    /// knows the breakpoints.
     fn show_marks(&self, cx: &mut CommandContext<'_>) -> Result<(), String> {
         let session = self.session.borrow();
-        let location = session
-            .as_ref()
-            .filter(|session| session.phase == Phase::Stopped)
-            .and_then(|session| session.location.as_ref());
+        let places = session.as_ref().map_or_else(Vec::new, Session::places);
         let sources: Vec<_> = cx
             .shell
             .documents()
@@ -427,43 +496,55 @@ impl Debugger {
             .collect();
         for (id, source) in sources {
             let path = source.path();
-            let show_line = location
-                .filter(|(file, _)| file == &path)
-                .map(|(_, line)| *line);
+            let mut places: Vec<_> = (places.iter())
+                .filter(|place| place.file == path)
+                .map(|place| (place.line, standing(place.next)))
+                .collect();
             let revision = source.revision();
-            let marks = source.gutter_marks();
-            let mut has_location = false;
-            for mark in marks.iter().filter(|mark| mark.owner.as_str() == MODULE_ID) {
+            for mark in
+                (source.gutter_marks().iter()).filter(|mark| mark.owner.as_str() == MODULE_ID)
+            {
+                let line = mark.mark.line;
                 if mark.mark.kind == CURRENT {
-                    has_location = Some(mark.mark.line) == show_line;
-                    if !has_location {
-                        let _ = cx.remove_gutter_mark(id, revision, mark.mark.line, CURRENT);
+                    let shown = places
+                        .iter()
+                        .position(|(at, (text, _))| *at == line && *text == mark.mark.description);
+                    if let Some(shown) = shown {
+                        places.remove(shown);
+                    } else {
+                        let _ = cx.remove_gutter_mark(id, revision, line, CURRENT);
                     }
                 } else if mark.mark.kind == breakpoints::KIND {
-                    let desc = session.as_ref().map_or(breakpoints::SET, |session| {
-                        session.description(&path, mark.mark.line)
-                    });
+                    let desc = session
+                        .as_ref()
+                        .map_or(breakpoints::SET, |session| session.description(&path, line));
                     if mark.mark.description != desc {
-                        breakpoints::mark(id, revision, mark.mark.line, desc, cx)
+                        breakpoints::mark(id, revision, line, desc, cx)
                             .map_err(|error| error.to_string())?;
                     }
                 }
             }
-            if let Some(line) = show_line.filter(|_| !has_location) {
-                let _ = cx.set_gutter_mark_with_tone(
-                    id,
-                    revision,
-                    GutterMark {
-                        line,
-                        kind: CURRENT.into(),
-                        description: "Current execution line".into(),
-                        shape: GutterShape::Arrow,
-                    },
-                    Tone::Warning,
-                );
+            for (line, (description, tone)) in places {
+                let mark = GutterMark {
+                    line,
+                    kind: CURRENT.into(),
+                    description: description.into(),
+                    shape: GutterShape::Arrow,
+                };
+                let _ = cx.set_gutter_mark_with_tone(id, revision, mark, tone);
             }
         }
         Ok(())
+    }
+}
+
+/// What the mark of a line says where the program goes on `next`, or after a
+/// call from that line has returned.
+fn standing(next: bool) -> (&'static str, Tone) {
+    if next {
+        ("Current execution line", Tone::Warning)
+    } else {
+        ("Line of the selected call", Tone::Info)
     }
 }
 
@@ -497,12 +578,22 @@ impl DocumentObserver for Debugger {
 
 impl SessionState for Debugger {
     fn save(&self) -> Value {
-        serde_json::to_value(&self.breakpoints.borrow().saved).unwrap_or_default()
+        let breakpoints = serde_json::to_value(&self.breakpoints.borrow().saved);
+        serde_json::json!({
+            "breakpoints": breakpoints.unwrap_or_default(),
+            "watches": self.panes.watches.borrow().save(),
+        })
     }
 
     fn restore(&self, saved: &Value, _reopen: bool, _cx: &mut CommandContext<'_>) {
-        if let Ok(snapshot) = serde_json::from_value(saved.clone()) {
+        // Before watches were saved, the breakpoints were all there was.
+        let breakpoints = saved.get("breakpoints").unwrap_or(saved);
+        if let Ok(snapshot) = serde_json::from_value(breakpoints.clone()) {
             self.breakpoints.borrow_mut().restore(snapshot);
+        }
+        let watches = saved.get("watches").cloned().unwrap_or_default();
+        if let Ok(watches) = serde_json::from_value(watches) {
+            self.panes.watches.borrow_mut().restore(watches);
         }
     }
 }
@@ -526,6 +617,15 @@ impl ModuleResource for Debugger {
     }
 }
 
+/// The file and the line of the caret in the active Rust source.
+fn cursor_line(shell: &Shell) -> Result<(PathBuf, usize), String> {
+    let source = (shell.active_document())
+        .and_then(|document| document.provider.session())
+        .filter(|source| source.path().extension().is_some_and(|name| name == "rs"))
+        .ok_or("open a Rust source file")?;
+    Ok((source.path(), source.cursor().line))
+}
+
 fn toggle_target(shell: &Shell, workspace: &ProjectWorkspace) -> Result<GutterClick, String> {
     let document = shell.active_document().ok_or("open a Rust source file")?;
     let source = document
@@ -538,6 +638,25 @@ fn toggle_target(shell: &Shell, workspace: &ProjectWorkspace) -> Result<GutterCl
         revision: source.revision(),
         line: shell.cursor(document.id).unwrap_or_default().line,
     })
+}
+
+/// Registers the switch for stopping where the program panics.
+fn contribute_panics(
+    cx: &mut ActivationContext<'_>,
+    debugger: &Rc<Debugger>,
+) -> Result<(), ActivationError> {
+    let command = CommandId::literal(PANICS);
+    let settings = cx.require_service::<Settings>()?;
+    let (current, checked) = (debugger.panics.clone(), debugger.panics.clone());
+    let title = "Stop at Panics";
+    cx.register_command(
+        CommandDefinition::new(command.clone(), title, move |cx| {
+            (settings.set_user(PANICS_SETTING, &!current.get(), cx.shell))
+                .map_err(CommandError::failed)
+        })
+        .checked_when(move |_| checked.get()),
+    )?;
+    cx.menu_item(MenuId::literal(MENU), "panics", title, command, None, 1)
 }
 
 pub(super) fn contribute(
@@ -564,14 +683,24 @@ pub(super) fn contribute(
         )
         .user_only(),
     )?;
+    let panics = cx.setting(
+        SettingDefinition::new(
+            PANICS_SETTING,
+            true,
+            "Stop a debugged program where it panics.",
+        )
+        .user_only(),
+    )?;
     let debugger = Rc::new(Debugger {
         workspace: workspace.clone(),
         adapter,
         executable,
+        panics,
         inbox: cx.inbox(),
         breakpoints: RefCell::default(),
         session: RefCell::default(),
         written: RefCell::default(),
+        panes: Panes::default(),
         generation: Cell::default(),
         timer: RefCell::default(),
         ending: RefCell::default(),
@@ -692,6 +821,40 @@ pub(super) fn contribute(
         0,
     )?;
     cx.key_binding("f9", toggle, None)?;
+    contribute_panics(cx, &debugger)?;
+    let to_cursor = CommandId::literal(TO_CURSOR);
+    let (runner, asked) = (debugger.clone(), debugger.clone());
+    cx.register_command(
+        CommandDefinition::new(to_cursor.clone(), "Run to Cursor", move |cx| {
+            runner.run_to_cursor(cx)
+        })
+        .available_when(move |shell, _, _| {
+            let session = asked.session.borrow();
+            (session.as_ref())
+                .filter(|session| session.phase == Phase::Stopped)
+                .ok_or("pause a debugged program first")?;
+            cursor_line(shell).map(drop)
+        })
+        .hide_when_unavailable(),
+    )?;
+    let title = "Run to Cursor";
+    cx.menu_item(
+        menu.clone(),
+        "to-cursor",
+        title,
+        to_cursor.clone(),
+        None,
+        15,
+    )?;
+    cx.context_menu_item(
+        MenuContext::Editor,
+        "to-cursor",
+        title,
+        to_cursor.clone(),
+        None,
+        600,
+    )?;
+    cx.key_binding("f4", to_cursor, None)?;
     for (index, &(control, id, item, title, shortcut, icon)) in CONTROLS.iter().enumerate() {
         let command = CommandId::literal(id);
         cx.register_command(
@@ -745,6 +908,6 @@ pub(super) fn contribute(
         .hide_when_unavailable(),
     )?;
     cx.menu_item(menu, "detach", "Detach", detach, None, 17)?;
-    views::contribute(cx, &debugger)?;
-    Ok(())
+    panes::contribute(cx, &debugger)?;
+    views::contribute(cx, &debugger)
 }

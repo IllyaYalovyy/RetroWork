@@ -6,12 +6,12 @@ use std::{
 };
 
 use retrowork_platform::{
-    CommandContext, TextPoint, Tone,
+    CommandContext, Setting, TextPoint, Tone, TreeModel,
     dap::{
         Client, Sendable,
         events::Event,
         requests::*,
-        responses::{Response, ResponseBody},
+        responses::{EvaluateResponse, Response, ResponseBody},
         types::*,
     },
 };
@@ -20,10 +20,15 @@ use super::{
     Control,
     breakpoints::{self, Lines},
     console::Console,
-    inspection::{Inspection, MAX_CHILDREN, bounded, value_summary},
+    inspection::{Call, Inspection},
+    panes::{Pane, Panes, Texts},
+    values::{Fetch, Reading, Slot, bounded},
 };
 
 const MAX_FRAMES: usize = 256;
+/// The function that every panic calls, after its message is written, as older
+/// and newer compilers name it.
+const PANIC: [&str; 2] = ["rust_panic", "__rustc::rust_panic"];
 
 /// What operations may be sent to the adapter right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,14 +45,45 @@ enum Pending {
     Start,
     Configure,
     Breakpoints(PathBuf, BTreeSet<usize>),
+    Panics,
     Threads,
     Stack,
     Scopes,
-    Variables(usize),
+    /// The values below the row with this id.
+    Values(Pane, String),
     Watch(u64),
+    SetValue,
     Console,
     Control(Phase),
     Disconnect,
+}
+
+impl Pending {
+    /// Whether the panes wait for the answer to show the current stop.
+    fn inspects(&self) -> bool {
+        matches!(
+            self,
+            Self::Threads | Self::Stack | Self::Scopes | Self::Values(..) | Self::Watch(_)
+        )
+    }
+}
+
+/// A line that the program will go on from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Place {
+    pub file: PathBuf,
+    pub line: usize,
+    /// Whether it goes on there right away. Otherwise a call has to return first.
+    pub next: bool,
+}
+
+/// What was shown when the program went on. It stays for a moment, so that a
+/// step does not empty the panes and fill them again.
+struct Kept {
+    stack: TreeModel,
+    variables: TreeModel,
+    watches: TreeModel,
+    places: Vec<Place>,
 }
 
 /// One connection and its in-flight requests. The Debugger owns its generation.
@@ -55,7 +91,6 @@ pub(super) struct Session {
     pub(super) client: Client,
     pub(super) root: PathBuf,
     pub(super) phase: Phase,
-    pub(super) location: Option<(PathBuf, usize)>,
     start: Option<Command>,
     pub(super) attached: bool,
     warned_symbols: bool,
@@ -67,14 +102,39 @@ pub(super) struct Session {
     rules: BTreeMap<(PathBuf, usize), Rules>,
     pub(super) conditional: bool,
     pub(super) hit_conditional: bool,
+    /// Whether the adapter can change values.
+    changes_values: bool,
+    /// Whether the adapter can evaluate without running the program.
+    evaluates_only: bool,
+    /// Whether the adapter can stop at a function.
+    stops_at_functions: bool,
+    /// Whether to stop where the program panics.
+    panics: Setting<bool>,
+    /// Whether the adapter was asked to.
+    sent_panics: bool,
+    /// What the adapter calls the breakpoints for that.
+    panic: Vec<i64>,
+    /// The line to run to, which the adapter stops at once.
+    cursor: Option<(PathBuf, usize)>,
     verified: BTreeMap<(PathBuf, usize), Breakpoint>,
     running_thread: Option<i64>,
     pub(super) thread: Option<i64>,
     pub(super) inspection: Inspection,
-    pub(super) watches: BTreeMap<u64, Watch>,
+    panes: Panes,
+    /// Said when there are no variables.
+    variables_message: String,
+    /// What the values in each call were at the stops before this one.
+    seen: BTreeMap<Call, Texts>,
+    /// What they were in the calls that were looked at during this stop.
+    seen_now: BTreeMap<Call, Texts>,
+    kept: Option<Kept>,
+    /// Whether the adapter takes long, so that the panes say what is missing.
+    slow: bool,
+    /// The step to make as soon as the last one is shown.
+    next: Option<Control>,
+    /// Whether the stop came unasked, which leads to the user's own code.
+    surprised: bool,
     pub(super) console: Console,
-    next_watch: u64,
-    pub(super) selected_watch: Option<u64>,
     started: bool,
     acknowledged: bool,
     pub(super) last_output: Option<String>,
@@ -93,11 +153,6 @@ pub(super) enum Rule {
     Hit,
 }
 
-pub(super) struct Watch {
-    pub expression: String,
-    pub result: String,
-}
-
 pub(super) enum Effect {
     None,
     Running,
@@ -111,12 +166,13 @@ impl Session {
         root: PathBuf,
         start: Command,
         adapter: String,
+        panes: Panes,
+        panics: Setting<bool>,
     ) -> Result<Self, String> {
         let mut session = Self {
             client,
             root,
             phase: Phase::Starting,
-            location: None,
             attached: matches!(start, Command::Attach(_)),
             start: Some(start),
             warned_symbols: false,
@@ -128,14 +184,26 @@ impl Session {
             rules: BTreeMap::new(),
             conditional: false,
             hit_conditional: false,
+            changes_values: false,
+            evaluates_only: false,
+            stops_at_functions: false,
+            panics,
+            sent_panics: false,
+            panic: Vec::new(),
+            cursor: None,
             verified: BTreeMap::new(),
             running_thread: None,
             thread: None,
             inspection: Inspection::default(),
-            watches: BTreeMap::new(),
+            panes,
+            variables_message: String::new(),
+            seen: BTreeMap::new(),
+            seen_now: BTreeMap::new(),
+            kept: None,
+            slow: false,
+            next: None,
+            surprised: false,
             console: Console::default(),
-            next_watch: 0,
-            selected_watch: None,
             started: false,
             acknowledged: false,
             last_output: None,
@@ -172,11 +240,45 @@ impl Session {
         cx: &mut CommandContext<'_>,
     ) -> Result<Effect, String> {
         match message {
-            Sendable::Response(response) => self.respond(response, cx),
+            Sendable::Response(response) => {
+                let effect = self.respond(response, cx)?;
+                if self.kept.is_some() && self.phase == Phase::Stopped && !self.loads() {
+                    return self.show_now();
+                }
+                Ok(effect)
+            }
             Sendable::Event(event) => self.event(event, desired, cx),
             Sendable::ReverseRequest(_) => {
                 Err("the adapter requested an unsupported reverse operation".into())
             }
+        }
+    }
+
+    /// Lets the panes show the program as it is, and makes the step that the
+    /// user asked for meanwhile.
+    pub(super) fn show_now(&mut self) -> Result<Effect, String> {
+        self.kept = None;
+        self.slow = self.loads();
+        match self.next.take().filter(|_| self.phase == Phase::Stopped) {
+            Some(next) => self.control(next).map(|()| Effect::Running),
+            None => Ok(Effect::None),
+        }
+    }
+
+    /// Whether the panes wait for answers.
+    fn loads(&self) -> bool {
+        self.pending.values().any(Pending::inspects)
+    }
+
+    /// Keeps what the panes show until the next values are here.
+    fn keep(&mut self) {
+        if self.kept.is_none() && !self.loads() {
+            self.kept = Some(Kept {
+                stack: self.stack_tree(),
+                variables: self.variables_tree(),
+                watches: self.watches_tree(),
+                places: self.places(),
+            });
         }
     }
 
@@ -203,6 +305,7 @@ impl Session {
                 Pending::Control(phase) => {
                     if matches!(self.phase, Phase::Pausing | Phase::Running) {
                         self.phase = phase;
+                        self.next = None;
                         if phase == Phase::Stopped {
                             self.inspect_stop(self.running_thread)?;
                         }
@@ -216,6 +319,11 @@ impl Session {
                         format!("Cannot set breakpoints in {}: {message}", file.display()),
                         Tone::Warning,
                     );
+                    Ok(Effect::None)
+                }
+                Pending::Panics => {
+                    let problem = format!("Cannot stop at panics: {message}");
+                    cx.shell.output().append(problem, Tone::Warning);
                     Ok(Effect::None)
                 }
                 Pending::Threads => {
@@ -232,17 +340,19 @@ impl Session {
                     Ok(Effect::None)
                 }
                 Pending::Scopes => {
-                    self.inspection.values.message = format!("Unavailable: {}", bounded(&message));
+                    self.variables_message = format!("Unavailable: {}", bounded(&message));
                     Ok(Effect::None)
                 }
-                Pending::Variables(key) => {
-                    self.inspection.values.failed(key, message);
+                Pending::Values(pane, row) => {
+                    self.panes.with(pane, |values| values.fail(&row, &message));
                     Ok(Effect::None)
                 }
-                Pending::Watch(id) => {
-                    if let Some(watch) = self.watches.get_mut(&id) {
-                        watch.result = format!("Error: {}", bounded(&message));
-                    }
+                Pending::Watch(number) => {
+                    (self.panes.watches.borrow_mut()).show(number, Err(message));
+                    Ok(Effect::None)
+                }
+                Pending::SetValue => {
+                    (cx.shell).set_status(format!("Cannot set the value: {}", bounded(&message)));
                     Ok(Effect::None)
                 }
                 Pending::Console => {
@@ -281,6 +391,9 @@ impl Session {
                     self.verified.insert((file.clone(), line), breakpoint);
                 }
             }
+            (Pending::Panics, Some(ResponseBody::SetFunctionBreakpoints(result))) => {
+                self.panic = result.breakpoints.iter().filter_map(|at| at.id).collect();
+            }
             (Pending::Threads, Some(ResponseBody::Threads(result))) => {
                 self.inspection.threads = result.threads.into_iter().take(256).collect();
                 if self.thread.is_none() {
@@ -311,36 +424,40 @@ impl Session {
                     })
                     .collect();
                 self.inspection.stack_message = "No stack frames reported".into();
-                if let Some(frame) = self.inspection.frames.first() {
-                    self.select_frame(frame.id, cx)?;
+                // A call that has returned is not made again with these values.
+                let calls = self.inspection.calls(self.thread);
+                (self.seen).retain(|call, _| {
+                    Some(call.0) != self.thread || calls.values().any(|shown| shown == call)
+                });
+                if let Some(frame) = self.first_frame() {
+                    self.select_frame(frame, cx)?;
                 }
             }
             (Pending::Scopes, Some(ResponseBody::Scopes(result))) => {
-                for key in self.inspection.values.scopes(result.scopes) {
-                    self.toggle_value(key);
-                }
+                self.variables_message = "This function has no arguments or locals".into();
+                let pane = Pane::Variables;
+                let fetches = (self.panes).with(pane, |values| values.show_scopes(result.scopes));
+                self.fetch(pane, fetches);
             }
-            (Pending::Variables(key), Some(ResponseBody::Variables(result))) => {
-                self.inspection.values.loaded(key, result.variables);
+            (Pending::Values(pane, row), Some(ResponseBody::Variables(result))) => {
+                let variables = result.variables;
+                let fetches = (self.panes).with(pane, |values| values.show_below(&row, variables));
+                self.fetch(pane, fetches);
             }
-            (Pending::Watch(id), Some(ResponseBody::Evaluate(result))) => {
-                if let Some(watch) = self.watches.get_mut(&id) {
-                    watch.result = value_summary(
-                        &result.result,
-                        result.variables_reference,
-                        result.type_field.as_deref(),
-                    );
+            (Pending::Watch(number), Some(ResponseBody::Evaluate(result))) => {
+                let fetch = (self.panes.watches.borrow_mut()).show(number, Ok(reading(result)));
+                self.fetch(Pane::Watches, fetch);
+            }
+            // Other values may be new too, such as those of the watches.
+            (Pending::SetValue, _) => {
+                if let Some(frame) = self.inspection.frame {
+                    self.keep();
+                    self.inspect(frame, self.panes.texts())?;
                 }
             }
             (Pending::Console, Some(ResponseBody::Evaluate(result))) => {
-                self.console.evaluation(
-                    &value_summary(
-                        &result.result,
-                        result.variables_reference,
-                        result.type_field.as_deref(),
-                    ),
-                    Tone::Normal,
-                );
+                let result = reading(result).summary();
+                self.console.evaluation(&result, Tone::Normal);
             }
             _ => {}
         }
@@ -397,8 +514,7 @@ impl Session {
                         return Ok(self.started_running());
                     }
                     Phase::Stopped => {
-                        self.phase = Phase::Running;
-                        self.clear_stop();
+                        self.go_on();
                         return Ok(Effect::Running);
                     }
                     _ => {}
@@ -407,9 +523,25 @@ impl Session {
             Event::Stopped(event) => {
                 self.pending
                     .retain(|_, pending| !matches!(pending, Pending::Control(_)));
+                self.keep();
                 self.phase = Phase::Stopped;
+                self.cursor = None;
+                let stepped = matches!(event.reason, StoppedEventReason::Step);
+                if !stepped {
+                    self.next = None;
+                }
+                let hit = event.hit_breakpoint_ids.unwrap_or_default();
+                let panicked = hit.iter().any(|id| self.panic.contains(id));
+                self.surprised = panicked
+                    || !matches!(
+                        event.reason,
+                        StoppedEventReason::Step
+                            | StoppedEventReason::Breakpoint
+                            | StoppedEventReason::Entry
+                    );
                 self.inspect_stop(event.thread_id.filter(|&id| id > 0))?;
                 let reason = event.description.unwrap_or_else(|| match event.reason {
+                    _ if panicked => "Panic".into(),
                     StoppedEventReason::String(reason) if self.attached && reason == "attach" => {
                         "Attached to process".into()
                     }
@@ -437,11 +569,16 @@ impl Session {
                 if matches!(event.category, Some(OutputEventCategory::Telemetry)) {
                     return Ok(Effect::None);
                 }
-                self.console.output(event.category, &event.output);
                 let output = bounded(&event.output);
                 if self.phase == Phase::Starting {
                     self.last_output = Some(output.trim().into());
                 }
+                // Until the program is there, an adapter writes about itself, such as
+                // that it does not know the places of the breakpoints yet.
+                if !self.acknowledged {
+                    return Ok(Effect::None);
+                }
+                self.console.output(event.category, &event.output);
                 if !output.trim().is_empty() {
                     cx.shell.output().append(output, Tone::Normal);
                 }
@@ -467,6 +604,23 @@ impl Session {
         if let Some(supported) = capabilities.supports_hit_conditional_breakpoints {
             self.hit_conditional = supported;
         }
+        if let Some(supported) = capabilities.supports_set_variable {
+            self.changes_values = supported;
+        }
+        if let Some(supported) = capabilities.supports_evaluate_for_hovers {
+            self.evaluates_only = supported;
+        }
+        if let Some(supported) = capabilities.supports_function_breakpoints {
+            self.stops_at_functions = supported;
+        }
+    }
+
+    /// Marks the program as running. What is shown stays for a moment.
+    fn go_on(&mut self) {
+        self.keep();
+        self.clear_stop();
+        self.seen.append(&mut self.seen_now);
+        self.phase = Phase::Running;
     }
 
     // Keep request IDs for the active stop only. A delayed response can carry
@@ -476,23 +630,24 @@ impl Session {
             .retain(|_, pending| !matches!(pending, Pending::Threads | Pending::Stack));
         self.clear_frame();
         self.inspection = Inspection::default();
-        self.location = None;
         self.thread = None;
     }
 
+    /// Forgets the selected frame with its values, and remembers what they were.
     fn clear_frame(&mut self) {
         self.pending.retain(|_, pending| {
             !matches!(
                 pending,
-                Pending::Scopes | Pending::Variables(_) | Pending::Watch(_) | Pending::Console
+                Pending::Scopes | Pending::Values(..) | Pending::Watch(_) | Pending::SetValue
             )
         });
-        self.inspection.frame = None;
-        self.inspection.values = Default::default();
-        self.inspection.values.message = "Select a stopped frame to inspect its variables".into();
-        for watch in self.watches.values_mut() {
-            watch.result.clear();
+        let frame = self.inspection.frame.take();
+        let mut calls = self.inspection.calls(self.thread);
+        if let Some(call) = frame.and_then(|frame| calls.remove(&frame)) {
+            self.seen_now.insert(call, self.panes.texts());
         }
+        self.panes.clear();
+        self.variables_message = "Select a call to see its variables".into();
     }
 
     fn inspect_stop(&mut self, thread: Option<i64>) -> Result<(), String> {
@@ -505,12 +660,98 @@ impl Session {
         Ok(())
     }
 
+    /// The frame to show first: the top one, or after a stop that came unasked
+    /// the topmost one in the user's own project.
+    fn first_frame(&self) -> Option<i64> {
+        let frames = &self.inspection.frames;
+        let own = |frame: &&StackFrame| {
+            (self.source_of(frame)).is_some_and(|(file, _)| file.starts_with(&self.root))
+        };
+        (frames.iter().find(own))
+            .filter(|_| self.surprised)
+            .or(frames.first())
+            .map(|frame| frame.id)
+    }
+
+    /// The file and the line of `frame`, if its source is known.
+    fn source_of(&self, frame: &StackFrame) -> Option<(PathBuf, usize)> {
+        let path = frame.source.as_ref()?.path.as_deref();
+        let line = usize::try_from(frame.line).ok().filter(|line| *line > 0)?;
+        let path = path.filter(|path| !path.is_empty())?;
+        Some((self.root.join(path), line))
+    }
+
+    /// The lines where the program stands: that of the top frame, and that of
+    /// the selected one if it is another line.
+    pub(super) fn places(&self) -> Vec<Place> {
+        if let Some(kept) = self.kept_stack() {
+            return kept.places.clone();
+        }
+        let frames = self.inspection.frames.iter().enumerate();
+        let shown =
+            frames.filter(|(at, frame)| *at == 0 || self.inspection.frame == Some(frame.id));
+        let mut places: Vec<_> = shown
+            .filter_map(|(at, frame)| {
+                let (file, line) = self.source_of(frame)?;
+                let next = at == 0;
+                Some(Place { file, line, next })
+            })
+            .collect();
+        places.dedup_by(|place, first| place.line == first.line && place.file == first.file);
+        places
+    }
+
+    /// The stack that was shown before, until the next one is here.
+    fn kept_stack(&self) -> Option<&Kept> {
+        (self.kept.as_ref()).filter(|_| self.inspection.frames.is_empty())
+    }
+
+    /// The threads, with the calls of the selected one.
+    pub(super) fn stack_tree(&self) -> TreeModel {
+        match self.kept_stack() {
+            Some(kept) => kept.stack.clone(),
+            None if self.phase == Phase::Stopped => self.inspection.stack(self.thread, &self.root),
+            None => running(),
+        }
+    }
+
+    /// The arguments and locals of the selected frame.
+    pub(super) fn variables_tree(&self) -> TreeModel {
+        match &self.kept {
+            Some(kept) => kept.variables.clone(),
+            None if self.phase == Phase::Stopped => {
+                let variables = self.panes.variables.borrow();
+                TreeModel {
+                    roots: variables.nodes(self.slow),
+                    selected: variables.selected.clone(),
+                    empty_hint: self.variables_message.clone(),
+                    ..TreeModel::default()
+                }
+            }
+            None => running(),
+        }
+    }
+
+    /// The watches with their values in the selected frame.
+    pub(super) fn watches_tree(&self) -> TreeModel {
+        match &self.kept {
+            Some(kept) => kept.watches.clone(),
+            None => self.panes.watches.borrow().tree(self.slow),
+        }
+    }
+
+    /// Whether the panes still show earlier values. Their rows stand for
+    /// nothing any more.
+    pub(super) fn shows_the_past(&self) -> bool {
+        self.kept.is_some()
+    }
+
     pub(super) fn select_thread(&mut self, thread: i64) -> Result<(), String> {
+        self.keep();
         self.pending
             .retain(|_, pending| !matches!(pending, Pending::Stack));
         self.clear_frame();
         self.thread = Some(thread);
-        self.location = None;
         self.inspection.frames.clear();
         self.inspection.stack_limited = false;
         self.inspection.stack_message = "Loading stack…".into();
@@ -526,6 +767,10 @@ impl Session {
         )
     }
 
+    pub(super) fn has_frame(&self, id: i64) -> bool {
+        self.inspection.frames.iter().any(|frame| frame.id == id)
+    }
+
     pub(super) fn select_frame(
         &mut self,
         id: i64,
@@ -533,6 +778,7 @@ impl Session {
     ) -> Result<(), String> {
         let shown = self.inspection.frame == Some(id);
         if !shown {
+            self.keep();
             self.clear_frame();
         }
         let Some(frame) = self.inspection.frames.iter().find(|frame| frame.id == id) else {
@@ -550,110 +796,98 @@ impl Session {
                     .record("debug.source-unavailable", SOURCE_UNAVAILABLE);
             }
         }
-        let location = frame
-            .source
-            .as_ref()
-            .and_then(|source| source.path.as_deref())
-            .filter(|path| !path.is_empty())
-            .zip(usize::try_from(frame.line).ok().filter(|&line| line > 0))
-            .map(|(file, line)| (self.root.join(file), line));
-        if let Some((file, line)) = &location {
-            retrowork_editor::open_source(cx.shell, file, TextPoint::new(*line, 1));
+        if let Some((file, line)) = self.source_of(frame) {
+            retrowork_editor::open_source(cx.shell, &file, TextPoint::new(line, 1));
             cx.shell
                 .trace_mut()
                 .record("debug.location", format!("{}:{line}", file.display()));
-        }
-        if self
-            .inspection
-            .frames
-            .first()
-            .is_some_and(|top| top.id == id)
-        {
-            self.location = location;
         }
         cx.shell.trace_mut().record("debug.frame", id.to_string());
         if shown {
             return Ok(());
         }
-        self.inspection.values.message = "Loading variables…".into();
+        let call = self.inspection.calls(self.thread).remove(&id);
+        let before = call.and_then(|call| self.seen.get(&call).cloned());
+        self.inspect(id, before.unwrap_or_default())
+    }
+
+    /// Asks for the variables and the watches in the call `frame`, which had the
+    /// values `before`.
+    fn inspect(&mut self, frame: i64, before: Texts) -> Result<(), String> {
+        self.panes.clear();
+        self.panes.remember(before);
+        self.variables_message = "Loading variables…".into();
         self.request(
-            Command::Scopes(ScopesArguments { frame_id: id }),
+            Command::Scopes(ScopesArguments { frame_id: frame }),
             Pending::Scopes,
         )?;
-        for id in self.watches.keys().copied().collect::<Vec<_>>() {
-            self.evaluate_watch(id);
+        let watches = self.panes.watches.borrow().numbers();
+        for watch in watches {
+            self.evaluate_watch(watch);
         }
         Ok(())
     }
 
-    pub(super) fn toggle_value(&mut self, key: usize) {
-        let Some(reference) = self.inspection.values.toggle(key) else {
-            return;
-        };
-        if self
-            .pending
-            .values()
-            .any(|pending| matches!(pending, Pending::Variables(id) if *id == key))
-        {
-            return;
+    /// The selected variable, if another value can be put there now.
+    pub(super) fn settable(&self) -> Result<Slot, String> {
+        if !self.changes_values {
+            return Err("this debugger cannot change values".into());
         }
-        if let Err(error) = self.request(
-            Command::Variables(VariablesArguments {
-                variables_reference: reference,
-                count: Some(MAX_CHILDREN as i64 + 1),
-                ..Default::default()
+        if self.phase != Phase::Stopped || self.shows_the_past() {
+            return Err("pause the program first".into());
+        }
+        self.panes.variables.borrow().chosen_slot()
+    }
+
+    /// Puts the value of the expression `value` into `slot`.
+    pub(super) fn set_value(&mut self, slot: Slot, value: String) -> Result<(), String> {
+        self.request(
+            Command::SetVariable(SetVariableArguments {
+                variables_reference: slot.container,
+                name: slot.name,
+                value,
+                format: None,
             }),
-            Pending::Variables(key),
-        ) {
-            self.inspection.values.failed(key, error);
+            Pending::SetValue,
+        )
+    }
+
+    /// Asks the adapter for the values below rows of `pane`.
+    fn fetch(&mut self, pane: Pane, fetches: impl IntoIterator<Item = Fetch>) {
+        for fetch in fetches {
+            let request = Command::Variables(VariablesArguments {
+                variables_reference: fetch.reference,
+                count: i64::try_from(fetch.count).ok(),
+                ..Default::default()
+            });
+            let sent = self.request(request, Pending::Values(pane, fetch.row.clone()));
+            if let Err(problem) = sent {
+                (self.panes).with(pane, |values| values.fail(&fetch.row, &problem));
+            }
         }
     }
 
-    pub(super) fn save_watch(&mut self, id: Option<u64>, expression: String) -> Result<(), String> {
-        let id = if let Some(id) = id {
-            if !self.watches.contains_key(&id) {
-                return Err("watch is no longer available".into());
-            }
-            self.remove_watch(id);
-            id
-        } else {
-            if self.watches.len() >= 32 {
-                return Err("the watch limit has been reached".into());
-            }
-            self.next_watch += 1;
-            self.next_watch
-        };
-        self.watches.insert(
-            id,
-            Watch {
-                expression,
-                result: String::new(),
-            },
-        );
-        self.evaluate_watch(id);
-        Ok(())
+    /// Opens or closes the row `id` of `pane`, or shows more of its values.
+    pub(super) fn toggle(&mut self, pane: Pane, id: &str) {
+        let fetch = self.panes.with(pane, |values| values.toggle(id));
+        self.fetch(pane, fetch);
     }
 
-    pub(super) fn remove_watch(&mut self, id: u64) {
-        self.pending
-            .retain(|_, pending| !matches!(pending, Pending::Watch(key) if *key == id));
-        self.watches.remove(&id);
-    }
-
-    fn evaluate_watch(&mut self, id: u64) {
-        let Some(frame) = self.inspection.frame else {
+    /// Finds out what the watch `number` is in the selected frame.
+    pub(super) fn evaluate_watch(&mut self, number: u64) {
+        let expression = self.panes.watches.borrow().expression(number).cloned();
+        let (Some(frame), Some(expression)) = (self.inspection.frame, expression) else {
             return;
         };
-        let watch = self.watches.get_mut(&id).expect("existing watch");
-        watch.result = "Evaluating…".into();
-        let expression = watch.expression.clone();
-        if let Err(error) = self.evaluate(
-            frame,
-            expression,
-            EvaluateArgumentsContext::Watch,
-            Pending::Watch(id),
-        ) {
-            self.watches.get_mut(&id).expect("existing watch").result = format!("Error: {error}");
+        // A function that a watch calls would run at every stop, and the program
+        // stops again after it.
+        let context = if self.evaluates_only {
+            EvaluateArgumentsContext::Hover
+        } else {
+            EvaluateArgumentsContext::Watch
+        };
+        if let Err(problem) = self.evaluate(frame, expression, context, Pending::Watch(number)) {
+            (self.panes.watches.borrow_mut()).show(number, Err(problem));
         }
     }
 
@@ -724,9 +958,15 @@ impl Session {
         if !self.ready || self.phase == Phase::Stopping {
             return Ok(());
         }
+        self.sync_panics()?;
         self.rules
             .retain(|(file, line), _| desired.get(file).is_some_and(|lines| lines.contains(line)));
-        let files: BTreeSet<_> = self.sent.keys().chain(desired.keys()).cloned().collect();
+        let cursor = self.cursor.clone();
+        let files: BTreeSet<_> = (self.sent.keys())
+            .chain(desired.keys())
+            .chain(cursor.as_ref().map(|(file, _)| file))
+            .cloned()
+            .collect();
         for file in files {
             let Some(path) = file.to_str() else { continue };
             let rules: BTreeMap<_, _> = desired
@@ -747,6 +987,11 @@ impl Session {
                     }
                     (line, rules)
                 })
+                .chain(
+                    (cursor.iter())
+                        .filter(|(target, _)| *target == file)
+                        .map(|(_, line)| (*line, Rules::default())),
+                )
                 .collect();
             if self.sent.get(&file) == Some(&rules) {
                 continue;
@@ -787,6 +1032,43 @@ impl Session {
         Ok(())
     }
 
+    /// Asks the adapter to stop where the program panics, or not to any more.
+    fn sync_panics(&mut self) -> Result<(), String> {
+        let wanted = self.stops_at_functions && self.panics.get();
+        if wanted == self.sent_panics {
+            return Ok(());
+        }
+        self.sent_panics = wanted;
+        self.panic.clear();
+        let functions = if wanted { &PANIC[..] } else { &[] };
+        let breakpoints = (functions.iter())
+            .map(|&name| FunctionBreakpoint {
+                name: name.into(),
+                ..FunctionBreakpoint::default()
+            })
+            .collect();
+        self.request(
+            Command::SetFunctionBreakpoints(SetFunctionBreakpointsArguments { breakpoints }),
+            Pending::Panics,
+        )
+    }
+
+    /// Lets the program go on until it reaches `line` of `file`, or another
+    /// breakpoint first.
+    pub(super) fn run_to(
+        &mut self,
+        file: PathBuf,
+        line: usize,
+        desired: &Lines,
+    ) -> Result<(), String> {
+        if self.shows_the_past() || !self.permits(Control::Continue) {
+            return Err("pause the program first".into());
+        }
+        self.cursor = Some((file, line));
+        self.sync_breakpoints(desired)?;
+        self.control(Control::Continue)
+    }
+
     pub(super) fn description(&self, file: &Path, line: usize) -> &'static str {
         if self
             .verified
@@ -802,14 +1084,21 @@ impl Session {
     pub(super) fn permits(&self, control: Control) -> bool {
         match control {
             Control::Stop => self.phase != Phase::Stopping,
-            Control::Pause => self.phase == Phase::Running && self.running_thread.is_some(),
-            _ => self.phase == Phase::Stopped && self.thread.is_some(),
+            // A step is over soon, so nothing changes for it.
+            Control::Pause => {
+                self.phase == Phase::Running && self.running_thread.is_some() && self.kept.is_none()
+            }
+            _ => self.kept.is_some() || self.phase == Phase::Stopped && self.thread.is_some(),
         }
     }
 
     pub(super) fn control(&mut self, control: Control) -> Result<(), String> {
         if !self.permits(control) {
             return Err("the debugger is not in the required state".into());
+        }
+        if self.kept.is_some() && !matches!(control, Control::Stop) {
+            self.next = Some(control);
+            return Ok(());
         }
         if matches!(control, Control::Stop) {
             // Teardown still has a deadline if the queue cannot accept disconnect.
@@ -821,6 +1110,7 @@ impl Session {
                 Pending::Disconnect,
             );
             self.phase = Phase::Stopping;
+            self.kept = None;
             self.clear_stop();
             return Ok(());
         }
@@ -855,10 +1145,26 @@ impl Session {
             self.phase = Phase::Pausing;
         } else {
             self.running_thread = Some(thread_id);
-            self.clear_stop();
-            self.phase = Phase::Running;
+            self.go_on();
         }
         Ok(())
+    }
+}
+
+/// What a pane says while there is nothing to look at.
+fn running() -> TreeModel {
+    TreeModel {
+        empty_hint: "The program is running. Pause it to look at its values.".into(),
+        ..TreeModel::default()
+    }
+}
+
+/// What the adapter found for an expression.
+fn reading(result: EvaluateResponse) -> Reading {
+    Reading {
+        text: result.result,
+        type_name: result.type_field,
+        reference: result.variables_reference,
     }
 }
 

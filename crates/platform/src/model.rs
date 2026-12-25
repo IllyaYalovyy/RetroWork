@@ -197,6 +197,8 @@ pub enum RowKind {
     Match,
     /// A name that a program declares.
     Name(NameKind),
+    /// A name in a running program, whose detail is the value it has.
+    Value,
     /// A problem that a tool reported.
     Problem(Severity),
     /// An explanation shown in full, on several lines in a narrow tree.
@@ -685,8 +687,6 @@ pub enum ViewContent {
     Tree(TreeModel),
     /// A table with an optional filter.
     Table(TableModel),
-    /// An expandable tree with component-provided pointer and keyboard navigation.
-    ComponentTree(TreeModel),
     /// A row-selectable table with component-provided pointer and keyboard navigation.
     ComponentTable(TableModel),
     /// Such a table with the text about its selected row beside it, or below it

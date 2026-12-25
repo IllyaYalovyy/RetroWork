@@ -973,6 +973,7 @@ impl ProjectWorkspace {
             detail: "References in code stay as they are.".into(),
             confirm: "Rename",
             name: name.into_owned(),
+            keeps_extension: true,
             command: CommandId::literal(COMMAND_RENAME_FILE),
             args: args.into_iter().collect(),
         });

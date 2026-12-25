@@ -219,15 +219,30 @@ than introduce an additional transport dependency.
 
 GDB 18.1 with its built-in DAP interpreter is the Linux default and backs
 the real-session tests. The Rust toolchain's `rust-gdb` wrapper exposes its
-Python pretty-printers for types such as vectors, strings and enums. GDB's
-DAP display depends on the installed toolchain formatters and debug
-information. [CodeLLDB 1.12.1](https://github.com/vadimcn/codelldb/tree/v1.12.1)
-supports stdio and ships Rust-aware visualizers for standard library types,
-including collections and strings. Prefer it when richer Rust value
-formatting matters. Its launch configuration is supported and remains
-untested on the development host. Stepping operates at the source level.
+Python pretty-printers for types such as vectors and strings.
+[CodeLLDB 1.12.1](https://github.com/vadimcn/codelldb/tree/v1.12.1)
+supports stdio and ships Rust-aware visualizers for standard library types.
+Its launch configuration is supported and remains untested on the development
+host. Stepping operates at the source level.
 The bundled GDB interpreter covers the required workflow without
 `lldb-dap` or an additional installed adapter.
+
+A script that the plugin gives to GDB (`debugger/values.py`) builds on the
+printers of the toolchain, because these are not enough for the panes:
+
+- A struct, an enum and a reference have only a type or an address there. The
+  script asks GDB for the whole value in one line, limited in depth and length,
+  and shows the fields of an enum's variant and of a reference's target below it.
+- GDB lists each item of a collection to count them, and the toolchain's printer
+  for hash maps looks at each slot. With 50,000 entries in a map that took
+  4.7 seconds at every stop. The script reads items when they are asked for and
+  reads the slots of a hash map in blocks, which takes 20 milliseconds.
+- GDB reports no variables at all when one of them, not set yet, cannot be read.
+- GDB cannot evaluate an index into a vector or a map.
+
+What GDB itself writes goes to its log, which leaves the console to the program.
+Watches are evaluated as for a tooltip, which GDB does without calling functions:
+a call at each stop would run the program, and GDB would report another stop.
 
 Use Cargo's existing JSON artifact stream with `test --no-run` for test
 debugging. Cargo owns target selection and executable naming, including
@@ -242,12 +257,13 @@ attach and disconnect requests for process control. Test fixtures use the
 existing Python 3 prerequisite to call Linux `prctl` for a deliberately
 denied attach and then authorize tracing by the runner and its descendants.
 
-Use the tree and table from the existing `gpui-component`,
-re-exported by `gpui-kit`, for variable expansion and thread and frame
-selection. Their scrolling and keyboard navigation are reused through the
-workbench's platform-model bridge. The plugin sends adapter-provided value
-text to these views. No IDE-side Rust formatter or additional UI dependency
-is needed. GDB interprets DAP REPL input as CLI commands, so the console
+Threads, frames, variables and watches use the workbench's own tree, like the
+projects and the outline. The tree of `gpui-component` shows only a label, keeps
+its own state of what is open and has no place for a value in its own colour.
+Rows of values are known by the names that lead to them, since adapters forget
+their references when the program goes on. The names of modules are left out of
+types and values, and the tooltip has the whole type. GDB interprets DAP REPL
+input as CLI commands, so the console
 requests expression evaluation in the selected frame using DAP's
 `variables` context.
 
@@ -1422,8 +1438,7 @@ Outline shares the document-symbol decoder with Navigation and uses the
 language client's synchronization, cancellation and position conversion.
 The docked tree already renders indentation and selection. Its symbol
 branches stay expanded so users can jump from a parent row with the same
-interaction as a child row. The component tree uses branch clicks for
-disclosure, so it would need a separate navigation interaction.
+interaction as a child row.
 
 ## Formatted text in views
 

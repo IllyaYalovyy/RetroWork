@@ -82,10 +82,27 @@ impl Adapter {
             "set disable-randomization off",
             "-iex",
             "set startup-with-shell off",
+            "-iex",
+            "set style enabled off",
+            // GDB writes where the program does, such as a line for each breakpoint.
+            "-iex",
+            "set logging file /dev/null",
+            "-iex",
+            "set logging redirect on",
+            "-iex",
+            "python gdb.execute('set logging enabled on', to_string=True)",
+            "-iex",
+            &python(include_str!("values.py")),
             "-i",
             "dap",
         ]);
         spec.env.insert("RUSTUP_AUTO_INSTALL".into(), "0".into());
         spec
     }
+}
+
+/// The GDB command that runs `script` with names of its own.
+fn python(script: &str) -> String {
+    // A string in JSON is one in Python too.
+    format!("python exec({}, {{}})", json!(script))
 }

@@ -57,8 +57,7 @@ impl Workbench {
         });
     }
 
-    /// Asks for the name of a file or folder in a small dialog. The part of
-    /// the name before its extension is selected, ready to be typed over.
+    /// Asks for a name in a small dialog.
     fn ask_name(&mut self, request: NameRequest, window: &mut Window, cx: &mut Context<Self>) {
         if self.path_prompt.is_some() {
             return;
@@ -71,7 +70,9 @@ impl Workbench {
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
         let automation = self.automation_enabled;
-        let stem = (request.name.rfind('.').filter(|&dot| dot > 0)).unwrap_or(request.name.len());
+        let dot = request.name.rfind('.');
+        let stem = dot.filter(|&dot| dot > 0 && request.keeps_extension);
+        let selected = 0..stem.unwrap_or(request.name.len());
         let kind = request.kind;
         let request = Rc::new(request);
         let cancel_button = cx.focus_handle();
@@ -162,7 +163,7 @@ impl Workbench {
         });
         input.update(cx, |input, cx| {
             input.focus(window, cx);
-            input.set_selections(vec![(0..stem, false)], cx);
+            input.set_selections(vec![(selected, false)], cx);
         });
     }
 

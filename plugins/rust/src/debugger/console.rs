@@ -2,7 +2,7 @@
 
 use retrowork_platform::{EscapeCodes, TextLine, TextLog, Tone, dap::types::OutputEventCategory};
 
-use super::inspection::bounded;
+use super::values::bounded;
 
 const MAX_LINE_BYTES: usize = 2048;
 

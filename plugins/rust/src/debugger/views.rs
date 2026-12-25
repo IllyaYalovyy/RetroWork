@@ -11,12 +11,13 @@ use retrowork_platform::{
 use super::{
     BUTTONS, Debugger, MENU, STOP,
     inspection::StackRow,
-    session::{Phase, Rule},
+    panes::{Pane, expression},
+    session::{Phase, Rule, Session},
 };
 
 const STACK: &str = "rust.debug.stack";
-const VARIABLES: &str = "rust.debug.variables";
-const WATCHES: &str = "rust.debug.watches";
+pub(super) const VARIABLES: &str = "rust.debug.variables";
+pub(super) const WATCHES: &str = "rust.debug.watches";
 const CONSOLE: &str = "rust.debug.console";
 const BREAKPOINT: &str = "rust.debug.breakpoint-options";
 
@@ -76,59 +77,21 @@ impl ViewProvider for View {
         let session = active
             .as_ref()
             .filter(|session| session.phase != Phase::Stopping);
-        let inactive = if session.is_some() {
-            "Pause execution to inspect a frame"
-        } else {
-            "No active debug session"
-        };
         let stopped = session.filter(|session| session.phase == Phase::Stopped);
         let input = |placeholder| input(self.debugger.generation.get(), placeholder);
+        let idle = || TreeModel {
+            empty_hint: "Nothing is being debugged".into(),
+            ..TreeModel::default()
+        };
         match self.panel {
-            Panel::Stack => ViewContent::Tree(stopped.map_or_else(
-                || TreeModel {
-                    empty_hint: inactive.into(),
-                    ..TreeModel::default()
-                },
-                |session| session.inspection.stack(session.thread),
-            )),
-            Panel::Variables => ViewContent::ComponentTree(stopped.map_or_else(
-                || TreeModel {
-                    empty_hint: inactive.into(),
-                    ..TreeModel::default()
-                },
-                |session| session.inspection.values.tree(),
-            )),
-            Panel::Watches => {
-                let Some(session) = session else {
-                    return ViewContent::Tree(TreeModel {
-                        empty_hint: inactive.into(),
-                        ..TreeModel::default()
-                    });
-                };
-                let selected = session.selected_watch;
-                let mut roots = vec![TreeNode::leaf("new", "New watch")];
-                roots.extend(session.watches.iter().map(|(id, watch)| {
-                    let value = if watch.result.is_empty() {
-                        "Waiting for a stopped frame"
-                    } else {
-                        &watch.result
-                    };
-                    TreeNode::leaf(id.to_string(), format!("{} = {value}", watch.expression))
-                }));
-                if selected.is_some() {
-                    roots.push(TreeNode::leaf("remove", "Remove selected watch"));
-                }
-                ViewContent::Tree(TreeModel {
-                    roots,
-                    selected: Some(selected.map_or_else(|| "new".into(), |id| id.to_string())),
-                    input: Some(input(if selected.is_some() {
-                        "Replace selected expression and press Enter"
-                    } else {
-                        "Add expression and press Enter"
-                    })),
-                    ..TreeModel::default()
-                })
+            Panel::Stack => ViewContent::Tree(session.map_or_else(idle, Session::stack_tree)),
+            Panel::Variables => {
+                ViewContent::Tree(session.map_or_else(idle, Session::variables_tree))
             }
+            Panel::Watches => ViewContent::Tree(session.map_or_else(
+                || self.debugger.panes.watches.borrow().tree(false),
+                Session::watches_tree,
+            )),
             Panel::Console => {
                 // What the last program wrote can be read until the next starts.
                 let written = self.debugger.written.borrow();
@@ -141,9 +104,9 @@ impl ViewProvider for View {
                         unfinished: console.map_or_else(Vec::new, |(text, _)| text.unfinished()),
                         folder: console.map(|(_, root)| root.clone()),
                         empty_hint: if session.is_some() {
-                            "No debugger output yet".into()
+                            "The program has not written anything yet".into()
                         } else {
-                            inactive.into()
+                            "Nothing is being debugged".into()
                         },
                         ..TextModel::default()
                     },
@@ -187,6 +150,14 @@ impl ViewProvider for View {
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        match self.panel {
+            Panel::Variables => return self.debugger.row_event(Pane::Variables, event, cx),
+            Panel::Watches => match event {
+                ViewEvent::InputSubmitted(text) => return self.debugger.watch(&text, cx),
+                event => return self.debugger.row_event(Pane::Watches, event, cx),
+            },
+            Panel::Stack | Panel::Console | Panel::Breakpoint => {}
+        }
         let mut active = self.debugger.session.borrow_mut();
         let Some(session) = active
             .as_mut()
@@ -206,53 +177,21 @@ impl ViewProvider for View {
                         }
                         cx.shell.trace_mut().record("debug.thread", id.to_string());
                     }
+                    // The row may be of the stop before.
+                    Some(StackRow::Frame(id)) if !session.has_frame(id) => return Ok(()),
                     Some(StackRow::Frame(id)) => {
                         session.select_frame(id, cx).map_err(CommandError::failed)?;
                     }
                     None => {}
                 }
                 session.inspection.row = Some(key.clone());
+                drop(active);
+                self.debugger
+                    .wait_a_moment()
+                    .map_err(CommandError::failed)?;
                 if matches!(event, ViewEvent::TreeActivate(_)) {
                     cx.shell.request_focus(FocusTarget::DocumentEditor);
                 }
-            }
-            (Panel::Variables, ViewEvent::TreeToggle(key)) if session.phase == Phase::Stopped => {
-                if let Ok(key) = key.parse() {
-                    session.toggle_value(key);
-                    cx.shell
-                        .trace_mut()
-                        .record("debug.variables.toggle", key.to_string());
-                }
-            }
-            (Panel::Watches, ViewEvent::TreeSelect(id)) => match id.as_str() {
-                "new" => session.selected_watch = None,
-                "remove" => {
-                    if let Some(id) = session.selected_watch.take() {
-                        session.remove_watch(id);
-                        cx.shell.trace_mut().record("debug.watch", "removed");
-                    }
-                }
-                _ => {
-                    session.selected_watch = id
-                        .parse()
-                        .ok()
-                        .filter(|id| session.watches.contains_key(id));
-                }
-            },
-            (Panel::Watches, ViewEvent::InputSubmitted(text)) => {
-                let text = expression(&text)?;
-                let selected = session.selected_watch.take();
-                session
-                    .save_watch(selected, text.to_owned())
-                    .map_err(CommandError::failed)?;
-                cx.shell.trace_mut().record(
-                    "debug.watch",
-                    if selected.is_some() {
-                        "edited"
-                    } else {
-                        "added"
-                    },
-                );
             }
             (Panel::Console, ViewEvent::InputSubmitted(text)) => {
                 session
@@ -302,16 +241,6 @@ impl ViewProvider for View {
         }
         Ok(())
     }
-}
-
-fn expression(text: &str) -> Result<&str, CommandError> {
-    let text = text.trim();
-    if text.is_empty() || text.len() > 2048 {
-        return Err(CommandError::failed(
-            "enter an expression of 1 to 2048 bytes",
-        ));
-    }
-    Ok(text)
 }
 
 fn input(revision: u64, placeholder: &str) -> InputModel {

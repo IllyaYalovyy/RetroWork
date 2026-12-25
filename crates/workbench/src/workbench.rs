@@ -229,7 +229,6 @@ pub struct Workbench {
     view_inputs: BTreeMap<ViewId, Entity<InputState>>,
     submitted_inputs: BTreeMap<ViewId, view_input::ViewInput>,
     component_tables: HashMap<String, render::ComponentTable>,
-    component_trees: HashMap<String, render::ComponentTree>,
     _subscriptions: Vec<Subscription>,
     _pump: Task<()>,
     shutdown: Option<Task<()>>,
@@ -462,7 +461,6 @@ impl Workbench {
             view_inputs: BTreeMap::new(),
             submitted_inputs: BTreeMap::new(),
             component_tables: HashMap::new(),
-            component_trees: HashMap::new(),
             _subscriptions: subscriptions,
             _pump: pump,
             shutdown: None,
@@ -915,9 +913,7 @@ impl Workbench {
                 self.prepare_view_filter(&view, window, cx);
                 let content = self.platform.view_content(&view);
                 let model = match content.as_ref() {
-                    Some(ViewContent::Tree(tree) | ViewContent::ComponentTree(tree)) => {
-                        tree.input.as_ref()
-                    }
+                    Some(ViewContent::Tree(tree)) => tree.input.as_ref(),
                     Some(ViewContent::InputText(_, model)) => model.as_ref(),
                     Some(ViewContent::InputForm(_, model)) => Some(model),
                     _ => None,

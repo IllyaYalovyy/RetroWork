@@ -229,7 +229,7 @@ pub struct NewPathRequest {
     pub command: CommandId,
 }
 
-/// A question for the name of a file or folder, asked in a small dialog.
+/// A question for a name or another short text, asked in a small dialog.
 #[derive(Clone, Debug)]
 pub struct NameRequest {
     /// Names the dialog in its automation ids, such as `rename-file`.
@@ -240,8 +240,10 @@ pub struct NameRequest {
     pub detail: String,
     /// Label of the button that confirms the name.
     pub confirm: &'static str,
-    /// The name the field starts with.
+    /// The name the field starts with. It is selected, ready to be typed over.
     pub name: String,
+    /// Whether what follows the last dot is not selected, as for a file.
+    pub keeps_extension: bool,
     /// Command that receives the answer.
     pub command: CommandId,
     /// Arguments carried to the command, with the answer as its `name`.

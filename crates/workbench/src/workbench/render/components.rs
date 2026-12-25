@@ -1,4 +1,4 @@
-//! Adapts platform inspection models to the component library's collection widgets.
+//! Shows tables with the component library's table.
 
 use super::{
     tables::{STACKED_ROW_HEIGHT, cut, rest_width, row_value, stacked_row, stacked_title},
@@ -10,9 +10,7 @@ use gpui::{
     KeyBinding,
     component::{
         Sizable as _,
-        list::ListItem,
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
-        tree::{TreeEvent, TreeItem, TreeState, tree},
     },
 };
 use std::cell::Cell;
@@ -28,12 +26,6 @@ struct OpenRow;
 /// Binds Enter in component tables to [`OpenRow`].
 pub(in crate::workbench) fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("enter", OpenRow, Some(TABLE_CONTEXT))]);
-}
-
-pub(in crate::workbench) struct ComponentTree {
-    model: TreeModel,
-    state: Entity<TreeState>,
-    _events: Subscription,
 }
 
 pub(in crate::workbench) struct ComponentTable {
@@ -53,91 +45,6 @@ impl Workbench {
             let focus = table.state.read(cx).focus_handle(cx);
             focus.is_focused(window).then_some(focus)
         })
-    }
-
-    pub(super) fn render_component_tree(
-        &mut self,
-        prefix: String,
-        target: ViewTarget,
-        model: TreeModel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if model.roots.is_empty() {
-            self.component_trees.remove(&prefix);
-            return self.hint(&prefix, &model.empty_hint);
-        }
-        let entry = self
-            .component_trees
-            .entry(prefix.clone())
-            .or_insert_with(|| {
-                let state = cx.new(|cx| TreeState::new(cx));
-                let events = cx.subscribe_in(
-                    &state,
-                    window,
-                    move |this, _, event: &TreeEvent, window, cx| {
-                        let (TreeEvent::Expanded(id) | TreeEvent::Collapsed(id)) = event;
-                        this.view_event(&target, ViewEvent::TreeToggle(id.to_string()), window, cx);
-                    },
-                );
-                ComponentTree {
-                    state,
-                    model: TreeModel::default(),
-                    _events: events,
-                }
-            });
-        if entry.model != model {
-            entry.state.update(cx, |state, cx| {
-                let selected = state.selected_item().map(|item| item.id.clone());
-                state.set_items(model.roots.iter().map(tree_item).collect::<Vec<_>>(), cx);
-                state.set_selected_index(selected.and_then(|id| state.index_of(&id)), cx);
-            });
-            entry.model = model;
-        }
-        let frame = self.frame.clone();
-        tree(&entry.state, move |_, entry, selected, _, _| {
-            let item = entry.item();
-            let (state, marker) = match (entry.is_folder(), entry.is_expanded()) {
-                (false, _) => ("leaf", None),
-                (true, true) => ("expanded", Some(IconName::ChevronDown)),
-                (true, false) => ("collapsed", Some(IconName::ChevronRight)),
-            };
-            let marker = marker.map(|icon| Icon::new(icon).size(px(14.)).text_color(text_muted()));
-            let id = format!("{prefix}.node.{}", item.id);
-            ListItem::new(eid(id.clone()))
-                .accessibility_label(item.label.clone())
-                .h(px(TREE_ROW_HEIGHT))
-                .px_2()
-                .py_0()
-                .text_size(px(FONT_SIZE))
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .pl(px(16. * entry.depth() as f32))
-                        .child(div().size(px(14.)).flex_none().children(marker))
-                        .child(
-                            div()
-                                .id("value")
-                                .truncate()
-                                .child(item.label.clone())
-                                .tooltip({
-                                    let label = item.label.clone();
-                                    move |window, cx| Tooltip::new(label.clone()).build(window, cx)
-                                }),
-                        )
-                        .child(
-                            Probe::new(id, Role::TreeItem, item.label.to_string())
-                                .selected(selected)
-                                .value(state)
-                                .element(&frame),
-                        ),
-                )
-        })
-        .into_any_element()
     }
 
     pub(super) fn render_component_table(
@@ -268,17 +175,6 @@ impl Workbench {
             )
             .into_any_element()
     }
-}
-
-fn tree_item(node: &retrowork_platform::TreeNode) -> TreeItem {
-    let mut item = TreeItem::new(node.id.clone(), node.display_label())
-        .children(node.children.iter().map(tree_item))
-        .expanded(node.expanded);
-    if node.is_folder && node.children.is_empty() {
-        item = item
-            .child(TreeItem::new(format!("placeholder-{}", node.id), "Loading…").disabled(true));
-    }
-    item
 }
 
 struct Rows {
