@@ -57,6 +57,8 @@ fn name_icon(kind: NameKind) -> IconName {
         NameKind::Macro => IconName::SquareExclamationPoint,
         NameKind::Field => IconName::Tag,
         NameKind::Variable => IconName::Variable,
+        NameKind::Keyword => IconName::KeyRound,
+        NameKind::Snippet => IconName::SquareDashedBottomCode,
         NameKind::Other => IconName::Square,
     }
 }
@@ -64,12 +66,15 @@ fn name_icon(kind: NameKind) -> IconName {
 /// The colour that names of `kind` have in source code.
 pub(crate) fn name_color(kind: NameKind, cx: &App) -> Option<Hsla> {
     let name = match kind {
-        NameKind::Module | NameKind::Implementation | NameKind::Other => return None,
+        NameKind::Module | NameKind::Implementation | NameKind::Snippet | NameKind::Other => {
+            return None;
+        }
         NameKind::Struct | NameKind::Enum | NameKind::Trait | NameKind::Type => "type",
         NameKind::Constant | NameKind::Variant => "constant",
         NameKind::Function | NameKind::Method | NameKind::Macro => "function",
         NameKind::Field => "property",
         NameKind::Variable => "variable",
+        NameKind::Keyword => "keyword",
     };
     cx.theme().highlight_theme.style(name)?.color
 }

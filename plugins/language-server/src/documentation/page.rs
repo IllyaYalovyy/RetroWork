@@ -134,7 +134,8 @@ fn markup(text: MarkupContent) -> String {
     }
 }
 
-fn fenced(code: &str, language: &str) -> String {
+/// `code` as a block of Markdown.
+pub(crate) fn fenced(code: &str, language: &str) -> String {
     format!("```{language}\n{code}\n```")
 }
 
@@ -213,7 +214,8 @@ pub(super) fn called(signature: &Value) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn document(documentation: Documentation) -> String {
+/// What a server says about an item, as Markdown.
+pub(crate) fn document(documentation: Documentation) -> String {
     match documentation {
         Documentation::String(text) => retrowork_platform::markdown_text(&text),
         Documentation::MarkupContent(text) => markup(text),

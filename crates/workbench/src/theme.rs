@@ -135,6 +135,7 @@ struct Palette {
     selection_text: Rgba,
     quiet_selection: Rgba,
     accent: Rgba,
+    matched: Rgba,
     info: Rgba,
     success: Rgba,
     warning: Rgba,
@@ -164,6 +165,7 @@ impl Palette {
             selection_text: theme.foreground.into(),
             quiet_selection: theme.foreground.opacity(0.09).into(),
             accent: theme.link.into(),
+            matched: theme.blue.into(),
             info: tone(theme.info),
             success: tone(theme.success),
             warning: tone(theme.warning),
@@ -228,6 +230,10 @@ pub(crate) fn quiet_selection() -> Rgba {
 }
 pub(crate) fn accent() -> Rgba {
     palette().accent
+}
+/// The letters of a name that a query matches.
+pub(crate) fn matched() -> Rgba {
+    palette().matched
 }
 
 pub(crate) fn tone(tone: Tone) -> Rgba {

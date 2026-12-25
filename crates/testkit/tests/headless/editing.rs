@@ -912,3 +912,135 @@ fn indent_and_outdent_skip_the_line_a_selection_ends_before(cx: &mut TestAppCont
         ui.expect_text("doc.save-state", "Saved").unwrap();
     }
 }
+
+/// Offers names at the caret of the active document.
+struct Offers;
+
+impl Offers {
+    const VIEW: &'static str = "test.offers";
+    const COMMAND: &'static str = "test.offer";
+}
+
+impl Module for Offers {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.offers", "Offers", semver::Version::new(0, 1, 0))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let view = ViewId::literal(Self::VIEW);
+        cx.view(
+            view.clone(),
+            "Offers",
+            ViewLocation::Bottom,
+            1,
+            Rc::new(Self),
+        )?;
+        let command = CommandId::literal(Self::COMMAND);
+        cx.command(command.clone(), "Offer Names", move |cx| {
+            let document = cx.shell.active_document().expect("a document").id;
+            let session = (cx.shell.active_document())
+                .and_then(|document| document.provider.analysis_session())
+                .expect("a source");
+            let rows = (0..40).map(|index| SourceChoice {
+                label: format!("name{index}"),
+                letters: vec![0, 1],
+                detail: format!("Type{index}"),
+                kind: Some(NameKind::Function),
+                ..SourceChoice::default()
+            });
+            cx.shell.set_source_choices(Some(SourceChoices {
+                title: "Names",
+                owner: view.clone(),
+                document,
+                revision: session.revision(),
+                point: session.cursor(),
+                selection: None,
+                start: Some(0),
+                presentation: 1,
+                rows: rows.collect(),
+                empty_hint: String::new(),
+                selected: Some(0),
+                description: "About `name0`".into(),
+                applying: false,
+            }));
+            Ok(())
+        })?;
+        cx.key_binding("ctrl-space", command, None)
+    }
+}
+
+impl ViewProvider for Offers {
+    fn content(&self, _: &Shell) -> ViewContent {
+        ViewContent::Text(retrowork_platform::TextModel::default())
+    }
+
+    fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let ViewEvent::Native(value) = event else {
+            return Ok(());
+        };
+        let mut shown = cx.shell.take_source_choices().expect("an open list");
+        match value.get::<SourceChoiceEvent>() {
+            Some(SourceChoiceEvent::Move(rows)) => {
+                let row = shown.selected.unwrap().saturating_add_signed(*rows).min(39);
+                shown.selected = Some(row);
+                shown.description = format!("About `name{row}`").into();
+                cx.shell.set_source_choices(Some(shown));
+            }
+            Some(SourceChoiceEvent::Accept { row, .. }) => {
+                cx.shell
+                    .set_status(format!("Took {}", shown.rows[*row].label));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[gpui::test]
+fn names_at_the_caret_are_chosen_with_keys_or_the_mouse(cx: &mut TestAppContext) {
+    const LIST: &str = "source.choices";
+    const ABOUT: &str = "source.choices.text";
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("note.txt");
+    fs::write(&path, "na\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(Offers)
+        .build();
+    retrowork_editor::open_source_file(platform.shell_mut(), &path);
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-end").unwrap();
+
+    ui.press("ctrl-space").unwrap();
+    ui.expect_text(ABOUT, "About `name0`").unwrap();
+    ui.expect_selected("source.choices.row.0", true).unwrap();
+    ui.expect_focused("doc.source").unwrap();
+    // The text stands beside the list, and rows below the last are not drawn.
+    let list = ui.visible(LIST).unwrap().bounds;
+    let about = ui.visible(ABOUT).unwrap().bounds;
+    assert!(about.x >= list.x + list.width, "{about:?} covers {list:?}");
+    ui.expect_absent("source.choices.row.30").unwrap();
+
+    for key in ["pagedown", "pagedown", "pagedown", "up"] {
+        ui.press(key).unwrap();
+    }
+    ui.expect_selected("source.choices.row.32", true).unwrap();
+    ui.expect_text(ABOUT, "About `name32`").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text("status.message", "Took name32").unwrap();
+    ui.expect_absent(LIST).unwrap();
+    ui.expect_text_contains("doc.position", "Ln 2, Col 1")
+        .unwrap();
+
+    ui.press("ctrl-space").unwrap();
+    ui.click("source.choices.row.2").unwrap();
+    ui.expect_text("status.message", "Took name2").unwrap();
+    ui.press("ctrl-space").unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_absent(LIST).unwrap();
+}

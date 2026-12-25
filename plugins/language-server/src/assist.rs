@@ -7,6 +7,7 @@
 //! confirmation. Undo Language Edit takes a change back across all its files.
 
 mod completion;
+mod snippet;
 
 use std::{
     cell::{Cell, RefCell},
@@ -27,8 +28,8 @@ use lsp_types::{
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
-    ModuleResource, Severity, Shell, SourceChoiceEvent, SourceChoices, TextPoint, TreeModel,
-    TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider,
+    ModuleResource, Severity, Shell, SourceChoice, SourceChoiceEvent, SourceChoices, TextPoint,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider,
     document_session::{Diagnostic, DocumentSession},
     task::Cancellation,
     workspace_edit::{self, DiskCompletion, PreviewDecision, PublishedFiles, WorkspaceEdit},
@@ -674,7 +675,7 @@ impl Assist {
                 let rows: Vec<_> = shown
                     .choices
                     .iter()
-                    .map(|choice| choice.label.clone())
+                    .map(|choice| SourceChoice::from(choice.label.clone()))
                     .collect();
                 if !rows.is_empty() {
                     self.publish_choices(action, &asked.spot, rows, Some(0), cx.shell);
@@ -692,7 +693,7 @@ impl Assist {
         &self,
         action: Action,
         spot: &Spot,
-        rows: Vec<String>,
+        rows: Vec<SourceChoice>,
         selected: Option<usize>,
         shell: &mut Shell,
     ) -> u64 {
@@ -709,9 +710,12 @@ impl Assist {
             revision: spot.revision,
             point: spot.point,
             selection: spot.selection.clone().filter(|range| !range.is_empty()),
+            start: None,
             presentation,
             rows,
+            empty_hint: String::new(),
             selected,
+            description: Rc::default(),
             applying: false,
         }));
         presentation
@@ -742,16 +746,15 @@ impl Assist {
         };
         let completion = self.completion.borrow().is_active();
         match event {
-            SourceChoiceEvent::Move(down) => {
+            SourceChoiceEvent::Move(rows) => {
                 if let Some(index) = list.selected {
-                    let selected = if down {
-                        (index + 1).min(list.rows.len() - 1)
-                    } else {
-                        index.saturating_sub(1)
-                    };
                     let mut list = cx.shell.take_source_choices().expect("choices are shown");
-                    list.selected = Some(selected);
+                    let last = list.rows.len() - 1;
+                    list.selected = Some(index.saturating_add_signed(rows).min(last));
                     cx.shell.set_source_choices(Some(list));
+                    if completion {
+                        self.describe_completion(cx);
+                    }
                 }
             }
             SourceChoiceEvent::Refresh if completion => return self.refresh_completion(cx),

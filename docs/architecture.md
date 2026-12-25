@@ -1243,6 +1243,8 @@ sent for an action requested during loading is treated as incomplete.
 Each server connection has one timer for initialization and the earliest
 queued request deadline. Interactive requests expire after eight seconds, or
 after thirty seconds from queuing if they overlap server-reported work.
+The first request of each kind may take as long as the adapter allows, which is
+a minute for rust-analyzer: it builds there what later answers reuse.
 Repeated progress reports cannot extend that deadline.
 Expiry removes only the expired requests and queues best-effort cancellation.
 An interactive timeout marks the server unhealthy and lets the user retry on

@@ -1380,7 +1380,7 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
     let row = list
         .rows
         .iter()
-        .position(|label| label.starts_with("greeting"))
+        .position(|row| row.label.starts_with("greeting"))
         .unwrap();
     let presentation = list.presentation;
     assistance_event(
@@ -1395,7 +1395,7 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
     );
     assert_eq!(
         text(&platform, id),
-        typed.replace("greeter::gre", "greeter::greeting"),
+        typed.replace("greeter::gre", "greeter::greeting()"),
         "completion status: {}",
         platform.shell().status()
     );
@@ -1406,7 +1406,7 @@ fn completion_labels(platform: &Platform) -> impl Iterator<Item = &str> {
         .shell()
         .source_choices()
         .into_iter()
-        .flat_map(|list| list.rows.iter().map(String::as_str))
+        .flat_map(|list| list.rows.iter().map(|row| row.label.as_str()))
 }
 
 #[test]
@@ -1695,7 +1695,7 @@ fn rust_analyzer_fills_missing_trait_members_and_match_arms() {
         let pick = loop {
             ask(&mut platform);
             if let Some(list) = platform.shell().source_choices()
-                && let Some(row) = list.rows.iter().position(|label| label == title)
+                && let Some(row) = list.rows.iter().position(|row| row.label == title)
             {
                 break SourceChoiceEvent::Accept {
                     presentation: list.presentation,
@@ -1733,7 +1733,7 @@ fn rust_analyzer_fills_missing_trait_members_and_match_arms() {
         session.set_cursor(point);
         ask(&mut platform);
         let list = platform.shell().source_choices().unwrap();
-        let row = list.rows.iter().position(|label| label == title).unwrap();
+        let row = list.rows.iter().position(|row| row.label == title).unwrap();
         let pick = SourceChoiceEvent::Accept {
             presentation: list.presentation,
             row,
@@ -1774,7 +1774,7 @@ fn code_action(platform: &mut Platform, title: &str) -> SourceChoiceEvent {
             !status.contains("reading the workspace") && !status.contains("asking about")
         });
         if let Some(list) = platform.shell().source_choices()
-            && let Some(row) = (list.rows.iter()).position(|label| label.starts_with(title))
+            && let Some(row) = (list.rows.iter()).position(|row| row.label.starts_with(title))
         {
             return SourceChoiceEvent::Accept {
                 presentation: list.presentation,

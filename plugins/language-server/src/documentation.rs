@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 pub(crate) use self::page::GO_TO;
 use self::page::{Item, Page};
+pub(crate) use self::page::{document, fenced};
 use crate::{
     COMMAND_DOCUMENTATION, COMMAND_PIN_DOCUMENTATION, COMMAND_SIGNATURE, CONTEXT_CODE_ORDER,
     LanguageServers, MENU_CODE, RequestError, RequestHandle, VIEW_DOCUMENTATION as VIEW,
@@ -341,6 +342,13 @@ fn answered(
     state.answer = Some(Answer { place, page });
 }
 
+/// The name that code of the source at `path` has in a block of Markdown.
+pub(crate) fn language(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    (path.extension())
+        .map(|extension| extension.to_string_lossy())
+        .unwrap_or_default()
+}
+
 /// What to show for the answers about `place`.
 fn explain(
     place: &Place,
@@ -356,9 +364,7 @@ fn explain(
         _ => signature,
     };
     let in_call = !signature.is_null();
-    let language = (place.source.path.extension())
-        .map(|extension| extension.to_string_lossy())
-        .unwrap_or_default();
+    let language = language(&place.source.path);
     let Some(Page { owner, text, word }) = page::page(hover, signature, &language)? else {
         return Err(NOTHING.into());
     };

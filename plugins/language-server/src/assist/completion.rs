@@ -1,30 +1,43 @@
-//! Explicit completion keeps the editor in control of typing. A list owns
-//! its request baseline until it is dismissed, refreshed, or accepted.
+//! Completion at the caret. A list opens on request and follows the name being
+//! typed until it is accepted or dismissed. The editor stays in control of
+//! typing.
 
 use std::{cmp::Reverse, ops::Range as Bytes};
 
 use lsp_types::{
-    CompletionContext, CompletionItem, CompletionParams, CompletionTextEdit, CompletionTriggerKind,
-    Range, TextDocumentPositionParams, TextEdit, request::ResolveCompletionItem,
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionItemTag, CompletionParams,
+    CompletionTextEdit, CompletionTriggerKind, InsertTextFormat, InsertTextMode, Range,
+    TextDocumentPositionParams, TextEdit, request::ResolveCompletionItem,
 };
 use nucleo::{
     Config, Matcher, Utf32Str,
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
 };
+use retrowork_platform::{NameKind, SourceChoice};
 use ropey::Rope;
 use serde::Deserialize;
 
-use super::*;
-use crate::edits::FileEdit;
+use super::{snippet::Snippet, *};
+use crate::{documentation, edits::FileEdit, servers::Answered};
 
-const DISPLAY_LIMIT: usize = 40;
+/// Names in the list at most.
+const DISPLAY_LIMIT: usize = 1_000;
+/// The longest type, in bytes, that a row shows completely beside most names.
+const SHORT_TYPE: usize = 40;
 
 #[derive(Default)]
 pub(super) struct CompletionState {
-    pending: Option<RequestHandle>,
-    live: Option<Fragment>,
+    /// The request that waits for its answer, by its number.
+    pending: Option<(u64, RequestHandle)>,
+    /// How many requests were sent.
+    requests: u64,
+    /// The place the list belongs to now.
+    live: Option<(Spot, Fragment)>,
     list: Option<List>,
+    /// The server left names out, so it is asked again as the name grows.
     incomplete: bool,
+    /// The request for more about the highlighted name.
+    describing: Option<RequestHandle>,
 }
 
 impl CompletionState {
@@ -33,7 +46,7 @@ impl CompletionState {
     }
 }
 
-/// The identifier prefix and its surroundings at a particular caret position.
+/// The name being typed and its surroundings.
 #[derive(Clone)]
 struct Fragment {
     text: Rope,
@@ -62,17 +75,14 @@ impl Fragment {
         })
     }
 
-    /// Detects a prefix edit without treating changes elsewhere as typing.
+    /// Whether the texts differ in nothing but the name being typed.
     fn same_surroundings(&self, other: &Self) -> bool {
         self.bytes.start == other.bytes.start
             && self.text.slice(..self.bytes.start) == other.text.slice(..other.bytes.start)
             && self.text.slice(self.bytes.end..) == other.text.slice(other.bytes.end..)
     }
 
-    fn covers(&self, live: &Self) -> bool {
-        live.prefix.starts_with(&self.prefix) && self.same_surroundings(live)
-    }
-
+    /// Moves `edit`, which is for this text, to where the name is `live`.
     fn rebase(
         &self,
         live: &Self,
@@ -92,57 +102,115 @@ impl Fragment {
         if end < start || (primary && !(start..=end).contains(&caret)) {
             return Err("the server sent an invalid completion range".into());
         }
-        let added = live.bytes.end - caret;
-        if !primary && start < caret && caret < end && added != 0 {
+        if !primary && start < caret && caret < end && live.bytes.end != caret {
             return Err("a completion edit overlaps the typed prefix".into());
         }
-        // The primary edit consumes newly typed text. An additional edit
-        // starting at the old caret follows that text.
-        let shifted_start = start + if !primary && start >= caret { added } else { 0 };
-        let shifted_end = end + if primary || start >= caret { added } else { 0 };
+        // What follows the caret has moved with it. The completion itself
+        // replaces the name up to the caret.
+        let moved = |byte: usize| byte - caret + live.bytes.end;
+        let shifted_start = if !primary && start >= caret {
+            moved(start)
+        } else {
+            start
+        };
+        let shifted_end = if end >= caret { moved(end) } else { end };
         edit.range = Range::new(
             text::position_at(&live.text, shifted_start, encoding),
             text::position_at(&live.text, shifted_end, encoding),
         );
         Ok(())
     }
+
+    /// The white space that the line at `byte` starts with.
+    fn indentation(&self, byte: usize) -> String {
+        let start = text::line_start(&self.text, byte);
+        (self.text.slice(start..byte).chars())
+            .take_while(|character| matches!(character, ' ' | '\t'))
+            .collect()
+    }
 }
 
 struct Candidate {
     item: CompletionItem,
+    /// The item as the server sent it, to ask for the rest of it.
     raw: Value,
+    /// Whether the server was asked for the rest.
+    resolved: bool,
 }
 
 impl Candidate {
-    fn label(&self) -> String {
-        match self.item.detail.as_deref() {
-            Some(detail) => format!("{}  {detail}", self.item.label),
-            None => self.item.label.clone(),
+    /// The row for this name, with the letters that match `atom` marked.
+    fn row(&self, atom: &Atom, matcher: &mut Matcher) -> SourceChoice {
+        let item = &self.item;
+        let mut letters = Vec::new();
+        let mut buffer = Vec::new();
+        atom.indices(
+            Utf32Str::new(&item.label, &mut buffer),
+            matcher,
+            &mut letters,
+        );
+        letters.sort_unstable();
+        letters.dedup();
+        let details = item.label_details.as_ref();
+        SourceChoice {
+            label: item.label.clone(),
+            letters: letters.into_iter().map(|letter| letter as usize).collect(),
+            note: (details.and_then(|details| details.detail.as_deref()))
+                .map(|note| note.trim().to_owned())
+                .unwrap_or_default(),
+            detail: (details.and_then(|details| details.description.clone()))
+                .or_else(|| item.detail.clone())
+                .unwrap_or_default(),
+            kind: item.kind.map(|kind| name_kind(kind, &item.label)),
+            deprecated: item.deprecated == Some(true)
+                || (item.tags.iter().flatten()).any(|tag| *tag == CompletionItemTag::DEPRECATED),
         }
+    }
+
+    /// The text the server wants in place of the name being typed.
+    fn new_text(&self) -> &str {
+        match &self.item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => &edit.new_text,
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => &edit.new_text,
+            None => (self.item.insert_text.as_deref()).unwrap_or(&self.item.label),
+        }
+    }
+
+    /// What the server says about the name, as Markdown: its type and its
+    /// documentation. Empty if the row says it all. `language` is that of the
+    /// source.
+    fn description(&self, language: &str) -> String {
+        let about = (self.item.documentation.clone()).map(documentation::document);
+        let detail = (self.item.detail.as_deref())
+            .filter(|detail| about.is_some() || detail.len() > SHORT_TYPE)
+            .map(|detail| documentation::fenced(detail, language));
+        let parts: Vec<_> = detail.into_iter().chain(about).collect();
+        parts.join("\n\n")
     }
 
     fn edit(&self, list: &List, live: &Fragment) -> Result<Choice, String> {
         let encoding = list.asked.spot.encoding;
         let baseline = &list.fragment;
-        let mut primary = match &self.item.text_edit {
-            Some(CompletionTextEdit::Edit(edit)) => edit.clone(),
-            Some(CompletionTextEdit::InsertAndReplace(edit)) => TextEdit {
-                range: edit.replace,
-                new_text: edit.new_text.clone(),
-            },
-            None => TextEdit {
-                range: Range::new(
-                    text::position_at(&baseline.text, baseline.bytes.start, encoding),
-                    text::position_at(&baseline.text, baseline.bytes.end, encoding),
-                ),
-                new_text: self
-                    .item
-                    .insert_text
-                    .clone()
-                    .unwrap_or_else(|| self.item.label.clone()),
-            },
+        let range = match &self.item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => edit.range,
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => edit.replace,
+            None => Range::new(
+                text::position_at(&baseline.text, baseline.bytes.start, encoding),
+                text::position_at(&baseline.text, baseline.bytes.end, encoding),
+            ),
         };
+        let mut primary = TextEdit::new(range, self.new_text().to_owned());
         baseline.rebase(live, &mut primary, encoding, true)?;
+        let indentation = match self.item.insert_text_mode {
+            Some(InsertTextMode::AS_IS) => String::new(),
+            _ => live.indentation(live.bytes.start),
+        };
+        let snippet = if self.item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
+            Snippet::expand(&primary.new_text, &indentation)
+        } else {
+            Snippet::plain(&primary.new_text, &indentation)
+        };
+        primary.new_text = snippet.text;
         let mut edits = vec![primary];
         for mut edit in self.item.additional_text_edits.iter().flatten().cloned() {
             baseline.rebase(live, &mut edit, encoding, false)?;
@@ -155,10 +223,33 @@ impl Candidate {
                 path: list.asked.spot.path.clone(),
                 version: None,
                 edits,
-                cursor_after: Some(0),
+                cursor: Some(snippet.caret),
             })],
             ambiguous: false,
         })
+    }
+}
+
+/// What a completed name stands for. Servers have no kind for macros.
+fn name_kind(kind: CompletionItemKind, label: &str) -> NameKind {
+    match kind {
+        CompletionItemKind::FUNCTION if label.contains('!') => NameKind::Macro,
+        CompletionItemKind::FUNCTION | CompletionItemKind::CONSTRUCTOR => NameKind::Function,
+        CompletionItemKind::METHOD => NameKind::Method,
+        CompletionItemKind::STRUCT | CompletionItemKind::CLASS => NameKind::Struct,
+        CompletionItemKind::TYPE_PARAMETER => NameKind::Type,
+        CompletionItemKind::ENUM => NameKind::Enum,
+        CompletionItemKind::ENUM_MEMBER => NameKind::Variant,
+        CompletionItemKind::INTERFACE => NameKind::Trait,
+        CompletionItemKind::MODULE | CompletionItemKind::FOLDER | CompletionItemKind::FILE => {
+            NameKind::Module
+        }
+        CompletionItemKind::FIELD | CompletionItemKind::PROPERTY => NameKind::Field,
+        CompletionItemKind::VARIABLE | CompletionItemKind::VALUE => NameKind::Variable,
+        CompletionItemKind::CONSTANT => NameKind::Constant,
+        CompletionItemKind::KEYWORD => NameKind::Keyword,
+        CompletionItemKind::SNIPPET => NameKind::Snippet,
+        _ => NameKind::Other,
     }
 }
 
@@ -189,7 +280,13 @@ impl List {
         };
         let items = items
             .into_iter()
-            .map(|raw| CompletionItem::deserialize(&raw).map(|item| Candidate { item, raw }))
+            .map(|raw| {
+                CompletionItem::deserialize(&raw).map(|item| Candidate {
+                    item,
+                    raw,
+                    resolved: false,
+                })
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("the server sent an invalid completion ({error})"))?;
         Ok((
@@ -203,7 +300,10 @@ impl List {
         ))
     }
 
-    fn filter(&mut self, prefix: &str) -> Option<usize> {
+    /// Keeps the names that match `live`, best first. Returns their rows and
+    /// the row to highlight.
+    fn filter(&mut self, live: &Fragment) -> (Vec<SourceChoice>, Option<usize>) {
+        let prefix = &*live.prefix;
         let atom = Atom::new(
             prefix,
             CaseMatching::Smart,
@@ -238,11 +338,27 @@ impl List {
             .take(DISPLAY_LIMIT)
             .map(|(_, _, _, index)| index)
             .collect();
-        self.visible
-            .iter()
+        let rows: Vec<_> = (self.visible.iter())
+            .map(|&index| self.items[index].row(&atom, &mut matcher))
+            .collect();
+        let selected = (self.visible.iter())
             .position(|&index| self.items[index].item.preselect == Some(true))
-            .or_else(|| (!self.visible.is_empty()).then_some(0))
+            .or_else(|| (!rows.is_empty()).then_some(0));
+        (rows, selected)
     }
+}
+
+/// Changes what the open list shows beside its rows.
+fn change_choices(shell: &mut Shell, change: impl FnOnce(&mut SourceChoices)) {
+    if let Some(mut shown) = shell.take_source_choices() {
+        change(&mut shown);
+        shell.set_source_choices(Some(shown));
+    }
+}
+
+/// Shows `text` about the highlighted row beside the open list.
+fn describe(shell: &mut Shell, text: &str) {
+    change_choices(shell, |shown| shown.description = text.into());
 }
 
 impl Assist {
@@ -258,7 +374,8 @@ impl Assist {
 
     pub(super) fn cancel_completion(&self) {
         let mut state = self.completion.borrow_mut();
-        if let Some(handle) = state.pending.take() {
+        let pending = state.pending.take().map(|(_, handle)| handle);
+        for handle in pending.into_iter().chain(state.describing.take()) {
             self.servers.cancel(&handle);
         }
         state.live = None;
@@ -268,35 +385,48 @@ impl Assist {
 
     pub(super) fn start_completion(
         self: &Rc<Self>,
-        spot: Spot,
+        mut spot: Spot,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         self.withdraw();
-        self.ask_completion(spot, CompletionTriggerKind::INVOKED, cx)?;
+        self.dismiss_completion(cx.shell);
+        spot.encoding = self.servers.encoding(spot.document);
+        let fragment = (spot.session(cx.shell)).and_then(|session| Fragment::at(&spot, &session));
+        let Some(fragment) = fragment else {
+            return Ok(());
+        };
+        self.completion.borrow_mut().live = Some((spot.clone(), fragment));
+        self.publish_choices(Action::Complete, &spot, Vec::new(), None, cx.shell);
+        self.request_completion(CompletionTriggerKind::INVOKED, cx)?;
         cx.shell.request_focus(FocusTarget::DocumentEditor);
         Ok(())
     }
 
-    fn ask_completion(
+    /// Asks the server what fits where the list is now. The rows shown stay
+    /// until the answer arrives.
+    fn request_completion(
         self: &Rc<Self>,
-        spot: Spot,
         trigger_kind: CompletionTriggerKind,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let action = Action::Complete;
-        self.dismiss_completion(cx.shell);
-        let (asked, session) = self.capture(action, spot, DiskSnapshot::default(), cx.shell)?;
-        let spot = &asked.spot;
-        let Some(fragment) = Fragment::at(spot, &session) else {
+        let Some((spot, fragment)) = self.completion.borrow().live.clone() else {
             return Ok(());
         };
-        let document = spot.document;
-        let position = text::position(&fragment.text, spot.point, spot.encoding);
-        let this = Rc::clone(self);
-        let target = spot.clone();
+        let (asked, _) = self.capture(Action::Complete, spot, DiskSnapshot::default(), cx.shell)?;
+        let document = asked.spot.document;
+        let position = text::position(&fragment.text, asked.spot.point, asked.spot.encoding);
+        let serial = {
+            let mut state = self.completion.borrow_mut();
+            state.requests += 1;
+            state.requests
+        };
+        let context = CompletionContext {
+            trigger_kind,
+            trigger_character: None,
+        };
         let status = format!("Complete: asking about `{}`…", fragment.prefix);
-        let id = self.publish(spot, &fragment, Vec::new(), None, cx.shell);
-        let handle = self.servers.request_synced(
+        let this = Rc::clone(self);
+        let request = self.servers.request_synced(
             cx.shell,
             document,
             Completion::METHOD,
@@ -306,55 +436,24 @@ impl Assist {
                         text_document,
                         position,
                     },
-                    context: Some(CompletionContext {
-                        trigger_kind,
-                        trigger_character: None,
-                    }),
+                    context: Some(context),
                     work_done_progress_params: Default::default(),
                     partial_result_params: Default::default(),
                 })
                 .expect("completion parameters serialize")
             },
-            move |result, cx| {
-                if !Self::current_choices(cx.shell, id, &target) {
-                    return;
-                }
-                this.completion.borrow_mut().pending.take();
-                match result
-                    .map_err(|error| error.to_string())
-                    .and_then(|answer| {
-                        let (list, incomplete) = List::read(asked, fragment, answer.value)?;
-                        if list.items.is_empty()
-                            && !incomplete
-                            && let Some(name) = answer.loading
-                        {
-                            return Err(RequestError::Loading(name).to_string());
-                        }
-                        Ok((list, incomplete))
-                    }) {
-                    Ok((list, incomplete)) => {
-                        let fragment = list.fragment.clone();
-                        {
-                            let mut state = this.completion.borrow_mut();
-                            state.incomplete = incomplete;
-                            state.list = Some(list);
-                        }
-                        this.refilter(&target, &fragment, cx.shell);
-                    }
-                    Err(error) => {
-                        this.dismiss_completion(cx.shell);
-                        report(cx.shell, action, &error);
-                    }
-                }
-            },
+            move |result, cx| this.completion_answered(serial, asked, fragment, result, cx),
         );
-        match handle {
+        match request {
             Ok(handle) => {
-                let mut state = self.completion.borrow_mut();
-                state.pending = Some(handle);
-                state.incomplete =
-                    trigger_kind == CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS;
-                cx.shell.set_status(status);
+                let previous = (self.completion.borrow_mut().pending).replace((serial, handle));
+                if let Some((_, previous)) = previous {
+                    self.servers.cancel(&previous);
+                }
+                let rows = (cx.shell.source_choices()).map(|shown| shown.rows.len());
+                if rows == Some(0) {
+                    cx.shell.set_status(status);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -364,34 +463,131 @@ impl Assist {
         }
     }
 
-    fn publish(
-        &self,
-        spot: &Spot,
-        fragment: &Fragment,
-        rows: Vec<String>,
-        selected: Option<usize>,
-        shell: &mut Shell,
-    ) -> u64 {
-        self.completion.borrow_mut().live = Some(fragment.clone());
-        self.publish_choices(Action::Complete, spot, rows, selected, shell)
-    }
-
-    fn refilter(&self, spot: &Spot, fragment: &Fragment, shell: &mut Shell) {
-        let (rows, selected) = {
+    /// Shows the answer to the request numbered `serial`, which was sent when
+    /// the name being typed was `fragment`.
+    fn completion_answered(
+        self: &Rc<Self>,
+        serial: u64,
+        asked: Asked,
+        fragment: Fragment,
+        result: Result<Answered, RequestError>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let (spot, live) = {
             let mut state = self.completion.borrow_mut();
-            let list = state.list.as_mut().expect("a list to refilter");
-            let selected = list.filter(&fragment.prefix);
-            let rows = list
-                .visible
-                .iter()
-                .map(|&index| list.items[index].label())
-                .collect::<Vec<_>>();
-            (rows, selected)
+            if (state.pending.as_ref()).is_none_or(|(waiting, _)| *waiting != serial) {
+                return;
+            }
+            state.pending = None;
+            let Some((spot, live)) = state.live.clone() else {
+                return;
+            };
+            (spot, live)
         };
-        shell.set_status(Action::Complete.summary(rows.len(), &fragment.prefix));
-        self.publish(spot, fragment, rows, selected, shell);
+        let shown = (cx.shell.source_choices()).map(|shown| shown.presentation);
+        if shown.is_none_or(|shown| !Self::current_choices(cx.shell, shown, &spot)) {
+            self.dismiss_completion(cx.shell);
+            return;
+        }
+        let typed_on = live.prefix != fragment.prefix;
+        let answer = result
+            .map_err(|error| error.to_string())
+            .and_then(|answer| {
+                let (list, incomplete) = List::read(asked, fragment, answer.value)?;
+                match answer.loading {
+                    Some(name) if list.items.is_empty() && !incomplete => {
+                        Err(RequestError::Loading(name).to_string())
+                    }
+                    _ => Ok((list, incomplete)),
+                }
+            });
+        match answer {
+            Ok((list, incomplete)) => {
+                {
+                    let mut state = self.completion.borrow_mut();
+                    state.incomplete = incomplete;
+                    state.list = Some(list);
+                }
+                self.show_completions(true, cx);
+                self.follow_up_completion(cx);
+            }
+            // The server gives up on a text that has changed since.
+            Err(_) if typed_on => self.ask_again(cx),
+            Err(error) => {
+                self.dismiss_completion(cx.shell);
+                report(cx.shell, Action::Complete, &error);
+            }
+        }
     }
 
+    /// Asks the server again if the list it sent is not all there is for the
+    /// name typed since.
+    fn follow_up_completion(self: &Rc<Self>, cx: &mut CommandContext<'_>) {
+        let (enough, waiting) = {
+            let state = self.completion.borrow();
+            let Some((_, live)) = &state.live else { return };
+            let enough = state.list.as_ref().is_some_and(|list| {
+                list.fragment.prefix == live.prefix
+                    || (!state.incomplete && live.prefix.starts_with(&list.fragment.prefix))
+            });
+            (enough, state.pending.is_some())
+        };
+        if !enough && !waiting {
+            self.ask_again(cx);
+        }
+    }
+
+    fn ask_again(self: &Rc<Self>, cx: &mut CommandContext<'_>) {
+        let kind = if self.completion.borrow().incomplete {
+            CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS
+        } else {
+            CompletionTriggerKind::INVOKED
+        };
+        if let Err(error) = self.request_completion(kind, cx) {
+            report(cx.shell, Action::Complete, &error);
+        }
+    }
+
+    /// Shows the names that match what is typed now. With `keep`, the row the
+    /// user moved to stays highlighted.
+    fn show_completions(self: &Rc<Self>, keep: bool, cx: &mut CommandContext<'_>) {
+        let before = cx.shell.source_choices();
+        let chosen = before
+            .filter(|_| keep)
+            .and_then(|shown| shown.rows.get(shown.selected.filter(|row| *row > 0)?))
+            .map(|row| row.label.clone());
+        let description = before.map(|shown| Rc::clone(&shown.description));
+        let (spot, live, listed) = {
+            let mut state = self.completion.borrow_mut();
+            let Some((spot, live)) = state.live.clone() else {
+                return;
+            };
+            let listed = state.list.as_mut().map(|list| list.filter(&live));
+            (spot, live, listed)
+        };
+        let answered = listed.is_some();
+        let (rows, selected) = listed.unwrap_or_default();
+        let selected = chosen
+            .and_then(|chosen| rows.iter().position(|row| row.label == chosen))
+            .or(selected);
+        let summary = Action::Complete.summary(rows.len(), &live.prefix);
+        self.publish_choices(Action::Complete, &spot, rows, selected, cx.shell);
+        change_choices(cx.shell, |shown| {
+            shown.start = Some(live.bytes.start);
+            // The text beside the list stays until that of the new row is there.
+            shown.description = description.unwrap_or_default();
+            if answered {
+                shown.empty_hint.clone_from(&summary);
+            }
+        });
+        if answered {
+            cx.shell.set_status(summary);
+        }
+        self.describe_completion(cx);
+    }
+
+    /// Follows the text and the caret: updates the list for the name being
+    /// typed, or closes it when the user went on to something else.
     pub(super) fn refresh_completion(
         self: &Rc<Self>,
         cx: &mut CommandContext<'_>,
@@ -399,57 +595,113 @@ impl Assist {
         let Some(shown) = cx.shell.source_choices() else {
             return Ok(());
         };
-        let Ok((mut spot, session)) = Spot::active(cx.shell) else {
-            self.dismiss_completion(cx.shell);
-            return Ok(());
-        };
-        let selection = spot.selection.as_ref().filter(|range| !range.is_empty());
-        if shown.document != spot.document
-            || (shown.revision == spot.revision && shown.selection.as_ref() != selection)
-        {
-            self.dismiss_completion(cx.shell);
-            return Ok(());
-        }
-        spot.encoding = self.servers.encoding(spot.document);
-        let Some(fragment) = Fragment::at(&spot, &session) else {
+        let Some((spot, fragment)) = self.followed(shown, cx.shell) else {
             self.dismiss_completion(cx.shell);
             return Ok(());
         };
         if Self::current_choices(cx.shell, shown.presentation, &spot) {
             return Ok(());
         }
+        {
+            let mut state = self.completion.borrow_mut();
+            let generation = self.servers.generation(spot.document);
+            let usable = state.list.as_ref().is_some_and(|list| {
+                list.asked.spot.path == spot.path
+                    && generation == Some(list.asked.generation)
+                    && list.fragment.same_surroundings(&fragment)
+            });
+            if !usable {
+                state.list = None;
+            }
+            state.live = Some((spot, fragment));
+        }
+        self.show_completions(false, cx);
+        self.follow_up_completion(cx);
+        Ok(())
+    }
+
+    /// The place that the list `shown` belongs to after an edit or a move of
+    /// the caret. `None` when the user left the name.
+    fn followed(&self, shown: &SourceChoices, shell: &Shell) -> Option<(Spot, Fragment)> {
+        let (mut spot, session) = Spot::active(shell).ok()?;
+        let selection = spot.selection.as_ref().filter(|range| !range.is_empty());
+        if shown.applying
+            || shown.document != spot.document
+            || (shown.revision == spot.revision && shown.selection.as_ref() != selection)
+        {
+            return None;
+        }
+        spot.encoding = self.servers.encoding(spot.document);
+        let fragment = Fragment::at(&spot, &session)?;
         let state = self.completion.borrow();
-        let Some(previous) = state.live.as_ref().filter(|_| !shown.applying) else {
-            drop(state);
-            self.dismiss_completion(cx.shell);
-            return Ok(());
-        };
-        let same_word = if shown.revision == spot.revision {
+        let (_, previous) = state.live.as_ref()?;
+        let same = if shown.revision == spot.revision {
             previous.bytes.start == fragment.bytes.start
         } else {
             previous.same_surroundings(&fragment)
         };
-        let incomplete = state.incomplete;
-        let can_refilter = !incomplete
-            && state.list.as_ref().is_some_and(|list| {
-                list.asked.spot.path == spot.path
-                    && self.servers.generation(spot.document) == Some(list.asked.generation)
-                    && list.fragment.covers(&fragment)
-            });
-        drop(state);
-        if !same_word {
-            self.dismiss_completion(cx.shell);
-        } else if can_refilter {
-            self.refilter(&spot, &fragment, cx.shell);
-        } else {
-            let kind = if incomplete {
-                CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS
-            } else {
-                CompletionTriggerKind::INVOKED
-            };
-            self.ask_completion(spot, kind, cx)?;
+        same.then_some((spot, fragment))
+    }
+
+    /// Shows the documentation of the highlighted name beside the list. Servers
+    /// send it only for the names they are asked about.
+    pub(super) fn describe_completion(self: &Rc<Self>, cx: &mut CommandContext<'_>) {
+        let previous = self.completion.borrow_mut().describing.take();
+        if let Some(previous) = previous {
+            self.servers.cancel(&previous);
         }
-        Ok(())
+        let Some((id, row)) = (cx.shell.source_choices())
+            .and_then(|shown| Some((shown.presentation, shown.selected?)))
+        else {
+            return describe(cx.shell, "");
+        };
+        let (document, index, raw, language) = {
+            let state = self.completion.borrow();
+            let Some(list) = &state.list else { return };
+            let Some(&index) = list.visible.get(row) else {
+                return;
+            };
+            let document = list.asked.spot.document;
+            let entry = &list.items[index];
+            let language = documentation::language(&list.asked.spot.path);
+            let resolves = !entry.resolved
+                && (self.servers)
+                    .check(document, ResolveCompletionItem::METHOD)
+                    .is_ok();
+            if !resolves {
+                return describe(cx.shell, &entry.description(&language));
+            }
+            (document, index, entry.raw.clone(), language.into_owned())
+        };
+        let this = Rc::clone(self);
+        let request = self.servers.request(
+            cx.shell,
+            document,
+            ResolveCompletionItem::METHOD,
+            |_| raw,
+            move |result, cx| {
+                let shown = (cx.shell.source_choices())
+                    .is_some_and(|shown| shown.presentation == id && shown.selected == Some(row));
+                let description = {
+                    let mut state = this.completion.borrow_mut();
+                    state.describing = None;
+                    let entry = (state.list.as_mut()).filter(|_| shown);
+                    let Some(entry) = entry.map(|list| &mut list.items[index]) else {
+                        return;
+                    };
+                    let item = (result.ok())
+                        .and_then(|value| CompletionItem::deserialize(value).ok())
+                        .filter(|item| item.label == entry.item.label);
+                    if let Some(item) = item {
+                        entry.item = item;
+                        entry.resolved = true;
+                    }
+                    entry.description(&language)
+                };
+                describe(cx.shell, &description);
+            },
+        );
+        self.completion.borrow_mut().describing = request.ok();
     }
 
     pub(super) fn accept_completion(
@@ -470,10 +722,11 @@ impl Assist {
             let Some(&index) = list.visible.get(row) else {
                 return Ok(());
             };
-            let fragment = state.live.as_ref().expect("a visible list has a fragment");
+            let (_, fragment) = state.live.as_ref().expect("a visible list has a place");
             let entry = &list.items[index];
             let choice = entry.edit(list, fragment).map_err(CommandError::failed)?;
-            let raw = (entry.item.additional_text_edits.is_none()
+            let raw = (!entry.resolved
+                && entry.item.additional_text_edits.is_none()
                 && self
                     .servers
                     .check(spot.document, ResolveCompletionItem::METHOD)
@@ -508,7 +761,8 @@ impl Assist {
         };
 
         let target = asked.spot.clone();
-        let id = self.publish(&target, &fragment, Vec::new(), None, cx.shell);
+        self.completion.borrow_mut().live = Some((target.clone(), fragment.clone()));
+        let id = self.publish_choices(Action::Complete, &target, Vec::new(), None, cx.shell);
         let this = Rc::clone(self);
         let status = format!("Complete: resolving `{}`…", choice.label);
         let request = self.servers.request(
@@ -544,7 +798,8 @@ impl Assist {
         match request {
             Ok(handle) => {
                 let mut state = self.completion.borrow_mut();
-                state.pending = Some(handle);
+                state.requests += 1;
+                state.pending = Some((state.requests, handle));
                 let mut shown = cx
                     .shell
                     .take_source_choices()

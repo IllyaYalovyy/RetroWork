@@ -17,13 +17,14 @@ use lsp_server::{ErrorCode, Notification, RequestId, Response};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CodeActionClientCapabilities, CodeActionKind,
     CodeActionKindLiteralSupport, CodeActionLiteralSupport, CompletionClientCapabilities,
-    CompletionItemCapability, CompletionItemCapabilityResolveSupport, DiagnosticSeverity,
-    DidCloseTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
-    DocumentSymbolClientCapabilities, GeneralClientCapabilities, GotoCapability,
-    HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams, MarkupKind,
-    NumberOrString, ParameterInformationSettings, PublishDiagnosticsClientCapabilities,
-    PublishDiagnosticsParams, ReferenceClientCapabilities, RenameClientCapabilities,
-    SignatureHelpClientCapabilities, SignatureInformationSettings, TextDocumentClientCapabilities,
+    CompletionItemCapability, CompletionItemCapabilityResolveSupport, CompletionItemTag,
+    DiagnosticSeverity, DidCloseTextDocumentParams, DocumentDiagnosticParams,
+    DocumentDiagnosticReport, DocumentSymbolClientCapabilities, GeneralClientCapabilities,
+    GotoCapability, HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams,
+    InsertTextMode, InsertTextModeSupport, MarkupKind, NumberOrString,
+    ParameterInformationSettings, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    ReferenceClientCapabilities, RenameClientCapabilities, SignatureHelpClientCapabilities,
+    SignatureInformationSettings, TagSupport, TextDocumentClientCapabilities,
     TextDocumentIdentifier, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
     TextDocumentSyncKind, Uri, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
     WorkspaceFolder,
@@ -216,7 +217,9 @@ enum Pending {
     Request {
         document: Option<(DocumentId, PathBuf, u64)>,
         method: String,
-        deadline: Instant,
+        asked: Instant,
+        /// How long the answer may take.
+        limit: Duration,
         loading: bool,
         background: bool,
         reply: Reply,
@@ -287,6 +290,8 @@ struct Server {
     /// Keeps the last diagnostics while a workspace replacement opens its documents.
     refreshing: bool,
     pending: HashMap<RequestId, Pending>,
+    /// The kinds of requests that this process has answered.
+    answered: HashSet<String>,
     /// Earliest requested wake-up for document observers.
     observer_wake: Option<Instant>,
     /// Closed documents kept in sync until the retry answers or is cancelled.
@@ -490,7 +495,7 @@ impl Server {
                 self.pending
                     .values()
                     .filter_map(|pending| match pending {
-                        Pending::Request { deadline, .. } => Some(*deadline),
+                        Pending::Request { asked, limit, .. } => Some(*asked + *limit),
                         Pending::Initialize => None,
                     })
                     .chain(self.observer_wake)
@@ -499,24 +504,23 @@ impl Server {
         }
     }
 
-    /// Gives outstanding interactive requests the loading budget once. The
-    /// deadline stays relative to when the request was queued.
+    /// Gives outstanding interactive requests the loading budget.
     fn note_work(&mut self) {
         let now = Instant::now();
         for pending in self.pending.values_mut() {
             if let Pending::Request {
                 document: Some(_),
                 method,
-                deadline,
+                asked,
+                limit,
                 loading,
                 ..
             } = pending
                 && method != DocumentDiagnosticRequest::METHOD
-                && !*loading
-                && *deadline > now
+                && *asked + *limit > now
             {
                 *loading = true;
-                *deadline += LOADING_REQUEST_TIMEOUT - REQUEST_TIMEOUT;
+                *limit = LOADING_REQUEST_TIMEOUT.max(*limit);
             }
         }
         self.arm_deadline();
@@ -1061,7 +1065,8 @@ impl LanguageServers {
                 document: None,
                 method: method.to_owned(),
                 // Closed-file analysis can still be catching up after work-done progress.
-                deadline: Instant::now() + LOADING_REQUEST_TIMEOUT,
+                asked: Instant::now(),
+                limit: LOADING_REQUEST_TIMEOUT,
                 loading: false,
                 background: true,
                 reply: Box::new(move |result, cx| reply(result.map(|answer| answer.value), cx)),
@@ -1404,12 +1409,23 @@ impl LanguageServers {
             server.overlay = Some((RequestId::from(id), uris));
         }
         let loading = server.progress.is_active() && method != DocumentDiagnosticRequest::METHOD;
+        let limit = if loading {
+            LOADING_REQUEST_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
+        let first = !server.answered.contains(method);
         server.pending.insert(
             RequestId::from(id),
             Pending::Request {
                 document: Some((document, path, revision)),
                 method: method.to_owned(),
-                deadline: Instant::now() + request_timeout(loading),
+                asked: Instant::now(),
+                limit: if first {
+                    limit.max(server.spec.first_answer_timeout)
+                } else {
+                    limit
+                },
                 loading,
                 background,
                 reply: Box::new(reply),
@@ -1972,7 +1988,7 @@ impl LanguageServers {
                 Event::Response(response)
                     if matches!(
                         server.pending.get(&response.id),
-                        Some(Pending::Request { deadline, .. }) if *deadline <= Instant::now()
+                        Some(Pending::Request { asked, limit, .. }) if *asked + *limit <= Instant::now()
                     ) =>
                 {
                     replies = request_deadline(server, cx.shell);
@@ -2428,6 +2444,7 @@ impl LanguageServers {
             retire_if_unused: false,
             refreshing: false,
             pending: HashMap::new(),
+            answered: HashSet::new(),
             observer_wake: None,
             overlay: None,
             timeout: None,
@@ -2679,6 +2696,7 @@ fn stop(server: &mut Server, reason: &str) -> Vec<Finished> {
     server.analyzer_status = None;
     server.observer_wake = None;
     server.timeout = None;
+    server.answered.clear();
     server
         .pending
         .drain()
@@ -2762,10 +2780,11 @@ fn answer(
         Pending::Request {
             document,
             method,
-            deadline,
+            asked,
             loading,
             background,
             reply,
+            ..
         } => {
             // Save As keeps the revision, so the path tells a moved document apart.
             let outdated = document.is_some_and(|(id, path, revision)| {
@@ -2783,13 +2802,13 @@ fn answer(
                     },
                 })
             };
+            if result.is_ok() {
+                server.answered.insert(method.clone());
+            }
             if result.is_ok()
                 && !background
                 && method != DocumentDiagnosticRequest::METHOD
-                && server
-                    .timeout
-                    .as_ref()
-                    .is_some_and(|(failed_at, _)| deadline - request_timeout(loading) >= *failed_at)
+                && (server.timeout.as_ref()).is_some_and(|(failed_at, _)| asked >= *failed_at)
             {
                 server.timeout = None;
                 server.record("Interactive requests are responding again");
@@ -2805,14 +2824,6 @@ fn answer(
     }
 }
 
-fn request_timeout(loading: bool) -> Duration {
-    if loading {
-        LOADING_REQUEST_TIMEOUT
-    } else {
-        REQUEST_TIMEOUT
-    }
-}
-
 /// Removes expired requests before sending cancellation, so neither a late
 /// reply nor the server's failure to read the cancellation can retain a slot.
 fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
@@ -2824,7 +2835,7 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
         .pending
         .iter()
         .filter_map(|(id, pending)| match pending {
-            Pending::Request { deadline, .. } if *deadline <= now => Some(id.clone()),
+            Pending::Request { asked, limit, .. } if *asked + *limit <= now => Some(id.clone()),
             _ => None,
         })
         .collect();
@@ -2833,7 +2844,7 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
         let Some(Pending::Request {
             document,
             method,
-            loading,
+            limit,
             background,
             reply,
             ..
@@ -2846,10 +2857,7 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
         if document.is_some() && method == DocumentDiagnosticRequest::METHOD {
             continue;
         }
-        let reason = format!(
-            "did not answer {method} within {} seconds",
-            request_timeout(loading || document.is_none()).as_secs(),
-        );
+        let reason = format!("did not answer {method} within {} seconds", limit.as_secs(),);
         if background {
             server.record(&format!("Availability probe {reason}"));
             replies.push((reply, Err(RequestError::TimedOut(reason))));
@@ -2932,10 +2940,24 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                 }),
                 completion: Some(CompletionClientCapabilities {
                     completion_item: Some(CompletionItemCapability {
-                        snippet_support: Some(false),
+                        snippet_support: Some(true),
                         preselect_support: Some(true),
                         insert_replace_support: Some(true),
-                        documentation_format: Some(vec![MarkupKind::PlainText]),
+                        insert_text_mode_support: Some(InsertTextModeSupport {
+                            value_set: vec![
+                                InsertTextMode::AS_IS,
+                                InsertTextMode::ADJUST_INDENTATION,
+                            ],
+                        }),
+                        label_details_support: Some(true),
+                        deprecated_support: Some(true),
+                        tag_support: Some(TagSupport {
+                            value_set: vec![CompletionItemTag::DEPRECATED],
+                        }),
+                        documentation_format: Some(vec![
+                            MarkupKind::Markdown,
+                            MarkupKind::PlainText,
+                        ]),
                         resolve_support: Some(CompletionItemCapabilityResolveSupport {
                             // rust-analyzer only advertises resolve if documentation
                             // or detail can also be deferred.

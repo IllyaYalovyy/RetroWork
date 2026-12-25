@@ -261,7 +261,7 @@ fn decode(
         path,
         version: None,
         edits: changes,
-        cursor_after: None,
+        cursor: None,
     };
     let (after, point) =
         edits::edited(source, &file, encoding, &name, offset).map_err(|error| error.to_string())?;

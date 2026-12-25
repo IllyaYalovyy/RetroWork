@@ -410,7 +410,8 @@ closed may require a new measurement.
 - **Tools > Show Language Server Log** opens the active project's server
   stderr tail and a recent protocol trace. An interactive request that waits
   eight seconds for an answer is cancelled. Server-reported work gives the
-  request a fixed thirty-second limit from when it was queued. Project Health
+  request a fixed thirty-second limit from when it was queued, and the first
+  request of each kind has a minute. Project Health
   shows the timeout until a new action gets a reply or the server is restarted.
   Results from a cancelled request or replaced process are discarded.
 - Closing a workspace project stops and reaps its rust-analyzer while
@@ -528,7 +529,10 @@ closed may require a new measurement.
   (setting `editor.outline-order`).
 - Completion, rename and code actions run only from the Code menu or their
   shortcuts; there are no automatic popups, hover text or inserted virtual
-  text. Completions and code actions are chosen from a list at the caret;
+  text. Completions and code actions are chosen from a list at the caret.
+  Completions show their kind, their type, the letters that match, and the
+  documentation of the selected one; a function is inserted with its
+  parentheses.
   Rename Symbol (F2) takes the new name in the Assistance view. Show
   Documentation (Ctrl+Alt+D) and Signature Help (Ctrl+Shift+Space) open the
   Documentation pane on the right, which follows the caret while it is open and

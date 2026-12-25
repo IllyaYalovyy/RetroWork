@@ -1232,6 +1232,17 @@ through the language plugin's validated transaction. The plugin uses Nucleo,
 already used by the command palette, to match all candidates before capping
 the list.
 
+The list opens only on request, but follows the typing while it is open. One
+request is under way at a time, and the rows stay until its answer arrives. The
+selected candidate is resolved once the selection rests, which gives its
+documentation and its import, so accepting it usually needs no further request.
+
+The server may send snippets. The language plugin expands their placeholders to
+plain text and puts the caret at the first one. Moving from one placeholder to
+the next is left out, because an editor that keeps marked places after an edit
+would need its own keys for them. Rust functions are asked for with parentheses
+and without placeholders for their arguments.
+
 Workspace edit recovery uses the existing owner-only, atomic JSON state
 store and session locks. The journal reuses SHA-256 and the staged
 `DocumentFile` writes to identify the transaction's published files and

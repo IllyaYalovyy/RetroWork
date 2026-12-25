@@ -155,6 +155,10 @@ pub enum NameKind {
     Field,
     /// A local variable or parameter.
     Variable,
+    /// A word of the language itself.
+    Keyword,
+    /// A name for a piece of code to insert.
+    Snippet,
     /// Any other name.
     Other,
 }
@@ -622,6 +626,32 @@ pub enum ViewContent {
     Review(Rc<crate::review::ReviewModel>),
 }
 
+/// One name or change offered at the caret.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceChoice {
+    /// The name, or what the change does.
+    pub label: String,
+    /// Positions of the label's characters that match the typed name, in order.
+    pub letters: Vec<usize>,
+    /// More about the name, such as what it imports. Follows the label.
+    pub note: String,
+    /// What the name is, such as its type. Stands at the end of the row.
+    pub detail: String,
+    /// What the name stands for in the program.
+    pub kind: Option<NameKind>,
+    /// Whether the name should no longer be used.
+    pub deprecated: bool,
+}
+
+impl From<String> for SourceChoice {
+    fn from(label: String) -> Self {
+        Self {
+            label,
+            ..Self::default()
+        }
+    }
+}
+
 /// Transient choices anchored to the caret of a source editor.
 #[derive(Debug)]
 pub struct SourceChoices {
@@ -637,12 +667,19 @@ pub struct SourceChoices {
     pub point: TextPoint,
     /// Nonempty selection at that caret, in UTF-8 bytes.
     pub selection: Option<Range<usize>>,
+    /// UTF-8 offset where the typed name starts. The list opens there, or at
+    /// the caret if it is not about a name.
+    pub start: Option<usize>,
     /// Identifies the row contents so a click from an older frame is ignored.
     pub presentation: u64,
-    /// Labels in display order. Empty while waiting for a reply.
-    pub rows: Vec<String>,
+    /// The choices in display order. Empty while waiting for a reply.
+    pub rows: Vec<SourceChoice>,
+    /// Shown instead of the rows if there are none. Nothing is shown without it.
+    pub empty_hint: String,
     /// Index of the selected row, if any.
     pub selected: Option<usize>,
+    /// What is known about the selected row, as Markdown.
+    pub description: Rc<str>,
     /// Acceptance is waiting for edits from the provider.
     pub applying: bool,
 }
@@ -662,8 +699,8 @@ impl SourceChoices {
 pub enum SourceChoiceEvent {
     /// The active document, text, caret or selection changed.
     Refresh,
-    /// Move the selection down (`true`) or up (`false`).
-    Move(bool),
+    /// Move the selection down by this many rows, or up if it is negative.
+    Move(isize),
     /// Accept a row from the given presentation.
     Accept {
         /// The presentation the row was shown in; a stale one is ignored.

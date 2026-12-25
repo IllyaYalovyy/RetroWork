@@ -36,6 +36,7 @@
 //! | `view.<view>.line.<n>` | text line |
 //! | `view.<view>.text` | formatted text; value is its first 4000 characters as Markdown |
 //! | `view.<view>.header` | the line above a text that does not scroll |
+//! | `source.choices`, `.row.<n>`, `.text`, `.empty` | list at the caret, a row valued with its type, what is known about the selected row, and what is said instead of rows |
 //! | `view.<view>.prop.<name>` | property row; value is the property value |
 //! | `view.<view>.empty` | hint shown for empty content |
 //! | `doc.tab.<kind>:<resource>` (`.close`) | document tab, valued with the folders that tell apart tabs of the same name, and its close button |

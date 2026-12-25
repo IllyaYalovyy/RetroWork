@@ -58,7 +58,9 @@ pub(crate) struct FileEdit {
     pub(crate) path: PathBuf,
     pub(crate) version: Option<i32>,
     pub(crate) edits: Vec<TextEdit>,
-    pub(crate) cursor_after: Option<usize>,
+    /// Where the caret goes: this many bytes into the text of the first edit.
+    /// Without it the caret stays at the text it is at.
+    pub(crate) cursor: Option<usize>,
 }
 
 /// The order of resource and text operations is significant.
@@ -231,7 +233,7 @@ pub(crate) fn files(edit: WorkspaceEdit) -> Result<Vec<Operation>, EditError> {
             path: path(uri)?,
             version,
             edits,
-            cursor_after: None,
+            cursor: None,
         }))
     };
     let document_edit = |edit: lsp_types::TextDocumentEdit| {
@@ -553,8 +555,10 @@ pub(crate) fn edited(
     if ranges.windows(2).any(|pair| pair[1].0 < pair[0].1) {
         return Err(invalid("two changes overlap"));
     }
-    let cursor = cursor_offset(&ranges, file.cursor_after)
-        .or_else(|| cursor_before.map(|offset| follow_cursor(text, &ranges, offset)));
+    let cursor = (file
+        .cursor
+        .and_then(|offset| cursor_offset(&ranges, offset)))
+    .or_else(|| cursor_before.map(|offset| follow_cursor(text, &ranges, offset)));
     let mut after = text.clone();
     for (start, end, new_text, _) in ranges.into_iter().rev() {
         after.remove(start..end);
@@ -593,20 +597,14 @@ fn follow_cursor(text: &Rope, ranges: &[(usize, usize, &String, usize)], offset:
     (offset as isize + growth) as usize
 }
 
-/// Where the end of the edit numbered `wanted` lies in the edited text: its
-/// start moved by the net growth of the edits before it, plus its new text.
-fn cursor_offset(
-    sorted: &[(usize, usize, &String, usize)],
-    wanted: Option<usize>,
-) -> Option<usize> {
-    let position = sorted
-        .iter()
-        .position(|(.., index)| Some(*index) == wanted)?;
+/// Where byte `offset` of the first edit's new text lies in the edited text:
+/// the start of that edit has moved by the net growth of the edits before it.
+fn cursor_offset(sorted: &[(usize, usize, &String, usize)], offset: usize) -> Option<usize> {
+    let position = sorted.iter().position(|(.., index)| *index == 0)?;
     let growth: isize = (sorted[..position].iter())
         .map(|(start, end, new_text, _)| new_text.len() as isize - (end - start) as isize)
         .sum();
-    let (start, _, new_text, _) = sorted[position];
-    Some((start as isize + growth) as usize + new_text.len())
+    Some((sorted[position].0 as isize + growth) as usize + offset)
 }
 
 #[cfg(test)]

@@ -28,8 +28,9 @@ use retrowork_logs::LogsModule;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
     DesktopRequest, GutterMark, LoadOutcome, MarkdownModel, MenuContext, MenuId, Module,
-    ModuleManifest, Platform, PlatformBuilder, Shell, StateStore, Tone, TraceEvent, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_TOOLS,
+    ModuleManifest, NameKind, Platform, PlatformBuilder, Shell, SourceChoice, SourceChoiceEvent,
+    SourceChoices, StateStore, Tone, TraceEvent, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewProvider, core::MENU_TOOLS,
 };
 use retrowork_testkit::{
     driver::{FileChange, Outcome, Ui, UiDriver},

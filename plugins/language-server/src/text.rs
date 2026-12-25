@@ -88,9 +88,8 @@ pub(crate) fn position_at(text: &Rope, offset: usize, encoding: Encoding) -> Pos
         offset -= 1;
     }
     let line = text.byte_to_line_idx(offset, LineType::LF_CR);
-    let start = text.line_to_byte_idx(line, LineType::LF_CR);
     let character: usize = text
-        .slice(start..offset)
+        .slice(line_start(text, offset)..offset)
         .chars()
         .map(|character| encoding.units(character))
         .sum();
@@ -159,8 +158,14 @@ pub(crate) fn offset(
 /// The point of byte `offset` in `text`.
 pub(crate) fn point_at(text: &Rope, offset: usize) -> TextPoint {
     let line = text.byte_to_line_idx(offset, LineType::LF_CR);
-    let start = text.line_to_byte_idx(line, LineType::LF_CR);
-    TextPoint::new(line + 1, text.slice(start..offset).chars().count() + 1)
+    let before = text.slice(line_start(text, offset)..offset);
+    TextPoint::new(line + 1, before.chars().count() + 1)
+}
+
+/// The byte offset where the line of byte `offset` starts.
+pub(crate) fn line_start(text: &Rope, offset: usize) -> usize {
+    let line = text.byte_to_line_idx(offset, LineType::LF_CR);
+    text.line_to_byte_idx(line, LineType::LF_CR)
 }
 
 /// The characters of one line, without its line break.

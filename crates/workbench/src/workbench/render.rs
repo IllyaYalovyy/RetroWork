@@ -858,7 +858,7 @@ impl Render for Workbench {
             .child(self.render_status_bar(cx))
             .children(self.render_open_menu(menu_left, self.menu_scope, cx))
             .children(self.render_context_menu())
-            .children(self.render_source_choices(cx))
+            .children(self.render_source_choices(window, cx))
             .when(self.automation_enabled, |element| {
                 element.child(crate::semantics::frame_marker(&self.frame))
             })

@@ -242,6 +242,9 @@ pub struct ServerSpec {
     pub workspace_command: Option<ServerProcess>,
     /// How long the server may take to answer `initialize`.
     pub start_timeout: Duration,
+    /// How long the first answer to each kind of request may take. A server
+    /// prepares there what the later answers reuse.
+    pub first_answer_timeout: Duration,
     /// Added to the error when the program cannot be started, such as how to
     /// install it.
     pub install_hint: String,

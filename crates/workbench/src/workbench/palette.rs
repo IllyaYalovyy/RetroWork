@@ -15,7 +15,6 @@
 //! keyboard back to what had it, so a chosen command runs where the user was.
 
 use super::*;
-use crate::theme::accent;
 use gpui::{
     SharedString, WeakEntity,
     base::actions::Cancel,
@@ -585,9 +584,9 @@ fn row_at(groups: &[Group], index: IndexPath) -> Option<&Row> {
 }
 
 /// `name` with the characters at `letters` standing out.
-fn marked(name: &str, letters: &[usize]) -> gpui::StyledText {
+pub(super) fn marked(name: &str, letters: &[usize]) -> gpui::StyledText {
     let style = gpui::HighlightStyle {
-        color: Some(accent().into()),
+        color: Some(matched().into()),
         font_weight: Some(gpui::FontWeight::BOLD),
         ..Default::default()
     };

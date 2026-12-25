@@ -108,6 +108,13 @@ fn options(
         "rustfmt": { "rangeFormatting": { "enable": true } },
         "files": { "watcher": "server" },
         "checkOnSave": false,
+        // A call gets its parentheses. Names in place of its arguments would
+        // have to be typed over one by one, and a semicolon would be doubled
+        // by the one that is typed by habit.
+        "completion": {
+            "callable": { "snippets": "add_parentheses" },
+            "addSemicolonToUnit": false,
+        },
         "cachePriming": { "enable": prime_caches },
     })
 }
@@ -157,6 +164,7 @@ fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
         workspace_root: Some(resolve_analyzer),
         workspace_command: None,
         start_timeout: Duration::from_secs(30),
+        first_answer_timeout: Duration::from_secs(60),
         install_hint: "Install it with `rustup component add rust-analyzer`, \
                        then use Tools > Restart Language Servers."
             .into(),

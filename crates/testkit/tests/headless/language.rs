@@ -36,6 +36,7 @@ impl Module for MissingServer {
                 root: |file| file.parent().map(Path::to_path_buf),
                 workspace_root: None,
                 start_timeout: Duration::from_secs(5),
+                first_answer_timeout: Duration::from_secs(5),
                 install_hint: "Install it first.".into(),
             },
         )

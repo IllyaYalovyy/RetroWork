@@ -246,7 +246,8 @@ pub struct Workbench {
     /// The document whose tab was clicked. The editor of a source file takes
     /// the keyboard when it is next drawn.
     clicked_tab: Option<retrowork_platform::DocumentId>,
-    source_choices_scroll: Option<(u64, ScrollHandle)>,
+    /// How the list at the caret is scrolled, for its rows and the selected one.
+    source_choices_scroll: Option<((u64, Option<usize>), UniformListScrollHandle)>,
     /// The open reviews, one for each editor group that has it as a tab.
     reviews: HashMap<review::ReviewKey, review::ReviewView>,
     native_focus: HashMap<String, FocusHandle>,

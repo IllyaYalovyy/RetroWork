@@ -60,7 +60,7 @@ impl Workbench {
             )
     }
 
-    fn markdown_body(
+    pub(in crate::workbench) fn markdown_body(
         &mut self,
         prefix: String,
         target: ViewTarget,

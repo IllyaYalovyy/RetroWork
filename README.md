@@ -88,7 +88,7 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    Cargo resolves the members and targets.
 2. Use **Ctrl+P** to find a source file by name or path. Press **F12** on a
    symbol to open its definition, including in another workspace crate.
-   Use **Ctrl+Space** for completion and click the desired suggestion once.
+   Use **Ctrl+Space** for completion and press **Enter** on a suggestion.
    To extract a function, select its source before requesting a code action.
    Use **F2** to preview and apply a symbol rename across files. **Code >
    Undo Language Edit** restores the preceding multi-file edit while the
@@ -716,7 +716,8 @@ analysis is loading, RetroWork says the results may be incomplete. When the
 selected project's workspace lookup fails, the status bar shows that failure
 alongside any active work reported by another project. Interactive
 requests time out after eight seconds, or after thirty seconds if they overlap
-server-reported work. You can retry the action on the same server or restart
+server-reported work. The first request of each kind has a minute, because
+rust-analyzer builds what the later ones reuse. You can retry the action on the same server or restart
 it from Project Health.
 
 Look for a warning mark in *Projects* and open the *Project Health* tab to see
@@ -802,9 +803,13 @@ Problems reports an incomplete result if Cargo exceeds the record size or
 diagnostic count limit.
 
 **Complete** (`Ctrl+Space`) opens a list at the caret using the current open
-buffers. Type or press Backspace to refine it. Use the arrow keys to select
+buffers. It opens only when you ask for it. An icon tells what each name is, its
+type stands on the right, and the documentation of the selected name is shown
+beside the list. Type or press Backspace to refine it. Use the arrow keys or
+Page Up and Page Down to select
 a choice, then press Enter or Tab to accept it, or click a choice once.
-Escape or a click outside closes the list. One editor undo removes the
+A function is inserted with its parentheses, and the caret between them if it
+takes arguments. Escape or a click outside closes the list. One editor undo removes the
 insertion and any import it added. Code Actions (`Alt+Enter`) lists the changes
 that the language server offers at the caret in the same way.
 

@@ -89,6 +89,7 @@ impl Module for FakeAdapter {
                 root: fake_root,
                 workspace_root: self.workspace_root,
                 start_timeout: self.start_timeout,
+                first_answer_timeout: retrowork_language_server::REQUEST_TIMEOUT,
                 install_hint: "Install the fake.".into(),
             },
         )?;
@@ -1844,6 +1845,7 @@ impl Module for DuplicateAdapter {
                 root: fake_root,
                 workspace_root: None,
                 start_timeout: Duration::from_secs(1),
+                first_answer_timeout: Duration::from_secs(1),
                 install_hint: String::new(),
             },
         )
@@ -3868,6 +3870,13 @@ fn links_in_the_documentation_lead_to_source_or_to_the_web() {
     assert!(follow(&mut platform, "javascript:alert(1)").is_err());
 }
 
+/// The names or changes offered at the caret.
+fn offered(platform: &Platform) -> Vec<&str> {
+    (platform.shell().source_choices().into_iter())
+        .flat_map(|shown| shown.rows.iter().map(|row| row.label.as_str()))
+        .collect()
+}
+
 fn pick_completion(platform: &mut Platform, row: usize) -> Result<(), String> {
     let presentation = platform.shell().source_choices().unwrap().presentation;
     completion_event(platform, SourceChoiceEvent::Accept { presentation, row })
@@ -3907,16 +3916,16 @@ fn completion_filters_before_the_cap_and_refetches_when_the_prefix_widens() {
     let point = |column| session.set_cursor(TextPoint::new(1, column));
     point(16);
     run_until(&mut platform, COMMAND_COMPLETE, "2 completions for `gre`");
+    assert_eq!(offered(&platform), ["greeting", "unrelated label"]);
     let shown = platform.shell().source_choices().unwrap();
-    assert_eq!(shown.rows, ["greeting", "unrelated label"]);
-    assert_eq!(shown.selected, Some(1));
+    assert_eq!((shown.selected, shown.start), (Some(1), Some(12)));
+    assert_eq!(shown.rows[0].letters, [0, 1, 2]);
     assert_eq!(session.text(), SOURCE);
 
     edit(&mut platform, id, "fn main() { grey }");
     point(17);
     completion_event(&mut platform, SourceChoiceEvent::Refresh).unwrap();
-    let shown = platform.shell().source_choices().unwrap();
-    assert_eq!(shown.rows, ["unrelated label"]);
+    assert_eq!(offered(&platform), ["unrelated label"]);
     assert_eq!(project.received_of(COMPLETE).len(), 1);
     pick_completion(&mut platform, 0).unwrap();
     assert_eq!(session.text(), "use grey;\nfn main() { grey } // after");
@@ -3940,12 +3949,7 @@ fn completion_filters_before_the_cap_and_refetches_when_the_prefix_widens() {
     settle(
         &mut platform,
         "a name recovered after Backspace",
-        |platform| {
-            platform
-                .shell()
-                .source_choices()
-                .is_some_and(|shown| shown.rows == ["greeting", "grey"])
-        },
+        |platform| offered(platform) == ["greeting", "grey"],
     );
     assert_eq!(project.received_of(COMPLETE).len(), 3);
     let messages = project.received();
@@ -3996,7 +4000,7 @@ fn completion_uses_insert_text_at_the_caret_and_null_offers_no_choices() {
         project.received_of(COMPLETE)[0]["params"]["position"],
         json!({ "line": 0, "character": 15 })
     );
-    assert_eq!(platform.shell().source_choices().unwrap().rows, ["greet"]);
+    assert_eq!(offered(&platform), ["greet"]);
     assert_eq!(session.selection(), Some(13..15));
 
     // A changed selection invalidates the offer even at the same caret and revision.
@@ -4019,6 +4023,7 @@ fn completion_uses_insert_text_at_the_caret_and_null_offers_no_choices() {
     run_until(&mut platform, COMMAND_COMPLETE, "No completions for `gre`");
     let shown = platform.shell().source_choices().unwrap();
     assert!(shown.rows.is_empty());
+    assert_eq!(shown.empty_hint, "No completions for `gre`");
     assert_eq!(shown.selected, None);
     assert_eq!(session.text(), SOURCE);
 }
@@ -4095,23 +4100,30 @@ fn incomplete_completion_retriggers_at_the_live_caret() {
 }
 
 #[test]
-fn only_an_accepted_unresolved_completion_is_sent_back_to_its_server() {
+fn the_highlighted_completion_is_described_and_accepted_with_its_import() {
     const SOURCE: &str = "fn main() { gre }";
     const RESOLVE: &str = "completionItem/resolve";
     let project = Project::new();
     fs::write(project.file("main.fake"), SOURCE).unwrap();
-    fs::write(project.file("other.fake"), "").unwrap();
-    let selected = json!({
+    let greet = json!({
         "label": "greet", "sortText": "0", "insertText": "greet",
+        "detail": "fn(&str)",
         "data": { "import": ["module", "greet"], "token": 123 },
         "serverExtension": "preserve this too"
     });
     let mut answers = json!({
-        "textDocument/completion": { "isIncomplete": false, "items": [
-            { "label": "green", "sortText": "2" },
+        "textDocument/completion": [
             { "label": "grey", "sortText": "1", "additionalTextEdits": [] },
-            selected.clone()
-        ]}
+            greet.clone()
+        ],
+        (RESOLVE): {
+            "label": "greet",
+            "detail": "fn(&str)",
+            "documentation": { "kind": "markdown", "value": "Says *hello*." },
+            "additionalTextEdits": [{
+                "range": range_in_line(0, 0), "newText": "use module::greet;\n"
+            }]
+        }
     });
     let mut flags = answering(&project, &answers);
     let hold = project.file("hold-resolve");
@@ -4122,64 +4134,52 @@ fn only_an_accepted_unresolved_completion_is_sent_back_to_its_server() {
         hold.display().to_string(),
     ]);
     let mut platform = platform_with_flags(&project, &flags);
-    let other = open(&mut platform, &project.file("other.fake"));
     let id = open_ready(&mut platform, &project);
     let text = |platform: &Platform| session(platform, id).unwrap().text().to_string();
     let complete = |platform: &mut Platform| {
-        session(platform, id)
-            .unwrap()
-            .set_cursor(TextPoint::new(1, 16));
-        run_until(platform, COMMAND_COMPLETE, "3 completions for `gre`");
+        let session = session(platform, id).unwrap();
+        session.set_cursor(TextPoint::new(1, 16));
+        run_until(platform, COMMAND_COMPLETE, "2 completions for `gre`");
     };
-    let pick = |platform: &mut Platform, index| pick_completion(platform, index).unwrap();
+    let description = |platform: &Platform| {
+        let shown = platform.shell().source_choices().unwrap();
+        shown.description.to_string()
+    };
     assert_eq!(
         project.received_of("initialize")[0]["params"]["capabilities"]["textDocument"]["completion"]
             ["completionItem"]["resolveSupport"]["properties"],
         json!(["additionalTextEdits", "documentation"])
     );
 
+    // The server is asked for the rest of the highlighted name, and gets back
+    // exactly what it sent.
     complete(&mut platform);
-    completion_event(&mut platform, SourceChoiceEvent::Move(true)).unwrap();
-    assert_eq!(text(&platform), SOURCE);
-    assert!(project.received_of(RESOLVE).is_empty());
-    pick(&mut platform, 1);
-    assert_eq!(text(&platform), "fn main() { grey }");
-    assert!(project.received_of(RESOLVE).is_empty());
+    settle(&mut platform, "documentation of `greet`", |platform| {
+        description(platform) == "```fake\nfn(&str)\n```\n\nSays *hello*."
+    });
+    assert_eq!(project.received_of(RESOLVE)[0]["params"], greet);
+
+    // It says nothing about the other one, which is not `greet`.
+    completion_event(&mut platform, SourceChoiceEvent::Move(1)).unwrap();
+    settle(&mut platform, "no documentation of `grey`", |platform| {
+        description(platform).is_empty()
+    });
+    completion_event(&mut platform, SourceChoiceEvent::Move(-5)).unwrap();
+    assert!(description(&platform).ends_with("Says *hello*."));
+
+    // What is known by now is not asked for again.
+    let asked = project.received_of(RESOLVE).len();
+    pick_completion(&mut platform, 0).unwrap();
+    assert_eq!(text(&platform), "use module::greet;\nfn main() { greet }");
+    assert_eq!(project.received_of(RESOLVE).len(), asked);
     run(&mut platform, COMMAND_UNDO_EDIT).unwrap();
-
-    complete(&mut platform);
-    pick(&mut platform, 0);
-    settle(&mut platform, "failed completion resolution", |platform| {
-        platform
-            .shell()
-            .status()
-            .contains("did not return the selected completion")
-    });
     assert_eq!(text(&platform), SOURCE);
-    assert_eq!(project.received_of(RESOLVE)[0]["params"], selected);
-    assert!(run(&mut platform, COMMAND_UNDO_EDIT).is_err());
 
-    answers[RESOLVE] = json!({
-        "label": "greet",
-        "additionalTextEdits": [{
-            "range": range_in_line(0, 0), "newText": "use module::greet;\n"
-        }]
-    });
-    answering(&project, &answers);
-    complete(&mut platform);
+    // A name accepted earlier waits for the rest of it. Typing drops it.
     fs::write(&hold, "").unwrap();
-    pick(&mut platform, 0);
-    settle_log(
-        &mut platform,
-        &project,
-        "the held completion resolve",
-        |log| {
-            log.iter()
-                .filter(|message| message["method"] == RESOLVE)
-                .count()
-                == 2
-        },
-    );
+    complete(&mut platform);
+    pick_completion(&mut platform, 0).unwrap();
+    assert!(platform.shell().source_choices().unwrap().applying);
     assert_eq!(text(&platform), SOURCE);
     edit(&mut platform, id, "fn main() { gre } // changed");
     completion_event(&mut platform, SourceChoiceEvent::Refresh).unwrap();
@@ -4187,52 +4187,78 @@ fn only_an_accepted_unresolved_completion_is_sent_back_to_its_server() {
     assert_eq!(text(&platform), "fn main() { gre } // changed");
     assert!(run(&mut platform, COMMAND_UNDO_EDIT).is_err());
 
+    // An answer about something else changes nothing.
+    fs::remove_file(hold).unwrap();
+    answers[RESOLVE] = Value::Null;
+    answering(&project, &answers);
     edit(&mut platform, id, SOURCE);
     complete(&mut platform);
-    let revision = session(&platform, id).unwrap().revision();
-    pick(&mut platform, 0);
-    settle_log(&mut platform, &project, "another held resolve", |log| {
-        log.iter()
-            .filter(|message| message["method"] == RESOLVE)
-            .count()
-            == 3
+    pick_completion(&mut platform, 0).unwrap();
+    settle(&mut platform, "failed completion resolution", |platform| {
+        platform
+            .shell()
+            .status()
+            .contains("did not return the selected completion")
     });
-    let resolves = project.received_of(RESOLVE);
-    let reply = format!("trace: Received response ({})", resolves[2]["id"]);
-    completion_event(&mut platform, SourceChoiceEvent::Dismiss).unwrap();
-    // A new request opens its own list while the previous resolve is still held.
-    complete(&mut platform);
-    let newer = platform.shell().source_choices().unwrap().presentation;
-    // The fake releases held responses on a document notification.
-    edit(&mut platform, other, "release the reply");
-    settle(&mut platform, "the dismissed resolve reply", |platform| {
-        matches!(
-            platform.view_content(&ViewId::literal(retrowork_language_server::VIEW_LOG)),
-            Some(ViewContent::Text(log)) if log.lines.iter().any(|line| line.text == reply)
-        )
-    });
-    assert_eq!(platform.shell().active_document().unwrap().id, id);
     assert_eq!(text(&platform), SOURCE);
-    assert_eq!(session(&platform, id).unwrap().revision(), revision);
-    assert_eq!(
-        platform.shell().source_choices().unwrap().presentation,
-        newer
-    );
-    assert!(run(&mut platform, COMMAND_UNDO_EDIT).is_err());
+}
 
-    fs::remove_file(hold).unwrap();
-    session(&platform, id)
-        .unwrap()
-        .set_selection(TextPoint::new(1, 16), 12..15);
-    run_until(&mut platform, COMMAND_COMPLETE, "3 completions for `gre`");
-    pick(&mut platform, 0);
-    settle(&mut platform, "both completion edits", |platform| {
-        platform.shell().status() == "Applied `greet` in 1 file"
-    });
-    assert_eq!(text(&platform), "use module::greet;\nfn main() { greet }");
-    assert_eq!(project.received_of(RESOLVE).len(), 4);
+#[test]
+fn completions_say_what_they_are_and_snippets_leave_the_caret_inside() {
+    use retrowork_platform::NameKind;
+
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "    pu").unwrap();
+    let mut platform = platform_with_flags(
+        &project,
+        &answering(
+            &project,
+            &json!({ "textDocument/completion": [
+                {
+                    "label": "push(…)", "filterText": "push", "sortText": "0", "kind": 2,
+                    "detail": "fn(&mut self, T)", "tags": [1],
+                    "labelDetails": { "detail": " (as Stack)", "description": "fn(T)" },
+                    "insertText": "push(${1:value})$0", "insertTextFormat": 2
+                },
+                {
+                    "label": "pull", "sortText": "1", "kind": 15,
+                    "insertText": "pull {\n    $0\n}", "insertTextFormat": 2
+                },
+            ]}),
+        ),
+    );
+    let id = open_ready(&mut platform, &project);
+    let session = session(&platform, id).unwrap();
+    let complete = |platform: &mut Platform| {
+        session.set_cursor(TextPoint::new(1, 7));
+        run_until(platform, COMMAND_COMPLETE, "2 completions for `pu`");
+    };
+    complete(&mut platform);
+    let rows = &platform.shell().source_choices().unwrap().rows;
+    assert_eq!(rows[0].label, "push(…)");
+    assert_eq!(
+        (rows[0].note.as_str(), rows[0].detail.as_str()),
+        ("(as Stack)", "fn(T)")
+    );
+    assert_eq!(
+        (rows[0].kind, rows[0].deprecated),
+        (Some(NameKind::Method), true)
+    );
+    assert_eq!(
+        (rows[1].kind, rows[1].deprecated),
+        (Some(NameKind::Snippet), false)
+    );
+
+    pick_completion(&mut platform, 0).unwrap();
+    assert_eq!(session.text(), "    push(value)");
+    assert_eq!(session.replacement_cursor(), Some(TextPoint::new(1, 10)));
     run(&mut platform, COMMAND_UNDO_EDIT).unwrap();
-    assert_eq!(text(&platform), SOURCE);
+
+    // Further lines are indented like the one the snippet is inserted into.
+    complete(&mut platform);
+    pick_completion(&mut platform, 1).unwrap();
+    assert_eq!(session.text(), "    pull {\n        \n    }");
+    assert_eq!(session.replacement_cursor(), Some(TextPoint::new(2, 9)));
 }
 
 /// A range of the first line from `start` to `end`.
@@ -5568,10 +5594,7 @@ fn code_actions_list_edit_only_actions_and_apply_when_picked() {
         COMMAND_CODE_ACTIONS,
         "2 code actions at `bad` (2 more",
     );
-    assert_eq!(
-        platform.shell().source_choices().unwrap().rows,
-        ["Fix bad", "Move the file"]
-    );
+    assert_eq!(offered(&platform), ["Fix bad", "Move the file"]);
     let sent = &project.received_of("textDocument/codeAction")[0]["params"];
     assert_eq!(
         sent["range"],
