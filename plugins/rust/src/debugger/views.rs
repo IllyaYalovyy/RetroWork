@@ -10,6 +10,7 @@ use retrowork_platform::{
 
 use super::{
     Debugger, MENU,
+    inspection::StackRow,
     session::{Phase, Rule},
 };
 
@@ -83,15 +84,12 @@ impl ViewProvider for View {
         let stopped = session.filter(|session| session.phase == Phase::Stopped);
         let input = |placeholder| input(self.debugger.generation.get(), placeholder);
         match self.panel {
-            Panel::Stack => ViewContent::ComponentTable(stopped.map_or_else(
-                || retrowork_platform::TableModel {
-                    columns: Vec::new(),
-                    rows: Rc::default(),
-                    selected: None,
-                    filter: None,
-                    summary: inactive.into(),
+            Panel::Stack => ViewContent::Tree(stopped.map_or_else(
+                || TreeModel {
+                    empty_hint: inactive.into(),
+                    ..TreeModel::default()
                 },
-                |session| session.inspection.table(session.thread),
+                |session| session.inspection.stack(session.thread),
             )),
             Panel::Variables => ViewContent::ComponentTree(stopped.map_or_else(
                 || TreeModel {
@@ -191,23 +189,25 @@ impl ViewProvider for View {
             return Ok(());
         };
         match (self.panel, event) {
-            (Panel::Stack, ViewEvent::RowSelect(index)) if session.phase == Phase::Stopped => {
-                if let Some(thread) = session.inspection.threads.get(index) {
-                    let id = thread.id;
-                    session.inspection.thread_row_selected = true;
-                    if session.thread != Some(id) {
-                        session.select_thread(id).map_err(CommandError::failed)?;
+            (
+                Panel::Stack,
+                ref event @ (ViewEvent::TreeSelect(ref key) | ViewEvent::TreeActivate(ref key)),
+            ) if session.phase == Phase::Stopped => {
+                match StackRow::read(key) {
+                    Some(StackRow::Thread(id)) => {
+                        if session.thread != Some(id) {
+                            session.select_thread(id).map_err(CommandError::failed)?;
+                        }
+                        cx.shell.trace_mut().record("debug.thread", id.to_string());
                     }
-                    cx.shell.trace_mut().record("debug.thread", id.to_string());
-                } else if let Some(frame) = session
-                    .inspection
-                    .frames
-                    .get(index - session.inspection.threads.len())
-                {
-                    session.inspection.thread_row_selected = false;
-                    session
-                        .select_frame(frame.id, cx)
-                        .map_err(CommandError::failed)?;
+                    Some(StackRow::Frame(id)) => {
+                        session.select_frame(id, cx).map_err(CommandError::failed)?;
+                    }
+                    None => {}
+                }
+                session.inspection.row = Some(key.clone());
+                if matches!(event, ViewEvent::TreeActivate(_)) {
+                    cx.shell.request_focus(FocusTarget::DocumentEditor);
                 }
             }
             (Panel::Variables, ViewEvent::TreeToggle(key)) if session.phase == Phase::Stopped => {
@@ -387,7 +387,13 @@ pub(super) fn contribute(
 ) -> Result<(), ActivationError> {
     let breakpoint = Rc::new(RefCell::new(None));
     for (order, (panel, id, item, title, location)) in [
-        (Panel::Stack, STACK, "stack", "Debug", ViewLocation::Bottom),
+        (
+            Panel::Stack,
+            STACK,
+            "stack",
+            "Call Stack",
+            ViewLocation::Bottom,
+        ),
         (
             Panel::Variables,
             VARIABLES,

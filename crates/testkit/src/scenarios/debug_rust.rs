@@ -23,7 +23,8 @@ pub(super) const SCENARIO: NativeScenario = NativeScenario {
 
 const FIXTURE: &str = "fixtures/debug-rust";
 const DEBUG_PATIENCE: Duration = Duration::from_secs(45);
-const STACK_ROWS: &str = "view.rust.debug.stack.row.";
+const THREADS: &str = "view.rust.debug.stack.node.thread-";
+const FRAMES: &str = "view.rust.debug.stack.node.frame-";
 const VALUES: &str = "view.rust.debug.variables.node.";
 const WATCHES: &str = "view.rust.debug.watches";
 const CONSOLE: &str = "view.rust.debug.console";
@@ -236,31 +237,29 @@ fn debug_row(ui: &mut Ui<'_>, prefix: &str, text: &str) -> Outcome<String> {
 fn inspect_debug_stop(ui: &mut Ui<'_>) -> Outcome {
     open_debug_panel(ui, "stack")?;
     select_panel_tab(ui, "stack")?;
-    let worker = debug_row(ui, STACK_ROWS, "fixture-worker")?;
-    let main = debug_row(ui, STACK_ROWS, "Thread\tdebug-rust")?;
-    let deep = debug_row(ui, STACK_ROWS, "fixture-deep")?;
-    focus_stack_table(ui, &main)?;
-    select_thread_with_key(ui, "up", &deep)?;
-    ui.expect_text("view.rust.debug.stack.summary", "More frames omitted")?;
-    let mark = ui.trace_mark()?;
+    let main = debug_row(ui, THREADS, "debug-rust")?;
+    ui.click(&main)?;
+    ui.expect_selected(&main, true)?;
+    // The stack of a thread opens below it.
+    select_thread_with_key(ui, "end", "fixture-deep")?;
     ui.press("end")?;
+    ui.expect_selected("view.rust.debug.stack.node.omitted", true)?;
+    let mark = ui.trace_mark()?;
+    ui.press("up")?;
     ui.expect_trace(
         mark,
-        &[("ui.key_down", "end"), ("debug.location", "main.rs:")],
+        &[("ui.key_down", "up"), ("debug.location", "main.rs:")],
     )?;
-    let last = format!("{STACK_ROWS}{}", 3 + 256 - 1);
-    ui.expect_selected(&last, true)?;
-    ui.expect_text_contains(&last, "park_worker")?;
+    debug_row(ui, FRAMES, "park_worker")?;
     ui.checkpoint("debug-stack-end")?;
 
-    select_thread_with_key(ui, "home", &main)?;
-    select_thread_with_key(ui, "down", &worker)?;
-    debug_row(ui, STACK_ROWS, "No source")?;
+    select_thread_with_key(ui, "home", "debug-rust")?;
+    select_thread_with_key(ui, "end", "fixture-deep")?;
+    select_thread_with_key(ui, "up", "fixture-worker")?;
+    debug_row(ui, FRAMES, "[No source]")?;
     ui.checkpoint("debug-threads")?;
-    select_thread_with_key(ui, "down", &deep)?;
-    select_thread_with_key(ui, "up", &worker)?;
     ui.click(&main)?;
-    debug_row(ui, STACK_ROWS, "main.rs:13")?;
+    debug_row(ui, FRAMES, "main.rs:13")?;
 
     open_debug_panel(ui, "variables")?;
     select_panel_tab(ui, "variables")?;
@@ -337,11 +336,13 @@ fn submit(ui: &mut Ui<'_>, view: &str, text: &str) -> Outcome {
 
 fn switch_debug_frame(ui: &mut Ui<'_>) -> Outcome {
     select_panel_tab(ui, "stack")?;
-    let caller = debug_row(ui, STACK_ROWS, "main.rs:13")?;
-    let callee = debug_row(ui, STACK_ROWS, "main.rs:3")?;
+    let caller = debug_row(ui, FRAMES, "main.rs:13")?;
+    let callee = debug_row(ui, FRAMES, "main.rs:3")?;
     ui.expect_selected(&callee, true)?;
-    let thread = debug_row(ui, STACK_ROWS, "Thread\tdebug-rust")?;
-    focus_stack_table(ui, &thread)?;
+    let thread = debug_row(ui, THREADS, "debug-rust")?;
+    ui.click(&thread)?;
+    ui.press("down")?;
+    ui.expect_selected(&callee, true)?;
     let mark = ui.trace_mark()?;
     ui.press("down")?;
     ui.expect_trace(
@@ -356,13 +357,8 @@ fn switch_debug_frame(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains("doc.position", "Ln 3, Col 1")
 }
 
-fn focus_stack_table(ui: &mut Ui<'_>, first_row: &str) -> Outcome {
-    let row = ui.visible(first_row)?.bounds;
-    // Focus the header without changing the current selection.
-    ui.click_at(row.x + 20., row.y - row.height / 2.)
-}
-
-fn select_thread_with_key(ui: &mut Ui<'_>, key: &str, row: &str) -> Outcome {
+/// Presses `key`, which brings the selection to the thread called `name`.
+fn select_thread_with_key(ui: &mut Ui<'_>, key: &str, name: &str) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.press(key)?;
     ui.expect_trace(
@@ -373,7 +369,8 @@ fn select_thread_with_key(ui: &mut Ui<'_>, key: &str, row: &str) -> Outcome {
             ("debug.frame", ""),
         ],
     )?;
-    ui.expect_selected(row, true)
+    let row = debug_row(ui, THREADS, name)?;
+    ui.expect_selected(&row, true)
 }
 
 fn select_caller(ui: &mut Ui<'_>, row: &str) -> Outcome {

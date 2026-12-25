@@ -5086,16 +5086,16 @@ while True:
     debug_status(&mut platform, "debug.frame", "1", 0);
     assert!(!debug_trace(&platform, 0, "debug.source-unavailable", ""));
     let stack = ViewId::literal("rust.debug.stack");
-    let summary = |platform: &Platform| {
-        let Some(ViewContent::ComponentTable(table)) = platform.view_content(&stack) else {
-            panic!("expected the stack table");
+    let says = |platform: &Platform, text: &str| {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&stack) else {
+            panic!("expected the call stack");
         };
-        table.summary
+        (tree.visible().iter()).any(|(_, row)| row.label.contains(text))
     };
-    assert_eq!(summary(&platform), "More frames omitted");
+    assert!(says(&platform, "More frames omitted"));
     let stack_target = ViewTarget::View(stack.clone());
     platform
-        .view_event(&stack_target, ViewEvent::RowSelect(2))
+        .view_event(&stack_target, ViewEvent::TreeSelect("frame-2".into()))
         .unwrap();
     debug_status(
         &mut platform,
@@ -5103,11 +5103,11 @@ while True:
         "rebuild with debug symbols",
         0,
     );
-    assert!(summary(&platform).contains("restart the process, and reattach"));
+    assert!(says(&platform, "restart the process, and reattach"));
     platform
-        .view_event(&stack_target, ViewEvent::RowSelect(1))
+        .view_event(&stack_target, ViewEvent::TreeSelect("frame-1".into()))
         .unwrap();
-    assert_eq!(summary(&platform), "More frames omitted");
+    assert!(!says(&platform, "restart the process, and reattach"));
     debug_command(&mut platform, "rust.debug.detach");
     debug_status(&mut platform, "debug.ended", "Debugger detached", 0);
 }
@@ -5284,14 +5284,39 @@ while True:
     assert!(!has_console(&platform, "value = "));
     assert!(!has_console(&platform, "42"));
     assert!(!has_console(&platform, "warning: "));
-    let Some(ViewContent::ComponentTable(table)) = platform.view_content(&stack) else {
+    let Some(ViewContent::Tree(tree)) = platform.view_content(&stack) else {
         panic!("missing stack");
     };
-    assert_eq!(table.rows[2].cells, ["Frame", "external", "No source"]);
-    assert_eq!(table.rows.len(), 3);
-    assert_eq!(table.summary, "More frames omitted");
-    send(&mut platform, &stack, ViewEvent::RowSelect(2));
-    send(&mut platform, &stack, ViewEvent::RowSelect(1));
+    let rows: Vec<_> = (tree.visible().iter())
+        .map(|(depth, row)| (*depth, row.label.clone(), row.detail.clone(), row.state()))
+        .collect();
+    let row = |depth, label: &str, detail: Option<&str>, state: &str| {
+        (
+            depth,
+            label.to_owned(),
+            detail.map(str::to_owned),
+            state.to_owned(),
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            row(0, "main", Some("Thread 1"), ""),
+            row(1, "main", Some("main.rs:13"), ""),
+            row(1, "external", None, "[No source]"),
+            row(1, "More frames omitted", None, ""),
+        ]
+    );
+    send(
+        &mut platform,
+        &stack,
+        ViewEvent::TreeSelect("frame-8".into()),
+    );
+    send(
+        &mut platform,
+        &stack,
+        ViewEvent::TreeSelect("frame-7".into()),
+    );
     settle(&mut platform, "the selected frame's source loads", |p| {
         active(p).1.is_some()
     });
@@ -5375,7 +5400,7 @@ while True:
     assert!(!has_variable(&platform, "current child"));
     assert!(matches!(
         platform.view_content(&stack),
-        Some(ViewContent::ComponentTable(table)) if table.rows.is_empty()
+        Some(ViewContent::Tree(tree)) if tree.roots.is_empty()
     ));
 }
 

@@ -531,7 +531,10 @@ impl Session {
         id: i64,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), String> {
-        self.clear_frame();
+        let shown = self.inspection.frame == Some(id);
+        if !shown {
+            self.clear_frame();
+        }
         let Some(frame) = self.inspection.frames.iter().find(|frame| frame.id == id) else {
             return Err("frame is no longer available".into());
         };
@@ -569,6 +572,9 @@ impl Session {
             self.location = location;
         }
         cx.shell.trace_mut().record("debug.frame", id.to_string());
+        if shown {
+            return Ok(());
+        }
         self.inspection.values.message = "Loading variables…".into();
         self.request(
             Command::Scopes(ScopesArguments { frame_id: id }),

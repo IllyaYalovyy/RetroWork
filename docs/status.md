@@ -177,7 +177,7 @@ to closed files, but the marks of such a file are right when it is opened.
   and Stop are available through the Debug menu and shortcuts
   according to the session state, and on the toolbar while a session lasts. The
   debugger's views get their tabs when a session starts and lose them when it
-  ends, except the console. While stopped, the Debug view lists
+  ends, except the console. While stopped, Call Stack lists
   threads and call frames, opens available local source, and labels frames
   without source. Variables shows arguments and locals with lazy expansion
   and the adapter's Rust formatting. Watches are editable and reevaluate
