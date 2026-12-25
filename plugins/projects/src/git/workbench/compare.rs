@@ -46,6 +46,8 @@ struct Form {
     rows: Vec<Row>,
     filter: String,
     selected: Option<String>,
+    /// Whether more rows are on their way.
+    reading: bool,
     error: Option<String>,
 }
 
@@ -144,7 +146,7 @@ impl Git {
             if git.review_of(&root).is_none() {
                 review::open_review(cx.shell, &root, file.as_deref(), None);
             }
-            git.choose_base(&root)
+            git.choose_base(&root, cx)
         });
         cx.register_command(command.available_when(move |shell, _, _| {
             let place = available.review_or_place(shell);
@@ -167,43 +169,58 @@ impl Git {
         }
     }
 
-    /// Asks what the review of the worktree at `root` is to compare with.
-    pub(super) fn choose_base(&self, root: &Path) -> Result<(), CommandError> {
-        let root = root.to_owned();
-        let worktree = root.clone();
-        self.work(
-            move || read_rows(&worktree),
-            move |git, rows, cx| {
-                git.actions.busy.set(false);
-                match rows {
-                    Ok(rows) => git.show_choices(root, rows, cx),
-                    Err(error) => cx.shell.set_status(error),
-                }
-            },
-        )
-    }
-
-    /// Opens the dialog with what the review offers anyway, and then `others`.
-    fn show_choices(&self, root: PathBuf, others: Vec<Row>, cx: &mut CommandContext<'_>) {
-        let offered = self.review_of(&root).map(|review| review.offered());
-        let mut rows: Vec<_> = (offered.into_iter().flatten())
-            .filter_map(|offered| {
-                let base = Base::from_id(&offered.id)?;
-                Some(Row::new(&base, offered.label, offered.detail))
-            })
-            .collect();
-        let known: BTreeSet<_> = rows.iter().map(|row| row.id.clone()).collect();
-        rows.extend(others.into_iter().filter(|row| !known.contains(&row.id)));
+    /// Asks what the review of the worktree at `root` is to compare with. The
+    /// dialog takes the keyboard at once, and lists commits, branches and tags
+    /// as soon as they were read.
+    pub(super) fn choose_base(
+        &self,
+        root: &Path,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         let revision = self.compare.form.borrow().revision + 1;
         *self.compare.form.borrow_mut() = Form {
-            root,
+            root: root.to_owned(),
             revision,
-            rows,
+            rows: self.offered_rows(root),
+            reading: true,
             ..Form::default()
         };
         let view = ViewId::literal(VIEW);
         cx.shell.show_view(view.clone());
         cx.shell.request_focus(FocusTarget::ViewInput(view));
+        let root = root.to_owned();
+        self.in_background(
+            move || read_rows(&root),
+            move |git, others, _| {
+                let mut form = git.compare.form.borrow_mut();
+                // The dialog may be about something else by now.
+                if form.revision != revision {
+                    return;
+                }
+                form.reading = false;
+                match others {
+                    Ok(others) => {
+                        let mut rows = git.offered_rows(&form.root);
+                        let known: BTreeSet<_> = rows.iter().map(|row| row.id.clone()).collect();
+                        rows.extend(others.into_iter().filter(|row| !known.contains(&row.id)));
+                        form.rows = rows;
+                    }
+                    Err(error) => form.error = Some(error),
+                }
+            },
+        )
+        .map(drop)
+    }
+
+    /// What the review of the worktree at `root` offers anyway.
+    fn offered_rows(&self, root: &Path) -> Vec<Row> {
+        let offered = self.review_of(root).map(|review| review.offered());
+        (offered.into_iter().flatten())
+            .filter_map(|offered| {
+                let base = Base::from_id(&offered.id)?;
+                Some(Row::new(&base, offered.label, offered.detail))
+            })
+            .collect()
     }
 
     /// Takes the choice named `id` and closes the dialog.
@@ -255,9 +272,15 @@ impl ViewProvider for CompareView {
     fn content(&self, _: &Shell) -> ViewContent {
         let form = self.0.compare.form.borrow();
         let matches = form.matches();
-        let more = (matches.len() > MAX_MATCHES).then(|| {
-            format!("Showing the first {MAX_MATCHES} matches. Filter to narrow the list.")
-        });
+        let caption = if form.error.is_some() {
+            form.error.clone()
+        } else if form.reading {
+            Some("Reading commits, branches and tags…".into())
+        } else {
+            (matches.len() > MAX_MATCHES).then(|| {
+                format!("Showing the first {MAX_MATCHES} matches. Filter to narrow the list.")
+            })
+        };
         let roots = (matches.iter().take(MAX_MATCHES))
             .map(|row| TreeNode {
                 detail: Some(row.detail.clone()),
@@ -276,7 +299,7 @@ impl ViewProvider for CompareView {
                     label: "Compare".into(),
                     enabled: true,
                 }],
-                caption: form.error.clone().or(more),
+                caption,
                 ..InputModel::default()
             }),
             ..TreeModel::default()

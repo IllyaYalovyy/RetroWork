@@ -723,7 +723,7 @@ impl Git {
                 }
                 result
             }
-            ReviewEvent::Compare(id) if id == CHOOSE => self.choose_base(&review.root),
+            ReviewEvent::Compare(id) if id == CHOOSE => self.choose_base(&review.root, cx),
             ReviewEvent::Compare(id) => {
                 if let Some(base) = Base::from_id(id) {
                     review.compare_with(base);
@@ -1619,10 +1619,20 @@ mod tests {
             Some(ViewContent::Tree(tree)) => tree,
             _ => panic!("the dialog has a list"),
         };
+        // The dialog opens at once with what the review offers anyway.
         let open = |review: &mut Fixture| {
             review.send(ReviewEvent::Compare(CHOOSE.into()));
+            let shell = review.platform.shell();
+            assert!(shell.active_view(ViewLocation::Dialog).is_some());
+            let tree = rows(review);
+            assert_eq!(tree.roots[0].label, "Last commit");
+            let caption = tree.input.unwrap().caption;
+            assert_eq!(caption.unwrap(), "Reading commits, branches and tags…");
             await_git(&mut review.platform, |platform| {
-                platform.shell().active_view(ViewLocation::Dialog).is_some()
+                match platform.view_content(&view) {
+                    Some(ViewContent::Tree(tree)) => tree.input.unwrap().caption.is_none(),
+                    _ => false,
+                }
             });
         };
         let send = |review: &mut Fixture, event| {

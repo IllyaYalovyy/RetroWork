@@ -502,8 +502,20 @@ impl Git {
         complete: impl FnOnce(&Git, Result<T, String>, &mut CommandContext<'_>) + Send + 'static,
     ) -> Result<(), CommandError> {
         self.idle()?;
+        let worker = self.in_background(run, complete)?;
+        *self.actions.worker.borrow_mut() = Some(worker);
+        self.actions.busy.set(true);
+        Ok(())
+    }
+
+    /// Runs `run` on a thread of its own and gives the result to `complete`.
+    pub(super) fn in_background<T: Send + 'static>(
+        &self,
+        run: impl FnOnce() -> T + Send + 'static,
+        complete: impl FnOnce(&Git, T, &mut CommandContext<'_>) + Send + 'static,
+    ) -> Result<thread::JoinHandle<()>, CommandError> {
         let inbox = self.inbox.clone();
-        let worker = thread::Builder::new()
+        thread::Builder::new()
             .name("retrowork-git-action".into())
             .spawn(move || {
                 let result = run();
@@ -513,10 +525,7 @@ impl Git {
                     }
                 }));
             })
-            .map_err(|error| CommandError::failed(format!("Cannot start Git action: {error}")))?;
-        *self.actions.worker.borrow_mut() = Some(worker);
-        self.actions.busy.set(true);
-        Ok(())
+            .map_err(|error| CommandError::failed(format!("Cannot start Git action: {error}")))
     }
 
     pub(super) fn finish(

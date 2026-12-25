@@ -160,9 +160,10 @@ impl Workbench {
         let split = review.sides() == Sides::Split;
         let any_open = review.files.values().any(|file| !file.collapsed);
         let key = drawn.key;
+        let count = (model.progress).map_or(model.files.len(), |(_, count)| count);
         let files = match model.progress {
-            Some((done, count)) => format!("{done} of {} reviewed", counted(count, "file")),
-            None => counted(model.files.len(), "file"),
+            Some((done, _)) => format!("{done} of {} reviewed", counted(count, "file")),
+            None => counted(count, "file"),
         };
         let summary = format!("{files}, +{} −{}", total.0, total.1);
         let narrow = drawn.width < NARROW;
@@ -185,7 +186,7 @@ impl Workbench {
             .border_b_1()
             .border_color(border())
             .children(self.review_bases(drawn, cx))
-            .child(
+            .children((count > 0).then(|| {
                 div()
                     .relative()
                     .flex()
@@ -196,8 +197,8 @@ impl Workbench {
                     .child(
                         Probe::new(format!("{}.summary", drawn.prefix), Role::Text, summary)
                             .element(&self.frame),
-                    ),
-            )
+                    )
+            }))
             .children(model.note.clone().map(|note| {
                 div()
                     .relative()
@@ -365,7 +366,7 @@ impl Workbench {
         Some(
             div()
                 .relative()
-                .flex_none()
+                .min_w_0()
                 .child(button)
                 .child(
                     Probe::new(id, Role::Button, "Compared with")
