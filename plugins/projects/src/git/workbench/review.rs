@@ -26,7 +26,8 @@ use super::{
 use crate::{
     coverage::{self, Coverage, Gap},
     git::{
-        comparison::{Comparison, Since},
+        comparison::{Choice, Comparison, Since},
+        marks::Branch,
         mutation::{self, Target},
         review::{Snapshot, Text, Wanted, changes, is_worktree},
         without::News,
@@ -122,6 +123,8 @@ impl Asked {
 struct State {
     /// What the worker read last, or why it could not.
     snapshot: Option<Result<Snapshot, String>>,
+    /// The branch that the base is for.
+    branch: Option<Branch>,
     base: Base,
     /// The commit that takes the place of `base` as soon as the changes since
     /// then were read.
@@ -336,6 +339,36 @@ impl State {
             }
         }
         Some(uses)
+    }
+}
+
+/// What to offer beside `choices` so that `base` is offered, too.
+fn beside(choices: &[Choice], base: &Base) -> Option<Since> {
+    match base {
+        Base::Since(since) if choices.iter().all(|choice| choice.since != *since) => {
+            Some(since.clone())
+        }
+        _ => None,
+    }
+}
+
+/// What a review starts with: the last choice for this branch, or else the last
+/// commit. With nothing to commit there may still be a branch to review.
+fn first_base(snapshot: &Snapshot, marks: &Marks) -> Base {
+    let is_there = |base: &Base| match base {
+        // A rebase replaces the commits.
+        Base::Since(Since::Only(id)) => snapshot.commits.contains(id),
+        _ => true,
+    };
+    let last = marks.base(&snapshot.branch);
+    let last = last.and_then(|id| Base::from_id(&id)).filter(is_there);
+    let base = last.unwrap_or_default();
+    let ahead = snapshot.choices.iter().find(|choice| choice.ahead);
+    match (&base, ahead) {
+        (Base::Commit | Base::Index, Some(choice)) if snapshot.commit.is_empty() => {
+            Base::Since(choice.since.clone())
+        }
+        _ => base,
     }
 }
 
@@ -660,19 +693,21 @@ impl Review {
         self.state.borrow().model.bases.clone()
     }
 
-    /// Compares the files with another text. The review stays as it is until the
-    /// changes since then were read.
-    pub(super) fn compare_with(&self, base: Base) {
+    /// Compares the files with another text, and remembers that for the branch.
+    /// The review stays as it is until the changes since then were read.
+    pub(super) fn compare_with(&self, base: Base, marks: &Marks) {
         self.update(|state| {
+            let mut choices: &[Choice] = &[];
             state.next = None;
-            if let Base::Since(since) = &base {
-                if !(state.model.bases.iter()).any(|offered| offered.id == since.id()) {
-                    state.chosen = Some(since.clone());
-                }
-                if let Some(Ok(snapshot)) = &state.snapshot {
+            if let Some(Ok(snapshot)) = &state.snapshot {
+                marks.set_base(&snapshot.branch, base.id());
+                choices = &snapshot.choices;
+                if let Base::Since(since) = &base {
                     state.next = Some(since.clone()).filter(|since| !snapshot.has_read(since));
                 }
             }
+            let chosen = beside(choices, &base);
+            state.chosen = chosen.or_else(|| state.chosen.take());
             if state.next.is_none() {
                 state.base = base;
             }
@@ -695,13 +730,16 @@ impl Review {
                 if let Some((_, Ok(comparison))) = &mut snapshot.since {
                     comparison.follow(marks);
                 }
-                // With nothing to commit there may still be a branch to review.
-                let ahead = snapshot.choices.iter().find(|choice| choice.ahead);
-                if let Some(choice) = ahead.filter(|_| snapshot.commit.is_empty())
-                    && state.snapshot.is_none()
-                    && state.base == Base::Commit
-                {
-                    state.base = Base::Since(choice.since.clone());
+                if state.branch.as_ref() != Some(&snapshot.branch) {
+                    state.next = None;
+                    if state.branch.is_none() && state.base != Base::Commit {
+                        // The user chose it before anything was read.
+                        marks.set_base(&snapshot.branch, state.base.id());
+                    } else {
+                        state.base = first_base(snapshot, marks);
+                        state.chosen = beside(&snapshot.choices, &state.base);
+                    }
+                    state.branch = Some(snapshot.branch.clone());
                 }
                 state.entries.clone_from(&snapshot.entries);
                 let unchanged =
@@ -1028,7 +1066,7 @@ impl Git {
             ReviewEvent::Compare(id) if id == CHOOSE => self.choose_base(&review.root, cx),
             ReviewEvent::Compare(id) => {
                 if let Some(base) = Base::from_id(id) {
-                    review.compare_with(base);
+                    review.compare_with(base, &self.marks);
                 }
                 Ok(())
             }
@@ -2041,6 +2079,31 @@ mod tests {
         assert_eq!(session.text(), "old\n");
         review.wait_until_saved("note.txt", "old\n");
         assert_eq!(review.staged("note.txt"), "new\n", "the index stays");
+    }
+
+    #[test]
+    fn a_review_starts_as_the_last_one_of_its_branch() {
+        let mut review = Fixture::new(&[("note.txt", "old\n")], |root| {
+            branch(root, &[("note.txt", "new\n")]);
+            fs::write(root.join("note.txt"), "newer\n").unwrap();
+        });
+        let shows = |base_now: &'static str| {
+            move |model: &ReviewModel| base(model) == base_now && !model.files.is_empty()
+        };
+        review.wait(shows("Last commit"));
+        review.send(ReviewEvent::Compare("branch:refs/heads/main".into()));
+        review.wait(shows("main"));
+        review.platform.close_document(review.review);
+        open_review(review.platform.shell_mut(), &review.root, None, None);
+        review.platform.flush_requests().unwrap();
+        review.review = review.platform.shell().active_document().unwrap().id;
+        review.wait(shows("main"));
+
+        // Another branch has its own.
+        git(&review.root, &["switch", "-q", "-c", "other"]);
+        review.wait(shows("Last commit"));
+        git(&review.root, &["switch", "-q", "topic"]);
+        review.wait(shows("main"));
     }
 
     #[test]

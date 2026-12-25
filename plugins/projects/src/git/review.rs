@@ -23,7 +23,7 @@ use retrowork_platform::{
 use super::{
     comparison::{Choice, Comparer, Comparison, Since, Title},
     index::read as read_index,
-    marks::Marks,
+    marks::{Branch, Marks},
     repository::{
         FileStatus, Kind, MAX_TEXT_BYTES, Status, binary_attribute, external_clean_drivers,
         external_filter, remove_drivers, sparse_parent,
@@ -53,6 +53,8 @@ pub(super) struct Wanted {
 /// The changed files of a worktree at one moment, compared with each base.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Snapshot {
+    /// The branch that the worktree is on.
+    pub(super) branch: Branch,
     /// The files that differ from the last commit, or whose staged text does.
     pub(super) commit: Vec<Arc<ReviewFile>>,
     /// The files that differ from the index.
@@ -123,6 +125,7 @@ impl Stamp {
 /// A worktree at one moment.
 pub(super) struct Worktree<'a> {
     pub(super) root: &'a Path,
+    pub(super) branch: &'a Branch,
     pub(super) repo: &'a gix::Repository,
     pub(super) index: &'a gix::index::State,
     pub(super) status: &'a Status,
@@ -220,10 +223,13 @@ impl Reader {
         let mut read = || -> gix::Result<Snapshot> {
             let repo = gix::open(root)?;
             let index = read_index(&repo, &AtomicBool::new(false))?;
+            let branch = Branch::of(&repo)?;
+            marks.load(&repo, &branch);
             let mut plain = repo.clone();
             remove_drivers(&mut plain, "filter")?;
             let worktree = Worktree {
                 root,
+                branch: &branch,
                 repo: &repo,
                 index: &index,
                 status,
@@ -237,6 +243,7 @@ impl Reader {
             };
             let mut snapshot = self.read_uncommitted(&worktree, &mut texts)?;
             snapshot.kept.clone_from(&wanted.keep);
+            snapshot.branch.clone_from(&branch);
             snapshot.head = (repo.head_commit().and_then(|head| Title::of(&head)).ok())
                 .map(|title| title.since());
             (snapshot.choices, snapshot.commits) =

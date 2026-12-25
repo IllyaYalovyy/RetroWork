@@ -658,8 +658,7 @@ impl Comparer {
         marks: &Marks,
     ) -> gix::Result<Comparison> {
         let (root, repo) = (worktree.root, worktree.repo);
-        let branch = Branch::of(repo)?;
-        marks.load(repo, &branch);
+        let branch = worktree.branch.clone();
         let Older { tree: old, alone } = older;
         let (mut paths, moved) = match alone {
             Some([made, _]) => self.paths_of_commit(worktree, old, made)?,

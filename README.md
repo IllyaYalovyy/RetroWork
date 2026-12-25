@@ -302,7 +302,8 @@ The review then has everything that changed since your branch left it: its
 commits, what is staged or saved, and what you just typed. It starts that way
 when nothing is left to commit. **Another branch or commit…** in that list, or
 View > Compare With…, finds any branch, tag or commit by its name, id or
-message. It also takes a revision such as `HEAD~3`.
+message. It also takes a revision such as `HEAD~3`. The review remembers your
+choice for each branch.
 
 To read a branch in the order in which it was written, press Ctrl+Alt+N. The
 review then shows only what the first commit changed, and each press goes on to

@@ -186,7 +186,9 @@ impl Git {
                 let review = git.front_review(cx.shell);
                 let review = review.ok_or_else(|| CommandError::failed(NO_REVIEW))?;
                 let since = review.step(forward).map_err(CommandError::failed)?;
-                review.compare_with(Base::Since(since));
+                review.compare_with(Base::Since(since), &git.marks);
+                // It may still tell that there was no other commit.
+                cx.shell.set_status("");
                 Ok(())
             });
             cx.register_command(command.available_when(move |shell, _, _| {
@@ -270,7 +272,7 @@ impl Git {
     fn compare_with(&self, id: &str, cx: &mut CommandContext<'_>) {
         let review = self.review_of(&self.compare.form.borrow().root);
         if let (Some(review), Some(base)) = (review, Base::from_id(id)) {
-            review.compare_with(base);
+            review.compare_with(base, &self.marks);
         }
         cx.shell.close_dialog();
     }

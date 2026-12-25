@@ -23,6 +23,9 @@ use super::review::Text;
 use crate::configurations::digest;
 
 const SCHEMA: u32 = 1;
+/// The mark with this id is of no file. It keeps what the branch was compared
+/// with last.
+const BASE: &str = "base";
 /// The largest file that is read. It has two texts of a review.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -193,6 +196,21 @@ impl Marks {
         known.unsaved.insert((branch.clone(), file.to_owned()));
     }
 
+    /// The name of what the files of `branch` were compared with last.
+    pub(super) fn base(&self, branch: &Branch) -> Text {
+        self.of(branch, BASE)?.old.clone()
+    }
+
+    /// Remembers what the files of `branch` are compared with.
+    /// [`save`](Self::save) writes that.
+    pub(super) fn set_base(&self, branch: &Branch, base: String) {
+        let mark = Mark {
+            old: Some(base.into()),
+            ..Mark::default()
+        };
+        self.set(branch, BASE, Some(mark));
+    }
+
     /// Reads the marks of `branch` unless they are known, and removes those of
     /// branches that are gone. What cannot be read is to be reviewed again.
     pub(super) fn load(&self, repo: &gix::Repository, branch: &Branch) {
@@ -324,11 +342,13 @@ mod tests {
         first.set(&topic, "file:gone.rs", Some(mark.clone()));
         first.set(&topic, "file:kept.rs", Some(mark.clone()));
         first.set(&topic, "file:kept.rs", None);
+        first.set_base(&topic, "branch:refs/heads/main".into());
         first.save().unwrap();
         let second = marks();
         second.load(&repo, &topic);
         assert_eq!(second.of(&topic, "file:gone.rs").as_deref(), Some(&mark));
         assert_eq!(second.of(&topic, "file:kept.rs"), None);
+        assert_eq!(second.base(&topic), text("branch:refs/heads/main"));
 
         // Another worktree of the repository can have the branch, also while
         // Git moves its commits.
