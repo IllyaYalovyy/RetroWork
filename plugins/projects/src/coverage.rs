@@ -1,10 +1,17 @@
-//! Presents coverage supplied by a build tool and invalidates marks when source changes.
+//! Presents coverage supplied by a build tool. Its marks stay with the lines
+//! that were measured while the source is edited.
 
-use retrowork_platform::{DocumentId, GutterMark, GutterShape};
+use std::{ops::Range, time::SystemTime};
 
-use super::*;
+use retrowork_platform::{DocumentId, GutterMark, GutterShape, review::MeasuredLines};
+
+use super::{git::Git, *};
 
 pub(super) const VIEW: &str = "projects.coverage";
+/// Runs the tests of a project and measures the lines they run.
+pub(crate) const MEASURE: &str = "projects.action.cargo.coverage";
+/// Goes to the next lines that no test runs.
+pub(crate) const NEXT_UNCOVERED: &str = "projects.next-uncovered-line";
 
 /// Line counts reported by the coverage tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -38,6 +45,53 @@ pub struct CoverageReport {
 /// Reads a private report on the worker and owns its cleanup on every exit path.
 pub type CoverageRead = Box<dyn FnOnce() -> Result<CoverageReport, String> + Send>;
 
+/// The measured lines of the files whose measured text is known.
+type MeasuredFiles = BTreeMap<PathBuf, Arc<MeasuredLines>>;
+
+/// A report together with the texts that were measured.
+pub(super) struct Measured {
+    report: CoverageReport,
+    files: MeasuredFiles,
+}
+
+impl Measured {
+    /// Reads the texts that belong to `report`. The tools read the sources
+    /// after `started`. Nobody knows which text they saw of a file that was
+    /// written since then, so its lines are left out.
+    pub(super) fn read(report: CoverageReport, started: SystemTime) -> Self {
+        let files = (report.files.iter())
+            .filter(|file| !file.lines.is_empty())
+            .filter_map(|file| {
+                let text = std::fs::read_to_string(&file.path).ok()?;
+                let written = std::fs::metadata(&file.path).ok()?.modified().ok()?;
+                let lines = (file.lines.iter())
+                    .filter_map(|(line, covered)| Some((line.checked_sub(1)?, *covered)))
+                    .collect();
+                let text = text.into();
+                (written <= started)
+                    .then(|| (file.path.clone(), Arc::new(MeasuredLines { text, lines })))
+            })
+            .collect();
+        Self { report, files }
+    }
+}
+
+/// What is known of the tests that run the files of a folder.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Coverage {
+    /// Whether the project there can be measured.
+    pub(crate) offered: bool,
+    /// The last report of each open project, first that of the active one.
+    reports: Vec<Rc<MeasuredFiles>>,
+}
+
+impl Coverage {
+    /// The measured lines of `file`.
+    pub(crate) fn of(&self, file: &Path) -> Option<&Arc<MeasuredLines>> {
+        self.reports.iter().find_map(|report| report.get(file))
+    }
+}
+
 pub(super) struct Measuring {
     scope: String,
     changed: BTreeSet<PathBuf>,
@@ -51,23 +105,13 @@ impl Measuring {
         }
     }
 
-    pub(super) fn complete(
-        mut self,
-        generation: u64,
-        report: CoverageReport,
-        root: &Path,
-    ) -> Completed {
-        let measured_at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    pub(super) fn complete(self, generation: u64, measured: Measured, root: &Path) -> Completed {
+        let Measured { report, files } = measured;
+        let measured_at = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
         let CoverageCounts {
             covered: covered_total,
             count: measured_total,
         } = report.totals;
-        self.changed.retain(|path| {
-            report
-                .files
-                .binary_search_by(|file| file.path.cmp(path))
-                .is_ok()
-        });
         let rows = report
             .files
             .iter()
@@ -90,7 +134,8 @@ impl Measuring {
                     ],
                     tone: Tone::Normal,
                 };
-                if self.changed.contains(&file.path) {
+                let known = file.lines.is_empty() || files.contains_key(&file.path);
+                if !known || self.changed.contains(&file.path) {
                     stale_row(&mut row);
                 }
                 row
@@ -105,8 +150,8 @@ impl Measuring {
                 measured_at.format("%Y-%m-%d %H:%M:%S"),
                 ratio(covered_total, measured_total),
             ),
-            files: report.files,
-            stale: self.changed,
+            paths: report.files.into_iter().map(|file| file.path).collect(),
+            files: Rc::new(files),
             rows: Rc::new(rows),
             selected: None,
         }
@@ -116,29 +161,18 @@ impl Measuring {
 pub(super) struct Completed {
     generation: u64,
     summary: String,
-    files: Vec<CoverageFile>,
-    stale: BTreeSet<PathBuf>,
+    /// The reported files in order, one for each row.
+    paths: Vec<PathBuf>,
+    files: Rc<MeasuredFiles>,
     rows: Rc<Vec<TableRow>>,
     selected: Option<usize>,
 }
 
 impl Completed {
-    fn index(&self, path: &Path) -> Option<usize> {
-        self.files
-            .binary_search_by(|file| file.path.as_path().cmp(path))
-            .ok()
-    }
-
-    fn file(&self, path: &Path) -> Option<&CoverageFile> {
-        if self.stale.contains(path) {
-            return None;
-        }
-        Some(&self.files[self.index(path)?])
-    }
-
+    /// Notes that the numbers of a file are not about the text it has now.
     fn mark_stale(&mut self, path: &Path) {
-        if let Some(index) = self.index(path)
-            && self.stale.insert(path.to_owned())
+        if let Ok(index) = (self.paths).binary_search_by(|reported| reported.as_path().cmp(path))
+            && self.rows[index].cells[3].is_empty()
         {
             stale_row(&mut Rc::make_mut(&mut self.rows)[index]);
         }
@@ -157,8 +191,27 @@ pub(super) struct Editor {
 }
 
 impl ProjectWorkspace {
-    /// Reconciles editor revisions before rendering. A stale file stays stale
-    /// even if its edit is undone, saved or closed.
+    /// What is known of the tests that run the files below `root`.
+    pub(crate) fn coverage_in(&self, root: &Path) -> Coverage {
+        let state = self.state.borrow();
+        let measured = |session: &Session| Some(Rc::clone(&session.coverage.as_ref()?.files));
+        let nearby = |open: &ProjectSession| {
+            let project = open.project.root.as_path();
+            project.starts_with(root) || root.starts_with(project)
+        };
+        Coverage {
+            offered: state.active.current.as_ref().is_some_and(nearby)
+                && Self::supported_in(&state.active, &ActionId::COVERAGE, &Scope::Project).is_ok(),
+            reports: std::iter::once(&state.active)
+                .chain(state.others.values())
+                .filter_map(measured)
+                .collect(),
+        }
+    }
+
+    /// Reconciles editor revisions before rendering. The report shows a file
+    /// as stale after any edit, even if that is undone, saved or closed. The
+    /// marks of the active file stay with the lines that did not change.
     pub(super) fn update_coverage(&self, cx: &mut CommandContext<'_>) {
         let mut state = self.state.borrow_mut();
         let mut editor = self.coverage_editor.borrow_mut();
@@ -196,76 +249,83 @@ impl ProjectWorkspace {
         let visible = cx.shell.active_document().and_then(|tab| {
             let (path, revision) = editor.revisions.get(&tab.id)?;
             let coverage = state.active.coverage.as_ref()?;
-            let file = coverage.file(path)?;
-            Some(((tab.id, *revision, coverage.generation), &file.lines))
+            let lines = coverage.files.get(path)?;
+            let key = (tab.id, *revision, coverage.generation);
+            Some((key, lines, tab.provider.session()?))
         });
-        let next = visible.map(|(key, _)| key);
+        let next = visible.as_ref().map(|(key, ..)| *key);
         if next == editor.shown {
             return;
         }
+        let marks = visible.map(|((id, revision, _), lines, session)| {
+            let runs = lines.in_text(&session.text().to_string());
+            (
+                id,
+                revision,
+                runs.into_iter().flat_map(line_marks).collect(),
+            )
+        });
         editor.remove_marks(cx);
-        if let Some(((id, revision, _), lines)) = visible {
-            let marks = lines
-                .iter()
-                .map(|&(line, covered)| {
-                    let (kind, description, tone) = if covered {
-                        ("covered", "Covered", Tone::Success)
-                    } else {
-                        ("uncovered", "Uncovered", Tone::Error)
-                    };
-                    (
-                        GutterMark {
-                            line,
-                            kind: kind.into(),
-                            description: description.into(),
-                            shape: GutterShape::Shade,
-                        },
-                        tone,
-                    )
-                })
-                .collect();
-            if cx.set_gutter_snapshot(id, revision, marks).is_ok() {
-                editor.shown = next;
-            }
+        if let Some((id, revision, marks)) = marks
+            && cx.set_gutter_snapshot(id, revision, marks).is_ok()
+        {
+            editor.shown = next;
         }
     }
 
+    /// The place in the active file where the next lines start that no test
+    /// runs, or the ones before the caret.
     fn uncovered(&self, shell: &Shell, forward: bool) -> Result<(PathBuf, usize), String> {
-        let tab = shell
-            .active_document()
+        let (tab, path, session) = (shell.active_document())
+            .and_then(|tab| Some((tab, tab.backing_file()?, tab.provider.session()?)))
             .ok_or("Open a measured source file")?;
-        let path = tab.backing_file().ok_or("Open a measured source file")?;
         let state = self.state.borrow();
-        let report = state
-            .active
-            .coverage
-            .as_ref()
-            .ok_or("Run Test with Coverage first")?;
-        let file = report
-            .file(path)
-            .ok_or("This file has no current coverage")?;
+        let report = state.active.coverage.as_ref();
+        let report = report.ok_or("Run Test with Coverage first")?;
+        let lines = report.files.get(path);
+        let lines = lines.ok_or("This file has no current coverage")?;
         let current = shell.cursor(tab.id).unwrap_or_default().line;
-        let mut uncovered = file
-            .lines
-            .iter()
-            .filter(|(_, covered)| !covered)
-            .map(|&(line, _)| line);
-        let line = if forward {
-            uncovered
-                .clone()
-                .find(|&line| line > current)
-                .or_else(|| uncovered.next())
-        } else {
-            uncovered
-                .clone()
-                .rfind(|&line| line < current)
-                .or_else(|| uncovered.next_back())
-        };
-        Ok((
-            path.to_owned(),
-            line.ok_or("This file has no uncovered lines")?,
-        ))
+        let runs = lines.in_text(&session.text().to_string());
+        let starts = (runs.iter().filter(|(_, covered)| !covered)).map(|(run, _)| run.start + 1);
+        let line = neighbor(starts, |line| line.cmp(&current), forward);
+        let line = line.ok_or("This file has no uncovered lines")?;
+        Ok((path.to_owned(), line))
     }
+}
+
+/// The place after the user, or the one before, out of `places` in order. From
+/// the last one it goes on with the first. `side` tells where a place is.
+pub(crate) fn neighbor<T>(
+    places: impl DoubleEndedIterator<Item = T> + Clone,
+    side: impl Fn(&T) -> std::cmp::Ordering,
+    forward: bool,
+) -> Option<T> {
+    let (mut all, mut others) = (places.clone(), places);
+    if forward {
+        others
+            .find(|place| side(place).is_gt())
+            .or_else(|| all.next())
+    } else {
+        (others.rfind(|place| side(place).is_lt())).or_else(|| all.next_back())
+    }
+}
+
+/// The marks of a run of lines that the tests ran or did not run.
+fn line_marks((run, covered): (Range<usize>, bool)) -> impl Iterator<Item = (GutterMark, Tone)> {
+    let (kind, description, tone) = if covered {
+        ("covered", "Covered", Tone::Success)
+    } else {
+        ("uncovered", "Uncovered", Tone::Error)
+    };
+    run.map(move |line| {
+        let mark = GutterMark {
+            line: line + 1,
+            kind: kind.into(),
+            description: description.into(),
+            shape: GutterShape::Shade,
+        };
+        (mark, tone)
+    })
 }
 
 impl Editor {
@@ -325,10 +385,10 @@ impl ViewProvider for CoverageView {
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let ViewEvent::RowSelect(row) = event
             && let Some(report) = &mut self.0.state.borrow_mut().active.coverage
-            && let Some(file) = report.files.get(row)
+            && let Some(path) = report.paths.get(row)
         {
             report.selected = Some(row);
-            retrowork_editor::go_to_source_file(cx.shell, &file.path);
+            retrowork_editor::go_to_source_file(cx.shell, path);
         }
         Ok(())
     }
@@ -346,27 +406,30 @@ pub(super) fn contribute(
         Rc::new(CoverageView(workspace.clone())),
     )?;
     cx.view_on_demand(&ViewId::literal(VIEW))?;
-    for (order, item, title, key, forward) in [
+    for (order, id, title, key, forward) in [
         (
             25,
-            "next-uncovered-line",
+            NEXT_UNCOVERED,
             "Next Uncovered Line",
             "alt-shift-f8",
             true,
         ),
         (
             26,
-            "previous-uncovered-line",
+            "projects.previous-uncovered-line",
             "Previous Uncovered Line",
             "alt-shift-f7",
             false,
         ),
     ] {
-        let command = CommandId::new(&format!("projects.{item}"))
-            .map_err(|error| ActivationError::new(error.to_string()))?;
+        let command = CommandId::literal(id);
         let projects = workspace.clone();
         cx.register_command(
             CommandDefinition::new(command.clone(), title, move |cx| {
+                let git = cx.services.get::<Git>();
+                if let Some(went) = git.and_then(|git| git.go_to_uncovered(cx.shell, forward)) {
+                    return went.map_err(CommandError::failed);
+                }
                 let (path, line) = projects
                     .uncovered(cx.shell, forward)
                     .map_err(CommandError::failed)?;
@@ -374,6 +437,12 @@ pub(super) fn contribute(
                 Ok(())
             })
             .available_when(move |shell, services, _| {
+                let git = services.get::<Git>();
+                if let Some(measured) = git.and_then(|git| git.front_review_is_measured(shell)) {
+                    return measured
+                        .then_some(())
+                        .ok_or_else(|| "Run Test with Coverage first".into());
+                }
                 services
                     .get::<ProjectWorkspace>()
                     .ok_or("project service unavailable")?
@@ -383,7 +452,7 @@ pub(super) fn contribute(
         )?;
         cx.menu_item(
             MenuId::literal(MENU_RUN),
-            item,
+            id.trim_start_matches("projects."),
             title,
             command.clone(),
             None,

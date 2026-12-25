@@ -1227,14 +1227,14 @@ impl ProjectWorkspace {
                     match coverage
                         .unwrap_or_else(|| Err("Coverage report was not delivered".into()))
                     {
-                        Ok(report) => {
+                        Ok(measured) => {
                             let root = &session
                                 .current
                                 .as_ref()
                                 .expect("coverage has a project")
                                 .project
                                 .root;
-                            session.coverage = Some(measuring.complete(generation, report, root));
+                            session.coverage = Some(measuring.complete(generation, measured, root));
                             cx.shell
                                 .trace_mut()
                                 .record("coverage.published", &running.target);

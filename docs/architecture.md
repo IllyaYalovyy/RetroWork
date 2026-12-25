@@ -729,8 +729,16 @@ and has not been stopped or cleared. A new failure leaves the previous
 completed report available. Reports are held per open project in memory.
 Projects observes editor revisions during and after measurement, including
 open files that workspace symlinks resolve to outside the project. It marks
-a changed file stale and suppresses navigation and gutter marks on that
-file. Changes to closed files outside the IDE may require a rerun.
+a changed file stale in the report.
+
+The worker also keeps the text of each measured file, if the file was last
+written before the run started. Otherwise nobody knows which text the tools
+read, and the file has no marks. `MeasuredLines::in_text` carries the lines to
+the text a file has now. A line that differs from the measured text is left
+out, so marks and navigation stay right through edits, undo and changes by
+other programs. A review gets the same lines with its files,
+`ReviewFile::measured_changes` picks the changed ones, and `ReviewCoverage`
+names the commands of its controls, so the workbench knows nothing of Cargo.
 
 The Cargo module also contributes **File > New Project** and
 **Project > New Package**. Both share the workbench's submitted-name field
@@ -1013,8 +1021,8 @@ its own marks, including hidden ones, with `clear_gutter_marks`. The platform
 rejects stale revisions and limits each editable document to 256 marks.
 Coverage uses `set_gutter_snapshot` for a separately bounded set of
 annotations tied to one source revision. An edit or reload discards the
-snapshot. This lets coverage and edit-tracking marks coexist in the same
-strip.
+snapshot, and Projects sets the next one before the edit is drawn. This lets
+coverage and edit-tracking marks coexist in the same strip.
 
 `ActivationContext::on_gutter_click` subscribes to primary clicks in the
 strip, including unmarked rows. The platform checks the active document,

@@ -180,16 +180,19 @@ project policy. The action reports when rust-analyzer cannot expand the call.
 When rust-analyzer reports expansion errors, a read-only plain-text report
 tab shows the full reply, including any partial Rust and diagnostics.
 
-**Run > Test with Coverage** measures the selected Cargo workspace or
-package, or the active run configuration when one is selected. Open a file
-from the Coverage dock to see its measured lines in the gutter: the number of a
-covered line is green, and that of an uncovered line is red. Use
-**Next Uncovered Line** (Alt+Shift+F8) or **Previous Uncovered Line**
-(Alt+Shift+F7) in Run to navigate within that file. Lines without coverage
-instrumentation have no coverage mark. Editing a measured file marks the
-result stale for that file. **Run > Clear Coverage** removes the active
-project's report. Reports last for the open project session. Build Output
-shows failures and any missing-tool instructions.
+**Run > Test with Coverage** (Alt+Shift+F6) measures the selected Cargo
+workspace or package, or the active run configuration when one is selected.
+Open a file from the Coverage dock to see its measured lines in the gutter: the
+number of a covered line is green, and that of an uncovered line is red.
+**Next Uncovered Line** (Alt+Shift+F8) and **Previous Uncovered Line**
+(Alt+Shift+F7) in Run go from one block of uncovered lines to another in that
+file, and in a review from one uncovered change to another. Lines without
+coverage instrumentation have no coverage mark. The marks stay with their lines
+while you edit. A line that you change loses its mark until the next run, and
+undo brings it back. The dock calls an edited file stale, because its numbers
+are about the text that was measured. **Run > Clear Coverage** removes the
+active project's report. Reports last for the open project session. Build
+Output shows failures and any missing-tool instructions.
 
 ## Git status and change review
 
@@ -214,6 +217,8 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Stage or unstage a change | Its check box, or Ctrl+Alt+A at the caret |
 | Undo a change | Its arrow button, or Ctrl+Alt+R at the caret |
 | Show who uses the function at the caret, or leave that | Ctrl+F12 |
+| Find out which changes the tests run | The flask in the toolbar, or Alt+Shift+F6 |
+| Go to the next or previous change that no test runs | Alt+Shift+F8, Alt+Shift+F7 |
 | Stage, open or discard a whole file | The buttons in its header |
 | Compare with the last commit, with what is staged or with another branch | The list in the toolbar |
 | Show the texts in one column, or all unchanged lines | The other toolbar buttons |
@@ -240,6 +245,13 @@ that is mentioned. The same key inside a caller goes one step further up, and
 for the same function a second time, or the **×** in the toolbar, it leaves
 only the changes. Files that Git ignores and those outside the worktree are
 only counted.
+
+The flask in the toolbar runs Test with Coverage on the open project. After
+that a green bar beside a changed line tells that a test runs it, and a red one
+that none does. The toolbar counts the lines, and a click there goes to the
+next change that no test runs, in any of the files. A line without a bar has no
+code of its own or changed after the tests ran. Add a test, press Alt+Shift+F6
+again, and the red bars go away.
 
 To review a whole branch, choose the main branch in the list of the toolbar.
 The review then has everything that changed since your branch left it: its

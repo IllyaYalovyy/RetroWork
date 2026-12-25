@@ -1022,7 +1022,7 @@ enum Update {
         listed: Option<Result<Vec<String>, String>>,
         artifact: Result<Option<PathBuf>, String>,
         index: Option<PathBuf>,
-        coverage: Option<Result<CoverageReport, String>>,
+        coverage: Option<Result<coverage::Measured, String>>,
         inputs: CompilerInputs,
     },
 }

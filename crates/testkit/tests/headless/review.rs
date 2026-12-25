@@ -1,9 +1,16 @@
 //! The review of changed files: editing, staging and undoing in it.
 
+use std::sync::Arc;
+
 use super::*;
 use retrowork_platform::{
     CommandDefinition, DocumentKind,
     review::{FileLine, ReviewEvent, ReviewUse, ReviewUses},
+    task::{Captured, OutputLine, ProcessSpec},
+};
+use retrowork_projects::{
+    ActionDefinition, ActionId, CoverageCounts, CoverageFile, CoverageRead, CoverageReport,
+    Interpretation, Project, ProjectProvider, ProjectRegistry, Request, Scope,
 };
 use retrowork_testkit::scenarios::git_fixture;
 
@@ -102,6 +109,111 @@ impl Module for Callers {
     }
 }
 
+/// Stands in for a build tool whose tests run the lines that say `tested` but
+/// not those that say `missed`.
+struct Tests;
+
+impl Module for Tests {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.tests", "Tests", semver::Version::new(1, 0, 0))
+            .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.require_service::<ProjectRegistry>()?
+            .register(cx, Arc::new(Tests))
+    }
+}
+
+impl ProjectProvider for Tests {
+    fn id(&self) -> &'static str {
+        "cargo"
+    }
+
+    fn name(&self) -> &'static str {
+        "Tests"
+    }
+
+    fn actions(&self) -> &'static [ActionDefinition] {
+        &[ActionDefinition {
+            id: "cargo.coverage",
+            title: "Test with Coverage",
+        }]
+    }
+
+    fn action_shortcut(&self, _: &ActionId) -> Option<&'static str> {
+        Some("alt-shift-f6")
+    }
+
+    fn detect(&self, _: &Path) -> bool {
+        true
+    }
+
+    fn discovery(&self, directory: &Path) -> ProcessSpec {
+        ProcessSpec::new("true", directory)
+    }
+
+    fn parse_discovery(&self, directory: &Path, _: &Captured) -> Result<Project, String> {
+        Ok(Project {
+            workspace: None,
+            provider: "cargo".into(),
+            name: "demo".into(),
+            root: directory.to_owned(),
+            units: Vec::new(),
+        })
+    }
+
+    fn availability(&self, _: &Project, _: &ActionId, _: &Scope) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn plan(&self, project: &Project, _: &Request<'_>) -> Result<ProcessSpec, String> {
+        Ok(ProcessSpec::new("true", &project.root))
+    }
+
+    fn reads_sources(&self, _: &ActionId) -> bool {
+        true
+    }
+
+    fn prepare_coverage(
+        &self,
+        project: &Project,
+        _: &Request<'_>,
+        _: &mut ProcessSpec,
+    ) -> Result<CoverageRead, String> {
+        let root = project.root.clone();
+        Ok(Box::new(move || {
+            let counts = CoverageCounts {
+                count: 0,
+                covered: 0,
+            };
+            let files = ["lib.txt", "other.txt"].map(|name| {
+                let path = root.join(name);
+                let text = fs::read_to_string(&path).unwrap();
+                let lines = (1..).zip(text.lines()).filter_map(|(at, line)| {
+                    let tested = line.contains("tested");
+                    (tested || line.contains("missed")).then_some((at, tested))
+                });
+                let lines = lines.collect();
+                CoverageFile {
+                    path,
+                    lines,
+                    counts,
+                }
+            });
+            Ok(CoverageReport {
+                features: String::new(),
+                files: files.into(),
+                totals: counts,
+            })
+        }))
+    }
+
+    fn interpret(&self, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
+        Vec::new()
+    }
+}
+
 /// Opens the review of the repository at `root`.
 fn open_review(cx: &mut TestAppContext, root: &Path) -> Headless {
     cx.background_executor.allow_parking();
@@ -110,6 +222,7 @@ fn open_review(cx: &mut TestAppContext, root: &Path) -> Headless {
         .module(retrowork_editor::EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
         .module(Callers(root.to_owned()))
+        .module(Tests)
         .build();
     let review = DocumentKind::literal("git.review");
     (platform.shell_mut()).open_document(review, root.to_string_lossy());
@@ -324,6 +437,86 @@ fn unchanged_callers_are_visited_and_edited_in_the_review(cx: &mut TestAppContex
         fs::read_to_string(root.join("calls.txt")).unwrap(),
         lines("changed(2)")
     );
+}
+
+#[gpui::test]
+fn changes_that_no_test_runs_are_found_in_the_review(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let write = |file: &str, text: &str| fs::write(root.join(file), text).unwrap();
+    write("lib.txt", "start\nmissed before\nend\n");
+    write("other.txt", "other\n");
+    git(
+        &root,
+        &[
+            &["init", "-b", "main"],
+            &["add", "."],
+            &["commit", "-m", "Base"],
+        ],
+    );
+    write(
+        "lib.txt",
+        "start\ntested\nmissed 1\nmissed 2\nmissed before\nend\nmissed 3\n",
+    );
+    write("other.txt", "other\nmissed 4\n");
+    let mut driver = open_review(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    let lib = |rest: &str| format!("doc.review.lib.txt{rest}");
+    let other = "doc.review.other.txt.source";
+    ui.expect_text("doc.review.summary", "2 files, +5 −0")
+        .unwrap();
+    ui.expect_absent("doc.review.measure").unwrap();
+    ui.press("ctrl-o").unwrap();
+    ui.choose_folder(root.to_str()).unwrap();
+
+    // Before the tests ran nothing is known. Lines that did not change do not
+    // count.
+    ui.visible("doc.review.measure").unwrap();
+    ui.expect_absent("doc.review.coverage").unwrap();
+    ui.click("doc.review.measure").unwrap();
+    ui.expect_text("doc.review.coverage", "1 of 5 lines covered")
+        .unwrap();
+    ui.expect_text(&lib(".coverage"), "3 uncovered").unwrap();
+    ui.expect_text(&lib(".covered.2"), "1 line").unwrap();
+    ui.expect_text(&lib(".uncovered.3"), "2 lines").unwrap();
+    ui.visible(&lib(".uncovered.7")).unwrap();
+    ui.expect_absent(&lib(".uncovered.5")).unwrap();
+
+    // One key goes from one place without a test to the next one.
+    let place = |ui: &mut Ui<'_>, place, file: &str, line| {
+        ui.expect_text("status.message", &format!("Uncovered change {place} of 3"))
+            .unwrap();
+        ui.expect_focused(file).unwrap();
+        ui.expect_text("status.position", &format!("Ln {line}, Col 1"))
+            .unwrap();
+    };
+    ui.press("alt-shift-f8").unwrap();
+    place(&mut ui, 1, &lib(".source"), 3);
+    ui.press("alt-shift-f8").unwrap();
+    place(&mut ui, 2, &lib(".source"), 7);
+    ui.press("alt-shift-f8").unwrap();
+    place(&mut ui, 3, other, 2);
+    ui.press("alt-shift-f8").unwrap();
+    place(&mut ui, 1, &lib(".source"), 3);
+    ui.press("alt-shift-f7").unwrap();
+    place(&mut ui, 3, other, 2);
+    ui.click("doc.review.coverage").unwrap();
+    place(&mut ui, 1, &lib(".source"), 3);
+
+    // An edited line has to be measured again. The others keep their marks.
+    ui.type_text("now ").unwrap();
+    ui.expect_text("doc.review.coverage", "1 of 4 lines covered")
+        .unwrap();
+    ui.expect_text(&lib(".uncovered.4"), "1 line").unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.expect_text("doc.review.coverage", "1 of 5 lines covered")
+        .unwrap();
+    ui.press("shift-end").unwrap();
+    ui.type_text("tested").unwrap();
+    ui.press("alt-shift-f6").unwrap();
+    ui.expect_text("doc.review.coverage", "2 of 5 lines covered")
+        .unwrap();
+    ui.expect_text(&lib(".covered.2"), "2 lines").unwrap();
 }
 
 #[gpui::test]

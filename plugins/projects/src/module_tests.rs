@@ -46,6 +46,7 @@ impl Runner {
         let mut artifact = Ok(None);
         let mut dependencies = DependencyFiles::default();
         let mut index = None;
+        let started = std::time::SystemTime::now();
         let runner = self.clone();
         task::spawn_with_stdout_limit(spec, limit, move |event| {
             let update = match event {
@@ -88,7 +89,7 @@ impl Runner {
                     coverage: coverage
                         .take()
                         .filter(|_| outcome.succeeded())
-                        .map(|read| read()),
+                        .map(|read| Ok(coverage::Measured::read(read()?, started))),
                     inputs: if outcome.succeeded() {
                         std::mem::take(&mut dependencies).read(&runner.project.root)
                     } else {

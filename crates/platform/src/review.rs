@@ -10,8 +10,8 @@
 use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use crate::{
-    SourceStyle, ViewEvent,
-    changes::{LineChange, Staged, line_after, line_changes},
+    CommandId, SourceStyle, ViewEvent,
+    changes::{LineChange, Staged, line_after, line_changes, unchanged_line},
 };
 
 /// What happened to a file since the text it is compared with.
@@ -76,6 +76,65 @@ pub struct ReviewFile {
     pub problem: Option<String>,
     /// What the user asked to see of the file beside its changes.
     pub uses: Option<Arc<FileUses>>,
+    /// Which of its lines the tests ran, once that was measured.
+    pub measured: Option<Arc<MeasuredLines>>,
+}
+
+impl ReviewFile {
+    /// The changed lines that were measured, as runs of lines that the tests
+    /// ran or did not run. `changes` lead from the base to `text`, which the
+    /// file has now.
+    pub fn measured_changes(
+        &self,
+        text: &str,
+        changes: &[LineChange],
+    ) -> Vec<(Range<usize>, bool)> {
+        let runs = (self.measured.as_ref()).map_or_else(Vec::new, |lines| lines.in_text(text));
+        let mut changed = Vec::new();
+        for lines in (changes.iter()).map(|change| &change.new) {
+            let first = runs.partition_point(|(run, _)| run.end <= lines.start);
+            let within = (runs[first..].iter()).take_while(|(run, _)| run.start < lines.end);
+            changed.extend(
+                within
+                    .map(|(run, ran)| (run.start.max(lines.start)..run.end.min(lines.end), *ran))
+                    .filter(|(run, _)| !run.is_empty()),
+            );
+        }
+        changed
+    }
+}
+
+/// Which lines of a file the tests ran when that was measured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasuredLines {
+    /// The text that was measured.
+    pub text: Arc<str>,
+    /// Its measured lines in order, counted from zero. True means that a test
+    /// ran the line.
+    pub lines: Arc<[(usize, bool)]>,
+}
+
+impl MeasuredLines {
+    /// The same lines in `text`, which the file has now, as runs of lines that
+    /// the tests ran or did not run. Lines that changed since then are left out.
+    pub fn in_text(&self, text: &str) -> Vec<(Range<usize>, bool)> {
+        let changes = if *self.text == *text {
+            Vec::new()
+        } else {
+            line_changes(&self.text, text)
+        };
+        let mut runs: Vec<(Range<usize>, bool)> = Vec::new();
+        for (line, ran) in self.lines.iter() {
+            let Some(line) = unchanged_line(&changes, *line) else {
+                continue;
+            };
+            match runs.last_mut() {
+                Some((run, state)) if run.end == line && state == ran => run.end += 1,
+                _ => runs.push((line..line + 1, *ran)),
+            }
+        }
+        runs
+    }
 }
 
 /// The lines of a file that use something the user reviews, such as a changed
@@ -167,6 +226,15 @@ pub struct ReviewBase {
     pub detail: String,
 }
 
+/// The commands of a review whose changed lines can be measured with tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewCoverage {
+    /// Runs the tests and measures which lines they run.
+    pub measure: CommandId,
+    /// Goes to the next changed line that no test runs.
+    pub next: CommandId,
+}
+
 /// What the boxes beside the files and the changes of a review stand for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Boxes {
@@ -197,6 +265,9 @@ pub struct ReviewModel {
     pub hides_reviewed: bool,
     /// The uses that the files show beside their changes.
     pub uses: Option<ShownUses>,
+    /// How to find out which of the changed lines the tests run, if the project
+    /// can tell.
+    pub coverage: Option<ReviewCoverage>,
     /// Shown while there are no files, such as `No changes`.
     pub empty_hint: String,
     /// What the user should know about the list, such as a limit it reached.
@@ -339,6 +410,23 @@ impl ReviewCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_lines_are_lost_with_an_edit_and_come_back_with_undo() {
+        let measured = MeasuredLines {
+            text: "a\nb\nc\nd\ne\n".into(),
+            lines: [(0, true), (1, true), (2, false), (4, false)].into(),
+        };
+        let edited = "new\na\nB\nc\nd\ne\n";
+        assert_eq!(
+            measured.in_text(edited),
+            [(1..2, true), (3..4, false), (5..6, false)]
+        );
+        assert_eq!(
+            measured.in_text(&measured.text),
+            [(0..2, true), (2..3, false), (4..5, false)]
+        );
+    }
 
     #[test]
     fn uses_follow_their_lines_through_edits() {

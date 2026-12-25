@@ -15,8 +15,6 @@ const SELECTOR_WIDTH: f32 = 260.;
 /// Size of a button that shows only its icon.
 const ICON_BUTTON: f32 = 24.;
 const ICON_SIZE: f32 = 16.;
-/// How strongly a button is drawn whose command cannot run now.
-const DISABLED: f32 = 0.4;
 /// Font size of the titles below icons.
 const CAPTION_SIZE: f32 = 11.;
 

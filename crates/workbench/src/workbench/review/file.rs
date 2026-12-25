@@ -93,6 +93,9 @@ pub(super) struct FileView {
     pub(super) uses: Option<FileUses>,
     /// The name that is used, where it is in its lines, in bytes.
     names: Vec<Range<usize>>,
+    /// The changed lines that were measured, as runs of lines that the tests
+    /// ran or did not run.
+    pub(super) measured: Vec<(Range<usize>, bool)>,
     /// The working text that the layout is for.
     pub(super) text: Arc<str>,
     pub(super) old: Option<OldText>,
@@ -138,8 +141,9 @@ impl FileView {
         boxes: Boxes,
     ) -> bool {
         let revision = session.map(DocumentSession::revision);
-        if let Some(made) = &self.made {
-            if Arc::ptr_eq(&made.file, file) && made.revision == revision && made.sides == sides {
+        if let Some(made) = &mut self.made {
+            if made.file == *file && made.revision == revision && made.sides == sides {
+                made.file = Arc::clone(file);
                 return false;
             }
             // The hidden lines are lines of the old text.
@@ -179,6 +183,10 @@ impl FileView {
                     .map(|change| staged(change, &done, &left))
                     .collect()
             }
+        };
+        self.measured = match self.panes {
+            Panes::Both | Panes::Working => file.measured_changes(&self.text, &changes),
+            Panes::Old | Panes::Message => Vec::new(),
         };
         let alike = self.checks.windows(2).all(|pair| pair[0] == pair[1]);
         self.state = match self.checks.first() {
@@ -362,6 +370,15 @@ impl FileView {
         } else {
             on_disk
         }
+    }
+
+    /// How many of the changed lines were measured, and how many of those the
+    /// tests ran.
+    pub(super) fn coverage(&self) -> (usize, usize) {
+        (self.measured.iter()).fold((0, 0), |(measured, covered), (run, ran)| {
+            let lines = run.len();
+            (measured + lines, covered + if *ran { lines } else { 0 })
+        })
     }
 
     /// Lines added and lines removed.

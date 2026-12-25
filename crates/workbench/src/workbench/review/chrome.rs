@@ -14,11 +14,11 @@ use gpui::{
 };
 use retrowork_platform::{
     changes::{Block, Edit, Staged},
-    review::{Boxes, FileChange, ReviewBase, ReviewCommand, ShownUses},
+    review::{Boxes, FileChange, ReviewBase, ReviewCommand, ReviewCoverage, ShownUses},
 };
 
 use super::{
-    super::render::probed_tooltip,
+    super::render::{DISABLED, probed_tooltip},
     file::{OPEN_AT_ONCE, OPEN_STEP},
     *,
 };
@@ -29,8 +29,10 @@ const TOOLBAR: f32 = 30.;
 const NARROW: f32 = 620.;
 /// Width of the marks beside the scrollbar.
 const MARK: f32 = 4.;
-/// Width of the bar beside a line that uses something.
-const USE_BAR: f32 = 3.;
+/// Width of the bar beside a line that uses something or that was measured.
+const BAR: f32 = 3.;
+/// Width of the part of the strip that explains the bar of measured lines.
+const BAR_TIP: f32 = 7.;
 /// The most of the name or of the description of a compared text.
 const MAX_BASE: f32 = 340.;
 /// The most of a repeated piece of text in the row for the hidden changes.
@@ -134,17 +136,92 @@ impl Workbench {
         command: ReviewCommand,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let title = command.title();
-        let id = CommandId::literal(command.id());
-        let tip = match self.keymap.chord(Scope::Workbench, &id, None) {
-            Some(chord) => format!("{title} ({})", chord.display()),
-            None => title.to_owned(),
-        };
+        let tip = self.with_chord(command.title(), &CommandId::literal(command.id()));
         let key = drawn.key;
         let control = format!("{}.{name}", drawn.prefix);
         self.icon_button(control, icon, tip, cx, move |this, window, cx| {
             this.review_command_in(key, command, window, cx);
         })
+    }
+
+    /// `title` with the keys that run `command`, if there are any.
+    fn with_chord(&self, title: &str, command: &CommandId) -> String {
+        match self.keymap.chord(Scope::Workbench, command, None) {
+            Some(chord) => format!("{title} ({})", chord.display()),
+            None => title.to_owned(),
+        }
+    }
+
+    /// What a click on a control for `command` does: its title and its keys.
+    fn command_tip(&self, command: &CommandId) -> String {
+        let command = self.platform.contributions().command(command);
+        command.map_or_else(String::new, |command| {
+            self.with_chord(&command.title, &command.id)
+        })
+    }
+
+    /// The button that measures which of the changed lines the tests run, and
+    /// what the last measurement found. A click on that goes to the next lines
+    /// that no test runs.
+    fn coverage(
+        &self,
+        drawn: &Drawn,
+        review: &ReviewView,
+        commands: &ReviewCoverage,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ReviewCoverage { measure, next } = commands.clone();
+        let disabled = self.platform.command_disabled_reason(&measure, None);
+        let tip = self.command_tip(&measure);
+        let id = format!("{}.measure", drawn.prefix);
+        let button = self
+            .icon_button(
+                id,
+                IconName::FlaskConical,
+                tip,
+                cx,
+                move |this, window, cx| {
+                    this.run_or_explain(&measure, None, window, cx);
+                },
+            )
+            .when(disabled.is_some(), |button| button.opacity(DISABLED));
+        let (measured, ran) = (drawn.model.files.iter())
+            .map(|file| review.files[&file.id].coverage())
+            .fold((0, 0), |sum, file| (sum.0 + file.0, sum.1 + file.1));
+        let found = (measured > 0).then(|| {
+            let id = format!("{}.coverage", drawn.prefix);
+            let label = if drawn.width < NARROW {
+                format!("{ran}/{measured} covered")
+            } else {
+                format!("{ran} of {} covered", counted(measured, "line"))
+            };
+            let probe = Probe::new(id.clone(), Role::Button, label.clone());
+            let all = ran == measured;
+            div()
+                .id(eid(id.clone()))
+                .relative()
+                .text_color(tone(if all { Tone::Success } else { Tone::Error }))
+                .child(label)
+                .child(probe.element(&self.frame))
+                .when(!all, |found| {
+                    let (tip, shown) = (self.command_tip(&next), format!("{id}.tooltip"));
+                    found
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(text()))
+                        .tooltip(probed_tooltip(tip, shown, &self.frame))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.activated(&id);
+                            this.run_or_explain(&next, None, window, cx);
+                        }))
+                })
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(button)
+            .children(found)
     }
 
     /// The row above the files: what they are compared with, how much changed,
@@ -204,6 +281,11 @@ impl Workbench {
                             .element(&self.frame),
                     )
             }))
+            .children(
+                (model.coverage.as_ref())
+                    .filter(|_| count > 0)
+                    .map(|commands| self.coverage(drawn, review, commands, cx)),
+            )
             .children(model.note.clone().map(|note| {
                 div()
                     .relative()
@@ -444,6 +526,8 @@ impl Workbench {
         let is_changed = change != FileChange::Unchanged;
         let (letter, color) = badge(change);
         let (added, removed) = state.counts();
+        let (measured, ran) = state.coverage();
+        let uncovered = measured - ran;
         let dirty = (drawn.documents[index].session()).is_some_and(|session| {
             let status = session.status();
             status.dirty && !status.saving
@@ -597,6 +681,16 @@ impl Workbench {
                     .bg(tone(Tone::Warning))
             }))
             .child(div().flex_1())
+            .children((uncovered > 0).then(|| {
+                let label = format!("{uncovered} uncovered");
+                let probe = Probe::new(format!("{prefix}.coverage"), Role::Text, label.clone());
+                div()
+                    .relative()
+                    .flex_none()
+                    .text_color(tone(Tone::Error))
+                    .child(label)
+                    .child(probe.element(&self.frame))
+            }))
             .when(file.problem.is_none() && is_changed, |row| {
                 row.child(counts((added, removed)))
             })
@@ -777,6 +871,43 @@ impl Workbench {
                     .into_any_element(),
             );
         }
+        for (lines, ran) in &state.measured {
+            let (at, hidden) = state.layout.row_of_new(lines.start);
+            let top = at as f64 * row - slice.above;
+            let bottom = (top + lines.len() as f64 * row).min(slice.height);
+            let top = top.max(0.);
+            if hidden || bottom <= top {
+                continue;
+            }
+            let (name, about, color) = if *ran {
+                ("covered", "The tests run this", Tone::Success)
+            } else {
+                ("uncovered", "No test runs this", Tone::Error)
+            };
+            let id = format!("{}.{}.{name}.{}", drawn.prefix, file.path, lines.start + 1);
+            let probe =
+                Probe::new(id.clone(), Role::Text, about).value(counted(lines.len(), "line"));
+            let tip = probed_tooltip(about.to_owned(), format!("{id}.tooltip"), &self.frame);
+            let bar = div()
+                .absolute()
+                .right_0()
+                .w(px(BAR))
+                .h_full()
+                .bg(tone(color));
+            children.push(
+                div()
+                    .id(eid(id))
+                    .absolute()
+                    .right_0()
+                    .w(px(BAR_TIP))
+                    .top(px(top as f32))
+                    .h(px((bottom - top) as f32))
+                    .tooltip(tip)
+                    .child(bar)
+                    .child(probe.element(&self.frame))
+                    .into_any_element(),
+            );
+        }
         for line in state.uses.iter().flat_map(|uses| &uses.lines) {
             let (at, hidden) = state.layout.row_of_new(*line);
             let top = at as f64 * row - slice.above;
@@ -788,7 +919,7 @@ impl Workbench {
                 div()
                     .absolute()
                     .right_0()
-                    .w(px(USE_BAR))
+                    .w(px(BAR))
                     .top(px(top as f32))
                     .h(drawn.row_height)
                     .bg(accent())

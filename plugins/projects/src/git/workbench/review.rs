@@ -8,19 +8,22 @@ use retrowork_editor::{DOCUMENT_SOURCE, DefaultStyle};
 use retrowork_platform::{
     CommandDefinition, Document, DocumentFactory, DocumentKind, GutterClick, MenuContext,
     NativeValue, OpenedDocument, SourceStyle,
-    changes::{Staged, take_changes},
+    changes::{Staged, line_changes, take_changes},
     document_session::SourceEvent,
     review::{
-        Boxes, FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel, ReviewPlace,
-        ReviewUses,
+        Boxes, FileChange, ReviewBase, ReviewCoverage, ReviewEvent, ReviewFile, ReviewModel,
+        ReviewPlace, ReviewUses,
     },
 };
 
 use super::{compare::CHOOSE, uses::Uses, *};
-use crate::git::{
-    comparison::{Comparison, Since},
-    mutation::{self, Target},
-    review::{Snapshot, Text, Wanted, changes, is_worktree},
+use crate::{
+    coverage::{self, Coverage},
+    git::{
+        comparison::{Comparison, Since},
+        mutation::{self, Target},
+        review::{Snapshot, Text, Wanted, changes, is_worktree},
+    },
 };
 
 /// The kind of a review. Its resource is the root of the worktree.
@@ -127,6 +130,7 @@ struct State {
     /// elsewhere. It does not stay listed without changes.
     done: Option<String>,
     uses: Option<Uses>,
+    coverage: Coverage,
     reveal: Option<ReviewPlace>,
     style: SourceStyle,
     model: Rc<ReviewModel>,
@@ -155,6 +159,15 @@ impl State {
                 self.show_since(since, snapshot, &mut model);
             }
         }
+        for file in &mut model.files {
+            if let Some(measured) = self.coverage.of(&file.file) {
+                Arc::make_mut(file).measured = Some(Arc::clone(measured));
+            }
+        }
+        model.coverage = self.coverage.offered.then(|| ReviewCoverage {
+            measure: CommandId::literal(coverage::MEASURE),
+            next: CommandId::literal(coverage::NEXT_UNCOVERED),
+        });
         if let Some(uses) = &mut self.uses
             && let Some(Ok(snapshot)) = &self.snapshot
         {
@@ -405,6 +418,46 @@ impl Review {
             }
             state.reveal = Some(next_place(state.reveal.as_ref(), id, line));
         });
+    }
+
+    /// Whether the tests of a listed file were measured.
+    fn is_measured(&self) -> bool {
+        let state = self.state.borrow();
+        state.model.files.iter().any(|file| file.measured.is_some())
+    }
+
+    /// Goes to the next changed lines that no test runs, or to the ones before.
+    fn go_to_uncovered(&self, shell: &mut Shell, forward: bool) -> Result<(), String> {
+        if !self.is_measured() {
+            return Err("Run Test with Coverage first".into());
+        }
+        let model = Rc::clone(&self.state.borrow().model);
+        let mut places = Vec::new();
+        for (index, file) in model.files.iter().enumerate() {
+            let Some(working) = &file.working else {
+                continue;
+            };
+            let runs = match shown_text(shell, &file.file).filter(|shown| shown != working) {
+                Some(shown) => {
+                    let base = file.base.as_deref().unwrap_or_default();
+                    file.measured_changes(&shown, &line_changes(base, &shown))
+                }
+                None => file.measured_changes(working, &file.changes),
+            };
+            let uncovered = runs.into_iter().filter(|(_, covered)| !covered);
+            places.extend(uncovered.map(|(run, _)| (index, run.start)));
+        }
+        let here = shell.active_document().and_then(|document| {
+            let path = document.backing_file()?;
+            let index = model.files.iter().position(|file| file.file == path)?;
+            Some((index, shell.cursor(document.id)?.line.checked_sub(1)?))
+        });
+        let side = |(_, place): &(usize, &(usize, usize))| Some(**place).cmp(&here);
+        let next = coverage::neighbor(places.iter().enumerate(), side, forward);
+        let (at, (index, line)) = next.ok_or("The tests run every measured change")?;
+        shell.set_status(format!("Uncovered change {} of {}", at + 1, places.len()));
+        self.show(model.files[*index].id.clone(), Some(*line));
+        Ok(())
     }
 
     /// Shows where something is used, or hides that if it is shown already.
@@ -673,6 +726,22 @@ impl Git {
         self.review_of(Path::new(&front.resource))
     }
 
+    /// Whether the tests of the files in the review in front were measured.
+    /// `None` without a review.
+    pub(crate) fn front_review_is_measured(&self, shell: &Shell) -> Option<bool> {
+        Some(self.front_review(shell)?.is_measured())
+    }
+
+    /// Goes to the next changed lines of the review in front that no test runs,
+    /// or to the ones before. `None` without a review.
+    pub(crate) fn go_to_uncovered(
+        &self,
+        shell: &mut Shell,
+        forward: bool,
+    ) -> Option<Result<(), String>> {
+        Some(self.front_review(shell)?.go_to_uncovered(shell, forward))
+    }
+
     /// Goes to `file` when the review of its worktree is in front.
     pub(super) fn show_in_front_review(&self, shell: &Shell, root: &Path, file: &Path) {
         if let Some(review) = self.front_review(shell)
@@ -732,8 +801,9 @@ impl Git {
             let mut state = review.state.borrow_mut();
             keep.extend((state.uses.iter()).flat_map(Uses::paths).cloned());
             let style = style.clone().unwrap_or_else(|| state.style.clone());
-            if state.unsaved != unsaved || state.style != style {
-                (state.unsaved, state.style) = (unsaved, style);
+            let coverage = self.workspace.coverage_in(&review.root);
+            if state.unsaved != unsaved || state.style != style || state.coverage != coverage {
+                (state.unsaved, state.style, state.coverage) = (unsaved, style, coverage);
                 state.refresh();
             }
             let wanted = Wanted {

@@ -30,6 +30,9 @@ pub(super) use markdown::ShownMarkdown;
 pub(super) use status::ShownMessage;
 pub(super) use toolbar::icon_named;
 
+/// How strongly a button is drawn whose command cannot run now.
+pub(super) const DISABLED: f32 = 0.4;
+
 /// Keeps the first occurrence of each choice id and gives duplicates numbered
 /// suffixes that cannot take a later choice's original id.
 fn choice_ids(choices: &[Choice]) -> Vec<String> {

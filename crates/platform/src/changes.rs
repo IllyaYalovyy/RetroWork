@@ -84,18 +84,33 @@ pub fn line_changes(old: &str, new: &str) -> Vec<LineChange> {
         .collect()
 }
 
+/// Where `line` of the old text is in the new one, or the change it is in.
+fn follow(changes: &[LineChange], line: usize) -> Result<usize, &LineChange> {
+    let above = changes.partition_point(|change| change.old.end <= line);
+    match changes.get(above).filter(|next| next.old.start <= line) {
+        Some(change) => Err(change),
+        None => Ok(match above.checked_sub(1).map(|last| &changes[last]) {
+            Some(change) => change.new.end + line - change.old.end,
+            None => line,
+        }),
+    }
+}
+
+/// Follows `line` of the old text to the new one, unless it changed or is gone.
+pub fn unchanged_line(changes: &[LineChange], line: usize) -> Option<usize> {
+    follow(changes, line).ok()
+}
+
 /// Follows `line` of the old text to the new one. A changed line leads to the
 /// one level with it, and a line that is gone to `None`.
 pub fn line_after(changes: &[LineChange], line: usize) -> Option<usize> {
-    let above = changes.partition_point(|change| change.old.end <= line);
-    if let Some(change) = changes.get(above).filter(|next| next.old.start <= line) {
-        let level = change.new.start + line - change.old.start;
-        return (!change.new.is_empty()).then(|| level.min(change.new.end - 1));
-    }
-    Some(match above.checked_sub(1).map(|last| &changes[last]) {
-        Some(change) => change.new.end + line - change.old.end,
-        None => line,
-    })
+    follow(changes, line).map_or_else(
+        |change| {
+            let level = change.new.start + line - change.old.start;
+            (!change.new.is_empty()).then(|| level.min(change.new.end - 1))
+        },
+        Some,
+    )
 }
 
 /// How many lines an editor shows for `text`.

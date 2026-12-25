@@ -644,6 +644,7 @@ impl ProjectProvider for CargoProvider {
             CLIPPY => Some("ctrl-shift-f9"),
             CLEAN => Some("ctrl-shift-f11"),
             DOC => Some("ctrl-shift-f12"),
+            "cargo.coverage" => Some("alt-shift-f6"),
             _ => None,
         }
     }

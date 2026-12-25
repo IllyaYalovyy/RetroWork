@@ -15,7 +15,7 @@ use std::{
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, Module, ModuleManifest, Platform,
-    ViewContent, ViewEvent, ViewId, ViewTarget,
+    TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
     task::{Captured, OutputLine, ProcessSpec, capture},
 };
 use retrowork_projects::{
@@ -3787,7 +3787,7 @@ fn build_offers_the_corrected_manifest_when_discovery_on_disk_would_fail() {
 }
 
 #[test]
-fn llvm_export_publishes_its_totals_and_stales_an_external_source_edited_in_flight() {
+fn llvm_export_publishes_its_totals_and_marks_that_stay_with_their_lines() {
     use retrowork_platform::document_session::SourceEvent;
 
     const RUN: &str = "projects.action.cargo.coverage";
@@ -3843,10 +3843,46 @@ fn llvm_export_publishes_its_totals_and_stales_an_external_source_edited_in_flig
         };
         table
     };
+    let edit = |platform: &mut Platform, contents: &str| {
+        platform
+            .view_event(&target, SourceEvent::Edited(contents.into()).into())
+            .unwrap();
+    };
     run_action(&mut platform, RUN, None);
     assert_eq!(coverage(&platform).rows[0].cells[2], "8 / 11");
     assert_eq!(session.gutter_marks().len(), 11);
     assert_eq!(session.gutter_marks()[0].mark.line, 1);
+
+    // The marks move with their lines, an edited line loses its mark, and undo
+    // brings it back. The numbers of the report are about the measured text.
+    edit(&mut platform, &format!("// new\n{text}"));
+    assert_eq!(session.gutter_marks().len(), 11);
+    assert_eq!(session.gutter_marks()[0].mark.line, 2);
+    edit(&mut platform, &text.replacen("source", "other", 1));
+    assert_eq!(session.gutter_marks().len(), 10);
+    edit(&mut platform, &text);
+    assert_eq!(session.gutter_marks().len(), 11);
+    assert_eq!(coverage(&platform).rows[0].cells[3], "Stale");
+
+    // No test runs the lines 7 to 9. The way goes to where they start, and
+    // from there around to them again.
+    let document = platform.shell().active_document().unwrap().id;
+    for (from, command) in [
+        (1, "projects.next-uncovered-line"),
+        (7, "projects.next-uncovered-line"),
+        (7, "projects.previous-uncovered-line"),
+        (9, "projects.previous-uncovered-line"),
+    ] {
+        let caret = TextPoint::new(from, 1);
+        platform.shell_mut().set_cursor(document, caret);
+        (platform.execute(&CommandId::literal(command), None)).unwrap();
+        platform.flush_requests().unwrap();
+        let Some(ViewContent::Source(source)) = platform.document_content(document) else {
+            panic!("a source");
+        };
+        let place = source.reveal.map(|reveal| reveal.point);
+        assert_eq!(place, Some(TextPoint::new(7, 1)), "{command} from {from}");
+    }
 
     // LLVM counts overlapping locations independently of the gutter. Use
     // distinct file and export counts so mixing either with the other fails.
@@ -3854,41 +3890,27 @@ fn llvm_export_publishes_its_totals_and_stales_an_external_source_edited_in_flig
         serde_json::json!({ "count": 12, "covered": 9 });
     json["data"][0]["totals"]["lines"] = serde_json::json!({ "count": 13, "covered": 10 });
     fs::write(&export, json.to_string()).unwrap();
-    fs::write(&hold, "").unwrap();
-    let mark = platform.shell().trace().last_seq();
-    platform.execute(&CommandId::literal(RUN), None).unwrap();
-    settle(
-        &mut platform,
-        "coverage starts",
-        Duration::from_secs(15),
-        |platform| {
-            platform
-                .shell()
-                .trace()
-                .since(mark)
-                .iter()
-                .any(|event| event.kind == "task.started")
-        },
-    );
-    for contents in [format!("{text}// edit\n"), text] {
-        platform
-            .view_event(&target, SourceEvent::Edited(contents.into()).into())
-            .unwrap();
-    }
-    fs::remove_file(&hold).unwrap();
-    settle(
-        &mut platform,
-        "coverage is published",
-        Duration::from_secs(15),
-        |platform| {
-            platform
-                .shell()
-                .trace()
-                .since(mark)
-                .iter()
-                .any(|event| event.kind == "coverage.published")
-        },
-    );
+    // Runs the tests and does `meanwhile` before they end.
+    let run_with = |platform: &mut Platform, meanwhile: &dyn Fn(&mut Platform)| {
+        fs::write(&hold, "").unwrap();
+        let mark = platform.shell().trace().last_seq();
+        let happens = |platform: &mut Platform, kind: &str| {
+            settle(platform, kind, Duration::from_secs(15), |platform| {
+                let events = platform.shell().trace().since(mark);
+                events.iter().any(|event| event.kind == kind)
+            });
+        };
+        platform.execute(&CommandId::literal(RUN), None).unwrap();
+        happens(platform, "task.started");
+        meanwhile(platform);
+        fs::remove_file(&hold).unwrap();
+        happens(platform, "coverage.published");
+    };
+    // The tools read the file, not what the user types meanwhile.
+    run_with(&mut platform, &|platform| {
+        edit(platform, &format!("{text}// edit\n"));
+        edit(platform, &text);
+    });
     let table = coverage(&platform);
     assert_eq!(table.rows[0].cells[1..], ["75.0%", "9 / 12", "Stale"]);
     assert!(
@@ -3896,6 +3918,11 @@ fn llvm_export_publishes_its_totals_and_stales_an_external_source_edited_in_flig
         "{}",
         table.summary
     );
+    assert_eq!(session.gutter_marks().len(), 11);
+
+    // Nobody knows whether they read a file before or after it was written.
+    run_with(&mut platform, &|_| fs::write(&source, &text).unwrap());
+    assert_eq!(coverage(&platform).rows[0].cells[3], "Stale");
     assert!(session.gutter_marks().is_empty());
 
     run_action(&mut platform, RUN, None);

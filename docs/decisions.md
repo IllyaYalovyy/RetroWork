@@ -12,12 +12,14 @@ The plugin projects the tool's source counters onto lines and does not
 instrument code, merge profiles, or parse LCOV.
 
 Reuse the Projects task runner, editor gutter and XTEST harness. The
-ordinary gutter marks track edits and have a small shared limit.
-Coverage uses a revision-bound snapshot to display a whole measured
-source and invalidates it on text changes. Projects uses Chrono, already
-in the locked dependency graph, to format the report completion time in
-UTC. The standard library supplies the clock value and Chrono supplies
-the calendar formatting.
+ordinary gutter marks track edits and have a small shared limit. Coverage
+uses a revision-bound snapshot to display a whole measured source and makes
+a new one after each text change. The report keeps the text of each measured
+file, and the line differences that the review already computes tell which
+measured lines are still there. Projects uses Chrono, already in the locked
+dependency graph, to format the report completion time in UTC. The standard
+library supplies the clock value and Chrono supplies the calendar
+formatting.
 
 ## External terminals
 
