@@ -665,6 +665,8 @@ impl Workbench {
         } else {
             (IconName::ChevronDown, "Collapse")
         };
+        let command = CommandId::literal(ReviewCommand::ToggleFile.id());
+        let tip = self.with_chord(tip, &command);
         let event = |event: ReviewEvent| {
             move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                 this.view_event(

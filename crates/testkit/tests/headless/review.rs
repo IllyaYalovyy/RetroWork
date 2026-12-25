@@ -660,6 +660,11 @@ fn a_review_shows_and_hides_what_the_user_asks_for(cx: &mut TestAppContext) {
     ui.press("ctrl-alt-pageup").unwrap();
     ui.expect_selected(FILE, true).unwrap();
     ui.expect_absent(&hidden).unwrap();
+    ui.press("ctrl-alt-x").unwrap();
+    ui.visible(&hidden).unwrap();
+    ui.expect_focused(&id(".source")).unwrap();
+    ui.press("ctrl-alt-x").unwrap();
+    ui.expect_absent(&hidden).unwrap();
     ui.click(&id(".toggle")).unwrap();
     ui.visible(&hidden).unwrap();
 

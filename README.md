@@ -230,6 +230,7 @@ tab, and Go to Definition stays in the review when the review shows the file.
 |---|---|
 | Go to the next or previous change | Ctrl+Alt+J, Ctrl+Alt+K |
 | Go to the next or previous file | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up |
+| Collapse the file at the caret, or expand it | The arrow in its header, or Ctrl+Alt+X |
 | Stage or unstage a change | Its check box, or Ctrl+Alt+A at the caret |
 | Undo a change | Its arrow button, or Ctrl+Alt+R at the caret |
 | Show who uses the function at the caret, or leave that | Ctrl+F12 |

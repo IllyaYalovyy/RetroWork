@@ -461,6 +461,8 @@ pub enum ReviewCommand {
     /// Check the change at the caret, or the selected lines of it: stage it or
     /// mark it as reviewed. Takes the check from a change that has it.
     StageChange,
+    /// Show only the header of the file that the user is in, or all of it.
+    ToggleFile,
     /// Show the texts side by side, or the old lines above the new ones.
     ToggleSides,
     /// Show all unchanged lines, or hide them again.
@@ -473,13 +475,14 @@ pub enum ReviewCommand {
 
 impl ReviewCommand {
     /// Every command of a review, in the order menus list them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::NextChange,
         Self::PreviousChange,
         Self::NextFile,
         Self::PreviousFile,
         Self::RevertChange,
         Self::StageChange,
+        Self::ToggleFile,
         Self::ToggleSides,
         Self::ToggleUnchanged,
         Self::ToggleReviewed,
@@ -495,6 +498,7 @@ impl ReviewCommand {
             Self::PreviousFile => "review.previous-file",
             Self::RevertChange => "review.revert-change",
             Self::StageChange => "review.stage-change",
+            Self::ToggleFile => "review.toggle-file",
             Self::ToggleSides => "review.toggle-sides",
             Self::ToggleUnchanged => "review.toggle-unchanged",
             Self::ToggleReviewed => "review.toggle-reviewed",
@@ -511,6 +515,7 @@ impl ReviewCommand {
             Self::PreviousFile => "Previous Changed File",
             Self::RevertChange => "Undo Change",
             Self::StageChange => "Stage or Mark as Reviewed",
+            Self::ToggleFile => "Collapse or Expand File",
             Self::ToggleSides => "Toggle Side by Side",
             Self::ToggleUnchanged => "Toggle Unchanged Lines",
             Self::ToggleReviewed => "Toggle Reviewed Changes",

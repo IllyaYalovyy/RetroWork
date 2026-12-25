@@ -266,6 +266,23 @@ impl Workbench {
                 let goal = review.neighbor_file(command == ReviewCommand::NextFile);
                 review.goal = goal;
             }
+            ReviewCommand::ToggleFile => {
+                let Some((index, line)) = review.spot() else {
+                    return;
+                };
+                let id = review.order[index].clone();
+                let file = review.files.get_mut(&id).expect("every file has a view");
+                if file.collapsed {
+                    // Going to a line opens its file.
+                    review.goal = Some(Goal {
+                        file: id,
+                        line: Some(line),
+                        shown: false,
+                    });
+                } else {
+                    file.collapsed = true;
+                }
+            }
             ReviewCommand::ToggleSides => {
                 review.sides = Some(match review.sides() {
                     Sides::Split => Sides::Unified,
